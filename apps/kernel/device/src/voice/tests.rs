@@ -1133,7 +1133,8 @@ async fn row_1409_a_slow_cloud_voice_is_heard_once_it_has_begun_or_when_no_other
             .await
             .unwrap();
         assert_eq!(ready.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
-        assert_eq!(ready.total_bytes, 4, "the whole sentence");
+        let pcm = ready.collect_all().await.unwrap();
+        assert_eq!(pcm.len(), 4, "the whole sentence");
         assert!(engine.seen.lock().unwrap().is_empty());
         assert_eq!(voice.notice(&service), None);
     });
@@ -1361,7 +1362,7 @@ async fn voice_setting_is_scoped_per_provider_and_never_bleeds_across_switches()
     let (base, req_handle) = fake_cloud_server_multi(4, pcm_body);
     let openai_url = format!("{base}/v1/audio/speech");
     let elevenlabs_url =
-        format!("{base}/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_24000");
+        format!("{base}/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM/stream?output_format=pcm_24000");
 
     let vault = setup_vault(tmp.path(), "per-provider");
     store_key(&vault, OWNER, VoiceProvider::Openai, "synthetic-openai-key");
@@ -1450,16 +1451,22 @@ async fn voice_setting_is_scoped_per_provider_and_never_bleeds_across_switches()
         requests[1]
     );
     assert!(
-        requests[2]
-            .starts_with("POST /v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_24000 "),
-        "ElevenLabs should use default voice ID, got: {}",
+        requests[2].starts_with(
+            "POST /v1/text-to-speech/21m00Tcm4TlvDq8ikWAM/stream?output_format=pcm_24000 "
+        ),
+        "ElevenLabs should use default voice ID on /stream, got: {}",
         requests[2]
     );
     assert!(!requests[2].contains("/nova"));
     assert!(
-        requests[3].starts_with("POST /v1/text-to-speech/CustomVoice123?output_format=pcm_24000 "),
-        "ElevenLabs should use its own override, got: {}",
         requests[3]
+            .starts_with("POST /v1/text-to-speech/CustomVoice123/stream?output_format=pcm_24000 "),
+        "ElevenLabs should use its own override on /stream, got: {}",
+        requests[3]
+    );
+    assert!(
+        super::remote::DEFAULT_ELEVENLABS_URL.contains("/stream?output_format=pcm_24000"),
+        "default ElevenLabs endpoint must use /stream"
     );
 
     // 6. Switching back preserves each provider's override independently.
@@ -2206,4 +2213,1352 @@ async fn row_2176_a_reply_read_aloud_pausing_inside_leading_code_does_not_announ
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(said(), ["Now run the tests."]);
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn read_full_http_request(stream: &mut std::net::TcpStream) -> bool {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read_exact(&mut byte).is_err() {
+            return false;
+        }
+        head.push(byte[0]);
+    }
+    let content_len = String::from_utf8_lossy(&head)
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && stream.read_exact(&mut body).is_err() {
+        return false;
+    }
+    true
+}
+
+/// Row 3205 step 3: a cloud answer must become playable once ~200 ms of PCM arrives,
+/// well before a multi-chunk sentence download finishes, and deliver every byte in order.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_cloud_answer_becomes_playable_before_sentence_download_finishes() {
+    use super::answer_voice::{
+        AnswerPcmSink, AnswerVoice, PlayOutcome, PlayoutClock, PLAYOUT_PREBUFFER,
+    };
+
+    struct RecordingSink {
+        writes: Vec<(Instant, Vec<u8>)>,
+    }
+    impl AnswerPcmSink for RecordingSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.writes.push((Instant::now(), pcm.to_vec()));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-row3205-stream-ttfa");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+    let mut expected_pcm = Vec::with_capacity(12 * 4_800);
+    for idx in 0..12u8 {
+        expected_pcm.extend(std::iter::repeat_n(idx.wrapping_add(1), 4_800));
+    }
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        if !read_full_http_request(&mut stream) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let headers = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        if stream.write_all(headers).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+        // 12 x 4800 B (1.2 s of 24 kHz mono s16le) paced every 80 ms (~960 ms total download).
+        for idx in 0..12u8 {
+            let payload = vec![idx.wrapping_add(1); 4_800];
+            let hdr = format!("{:x}\r\n", payload.len());
+            if stream.write_all(hdr.as_bytes()).is_err()
+                || stream.write_all(&payload).is_err()
+                || stream.write_all(b"\r\n").is_err()
+                || stream.flush().is_err()
+            {
+                return;
+            }
+            if idx + 1 < 12 {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+        let _ = stream.write_all(b"0\r\n\r\n");
+        let _ = stream.flush();
+    });
+
+    let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    let mut voice = AnswerVoice::default();
+    let started = Instant::now();
+    let mut ready = voice
+        .say(&service, OWNER, "Your answer starts right away.", vault)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    let min_prebuffer =
+        (CLOUD_TTS_SAMPLE_RATE_HZ as usize * 2 * PLAYOUT_PREBUFFER.as_millis() as usize) / 1_000;
+    assert_eq!(ready.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
+    assert!(
+        ready.buffered_bytes() >= min_prebuffer,
+        "expected >= {min_prebuffer} B (~0.2 s) in hand before playout, got {}",
+        ready.buffered_bytes()
+    );
+    assert!(
+        elapsed < Duration::from_millis(550),
+        "expected playable audio once ~200 ms arrived (< 550 ms), waited {elapsed:?} for full sentence"
+    );
+
+    let mut sink = RecordingSink { writes: Vec::new() };
+    let mut clock = PlayoutClock::default();
+    let mut first_write_at = None;
+    let outcome = ready
+        .play_into(
+            &mut sink,
+            &mut clock,
+            || {
+                first_write_at.get_or_insert(started.elapsed());
+            },
+            || {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, PlayOutcome::Finished);
+    assert!(
+        first_write_at.unwrap() < Duration::from_millis(550),
+        "first speaker write must happen before full sentence download: {:?}",
+        first_write_at
+    );
+    let played: Vec<u8> = sink
+        .writes
+        .into_iter()
+        .flat_map(|(_, bytes)| bytes)
+        .collect();
+    assert_eq!(played, expected_pcm, "no bytes lost, reordered, or altered");
+    assert!(engine.seen.lock().unwrap().is_empty());
+    let _ = server.join();
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn sine_pcm_24khz(samples: usize, amplitude: f64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let t = i as f64 / f64::from(CLOUD_TTS_SAMPLE_RATE_HZ);
+        let v = (amplitude * (2.0 * std::f64::consts::PI * 440.0 * t).sin()).round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Row 3205 step 3: a brief network stall within the ~0.2 s cushion produces neither gap nor click,
+/// delivering bit-exact PCM on cadence.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_playout_absorbs_short_network_stall_without_gap_or_click() {
+    use super::answer_voice::{AnswerPcmSink, AnswerVoice, PlayOutcome, PlayoutClock};
+
+    struct TimedSink {
+        writes: Vec<(Instant, Vec<u8>)>,
+    }
+    impl AnswerPcmSink for TimedSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.writes.push((Instant::now(), pcm.to_vec()));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-row3205-short-stall");
+    // 600 ms of 440 Hz sine wave at 24 kHz (28_800 B).
+    let pcm = sine_pcm_24khz(14_400, 18_000.0);
+    let server_pcm = pcm.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        if !read_full_http_request(&mut stream) {
+            return;
+        }
+        let headers = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(headers);
+        // First 240 ms (11_520 B) immediately, then a 130 ms network stall, then remaining 360 ms.
+        let (first, rest) = server_pcm.split_at(11_520);
+        let _ = stream.write_all(format!("{:x}\r\n", first.len()).as_bytes());
+        let _ = stream.write_all(first);
+        let _ = stream.write_all(b"\r\n");
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(130));
+        let _ = stream.write_all(format!("{:x}\r\n", rest.len()).as_bytes());
+        let _ = stream.write_all(rest);
+        let _ = stream.write_all(b"\r\n0\r\n\r\n");
+        let _ = stream.flush();
+    });
+
+    let (service, _, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    let mut voice = AnswerVoice::default();
+    let mut stream = voice
+        .say(&service, OWNER, "Testing short stall resilience.", vault)
+        .await
+        .unwrap();
+    let mut sink = TimedSink { writes: Vec::new() };
+    let mut clock = PlayoutClock::default();
+    let outcome = stream
+        .play_into(&mut sink, &mut clock, || {}, || {})
+        .await
+        .unwrap();
+    assert_eq!(outcome, PlayOutcome::Finished);
+
+    // Every write must arrive before previously handed audio finishes playing (zero player underrun).
+    let t0 = sink.writes[0].0;
+    let mut handed_bytes = sink.writes[0].1.len();
+    for (ts, bytes) in &sink.writes[1..] {
+        let elapsed_ms = ts.saturating_duration_since(t0).as_secs_f64() * 1_000.0;
+        let played_ms = (handed_bytes as f64 / 48_000.0) * 1_000.0;
+        assert!(
+            played_ms + 5.0 >= elapsed_ms,
+            "short 130 ms network stall must be absorbed by 0.2 s player cushion without underrun (handed {played_ms:.1} ms before t={elapsed_ms:.1} ms)"
+        );
+        handed_bytes += bytes.len();
+    }
+    let played: Vec<u8> = sink
+        .writes
+        .into_iter()
+        .flat_map(|(_, bytes)| bytes)
+        .collect();
+    assert_eq!(
+        played, pcm,
+        "absorbed stall must keep waveform bit-exact (no fade, no click, no drop)"
+    );
+    let _ = server.join();
+}
+
+/// Row 3205 step 3: a long network stall (> 0.2 s) fades smoothly to zero before pausing and
+/// fades smoothly back from zero on resume so there is no audible click.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_playout_long_network_stall_fades_without_click() {
+    use super::answer_voice::{AnswerPcmSink, AnswerVoice, PlayOutcome, PlayoutClock};
+
+    struct TimedSink {
+        writes: Vec<(Instant, Vec<u8>)>,
+    }
+    impl AnswerPcmSink for TimedSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.writes.push((Instant::now(), pcm.to_vec()));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-row3205-long-stall");
+    // Constant +16_000 amplitude makes any un-faded drop/jump immediately show a 16_000 step click.
+    let constant_sample = 16_000_i16.to_le_bytes();
+    let first_half: Vec<u8> = (0..4_800).flat_map(|_| constant_sample).collect(); // 200 ms (9_600 B)
+    let second_half: Vec<u8> = (0..4_800).flat_map(|_| constant_sample).collect(); // 200 ms (9_600 B)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        if !read_full_http_request(&mut stream) {
+            return;
+        }
+        let headers = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(headers);
+        let _ = stream.write_all(format!("{:x}\r\n", first_half.len()).as_bytes());
+        let _ = stream.write_all(&first_half);
+        let _ = stream.write_all(b"\r\n");
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(450));
+        let _ = stream.write_all(format!("{:x}\r\n", second_half.len()).as_bytes());
+        let _ = stream.write_all(&second_half);
+        let _ = stream.write_all(b"\r\n0\r\n\r\n");
+        let _ = stream.flush();
+    });
+
+    let (service, _, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    let mut voice = AnswerVoice::default();
+    let mut stream = voice
+        .say(&service, OWNER, "Testing long stall fade.", vault)
+        .await
+        .unwrap();
+    let mut sink = TimedSink { writes: Vec::new() };
+    let mut clock = PlayoutClock::default();
+    let outcome = stream
+        .play_into(&mut sink, &mut clock, || {}, || {})
+        .await
+        .unwrap();
+    assert_eq!(outcome, PlayOutcome::Finished);
+
+    // Find the stall gap between writes (> 200 ms).
+    let gap_idx = sink
+        .writes
+        .windows(2)
+        .position(|pair| {
+            pair[1].0.saturating_duration_since(pair[0].0) > Duration::from_millis(200)
+        })
+        .expect("expected a long stall gap in writes");
+    let before_samples: Vec<i16> = sink.writes[gap_idx]
+        .1
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    let after_samples: Vec<i16> = sink.writes[gap_idx + 1]
+        .1
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+
+    assert_eq!(
+        *before_samples.last().unwrap(),
+        0,
+        "frame before stall must fade smoothly to zero"
+    );
+    let max_step_before = before_samples
+        .windows(2)
+        .map(|w| (i32::from(w[1]) - i32::from(w[0])).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_step_before < 400,
+        "fade-out step must be smooth (< 400), got {max_step_before}"
+    );
+    assert!(
+        after_samples[0].abs() < 400,
+        "resumed frame must fade in from near zero, got {}",
+        after_samples[0]
+    );
+    let max_step_after = after_samples
+        .windows(2)
+        .map(|w| (i32::from(w[1]) - i32::from(w[0])).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_step_after < 400,
+        "fade-in step must be smooth (< 400), got {max_step_after}"
+    );
+    let _ = server.join();
+}
+
+/// Row 3205 step 3: if cloud breaks mid-sentence after playout began (after 0.3 s, in the middle,
+/// or in the last 200 ms), playout fades cleanly to zero and the local voice replays that sentence
+/// from its beginning so no words are ever lost, then continues with sentence 2.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_mid_sentence_cloud_break_replays_sentence_on_local_voice_without_loss() {
+    use super::answer_voice::{AnswerAudioOutput, AnswerPcmSink, AnswerVoice, PlayoutClock};
+
+    struct RateRecordingSink {
+        rate: u32,
+        bytes: Vec<u8>,
+    }
+    impl AnswerPcmSink for RateRecordingSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.bytes.extend_from_slice(pcm);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct MultiRateOutput {
+        active: Option<RateRecordingSink>,
+        finished: Vec<(u32, Vec<u8>)>,
+    }
+    impl MultiRateOutput {
+        fn new() -> Self {
+            Self {
+                active: None,
+                finished: Vec::new(),
+            }
+        }
+        fn into_segments(mut self) -> Vec<(u32, Vec<u8>)> {
+            if let Some(sink) = self.active.take() {
+                self.finished.push((sink.rate, sink.bytes));
+            }
+            self.finished
+        }
+    }
+    impl AnswerAudioOutput for MultiRateOutput {
+        type Sink = RateRecordingSink;
+
+        fn sink_for_rate<'a>(
+            &'a mut self,
+            rate: u32,
+        ) -> super::answer_voice::AnswerSinkFuture<'a, Self::Sink> {
+            Box::pin(async move {
+                let changed = self.active.as_ref().is_none_or(|sink| sink.rate != rate);
+                if changed {
+                    if let Some(prev) = self.active.take() {
+                        self.finished.push((prev.rate, prev.bytes));
+                    }
+                    self.active = Some(RateRecordingSink {
+                        rate,
+                        bytes: Vec::new(),
+                    });
+                }
+                Ok((self.active.as_mut().expect("active sink"), changed))
+            })
+        }
+    }
+
+    // 1.4 s sentence (67_200 B @ 24 kHz mono s16le):
+    // - break after 0.3 s (14_400 B)
+    // - break in the middle at 0.7 s (33_600 B)
+    // - break in the last 200 ms at 1.25 s (60_000 B, missing final 150 ms) both fast & realtime
+    for (label, send_bytes, chunk_delay_ms) in [
+        ("after_300ms", 14_400usize, 30u64),
+        ("middle_700ms", 33_600usize, 30u64),
+        ("last_200ms_fast_1250ms", 60_000usize, 30u64),
+        ("last_200ms_realtime_1250ms", 60_000usize, 95u64),
+    ] {
+        let tmp = TestTempDir::new(&format!("voice-row3205-break-{label}"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            if !read_full_http_request(&mut stream) {
+                return;
+            }
+            // Chunked stream that drops TCP before the terminating `0\r\n\r\n`.
+            let headers = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if stream.write_all(headers).is_err() {
+                return;
+            }
+            let sample = 12_000_i16.to_le_bytes();
+            let mut sent = 0usize;
+            while sent < send_bytes {
+                let chunk_len = (send_bytes - sent).min(4_800);
+                let chunk: Vec<u8> = (0..(chunk_len / 2)).flat_map(|_| sample).collect();
+                let hdr = format!("{:x}\r\n", chunk.len());
+                if stream.write_all(hdr.as_bytes()).is_err()
+                    || stream.write_all(&chunk).is_err()
+                    || stream.write_all(b"\r\n").is_err()
+                    || stream.flush().is_err()
+                {
+                    return;
+                }
+                sent += chunk_len;
+                if sent < send_bytes {
+                    std::thread::sleep(Duration::from_millis(chunk_delay_ms));
+                }
+            }
+            // Drop TCP abruptly without `0\r\n\r\n` to simulate a mid-sentence network break.
+        });
+
+        let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+        let mut voice = AnswerVoice::default();
+        let mut output = MultiRateOutput::new();
+        let mut clock = PlayoutClock::default();
+
+        let interrupted = voice
+            .speak_sentence(
+                &service,
+                OWNER,
+                "First sentence.",
+                vault.clone(),
+                None,
+                &mut output,
+                &mut clock,
+                || {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(
+            interrupted,
+            "{label}: expected cloud interruption to trigger local replay"
+        );
+
+        // Sentence 2 also continues seamlessly on the local voice.
+        let interrupted2 = voice
+            .speak_sentence(
+                &service,
+                OWNER,
+                "Second sentence.",
+                vault,
+                None,
+                &mut output,
+                &mut clock,
+                || {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(!interrupted2);
+
+        let segments = output.into_segments();
+        assert_eq!(
+            segments.len(),
+            2,
+            "{label}: expected cloud 24 kHz segment followed by local 22.05 kHz segment"
+        );
+        assert_eq!(segments[0].0, CLOUD_TTS_SAMPLE_RATE_HZ);
+        let cloud_tail = i16::from_le_bytes([
+            segments[0].1[segments[0].1.len() - 2],
+            segments[0].1[segments[0].1.len() - 1],
+        ]);
+        assert_eq!(
+            cloud_tail, 0,
+            "{label}: broken cloud stream must fade cleanly to zero before local takeover"
+        );
+        assert_eq!(segments[1].0, 22_050);
+        // Both sentence 1 (replayed from start) and sentence 2 must be spoken by local Piper.
+        let seen: Vec<String> = engine
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(
+            seen,
+            vec!["First sentence.", "Second sentence."],
+            "{label}: local voice must replay broken sentence 1 from its start and then say sentence 2"
+        );
+        let _ = server.join();
+    }
+}
+
+/// Row 3205 step 3: dropping playout mid-buffer (Power press) stops writing immediately without
+/// draining the ~0.2 s kept in hand, and frees the cloud slot for a second question.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_power_stop_mid_buffer_stops_immediately_and_allows_second_question() {
+    use super::answer_voice::{AnswerPcmSink, AnswerVoice, PlayoutClock};
+
+    struct StopAfterFirstSink {
+        writes: Arc<Mutex<Vec<usize>>>,
+        first_written: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl AnswerPcmSink for StopAfterFirstSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.writes.lock().unwrap().push(pcm.len());
+            if let Some(tx) = self.first_written.take() {
+                let _ = tx.send(());
+            }
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-row3205-power-stop");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+    let _server = std::thread::spawn(move || {
+        for incoming in listener.incoming().take(2) {
+            let Ok(mut stream) = incoming else { break };
+            std::thread::spawn(move || {
+                if !read_full_http_request(&mut stream) {
+                    return;
+                }
+                let headers = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(headers).is_err() {
+                    return;
+                }
+                for _ in 0..10 {
+                    let payload = vec![0x42u8; 4_800];
+                    if stream
+                        .write_all(format!("{:x}\r\n", payload.len()).as_bytes())
+                        .is_err()
+                        || stream.write_all(&payload).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                        || stream.flush().is_err()
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            });
+        }
+    });
+
+    let (service, _, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    let mut voice1 = AnswerVoice::default();
+    let mut stream1 = voice1
+        .say(&service, OWNER, "Long first answer.", vault.clone())
+        .await
+        .unwrap();
+    assert!(stream1.buffered_bytes() >= 9_600);
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    let mut sink = StopAfterFirstSink {
+        writes: Arc::clone(&writes),
+        first_written: Some(first_tx),
+    };
+    let mut clock = PlayoutClock::default();
+
+    // Simulate Power press cancelling the speak future as soon as the first frame is written.
+    tokio::select! {
+        biased;
+        _ = first_rx => {}
+        _ = stream1.play_into(&mut sink, &mut clock, || {}, || {}) => {
+            panic!("play_into should have been cancelled mid-buffer");
+        }
+    }
+    drop(stream1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let total_written: usize = writes.lock().unwrap().iter().sum();
+    assert!(
+        total_written <= 11_520,
+        "Power stop must stop immediately without writing the rest of the 1.0 s stream; wrote {total_written} B"
+    );
+
+    // Second question starts cleanly right after cancellation.
+    let mut voice2 = AnswerVoice::default();
+    let started = Instant::now();
+    let stream2 = voice2
+        .say(&service, OWNER, "Second question answer.", vault)
+        .await
+        .unwrap();
+    assert_eq!(stream2.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_prefetch_waits_for_first_sentence_and_expected_rate_matches_service() {
+    use super::answer_voice::AnswerVoice;
+    use super::remote::loopback_tts_endpoint;
+
+    assert_eq!(
+        loopback_tts_endpoint("http://127.0.0.1:18765/v1/audio/speech"),
+        Some("http://127.0.0.1:18765/v1/audio/speech".to_owned())
+    );
+    assert_eq!(
+        loopback_tts_endpoint("https://api.openai.com/v1/audio/speech"),
+        None
+    );
+    assert_eq!(
+        loopback_tts_endpoint("http://127.0.0.1@evil.example/speech"),
+        None
+    );
+
+    let tmp = TestTempDir::new("voice-row3205-prefetch-rate");
+    let (url, _) = fake_cloud_server_multi(2, vec![1, 0, 2, 0]);
+    let (service, _, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    assert_eq!(
+        service.expected_sample_rate_hz(OWNER),
+        Some(CLOUD_TTS_SAMPLE_RATE_HZ)
+    );
+
+    let mut voice = AnswerVoice::default();
+    // Never prefetch before sentence 1 has begun (nothing extra sent to any service).
+    assert!(voice
+        .prefetch_cloud(&service, OWNER, "Second sentence.", vault.clone())
+        .is_none());
+
+    let s1 = voice
+        .say(&service, OWNER, "First sentence.", vault.clone())
+        .await
+        .unwrap();
+    assert_eq!(s1.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
+
+    // Once sentence 1 has begun on cloud, sentence 2 can be prefetched and consumed.
+    let prefetched = voice
+        .prefetch_cloud(&service, OWNER, "Second sentence.", vault.clone())
+        .expect("cloud prefetch allowed after first sentence began");
+    let s2 = voice
+        .say_prefetched(&service, OWNER, "Second sentence.", vault, Some(prefetched))
+        .await
+        .unwrap();
+    assert_eq!(s2.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
+
+    service
+        .set_service(OWNER, VoiceProvider::Local, None)
+        .unwrap();
+    assert_eq!(service.expected_sample_rate_hz(OWNER), Some(22_050));
+}
+
+/// Row 3205 step 3 (STOP 1): local voice must hand the whole sentence straight to the speaker
+/// (just like `main`, filling the ~64 KiB pipe buffer) instead of pacing 20 ms frames to the
+/// very end, so Piper starts synthesizing sentence N+1 while sentence N is still heard.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_local_voice_hands_sentence_whole_without_pacing_delay() {
+    use super::answer_voice::{AnswerPcmSink, AnswerVoice, PlayOutcome, PlayoutClock};
+
+    struct FastSink {
+        bytes: Vec<u8>,
+    }
+    impl AnswerPcmSink for FastSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.bytes.extend_from_slice(pcm);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-row3205-local-whole");
+    let catalog = small_local_catalog();
+    install_mock_local_voice(tmp.path(), &catalog);
+    // 600 ms of 22,050 Hz mono s16le (26_460 B < 64 KiB Linux pipe capacity).
+    let pcm = vec![0x22_u8; 26_460];
+    let engine = Arc::new(ScriptedEngine {
+        seen: Mutex::new(Vec::new()),
+        pcm: pcm.clone(),
+        fail: false,
+        released: AtomicUsize::new(0),
+    });
+    let service = VoiceService::with_parts(
+        tmp.path().to_path_buf(),
+        catalog,
+        engine,
+        CloudVoiceServices::default(),
+    );
+    let vault = setup_vault(tmp.path(), "local-whole");
+    let mut voice = AnswerVoice::default();
+    let mut stream = voice
+        .say(&service, OWNER, "Local sentence one.", vault)
+        .await
+        .unwrap();
+    assert_eq!(stream.sample_rate_hz, 22_050);
+
+    let mut sink = FastSink { bytes: Vec::new() };
+    let mut clock = PlayoutClock::default();
+    let started = Instant::now();
+    let outcome = stream
+        .play_into(&mut sink, &mut clock, || {}, || {})
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(outcome, PlayOutcome::Finished);
+    assert_eq!(sink.bytes, pcm);
+    assert!(
+        elapsed < Duration::from_millis(120),
+        "local sentence must be handed whole to the speaker pipe without 20 ms pacing; took {elapsed:?}"
+    );
+}
+
+/// Row 3205 step 3 (STOP 2): cloud playout must push ~0.2 s lead into the player (not just 40 ms)
+/// so a busy 1-core kernel delayed by 100-200 ms causes zero underrun/hole in the player.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_cloud_playout_pushes_prebuffer_lead_to_player() {
+    use super::answer_voice::{AnswerPcmSink, AnswerVoice, PlayOutcome, PlayoutClock};
+
+    struct StallInjectingSink {
+        writes: Vec<(Instant, usize)>,
+        stalled: bool,
+        stall_after_bytes: usize,
+        stall_duration: Duration,
+        total_bytes: usize,
+    }
+    impl AnswerPcmSink for StallInjectingSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            let now = Instant::now();
+            self.writes.push((now, pcm.len()));
+            self.total_bytes += pcm.len();
+            let do_stall = !self.stalled && self.total_bytes >= self.stall_after_bytes;
+            if do_stall {
+                self.stalled = true;
+            }
+            let wait = if do_stall {
+                self.stall_duration
+            } else {
+                Duration::ZERO
+            };
+            Box::pin(async move {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-row3205-player-lead");
+    // 900 ms of 24 kHz mono s16le (43_200 B), sent quickly so the buffer fills to full lead.
+    let pcm = sine_pcm_24khz(21_600, 14_000.0);
+    let (url, _) = fake_cloud_server_multi(1, pcm.clone());
+    let (service, _, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    let mut voice = AnswerVoice::default();
+    let mut stream = voice
+        .say(&service, OWNER, "Testing player-side cushion.", vault)
+        .await
+        .unwrap();
+
+    // Inject a 200 ms kernel stall right after steady-state lead is established.
+    let mut sink = StallInjectingSink {
+        writes: Vec::new(),
+        stalled: false,
+        stall_after_bytes: 12_000,
+        stall_duration: Duration::from_millis(200),
+        total_bytes: 0,
+    };
+    let mut clock = PlayoutClock::default();
+    let outcome = stream
+        .play_into(&mut sink, &mut clock, || {}, || {})
+        .await
+        .unwrap();
+    assert_eq!(outcome, PlayOutcome::Finished);
+    assert!(
+        sink.stalled,
+        "test must actually exercise the 200 ms kernel stall"
+    );
+
+    // Initial write must push ~0.2 s (>= 9_120 B = 190 ms) into the player, not 40 ms (1_920 B).
+    let first_write_bytes = sink.writes[0].1;
+    assert!(
+        first_write_bytes >= 9_120,
+        "expected >= 9_120 B (~190 ms) pushed to player on start, got {first_write_bytes} B"
+    );
+
+    // Simulate a 24 kHz (48_000 B/s) player draining continuously from writes[0].0:
+    // every subsequent write must arrive BEFORE previously handed audio finishes playing.
+    let t0 = sink.writes[0].0;
+    let mut handed_bytes = sink.writes[0].1;
+    for &(ts, len) in &sink.writes[1..] {
+        let elapsed_ms = ts.saturating_duration_since(t0).as_secs_f64() * 1_000.0;
+        let played_ms = (handed_bytes as f64 / 48_000.0) * 1_000.0;
+        assert!(
+            played_ms + 5.0 >= elapsed_ms,
+            "player ran dry during 200 ms kernel stall: handed {played_ms:.1} ms before t={elapsed_ms:.1} ms"
+        );
+        handed_bytes += len;
+    }
+    assert_eq!(handed_bytes, pcm.len());
+}
+
+/// Row 3205 step 3 (STOP 3): on a slow cloud line (< 48 KB/s), after the FIRST stall inside a
+/// sentence, playout must collect the ENTIRE rest of that sentence and resume cleanly once,
+/// without chopping into repeated 0.2 s stalls and without switching to local voice for slowness.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_slow_cloud_line_stalls_once_then_collects_rest_without_switching_to_local() {
+    use super::answer_voice::{AnswerAudioOutput, AnswerPcmSink, AnswerVoice, PlayoutClock};
+
+    struct TimedRateSink {
+        rate: u32,
+        writes: Vec<(Instant, Vec<u8>)>,
+    }
+    impl AnswerPcmSink for TimedRateSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.writes.push((Instant::now(), pcm.to_vec()));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct TimedOutput {
+        active: Option<TimedRateSink>,
+    }
+    impl AnswerAudioOutput for TimedOutput {
+        type Sink = TimedRateSink;
+
+        fn sink_for_rate<'a>(
+            &'a mut self,
+            rate: u32,
+        ) -> super::answer_voice::AnswerSinkFuture<'a, Self::Sink> {
+            Box::pin(async move {
+                let changed = self.active.as_ref().is_none_or(|sink| sink.rate != rate);
+                if changed {
+                    self.active = Some(TimedRateSink {
+                        rate,
+                        writes: Vec::new(),
+                    });
+                }
+                Ok((self.active.as_mut().unwrap(), changed))
+            })
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-row3205-slow-line");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+    let sample = 10_000_i16.to_le_bytes();
+    let initial_bytes = 9_600usize; // 200 ms
+    let slow_chunks = 16usize;
+    let slow_chunk_bytes = 2_400usize; // 50 ms audio every 110 ms => ~21.8 KB/s (< 48 KB/s)
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        if !read_full_http_request(&mut stream) {
+            return;
+        }
+        let headers = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        if stream.write_all(headers).is_err() {
+            return;
+        }
+        let first: Vec<u8> = (0..(initial_bytes / 2)).flat_map(|_| sample).collect();
+        let _ = stream.write_all(format!("{:x}\r\n", first.len()).as_bytes());
+        let _ = stream.write_all(&first);
+        let _ = stream.write_all(b"\r\n");
+        let _ = stream.flush();
+        // Force a clear first stall (> 250 ms), then trickle the rest at ~21.8 KB/s.
+        std::thread::sleep(Duration::from_millis(300));
+        let chunk: Vec<u8> = (0..(slow_chunk_bytes / 2)).flat_map(|_| sample).collect();
+        for idx in 0..slow_chunks {
+            let hdr = format!("{:x}\r\n", chunk.len());
+            if stream.write_all(hdr.as_bytes()).is_err()
+                || stream.write_all(&chunk).is_err()
+                || stream.write_all(b"\r\n").is_err()
+                || stream.flush().is_err()
+            {
+                return;
+            }
+            if idx + 1 < slow_chunks {
+                std::thread::sleep(Duration::from_millis(110));
+            }
+        }
+        let _ = stream.write_all(b"0\r\n\r\n");
+        let _ = stream.flush();
+    });
+
+    let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    let mut voice = AnswerVoice::default();
+    let mut output = TimedOutput { active: None };
+    let mut clock = PlayoutClock::default();
+
+    let interrupted = voice
+        .speak_sentence(
+            &service,
+            OWNER,
+            "Slow cloud sentence should wait once and finish cleanly.",
+            vault,
+            None,
+            &mut output,
+            &mut clock,
+            || {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(
+        !interrupted,
+        "slow line that keeps sending bytes must not switch to local voice"
+    );
+    assert!(
+        engine.seen.lock().unwrap().is_empty(),
+        "local voice must not speak when slow cloud finishes the sentence"
+    );
+
+    let sink = output.active.expect("cloud sink active");
+    assert_eq!(sink.rate, CLOUD_TTS_SAMPLE_RATE_HZ);
+    // Count how many times the player actually ran dry (underrun > 50 ms).
+    let mut underruns = 0usize;
+    let mut played_until =
+        sink.writes[0].0 + Duration::from_secs_f64(sink.writes[0].1.len() as f64 / 48_000.0);
+    for (ts, bytes) in &sink.writes[1..] {
+        if *ts > played_until + Duration::from_millis(50) {
+            underruns += 1;
+            played_until = *ts + Duration::from_secs_f64(bytes.len() as f64 / 48_000.0);
+        } else {
+            played_until += Duration::from_secs_f64(bytes.len() as f64 / 48_000.0);
+        }
+    }
+    assert_eq!(
+        underruns, 1,
+        "slow cloud sentence must stall at most once and then collect the whole rest to EOF; saw {underruns} underruns"
+    );
+    let _ = server.join();
+}
+
+/// Row 3205 step 3 (Small 1 & Small 2):
+/// 1) A break already known before the first write (e.g. a prefetched stream that broke while
+///    sentence 1 played) switches directly to local without writing any cloud audio first.
+/// 2) `own_voice_told` is cleared only when a cloud sentence finishes (`PlayOutcome::Finished`),
+///    so a line that always breaks mid-sentence does not repeat the same notice on every answer.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_known_break_before_first_write_and_notice_dedup_on_repeat_breaks() {
+    use super::answer_voice::{AnswerAudioOutput, AnswerPcmSink, AnswerVoice, PlayoutClock};
+
+    struct SegSink {
+        rate: u32,
+        bytes: Vec<u8>,
+    }
+    impl AnswerPcmSink for SegSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.bytes.extend_from_slice(pcm);
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct SegOutput {
+        active: Option<SegSink>,
+        finished: Vec<(u32, Vec<u8>)>,
+    }
+    impl SegOutput {
+        fn new() -> Self {
+            Self {
+                active: None,
+                finished: Vec::new(),
+            }
+        }
+        fn into_segments(mut self) -> Vec<(u32, Vec<u8>)> {
+            if let Some(s) = self.active.take() {
+                self.finished.push((s.rate, s.bytes));
+            }
+            self.finished
+        }
+    }
+    impl AnswerAudioOutput for SegOutput {
+        type Sink = SegSink;
+        fn sink_for_rate<'a>(
+            &'a mut self,
+            rate: u32,
+        ) -> super::answer_voice::AnswerSinkFuture<'a, Self::Sink> {
+            Box::pin(async move {
+                let changed = self.active.as_ref().is_none_or(|s| s.rate != rate);
+                if changed {
+                    if let Some(prev) = self.active.take() {
+                        self.finished.push((prev.rate, prev.bytes));
+                    }
+                    self.active = Some(SegSink {
+                        rate,
+                        bytes: Vec::new(),
+                    });
+                }
+                Ok((self.active.as_mut().unwrap(), changed))
+            })
+        }
+    }
+
+    // Server serves 4 requests:
+    // req 0: complete 200 ms sentence (so answer 1 begins and can prefetch req 1)
+    // req 1: sends 200 ms then drops TCP immediately (prefetched break known before first write)
+    // req 2: sends 300 ms across 2 chunks then drops TCP (answer 2 breaks mid-sentence too)
+    // req 3: complete 200 ms sentence (answer 3 succeeds -> clears `own_voice_told`)
+    // req 4: sends 300 ms then drops TCP (answer 4 breaks -> notice emitted again)
+    let tmp = TestTempDir::new("voice-row3205-small12");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let pcm_200 = vec![0x33_u8; 9_600];
+        let pcm_100 = vec![0x33_u8; 4_800];
+        for idx in 0..5usize {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            if !read_full_http_request(&mut stream) {
+                return;
+            }
+            let headers = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(headers);
+            let _ = stream.write_all(format!("{:x}\r\n", pcm_200.len()).as_bytes());
+            let _ = stream.write_all(&pcm_200);
+            let _ = stream.write_all(b"\r\n");
+            let _ = stream.flush();
+            match idx {
+                0 | 3 => {
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                    let _ = stream.flush();
+                }
+                1 => {
+                    // Drop immediately after 200 ms without terminating chunk.
+                }
+                _ => {
+                    std::thread::sleep(Duration::from_millis(40));
+                    let _ = stream.write_all(format!("{:x}\r\n", pcm_100.len()).as_bytes());
+                    let _ = stream.write_all(&pcm_100);
+                    let _ = stream.write_all(b"\r\n");
+                    let _ = stream.flush();
+                    // Drop without `0\r\n\r\n`.
+                }
+            }
+        }
+    });
+
+    let (service, _, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+
+    // Answer 1: sentence 1 succeeds, sentence 2 is prefetched and breaks BEFORE play_into starts.
+    let mut voice1 = AnswerVoice::default();
+    let mut out1 = SegOutput::new();
+    let mut clock1 = PlayoutClock::default();
+    assert!(!voice1
+        .speak_sentence(
+            &service,
+            OWNER,
+            "Sentence one ok.",
+            vault.clone(),
+            None,
+            &mut out1,
+            &mut clock1,
+            || {},
+            |_| {},
+        )
+        .await
+        .unwrap());
+    let prefetched = voice1
+        .prefetch_cloud(&service, OWNER, "Sentence two prebroken.", vault.clone())
+        .expect("prefetch allowed after sentence 1");
+    // Give the server time to send 200 ms and drop TCP before speak_sentence runs.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut out1_s2 = SegOutput::new();
+    let mut clock1_s2 = PlayoutClock::default();
+    assert!(voice1
+        .speak_sentence(
+            &service,
+            OWNER,
+            "Sentence two prebroken.",
+            vault.clone(),
+            Some(prefetched),
+            &mut out1_s2,
+            &mut clock1_s2,
+            || {},
+            |_| {},
+        )
+        .await
+        .unwrap());
+    let segs_s2 = out1_s2.into_segments();
+    assert!(
+        segs_s2
+            .iter()
+            .all(|(rate, bytes)| *rate != CLOUD_TTS_SAMPLE_RATE_HZ || bytes.is_empty()),
+        "break already known before first write must write 0 bytes of cloud audio, got {segs_s2:?}"
+    );
+    assert!(
+        voice1.notice(&service).is_some(),
+        "first failure must emit notice"
+    );
+
+    // Answer 2: cloud starts then breaks mid-sentence again -> notice MUST NOT repeat!
+    let mut voice2 = AnswerVoice::default();
+    let mut out2 = SegOutput::new();
+    let mut clock2 = PlayoutClock::default();
+    assert!(voice2
+        .speak_sentence(
+            &service,
+            OWNER,
+            "Answer two breaks.",
+            vault.clone(),
+            None,
+            &mut out2,
+            &mut clock2,
+            || {},
+            |_| {},
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        voice2.notice(&service),
+        None,
+        "repeated mid-sentence cloud break must not repeat the same notice"
+    );
+
+    // Answer 3: cloud succeeds cleanly -> clears `own_voice_told`.
+    let mut voice3 = AnswerVoice::default();
+    let mut out3 = SegOutput::new();
+    let mut clock3 = PlayoutClock::default();
+    assert!(!voice3
+        .speak_sentence(
+            &service,
+            OWNER,
+            "Answer three ok.",
+            vault.clone(),
+            None,
+            &mut out3,
+            &mut clock3,
+            || {},
+            |_| {},
+        )
+        .await
+        .unwrap());
+    assert_eq!(voice3.notice(&service), None);
+
+    // Answer 4: cloud breaks again after a clean success -> notice is shown again once.
+    let mut voice4 = AnswerVoice::default();
+    let mut out4 = SegOutput::new();
+    let mut clock4 = PlayoutClock::default();
+    assert!(voice4
+        .speak_sentence(
+            &service,
+            OWNER,
+            "Answer four breaks.",
+            vault,
+            None,
+            &mut out4,
+            &mut clock4,
+            || {},
+            |_| {},
+        )
+        .await
+        .unwrap());
+    assert!(
+        voice4.notice(&service).is_some(),
+        "after a completed cloud sentence, a later failure must emit notice again"
+    );
+    let _ = server.join();
+}
+
+/// Row 3205 step 3: a trickling cloud stream that keeps sending tiny chunks past
+/// `LATER_SOUND` (8 s) in total during `collect_rest_of_sentence` must NOT wait up to 60 s; the
+/// single 8 s cap fires at ~8 s and hands off to the local voice without losing the sentence.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_3205_trickling_cloud_stream_past_8s_total_switches_to_local_at_8s() {
+    use super::answer_voice::{AnswerAudioOutput, AnswerPcmSink, AnswerVoice, PlayoutClock};
+
+    struct SimpleSink {
+        rate: u32,
+        bytes: Vec<u8>,
+    }
+    impl AnswerPcmSink for SimpleSink {
+        fn write_pcm<'a>(
+            &'a mut self,
+            pcm: &'a [u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>
+        {
+            self.bytes.extend_from_slice(pcm);
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct SimpleOutput {
+        active: Option<SimpleSink>,
+        finished: Vec<(u32, Vec<u8>)>,
+    }
+    impl AnswerAudioOutput for SimpleOutput {
+        type Sink = SimpleSink;
+        fn sink_for_rate<'a>(
+            &'a mut self,
+            rate: u32,
+        ) -> super::answer_voice::AnswerSinkFuture<'a, Self::Sink> {
+            Box::pin(async move {
+                let changed = self.active.as_ref().is_none_or(|s| s.rate != rate);
+                if changed {
+                    if let Some(prev) = self.active.take() {
+                        self.finished.push((prev.rate, prev.bytes));
+                    }
+                    self.active = Some(SimpleSink {
+                        rate,
+                        bytes: Vec::new(),
+                    });
+                }
+                Ok((self.active.as_mut().unwrap(), changed))
+            })
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-row3205-trickle-8s");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/audio/speech", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        if !read_full_http_request(&mut stream) {
+            return;
+        }
+        let headers = b"HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        if stream.write_all(headers).is_err() {
+            return;
+        }
+        // Send 200 ms immediately so playout begins, pause 300 ms to enter collect_rest_of_sentence,
+        // then trickle 480 B every 250 ms for 11 s (> 8 s total cap, never idle > 250 ms).
+        let first = vec![0x22_u8; 9_600];
+        let _ = stream.write_all(format!("{:x}\r\n", first.len()).as_bytes());
+        let _ = stream.write_all(&first);
+        let _ = stream.write_all(b"\r\n");
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(300));
+        let trickle = vec![0x22_u8; 480];
+        for _ in 0..44usize {
+            let hdr = format!("{:x}\r\n", trickle.len());
+            if stream.write_all(hdr.as_bytes()).is_err()
+                || stream.write_all(&trickle).is_err()
+                || stream.write_all(b"\r\n").is_err()
+                || stream.flush().is_err()
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let _ = stream.write_all(b"0\r\n\r\n");
+        let _ = stream.flush();
+    });
+
+    let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    let mut voice = AnswerVoice::default();
+    let mut output = SimpleOutput {
+        active: None,
+        finished: Vec::new(),
+    };
+    let mut clock = PlayoutClock::default();
+
+    let started = Instant::now();
+    let interrupted = voice
+        .speak_sentence(
+            &service,
+            OWNER,
+            "Trickling sentence past eight seconds.",
+            vault,
+            None,
+            &mut output,
+            &mut clock,
+            || {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        interrupted,
+        "trickling cloud stream past 8 s total must hand off to local voice; elapsed={elapsed:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(7_800) && elapsed < Duration::from_millis(9_800),
+        "single 8 s cap must fire around 8 s (not 11+ s); elapsed={elapsed:?}"
+    );
+    let seen: Vec<String> = engine
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, text)| text.clone())
+        .collect();
+    assert_eq!(seen, vec!["Trickling sentence past eight seconds."]);
+    let _ = server.join();
 }

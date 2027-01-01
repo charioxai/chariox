@@ -222,9 +222,10 @@ impl KernelRuntimeState {
             link: handle.link.clone(),
             root: Some(root.clone()),
         };
+        let prestarted_speaker = self.prestart_talk_speaker(owner);
         let (outcome, _) = tokio::join!(
             phone.read_started(&mut session, root, handle.requires_phone_pin, say),
-            self.say_sentences(owner, rx, Instant::now())
+            self.say_sentences_with_speaker(owner, rx, Instant::now(), prestarted_speaker)
         );
         match outcome {
             Ok(answer) => phone.show(LockTalkState::Answered, &answer),

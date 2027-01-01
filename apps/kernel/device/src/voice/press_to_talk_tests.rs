@@ -895,7 +895,9 @@ async fn the_answer_is_said_piece_by_piece_and_the_player_is_waited_for() {
     .unwrap();
     std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut speaker = Speaker::start(&player, temp.path(), 22_050).unwrap();
+    assert!(!speaker.has_spoken());
     speaker.say(&[1, 2]).await.unwrap();
+    assert!(speaker.has_spoken());
     speaker.say(&[3, 4]).await.unwrap();
     assert!(!heard.exists(), "it still waits for more");
     speaker.finish().await;
@@ -905,6 +907,46 @@ async fn the_answer_is_said_piece_by_piece_and_the_player_is_waited_for() {
         args.contains("--raw --rate 22050 --channels 1 --format s16"),
         "{args}"
     );
+}
+
+#[tokio::test]
+async fn row_3205_prestarted_speaker_stops_immediately_when_dropped_unused_or_mid_playout() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = crate::test_support::TestTempDir::new("press-to-talk-prestarted-drop");
+    let (player, pid_file) = (temp.path().join("pw-play"), temp.path().join("pid"));
+    std::fs::write(
+        &player,
+        format!(
+            "#!/bin/sh\necho $$ > '{0}.tmp'; mv '{0}.tmp' '{0}'\nexec sleep 600\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Pre-started speaker dropped unused (e.g. cancelled listen or fallback rate switch) ends at once.
+    let speaker = Speaker::start(&player, temp.path(), 24_000).unwrap();
+    assert!(!speaker.has_spoken());
+    while !pid_file.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let dropped_at = std::time::Instant::now();
+    drop(speaker);
+    let runs = |p: &str| {
+        std::fs::read_to_string(format!("/proc/{p}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    while runs(&pid) && dropped_at.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !runs(&pid),
+        "pre-started speaker must exit immediately on drop"
+    );
+    assert!(dropped_at.elapsed() < Duration::from_millis(500));
 }
 
 /// A player that takes no sound, or takes it and never ends.
