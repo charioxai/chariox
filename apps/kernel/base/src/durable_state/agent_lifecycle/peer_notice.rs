@@ -55,14 +55,27 @@ pub(super) fn facts(
             |row| row.get(0),
         )
         .map_err(sql)?;
-    let mut requesters = BTreeMap::new();
-    for brief in finish_notice::briefs(tx, room, agent, &task.task_id, kernel)? {
-        if let Some(sender) = brief.payload["sender_agent_id"].as_str() {
-            let mode = serde_json::from_value(brief.payload["notify"].clone()).unwrap_or_default();
-            requesters.entry(sender.to_owned()).or_insert(mode);
+    let mut requesters = BTreeMap::<String, Notify>::new();
+    let mut notify = task.notify;
+    let spawn = format!("spawn-prompt-{agent}");
+    let mut started_by_creator = task.task_id == spawn;
+    let earlier = if intermediate {
+        Vec::new()
+    } else {
+        wait_takeovers::tasks_ended_in(tx, &task)?
+    };
+    for id in std::iter::once(&task.task_id).chain(&earlier) {
+        if id != &task.task_id {
+            let prior = load(tx, id)?;
+            started_by_creator |= *id == spawn;
+            if let Some(choice) = prior.notify.or_else(|| (*id == spawn).then_some(Notify::Results)) {
+                notify = Some(notify.map_or(choice, |mode| mode.combine(choice)));
+            }
+        }
+        for ((_, sender), choice) in finish_notice::requesters(tx,room,agent,id,kernel)? {
+            requesters.entry(sender).and_modify(|mode| *mode = mode.combine(choice)).or_insert(choice);
         }
     }
-    let started_by_creator = task.task_id == format!("spawn-prompt-{agent}");
     let continuing = intermediate
         || task
             .obligations
@@ -74,7 +87,7 @@ pub(super) fn facts(
         replaced,
         started_by_creator,
         requesters,
-        notify: task.notify,
+        notify,
     }))
 }
 

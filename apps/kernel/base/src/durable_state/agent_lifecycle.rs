@@ -273,6 +273,8 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     outside::initialize(db)?;
     created_peers::initialize(db)?;
     peer_follows::initialize(db)?;
+    peer_follows::add_column(db, "agent_inbox", "steered_task", "TEXT")?;
+    db.execute_batch("CREATE INDEX IF NOT EXISTS agent_inbox_steered_task ON agent_inbox(steered_task) WHERE steered_task IS NOT NULL").map_err(sql)?;
     peer_follows::add_column(db, "agent_inbox_shown", "read_task", "TEXT")?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS agent_inbox_read_task ON agent_inbox_shown(read_task) WHERE read_task IS NOT NULL").map_err(sql)?;
     deadlines::initialize(db)?;

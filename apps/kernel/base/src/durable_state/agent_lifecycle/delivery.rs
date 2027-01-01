@@ -1510,8 +1510,20 @@ fn admit(
     e.attempted_at_ms = Some(now);
     save_event(tx, e)?;
     super::wakes::record_delivery(tx, e)?;
-    // A wake retains the original task and its progress clock.
     let tasks = live_tasks(tx, &room, &agent)?;
+    // A later wake replaces prompt_id. Remember the receiver while this
+    // turn is still current, without marking an unread steer as shown.
+    if e.kind == "message" {
+        if let Some(target) = target {
+            let task = tasks.iter().find(|t| t.prompt_id == target)
+                .or_else(|| tasks.iter().find(|t| t.pending_prompt_id.as_deref() == Some(target)));
+            tx.execute(
+                "UPDATE agent_inbox SET steered_task=?1 WHERE sequence=?2",
+                params![task.map(|t| &t.task_id), sql_integer(e.sequence)?],
+            ).map_err(sql)?;
+        }
+    }
+    // A wake retains the original task and its progress clock.
     let Some(mut t) = woken_task(&tasks, e).cloned() else {
         return Ok(());
     };

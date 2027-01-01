@@ -117,6 +117,15 @@ impl DurableKernelStateStore {
         task: &AgentTaskExecution,
     ) -> Result<Vec<String>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.tasks_ended_in")?;
+        tasks_ended_in(&db, task)
+    }
+}
+
+/// Peer publication needs the same set inside its existing transaction.
+pub(super) fn tasks_ended_in(
+    db: &Connection,
+    task: &AgentTaskExecution,
+) -> Result<Vec<String>, DaemonError> {
         // The inbox is read through its indexes on the turn: both expressions repeat theirs.
         let mut query = db
             .prepare_cached(
@@ -156,5 +165,4 @@ impl DurableKernelStateStore {
             )
             .map_err(sql)?;
         rows.collect::<Result<_, _>>().map_err(sql)
-    }
 }

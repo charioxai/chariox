@@ -15,7 +15,7 @@ import { useFastTouchTap } from "./use-fast-touch-tap.js"
 export type LeaderNotice = { readonly agent: AgentRef; readonly leader: string; readonly mode: "results" | "every_turn" }
 
 const noticeChoices = [
-  { value: "", label: "Not" },
+  { value: "", label: "Never" },
   { value: "results", label: "When there is a result" },
   { value: "every_turn", label: "After every turn" },
 ] as const

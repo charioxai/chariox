@@ -114,7 +114,7 @@ fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonErro
 
 /// A turn may have begun with a batch, received a steer, or read a
 /// pending brief from its inbox. Keep the sender of every such brief.
-pub(super) fn briefs(
+fn briefs(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
@@ -129,6 +129,8 @@ pub(super) fn briefs(
              AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END IN (SELECT id FROM prompts)
            UNION SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
              AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.target_prompt_id') END IN (SELECT id FROM prompts)
+           UNION SELECT sequence FROM agent_inbox WHERE steered_task=?3
+             AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.target_prompt_id') END IS NOT NULL
            UNION SELECT sequence FROM agent_inbox_shown WHERE read_task=?3)
          AND json_valid(payload) AND json_extract(payload,'$.kind')='message'
          AND json_extract(payload,'$.payload.sender_kernel_id') IS ?4
@@ -143,35 +145,85 @@ pub(super) fn briefs(
     rows.map(|row| decode(&row.map_err(sql)?)).collect()
 }
 
-/// The first prompt identifies the task even after a later wake has
-/// continued it. A message merely delivered to a different task is unrelated.
+impl Notify {
+    // One result may complete several tasks. It must reach every caller who
+    // asked to hear about any one of them.
+    pub(super) fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::EveryTurn, _) | (_, Self::EveryTurn) => Self::EveryTurn,
+            (Self::Results, _) | (_, Self::Results) => Self::Results,
+            _ => Self::InboxOnly,
+        }
+    }
+}
+
+/// Within one task the last explicit choice of each sender wins.
+pub(super) fn requesters(
+    tx: &Transaction<'_>,
+    room: &str,
+    agent: &str,
+    task: &str,
+    kernel: Option<&str>,
+) -> Result<std::collections::BTreeMap<(String,String), Notify>, DaemonError> {
+    let mut modes = std::collections::BTreeMap::new();
+    for brief in briefs(tx, room, agent, task, kernel)? {
+        let sender = if kernel.is_some() {
+            let Some(id) = brief.payload["sender_agent_id"].as_str() else {continue};
+            id
+        } else {
+            &brief.source_id
+        };
+        let from = brief.payload["sender_room_id"].as_str().unwrap_or(room);
+        let mode = modes.entry((from.to_owned(),sender.to_owned())).or_default();
+        if let Some(choice) = brief.payload.get("notify").filter(|v| v.is_string()) {
+            *mode = serde_json::from_value(choice.clone()).unwrap_or_default();
+        }
+    }
+    Ok(modes)
+}
+
 pub(super) fn assignment(
     tx: &Transaction<'_>,
     e: &InboxEvent,
 ) -> Result<Option<Notify>, DaemonError> {
     let p = &e.payload;
-    let mode = |v: &Value| serde_json::from_value::<Notify>(v.clone()).unwrap_or_default();
     if p["unrelated_turn"] == true {
         return Ok(None);
     }
+    let choice = p.get("notify").filter(|v| v.is_string())
+        .map(|v| serde_json::from_value::<Notify>(v.clone()).unwrap_or_default());
     if e.kind == "peer_event" {
-        return Ok(Some(mode(&p["notify"])));
+        return Ok(Some(choice.unwrap_or_default()));
     }
     let Some(task) = p["child_task_id"].as_str() else {
         return Ok(None);
     };
-    // Spawn dispatches its first prompt directly, without a message row.
-    // A person's prompt is followed for this task only when they asked.
-    if p["notify"].is_string() || task == format!("spawn-prompt-{}", e.source_id) {
-        return Ok(Some(mode(&p["notify"])));
-    }
-    let room = p["child_room_id"].as_str().unwrap_or(&e.room_id);
-    for brief in briefs(tx, room, &e.source_id, task, None)? {
-        if brief.source_id == e.agent_id
-            && brief.payload["sender_room_id"].as_str().unwrap_or(room) == e.room_id
-        {
-            return Ok(Some(mode(&brief.payload["notify"])));
+    let mut mode = task_assignment(tx,e,task,choice)?;
+    if let Some(earlier) = p["ends_earlier_tasks"].as_array() {
+        for id in earlier.iter().filter_map(Value::as_str) {
+            let prior = load(tx, id)?;
+            if let Some(other) = task_assignment(tx,e,id,prior.notify)? {
+                mode = Some(mode.map_or(other, |m| m.combine(other)));
+            }
         }
+    }
+    Ok(mode)
+}
+
+fn task_assignment(
+    tx: &Transaction<'_>,
+    e: &InboxEvent,
+    task: &str,
+    choice: Option<Notify>,
+) -> Result<Option<Notify>, DaemonError> {
+    let room = e.payload["child_room_id"].as_str().unwrap_or(&e.room_id);
+    let modes = requesters(tx, room, &e.source_id, task, None)?;
+    if let Some(mode) = modes.get(&(e.room_id.clone(),e.agent_id.clone())) {
+        return Ok(Some(*mode));
+    }
+    // Spawn dispatches its first prompt directly, without a message row.
+    if choice.is_some() || task == format!("spawn-prompt-{}", e.source_id) {
+        return Ok(Some(choice.unwrap_or_default()));
     }
     // A delegate may have started directly at spawn without an inbox message.
     let bound:bool=tx.query_row(
