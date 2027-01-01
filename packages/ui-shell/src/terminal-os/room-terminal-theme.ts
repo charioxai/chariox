@@ -81,37 +81,36 @@ export type UnderscoreLineMetrics = {
 }
 
 /**
- * Returns a tightened CSS `line-height` (in CSS px) when the active monospace font's underscore glyph
+ * Returns the xterm.js `lineHeight` multiplier needed when the active monospace font's underscore glyph
  * extends past xterm.js's `overflow: hidden` row box (for example Linux DejaVu / Bitstream Vera Sans Mono
- * at 14px, where `actualBoundingBoxDescent` exceeds `fontBoundingBoxDescent`). Returns `null` when the
- * underscore already fits cleanly so unaffected fonts and sizes keep xterm.js's inline `line-height`.
+ * at 14px @ 1x, where `actualBoundingBoxDescent` is 4px vs `fontBoundingBoxDescent` 3px). Growing the
+ * cell height by the exact physical-pixel overshoot keeps underscores visible on normal, reversed, and
+ * last rows without shifting accented capitals (`Á É Í Ó Ú Ñ Ü Å`) up into the top clip edge. Returns `1`
+ * whenever the underscore already fits cleanly so unaffected fonts, sizes, and zooms stay untouched.
  */
-export function terminalRowLineHeight(
-  cellHeight: number,
+export function terminalLineHeight(
+  baseCellHeight: number,
   scale: number,
   metricsAtPhysicalSize: UnderscoreLineMetrics,
-): number | null {
-  if (!(cellHeight > 0) || !(scale > 0)) return null
+): number {
+  if (!(baseCellHeight > 0) || !(scale > 0)) return 1
   const { fontBoundingBoxAscent, fontBoundingBoxDescent, actualBoundingBoxDescent } = metricsAtPhysicalSize
   if (
     !Number.isFinite(fontBoundingBoxAscent) ||
     !Number.isFinite(fontBoundingBoxDescent) ||
     !Number.isFinite(actualBoundingBoxDescent)
-  ) return null
+  ) return 1
   const fAsc = fontBoundingBoxAscent / scale
   const fDesc = fontBoundingBoxDescent / scale
   const uDesc = actualBoundingBoxDescent / scale
-  // CSS inline layout centers the font box (fAsc + fDesc) inside line-height === cellHeight.
-  const underscoreBottom = (cellHeight + fAsc - fDesc) / 2 + uDesc
-  const overshootDev = (underscoreBottom - cellHeight) * scale
-  // When xterm rounds css.canvas.height up (deviceCell slightly above an integer), later rows drift down by
-  // that positive remainder while their clip box snaps to the integer pixel, clipping a flush underscore.
-  const deviceCell = cellHeight * scale
-  const positiveDrift = deviceCell - Math.round(deviceCell)
-  const flushClipped = positiveDrift > 0.01 && underscoreBottom * scale >= Math.floor(deviceCell) - 0.05
-  if (overshootDev < 0.25 && !flushClipped) return null
-  // Lowering line-height by 2 * shift moves the CSS baseline up by shift without altering row height or grid cols/rows.
-  const rawShift = overshootDev >= 0.25 ? Math.ceil(overshootDev) / scale : 0.5 / scale
-  const shift = Math.min(rawShift, 2)
-  return Math.max(1, cellHeight - 2 * shift)
+  // CSS inline layout centers the font box (fAsc + fDesc) inside line-height === baseCellHeight.
+  const underscoreBottom = (baseCellHeight + fAsc - fDesc) / 2 + uDesc
+  const overshootDev = (underscoreBottom - baseCellHeight) * scale
+  if (overshootDev < 0.25) return 1
+  const deviceCharHeight = Math.round(baseCellHeight * scale)
+  if (!(deviceCharHeight > 0)) return 1
+  // xterm's DomRenderer computes device.cell.height = Math.floor(device.char.height * lineHeight).
+  // Adding ceil(overshootDev) device pixels (+ 0.01 floor guard) fits the underscore cleanly.
+  const extraDev = Math.min(Math.ceil(overshootDev), 4)
+  return (deviceCharHeight + extraDev + 0.01) / deviceCharHeight
 }
