@@ -9,6 +9,10 @@ import { build } from "esbuild"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
+import { fileViewerStyles } from "@chariox/ui-shell/terminal-os/programs/files/file-viewer-styles"
+import { phoneServiceStyles } from "@chariox/ui-shell/terminal-os/phone-service-styles"
+import { workflowStyles } from "@chariox/ui-shell/terminal-os/workflows/workflow-styles"
+import { contactsProgramStyles } from "@chariox/ui-shell/terminal-os/programs/contacts/contacts-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -55,4 +59,55 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   const [before, after] = await opened.heights(waiting + known, ".files-path")
   assert.ok(before > 20)
   assert.equal(before, after)
+})
+
+test("phone controls in Settings, Files viewer, Workflows picker, and Contacts menu meet 44px touch targets", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  await opened.page.setViewportSize({ width: 390, height: 844 })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${phoneServiceStyles}${fileViewerStyles}${workflowStyles}${contactsProgramStyles}</style>
+    <div class="terminal-os"><div class="shell">
+      <div class="settings-shell">
+        <div class="software-update-actions">
+          <button type="button" class="window-action" data-test="update-menu" aria-label="More actions for Claude">⋮</button>
+        </div>
+      </div>
+      <div data-files-viewer="true">
+        <div class="files-viewer-tabs" role="tablist">
+          <button type="button" role="tab" class="window-tab active" data-test="files-rendered">Rendered</button>
+          <button type="button" role="tab" class="window-tab" data-test="files-source">Source</button>
+        </div>
+        <div class="files-vcard-bar">
+          <span>Contact card</span>
+          <button type="button" class="button-inverted" data-test="files-vcard">Import</button>
+        </div>
+        <div class="files-viewer-status">
+          <button type="button" class="button-ghost button-compact" data-files-goto-line data-test="files-goto">Go to line 1</button>
+          <button type="button" class="window-action" data-files-goto-end data-test="files-end" aria-label="Go to end">↓</button>
+        </div>
+      </div>
+      <div class="new-workflow-surface" style="position:static">
+        <button type="button" class="prompt-setting prompt-setting-machine" data-new-workflow-room data-test="wf-room">Room</button>
+      </div>
+      <div class="contacts-menu-popover" style="position:static">
+        <button type="button" class="contacts-menu-item" data-test="contacts-import">Import…</button>
+      </div>
+    </div></div>`)
+  const rects = await opened.page.evaluate(() => {
+    const out = { overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth }
+    for (const el of document.querySelectorAll("[data-test]")) {
+      const r = el.getBoundingClientRect()
+      out[el.getAttribute("data-test")] = { w: Math.round(r.width), h: Math.round(r.height) }
+    }
+    return out
+  })
+  assert.equal(rects.overflowX, 0, `no horizontal overflow: ${JSON.stringify(rects)}`)
+  assert.ok(rects["update-menu"].w >= 44 && rects["update-menu"].h >= 44, `Settings update menu >=44x44: ${JSON.stringify(rects["update-menu"])}`)
+  assert.ok(rects["files-rendered"].h >= 44, `Files Rendered tab >=44px tall: ${JSON.stringify(rects["files-rendered"])}`)
+  assert.ok(rects["files-source"].h >= 44, `Files Source tab >=44px tall: ${JSON.stringify(rects["files-source"])}`)
+  assert.ok(rects["files-vcard"].h >= 44, `Files vcard button >=44px tall: ${JSON.stringify(rects["files-vcard"])}`)
+  assert.ok(rects["files-goto"].h >= 44, `Files goto-line >=44px tall: ${JSON.stringify(rects["files-goto"])}`)
+  assert.ok(rects["files-end"].w >= 44 && rects["files-end"].h >= 44, `Files go-to-end action >=44x44: ${JSON.stringify(rects["files-end"])}`)
+  assert.ok(rects["wf-room"].h >= 44, `Workflows Room picker >=44px tall: ${JSON.stringify(rects["wf-room"])}`)
+  assert.ok(rects["contacts-import"].h >= 44, `Contacts menu item >=44px tall: ${JSON.stringify(rects["contacts-import"])}`)
 })

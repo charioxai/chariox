@@ -758,7 +758,8 @@ ${contactAvatarStyles}
   }
   .terminal-os .contacts-pill-btn,
   .terminal-os .contacts-search-field,
-  .terminal-os .contacts-favorite-chip {
+  .terminal-os .contacts-favorite-chip,
+  .terminal-os .contacts-menu-item {
     min-height: var(--touch-target);
   }
   .terminal-os .contacts-search-field {
