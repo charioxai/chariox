@@ -19,6 +19,7 @@ mod codex_executable;
 mod detached_job;
 mod environment;
 mod home_program;
+pub mod http_fixture;
 pub mod localhost_tls;
 #[cfg(unix)]
 pub use claude_executable::TestClaudeExecutable;

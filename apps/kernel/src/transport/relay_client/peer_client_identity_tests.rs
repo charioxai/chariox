@@ -1136,8 +1136,10 @@ async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_
     let tokens_for_server = Arc::clone(&tokens);
     let server_task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = vec![0_u8; 8192];
-            let _ = stream.read(&mut buf).await;
+            let _ = chariox_kernel_base::test_support::http_fixture::read_http_request_async(
+                &mut stream,
+            )
+            .await;
             let next_token = tokens_for_server
                 .lock()
                 .unwrap()
@@ -1153,8 +1155,11 @@ async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_
                 body.len(),
                 body
             );
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
+            let _ = chariox_kernel_base::test_support::http_fixture::write_http_response_async(
+                &mut stream,
+                response.as_bytes(),
+            )
+            .await;
         }
     });
 

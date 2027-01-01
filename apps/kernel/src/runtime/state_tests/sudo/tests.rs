@@ -945,19 +945,20 @@ async fn row_456_owners_agent_signs_in_out_deletes_room_and_unlinks_kernel_via_t
     })
     .to_string();
     let server = tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use chariox_kernel_base::test_support::http_fixture::{
+            read_http_request_async, write_http_response_async,
+        };
         for _ in 0..2 {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf).await;
+            let _ = read_http_request_async(&mut stream).await;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
-            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = write_http_response_async(&mut stream, response.as_bytes()).await;
         }
     });
 

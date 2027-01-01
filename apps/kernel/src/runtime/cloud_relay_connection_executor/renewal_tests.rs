@@ -3,7 +3,19 @@
 use super::*;
 use crate::local::LocalDaemonRequest;
 use base64::Engine;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use chariox_kernel_base::test_support::http_fixture::{
+    read_http_request_async, write_http_response_async,
+};
+
+async fn write_http_json_response(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    write_http_response_async(stream, response.as_bytes())
+        .await
+        .unwrap();
+}
 
 #[tokio::test]
 async fn undoing_owner_removal_recovers_the_existing_kernel_enrollment() {
@@ -42,15 +54,9 @@ async fn undoing_owner_removal_recovers_the_existing_kernel_enrollment() {
             ("201 Created", restored.as_str()),
         ] {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 16_384];
-            let read = stream.read(&mut request).await.unwrap();
-            assert!(String::from_utf8_lossy(&request[..read]).starts_with("POST /relay/token "));
-            let header = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(header.as_bytes()).await.unwrap();
-            stream.write_all(body.as_bytes()).await.unwrap();
+            let request = read_http_request_async(&mut stream).await.unwrap();
+            assert!(String::from_utf8_lossy(&request).starts_with("POST /relay/token "));
+            write_http_json_response(&mut stream, status, body).await;
         }
     });
     let app = crate::app::DaemonApp::bootstrap(config).unwrap();
@@ -108,12 +114,9 @@ async fn renewal_persists_the_issued_expiry_instead_of_the_requested_lifetime() 
     });
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![0; 16_384];
-        let read = stream.read(&mut request).await.unwrap();
-        assert!(String::from_utf8_lossy(&request[..read]).starts_with("POST /relay/token "));
-        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
-        stream.write_all(header.as_bytes()).await.unwrap();
-        stream.write_all(response.as_bytes()).await.unwrap();
+        let request = read_http_request_async(&mut stream).await.unwrap();
+        assert!(String::from_utf8_lossy(&request).starts_with("POST /relay/token "));
+        write_http_json_response(&mut stream, "200 OK", &response).await;
     });
     let app = crate::app::DaemonApp::bootstrap(config).unwrap();
     let projection = app.config_projection_store();
@@ -179,11 +182,8 @@ async fn renewal_reaches_the_projection_while_the_app_lock_is_held() {
     });
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![0; 16_384];
-        let _ = stream.read(&mut request).await.unwrap();
-        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len());
-        stream.write_all(header.as_bytes()).await.unwrap();
-        stream.write_all(response.as_bytes()).await.unwrap();
+        let _ = read_http_request_async(&mut stream).await.unwrap();
+        write_http_json_response(&mut stream, "200 OK", &response).await;
     });
     let app = crate::app::DaemonApp::bootstrap(config).unwrap();
     let projection = app.config_projection_store();
@@ -526,16 +526,10 @@ async fn removed_cloud_kernel_keeps_its_owner_identity() {
     });
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![0; 16_384];
-        let read = stream.read(&mut request).await.unwrap();
-        assert!(String::from_utf8_lossy(&request[..read]).starts_with("POST /relay/token "));
+        let request = read_http_request_async(&mut stream).await.unwrap();
+        assert!(String::from_utf8_lossy(&request).starts_with("POST /relay/token "));
         let body = r#"{"error":{"code":"kernel_unlinked","message":"Kernel was removed"}}"#;
-        let header = format!(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(header.as_bytes()).await.unwrap();
-        stream.write_all(body.as_bytes()).await.unwrap();
+        write_http_json_response(&mut stream, "401 Unauthorized", body).await;
     });
     let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)

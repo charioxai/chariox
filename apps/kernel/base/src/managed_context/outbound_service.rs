@@ -3506,16 +3506,25 @@ mod tests {
         // Cloud refuses the ticket, then holds the failure report open until the test ends.
         let server = tokio::spawn(async move {
             let (mut ticket_stream, _) = listener.accept().await.unwrap();
-            let mut request = [0; 16384];
-            assert!(ticket_stream.read(&mut request).await.unwrap() > 0);
-            ticket_stream
-                .write_all(
-                    b"HTTP/1.1 403 Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
+            assert!(!crate::test_support::http_fixture::read_http_request_async(
+                &mut ticket_stream
+            )
+            .await
+            .unwrap()
+            .is_empty());
+            crate::test_support::http_fixture::write_http_response_async(
+                &mut ticket_stream,
+                b"HTTP/1.1 403 Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
             let (mut report_stream, _) = listener.accept().await.unwrap();
-            assert!(report_stream.read(&mut request).await.unwrap() > 0);
+            assert!(!crate::test_support::http_fixture::read_http_request_async(
+                &mut report_stream
+            )
+            .await
+            .unwrap()
+            .is_empty());
             std::future::pending::<()>().await;
         });
         let start = |interactive: bool| {
@@ -4183,9 +4192,21 @@ mod tests {
         let server = tokio::spawn(async move {
             for status in [503, 403] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0; 16384];
-                assert!(stream.read(&mut request).await.unwrap() > 0);
-                stream.write_all(format!("HTTP/1.1 {status} Failure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                assert!(
+                    !crate::test_support::http_fixture::read_http_request_async(&mut stream)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                let response = format!(
+                    "HTTP/1.1 {status} Failure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                crate::test_support::http_fixture::write_http_response_async(
+                    &mut stream,
+                    response.as_bytes(),
+                )
+                .await
+                .unwrap();
             }
         });
         start_managed_context_outbound_operation(

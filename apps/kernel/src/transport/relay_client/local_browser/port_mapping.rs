@@ -921,9 +921,12 @@ mod tests {
         let http_task = tokio::spawn(async move {
             for _ in 0..4 {
                 let (mut stream, _) = http_listener.accept().await.unwrap();
-                let mut req_buf = vec![0_u8; 4096];
-                let n = stream.read(&mut req_buf).await.unwrap();
-                let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                let raw = chariox_kernel_base::test_support::http_fixture::read_http_request_async(
+                    &mut stream,
+                )
+                .await
+                .unwrap();
+                let req = String::from_utf8_lossy(&raw).to_string();
                 let body = if req.starts_with("GET /rootDesc.xml") {
                     "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></root>"
                         .to_string()
@@ -953,7 +956,11 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = chariox_kernel_base::test_support::http_fixture::write_http_response_async(
+                    &mut stream,
+                    resp.as_bytes(),
+                )
+                .await;
             }
         });
 

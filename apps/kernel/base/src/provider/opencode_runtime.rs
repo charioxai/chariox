@@ -86,25 +86,28 @@ mod native_retryability_fixture {
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let address = listener.local_addr().unwrap();
                 std::thread::spawn(move || {
-                    use std::io::{Read, Write};
                     for mut stream in listener.incoming().flatten() {
                         stream
                             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                             .unwrap();
-                        let mut request = [0; 2048];
-                        let count = stream.read(&mut request).unwrap();
-                        let path = String::from_utf8_lossy(&request[..count]);
+                        let request =
+                            crate::test_support::http_fixture::read_http_request(&mut stream)
+                                .unwrap();
+                        let path = String::from_utf8_lossy(&request);
                         let body = crate::provider::opencode_client::wire_fixture::answer(
                             &path,
                             &json!({"session-1": {"type": "busy"}}),
                             &json!([]),
                         )
                         .unwrap_or_else(|| "{}".to_string());
-                        write!(
-                            stream,
+                        let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
                             body
+                        );
+                        crate::test_support::http_fixture::write_http_response(
+                            &mut stream,
+                            response.as_bytes(),
                         )
                         .unwrap();
                     }

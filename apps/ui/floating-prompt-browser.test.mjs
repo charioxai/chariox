@@ -616,7 +616,7 @@ browserTest("row 2924: 11e. floating part load failure reveals docked bar immedi
 browserTest("row 2924: 4. question card / modal closes floating prompt and keeps draft; page field never opens float", async (browser, t) => {
   const h = await openHarness(browser, { hidden: true, delayLateMs: 0 })
   t.after(() => h.context.close())
-  await h.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+  await h.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
   await h.page.waitForTimeout(100)
   await h.page.keyboard.type("keep me")
   await h.page.locator('[data-prompt-bar][data-desktop-floating="true"]').waitFor({ state: "attached", timeout: 5000 })
@@ -885,7 +885,7 @@ browserTest("row 2924: 6. fresh-load pre-PromptBar typing: docked vs hidden", as
 browserTest("row 2924: 7. hidden-bar prompt notices anchor to floating box, clear cards as part of the box, and leave shown/phone untouched", async (browser, t) => {
   const h = await openHarness(browser, { hidden: true, delayLateMs: 0 })
   t.after(() => h.context.close())
-  await h.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+  await h.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
   await h.page.mouse.move(700, 480)
   await h.page.keyboard.type("check mic")
   await h.page.locator('[data-prompt-bar][data-desktop-floating="true"]').waitFor({ state: "attached", timeout: 5000 })
@@ -1072,7 +1072,7 @@ browserTest("row 2924: 7. hidden-bar prompt notices anchor to floating box, clea
   // (d3) Storage-unavailable note ([data-prompt-unsaved-note]) sits inside .prompt-box above textarea without covering it.
   const unsaved = await openHarness(browser, { hidden: true, delayLateMs: 0, storageThrow: true })
   t.after(() => unsaved.context.close())
-  await unsaved.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+  await unsaved.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
   await unsaved.page.mouse.move(700, 480)
   await unsaved.page.keyboard.type("draft cannot save")
   await unsaved.page.locator('[data-prompt-bar][data-desktop-floating="true"]').waitFor({ state: "attached", timeout: 5000 })
@@ -1093,6 +1093,33 @@ browserTest("row 2924: 7. hidden-bar prompt notices anchor to floating box, clea
   assert.equal(unsavedRects.insideX, true, "storage-unavailable note must stay within floating box width")
   assert.equal(unsavedRects.aboveTa, true, "storage-unavailable note must sit inside box above textarea")
   assert.deepEqual(unsaved.errors, [])
+
+  // (d3-pending) Typing while data-desktop-hidden-pending="true" keeps the docked bar open with every letter intact even when storage throws.
+  const unsavedPending = await openHarness(browser, { hidden: true, delayLateMs: "manual", storageThrow: true })
+  t.after(() => unsavedPending.context.close())
+  await unsavedPending.page.locator('[data-prompt-bar][data-desktop-hidden-pending="true"]').waitFor({ state: "attached", timeout: 8000 })
+  await unsavedPending.page.mouse.move(700, 480)
+  await unsavedPending.page.keyboard.type("draft while pending")
+  const pendingDocked = await unsavedPending.page.evaluate(() => {
+    const bar = document.querySelector("[data-prompt-bar]")
+    const ta = document.querySelector("[data-prompt-input]")
+    return {
+      hiddenAttr: bar?.getAttribute("data-desktop-hidden") ?? null,
+      pendingAttr: bar?.getAttribute("data-desktop-hidden-pending") ?? null,
+      floatingAttr: bar?.getAttribute("data-desktop-floating") ?? null,
+      value: ta?.value ?? "",
+      focused: document.activeElement === ta,
+    }
+  })
+  assert.equal(pendingDocked.hiddenAttr, null, "typing while pending must keep the docked bar open")
+  assert.equal(pendingDocked.pendingAttr, null, "typing while pending must clear pending state")
+  assert.notEqual(pendingDocked.floatingAttr, "true", "typing while pending must stay docked instead of floating")
+  assert.equal(pendingDocked.value, "draft while pending", "every letter typed while pending must land in the docked bar")
+  assert.equal(pendingDocked.focused, true)
+  unsavedPending.releaseLate()
+  await unsavedPending.page.waitForTimeout(80)
+  assert.equal(await unsavedPending.page.locator("[data-prompt-input]").inputValue(), "draft while pending")
+  assert.deepEqual(unsavedPending.errors, [])
 
   // (e) Shown desktop bar (hidden: false) and phone (390x844): dictation notice keeps normal docked flow (never fixed).
   const shown = await openHarness(browser, { hidden: false, delayLateMs: 0 })
@@ -1147,7 +1174,7 @@ browserTest("row 2924: 8. closing floating box closes every open prompt menu (ad
     {
       const h = await openHarness(browser, { hidden: true, delayLateMs: 0 })
       t.after(() => h.context.close())
-      await h.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+      await h.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
       await openMenu(h.page, spec)
       await h.page.keyboard.press("Control+k")
       await h.page.waitForTimeout(80)
@@ -1168,7 +1195,7 @@ browserTest("row 2924: 8. closing floating box closes every open prompt menu (ad
     {
       const h = await openHarness(browser, { hidden: true, delayLateMs: 0 })
       t.after(() => h.context.close())
-      await h.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+      await h.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
       await openMenu(h.page, spec)
       await h.page.evaluate(() => {
         globalThis.__emitQuestionCard()
@@ -1195,7 +1222,7 @@ browserTest("row 2924: 8. closing floating box closes every open prompt menu (ad
     {
       const h = await openHarness(browser, { hidden: true, delayLateMs: 0 })
       t.after(() => h.context.close())
-      await h.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+      await h.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
       await openMenu(h.page, spec)
       await h.page.evaluate(() => {
         const dlg = document.createElement("div")
@@ -1224,7 +1251,7 @@ browserTest("row 2924: 8. closing floating box closes every open prompt menu (ad
     {
       const h = await openHarness(browser, { hidden: true, delayLateMs: 0 })
       t.after(() => h.context.close())
-      await h.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+      await h.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
       await openMenu(h.page, spec)
       await h.page.setViewportSize({ width: 1100, height: 900 })
       await h.page.waitForTimeout(50)
@@ -1246,7 +1273,7 @@ browserTest("row 2924: 8. closing floating box closes every open prompt menu (ad
   {
     const h = await openHarness(browser, { hidden: true, delayLateMs: 0 })
     t.after(() => h.context.close())
-    await h.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+    await h.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
     // Trigger submenu opened from + menu closes cleanly on Ctrl+K without pulling focus back.
     await openMenu(h.page, menuSpecs[0])
     const triggerBtn = h.page.locator('.prompt-plus-menu [data-action="http-trigger"]')
@@ -1300,7 +1327,7 @@ browserTest("row 2924: 8. closing floating box closes every open prompt menu (ad
   {
     const d = await openHarness(browser, { hidden: true, delayLateMs: 0 })
     t.after(() => d.context.close())
-    await d.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+    await d.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
     await d.page.evaluate(() => { globalThis.__liveDictation = true; globalThis.__dictationAborted = false })
     await d.page.mouse.move(700, 460)
     await d.page.keyboard.type("dict")
@@ -1345,7 +1372,7 @@ browserTest("row 2924: 8. closing floating box closes every open prompt menu (ad
   {
     const ext = await openHarness(browser, { hidden: true, delayLateMs: 0 })
     t.after(() => ext.context.close())
-    await ext.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+    await ext.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
     await ext.page.mouse.move(700, 460)
     await ext.page.keyboard.type("keep")
     await ext.page.locator('[data-prompt-bar][data-desktop-floating="true"]').waitFor({ state: "attached", timeout: 5000 })
@@ -1366,7 +1393,7 @@ browserTest("row 2924: 8. closing floating box closes every open prompt menu (ad
 browserTest("row 2924: 9. narrow floating box (390 px and beside question card): PromptOptionsMenu -> second list closes on Ctrl+K, card focus, and window focus, while normal choice still works", async (browser, t) => {
   const h = await openHarness(browser, { hidden: true, delayLateMs: 0 })
   t.after(() => h.context.close())
-  await h.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+  await h.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
   // Open Room 1 so DesktopPromptSettings renders.
   const agentRow = h.page.locator(".agents-panel [data-agent]").first()
   await agentRow.waitFor({ state: "visible", timeout: 5000 })

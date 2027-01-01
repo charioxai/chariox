@@ -104,7 +104,7 @@ pub fn is_revoked(error: &crate::error::DaemonError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use chariox_kernel_base::test_support::http_fixture::{read_http_request, write_http_response};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -118,10 +118,12 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut buffer = [0; 8192];
-                let _ = stream.read(&mut buffer);
+                let _ = read_http_request(&mut stream);
                 counted.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                let _ = write_http_response(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
             }
         });
         (url, seen)
