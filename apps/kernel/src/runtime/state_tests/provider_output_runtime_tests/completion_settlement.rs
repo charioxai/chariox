@@ -3934,6 +3934,11 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.room_agent_tools = true;
     let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap should succeed");
+    if mid_answer {
+        // The next finished poll comes from this test. An automatic empty
+        // poll would consume its in-flight identity before the second chunk.
+        app.providers_mut().use_manual_output_polls_for_tests();
+    }
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request())
         .unwrap();

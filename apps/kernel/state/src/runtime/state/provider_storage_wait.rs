@@ -122,6 +122,10 @@ impl KernelRuntimeState {
         drop(waits);
         if first {
             owned
+                .session_projection
+                .record_session_activity_change(session_id);
+            owned.runtime_projection_changes.record_change();
+            owned
                 .terminal_stream
                 .notify_terminal_projection_change(session_id);
         }
