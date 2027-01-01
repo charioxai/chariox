@@ -111,11 +111,13 @@ impl KernelRuntimeState {
         // Neither the title nor the person's words belong in a file name.
         let key = serde_json::to_vec(&(owner, session.id(), prompt.id())).map_err(app_error)?;
         let id = format!("local.private.a{:x}", Sha256::digest(key));
-        let root = self
-            .owned
-            .durable_state_store
-            .path()
-            .with_extension("app-projects");
+        // A running provider already has its selected workspace. Its view of
+        // the kernel database directory is intentionally empty and read-only.
+        let workspace = run
+            .working_directory()
+            .filter(|path| path.is_absolute() && path.is_dir())
+            .ok_or_else(|| app_error("Open a working folder for this App and retry."))?;
+        let root = workspace.join(".chariox-apps");
         let directory = root.join(&id);
         create_source(&root, &directory, &id, input.name)?;
         Ok(RuntimeToolResult {
