@@ -24,8 +24,24 @@ fn skills_v2_protocol_allocation_and_contract_hash() {
             "{:x}",
             Sha256::digest(include_str!("../../../../../base/src/skill/v2.rs"))
         ),
-        "52c4e247258375ae914b4067d70d843c9a921112c617f935e360d3c927322a50"
+        "5aa2a16bf763ce7e2c3f60af2500f06f55b86758881fec0afecda76605db82cf"
     );
+}
+
+#[test]
+fn skills_v2_submit_keeps_the_leader_notice_optional() {
+    let mut wire = serde_json::json!({"SkillsV2": {
+        "action": "submit", "session_id": "garden", "attachment_id": "desk",
+        "target_agent_id": "ash", "prompt": "Check the fruit",
+        "attachments": [], "selections": []
+    }});
+    for choice in [None, Some("results"), Some("every_turn")] {
+        if let Some(value) = choice {
+            wire["SkillsV2"]["notify"] = value.into();
+        }
+        let request: LocalDaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
 }
 
 #[test]
