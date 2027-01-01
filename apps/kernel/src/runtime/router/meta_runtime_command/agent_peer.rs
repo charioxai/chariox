@@ -169,9 +169,9 @@ impl CommandRouter {
             meta_command_failure_result(
                 command,
                 meta_command_error(if steer {
-                    "usage: agent steer <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] | agent steer (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested] [--notify results|every_turn|inbox_only]; the text is one quoted argument"
+                    "usage: agent steer <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] [--notify results|every_turn|inbox_only] | agent steer (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested] [--notify results|every_turn|inbox_only]; the text is one quoted argument"
                 } else {
-                    "usage: agent message <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] | agent message (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested] [--notify results|every_turn|inbox_only]; the text is one quoted argument"
+                    "usage: agent message <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] [--notify results|every_turn|inbox_only] | agent message (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested] [--notify results|every_turn|inbox_only]; the text is one quoted argument"
                 }),
             )
         };
