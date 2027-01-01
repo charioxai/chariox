@@ -397,7 +397,7 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, getFiles, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, openMachines, unlockedTalk = null, unlockedTalkSurfaceKey, desktopPromptHidden = false, desktopPromptHidePending = false, desktopPromptWantsHidden = false, onDesktopPromptKeptShownChange, promptActiveForWidenRef, onDesktopPromptHiddenChange, desktopPromptControlRef, desktopQuestionSignal = "", shellRevealed = true, currentShell, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, shellPerson, shellPersonPicks, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, getFiles, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, openMachines, unlockedTalk = null, unlockedTalkSurfaceKey, desktopPromptHidden = false, desktopPromptHidePending = false, desktopPromptWantsHidden = false, onDesktopPromptKeptShownChange, promptActiveForWidenRef, onDesktopPromptHiddenChange, desktopPromptControlRef, desktopQuestionSignal = "", shellRevealed = true, currentShell, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -915,7 +915,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     registerCancelMachine?.(machineRoom.cancelMachineRoom)
     return () => registerCancelMachine?.(null)
   }, [registerCancelMachine, machineRoom.cancelMachineRoom])
-  const sendLatest = useRef<(options?: { readonly onDraftCaptured?: () => void }) => Promise<void>>(async () => {})
+  const sendLatest = useRef<(options?: { readonly onDraftCaptured?: () => void; readonly overrideDraft?: PromptDraft; readonly preserveDraft?: boolean }) => Promise<void>>(async () => {})
   const draftEdits = useRef(new Map<string, number>())
   // Refused sends already visible in the draft keep a separate copy until a draft write succeeds.
   const restored = useRef(new Map<string, Set<string>>())
@@ -1718,7 +1718,15 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [])
   const pendingEarlyFocusRef = useRef<{ readonly id: string; readonly start: number; readonly end: number; readonly focus: boolean } | null>(null)
   const [earlyFocusSeq, setEarlyFocusSeq] = useState(0)
-  const pendingEarlyEnterRef = useRef<{ readonly expectedRecipient: string | null; draftId: string; text: string; readonly followUp: string; readonly followUpStart: number; readonly followUpEnd: number; readonly hadFocus: boolean; readonly initialPicks: number } | null>(null)
+  const pendingEarlyEnterRef = useRef<{
+    readonly expectedRecipient: string | null
+    draftId: string
+    unresolved: boolean
+    text: string
+    attachments: PromptDraft["attachments"]
+    readonly hadFocus: boolean
+    readonly initialPicks: number
+  } | null>(null)
   const [earlyEnterSeq, setEarlyEnterSeq] = useState(0)
   const earlyUnresolvedDraftRef = useRef<{ readonly fromId: string; readonly earlyText: string; readonly initialPicks: number } | null>(null)
   const revealPromptForEarlyTyping = () => {
@@ -1736,18 +1744,35 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const existing = drafts.current.get(targetKey) ?? readPromptDraft(storage, principal, targetKey)
       if (handoff.enterPressed && handoff.enterText !== null) {
         const combinedSendText = existing.text + handoff.enterText
+        const unresolved = latest.current.target.kind === "none"
         touchRecipient()
-        put(targetKey, { ...existing, text: combinedSendText })
-        if (latest.current.target.kind === "none") {
-          earlyUnresolvedDraftRef.current = { fromId: targetKey, earlyText: handoff.enterText, initialPicks: shellPerson.current.picks }
+        // Keep follow-up text typed after early Enter directly in the live draft so continued typing
+        // while the agent loads appends to it in order and is never trapped in a transient ref.
+        put(targetKey, { text: handoff.text, attachments: [] })
+        if (unresolved) {
+          earlyUnresolvedDraftRef.current = { fromId: targetKey, earlyText: handoff.text, initialPicks: shellPerson.current.picks }
+        }
+        if (handoff.text) {
+          revealPromptForEarlyTyping()
+          if (handoff.hadFocus) {
+            pendingEarlyFocusRef.current = { id: targetKey, start: handoff.selectionStart, end: handoff.selectionEnd, focus: true }
+            setEarlyFocusSeq(n => n + 1)
+          }
+        } else if (
+          handoff.hadFocus
+          && !desktopHiddenPendingRef.current
+          && !desktopHiddenRef.current
+          && !(phoneRouteRef.current.active && phoneRouteRef.current.folded)
+        ) {
+          pendingEarlyFocusRef.current = { id: targetKey, start: 0, end: 0, focus: true }
+          setEarlyFocusSeq(n => n + 1)
         }
         pendingEarlyEnterRef.current = {
           expectedRecipient: handoff.expectedRecipient,
           draftId: targetKey,
+          unresolved,
           text: combinedSendText,
-          followUp: handoff.text,
-          followUpStart: handoff.selectionStart,
-          followUpEnd: handoff.selectionEnd,
+          attachments: existing.attachments,
           hadFocus: handoff.hadFocus,
           initialPicks: shellPerson.current.picks,
         }
@@ -1775,12 +1800,41 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const unresolved = earlyUnresolvedDraftRef.current
     if (!unresolved || target.kind === "none" || id === unresolved.fromId) return
     earlyUnresolvedDraftRef.current = null
-    if (shellPerson.current.picks !== unresolved.initialPicks) return
+    const pending = pendingEarlyEnterRef.current?.draftId === unresolved.fromId ? pendingEarlyEnterRef.current : null
     const tempDraft = drafts.current.get(unresolved.fromId) ?? readPromptDraft(storage, principal, unresolved.fromId)
-    const typedText = tempDraft.text || unresolved.earlyText
-    if (!typedText) return
     const hadFocus = Boolean(input.current && phoneRouteRef.current.bar.current?.ownerDocument.activeElement === input.current)
     const pendingFocus = pendingEarlyFocusRef.current?.id === unresolved.fromId ? pendingEarlyFocusRef.current : null
+    if (pending) {
+      const followUpText = tempDraft.text || unresolved.earlyText
+      const selStart = hadFocus
+        ? (input.current?.selectionStart ?? followUpText.length)
+        : (pendingFocus?.start ?? input.current?.selectionStart ?? followUpText.length)
+      const selEnd = hadFocus
+        ? (input.current?.selectionEnd ?? selStart)
+        : (pendingFocus?.end ?? input.current?.selectionEnd ?? selStart)
+      put(unresolved.fromId, { text: "", attachments: [] }, false)
+      const realExisting = drafts.current.get(id) ?? readPromptDraft(storage, principal, id)
+      if (shellPerson.current.picks !== unresolved.initialPicks) {
+        pendingEarlyEnterRef.current = null
+        const merged = [realExisting.text, pending.text, followUpText].filter(Boolean).join("\n")
+        put(id, { text: merged, attachments: [...realExisting.attachments, ...pending.attachments, ...tempDraft.attachments] })
+        return
+      }
+      pending.draftId = id
+      pending.unresolved = false
+      pending.text = realExisting.text + pending.text
+      pending.attachments = [...realExisting.attachments, ...pending.attachments]
+      put(id, { text: followUpText, attachments: tempDraft.attachments })
+      setEarlyEnterSeq(n => n + 1)
+      if (hadFocus || pendingFocus !== null) {
+        pendingEarlyFocusRef.current = { id, start: selStart, end: selEnd, focus: true }
+        setEarlyFocusSeq(n => n + 1)
+      }
+      return
+    }
+    if (shellPerson.current.picks !== unresolved.initialPicks) return
+    const typedText = tempDraft.text || unresolved.earlyText
+    if (!typedText) return
     const selStart = hadFocus
       ? (input.current?.selectionStart ?? typedText.length)
       : (pendingFocus?.start ?? input.current?.selectionStart ?? typedText.length)
@@ -1791,36 +1845,53 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const realExisting = drafts.current.get(id) ?? readPromptDraft(storage, principal, id)
     const combined = realExisting.text + typedText
     put(id, { ...realExisting, text: combined })
-    if (pendingEarlyEnterRef.current && pendingEarlyEnterRef.current.draftId === unresolved.fromId) {
-      pendingEarlyEnterRef.current.draftId = id
-      pendingEarlyEnterRef.current.text = combined
-      setEarlyEnterSeq(n => n + 1)
-    } else if (hadFocus || pendingFocus !== null) {
+    if (hadFocus || pendingFocus !== null) {
       const start = realExisting.text.length + selStart
       const end = realExisting.text.length + selEnd
       pendingEarlyFocusRef.current = { id, start, end, focus: true }
       setEarlyFocusSeq(n => n + 1)
     }
   }, [id, target.kind, storage, principal])
+  const earlyEnterStorageRef = useRef({ storage, principal })
+  earlyEnterStorageRef.current = { storage, principal }
+  useEffect(() => () => {
+    const pending = pendingEarlyEnterRef.current
+    if (!pending) return
+    pendingEarlyEnterRef.current = null
+    const { storage: activeStorage, principal: activePrincipal } = earlyEnterStorageRef.current
+    const currentDraft = drafts.current.get(pending.draftId) ?? readPromptDraft(activeStorage, activePrincipal, pending.draftId)
+    const mergedText = [pending.text, currentDraft.text].filter(Boolean).join("\n")
+    const merged: PromptDraft = { text: mergedText, attachments: [...pending.attachments, ...currentDraft.attachments] }
+    drafts.current.set(pending.draftId, merged)
+    savePromptDraft(activeStorage, activePrincipal, pending.draftId, merged)
+  }, [])
   useEffect(() => {
     const pending = pendingEarlyEnterRef.current
     if (!pending) return
-    const currentDraft = drafts.current.get(pending.draftId) ?? readPromptDraft(storage, principal, pending.draftId)
-    if (shellPerson.current.picks !== pending.initialPicks || currentDraft.text !== pending.text) {
-      pendingEarlyEnterRef.current = null
-      return
-    }
     const leaveInBox = () => {
       pendingEarlyEnterRef.current = null
       const liveId = latest.current.id
-      if (pending.followUp) {
-        const merged = [pending.text, pending.followUp].filter(Boolean).join("\n")
-        put(pending.draftId, { ...currentDraft, text: merged })
+      const sourceDraft = drafts.current.get(pending.draftId) ?? readPromptDraft(storage, principal, pending.draftId)
+      const destId = pending.unresolved && liveId !== pending.draftId ? liveId : pending.draftId
+      if (destId !== pending.draftId) {
+        put(pending.draftId, { text: "", attachments: [] }, false)
+        const destDraft = drafts.current.get(destId) ?? readPromptDraft(storage, principal, destId)
+        const merged = [destDraft.text, pending.text, sourceDraft.text].filter(Boolean).join("\n")
+        put(destId, { text: merged, attachments: [...destDraft.attachments, ...pending.attachments, ...sourceDraft.attachments] })
+      } else {
+        const merged = [pending.text, sourceDraft.text].filter(Boolean).join("\n")
+        put(pending.draftId, { text: merged, attachments: [...pending.attachments, ...sourceDraft.attachments] })
       }
-      revealPromptForEarlyTyping()
-      const finalLen = (drafts.current.get(liveId)?.text ?? pending.text).length
-      pendingEarlyFocusRef.current = { id: liveId, start: finalLen, end: finalLen, focus: true }
-      setEarlyFocusSeq(n => n + 1)
+      if (destId === liveId) {
+        revealPromptForEarlyTyping()
+        const finalLen = (drafts.current.get(liveId)?.text ?? pending.text).length
+        pendingEarlyFocusRef.current = { id: liveId, start: finalLen, end: finalLen, focus: true }
+        setEarlyFocusSeq(n => n + 1)
+      }
+    }
+    if (shellPerson.current.picks !== pending.initialPicks) {
+      leaveInBox()
+      return
     }
     if (!pending.expectedRecipient) {
       leaveInBox()
@@ -1832,42 +1903,29 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (sendable) {
       if (matchesExpected) {
         pendingEarlyEnterRef.current = null
-        if (input.current && latest.current.id === pending.draftId) input.current.value = pending.text
-        let followUpRestored = false
-        const restoreFollowUp = () => {
-          if (followUpRestored) return
-          followUpRestored = true
-          if (!pending.followUp) {
-            if (
-              pending.hadFocus
-              && latest.current.id === pending.draftId
-              && !desktopHiddenPendingRef.current
-              && !desktopHiddenRef.current
-              && !(phoneRouteRef.current.active && phoneRouteRef.current.folded)
-            ) {
-              const doc = phoneRouteRef.current.bar.current?.ownerDocument
-              const active = doc?.activeElement
-              if (!active || active === doc?.body || active === doc?.documentElement || active === input.current) {
-                const after = drafts.current.get(pending.draftId) ?? readPromptDraft(storage, principal, pending.draftId)
-                const caret = after.text.length
-                pendingEarlyFocusRef.current = { id: pending.draftId, start: caret, end: caret, focus: true }
-                setEarlyFocusSeq(n => n + 1)
-              }
-            }
-            return
-          }
+        const restoreShownFocusIfEmpty = () => {
           const after = drafts.current.get(pending.draftId) ?? readPromptDraft(storage, principal, pending.draftId)
-          const prefix = after.text ? `${after.text}\n` : ""
-          put(pending.draftId, { ...after, text: prefix + pending.followUp })
-          if (latest.current.id === pending.draftId) {
-            revealPromptForEarlyTyping()
-            const start = prefix.length + pending.followUpStart
-            const end = prefix.length + pending.followUpEnd
-            pendingEarlyFocusRef.current = { id: pending.draftId, start, end, focus: true }
-            setEarlyFocusSeq(n => n + 1)
+          if (
+            !after.text
+            && pending.hadFocus
+            && latest.current.id === pending.draftId
+            && !desktopHiddenPendingRef.current
+            && !desktopHiddenRef.current
+            && !(phoneRouteRef.current.active && phoneRouteRef.current.folded)
+          ) {
+            const doc = phoneRouteRef.current.bar.current?.ownerDocument
+            const active = doc?.activeElement
+            if (!active || active === doc?.body || active === doc?.documentElement || active === input.current) {
+              pendingEarlyFocusRef.current = { id: pending.draftId, start: 0, end: 0, focus: true }
+              setEarlyFocusSeq(n => n + 1)
+            }
           }
         }
-        void sendLatest.current({ onDraftCaptured: restoreFollowUp }).finally(restoreFollowUp)
+        void sendLatest.current({
+          overrideDraft: { text: pending.text, attachments: pending.attachments },
+          preserveDraft: true,
+          onDraftCaptured: restoreShownFocusIfEmpty,
+        })
       } else {
         leaveInBox()
       }
@@ -1879,7 +1937,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       || focusedAgents === "loading"
     if (stillLoading && (matchesExpected || composerTargetId === "")) return
     leaveInBox()
-  }, [earlyEnterSeq, composerTargetId, target.kind, heldAssistant?.kind, directory.state, roomsSig, kernelsSig, id, storage, principal])
+  }, [earlyEnterSeq, composerTargetId, target.kind, heldAssistant?.kind, directory.state, roomsSig, kernelsSig, id, storage, principal, shellPersonPicks])
   const syncAttachmentLoads = () => {
     attachmentLoads.current!.syncLoadingSet(loading.current, moved.current, draftKeyNow)
     redraw(value => value + 1)
@@ -2542,50 +2600,57 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const launch = launchOf(navigator.launch.get(), machineId)
     return launch.catalog === null || launch.defaults === null
   }
-  const submitPromptDraft = async (sendOptions?: { readonly onDraftCaptured?: () => void }) => {
+  const submitPromptDraft = async (sendOptions?: {
+    readonly onDraftCaptured?: () => void
+    readonly overrideDraft?: PromptDraft
+    readonly preserveDraft?: boolean
+  }) => {
     if (targetRestarted || creating || flushingDictation.current) return
     turnAwaySinceEnterRef.current = false
     touchRecipient()
     const startedWithAssistantFocus = !!frontAssistant
     let resolvedDraftId = id
-    let draft = readLiveDraft(resolvedDraftId)
-    if (dictation.phase === "starting") {
-      dictationBaseDraft.current = null
-      partialAnchor.current = null
-      dictationAnchor.current = null
-      setDictationProblem(null)
-      dictation.cancel()
-    } else if (isDictationLive(dictation.phase)) {
-      // Row 998: stop and flush active dictation before submitting so buffered speech not yet on screen is never dropped.
-      const sendDraftId = id
-      const visiblePartial = dictation.partialText
-      const anchor = partialAnchor.current?.id === sendDraftId ? partialAnchor.current : null
-      flushingDictation.current = true
-      setFlushingSend(true)
-      let finished: { readonly words: string; readonly cancelled: boolean }
-      try {
-        finished = await dictation.finish()
-      } finally {
-        flushingDictation.current = false
-        setFlushingSend(false)
-      }
-      const sameConversation = latest.current.id === sendDraftId || (sendDraftId === INITIAL_ASSISTANT_DRAFT_ID && latest.current.id === initialAssistantAlias.current)
-      if (finished.cancelled || !sameConversation) return
-      resolvedDraftId = latest.current.id
-      const latestDraft = drafts.current.get(resolvedDraftId) ?? latest.current.current
-      if (!finished.words && visiblePartial) {
-        const fallbackAnchor = anchor ?? selectionRange(resolvedDraftId, latestDraft.text.length)
-        const inserted = insertDictatedWords(latestDraft.text, fallbackAnchor, visiblePartial)
-        draft = { ...latestDraft, text: inserted.text }
-        put(resolvedDraftId, draft)
-      } else {
-        draft = latestDraft
+    let draft = sendOptions?.overrideDraft ?? readLiveDraft(resolvedDraftId)
+    const preserveDraft = sendOptions?.preserveDraft === true
+    if (!sendOptions?.overrideDraft) {
+      if (dictation.phase === "starting") {
+        dictationBaseDraft.current = null
+        partialAnchor.current = null
+        dictationAnchor.current = null
+        setDictationProblem(null)
+        dictation.cancel()
+      } else if (isDictationLive(dictation.phase)) {
+        // Row 998: stop and flush active dictation before submitting so buffered speech not yet on screen is never dropped.
+        const sendDraftId = id
+        const visiblePartial = dictation.partialText
+        const anchor = partialAnchor.current?.id === sendDraftId ? partialAnchor.current : null
+        flushingDictation.current = true
+        setFlushingSend(true)
+        let finished: { readonly words: string; readonly cancelled: boolean }
+        try {
+          finished = await dictation.finish()
+        } finally {
+          flushingDictation.current = false
+          setFlushingSend(false)
+        }
+        const sameConversation = latest.current.id === sendDraftId || (sendDraftId === INITIAL_ASSISTANT_DRAFT_ID && latest.current.id === initialAssistantAlias.current)
+        if (finished.cancelled || !sameConversation) return
+        resolvedDraftId = latest.current.id
+        const latestDraft = drafts.current.get(resolvedDraftId) ?? latest.current.current
+        if (!finished.words && visiblePartial) {
+          const fallbackAnchor = anchor ?? selectionRange(resolvedDraftId, latestDraft.text.length)
+          const inserted = insertDictatedWords(latestDraft.text, fallbackAnchor, visiblePartial)
+          draft = { ...latestDraft, text: inserted.text }
+          put(resolvedDraftId, draft)
+        } else {
+          draft = latestDraft
+        }
       }
     }
     const sourceWindowKey = promptWindowKeyRef.current()
     const liveTarget = latest.current.target
     if (liveTarget.kind === "none") return
-    if (attachmentLoads.current!.hasUnclaimed(resolvedDraftId, draftKeyNow)) {
+    if (!sendOptions?.overrideDraft && attachmentLoads.current!.hasUnclaimed(resolvedDraftId, draftKeyNow)) {
       if (launchLoadingForNewRoom(liveTarget, recipientState.current.recipient)) return
       await queueSendBehindReads({
         sourceKey: resolvedDraftId,
@@ -2608,7 +2673,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       liveAssistant: latest.current.activeAssistant,
       currentRecipient: recipientState.current.recipient,
       startedWithAssistantFocus,
-      preserveDraft: false,
+      preserveDraft,
       onDraftCaptured: sendOptions?.onDraftCaptured,
     })
   }

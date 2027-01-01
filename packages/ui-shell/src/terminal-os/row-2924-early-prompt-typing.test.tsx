@@ -86,6 +86,7 @@ async function startDeferredShell(t: test.TestContext, options: {
   readonly compact?: boolean
   readonly url?: string
   readonly moreAgents?: readonly string[]
+  readonly late?: boolean
   readonly beforeStart?: (ctx: { readonly doc: Document }) => void
 }) {
   const storage = options.storage ?? memoryStorage()
@@ -113,7 +114,7 @@ async function startDeferredShell(t: test.TestContext, options: {
       options.beforeStart?.({ doc })
     },
   })
-  await act(async () => { shell.kernel.setStatus(connected) })
+  if (!options.late) await act(async () => { shell.kernel.setStatus(connected) })
   return {
     ...shell,
     resolvePrincipal: async (principal: string) => {
@@ -794,4 +795,133 @@ test("row 2924 (R8i): early Enter without follow-up restores cursor focus on a s
   assert.equal(hiddenInput.value, "", "hidden bar box cleared after early Enter send")
   assert.notEqual(hiddenBar.dataset.desktopFloating, "true", "hidden desktop bar stays closed after early Enter without follow-up")
   assert.ok(hidden.doc.activeElement !== hiddenInput, "hidden desktop bar does not focus hidden input")
+})
+
+for (const more of [false, true]) {
+  test(`row 2924 (R8j): follow-up typed after early Enter stays in the box in order while agents still load (typing goes on: ${more})`, async t => {
+    resetFloatingPromptRuntimeForTests()
+    const storage = memoryStorage()
+    const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+    storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+    const shell = await startDeferredShell(t, { lastPrincipal: "person-1", shell: roomOneOpen, storage, late: true })
+    const { doc } = shell
+    await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+    browserType(doc, "first")
+    browserKey(doc, "Enter")
+    browserType(doc, "second")
+    await shell.resolvePrincipal("person-1")
+    await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+    await act(async () => { await new Promise(r => setTimeout(r, 80)) })
+    const box = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+    assert.equal(box().value, "second", "box shows follow-up text while waiting for agents to load")
+    assert.equal(doc.activeElement, box(), "box has cursor focus while waiting for agents to load")
+    if (more) {
+      await act(async () => { browserType(doc, "XY") })
+      assert.equal(box().value, "secondXY", "continued typing appends to follow-up in order")
+    }
+    await act(async () => {
+      shell.kernel.setStatus(connected)
+      await new Promise(r => setTimeout(r, 250))
+    })
+    const sent = shell.kernel.requests
+      .filter(r => "SubmitPrompt" in r)
+      .map(r => (r as { SubmitPrompt: { prompt: string } }).SubmitPrompt.prompt)
+    assert.deepEqual(sent, ["first"], "first message is sent exactly once")
+    assert.equal(box().value, more ? "secondXY" : "second", "follow-up text stays intact in exact order")
+  })
+}
+
+test("row 2924 (R8k): changing room/agent while early Enter waits preserves both first message and follow-up without sending to the wrong agent", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+  const twoRooms = openWindow(
+    openWindow(initialShellState(), { id: "", kind: "room", title: "Other Room", kernel: "k1", roomId: "room-2" }),
+    { id: "", kind: "room", title: "Demo App", kernel: "k1", roomId: "room-1" },
+  )
+  const shell = await startDeferredShell(t, {
+    lastPrincipal: "person-1",
+    shell: twoRooms,
+    storage,
+    late: true,
+    beforeStart: ({ doc }) => {
+      void doc
+    },
+  })
+  shell.kernel.lateRoom = { id: "room-2", alias: "Other Room", agentId: "agent-2", listed: true }
+  const origList = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = (async request => {
+    const res = await origList(request) as Record<string, unknown>
+    if ("ListRooms" in request || "GetRoomListSnapshot" in request) {
+      const snap = (res.RoomListSnapshot as { snapshot?: { sessions?: unknown[] } } | undefined)?.snapshot
+      if (snap && Array.isArray(snap.sessions) && !snap.sessions.some((s: unknown) => (s as { id?: string }).id === "room-2")) {
+        snap.sessions = [
+          ...snap.sessions,
+          {
+            id: "room-2",
+            alias: "Other Room",
+            project_id: "project-1",
+            status: "Active",
+            last_activity_at_ms: 2,
+            agents: [{ id: "agent-2", alias: "other", provider: "codex", model: "gpt-6-luna", activity: { working: false, unread_idle_output: false, error: false } }],
+            workflows: [],
+          },
+        ]
+      }
+    }
+    return res
+  }) as typeof shell.kernel.send
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "first")
+  browserKey(doc, "Enter")
+  browserType(doc, "second")
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  await act(async () => { await new Promise(r => setTimeout(r, 60)) })
+  await act(async () => { browserType(doc, "XY") })
+
+  // Switch focus to room-2 while agents are still loading.
+  const windows = [...doc.querySelectorAll<HTMLElement>("[data-window-id]")]
+  const otherWindow = windows.find(win => win.textContent?.includes("Other Room"))
+  assert.ok(otherWindow, "expected room-2 window to be mounted")
+  await act(async () => {
+    otherWindow.dispatchEvent(new doc.defaultView!.Event("pointerdown", { bubbles: true }))
+    otherWindow.click()
+    await new Promise(r => setTimeout(r, 60))
+  })
+
+  await act(async () => {
+    shell.kernel.setStatus(connected)
+    await new Promise(r => setTimeout(r, 250))
+  })
+  const sent = shell.kernel.requests.filter(r => "SubmitPrompt" in r)
+  assert.equal(sent.length, 0, "must not send queued message to room-2 after switching window while loading")
+  const boxText = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value ?? ""
+  const allSaved = [...storage.values.values()].map(v => String(v))
+  const everywhere = [boxText, ...allSaved].join("\n")
+  assert.ok(everywhere.includes("first"), "first message must not be lost when recipient changes")
+  assert.ok(everywhere.includes("secondXY"), "follow-up text must not be lost when recipient changes")
+})
+
+test("row 2924 (R8l): unmounting PromptBar while early Enter waits persists both first message and follow-up", async t => {
+  resetFloatingPromptRuntimeForTests()
+  const storage = memoryStorage()
+  const agentRef = { kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }
+  storage.write(focusKey("person-1"), { kind: "room", agent: agentRef })
+  const shell = await startDeferredShell(t, { lastPrincipal: "person-1", shell: roomOneOpen, storage, late: true })
+  const { doc } = shell
+  await until(() => doc.documentElement.dataset.terminalBoot === "ready", "preview revealed")
+  browserType(doc, "first")
+  browserKey(doc, "Enter")
+  browserType(doc, "second")
+  await shell.resolvePrincipal("person-1")
+  await until(() => doc.querySelector("[data-prompt-input]") !== null, "PromptBar mounted")
+  await act(async () => { await new Promise(r => setTimeout(r, 60)) })
+  await act(async () => { browserType(doc, "XY") })
+  await shell.dispose()
+  const allSaved = [...storage.values.values()].map(v => String(v)).join("\n")
+  assert.ok(allSaved.includes("first"), "first message must be persisted if bar unmounts while waiting")
+  assert.ok(allSaved.includes("secondXY"), "follow-up text must be persisted if bar unmounts while waiting")
 })
