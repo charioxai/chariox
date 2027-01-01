@@ -30,7 +30,7 @@ function LatestUpdates({ navigator, subscription, openTurn }: {
     <p>{describe(subscription)}</p>
     <h3>Latest updates</h3>
     {!row.fired || lines?.length === 0 ? <p>Nothing yet.</p>
-      : !entry.connected ? <p>Connect {entry.kernel.name} to see updates.</p>
+      : !lines && !entry.connected ? <p>Connect {entry.kernel.name} to see updates.</p>
       : !lines ? <p>Checking deliveries…</p>
       : lines.slice(0, 3).map(({ title, turn, atMs, occurrenceId }) => {
         const summary = <>{project}: {title} <time dateTime={new Date(atMs).toISOString()}>{new Date(atMs).toLocaleString()}</time></>
