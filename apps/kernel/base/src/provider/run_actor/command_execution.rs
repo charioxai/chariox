@@ -734,6 +734,7 @@ pub fn execute_output_poll_command(
             process_outside_ended: false,
             turn_outcome: None,
             hook_context_delivered: false,
+            hook_context_delivered_at_ms: None,
             claude_notification_context: None,
             native_compactions: Vec::new(),
             skill_tool_delivery_acknowledgements,
@@ -764,6 +765,10 @@ pub fn execute_output_poll_command(
             resolved_variant: None,
             resolved_usage_tokens_total: poll.resolved_usage.and_then(|usage| usage.total_tokens),
             resolved_usage: poll.resolved_usage,
+            context_tokens_breakdown: poll
+                .resolved_usage
+                .and_then(|usage| usage.turn_accounting)
+                .and_then(crate::provider::ProviderContextTokens::from_accounting),
             model_usage: poll.model_usage,
             account_usage: (!poll.account_rate_limits.is_empty()).then(|| {
                 let limits = serde_json::Value::Array(poll.account_rate_limits);
@@ -859,6 +864,7 @@ pub fn execute_output_poll_command(
         process_outside_ended: false,
         turn_outcome: None,
         hook_context_delivered: false,
+        hook_context_delivered_at_ms: None,
         claude_notification_context: None,
         native_compactions: Vec::new(),
         skill_tool_delivery_acknowledgements,
@@ -889,6 +895,7 @@ pub fn execute_output_poll_command(
         resolved_variant: drain.resolved_variant,
         resolved_usage_tokens_total: drain.resolved_usage_tokens_total,
         resolved_usage: None,
+        context_tokens_breakdown: drain.context_tokens_breakdown,
         model_usage: drain.model_usage,
         account_usage: None,
         resolved_resume_state: None,

@@ -1420,6 +1420,7 @@ impl KernelRuntimeOwnedState {
                         prompt_id,
                         provider_run_id.to_string(),
                     )
+                    .with_provider(run.provider().to_string())
                     .with_prompt_metadata(&prompt)
                     .with_phase(crate::app::ActiveTurnPhase::AwaitingFirstOutput),
                 )

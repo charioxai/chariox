@@ -91,6 +91,26 @@ fn context_delivered_receipt_in_the_hook_event_file_is_reported_once() {
 }
 
 #[test]
+fn hook_receipt_carries_helpers_done_timestamp() {
+    let dir = crate::test_support::TestTempDir::new("claude-hook-receipt-at-ms");
+    let events = dir.join("events.jsonl");
+    std::fs::write(
+        &events,
+        "{\"at_ms\":1798600000123,\"hook_event_name\":\"CharioxContextDelivered\",\"hook_context_request_id\":\"r1\"}\n",
+    )
+    .unwrap();
+    let (mut state, mut batch) = parser_state();
+    state.env.insert(
+        "CHARIOX_CLAUDE_NATIVE_EVENTS".into(),
+        events.display().to_string(),
+    );
+    crate::provider::claude_runtime::hook_receipts::read_prompt_hook_events(&mut state, &mut batch)
+        .unwrap();
+    assert!(batch.hook_context_delivered);
+    assert_eq!(batch.hook_context_delivered_at_ms, Some(1_798_600_000_123));
+}
+
+#[test]
 fn notification_hook_starts_the_provider_turn_without_waiting_for_stdout_init() {
     let (mut state, _) = parser_state();
     state.active_turn_id = None;

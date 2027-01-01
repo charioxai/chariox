@@ -500,6 +500,12 @@ pub fn remember_start() {
     });
 }
 
+/// The installed path of this kernel as recorded at startup (before resolving
+/// symlinks such as `current/bin/chariox-kernel`).
+pub fn start_program() -> Option<PathBuf> {
+    START.get().map(|start| start.program.clone())
+}
+
 /// Reads the handover the previous program left when it started this one.
 pub fn receive() {
     let Some(path) = std::env::var_os(HANDOVER_ENV) else {

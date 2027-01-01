@@ -356,6 +356,19 @@ fn confine_command_around(
     }
     let own = existing_canonical(named.into_iter().map(|(_, path)| path).collect());
     let mut shared = existing_canonical(cli_paths());
+    if let Some(files) = environment
+        .get("CHARIOX_CLAUDE_SETTINGS_FILE")
+        .and_then(|settings| Path::new(settings).parent())
+    {
+        for (real, target) in super::claude::claude_hook_binary_bind_paths(files) {
+            if secrets.cover(&target) {
+                shared.push(target);
+            }
+            if secrets.cover(&real) && !shared.contains(&real) {
+                shared.push(real);
+            }
+        }
+    }
     shared.retain(|path| secrets.cover(path));
     for path in read_only {
         shared.push(path.canonicalize().map_err(|error| {

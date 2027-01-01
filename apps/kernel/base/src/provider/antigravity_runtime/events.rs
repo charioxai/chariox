@@ -1477,6 +1477,11 @@ fn record_prompt_usage(
         .map(str::to_string);
 
     if let Some(turn_accounting) = usage.turn_accounting {
+        if let Some(breakdown) =
+            crate::provider::ProviderContextTokens::from_accounting(turn_accounting)
+        {
+            batch.context_tokens_breakdown.get_or_insert(breakdown);
+        }
         let combined = match state.active_prompt_accounting {
             Some(existing) => add_accounting_usage(existing, turn_accounting),
             None => Some(turn_accounting),

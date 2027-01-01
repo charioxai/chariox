@@ -10,6 +10,7 @@ use super::launch_args::{normalized_claude_model, request_uses_metaagent_tools_o
 use super::mcp_config::{
     create_claude_runtime_files_root, materialize_request_claude_mcp_config, ClaudeRuntimeFilesRoot,
 };
+use super::native_hook::{CLAUDE_NATIVE_HOOK_ARG, CLAUDE_NATIVE_HOOK_BINARY_NAME};
 use super::usage_capture::materialize_claude_usage_capture;
 
 pub const CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS: usize = 8;
@@ -233,13 +234,27 @@ impl ClaudeNativeTuiFiles {
 pub fn prepare_claude_native_tui_files(
     request: &LaunchProviderRequest,
 ) -> Result<ClaudeNativeTuiFiles, DaemonError> {
+    let hook_target = preferred_claude_hook_target()?;
+    prepare_claude_native_tui_files_with_hook_binary(request, &hook_target)
+}
+
+pub fn prepare_claude_native_tui_files_with_hook_binary(
+    request: &LaunchProviderRequest,
+    hook_target: &Path,
+) -> Result<ClaudeNativeTuiFiles, DaemonError> {
     let root = create_claude_runtime_files_root()?;
     let events_file = root.path().join("events.jsonl");
     let context_file = root.path().join("hidden-context.txt");
     let context_response_dir = root.path().join("hook-context-responses");
     let permission_response_dir = root.path().join("permission-responses");
     let settings_file = root.path().join("settings.json");
-    let hook_handler_file = root.path().join("hook-handler.mjs");
+    let visitor =
+        crate::provider::visitor_place::shared_folder(&request.provider_config_overrides).is_some();
+    let hook_binary_file = if visitor {
+        crate::provider::visitor_place::hook_binary_path()
+    } else {
+        prepare_claude_hook_binary(root.path(), hook_target)?
+    };
     let usage_capture = materialize_claude_usage_capture(&root)?;
     let usage_file = usage_capture.usage_file().to_path_buf();
     let terminal_pane = (!request.client_interface.is_chariox()
@@ -269,14 +284,6 @@ pub fn prepare_claude_native_tui_files(
         operation: "prepare claude native context file",
         message: error.to_string(),
     })?;
-    fs::write(&hook_handler_file, claude_native_hook_handler()).map_err(|error| {
-        DaemonError::LocalTransport {
-            operation: "prepare claude native hook handler",
-            message: error.to_string(),
-        }
-    })?;
-    let visitor =
-        crate::provider::visitor_place::shared_folder(&request.provider_config_overrides).is_some();
     let settings_root = if visitor {
         PathBuf::from(crate::provider::visitor_place::RUNTIME_HOOKS_MOUNT)
     } else {
@@ -290,18 +297,17 @@ pub fn prepare_claude_native_tui_files(
     } else {
         super::usage_capture::claude_hook_node_command()
     };
-    let settings_hook_handler = settings_root.join("hook-handler.mjs");
     let settings_events_file = settings_root.join("events.jsonl");
     let settings_context_file = settings_root.join("hidden-context.txt");
     let settings_context_response_dir = settings_root.join("hook-context-responses");
     let settings_permission_response_dir = settings_root.join("permission-responses");
     let hook_command = claude_native_hook_command(
-        &settings_hook_handler,
+        &hook_binary_file,
+        hook_target,
         &settings_events_file,
         &settings_context_file,
         &settings_context_response_dir,
         &settings_permission_response_dir,
-        &hook_node_cmd,
         None,
     );
     let prompt_hooks = (0..CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS)
@@ -309,12 +315,12 @@ pub fn prepare_claude_native_tui_files(
             serde_json::json!({
                 "type": "command",
                 "command": claude_native_hook_command(
-                    &settings_hook_handler,
+                    &hook_binary_file,
+                    hook_target,
                     &settings_events_file,
                     &settings_context_file,
                     &settings_context_response_dir,
                     &settings_permission_response_dir,
-                    &hook_node_cmd,
                     Some(chunk_index),
                 )
             })
@@ -399,36 +405,157 @@ pub fn prepare_claude_native_tui_files(
     })
 }
 
+pub(in crate::provider) fn preferred_claude_hook_target() -> Result<PathBuf, DaemonError> {
+    #[cfg(unix)]
+    if let Some(program) = crate::hot_reload::start_program().filter(|path| path.is_file()) {
+        return Ok(program);
+    }
+    std::env::current_exe().map_err(|error| DaemonError::LocalTransport {
+        operation: "resolve claude native hook executable",
+        message: error.to_string(),
+    })
+}
+
+/// Materializes `<root>/chariox-hook` so Claude's `settings.json` hook path
+/// stays live for the entire lifetime of Claude:
+/// - Same filesystem: hard-links the canonical executable inode (0 extra disk
+///   bytes, shared page cache, survives old release removal and in-place binary
+///   replacement, and works inside confinement without external symlink targets).
+/// - Cross-filesystem (`EXDEV`): creates a Unix symlink to the un-canonicalized
+///   installed path (such as `<setup>/current/bin/chariox-kernel`), which
+///   survives atomic release flips and is re-pointed on hot reload.
+fn prepare_claude_hook_binary(root: &Path, target: &Path) -> Result<PathBuf, DaemonError> {
+    let hook_binary = root.join(CLAUDE_NATIVE_HOOK_BINARY_NAME);
+    let canonical = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
+    if fs::hard_link(&canonical, &hook_binary).is_ok() {
+        return Ok(hook_binary);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, &hook_binary).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "prepare claude native hook binary link",
+                message: error.to_string(),
+            }
+        })?;
+        Ok(hook_binary)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(&canonical, &hook_binary).map_err(|error| DaemonError::LocalTransport {
+            operation: "prepare claude native hook binary copy",
+            message: error.to_string(),
+        })?;
+        Ok(hook_binary)
+    }
+}
+
+/// Atomically refreshes `<root>/chariox-hook` when a new kernel release adopts
+/// a handed-over Claude process, so a cross-filesystem symlink (or hard link)
+/// never points to a removed release.
+#[cfg(unix)]
+pub fn refresh_claude_hook_binary_on_adopt(root: &Path) {
+    let hook_binary = root.join(CLAUDE_NATIVE_HOOK_BINARY_NAME);
+    if fs::symlink_metadata(&hook_binary).is_err() {
+        return;
+    }
+    let Ok(target) = preferred_claude_hook_target() else {
+        return;
+    };
+    let canonical = target.canonicalize().unwrap_or_else(|_| target.clone());
+    let temp_path = root.join(format!(
+        ".{CLAUDE_NATIVE_HOOK_BINARY_NAME}.{}.tmp",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&temp_path);
+    let staged = fs::hard_link(&canonical, &temp_path).is_ok()
+        || std::os::unix::fs::symlink(&target, &temp_path).is_ok();
+    if staged && fs::rename(&temp_path, &hook_binary).is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+}
+
+/// When `<root>/chariox-hook` is a cross-filesystem symlink, returns the
+/// `(real_canonical_file, symlink_target_path)` pair that confinement sandboxes
+/// (`bwrap`) must bind-mount read-only so the symlink resolves inside the mount
+/// namespace. Returns empty when `<root>/chariox-hook` is a same-fs hard link
+/// (already an in-root regular file).
+pub fn claude_hook_binary_bind_paths(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let hook_binary = root.join(CLAUDE_NATIVE_HOOK_BINARY_NAME);
+    if !fs::symlink_metadata(&hook_binary).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Vec::new();
+    }
+    let Ok(raw_target) = fs::read_link(&hook_binary) else {
+        return Vec::new();
+    };
+    let target = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        root.join(raw_target)
+    };
+    let Ok(real) = target.canonicalize() else {
+        return Vec::new();
+    };
+    vec![(real, target)]
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn hook_invocation_args(target: &Path) -> &'static str {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        if is_cargo_test_harness_binary(target) {
+            return "claude_native_hook_test_subprocess --ignored --nocapture";
+        }
+    }
+    let _ = target;
+    CLAUDE_NATIVE_HOOK_ARG
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn is_cargo_test_harness_binary(target: &Path) -> bool {
+    let in_deps = target
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .is_some_and(|name| name == "deps");
+    let test_prefix = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.starts_with("chariox_kernel_base-")
+                || name.starts_with("chariox_kernel-")
+                || name.starts_with("chariox_kernel_state-")
+        });
+    in_deps && test_prefix
+}
+
 fn claude_native_hook_command(
-    hook_handler_file: &Path,
+    hook_binary_file: &Path,
+    hook_target: &Path,
     events_file: &Path,
     context_file: &Path,
     context_response_dir: &Path,
     permission_response_dir: &Path,
-    node_command: &str,
     context_chunk_index: Option<usize>,
 ) -> String {
-    let quoted = |path: &Path| {
-        serde_json::to_string(&path.display().to_string())
-            .expect("serializing a filesystem path should not fail")
-    };
     let context_chunk = context_chunk_index
         .map(|index| format!(" CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK={index}"))
         .unwrap_or_default();
     format!(
         "CHARIOX_CLAUDE_NATIVE_EVENTS={} CHARIOX_CLAUDE_NATIVE_CONTEXT={} CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES={} CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES={}{} {} {}",
-        quoted(events_file),
-        quoted(context_file),
-        quoted(context_response_dir),
-        quoted(permission_response_dir),
+        shell_quote_path(events_file),
+        shell_quote_path(context_file),
+        shell_quote_path(context_response_dir),
+        shell_quote_path(permission_response_dir),
         context_chunk,
-        node_command,
-        quoted(hook_handler_file),
+        shell_quote_path(hook_binary_file),
+        hook_invocation_args(hook_target),
     )
-}
-
-fn claude_native_hook_handler() -> &'static str {
-    include_str!("native_tui_hook.mjs")
 }
 
 pub fn claude_native_tui_args(
@@ -501,13 +628,26 @@ mod tests {
     };
 
     use super::{
-        claude_native_hidden_context_room, claude_native_hook_handler, claude_native_tui_args,
+        claude_hook_binary_bind_paths, claude_native_hidden_context_room, claude_native_tui_args,
         ensure_claude_native_hidden_context_fits, fit_claude_native_hidden_context,
-        prepare_claude_native_tui_files, ClaudeNativeTuiFiles, CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES,
-        CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS, CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES,
-        CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS, CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
+        prepare_claude_hook_binary, prepare_claude_native_tui_files,
+        prepare_claude_native_tui_files_with_hook_binary, refresh_claude_hook_binary_on_adopt,
+        ClaudeNativeTuiFiles, CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES, CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS,
+        CLAUDE_NATIVE_HOOK_ARG, CLAUDE_NATIVE_HOOK_BINARY_NAME,
+        CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES, CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS,
+        CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
     };
     use crate::error::DaemonError;
+    use crate::provider::claude::native_hook::{
+        tests::test_hook_command, TEST_PERMISSION_WAIT_MS_ENV,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn next_stdout_file(root: &Path) -> std::path::PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        root.join(format!("hook-stdout-{id}.json"))
+    }
 
     #[test]
     fn claude_native_compaction_hooks_preserve_prompt_ids_and_payload_fields() {
@@ -573,30 +713,72 @@ mod tests {
 
     #[test]
     fn hook_auto_allows_only_bypass_permissions() {
-        let handler = claude_native_hook_handler();
-        let after_bypass_guard = handler
-            .split_once(
-                "  if (input.permission_mode === \"bypassPermissions\" && input.tool_name !== \"AskUserQuestion\") {\n",
-            )
-            .expect("ordinary tools bypass permission approval; questions must not")
-            .1;
-        let (ordinary_tools, permission_wait) = after_bypass_guard
-            .split_once("  clearTimeout(hookWatchdog)\n")
-            .expect("the decision wait follows the ordinary-tool bypass");
+        let request = LaunchProviderRequest::new(
+            "session-bypass-check",
+            "claude",
+            "claude-headless",
+            "default",
+            "sonnet",
+        );
+        let native =
+            prepare_claude_native_tui_files(&request).expect("native files should be prepared");
+        let root = native.events_file.parent().unwrap();
 
-        assert!(ordinary_tools.starts_with("    if (eventName === \"PermissionRequest\") {\n"));
-        assert!(ordinary_tools.contains("\n          hookEventName: \"PermissionRequest\","));
-        assert!(ordinary_tools.contains("\n            behavior: \"allow\"\n"));
-        assert!(ordinary_tools.contains("\n    }\n    process.exit(0)\n  }\n"));
-        assert!(!handler.contains("permissionDecision"));
-        assert!(!handler.contains("toolName.startsWith"));
-        assert!(permission_wait.contains(&format!(
-            concat!(
-                "\n    const deadline = input.tool_name === \"AskUserQuestion\" ? Infinity : ",
-                "Date.now() + {}\n    while (Date.now() < deadline) {{\n",
-            ),
-            super::CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS * 1000
-        )));
+        // Ordinary tool under bypassPermissions: PermissionRequest returns allow; PreToolUse emits nothing.
+        for (event_name, expect_allow) in [("PermissionRequest", true), ("PreToolUse", false)] {
+            let stdout_file = next_stdout_file(root);
+            let mut child = test_hook_command(&stdout_file)
+                .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
+                .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
+                .env(
+                    "CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES",
+                    &native.permission_response_dir,
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("hook handler should start");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    serde_json::json!({
+                        "hook_event_name": event_name,
+                        "permission_mode": "bypassPermissions",
+                        "tool_name": "Bash",
+                        "tool_input": { "command": "true" }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{event_name}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout_bytes = fs::read(&stdout_file).unwrap_or_default();
+            if expect_allow {
+                let response: serde_json::Value = serde_json::from_slice(&stdout_bytes).unwrap();
+                assert_eq!(
+                    response["hookSpecificOutput"]["hookEventName"],
+                    "PermissionRequest"
+                );
+                assert_eq!(
+                    response["hookSpecificOutput"]["decision"]["behavior"],
+                    "allow"
+                );
+                assert!(response.to_string().find("permissionDecision").is_none());
+            } else {
+                assert!(
+                    stdout_bytes.is_empty(),
+                    "{event_name} must emit no decision"
+                );
+            }
+        }
     }
 
     #[test]
@@ -727,13 +909,6 @@ mod tests {
 
     #[test]
     fn permission_request_hook_uses_permission_request_specific_decision_contract() {
-        if crate::process_spawn::command("node")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
         let request = LaunchProviderRequest::new(
             "session-hook-contract",
             "claude",
@@ -743,19 +918,15 @@ mod tests {
         );
         let native =
             prepare_claude_native_tui_files(&request).expect("native files should be prepared");
-        let hook_handler = native
-            .events_file
-            .parent()
-            .expect("events file should have a root")
-            .join("hook-handler.mjs");
+        let root = native.events_file.parent().unwrap();
         let contract: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../../../../../../fixtures/claude-permission-hook-contract.json"
         ))
         .expect("shared Claude permission contract should be valid JSON");
 
         for contract_case in contract {
-            let mut child = crate::process_spawn::command("node")
-                .arg(&hook_handler)
+            let stdout_file = next_stdout_file(root);
+            let mut child = test_hook_command(&stdout_file)
                 .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
                 .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
                 .env(
@@ -767,7 +938,7 @@ mod tests {
                     &native.permission_response_dir,
                 )
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("hook handler should start");
@@ -808,7 +979,8 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             let response: serde_json::Value =
-                serde_json::from_slice(&output.stdout).expect("hook response should be JSON");
+                serde_json::from_slice(&fs::read(&stdout_file).unwrap())
+                    .expect("hook response should be JSON");
             assert_eq!(
                 response["hookSpecificOutput"]["hookEventName"], "PermissionRequest",
                 "{}",
@@ -824,13 +996,6 @@ mod tests {
 
     #[test]
     fn question_hook_waits_for_the_person_in_every_mode_and_returns_the_answer() {
-        if crate::process_spawn::command("node")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
         let request = LaunchProviderRequest::new(
             "session-hook-question",
             "claude",
@@ -840,11 +1005,7 @@ mod tests {
         );
         let native =
             prepare_claude_native_tui_files(&request).expect("native files should be prepared");
-        let hook_handler = native
-            .events_file
-            .parent()
-            .expect("events file should have a root")
-            .join("hook-handler.mjs");
+        let root = native.events_file.parent().unwrap();
         let updated_input = serde_json::json!({
             "questions": [{ "question": "Red or blue?", "options": [{ "label": "Blue" }] }],
             "answers": { "Red or blue?": "Blue" }
@@ -854,8 +1015,8 @@ mod tests {
             ("PermissionRequest", "bypassPermissions"),
         ] {
             let before = fs::read_to_string(&native.events_file).unwrap_or_default();
-            let mut child = crate::process_spawn::command("node")
-                .arg(&hook_handler)
+            let stdout_file = next_stdout_file(root);
+            let mut child = test_hook_command(&stdout_file)
                 .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
                 .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
                 .env(
@@ -863,7 +1024,7 @@ mod tests {
                     &native.permission_response_dir,
                 )
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("hook handler should start");
@@ -916,8 +1077,10 @@ mod tests {
             let output = child
                 .wait_with_output()
                 .expect("hook handler should finish");
+            assert!(output.status.success());
             let response: serde_json::Value =
-                serde_json::from_slice(&output.stdout).expect("hook response should be JSON");
+                serde_json::from_slice(&fs::read(&stdout_file).unwrap())
+                    .expect("hook response should be JSON");
             assert_eq!(
                 response["hookSpecificOutput"]["decision"]["updatedInput"], updated_input,
                 "{mode}"
@@ -925,10 +1088,9 @@ mod tests {
         }
     }
 
-    /// The hook with its clock moved a day ahead once `jump` exists, so a
-    /// wait with a deadline ends and one without keeps waiting.
-    fn run_hook_until_the_clock_jumps(
+    fn run_permission_hook_with_short_deadline(
         tool_name: &str,
+        wait_ms: u64,
     ) -> (
         ClaudeNativeTuiFiles,
         std::process::Child,
@@ -944,57 +1106,18 @@ mod tests {
         );
         let native =
             prepare_claude_native_tui_files(&request).expect("native files should be prepared");
-        let root = native
-            .events_file
-            .parent()
-            .expect("events file should have a root")
-            .to_path_buf();
-        let armed = root.join("armed");
-        let jump = root.join("jump");
-        let saw_jump = root.join("saw-jump");
-        let preload = root.join("clock.cjs");
-        fs::write(
-            &preload,
-            format!(
-                "const fs = require('node:fs'); const now = Date.now; \
-                 let postEventCalls = 0, jumpedChecks = 0, noted = false; \
-                 Date.now = () => {{ \
-                   let eventWritten = false; \
-                   try {{ eventWritten = fs.statSync({:?}).size > 0; }} catch {{}} \
-                   if (eventWritten) {{ \
-                     postEventCalls += 1; \
-                     if (postEventCalls === 1) {{ \
-                       fs.writeFileSync({:?}, '1'); \
-                       return now(); \
-                     }} \
-                   }} \
-                   if (!eventWritten || !fs.existsSync({:?})) return now(); \
-                   jumpedChecks += 1; \
-                   if (jumpedChecks >= 2 && !noted) {{ \
-                     noted = true; \
-                     fs.writeFileSync({:?}, String(jumpedChecks)); \
-                   }} \
-                   return now() + 86400000; \
-                 }};",
-                native.events_file.to_string_lossy(),
-                armed.to_string_lossy(),
-                jump.to_string_lossy(),
-                saw_jump.to_string_lossy(),
-            ),
-        )
-        .expect("clock preload should write");
-        let mut child = crate::process_spawn::command("node")
-            .arg("--require")
-            .arg(&preload)
-            .arg(root.join("hook-handler.mjs"))
+        let root = native.events_file.parent().unwrap().to_path_buf();
+        let stdout_file = next_stdout_file(&root);
+        let mut child = test_hook_command(&stdout_file)
             .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
             .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
             .env(
                 "CHARIOX_CLAUDE_NATIVE_PERMISSION_RESPONSES",
                 &native.permission_response_dir,
             )
+            .env(TEST_PERMISSION_WAIT_MS_ENV, wait_ms.to_string())
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .expect("hook handler should start");
@@ -1034,29 +1157,14 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        let arm_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !armed.exists() {
-            assert!(
-                std::time::Instant::now() < arm_deadline,
-                "the hook never reached its permission wait"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        fs::write(&jump, "").expect("clock jump should write");
-        (native, child, request_id, saw_jump)
+        (native, child, request_id, stdout_file)
     }
 
     #[test]
     fn a_question_hook_has_no_deadline_while_a_tool_approval_hook_has_one() {
-        if crate::process_spawn::command("node")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
-        let (_approval_native, mut approval, _, _) = run_hook_until_the_clock_jumps("Bash");
-        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (_approval_native, mut approval, _, _) =
+            run_permission_hook_with_short_deadline("Bash", 200);
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let approval_status = loop {
             if let Some(status) = approval.try_wait().expect("hook state") {
                 break status;
@@ -1072,23 +1180,12 @@ mod tests {
             "expired approval hook should exit cleanly: {approval_status}"
         );
 
-        let (question_native, mut question, question_request_id, saw_jump) =
-            run_hook_until_the_clock_jumps("AskUserQuestion");
-        let jump_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !saw_jump.exists() {
-            assert!(
-                question.try_wait().expect("hook state").is_none(),
-                "a question waits for the person, however long it takes"
-            );
-            assert!(
-                std::time::Instant::now() < jump_deadline,
-                "the question hook never checked the jumped clock"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let (question_native, mut question, question_request_id, stdout_file) =
+            run_permission_hook_with_short_deadline("AskUserQuestion", 200);
+        std::thread::sleep(std::time::Duration::from_millis(450));
         assert!(
             question.try_wait().expect("hook state").is_none(),
-            "a question waits for the person, however long it takes"
+            "a question waits for the person past the tool-approval deadline"
         );
         crate::app::write_claude_permission_payload(
             question_native.context_file.to_str().unwrap(),
@@ -1103,8 +1200,8 @@ mod tests {
             "answered question hook should exit cleanly: {}",
             output.status
         );
-        let response: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("hook response should be JSON");
+        let response: serde_json::Value = serde_json::from_slice(&fs::read(&stdout_file).unwrap())
+            .expect("hook response should be JSON");
         assert_eq!(
             response["hookSpecificOutput"]["decision"]["behavior"],
             "allow"
@@ -1113,13 +1210,6 @@ mod tests {
 
     #[test]
     fn a_stopped_turn_denies_the_pending_call_and_tells_claude_to_stop() {
-        if crate::process_spawn::command("node")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
         let request = LaunchProviderRequest::new(
             "session-hook-stop",
             "claude",
@@ -1129,13 +1219,9 @@ mod tests {
         );
         let native =
             prepare_claude_native_tui_files(&request).expect("native files should be prepared");
-        let hook_handler = native
-            .events_file
-            .parent()
-            .expect("events file should have a root")
-            .join("hook-handler.mjs");
-        let mut child = crate::process_spawn::command("node")
-            .arg(&hook_handler)
+        let root = native.events_file.parent().unwrap();
+        let stdout_file = next_stdout_file(root);
+        let mut child = test_hook_command(&stdout_file)
             .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
             .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
             .env(
@@ -1143,7 +1229,7 @@ mod tests {
                 &native.permission_response_dir,
             )
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .expect("hook handler should start");
@@ -1194,8 +1280,9 @@ mod tests {
         let output = child
             .wait_with_output()
             .expect("hook handler should finish");
-        let response: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("hook response should be JSON");
+        assert!(output.status.success());
+        let response: serde_json::Value = serde_json::from_slice(&fs::read(&stdout_file).unwrap())
+            .expect("hook response should be JSON");
         assert_eq!(
             response["hookSpecificOutput"]["decision"]["interrupt"], true,
             "Claude must end the turn, not retry the call"
@@ -1204,13 +1291,6 @@ mod tests {
 
     #[test]
     fn ask_mode_permission_request_hook_returns_the_kernel_decision() {
-        if crate::process_spawn::command("node")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
         let request = LaunchProviderRequest::new(
             "session-hook-ask",
             "claude",
@@ -1220,14 +1300,10 @@ mod tests {
         );
         let native =
             prepare_claude_native_tui_files(&request).expect("native files should be prepared");
-        let hook_handler = native
-            .events_file
-            .parent()
-            .expect("events file should have a root")
-            .join("hook-handler.mjs");
+        let root = native.events_file.parent().unwrap().to_path_buf();
         let spawn_hook = |input: serde_json::Value| {
-            let mut child = crate::process_spawn::command("node")
-                .arg(&hook_handler)
+            let stdout_file = next_stdout_file(&root);
+            let mut child = test_hook_command(&stdout_file)
                 .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
                 .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
                 .env(
@@ -1239,7 +1315,7 @@ mod tests {
                     &native.permission_response_dir,
                 )
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("hook handler should start");
@@ -1249,7 +1325,7 @@ mod tests {
                 .expect("hook stdin should be piped")
                 .write_all(input.to_string().as_bytes())
                 .expect("hook input should write");
-            child
+            (child, stdout_file)
         };
         let recorded_request_ids = || {
             fs::read_to_string(&native.events_file)
@@ -1272,7 +1348,7 @@ mod tests {
             serde_json::json!({}),
         ] {
             let known = recorded_request_ids();
-            let child = spawn_hook(serde_json::json!({
+            let (child, stdout_file) = spawn_hook(serde_json::json!({
                 "hook_event_name": "PermissionRequest",
                 "permission_mode": "default",
                 "tool_name": "Bash",
@@ -1305,13 +1381,14 @@ mod tests {
                 "hook handler failed for {decision}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            let stdout_bytes = fs::read(&stdout_file).unwrap_or_default();
             if decision.get("behavior").is_none() {
                 // No decision: Claude falls back to its own dialog.
-                assert!(output.stdout.is_empty(), "{decision}");
+                assert!(stdout_bytes.is_empty(), "{decision}");
                 continue;
             }
             let response: serde_json::Value =
-                serde_json::from_slice(&output.stdout).expect("hook response should be JSON");
+                serde_json::from_slice(&stdout_bytes).expect("hook response should be JSON");
             assert_eq!(
                 response["hookSpecificOutput"]["hookEventName"],
                 "PermissionRequest"
@@ -1332,19 +1409,20 @@ mod tests {
         // return at once instead of waiting for a decision.
         for tool_name in [serde_json::json!(" "), serde_json::json!(7)] {
             let started = std::time::Instant::now();
-            let output = spawn_hook(serde_json::json!({
+            let (child, stdout_file) = spawn_hook(serde_json::json!({
                 "hook_event_name": "PermissionRequest",
                 "permission_mode": "default",
                 "tool_name": tool_name
-            }))
-            .wait_with_output()
-            .expect("hook handler should finish");
+            }));
+            let output = child
+                .wait_with_output()
+                .expect("hook handler should finish");
             assert!(
                 output.status.success(),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(output.stdout.is_empty());
+            assert!(fs::read(&stdout_file).unwrap_or_default().is_empty());
             assert!(started.elapsed() < std::time::Duration::from_secs(3));
         }
     }
@@ -1359,11 +1437,7 @@ mod tests {
             "sonnet",
         );
         let native = prepare_claude_native_tui_files(&request).unwrap();
-        let hook = native
-            .events_file
-            .parent()
-            .unwrap()
-            .join("hook-handler.mjs");
+        let root = native.events_file.parent().unwrap();
         // MP-08 / MP-10 / MP-11: print turns have already entered the kernel;
         // their dispatched envelope must not wait for a native prompt request.
         for context in [
@@ -1373,29 +1447,29 @@ mod tests {
         ] {
             fs::write(&native.context_file, &context).unwrap();
             let children = (0..CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS).map(|index| {
-                let mut child = crate::process_spawn::command("node").arg(&hook)
+                let stdout_file = next_stdout_file(root);
+                let mut child = test_hook_command(&stdout_file)
                     .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
                     .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
                     .env("CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES", &native.context_response_dir)
                     .env("CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK", index.to_string())
                     .env("CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE", "dispatched")
-                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                    .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
                     .spawn().unwrap();
                 child.stdin.take().unwrap().write_all(
                     br#"{"hook_event_name":"UserPromptSubmit","session_id":"print","prompt":"same prompt"}"#,
                 ).unwrap();
-                child
+                (index, stdout_file, child)
             }).collect::<Vec<_>>();
             let mut chunks = Vec::new();
-            for (_, output) in
-                outputs_in_completion_order(children.into_iter().enumerate().collect())
-            {
+            for (_, stdout_file, output) in outputs_in_completion_order(children) {
                 assert!(
                     output.status.success(),
                     "dispatched print context must not require a native response: {}",
                     String::from_utf8_lossy(&output.stderr)
                 );
-                let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                let value: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&stdout_file).unwrap()).unwrap();
                 chunks.push(
                     value["hookSpecificOutput"]["additionalContext"]
                         .as_str()
@@ -1410,14 +1484,14 @@ mod tests {
     /// Claude appends each prompt hook's additionalContext in the order the
     /// hooks finish, so the chunks must arrive in that order.
     fn outputs_in_completion_order(
-        children: Vec<(usize, std::process::Child)>,
-    ) -> Vec<(usize, std::process::Output)> {
+        children: Vec<(usize, std::path::PathBuf, std::process::Child)>,
+    ) -> Vec<(usize, std::path::PathBuf, std::process::Output)> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let count = children.len();
-        for (index, child) in children {
+        for (index, stdout_file, child) in children {
             let sender = sender.clone();
             std::thread::spawn(move || {
-                let _ = sender.send((index, child.wait_with_output().unwrap()));
+                let _ = sender.send((index, stdout_file, child.wait_with_output().unwrap()));
             });
         }
         receiver.iter().take(count).collect()
@@ -1428,15 +1502,9 @@ mod tests {
         let request =
             LaunchProviderRequest::new("skill-failure", "claude", "claude", "default", "haiku");
         let native = prepare_claude_native_tui_files(&request).unwrap();
-        let mut child = crate::process_spawn::command("node")
-            .arg(
-                native
-                    .events_file
-                    .parent()
-                    .unwrap()
-                    .join("hook-handler.mjs"),
-            )
-            .env("NODE_OPTIONS", "--max-old-space-size=1024")
+        let root = native.events_file.parent().unwrap();
+        let stdout_file = next_stdout_file(root);
+        let mut child = test_hook_command(&stdout_file)
             .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
             .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
             .env(
@@ -1445,7 +1513,7 @@ mod tests {
             )
             .env("CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS", "1")
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1482,7 +1550,7 @@ mod tests {
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(
-            output.stdout.is_empty(),
+            fs::read(&stdout_file).unwrap_or_default().is_empty(),
             "failed instructions must never become successful hook context"
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains("review package is missing"));
@@ -1501,11 +1569,7 @@ mod tests {
             "opus",
         );
         let native = prepare_claude_native_tui_files(&request).unwrap();
-        let hook = native
-            .events_file
-            .parent()
-            .unwrap()
-            .join("hook-handler.mjs");
+        let root = native.events_file.parent().unwrap();
         let large = format!("{}🦀END", "exact-record\n".repeat(3000));
         for (wanted, notification) in [
             (Some(large.as_str()), false),
@@ -1517,14 +1581,15 @@ mod tests {
             fs::write(&native.context_file, "STALE PREVIOUS TURN").unwrap();
             fs::write(&native.events_file, "").unwrap();
             let children = (0..CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS).rev().map(|index| {
-                let mut child = crate::process_spawn::command("node").arg(&hook)
+                let stdout_file = next_stdout_file(root);
+                let mut child = test_hook_command(&stdout_file)
                     .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
                     .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
                     .env("CHARIOX_CLAUDE_NATIVE_CONTEXT_RESPONSES", &native.context_response_dir)
                     .env("CHARIOX_CLAUDE_NATIVE_CONTEXT_CHUNK", index.to_string())
                     .env("CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS", "1")
                     .env("CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE", if notification { "dispatched" } else { "" })
-                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                    .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
                     .spawn().expect("official hook should start");
                 let input = serde_json::json!({
                     "hook_event_name": "UserPromptSubmit",
@@ -1536,7 +1601,7 @@ mod tests {
                     },
                 });
                 serde_json::to_writer(child.stdin.take().unwrap(), &input).unwrap();
-                (index, child)
+                (index, stdout_file, child)
             }).collect::<Vec<_>>();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let event = loop {
@@ -1567,14 +1632,15 @@ mod tests {
                 .unwrap();
             }
             let mut chunks = Vec::new();
-            for (_, output) in outputs_in_completion_order(children) {
+            for (_, stdout_file, output) in outputs_in_completion_order(children) {
+                let stdout_bytes = fs::read(&stdout_file).unwrap_or_default();
                 if wanted.is_none() {
                     assert_eq!(
                         output.status.code(),
                         Some(2),
                         "missing current context must block the prompt"
                     );
-                    assert!(output.stdout.is_empty());
+                    assert!(stdout_bytes.is_empty());
                 } else {
                     assert!(
                         output.status.success(),
@@ -1582,7 +1648,7 @@ mod tests {
                         String::from_utf8_lossy(&output.stderr)
                     );
                     let response: serde_json::Value =
-                        serde_json::from_slice(&output.stdout).unwrap();
+                        serde_json::from_slice(&stdout_bytes).unwrap();
                     let chunk = response["hookSpecificOutput"]["additionalContext"]
                         .as_str()
                         .unwrap();
@@ -1710,13 +1776,6 @@ mod tests {
 
     #[test]
     fn session_start_hook_removes_materialized_mcp_credentials() {
-        if crate::process_spawn::command("node")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
         let request = LaunchProviderRequest::new(
             "session-1",
             "claude",
@@ -1737,16 +1796,12 @@ mod tests {
             .mcp_config_file()
             .expect("MCP config path should exist")
             .to_path_buf();
-        let hook_handler = native
-            .events_file
-            .parent()
-            .expect("events file should have a root")
-            .join("hook-handler.mjs");
-        let mut child = crate::process_spawn::command("node")
-            .arg(hook_handler)
+        let root = native.events_file.parent().unwrap();
+        let stdout_file = next_stdout_file(root);
+        let mut child = test_hook_command(&stdout_file)
             .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .expect("hook handler should start");
@@ -1777,16 +1832,12 @@ mod tests {
         let request =
             LaunchProviderRequest::new("session-1", "claude", "claude", "default", "haiku");
         let native = prepare_claude_native_tui_files(&request).unwrap();
-        let hook = native
-            .events_file
-            .parent()
-            .unwrap()
-            .join("hook-handler.mjs");
-        let mut child = crate::process_spawn::command("node")
-            .arg(hook)
+        let root = native.events_file.parent().unwrap();
+        let stdout_file = next_stdout_file(root);
+        let mut child = test_hook_command(&stdout_file)
             .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1803,17 +1854,13 @@ mod tests {
         let request =
             LaunchProviderRequest::new("session-1", "claude", "claude", "default", "haiku");
         let native = prepare_claude_native_tui_files(&request).unwrap();
-        let hook = native
-            .events_file
-            .parent()
-            .unwrap()
-            .join("hook-handler.mjs");
-        let mut child = crate::process_spawn::command("node")
-            .arg(hook)
+        let root = native.events_file.parent().unwrap();
+        let stdout_file = next_stdout_file(root);
+        let mut child = test_hook_command(&stdout_file)
             .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
             .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1841,21 +1888,17 @@ mod tests {
         let request =
             LaunchProviderRequest::new("session-1", "claude", "claude", "default", "haiku");
         let native = prepare_claude_native_tui_files(&request).unwrap();
+        let root = native.events_file.parent().unwrap().to_path_buf();
         let ids = "<chariox-work-context>work_id `work-1` origin_prompt_id `prompt-1`</chariox-work-context>";
         fs::write(format!("{}.turn-ids", native.context_file.display()), ids).unwrap();
-        let hook = native
-            .events_file
-            .parent()
-            .unwrap()
-            .join("hook-handler.mjs");
         let run = |source: &str| {
-            let mut child = crate::process_spawn::command("node")
-                .arg(&hook)
+            let stdout_file = next_stdout_file(&root);
+            let mut child = test_hook_command(&stdout_file)
                 .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
                 .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
                 .env("CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE", "dispatched")
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -1875,7 +1918,7 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            String::from_utf8(output.stdout).unwrap()
+            fs::read_to_string(&stdout_file).unwrap_or_default()
         };
         let compacted: serde_json::Value = serde_json::from_str(&run("compact"))
             .expect("a compaction must answer with the running turn's ids");
@@ -1898,6 +1941,7 @@ mod tests {
         let request =
             LaunchProviderRequest::new("session-1", "claude", "claude", "default", "haiku");
         let native = prepare_claude_native_tui_files(&request).unwrap();
+        let root = native.events_file.parent().unwrap().to_path_buf();
         let ids = |turn: &str| {
             format!(
                 "<chariox-work-context>work_id `work-{turn}` origin_prompt_id `prompt-{turn}`</chariox-work-context>\n<chariox-agent-message-origin>use `prompt-{turn}` in this turn</chariox-agent-message-origin>"
@@ -1906,14 +1950,9 @@ mod tests {
         let turn_ids = format!("{}.turn-ids", native.context_file.display());
         fs::write(&turn_ids, ids("A")).unwrap();
         fs::write(&native.events_file, "").unwrap();
-        let hook = native
-            .events_file
-            .parent()
-            .unwrap()
-            .join("hook-handler.mjs");
         let start = |input: serde_json::Value| {
-            let mut child = crate::process_spawn::command("node")
-                .arg(&hook)
+            let stdout_file = next_stdout_file(&root);
+            let mut child = test_hook_command(&stdout_file)
                 .env("CHARIOX_CLAUDE_NATIVE_EVENTS", &native.events_file)
                 .env("CHARIOX_CLAUDE_NATIVE_CONTEXT", &native.context_file)
                 .env(
@@ -1922,7 +1961,7 @@ mod tests {
                 )
                 .env("CHARIOX_CLAUDE_PROMPT_CONTEXT_SOURCE", "dispatched")
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -1932,10 +1971,10 @@ mod tests {
                 .unwrap()
                 .write_all(input.to_string().as_bytes())
                 .unwrap();
-            child
+            (child, stdout_file)
         };
         // Turn B: the kernel answers the notification's context request.
-        let notification = start(serde_json::json!({
+        let (notification, _notif_out) = start(serde_json::json!({
             "hook_event_name": "UserPromptSubmit",
             "session_id": "s-1",
             "prompt": "<task-notification><task-id>bg1</task-id><status>completed</status></task-notification>",
@@ -1974,13 +2013,12 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         // A compaction during turn B.
-        let output = start(serde_json::json!({
+        let (compact_child, compact_out) = start(serde_json::json!({
             "hook_event_name": "SessionStart", "source": "compact", "session_id": "s-1",
-        }))
-        .wait_with_output()
-        .unwrap();
+        }));
+        let output = compact_child.wait_with_output().unwrap();
         assert!(output.status.success());
-        let restored = String::from_utf8(output.stdout).unwrap();
+        let restored = fs::read_to_string(&compact_out).unwrap_or_default();
         assert!(
             restored.contains("prompt-B") && restored.contains("work-B"),
             "the compaction must name turn B's ids: {restored}"
@@ -2222,7 +2260,7 @@ mod tests {
         let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
-            "SessionStart hook must resolve Node outside /bin/sh PATH (cmd={command}, stderr={})",
+            "SessionStart hook must run without PATH (cmd={command}, stderr={})",
             String::from_utf8_lossy(&output.stderr)
         );
         let events = fs::read_to_string(&files.events_file).unwrap();
@@ -2230,6 +2268,158 @@ mod tests {
             events.contains("\"SessionStart\""),
             "SessionStart hook must record event in events.jsonl, got: {events}"
         );
+    }
+
+    #[test]
+    fn no_hook_command_starts_node_and_script_is_deleted() {
+        let deleted_script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/provider/claude/native_tui_hook.mjs");
+        assert!(
+            !deleted_script.exists(),
+            "native_tui_hook.mjs must be deleted: {}",
+            deleted_script.display()
+        );
+
+        let dir = crate::test_support::TestTempDir::new("claude-hook-no-node");
+        let fake_kernel = dir.path().join("chariox-kernel");
+        fs::write(&fake_kernel, b"#!/bin/sh\nexit 0\n").unwrap();
+        let request = LaunchProviderRequest::new(
+            "session-no-node",
+            "claude",
+            "claude-headless",
+            "default",
+            "sonnet",
+        );
+        let files = prepare_claude_native_tui_files_with_hook_binary(&request, &fake_kernel)
+            .expect("native files should be prepared");
+        let root = files.settings_file.parent().unwrap();
+        assert!(root.join(CLAUDE_NATIVE_HOOK_BINARY_NAME).exists());
+        assert!(!root.join("hook-handler.mjs").exists());
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&files.settings_file).unwrap()).unwrap();
+        let hooks = settings["hooks"].as_object().unwrap();
+        let mut command_count = 0usize;
+        for (event_name, entries) in hooks {
+            for entry in entries.as_array().unwrap() {
+                for hook in entry["hooks"].as_array().unwrap() {
+                    let command = hook["command"].as_str().unwrap();
+                    assert!(
+                        !command.contains("node") && !command.contains(".mjs"),
+                        "hook {event_name} must not invoke Node or .mjs: {command}"
+                    );
+                    assert!(
+                        command.contains(CLAUDE_NATIVE_HOOK_BINARY_NAME)
+                            && command.contains(CLAUDE_NATIVE_HOOK_ARG),
+                        "hook {event_name} must invoke native kernel subcommand: {command}"
+                    );
+                    command_count += 1;
+                }
+            }
+        }
+        // 7 single-hook events + 8 UserPromptSubmit hooks = 15 hook commands.
+        assert_eq!(command_count, 7 + CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_binary_survives_release_removal_in_place_replacement_and_hot_reload() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::TestTempDir::new("claude-hook-lifetime");
+        let release_old = dir.path().join("releases/0.1.2/bin");
+        let release_new = dir.path().join("releases/0.1.3/bin");
+        let current_link = dir.path().join("current");
+        let runtime_root = dir.path().join("runtime-root");
+        fs::create_dir_all(&release_old).unwrap();
+        fs::create_dir_all(&release_new).unwrap();
+        fs::create_dir_all(&runtime_root).unwrap();
+
+        let old_bin = release_old.join("chariox-kernel");
+        let new_bin = release_new.join("chariox-kernel");
+        fs::write(&old_bin, b"#!/bin/sh\necho old-release\n").unwrap();
+        fs::write(&new_bin, b"#!/bin/sh\necho new-release\n").unwrap();
+        fs::set_permissions(&old_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("releases/0.1.2"), &current_link).unwrap();
+
+        let stable_target = current_link.join("bin/chariox-kernel");
+        let hook_binary = prepare_claude_hook_binary(&runtime_root, &stable_target).unwrap();
+        assert!(
+            !fs::symlink_metadata(&hook_binary)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "same-fs preparation should hard-link"
+        );
+        assert!(claude_hook_binary_bind_paths(&runtime_root).is_empty());
+
+        // 1. Delete old release folder and replace `current` atomically; hard link keeps running!
+        let next_link = dir.path().join("current.next");
+        std::os::unix::fs::symlink(dir.path().join("releases/0.1.3"), &next_link).unwrap();
+        fs::rename(&next_link, &current_link).unwrap();
+        fs::remove_dir_all(dir.path().join("releases/0.1.2")).unwrap();
+
+        let output = crate::process_spawn::command(&hook_binary)
+            .output()
+            .expect("hard-linked hook binary must run even after old release folder is removed");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "old-release"
+        );
+
+        // 2. Replace new_bin in place (unlink + rename); a hard link created against it survives.
+        let replaced_root = dir.path().join("replaced-root");
+        fs::create_dir_all(&replaced_root).unwrap();
+        let hook_bin_2 = prepare_claude_hook_binary(&replaced_root, &new_bin).unwrap();
+        let replacement = release_new.join("chariox-kernel.new");
+        fs::write(&replacement, b"#!/bin/sh\necho replaced\n").unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&replacement, &new_bin).unwrap();
+        let output = crate::process_spawn::command(&hook_bin_2)
+            .output()
+            .expect("hard-linked hook binary must survive in-place replacement");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "new-release"
+        );
+
+        // 3. Cross-fs symlink fallback: points to stable `current/bin/chariox-kernel`,
+        // survives release flip + old release deletion, and exposes bind paths for bwrap.
+        let symlink_root = dir.path().join("symlink-root");
+        fs::create_dir_all(&symlink_root).unwrap();
+        let symlink_hook = symlink_root.join(CLAUDE_NATIVE_HOOK_BINARY_NAME);
+        std::os::unix::fs::symlink(&stable_target, &symlink_hook).unwrap();
+        let binds = claude_hook_binary_bind_paths(&symlink_root);
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].0, new_bin.canonicalize().unwrap());
+        assert_eq!(binds[0].1, stable_target);
+        let output = crate::process_spawn::command(&symlink_hook)
+            .output()
+            .expect("cross-fs symlink hook must follow flipped current link");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "replaced");
+
+        // 4. Hot-reload adoption refreshes `<root>/chariox-hook` atomically.
+        refresh_claude_hook_binary_on_adopt(&symlink_root);
+        assert!(fs::symlink_metadata(&symlink_hook).is_ok());
+
+        // 5. Missing target on a broken symlink fails cleanly (non-zero, no hang).
+        let broken_root = dir.path().join("broken-root");
+        fs::create_dir_all(&broken_root).unwrap();
+        let broken_hook = broken_root.join(CLAUDE_NATIVE_HOOK_BINARY_NAME);
+        std::os::unix::fs::symlink(dir.path().join("gone/chariox-kernel"), &broken_hook).unwrap();
+        assert!(claude_hook_binary_bind_paths(&broken_root).is_empty());
+        let output = crate::process_spawn::command("/bin/sh")
+            .args([
+                "-c",
+                &format!("'{}' --claude-native-hook", broken_hook.display()),
+            ])
+            .output()
+            .expect("shell should run");
+        assert!(!output.status.success());
     }
     #[test]
     fn fit_claude_native_hidden_context_trims_task_recovery_only_by_missing_bytes() {

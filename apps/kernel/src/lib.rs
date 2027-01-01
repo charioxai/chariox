@@ -210,6 +210,9 @@ pub(crate) use chariox_kernel_base::workspace_live_sync_journal;
 pub use chariox_kernel_device::voice;
 
 pub use app::{DaemonApp, DaemonAppLifecycleExt};
+pub use chariox_kernel_base::provider::{
+    run_claude_native_hook_from_process, CLAUDE_NATIVE_HOOK_ARG,
+};
 pub use config::DaemonConfig;
 pub use error::DaemonError;
 pub use transport::relay_client::local_browser::local_ui::run_local_ui_ticket_cli;
@@ -239,6 +242,15 @@ mod lib_tests;
 pub(crate) mod test_support;
 #[cfg(test)]
 pub(crate) use chariox_kernel_base::test_temp_dir;
+
+#[cfg(all(test, feature = "test-group-surface"))]
+mod claude_native_hook_test_subprocess_harness {
+    #[test]
+    #[ignore]
+    fn claude_native_hook_test_subprocess() {
+        chariox_kernel_base::provider::run_claude_native_hook_for_test_subprocess();
+    }
+}
 
 #[cfg(all(feature = "native-display", target_os = "linux"))]
 pub use chariox_kernel_display::display_native;

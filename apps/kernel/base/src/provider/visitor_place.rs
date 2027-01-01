@@ -37,6 +37,7 @@ pub const PROFILE_MOUNT: &str = "/profile";
 pub const PROFILE_PROJECTS_MOUNT: &str = "/profile/projects";
 pub const PROFILE_PROJECT_MOUNT: &str = "/profile/projects/-files";
 pub const RUNTIME_HOOKS_MOUNT: &str = "/run/visitor/hooks";
+pub const RUNTIME_HOOK_BINARY_MOUNT: &str = "/run/visitor/bin/chariox-hook";
 #[cfg(target_os = "linux")]
 const RUNTIME_BIN_MOUNT: &str = "/run/visitor/bin";
 #[cfg(target_os = "linux")]
@@ -662,6 +663,12 @@ pub fn hook_node_path() -> Option<PathBuf> {
     }
 }
 
+/// Hook helper binary path written into hook settings so the helper also starts
+/// when it lies on another file system.
+pub fn hook_binary_path() -> PathBuf {
+    PathBuf::from(RUNTIME_HOOK_BINARY_MOUNT)
+}
+
 /// One ordered mount operation inside a visitor's Bubblewrap view.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
@@ -759,6 +766,7 @@ fn sanitized_visitor_path(
 #[cfg(target_os = "linux")]
 struct VisitorHookMounts<'a> {
     real_node: Option<&'a Path>,
+    real_hook_binary: Option<&'a Path>,
     hook_dir: Option<&'a Path>,
 }
 
@@ -807,6 +815,25 @@ fn visible(
                 PathBuf::from(RUNTIME_NODE_MOUNT),
             ));
         }
+    }
+    let fallback_hook_binary = hooks
+        .real_hook_binary
+        .is_none()
+        .then(|| {
+            hooks.hook_dir.and_then(|hook_dir| {
+                super::claude::claude_hook_binary_bind_paths(hook_dir)
+                    .into_iter()
+                    .next()
+                    .map(|(real, _)| real)
+            })
+        })
+        .flatten();
+    if let Some(real) = hooks.real_hook_binary.or(fallback_hook_binary.as_deref()) {
+        include_runtime_bin = true;
+        view.mounts.push(Mount::ReadOnly(
+            real.to_path_buf(),
+            PathBuf::from(RUNTIME_HOOK_BINARY_MOUNT),
+        ));
     }
     view.mounts
         .push(Mount::Writable(place.files(), PathBuf::from(FILES_MOUNT)));
@@ -859,10 +886,19 @@ fn visible(
         ));
         for entry in std::fs::read_dir(hook_dir).into_iter().flatten().flatten() {
             let path = entry.path();
+            if path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                continue;
+            }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if name == "settings.json" || path.extension().is_some_and(|kind| kind == "mjs") {
+            if name == "settings.json"
+                || name == super::claude::CLAUDE_NATIVE_HOOK_BINARY_NAME
+                || path.extension().is_some_and(|kind| kind == "mjs")
+            {
                 view.mounts.push(Mount::ReadOnly(
                     path,
                     PathBuf::from(RUNTIME_HOOKS_MOUNT).join(&name),
@@ -938,6 +974,40 @@ fn visible(
     (view, sandbox_program)
 }
 
+#[cfg(target_os = "linux")]
+fn path_untraversable_in_userns(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|meta| meta.uid()) else {
+        return false;
+    };
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if let Ok(meta) = std::fs::metadata(dir) {
+            if meta.uid() != uid && (meta.mode() & 0o001) == 0 {
+                return true;
+            }
+        }
+        current = dir.parent();
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn stage_hook_binary_for_userns(place: &VisitorPlace, real: &Path) -> PathBuf {
+    if !path_untraversable_in_userns(real) {
+        return real.to_path_buf();
+    }
+    let staged = place.root.join("chariox-hook-bin");
+    let _ = std::fs::remove_file(&staged);
+    if std::fs::hard_link(real, &staged).is_ok() {
+        return staged;
+    }
+    if std::fs::copy(real, &staged).is_ok() {
+        return staged;
+    }
+    real.to_path_buf()
+}
+
 /// The launch of a visitor's agent inside its view. It fails when the view cannot be made; nothing
 /// runs outside it.
 #[cfg(target_os = "linux")]
@@ -991,6 +1061,20 @@ pub fn fence(
         }
         None => None,
     };
+    let real_hook_binary = hook_dir
+        .as_deref()
+        .and_then(|dir| {
+            super::claude::claude_hook_binary_bind_paths(dir)
+                .into_iter()
+                .next()
+                .map(|(real, _)| real)
+                .or_else(|| {
+                    super::claude::preferred_claude_hook_target()
+                        .ok()
+                        .and_then(|path| path.canonicalize().ok())
+                })
+        })
+        .map(|real| stage_hook_binary_for_userns(&place, &real));
     let change_shared = started_with(&request.provider_config_overrides).change_files;
     let (view, sandbox_program) = visible(
         &program,
@@ -1001,6 +1085,7 @@ pub fn fence(
         &launch.pty_env,
         VisitorHookMounts {
             real_node: real_node.as_deref(),
+            real_hook_binary: real_hook_binary.as_deref(),
             hook_dir: hook_dir.as_deref(),
         },
     );
