@@ -518,7 +518,7 @@ test('row 87: assembled Linux bundle ships every deploy/local-linux file and pas
   await put(join(userStubs, 'node'), '#!/bin/sh\ncase "$1" in --version|-v) echo v24.11.0 ;; esac\n', 0o755);
   await put(join(userStubs, 'systemctl'), `#!/bin/sh
 case "$*" in
-  *is-active*|*is-enabled*) [ -e "${root}/service-active" ] ;;
+  *is-active*|*is-enabled*) [ -e "${root}/service-active" ] || exit 1 ;;
   *"start chariox-kernel.service"*|*"restart chariox-kernel.service"*) touch "${root}/service-active" ;;
   *"show --property MainPID"*) echo 0 ;;
   *"show --property ActiveState"*) if [ -e "${root}/service-active" ]; then echo active; else echo inactive; fi ;;
@@ -562,6 +562,7 @@ exit 0
   await writeFile(join(options.output, source), 'updated SDK');
   const update = runUserInstall();
   assert.equal(update.status, 0, update.stderr);
+  assert.ok(await stat(join(root, 'service-active')));
   assert.notEqual(await realpath(current), first);
   assert.equal(await readFile(join(current, source), 'utf8'), 'updated SDK');
   await rm(join(options.output, native));
