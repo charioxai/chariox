@@ -188,7 +188,7 @@ impl Workload {
         }
         for (name, command) in commands {
             script.push_str(&format!(
-                "{command} 2>\"$0/{name}.err\" & echo $! > \"$0/{name}.pid\"; "
+                "{command} 2>\"$0/{name}.err\" & echo $! > \"$0/{name}.pid.tmp\" && mv \"$0/{name}.pid.tmp\" \"$0/{name}.pid\"; "
             ));
         }
         script.push_str("wait");
@@ -641,7 +641,7 @@ fn pressure_pauses_the_newest_growing_command_before_stopping_any_in_cgroups() {
 #[test]
 fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
     let pool = pool(4096);
-    let wrapper = "sh -c 'sed 2d \"$1/alloc.py\" > \"$1/grow.py\"; python3 \"$1/grow.py\" 300 100 3000 & echo $! > \"$1/grow.pid\"; exec sleep 2' sh \"$0\"";
+    let wrapper = "sh -c 'sed 2d \"$1/alloc.py\" > \"$1/grow.py\"; python3 \"$1/grow.py\" 300 100 3000 & echo $! > \"$1/grow.pid.tmp\" && mv \"$1/grow.pid.tmp\" \"$1/grow.pid\"; exec sleep 2' sh \"$0\"";
     let workload = Workload::run(
         domain(&pool, "agent", false),
         &[("wrapper", wrapper.into())],
@@ -654,7 +654,6 @@ fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(50));
     let grower = std::fs::read_to_string(workload.dir.join("grow.pid"))
         .unwrap()
         .trim()
@@ -809,7 +808,7 @@ fn a_pause_held_by_a_launch_reservation_ends_with_the_room_and_need_that_decided
 /// stands still (`resident >= 800 MiB && measured_growth == 0`), matching `pressure_in()`.
 #[cfg(target_os = "linux")]
 fn start_sibling_holder_and_grower(pool: &Arc<pool::Pool>) -> Workload {
-    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid\"; python3 \"$1/grow.py\" 300 48 1000 \"$1/grow_go\" & echo $! > \"$1/grow.pid\"; wait' sh \"$0\"";
+    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid.tmp\" && mv \"$1/big.pid.tmp\" \"$1/big.pid\"; python3 \"$1/grow.py\" 300 48 1000 \"$1/grow_go\" & echo $! > \"$1/grow.pid.tmp\" && mv \"$1/grow.pid.tmp\" \"$1/grow.pid\"; wait' sh \"$0\"";
     let workload = Workload::gated(domain(pool, "agent", false), &[("jobs", jobs.into())]);
     std::fs::write(
         workload.dir.join("grow.py"),

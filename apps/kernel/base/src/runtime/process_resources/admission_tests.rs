@@ -783,7 +783,7 @@ fn a_known_heavy_job_keeps_its_admission_when_its_shell_runs_a_second_job() {
     std::fs::write(
         shell.dir.join("jobs.sh"),
         format!(
-            "{} 2>\"$1/first.err\" &\necho $! > \"$1/first.pid\"\nwhile [ ! -e \"$1/second\" ]; do :; done\nsleep 1 2>\"$1/second.err\" &\necho $! > \"$1/second.pid\"\nwait\n",
+            "{} 2>\"$1/first.err\" &\necho $! > \"$1/first.pid.tmp\" && mv \"$1/first.pid.tmp\" \"$1/first.pid\"\nwhile [ ! -e \"$1/second\" ]; do :; done\nsleep 1 2>\"$1/second.err\" &\necho $! > \"$1/second.pid.tmp\" && mv \"$1/second.pid.tmp\" \"$1/second.pid\"\nwait\n",
             heavy(600, 0, 8)
         ),
     )

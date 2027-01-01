@@ -2557,7 +2557,7 @@ mod launcher_pause_tests {
             &[("jobs", "sh \"$0/jobs.sh\" \"$0\"".into())],
         );
         std::fs::write(shell.dir.join("jobs.sh"),
-            "sleep 3 &\necho $! > \"$1/first.pid\"\nwhile [ ! -e \"$1/second\" ]; do :; done\nsleep 4 &\necho $! > \"$1/second.pid\"\nwait\necho done > \"$1/done\"\n").unwrap();
+            "sleep 3 &\necho $! > \"$1/first.pid.tmp\" && mv \"$1/first.pid.tmp\" \"$1/first.pid\"\nwhile [ ! -e \"$1/second\" ]; do :; done\nsleep 4 &\necho $! > \"$1/second.pid.tmp\" && mv \"$1/second.pid.tmp\" \"$1/second.pid\"\nwait\necho done > \"$1/done.tmp\" && mv \"$1/done.tmp\" \"$1/done\"\n").unwrap();
         shell.go(&["jobs"]);
         until("first.pid was not written", || {
             shell.dir.join("first.pid").exists()
