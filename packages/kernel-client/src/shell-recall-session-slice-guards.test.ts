@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { createDefaultShellContext, parseShellCommand } from "./shell-core.js"
 import { makeSession } from "./shell-executor.test-support.js"
+import { recordedSessionStateReply } from "./recorded-kernel-wire.test-support.js"
 import { executePromptSettingsCommand } from "./shell-prompt-settings-command.js"
 import { executeRecallCommand } from "./shell-recall-command.js"
 import { formatPromptBlob, formatPromptReply, formatPromptSummary, formatRecallEvents, formatSemanticRecallMatches } from "./shell-recall-format.js"
@@ -76,7 +77,7 @@ test("shell-recall-format survives out-of-range timestamps, NaN scores, and non-
 })
 
 test("shell-session-attachment rejects inherited variants and malformed SessionAttached payloads", async () => {
-  const inheritedState = Object.create({ SessionState: { session: makeSession({ id: "s1" }) } })
+  const inheritedState = Object.create(recordedSessionStateReply({ replaceSession: makeSession({ id: "s1" }) }))
   assert.throws(() => expectSessionState(inheritedState), /expected SessionStateLoaded/)
 
   await assert.rejects(

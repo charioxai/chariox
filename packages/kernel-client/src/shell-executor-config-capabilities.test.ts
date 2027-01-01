@@ -12,6 +12,7 @@ import type {
 } from "./kernel-types.js"
 import { applyShellCommandResult, createDefaultShellContext, parseShellCommand } from "./shell-core.js"
 import { executeShellCommand } from "./shell-executor.js"
+import { recordedSessionStateReply } from "./recorded-kernel-wire.test-support.js"
 import {
   fakeClient,
   makeAgent,
@@ -50,7 +51,7 @@ test("MP-08 Skills listing uses catalog Project identity, never workspace discov
   const requests: Record<string, unknown>[] = []
   const client = { send: async (request: Record<string, unknown>) => {
     requests.push(request)
-    if ("GetSessionState" in request) return { SessionState: { session: makeSession({ project_id: "folderless-project" }) } }
+    if ("GetSessionState" in request) return recordedSessionStateReply({ replaceSession: makeSession({ project_id: "folderless-project" }) })
     return { SkillsV2: { result: { kind: "catalog", revision: 1, skills: [
       { skill: { id: "skill-1", name: "qa", description: "QA checks" }, effective_state: "manual", also_in_provider: "Codex" },
     ], packages: [], native: [], metadata_budget_percent: 1 } } }
