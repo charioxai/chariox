@@ -114,8 +114,15 @@ function options() {
     const input = el(name);
     (input.closest('label') || input).hidden = unsupported;
   }
-  el('untilRow').hidden = unsupported || !el('repeat').value;
-  el('until').required = !el('untilRow').hidden;
+  const untilHidden = unsupported || !el('repeat').value;
+  el('untilRow').hidden = untilHidden;
+  el('until').required = !untilHidden;
+  el('until').disabled = untilHidden;
+  if (untilHidden) {
+    el('until').setCustomValidity('');
+  } else {
+    readDateField('until');
+  }
 }
 el('allDay').onchange = dateInputs;
 el('calendar').onchange = options;
@@ -195,9 +202,11 @@ export function eventSheet(invoke, refresh) {
       datePicker?.open(id, trigger, { focusGrid: true });
     });
   }
-  el('repeat').addEventListener('change', () => {
-    if (!el('repeat').value && datePicker?.activeField() === 'until') datePicker.close();
-  });
+  for (const id of ['repeat', 'calendar']) {
+    el(id).addEventListener('change', () => {
+      if (el('untilRow').hidden && datePicker?.activeField() === 'until') datePicker.close();
+    });
+  }
   el('startDate').addEventListener('change', () => {
     syncWhen('start', true);
     datePicker?.sync('startDate', el('startDate').dataset.iso);
@@ -404,7 +413,7 @@ export function eventSheet(invoke, refresh) {
   el('save').onclick = () => {
     syncWhen('start', true);
     syncWhen('end', true);
-    const untilIso = el('repeat').value ? readDateField('until', true) : '';
+    const untilIso = !el('untilRow').hidden ? readDateField('until', true) : '';
     if (!el('form').reportValidity()) return;
     const allDay = el('allDay').checked;
     const timeZone = el('zone').value;

@@ -2299,3 +2299,121 @@ test('row 1447: editor small month picker works on Starts, Ends, and End repeat 
     await context.close();
   }
 });
+
+test('row 1447: hiding End repeat (Repeat Never, calendar without repeat support, or new sheet) clears invalid End repeat validity so Save succeeds', async (t) => {
+  const fixedNow = '2026-12-31T19:04:00Z';
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => Date.parse(fixedNow),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  const uiDir = new URL('../ui/', import.meta.url);
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  t.after(() => browser.close());
+
+  const context = await browser.newContext({
+    timezoneId: 'Europe/Madrid',
+    locale: 'es-ES',
+    viewport: { width: 1060, height: 660 },
+  });
+  const page = await context.newPage();
+  await page.clock.setFixedTime(new Date(fixedNow));
+  page.setDefaultTimeout(3000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  const created = [];
+  await page.exposeFunction('invoke', async (name, input) => {
+    if (name === 'calendar_list') {
+      const base = app.tools.calendar_list(input);
+      return {
+        ...base,
+        calendars: [
+          ...base.calendars,
+          { id: 'remote-basic', name: 'Basic Remote', account: 'work@example.com', color: '#4285f4', readOnly: false, hidden: false, supportsOptions: false },
+        ],
+      };
+    }
+    if (name === 'calendar_create') {
+      created.push(input);
+      if (input.calendarId === 'remote-basic') {
+        return { event: { id: 'remote-evt-' + created.length, revision: '1', ...input } };
+      }
+    }
+    return app.tools[name](input);
+  });
+  await page.route('https://calendar.test/**', (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const file = pathname === '/' ? 'index.html' : pathname.slice(1);
+    const contentType = file.endsWith('.css')
+      ? 'text/css; charset=utf-8'
+      : file.endsWith('.mjs')
+        ? 'text/javascript; charset=utf-8'
+        : 'text/html; charset=utf-8';
+    return route.fulfill({ contentType, body: readFileSync(new URL(file, uiDir), 'utf8') });
+  });
+  await page.addInitScript(() => {
+    window.chariox = {
+      call: (...args) => window.invoke(...args),
+      onNavigate: () => {},
+    };
+  });
+  await page.goto('https://calendar.test/');
+  await page.locator('#add').waitFor();
+
+  // 1) Enter invalid End repeat date (31/02/2026), switch Repeat -> Never, and Save must succeed.
+  await page.click('#add');
+  await page.locator('#editor[open]').waitFor();
+  await page.fill('#title', 'Repeat turned off');
+  await page.selectOption('#repeat', 'WEEKLY');
+  await page.fill('#until', '31/02/2026');
+  assert.equal(await page.evaluate(() => document.getElementById('until').checkValidity()), false);
+  await page.selectOption('#repeat', '');
+  assert.equal(await page.locator('#untilRow').isHidden(), true);
+  await page.click('#save');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  assert.equal(created.at(-1)?.title, 'Repeat turned off');
+  assert.equal(created.at(-1)?.repeat, '');
+  assert.equal(created.at(-1)?.until, '');
+
+  // 2) Enter invalid End repeat date, open End repeat picker, switch to calendar without repeat support -> picker closes and Save succeeds.
+  await page.click('#add');
+  await page.locator('#editor[open]').waitFor();
+  await page.fill('#title', 'Basic calendar event');
+  await page.selectOption('#repeat', 'DAILY');
+  await page.fill('#until', '31/02/2026');
+  await page.click('[data-date-pick="until"]');
+  await page.locator('#datePicker:not([hidden])').waitFor();
+  await page.selectOption('#calendar', 'remote-basic');
+  assert.equal(await page.locator('#untilRow').isHidden(), true);
+  await page.locator('#datePicker[hidden]').waitFor({ state: 'attached' });
+  await page.click('#save');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  assert.equal(created.at(-1)?.title, 'Basic calendar event');
+  assert.equal(created.at(-1)?.calendarId, 'remote-basic');
+  assert.equal('repeat' in created.at(-1), false);
+  assert.equal('until' in created.at(-1), false);
+
+  // 3) Invalid End repeat date left behind -> cancel -> open a fresh new sheet -> Save succeeds cleanly.
+  await page.click('#add');
+  await page.locator('#editor[open]').waitFor();
+  await page.selectOption('#repeat', 'WEEKLY');
+  await page.fill('#until', '31/02/2026');
+  await page.click('#cancel');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  await page.click('#add');
+  await page.locator('#editor[open]').waitFor();
+  await page.fill('#title', 'Fresh sheet save');
+  await page.click('#save');
+  await page.locator('#editor[open]').waitFor({ state: 'detached' });
+  assert.equal(created.at(-1)?.title, 'Fresh sheet save');
+
+  assert.deepEqual(errors, []);
+  await context.close();
+});
