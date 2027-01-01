@@ -11,10 +11,12 @@ import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import type { AppAgentPaneState } from "./app-view-agent-pane.js"
 import { isAgentPaneVisible } from "./app-view-agent-pane.js"
+import { AppProjectControls, type AppProjectState } from "./app-project-controls.js"
 import type { AppFooterActionEvent, AppFooterState } from "./app-view-footer.js"
 
 export const AppViewFooter = memo(function AppViewFooter({
   footer,
+  project,
   agentPane,
   onAction,
   onToggleAgentPane,
@@ -26,6 +28,7 @@ export const AppViewFooter = memo(function AppViewFooter({
   fileHandoffBusy = false,
 }: {
   readonly footer: AppFooterState
+  readonly project?: AppProjectState | undefined
   readonly agentPane: AppAgentPaneState
   readonly onAction: (event: AppFooterActionEvent) => void
   readonly onToggleAgentPane: () => void
@@ -41,9 +44,9 @@ export const AppViewFooter = memo(function AppViewFooter({
   const paneVisible = isAgentPaneVisible(agentPane)
   const fileInputRef = useRef<HTMLInputElement>(null)
   return (
-    <footer className="app-kernel-footer app-view-footer" data-app-view-footer aria-label="App footer">
+    <footer className="app-kernel-footer app-view-footer" data-app-view-footer data-project={project ? "" : undefined} aria-label="App footer">
       <div className="app-view-footer-items" data-app-view-footer-items>
-        {footer.items.map((item, index) => {
+        {project ? <AppProjectControls project={project} /> : footer.items.map((item, index) => {
           const key = item.id ?? `${item.kind}-${index}`
           if (item.kind === "separator") {
             return <span key={key} className="app-view-footer-sep" role="separator" aria-orientation="vertical" />

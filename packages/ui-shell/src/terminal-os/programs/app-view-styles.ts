@@ -31,6 +31,17 @@ export const appViewStyles = `
 .terminal-os .workspace-app-view .app-view-placeholder-icon > .app-icon-monochrome { width: 68%; height: 68%; color: var(--ink); display: block; }
 .terminal-os .app-view-footer { justify-content: space-between; gap: var(--density-gap); }
 .terminal-os .app-view-footer-items { display: flex; flex: 1; min-width: 0; align-items: center; gap: calc(var(--density-pad-block) * 1.5); overflow-x: auto; }
+.terminal-os .app-view-footer[data-project] { flex: 0 0 auto; }
+.terminal-os .app-project-controls {
+  display: grid; width: 100%; align-items: center; gap: var(--density-pad-block);
+  grid-template-columns: calc(var(--px) * 64) calc(var(--px) * 86) minmax(0, 1fr) calc(var(--px) * 88);
+}
+.terminal-os .app-view-footer .app-project-controls .app-view-footer-btn {
+  justify-content: center; padding-inline: var(--density-pad-block); min-width: 0;
+}
+.terminal-os .app-project-status {
+  min-width: 0; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink);
+}
 .terminal-os .app-view-footer-chrome { display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .app-view-footer-sep { width: calc(var(--density-pad-block) / 4); height: var(--ui-text); background: var(--line); flex: 0 0 auto; }
 .terminal-os .app-view-footer-status { display: inline-flex; align-items: center; gap: var(--density-pad-block); color: var(--muted); white-space: nowrap; }
@@ -73,6 +84,19 @@ export const appViewStyles = `
   .terminal-os .workspace-app-view .app-view-agent-prompt-input { height: auto; min-height: var(--touch-target); }
   .terminal-os .workspace-app-view .app-view-requests .work-icon-action.work-choice { height: auto; min-height: var(--touch-target); }
   .terminal-os .app-view-footer { padding-block: var(--density-pad-block); }
+  .terminal-os .app-view-footer[data-project] .app-view-agent-toggle span { display: none; }
+  .terminal-os .app-view-footer[data-project] .app-view-agent-toggle { padding: 0; width: var(--touch-target); }
+  .terminal-os .app-project-controls {
+    grid-template-columns: var(--size-48) calc(var(--px) * 68) minmax(var(--touch-target), 1fr) calc(var(--px) * 68);
+    height: var(--touch-target);
+  }
+  .terminal-os .app-view-footer .app-project-controls .app-view-footer-btn {
+    height: var(--touch-target); font-size: var(--ui-text-small);
+  }
+  .terminal-os .app-project-status {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    white-space: normal; font-size: var(--ui-text-small); line-height: 1.2;
+  }
 }
 .terminal-os .app-view-agent-controls { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--density-row); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--chrome); }
 .terminal-os .app-view-agent-title { display: inline-flex; align-items: center; gap: calc(var(--density-pad-block) * 1.5); min-width: 0; font-weight: 500; color: var(--ink); }
