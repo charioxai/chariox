@@ -50,6 +50,7 @@ test("OwnerViewIndicator attaches followPromptBar so phone typing state and keyb
   })
   const indicator = shell.querySelector<HTMLElement>(".owner-view-indicator")
   assert.ok(indicator !== null, "indicator mounts once an agent watches")
+  assert.equal(shell.dataset.ownerView, "true", "shell receives data-owner-view='true' while watching")
   assert.equal(indicator.dataset.promptTyping, undefined)
 
   await act(async () => {
@@ -74,4 +75,61 @@ test("OwnerViewIndicator attaches followPromptBar so phone typing state and keyb
   })
   assert.equal(indicator.dataset.promptTyping, undefined, "OwnerViewIndicator clears data-prompt-typing when typing ends")
   assert.equal(indicator.style.getPropertyValue("--phone-keyboard-inset"), "", "OwnerViewIndicator clears --phone-keyboard-inset when keyboard closes")
+
+  await act(async () => {
+    pushStatus?.({ watchers: [], boundTabId: null, snapshotWanted: null } as unknown as OwnerViewStatus)
+  })
+  assert.equal(shell.querySelector(".owner-view-indicator"), null, "indicator unmounts immediately once kernel detaches watchers")
+  assert.equal(shell.dataset.ownerView, undefined, "shell clears data-owner-view when no agent is watching")
+})
+
+test("row 3336: desktop OwnerViewIndicator portals into .system-bar-notice-slot with zero window jump and cleans up when watching ends", async t => {
+  const shell = document.createElement("div")
+  shell.className = "shell"
+  const bar = document.createElement("header")
+  bar.className = "system-bar"
+  const slot = document.createElement("div")
+  slot.className = "system-bar-notice-slot"
+  bar.append(slot)
+  const mountHost = document.createElement("div")
+  shell.append(bar, mountHost)
+  document.body.append(shell)
+  const root = createRoot(mountHost)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    shell.remove()
+  })
+
+  let pushStatus: ((status: OwnerViewStatus) => void) | null = null
+  const navigator = {
+    watchKernelResource: (_kernelId: KernelId, _resource: unknown, _params: unknown, _opts: unknown, cb: (value: OwnerViewStatus) => void) => {
+      pushStatus = cb
+      return () => { pushStatus = null }
+    },
+    requestKernel: async () => ({}),
+  } as unknown as Navigator
+
+  await act(async () => {
+    root.render(
+      <OwnerViewIndicator
+        navigator={navigator}
+        kernelIds="k-1"
+        principal="person-1"
+        host={shell}
+        tabIdentity={() => "tab-1"}
+      />,
+    )
+  })
+  await act(async () => {
+    pushStatus?.({ watchers: [{ agentId: "a-1", name: "agent-1" }], boundTabId: "tab-1", snapshotWanted: null } as unknown as OwnerViewStatus)
+  })
+  assert.ok(slot.querySelector(".owner-view-indicator"), "desktop indicator must portal into .system-bar > .system-bar-notice-slot")
+  assert.equal(bar.dataset.ownerView, "true", "desktop .system-bar receives data-owner-view='true'")
+  assert.equal(shell.dataset.ownerView, undefined, "desktop .shell must not shift windows via data-owner-view")
+
+  await act(async () => {
+    pushStatus?.({ watchers: [], boundTabId: null, snapshotWanted: null } as unknown as OwnerViewStatus)
+  })
+  assert.equal(slot.querySelector(".owner-view-indicator"), null, "desktop indicator unmounts when watchers clear")
+  assert.equal(bar.dataset.ownerView, undefined, "desktop .system-bar clears data-owner-view when watchers clear")
 })

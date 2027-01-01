@@ -1570,6 +1570,193 @@ async fn owner_view_sibling_tab_takes_over_after_bound_tab_feed_closes() {
     state.shutdown_cleanup().await.unwrap();
 }
 
+#[tokio::test]
+async fn row3336_owner_view_detaches_when_agent_turn_ends_and_allows_rewatch_on_next_turn() {
+    let kernel = Kernel::enrolled("cloud-owner");
+    let owner_caller = relay_client("cloud-owner");
+    let state = kernel.router.runtime_state();
+    let mut session = crate::session::RuntimeSession::new(
+        "room-owner-view-turn-end",
+        crate::session::ProjectId::test(),
+        None,
+        "/tmp/ws",
+        "/tmp/ws",
+        "machine-test",
+        "daemon-test",
+    );
+    session.set_owner_user_id("cloud-owner");
+    let mut agent_a = crate::agent::AgentInstance::new(
+        "agent-watch-a",
+        "agent-watch-a",
+        session.id(),
+        Some("agent-1".into()),
+        "codex",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(0, 0, 1, 1),
+    );
+    agent_a.set_owner_user_id("cloud-owner");
+    let mut agent_b = crate::agent::AgentInstance::new(
+        "agent-watch-b",
+        "agent-watch-b",
+        session.id(),
+        Some("agent-2".into()),
+        "codex",
+        None,
+        None,
+        None,
+        crate::agent::GridPosition::new(1, 0, 1, 1),
+    );
+    agent_b.set_owner_user_id("cloud-owner");
+
+    // Seed session, both agents, and one active prompt per agent so both are in running turns.
+    {
+        let mut sessions = state.owned.session_store.write();
+        sessions.restore_session(session.clone());
+    }
+    {
+        let mut agents = state.owned.agent_store.write();
+        agents.restore_agent(agent_a.clone());
+        agents.restore_agent(agent_b.clone());
+    }
+    let start_turn = |agent_id: &str, prompt_id: &str| {
+        let current_session = state.owned.session_store.get_session(session.id()).unwrap();
+        let prompt = crate::session::PromptQueueItem::new(
+            prompt_id,
+            "attach-owner",
+            agent_id,
+            "look at the page",
+            crate::session::PromptStatus::Running,
+        );
+        state
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&current_session, prompt, false)
+            .unwrap();
+        state
+            .owned
+            .mirror_prompt_owner_agent_state(session.id(), agent_id)
+            .unwrap();
+    };
+    start_turn(agent_a.id(), "prompt-a-1");
+    start_turn(agent_b.id(), "prompt-b-1");
+
+    assert!(
+        state
+            .owner_view_runtime_tool(&session, &agent_a, json!({ "operation": "watch" }))
+            .unwrap()
+            .ok
+    );
+    assert!(
+        state
+            .owner_view_runtime_tool(&session, &agent_b, json!({ "operation": "watch" }))
+            .unwrap()
+            .ok
+    );
+
+    let (inbox, mut events) = kernel.feed();
+    assert!(submit_watch_set(
+        &inbox,
+        vec![watch("owner_view", None)],
+        owner_caller.clone()
+    )
+    .await
+    .unwrap()
+    .is_empty());
+    let (_, initial) = next_change(&mut events).await;
+    let initial_ids: Vec<&str> = initial["snapshot"]["data"]["watchers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["agent_id"].as_str())
+        .collect();
+    assert_eq!(initial_ids, vec!["agent-watch-a", "agent-watch-b"]);
+
+    // End agent-1's turn without calling `leave`: kernel must immediately detach agent-1 while agent-2 stays watching.
+    let current_session = state.owned.session_store.get_session(session.id()).unwrap();
+    assert!(state
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_if_matches(&current_session, agent_a.id(), Some("prompt-a-1"))
+        .is_some());
+    state
+        .owned
+        .mirror_prompt_owner_agent_state(session.id(), agent_a.id())
+        .unwrap();
+
+    let (_, after_a_ended) = next_change(&mut events).await;
+    let remaining_ids: Vec<&str> = after_a_ended["snapshot"]["data"]["watchers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["agent_id"].as_str())
+        .collect();
+    assert_eq!(
+        remaining_ids,
+        vec!["agent-watch-b"],
+        "ending agent-1's turn must immediately detach only agent-1 from owner_view"
+    );
+
+    // Detached agent-1 cannot read until it watches again, and it was NOT revoked so its next turn can watch again.
+    assert!(
+        !state
+            .owner_view_runtime_tool(&session, &agent_a, json!({ "operation": "read" }))
+            .unwrap()
+            .ok
+    );
+    start_turn(agent_a.id(), "prompt-a-2");
+    assert!(
+        state
+            .owner_view_runtime_tool(&session, &agent_a, json!({ "operation": "watch" }))
+            .unwrap()
+            .ok,
+        "turn-end detach must not permanently revoke owner_view for a later turn"
+    );
+    let (_, rewatched) = next_change(&mut events).await;
+    assert_eq!(
+        rewatched["snapshot"]["data"]["watchers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // End both remaining turns: watchers must empty and tab_id must clear.
+    for (agent_id, prompt_id) in [(agent_a.id(), "prompt-a-2"), (agent_b.id(), "prompt-b-1")] {
+        let cur = state.owned.session_store.get_session(session.id()).unwrap();
+        assert!(state
+            .owned
+            .prompt_state_owner
+            .fail_active_prompt_if_matches(&cur, agent_id, Some(prompt_id))
+            .is_some());
+        state
+            .owned
+            .mirror_prompt_owner_agent_state(session.id(), agent_id)
+            .unwrap();
+    }
+    let mut final_watchers = Vec::new();
+    for _ in 0..2 {
+        let (_, ev) = next_change(&mut events).await;
+        final_watchers = ev["snapshot"]["data"]["watchers"]
+            .as_array()
+            .unwrap()
+            .clone();
+        if final_watchers.is_empty() {
+            assert!(ev["snapshot"]["data"]["tab_id"].is_null());
+            break;
+        }
+    }
+    assert!(
+        final_watchers.is_empty(),
+        "owner_view watchers must be empty once all watching turns end"
+    );
+
+    drop(inbox);
+    drop(events);
+    state.shutdown_cleanup().await.unwrap();
+}
+
 /// The device resources: what a settings panel shows is answered when it is watched and pushed
 /// when the device services say it changed, and never read to find a change.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]

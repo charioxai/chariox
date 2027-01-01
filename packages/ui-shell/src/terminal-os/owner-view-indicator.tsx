@@ -1,12 +1,19 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ActionButton } from "../design-system/ActionButton.js"
-import { memo, useCallback, useContext, useLayoutEffect, useRef } from "react"
+import { memo, useCallback, useContext, useLayoutEffect, useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { useOwnerView } from "./data/use-owner-view.js"
 import { LinkCarriersContext } from "./link-carriers-context.js"
 import { followPromptBar } from "./phone-prompt-space.js"
+import { useCompact } from "./use-compact.js"
+
+function findDesktopNoticeSlot(shell: HTMLElement | null, compact: boolean): HTMLElement | null {
+  if (!shell || compact) return null
+  return shell.querySelector<HTMLElement>(".system-bar > .system-bar-notice-slot")
+}
 
 export const OwnerViewIndicator = memo(function OwnerViewIndicator({ navigator, kernelIds, principal, host, tabIdentity }: {
   readonly navigator: Navigator
@@ -16,14 +23,63 @@ export const OwnerViewIndicator = memo(function OwnerViewIndicator({ navigator, 
   readonly tabIdentity: () => string
 }) {
   const links = useContext(LinkCarriersContext)
+  const compact = useCompact()
+  const anchorRef = useRef<HTMLSpanElement>(null)
   const indicatorRef = useRef<HTMLElement>(null)
+  const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null)
   // The path the Link tool shows for that kernel: the owner view reports it, it measures nothing.
   const pathOf = useCallback((kernelId: KernelId) => links?.snapshot().find(link => link.kernelId === kernelId)?.carrier ?? "none", [links])
   const { watching, end } = useOwnerView(navigator, kernelIds, principal, host, tabIdentity, pathOf)
   const active = watching.length > 0
-  useLayoutEffect(() => (active ? followPromptBar(indicatorRef.current) : undefined), [active])
+  useLayoutEffect(() => {
+    if (!active) {
+      setPortalTarget(null)
+      return undefined
+    }
+    const shell = anchorRef.current?.closest<HTMLElement>(".shell") ?? host.closest<HTMLElement>(".shell") ?? host.querySelector<HTMLElement>(".shell")
+    const syncTarget = () => {
+      const next = findDesktopNoticeSlot(shell, compact)
+      setPortalTarget(current => (current === next ? current : next))
+    }
+    syncTarget()
+    if (!shell || compact) return undefined
+    const Observer = shell.ownerDocument.defaultView?.MutationObserver
+    if (typeof Observer !== "function") return undefined
+    const observer = new Observer(syncTarget)
+    observer.observe(shell, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [active, compact, host])
+  useLayoutEffect(() => {
+    if (!active) return undefined
+    if (portalTarget) {
+      const header = portalTarget.closest<HTMLElement>(".system-bar")
+      if (header) header.dataset.ownerView = "true"
+      return () => {
+        if (header) delete header.dataset.ownerView
+      }
+    }
+    const indicator = indicatorRef.current
+    const shell = indicator?.closest<HTMLElement>(".shell") ?? null
+    const stopPrompt = followPromptBar(indicator)
+    if (!indicator || !shell) return stopPrompt
+    shell.dataset.ownerView = "true"
+    const syncHeight = () => {
+      const height = Math.ceil(indicator.getBoundingClientRect().height)
+      if (height > 0) shell.style.setProperty("--owner-view-height", `${height}px`)
+    }
+    syncHeight()
+    const view = indicator.ownerDocument.defaultView
+    const observer = typeof view?.ResizeObserver === "function" ? new view.ResizeObserver(syncHeight) : null
+    observer?.observe(indicator)
+    return () => {
+      observer?.disconnect()
+      delete shell.dataset.ownerView
+      shell.style.removeProperty("--owner-view-height")
+      stopPrompt?.()
+    }
+  }, [active, portalTarget])
   if (!active) return null
-  return (
+  const indicatorNode = (
     <aside ref={indicatorRef} className="owner-view-indicator" aria-label="Owner view">
       {watching.map(watcher => (
         <div key={`${watcher.kernelId}:${watcher.agentId}`}>
@@ -32,5 +88,11 @@ export const OwnerViewIndicator = memo(function OwnerViewIndicator({ navigator, 
         </div>
       ))}
     </aside>
+  )
+  return (
+    <>
+      <span ref={anchorRef} hidden />
+      {portalTarget ? createPortal(indicatorNode, portalTarget) : indicatorNode}
+    </>
   )
 })

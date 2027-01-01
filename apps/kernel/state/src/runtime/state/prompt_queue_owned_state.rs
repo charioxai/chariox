@@ -458,6 +458,7 @@ impl KernelRuntimeOwnedState {
             .active_prompt_for_agent(agent_id)
             .map(|prompt| prompt.id());
         let next_active = active_prompt.as_ref().map(|prompt| prompt.id());
+        let turn_ended = previous_active.is_some() && previous_active != next_active;
         let finished = had_prompt_work && active_prompt.is_none() && queued_prompts.is_empty();
         let submitted = queued_prompts.iter().any(|prompt| {
             !before
@@ -475,6 +476,9 @@ impl KernelRuntimeOwnedState {
             queued_prompts,
         )?;
         self.persist_prompt_session_state(&session, agent_id)?;
+        if turn_ended || finished {
+            self.owner_view.detach(agent_id);
+        }
         Ok((session, finished))
     }
 
@@ -524,6 +528,9 @@ impl KernelRuntimeOwnedState {
         }
         if finished {
             self.unhide_agent(agent_id)?;
+        }
+        if finished || session.active_prompt_for_agent(agent_id).is_none() {
+            self.owner_view.detach(agent_id);
         }
         activity_mutation.record();
         self.apply_agent_profile_after_turn(session, agent_id)?;

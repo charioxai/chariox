@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Version mismatch notice rendered inside the top bar or phone header when UiSurface detects an older page or machine.
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react"
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { ReloadNoticeProps } from "./data/ui-surface.js"
 import { OpenSoftwareUpdateContext } from "./open-surface-contexts.js"
@@ -12,46 +12,8 @@ import { useCompact } from "./use-compact.js"
 
 function findReloadNoticeHost(shell: HTMLElement | null, compact: boolean): HTMLElement | null {
   if (!shell) return null
-  if (compact) {
-    return shell.querySelector<HTMLElement>(".phone-controls")
-      ?? shell.querySelector<HTMLElement>(".phone-bar")
-      ?? shell.querySelector<HTMLElement>(".system-bar > .system-bar-notice-slot")
-  }
+  if (compact) return shell
   return shell.querySelector<HTMLElement>(".system-bar > .system-bar-notice-slot")
-    ?? shell.querySelector<HTMLElement>(".phone-controls")
-    ?? shell.querySelector<HTMLElement>(".phone-bar")
-}
-
-function measurePhoneNoticeInsets(host: HTMLElement): { readonly left: number; readonly right: number } | null {
-  const hostRect = host.getBoundingClientRect()
-  if (hostRect.width <= 0) return null
-  if (host.classList.contains("phone-controls")) {
-    let left = 0
-    for (const child of host.children) {
-      if (!(child instanceof HTMLElement)) continue
-      if (child.classList.contains("phone-menu-trigger") || child.classList.contains("phone-fold-trigger") || child.classList.contains("phone-more-trigger")) {
-        const rect = child.getBoundingClientRect()
-        if (rect.width > 0) left = Math.max(left, Math.ceil(rect.right - hostRect.left) + 2)
-      }
-    }
-    let right = 0
-    const rightMore = host.querySelector<HTMLElement>(".phone-status-group > .phone-more-trigger")
-    if (rightMore) {
-      const rect = rightMore.getBoundingClientRect()
-      if (rect.width > 0) right = Math.max(right, Math.ceil(hostRect.right - rect.left) + 2)
-    }
-    return { left, right }
-  }
-  if (host.classList.contains("phone-bar")) {
-    let right = 8
-    const more = host.querySelector<HTMLElement>("[data-phone-local='desk-more']")
-    if (more) {
-      const rect = more.getBoundingClientRect()
-      if (rect.width > 0) right = Math.max(right, Math.ceil(hostRect.right - rect.left) + 4)
-    }
-    return { left: 8, right }
-  }
-  return null
 }
 
 export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftwareUpdate = true, onReload, onDismiss }: ReloadNoticeProps) {
@@ -60,7 +22,6 @@ export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftware
   const anchorRef = useRef<HTMLSpanElement>(null)
   const ref = useRef<HTMLDivElement>(null)
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null)
-  const [phoneInsets, setPhoneInsets] = useState<{ readonly left: number; readonly right: number } | null>(null)
   const [held, setHeld] = useState(false)
   const showUpdateButton = older === "machine" && canUpdateInSoftwareUpdate && Boolean(openUpdate)
   let messageText: string
@@ -139,6 +100,7 @@ export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftware
       setPortalTarget(current => (current === next ? current : next))
     }
     syncHost()
+    if (compact) return
     const Observer = shell.ownerDocument.defaultView?.MutationObserver
     if (typeof Observer !== "function") return
     const observer = new Observer(syncHost)
@@ -146,27 +108,14 @@ export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftware
     return () => observer.disconnect()
   }, [compact])
   useLayoutEffect(() => {
-    if (!portalTarget) {
-      setPhoneInsets(null)
-      return
+    if (!portalTarget) return
+    if (portalTarget.classList.contains("shell")) {
+      portalTarget.dataset.phoneReloadNotice = "true"
+      return () => { delete portalTarget.dataset.phoneReloadNotice }
     }
-    const header = portalTarget.closest<HTMLElement>(".system-bar, .phone-controls, .phone-bar")
+    const header = portalTarget.closest<HTMLElement>(".system-bar")
     if (header) header.dataset.reloadNotice = "true"
-    const syncInsets = () => {
-      const next = measurePhoneNoticeInsets(portalTarget)
-      setPhoneInsets(current => (
-        current?.left === next?.left && current?.right === next?.right ? current : next
-      ))
-    }
-    syncInsets()
-    const view = portalTarget.ownerDocument.defaultView
-    const ro = typeof view?.ResizeObserver === "function" ? new view.ResizeObserver(syncInsets) : null
-    ro?.observe(portalTarget)
-    const mo = typeof view?.MutationObserver === "function" ? new view.MutationObserver(syncInsets) : null
-    mo?.observe(portalTarget, { childList: true, attributes: true, attributeFilter: ["data-folded", "data-has-menu-trigger"] })
     return () => {
-      ro?.disconnect()
-      mo?.disconnect()
       if (header) delete header.dataset.reloadNotice
     }
   }, [portalTarget])
@@ -182,16 +131,12 @@ export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftware
     }, NOTICE_TICK_MS)
     return () => clearInterval(timer)
   }, [held])
-  const noticeStyle = phoneInsets
-    ? ({ "--reload-notice-left": `${phoneInsets.left}px`, "--reload-notice-right": `${phoneInsets.right}px` } as CSSProperties)
-    : undefined
   const noticeNode = (
     <div
       ref={ref}
       className="reload-notice"
       role="status"
       data-reload-notice="true"
-      style={noticeStyle}
       onPointerEnter={() => setHeld(true)}
       onPointerLeave={() => setHeld(false)}
       onFocus={() => setHeld(true)}

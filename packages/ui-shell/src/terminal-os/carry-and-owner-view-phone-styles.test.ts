@@ -296,3 +296,161 @@ test("phone bottom messages (.ds-toast-region, .toast, .undo-toast) sit above Ow
   assert.equal(wide.toastMarginBottom, "0px", "at 1440, phone rule does not add margin-bottom to toast")
   await page.close()
 })
+
+test("row 3336: OwnerViewIndicator covers no window text, Calendar bottom bar, or open menu sheet at 390x844 and no desktop window at 1440x900", { skip: chromePath ? false : "No local browser installed" }, async t => {
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ headless: true, executablePath: chromePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+
+  // 1. Phone 390x844 open window (Calendar / Room): OwnerViewIndicator sits in its own non-overlapping row above Prompt bar;
+  //    bottom window controls (Today/Calendars/Inbox + Agent) and transcript text stay completely uncovered; End view >= 44px and pressable.
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>${phoneCss} body { margin: 0; } .terminal-os, .terminal-os .shell { width: 390px; height: 844px; display: grid; }</style>
+    <div class="terminal-os" data-compact="true">
+      <div class="shell variant-a" data-phone-window="true" data-owner-view="true" style="--owner-view-height:54px;">
+        <aside class="owner-view-indicator" data-test-indicator style="--phone-prompt-height:54px;" aria-label="Owner view">
+          <div>
+            <span role="status">agent-1 is watching</span>
+            <button type="button" class="button-secondary button-compact" data-test-end-view data-ui-action="owner_view.end">End view</button>
+          </div>
+        </aside>
+        <div class="desktop">
+          <div class="window-layer">
+            <div class="window-frame" style="position:absolute;inset:0;display:flex;flex-direction:column;">
+              <div style="flex:1 1 auto;display:flex;align-items:flex-end;padding:8px;"><span data-test-bottom-text>passwords: no values were present</span></div>
+              <div data-test-calendar-bar style="display:flex;justify-content:space-between;height:44px;align-items:center;padding:0 12px;">
+                <button type="button" data-test-today>Today</button>
+                <button type="button" data-test-calendars>Calendars</button>
+                <button type="button" data-test-inbox>Inbox</button>
+              </div>
+              <div data-test-agent-bar style="display:flex;justify-content:flex-end;gap:8px;height:48px;align-items:center;padding:0 12px;">
+                <button type="button" data-test-agent-btn>Agent</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="prompt-bar" data-test-prompt style="height:54px;">Prompt</div>
+      </div>
+    </div>`)
+  const win390 = await page.evaluate(() => {
+    const ind = document.querySelector<HTMLElement>("[data-test-indicator]")!
+    const end = document.querySelector<HTMLElement>("[data-test-end-view]")!
+    const cal = document.querySelector<HTMLElement>("[data-test-calendar-bar]")!
+    const agent = document.querySelector<HTMLElement>("[data-test-agent-bar]")!
+    const inbox = document.querySelector<HTMLElement>("[data-test-inbox]")!
+    const text = document.querySelector<HTMLElement>("[data-test-bottom-text]")!
+    const prompt = document.querySelector<HTMLElement>("[data-test-prompt]")!
+    const r = (el: HTMLElement) => {
+      const b = el.getBoundingClientRect()
+      return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, height: b.height, width: b.width }
+    }
+    const hit = (el: HTMLElement) => {
+      const b = el.getBoundingClientRect()
+      const at = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)
+      return at === el || el.contains(at)
+    }
+    return {
+      ind: r(ind), end: r(end), cal: r(cal), agent: r(agent), text: r(text), prompt: r(prompt),
+      endHit: hit(end), inboxHit: hit(inbox),
+    }
+  })
+  assert.ok(win390.agent.bottom <= win390.ind.top, `open window bottom (${win390.agent.bottom}) must sit cleanly above OwnerViewIndicator (${win390.ind.top})`)
+  assert.ok(win390.cal.bottom <= win390.ind.top, `Calendar bar (${win390.cal.bottom}) must sit above OwnerViewIndicator (${win390.ind.top})`)
+  assert.ok(win390.text.bottom <= win390.ind.top, `conversation text (${win390.text.bottom}) must sit above OwnerViewIndicator (${win390.ind.top})`)
+  assert.ok(win390.ind.bottom <= win390.prompt.top + 1, `OwnerViewIndicator (${win390.ind.bottom}) must sit above Prompt bar (${win390.prompt.top})`)
+  assert.ok(win390.end.height >= 44, `End view button must be >= 44px (got ${win390.end.height})`)
+  assert.equal(win390.endHit, true, "End view button must be directly hit-testable")
+  assert.equal(win390.inboxHit, true, "Inbox button must be directly hit-testable")
+
+  // 2. Phone 390x844 open bottom sheet menu (e.g. Room menu with Workflows): sheet sits ABOVE OwnerViewIndicator, never covered.
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>${phoneCss} body { margin: 0; } .terminal-os, .terminal-os .shell { width: 390px; height: 844px; display: grid; }</style>
+    <div class="terminal-os" data-compact="true">
+      <div class="shell variant-a" data-phone-window="true" data-owner-view="true" style="--owner-view-height:54px;">
+        <aside class="owner-view-indicator" data-test-indicator style="--phone-prompt-height:54px;" aria-label="Owner view">
+          <div>
+            <span role="status">agent-1 is watching</span>
+            <button type="button" class="button-secondary button-compact">End view</button>
+          </div>
+        </aside>
+        <div class="desktop"></div>
+        <div class="prompt-bar" style="height:54px;">Prompt</div>
+        <div class="phone-room-menu" style="position:fixed;left:0;right:0;bottom:0;height:280px;z-index:var(--z-sheet);background:var(--panel);display:flex;flex-direction:column;justify-content:flex-end;padding:12px;">
+          <button type="button" data-test-workflows style="height:44px;width:100%;">Workflows</button>
+        </div>
+      </div>
+    </div>`)
+  const menuHit = await page.evaluate(() => {
+    const wf = document.querySelector<HTMLElement>("[data-test-workflows]")!
+    const ind = document.querySelector<HTMLElement>("[data-test-indicator]")!
+    const b = ind.getBoundingClientRect()
+    const at = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)
+    return {
+      wfHit: (() => {
+        const wb = wf.getBoundingClientRect()
+        const wa = document.elementFromPoint(wb.left + wb.width / 2, wb.top + wb.height / 2)
+        return wa === wf || wf.contains(wa)
+      })(),
+      indCoveredBySheet: !(at === ind || ind.contains(at)),
+    }
+  })
+  assert.equal(menuHit.wfHit, true, "Workflows menu item in open sheet must stay pressable")
+  assert.equal(menuHit.indCoveredBySheet, true, "open sheet (--z-sheet) must sit above OwnerViewIndicator")
+
+  // 3. Desktop 1440x900: OwnerViewIndicator sits inside .system-bar-notice-slot so windows never jump or get covered.
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>${phoneCss} body { margin: 0; } .terminal-os, .terminal-os .shell { width: 1440px; height: 900px; display: grid; }</style>
+    <div class="terminal-os" data-compact="false">
+      <div class="shell variant-a">
+        <header class="system-bar" style="height:var(--top-h);display:flex;align-items:center;">
+          <div class="system-window-area"><div class="system-window-strip"><span>Calendar</span></div></div>
+          <div class="system-bar-notice-slot" data-test-slot></div>
+          <div class="system-accounts"><span>07:25</span></div>
+        </header>
+        <div class="desktop">
+          <div class="window-layer">
+            <div class="window-frame" data-test-window style="position:absolute;inset:0;">
+              <button type="button" data-test-win-close style="position:absolute;top:4px;right:8px;width:28px;height:28px;">×</button>
+            </div>
+          </div>
+        </div>
+        <div class="prompt-bar" style="height:64px;"></div>
+      </div>
+    </div>`)
+  const beforeTop = await page.evaluate(() => document.querySelector<HTMLElement>("[data-test-window]")!.getBoundingClientRect().top)
+  const desk1440 = await page.evaluate(() => {
+    const bar = document.querySelector<HTMLElement>(".system-bar")!
+    const slot = document.querySelector<HTMLElement>("[data-test-slot]")!
+    bar.dataset.ownerView = "true"
+    slot.innerHTML = `<aside class="owner-view-indicator" data-test-indicator aria-label="Owner view"><div><span role="status">agent-1 is watching</span><button type="button" class="button-secondary button-compact" data-test-end-view>End view</button></div></aside>`
+    const barR = bar.getBoundingClientRect()
+    const ind = document.querySelector<HTMLElement>("[data-test-indicator]")!
+    const endBtn = document.querySelector<HTMLElement>("[data-test-end-view]")!
+    const winR = document.querySelector<HTMLElement>("[data-test-window]")!.getBoundingClientRect()
+    const closeBtn = document.querySelector<HTMLElement>("[data-test-win-close]")!
+    const indR = ind.getBoundingClientRect()
+    const closeR = closeBtn.getBoundingClientRect()
+    const endR = endBtn.getBoundingClientRect()
+    const atClose = document.elementFromPoint(closeR.left + closeR.width / 2, closeR.top + closeR.height / 2)
+    const atEnd = document.elementFromPoint(endR.left + endR.width / 2, endR.top + endR.height / 2)
+    return {
+      barTop: barR.top,
+      barBottom: barR.bottom,
+      indTop: indR.top,
+      indBottom: indR.bottom,
+      winTop: winR.top,
+      closeTop: closeR.top,
+      closeHit: atClose === closeBtn || closeBtn.contains(atClose),
+      endHit: atEnd === endBtn || endBtn.contains(atEnd),
+    }
+  })
+  assert.equal(desk1440.winTop, beforeTop, `at 1440, window top must NOT jump when watching starts (before=${beforeTop}, after=${desk1440.winTop})`)
+  assert.ok(desk1440.indTop >= desk1440.barTop - 1 && desk1440.indBottom <= desk1440.barBottom + 1, `at 1440, OwnerViewIndicator (${desk1440.indTop}-${desk1440.indBottom}) must stay inside .system-bar (${desk1440.barTop}-${desk1440.barBottom})`)
+  assert.ok(desk1440.closeTop >= desk1440.indBottom, `at 1440, top-right window button (${desk1440.closeTop}) must sit below OwnerViewIndicator (${desk1440.indBottom})`)
+  assert.equal(desk1440.closeHit, true, "at 1440, top-right window close button must be directly hit-testable")
+  assert.equal(desk1440.endHit, true, "at 1440, End view button in top bar must be directly hit-testable")
+  await page.close()
+})
