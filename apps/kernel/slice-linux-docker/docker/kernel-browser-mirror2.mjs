@@ -46,7 +46,76 @@ import { FontSubsets, needsFontGlyphs } from './kernel-browser-font-subset.mjs';
 const NON_GLYPH_ATTRS = new Set([
   'aria-valuenow', 'aria-valuetext', 'aria-valuemin', 'aria-valuemax',
   'chariox-density', 'chariox-intrinsic', 'chariox-wheel', 'chariox-password',
+  'transform', 'd', 'points', 'opacity', 'fill', 'stroke', 'stroke-dashoffset',
+  'stroke-dasharray', 'stroke-width', 'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y',
+  'x1', 'y1', 'x2', 'y2', 'viewbox', 'width', 'height',
 ]);
+const NON_IMAGE_LAYOUT_ATTRS = new Set([
+  'aria-valuenow', 'aria-valuetext', 'aria-valuemin', 'aria-valuemax', 'aria-activedescendant',
+  'chariox-density', 'chariox-intrinsic', 'chariox-wheel', 'chariox-password',
+  'opacity', 'fill', 'stroke', 'stroke-dashoffset', 'stroke-dasharray', 'stroke-width',
+]);
+const TRANSFORM_IMAGE_TAGS = new Set(['image', 'feimage', 'img', 'foreignobject', 'use']);
+const recordMayCarryTransformImage = record => {
+  if (!record || record.kind === 'text') return false;
+  if (typeof record.tag === 'string' && TRANSFORM_IMAGE_TAGS.has(record.tag.toLowerCase())) return true;
+  if (record.attrs && typeof record.attrs === 'object') {
+    for (const val of Object.values(record.attrs)) {
+      if (typeof val === 'string' && (val.includes('chariox-res:') || val.includes('url(#'))) return true;
+    }
+  }
+  return false;
+};
+export function noteImageTransformTree(stream, reset, nodes, ops) {
+  if (!stream) return;
+  if (reset || !stream.nodeParents) stream.nodeParents = new Map();
+  if (reset || !stream.imageTransformTargets) stream.imageTransformTargets = new Set();
+  const parents = stream.nodeParents, targets = stream.imageTransformTargets;
+  const toMark = [];
+  const visit = (list, fallbackParent) => {
+    if (!Array.isArray(list)) return;
+    for (const record of list) {
+      if (!record?.id) continue;
+      const parent = record.parent ?? fallbackParent ?? null;
+      if (parent !== null) parents.set(record.id, parent);
+      if (recordMayCarryTransformImage(record) || targets.has(record.id)) toMark.push(record.id);
+    }
+  };
+  visit(nodes, null);
+  for (const op of ops ?? []) {
+    if (!op) continue;
+    if (op.op === 'children') {
+      visit(op.nodes, op.id);
+      for (const cid of op.children ?? []) {
+        if (typeof cid !== 'string') continue;
+        parents.set(cid, op.id);
+        if (targets.has(cid)) toMark.push(cid);
+      }
+    } else if (op.op === 'attr' && op.id && typeof op.value === 'string' && (op.value.includes('chariox-res:') || op.value.includes('url(#'))) {
+      toMark.push(op.id);
+    }
+  }
+  for (const id of toMark) {
+    targets.add(id);
+    for (let cur = parents.get(id), depth = 0; cur && depth < 512 && !targets.has(cur); depth++, cur = parents.get(cur)) {
+      targets.add(cur);
+    }
+  }
+}
+export function packetMayAffectImageLayout(packet, imageTransformTargets = null) {
+  if (!packet) return true;
+  if (packet.reset || (packet.nodes?.length ?? 0) > 0 || (packet.resources?.length ?? 0) > 0) return true;
+  for (const op of packet.ops ?? []) {
+    if (!op) continue;
+    if (op.op === 'fonts' || op.op === 'gutter' || op.op === 'fragment') continue;
+    if (op.op === 'attr') {
+      if (NON_IMAGE_LAYOUT_ATTRS.has(op.name)) continue;
+      if (op.name === 'transform' && imageTransformTargets && !imageTransformTargets.has(op.id)) continue;
+    }
+    return true;
+  }
+  return false;
+}
 const STYLE_GLYPH_PATTERN = /(?:^|[;\s])(?:content\s*:|--)/i;
 export function opsMayNeedFontGlyphs(ops) {
   if (!Array.isArray(ops) || !ops.length) return false;
@@ -65,7 +134,7 @@ export function opsMayNeedFontGlyphs(ops) {
     if (op.op === 'attr') {
       if (NON_GLYPH_ATTRS.has(op.name)) continue;
       if (op.name === 'style') {
-        if (typeof op.value === 'string' && STYLE_GLYPH_PATTERN.test(op.value)) return true;
+        if (typeof op.value === 'string' && STYLE_GLYPH_PATTERN.test(op.value) && (op.value.includes('\\') || needsFontGlyphs(op.value))) return true;
         continue;
       }
       if (op.name === 'placeholder' || op.name === 'value') {
@@ -515,15 +584,31 @@ export function unpackObserverSheets(payload) {
   return payload;
 }
 
-// A large stylesheet text travels once per snapshot epoch (pages repeat the same
-// sheet across shadow roots/links); records and ops reference it by digest.
+// A large stylesheet (or any >=128 B sheet repeated across shadow roots/links) travels
+// once per snapshot epoch; records and ops reference it by digest.
 export const sheetDigest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
+const SHEET_DEDUPE_MIN_BYTES = 2048;
+const SHEET_REPEATED_DEDUPE_MIN_BYTES = 128;
 export function dedupeMirrorSheets(packet, sent) {
+  const counts = new Map();
+  const count = text => {
+    if (typeof text === 'string' && text.length >= SHEET_REPEATED_DEDUPE_MIN_BYTES && text.length < SHEET_DEDUPE_MIN_BYTES) {
+      counts.set(text, (counts.get(text) ?? 0) + 1);
+    }
+  };
+  const countRecord = r => { count(r.css); if (r.adopted) for (const text of r.adopted) count(text); };
+  for (const r of packet.nodes ?? []) countRecord(r);
+  for (const op of packet.ops ?? []) {
+    if (op.op === 'children') for (const r of op.nodes) countRecord(r);
+    else if (op.op === 'css') count(op.css);
+    else if (op.op === 'adopted') for (const text of op.sheets) count(text);
+  }
   const sheets = {}, digests = new Map();
   const ref = text => {
-    if (typeof text !== 'string' || text.length < 2048) return null;
+    if (typeof text !== 'string' || text.length < SHEET_REPEATED_DEDUPE_MIN_BYTES) return null;
     let digest = digests.get(text);
     if (digest === undefined) { digest = sheetDigest(text); digests.set(text, digest); }
+    if (text.length < SHEET_DEDUPE_MIN_BYTES && (counts.get(text) ?? 0) < 2 && !sent.has(digest)) return null;
     if (!sent.has(digest)) { sent.add(digest); sheets[digest] = text; }
     return digest;
   };
@@ -1842,7 +1927,7 @@ export class Mirror2 {
       stream.snapshotCopy = undefined;
       stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
-      stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
+      stream.scrollEpoch = 0; stream.imageLayoutSeq = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
       stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
@@ -2128,9 +2213,11 @@ export class Mirror2 {
       // its positive native-font requirements still fence the paint handover.
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
-      if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
+      const scrollingNow = !reset && this.scrolling(stream);
+      if (!reset && !this.inputBurst(stream) && !scrollingNow) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.resourcesReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      const fastResourcesOnly = scrollingNow && !this.empty(stream, source);
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly, { fastOnly: fastResourcesOnly }) : this.resourcesReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded, false, { fastOnly: fastResourcesOnly }) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -2416,6 +2503,7 @@ export class Mirror2 {
       for (const meta of stream.deferredFrames.values()) if (meta?.pendingPublish) delete meta.pendingPublish;
     }
     if (!reset && attrChangedIds.length) this.regions?.noteAttrNodes?.(stream, attrChangedIds, sequence);
+    if (!fallback) noteImageTransformTree(stream, reset, reset ? packet.nodes : null, packet.ops);
     if (reset) stream.sheetRefs = new Set(stream.knownSheets ?? []);
     dedupeMirrorSheets(packet, stream.sheetRefs ??= new Set());
     if (packet.nodes) packet.nodes = encodeMirrorRecords(packet.nodes, null);
@@ -2426,6 +2514,7 @@ export class Mirror2 {
     // The sequence is spent from here on: until the encoded packet is kept for a resend, a failure leaves the viewer a gap.
     stream.handed = true;
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
+    if (reset || packetMayAffectImageLayout(packet, stream.imageTransformTargets)) stream.imageLayoutSeq = sequence;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
     if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
@@ -2790,6 +2879,10 @@ export class Mirror2 {
     if (typeof this.regions?.hasPresentedDisplay === 'function') return this.regions.hasPresentedDisplay(stream, id);
     return Boolean(this.regions?.hasActiveDisplay?.(stream, id));
   }
+  scrolling(stream) {
+    const now = Date.now();
+    return stream.scrollToInFlight > 0 || now - (stream.scrollInputAt ?? 0) < SETTLE_MS || now - (stream.movedAt ?? 0) < SETTLE_MS;
+  }
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
   tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
@@ -2833,9 +2926,9 @@ export class Mirror2 {
   // A URL a stylesheet merely mentions waits until the page loads it.
   // MP-08/MP-10: the drain just taken reports the main document's count; a separate evaluate would wait for a
   // busy page's next task before the long poll re-arms.
-  async materialize(main, stream, kind, drained, shownOnly = false) {
+  async materialize(main, stream, kind, drained, shownOnly = false, { fastOnly = false } = {}) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
-    let counts = this.host.browser?.responseBodies?.settled ?? 0;
+    let counts = 0;
     for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
     // A waiting resource is retried once per load count, counted when it is actually attempted: a font-only credit, or a
     // packet budget a font filled, leaves images their retry.
@@ -2847,8 +2940,19 @@ export class Mirror2 {
     const activeFontsBySlot = new Map();
     const settled = this.host.browser?.responseBodies?.settled ?? 0;
     const now = Date.now();
+    const isLoadedInBodies = entry => {
+      const world = worlds.get(entry.slot ?? 0);
+      return Boolean(world && typeof entry.url === 'string' && entry.url && this.hasResponseBody(world, entry.url));
+    };
     const isProvisionalDue = entry => entry.provisional === true && entry.provisionalSettled !== settled;
-    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil)) || isProvisionalDue(entry);
+    const waitingReady = entry => {
+      if (!fastOnly) return entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil) || isLoadedInBodies(entry);
+      const url = entry.url;
+      if (typeof url !== 'string' || !url) return false;
+      if (url.startsWith('data:')) return true;
+      return isLoadedInBodies(entry);
+    };
+    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && waitingReady(entry) || isProvisionalDue(entry);
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -2889,6 +2993,12 @@ export class Mirror2 {
       return [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && matchPass(entry) && isDue(entry));
     };
     // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
+    const pages = new Map(), charactersBySlot = new Map();
+    const pageFor = slot => {
+      let page = pages.get(slot);
+      if (!page) { page = this.pageSources(worlds.get(slot), slot); pages.set(slot, page); }
+      return page;
+    };
     for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
       let steps = [...worlds.keys()].map(slot => ({ slot, viewportOnly: false }));
       const children = pass === null ? [...worlds.keys()].filter(slot => slot > 0 && dueFor(slot, pass).length > 0) : [];
@@ -2902,7 +3012,7 @@ export class Mirror2 {
         const remaining = room();
         if (remaining <= 0) return out;
         const due = dueFor(slot, pass);
-        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
+        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font', page: pageFor(slot), charactersBySlot }));
       }
     }
     return out;
@@ -2929,6 +3039,12 @@ export class Mirror2 {
     world.sheetReads = new Map();
     for (const url of this.host.browser?.responseBodies?.stylesheets?.(world) ?? []) world.sheetReads.set(url, this.resourceBody(world, url, 16 * 1024 * 1024).catch(() => null));
   }
+  hasResponseBody(world, url) {
+    const rb = this.host.browser?.responseBodies;
+    if (typeof rb?.has !== 'function') return false;
+    const unhashedUrl = url.includes('#') ? url.slice(0, url.indexOf('#')) : url;
+    return rb.has(world, url) || (unhashedUrl !== url && rb.has(world, unhashedUrl));
+  }
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
   }
@@ -2942,7 +3058,7 @@ export class Mirror2 {
     if (typeof rb?.hasInFlight === 'function') return rb.hasInFlight(world, url);
     return rb?.isPending?.(world, url) === true;
   }
-  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
+  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false, page: sharedPage = null, charactersBySlot = null } = {}) {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
@@ -2950,11 +3066,18 @@ export class Mirror2 {
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
-      // The view is re-measured only after a root/container scroll, a packet or a page load:
-      // an idle long poll does not walk the page's images twice a second.
+      // The view is re-measured only after a root/container scroll, a layout-affecting packet or a page load:
+      // continuous cosmetic/SVG animations do not walk the page's images every frame.
       const margin = viewportOnly ? 0 : NEAR_PX;
       const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}`;
+      const settled = this.host.browser?.responseBodies?.settled ?? 0;
+      let bodyReadyCount = 0;
+      for (const entry of due) {
+        if (entry.kind === 'font') continue;
+        if (entry.provisional === true && entry.provisionalSettled !== settled || entry.state === 'waiting' && typeof entry.url === 'string' && entry.url && this.hasResponseBody(world, entry.url)) bodyReadyCount++;
+      }
+      const layoutSeq = stream.imageLayoutSeq ?? stream.issued;
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${layoutSeq}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}|${bodyReadyCount}`;
       if (stamp === stream[stampKey]) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
       const elements = new Set(view.all), sized = list => list.map(([key, width, height]) => [key, [width, height]]);
@@ -2969,9 +3092,15 @@ export class Mirror2 {
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream[stampKey] = stamp; return []; }
-    const page = this.pageSources(world, slot);
-    let characters = null;
-    const textCodePoints = () => characters ??= this.evaluate(world, `${world.ref}.textCodePoints()`);
+    const page = sharedPage ?? this.pageSources(world, slot);
+    let characters = charactersBySlot?.get(slot) ?? null;
+    const textCodePoints = () => {
+      if (!characters) {
+        characters = this.evaluate(world, `${world.ref}.textCodePoints()`);
+        charactersBySlot?.set(slot, characters);
+      }
+      return characters;
+    };
     const out = [], deferredJumbo = []; let bytes = 0, stale = false;
     const emitSlice = entry => {
       // Within the budget whole; otherwise the next slice (offset/total in base64 characters).
@@ -3173,6 +3302,12 @@ export class Mirror2 {
     const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
     const frameId = resolvedFrames.get(frameUrl);
     if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
+    // Row 3230: when the page's own request is still in flight (e.g. queued behind many lazy
+    // catalog thumbnails) and Chromium has not buffered bytes yet, never start a duplicate live
+    // Network.loadNetworkResource download; stay waiting until the page's request settles.
+    if (!body && stillInFlight) {
+      return { body: undefined, pendingUntil: 0, provisional: true, provisionalSettled: settledNow };
+    }
     const out = body ?? await this.cached(world, entry.url).catch(() => null);
     return { body: out, pendingUntil: 0, provisional: stillInFlight, provisionalSettled: stillInFlight ? settledNow : 0 };
   }

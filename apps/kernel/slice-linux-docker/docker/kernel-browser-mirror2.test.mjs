@@ -8,7 +8,7 @@ import { sanitizeMirrorCss } from './kernel-browser-mirror2-observer.mjs';
 import { BrowserResponseBodies } from './browser-controller-response-bodies.mjs';
 import { inflateRawSync, constants as zlib } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { Mirror2, ParsedSheets, sheetDigest, cssRules, prunedCss, BUSY_RENDERER_MS, KERNEL_CONTROLLER_DEADLINE_MS, mirrorResourceType, transcodableImageType, encodeMirrorRecords, dedupeMirrorSheets, regionArea, regionOverBudget, cssImports, svgTargetPinned } from './kernel-browser-mirror2.mjs';
+import { Mirror2, ParsedSheets, sheetDigest, cssRules, prunedCss, BUSY_RENDERER_MS, KERNEL_CONTROLLER_DEADLINE_MS, mirrorResourceType, transcodableImageType, encodeMirrorRecords, dedupeMirrorSheets, noteImageTransformTree, opsMayNeedFontGlyphs, packetMayAffectImageLayout, regionArea, regionOverBudget, cssImports, svgTargetPinned } from './kernel-browser-mirror2.mjs';
 const pageSize=()=>({width:1280,height:800});
 
 const keys = () => { const seen = []; return { seen, resource: (url, base, kind) => { const href = new URL(url, base).href; if (!/^(https?|data):/.test(href)) return null; seen.push([href, kind]); return `r${seen.length}`; } }; };
@@ -11255,4 +11255,213 @@ test('Row 3138: observer mirrors selected <picture><source> width/height onto <i
   } finally {
     obs.dispose();
   }
+});
+
+test('Row 3230: expired in-flight image without buffered bytes never falls back to Network.loadNetworkResource', async () => {
+  const bodies = new BrowserResponseBodies();
+  const obs = (method, params) => bodies.observe({ sessionId: 'S', method, params });
+  const slowPhoto = 'https://catalog.example/services/img/item-1';
+  const fullJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+  let getResourceContentCalls = 0;
+  let loadNetworkResourceCalls = 0;
+  const world = {
+    sessionId: 'S', ref: 'm', frame: { id: 'F', loaderId: 'D1' }, documentId: 'D1',
+    connection: {
+      async send(method) {
+        if (method === 'Network.getResponseBody') return { body: fullJpeg.toString('base64'), base64Encoded: true };
+        if (method === 'Page.getResourceContent') {
+          getResourceContentCalls++;
+          throw new Error('No resource with given URL found');
+        }
+        if (method === 'Network.loadNetworkResource') {
+          loadNetworkResourceCalls++;
+          return { resource: { success: false } };
+        }
+        if (method === 'Page.getResourceTree') {
+          return { frameTree: { frame: { id: 'F' }, resources: [{ url: slowPhoto }], childFrames: [] } };
+        }
+        throw new Error(`unexpected CDP method ${method}`);
+      },
+    },
+  };
+  const mirror = new Mirror2({ host: { browser: { responseBodies: bodies, documentIdsByTarget: new Map([['T', 'D1']]) }, tabs: new Map([['t', { target_id: 'T' }]]) } });
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages') ? { near: [['r1', 180, 180, 32400]], all: ['r1'] } : expr.includes('loaded(') ? [] : 0;
+  const stream = {
+    tab_id: 't', document_id: 'D1', issued: 1, movedAt: 0, loadedCount: 0, pageScroll: '0,0',
+    frameSlots: new Map(),
+    resources: new Map([['r1', { key: 'r1', kind: 'image', url: slowPhoto, state: 'new', tries: 0 }]]),
+  };
+
+  // Queued in-flight request: started > 4s ago, no response headers received yet (or Page.getResourceContent empty).
+  obs('Network.requestWillBeSent', { requestId: 'req-q1', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: slowPhoto, method: 'GET' } });
+  const reqEntry = [...bodies.requests.values()].find(e => e.requestId === 'req-q1');
+  reqEntry.startedAt = Date.now() - 10_000;
+
+  const whileInFlight = await mirror.materialize(world, stream, null, 1);
+  assert.equal(whileInFlight.length, 0, 'queued in-flight image with no buffered bytes must stay waiting');
+  assert.equal(loadNetworkResourceCalls, 0, 'must never issue duplicate Network.loadNetworkResource while request is in flight');
+  assert.equal(stream.resources.get('r1').state, 'waiting');
+  assert.equal(stream.resources.get('r1').tries, 0, 'waiting on an in-flight image must not burn failure tries');
+  assert.ok(getResourceContentCalls <= 1);
+
+  // Once the real page request finishes, materialize delivers the full bytes via Network.getResponseBody.
+  obs('Network.responseReceived', { requestId: 'req-q1', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: slowPhoto, status: 200, mimeType: 'image/jpeg' } });
+  obs('Network.loadingFinished', { requestId: 'req-q1' });
+  const afterFinish = await mirror.materialize(world, stream, null, 2);
+  assert.equal(afterFinish.length, 1, 'completed in-flight image must materialize immediately after loadingFinished');
+  assert.equal(Buffer.from(afterFinish[0].data_base64, 'base64').equals(fullJpeg), true);
+  assert.equal(loadNetworkResourceCalls, 0);
+});
+
+test('Row 3230: repeated sub-2KB component adoptedStyleSheets deduplicate across shadow roots', () => {
+  const repeated = '.tile-card{display:flex;flex-direction:column;border-radius:6px;padding:8px;background:#666;color:#fff}.tile-title{font-size:14px;line-height:1.3;margin-top:6px}';
+  const single = '.only-once{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;padding:16px;margin:0 auto;max-width:1200px;background:#fafafa;border:1px solid #eee}';
+  assert.ok(repeated.length >= 128 && repeated.length < 2048);
+  assert.ok(single.length >= 128 && single.length < 2048);
+  const sent = new Set();
+  const packet = {
+    nodes: [
+      { id: 'n1', kind: 'shadow', adopted: [repeated, single, '.tiny{}'] },
+      { id: 'n2', kind: 'shadow', adopted: [repeated] },
+      { id: 'n3', kind: 'shadow', adopted: [repeated] },
+    ],
+  };
+  dedupeMirrorSheets(packet, sent);
+  const digest = packet.nodes[0].adopted[0]?.ref;
+  assert.match(digest ?? '', /^[a-f0-9]{24}$/, 'repeated sub-2KB adopted sheet must travel as a digest ref');
+  assert.deepEqual(Object.keys(packet.sheets ?? {}), [digest]);
+  assert.deepEqual(packet.nodes[0].adopted, [{ ref: digest }, single, '.tiny{}']);
+  assert.deepEqual(packet.nodes[1].adopted, [{ ref: digest }]);
+  assert.deepEqual(packet.nodes[2].adopted, [{ ref: digest }]);
+  // Subsequent scroll delta carrying newly-mounted cards reuses the same digest without resending CSS text.
+  const delta = { ops: [{ op: 'children', id: 'n9', children: ['n10'], nodes: [{ id: 'n10', kind: 'shadow', adopted: [repeated] }] }] };
+  dedupeMirrorSheets(delta, sent);
+  assert.equal(delta.sheets, undefined);
+  assert.deepEqual(delta.ops[0].nodes[0].adopted, [{ ref: digest }]);
+});
+
+test('Row 3231: SVG geometry/presentation and ASCII CSS-variable styles do not mark fontsDirty or bust nearImages stamp', () => {
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n5', name: 'transform', value: 'rotate(12.5 100 100)' }]), false);
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n6', name: 'stroke-dashoffset', value: '42' }]), false);
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n7', name: 'style', value: '--pg-glow-x: 1676px; --pg-glow-opacity: 1;' }]), false);
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n8', name: 'style', value: 'content: "\\e900"' }]), true);
+  assert.equal(opsMayNeedFontGlyphs([{ op: 'attr', id: 'n9', name: 'style', value: '--label: "你好"' }]), true);
+
+  const tree = {};
+  noteImageTransformTree(tree, true, [
+    { id: 'n1', parent: null, kind: 'element', tag: 'svg' },
+    { id: 'n5', parent: 'n1', kind: 'element', tag: 'g' },
+    { id: 'n6', parent: 'n5', kind: 'element', tag: 'path' },
+    { id: 'n10', parent: 'n1', kind: 'element', tag: 'g' },
+    { id: 'n11', parent: 'n10', kind: 'element', tag: 'image', attrs: { href: 'chariox-res:img1' } },
+  ], []);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'transform', value: 'rotate(12.5 100 100)' }] }, tree.imageTransformTargets), false);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n10', name: 'transform', value: 'translate(40, 40)' }] }, tree.imageTransformTargets), true);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n11', name: 'transform', value: 'translate(40, 40)' }] }, tree.imageTransformTargets), true);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'transform', value: 'rotate(12.5 100 100)' }] }), true);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'opacity', value: '0.5' }] }), false);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'visible' }] }), true);
+  assert.equal(packetMayAffectImageLayout({ ops: [{ op: 'attr', id: 'n5', name: 'style', value: 'display:block' }] }), true);
+  assert.equal(packetMayAffectImageLayout({ reset: true, ops: [] }), true);
+});
+
+test('Row 3231: materialize shares pageSources across passes and ignores unrelated responseBodies.settled churn', async () => {
+  let loadedCalls = 0, treeCalls = 0;
+  const responseBodies = {
+    settled: 1,
+    read: async () => null,
+    pendingUntil: () => 0,
+    hasInFlight: () => false,
+    has: () => false,
+  };
+  const connection = {
+    send: async method => {
+      if (method === 'Page.getResourceTree') { treeCalls++; return { frameTree: { frame: { id: 'F' }, resources: [] } }; }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const world = { connection, sessionId: 'S', ref: 'obs', frame: { id: 'F', loaderId: 'D1' } };
+  const host = { browser: { responseBodies, documentIdsByTarget: new Map([['T', 'D1']]) }, tabs: new Map([['t', { target_id: 'T' }]]) };
+  const mirror = new Mirror2({ host });
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1'], viewport: [] };
+    if (expr.includes('.loaded()')) { loadedCalls++; return []; }
+    if (expr.includes('.nearImages(')) return { near: [], all: [] };
+    return 1;
+  };
+  const stream = {
+    tab_id: 't', document_id: 'D1', issued: 2, imageLayoutSeq: 2, movedAt: 0, loadedCount: 0,
+    resources: new Map([
+      ['r1', { key: 'r1', url: 'https://example.test/active.woff2', kind: 'font', state: 'new', tries: 0, sent: false }],
+      ['r2', { key: 'r2', url: 'https://example.test/cjk-unused.woff2', kind: 'font', state: 'new', tries: 0, sent: false }],
+    ]),
+    frameSlots: new Map(),
+  };
+
+  // First materialize spans active-font + deferred-font passes but shares ONE loaded() and ONE Page.getResourceTree call.
+  await mirror.materialize(world, stream, null, 1);
+  assert.equal(loadedCalls, 1, 'loaded() must be shared across passes in one materialize() call');
+  assert.equal(treeCalls, 1, 'Page.getResourceTree must be shared across passes in one materialize() call');
+
+  // Unrelated XHR/beacon responses bump responseBodies.settled without changing tracked resource loadedCount.
+  responseBodies.settled = 15;
+  await mirror.materialize(world, stream, null, 1);
+  assert.equal(loadedCalls, 1, 'unrelated responseBodies.settled must not re-probe unloaded waiting @font-face entries');
+  assert.equal(treeCalls, 1, 'unrelated responseBodies.settled must not re-run Page.getResourceTree');
+});
+
+test('Row 3231: cached nearStamp is busted when a waiting or provisional image settles in responseBodies without changing loadedCount', async () => {
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  let hasBody = false;
+  const responseBodies = {
+    settled: 1,
+    read: async () => (hasBody ? svg : null),
+    pendingUntil: () => 0,
+    hasInFlight: () => !hasBody,
+    has: () => hasBody,
+  };
+  const connection = {
+    isOpen: () => true,
+    send: async method => {
+      if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [] } };
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const world = { connection, sessionId: 'S', ref: 'obs', frame: { id: 'F', loaderId: 'D1' } };
+  const host = {
+    browser: { responseBodies, documentIdsByTarget: new Map([['T', 'D1']]) },
+    tabs: new Map([['t', { target_id: 'T' }]]),
+    scales: new Map([['t', 1]]),
+  };
+  const mirror = new Mirror2({ host });
+  let nearCalls = 0;
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) {
+      nearCalls++;
+      // First pass: offscreen (so nearStamp is cached with empty due); second pass: visible.
+      return nearCalls === 1 ? { near: [], all: ['r1'] } : { near: [['r1', 10, 10, 100]], all: ['r1'] };
+    }
+    return 1;
+  };
+  const stream = {
+    wire: 2, tab_id: 't', document_id: 'D1', issued: 2, imageLayoutSeq: 2, movedAt: 0, loadedCount: 1, pageScroll: '0,0',
+    resources: new Map([
+      ['r1', { key: 'r1', url: 'https://example.test/photo.svg', kind: 'image', state: 'waiting', tries: 1, triedAt: 0, pendingUntil: 0, sent: false }],
+    ]),
+    frameSlots: new Map(),
+  };
+
+  // Pass 1 caches stream.nearStamp when photo is not yet ready in responseBodies.
+  const first = await mirror.materialize(world, stream, null, 1);
+  assert.equal(first.length, 0);
+  assert.equal(nearCalls, 1);
+  assert.ok(stream.nearStamp, 'pass 1 should cache nearStamp');
+
+  // Now the image finishes in BrowserResponseBodies WITHOUT changing stream.loadedCount (still 1).
+  hasBody = true;
+  responseBodies.settled = 2;
+  const second = await mirror.materialize(world, stream, null, 1);
+  assert.equal(nearCalls, 2, 'body-ready waiting image must bust cached nearStamp even when loadedCount is unchanged');
+  assert.equal(second.length, 1, 'body-ready waiting image must be delivered immediately');
 });

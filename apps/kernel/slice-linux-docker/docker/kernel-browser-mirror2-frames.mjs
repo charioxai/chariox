@@ -133,23 +133,32 @@ export class MirrorFrames {
       else if (tabTargetId && ownerTarget && ownerTarget !== tabTargetId) continue;
       else otherOopif.push(entry);
     }
-    const candidates = [...inProcess, ...sameTabOopif, ...otherOopif];
+    const candidates = [...inProcess, ...sameTabOopif, ...otherOopif].slice(0, 256);
     const owners = new Map();
-    for (const frame of candidates.slice(0, 256)) {
-      if (owners.size >= 64) break;
+    const resolveOwner = async frame => {
       try {
         const { backendNodeId } = await world.connection.send('DOM.getFrameOwner', { frameId: frame.id }, world.sessionId);
         const { object } = await world.connection.send('DOM.resolveNode', { backendNodeId, executionContextId: world.contextId }, world.sessionId);
-        if (!object?.objectId) continue;
+        if (!object?.objectId) return null;
         let reply;
         try {
           reply = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.idOfNode.call(this)}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
         } finally {
-          await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
+          world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
         }
         const id = reply.result?.value;
-        if (typeof id === 'string' && /^n[1-9][0-9]*$/.test(id)) owners.set(id, frame); else this.failed('owner_id', id);
+        if (typeof id === 'string' && /^n[1-9][0-9]*$/.test(id)) return [id, frame];
+        this.failed('owner_id', id);
       } catch (error) { if (!frame.oopif) this.failed('owner', error); }
+      return null;
+    };
+    for (let at = 0; at < candidates.length && owners.size < 64; at += 8) {
+      const batch = await Promise.all(candidates.slice(at, at + 8).map(resolveOwner));
+      for (const hit of batch) {
+        if (!hit) continue;
+        owners.set(hit[0], hit[1]);
+        if (owners.size >= 64) break;
+      }
     }
     return owners;
   }
