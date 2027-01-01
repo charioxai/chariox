@@ -262,6 +262,7 @@ export class KernelBrowserController {
   /** Row 2647: a macOS key store window (SecurityAgent) is waiting on the machine's own screen; retried automatically until answered. */
   keychainWaiting: string | null = null
   private keychainRetryTimer: ReturnType<typeof setTimeout> | undefined
+  private keychainPendingUrl: string | null = null
   machineName(): string | null {
     const raw = typeof this.deps.machineName === "function" ? this.deps.machineName() : this.deps.machineName
     return typeof raw === "string" && raw.trim() ? raw.trim() : null
@@ -269,6 +270,7 @@ export class KernelBrowserController {
   private clearKeychainWaiting(): void {
     if (this.keychainRetryTimer !== undefined) { clearTimeout(this.keychainRetryTimer); this.keychainRetryTimer = undefined }
     this.keychainWaiting = null
+    this.keychainPendingUrl = null
   }
   private scheduleKeychainRetry(): void {
     if (this.disposed || this.keychainRetryTimer !== undefined) return
@@ -277,6 +279,11 @@ export class KernelBrowserController {
       this.keychainRetryTimer = undefined
       if (this.disposed || !this.keychainWaiting || binding !== this.deps.bindingKey() || client !== this.deps.client()) return
       void (async () => {
+        const pendingUrl = this.keychainPendingUrl
+        if (pendingUrl && !this.current && !this.tabs.length) {
+          await this.open(pendingUrl)
+          return
+        }
         if (!this.current && !this.tabs.length) {
           const restored = await this.startRestoring()
           if (this.disposed || binding !== this.deps.bindingKey() || client !== this.deps.client()) return
@@ -1697,6 +1704,9 @@ export class KernelBrowserController {
           this.cannotStart = null
           this.error = null
           this.keychainWaiting = keychain
+          if (op === "open" && typeof url === "string" && url && !this.current && !this.tabs.length) {
+            this.keychainPendingUrl = url
+          }
           this.scheduleKeychainRetry()
           if (op === "open" && !this.tabs.length) {
             this.homeOpened = false

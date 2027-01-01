@@ -380,3 +380,49 @@ test("row 2647: startup Keychain wait auto-recovers via op=start on both the ini
   assert.equal(c2.current?.tab.url, "https://example.com/")
   assert.ok(startCalls >= 2)
 })
+
+test("row 2647: navigate(url) on an empty controller while Keychain waits auto-opens the requested URL once answered", async t => {
+  let keychainOpen = true
+  const tabs: Array<{ tab_id: string; url: string; title: string; can_go_back: boolean; can_go_forward: boolean; active: boolean }> = []
+  const waitUntil = async (fn: () => boolean, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (fn()) return true
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    return fn()
+  }
+  const client: UserAppKernelClient = {
+    localDaemonProtocolVersion: 492,
+    send: async <T,>(request: unknown): Promise<T> => {
+      const cmd = ((request as Record<string, unknown>).KernelBrowser as { command: { op: string; url?: string } }).command
+      if (cmd.op === "state" || cmd.op === "state_wait") {
+        if (keychainOpen) {
+          throw refused("browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+        }
+        return { KernelBrowser: { result: { generation: tabs.length ? 3 : 0, tabs, active_tab_id: tabs[0]?.tab_id ?? null, revision: `r${tabs.length}`, ...(tabs.length ? {} : { stopped: true }) } } } as T
+      }
+      if (cmd.op === "open") {
+        if (keychainOpen) {
+          throw refused("browser_macos_keychain_waiting: Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+        }
+        const url = cmd.url ?? "https://example.com/"
+        tabs.splice(0, tabs.length, { tab_id: "host-tab-typed", url, title: "Typed", can_go_back: false, can_go_forward: false, active: true })
+        return { KernelBrowser: { result: { generation: 3, tab_id: "host-tab-typed", active_tab_id: "host-tab-typed", tabs } } } as T
+      }
+      return { KernelBrowser: { result: { generation: 3, tabs } } } as T
+    },
+  }
+  const c = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac", machineName: () => "Miguel's Mac" })
+  t.after(() => c.dispose())
+  await c.navigate("https://typed.example/path")
+  assert.equal(c.keychainWaiting, "Miguel's Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+  assert.equal(c.current, null)
+
+  // Answer Keychain: the timer must reopen the typed URL directly even though homeSuperseded is true.
+  keychainOpen = false
+  assert.equal(await waitUntil(() => c.keychainWaiting === null && c.current !== null), true,
+    "navigate(url) on an empty controller must auto-open the requested URL once Keychain is answered")
+  const opened = c.current as { tab: { url: string } } | null
+  assert.equal(opened?.tab.url, "https://typed.example/path")
+})
