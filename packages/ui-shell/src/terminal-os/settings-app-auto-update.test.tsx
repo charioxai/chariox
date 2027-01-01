@@ -204,6 +204,17 @@ test("row 2350: successful or manual-only Store progress shows no auto-update fa
   assert.equal(formatAutoUpdateFailureSentence(null), "Could not update. The previous version keeps working.")
 })
 
+test("row 3229: a failed update of an App this kernel can no longer run shows its failure row", async t => {
+  const { container } = await mountAppsSettings(t, [sampleApp()], async request => {
+    const storeReq = request.Store as { action?: string } | undefined
+    if (storeReq?.action !== "progress") return {}
+    return { Store: { result: { kind: "progress", installs: [
+      { app_id: "com.chariox.todo", request_id: "store-contract-update-1", step: "failed", received_bytes: 0, total_bytes: null, failure: "store_unavailable" },
+    ] } } }
+  })
+  assert.ok(container.querySelector("[data-settings-app-auto-update-failure]"))
+})
+
 test("row 2350: retry uses store-auto-update- prefix so failed retries persist on reopen, ignores prior failed rows while polling, and drops stale kernel responses", async t => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://example.test/", pretendToBeVisual: true })
   const prev = {

@@ -45,7 +45,7 @@ async function page(t: { after(run: () => unknown): void }) {
   }
 }
 
-for (const requestId of ["store-auto-update-7", "store-auto-update-retry-7", "builtin-7"]) test(`row 3229: the question of ${requestId} stays in the Inbox until the person opens it there`, async t => {
+for (const requestId of ["store-auto-update-7", "store-auto-update-retry-7", "store-contract-update-7", "builtin-7"]) test(`row 3229: the question of ${requestId} stays in the Inbox until the person opens it there`, async t => {
   const { registry, ask, shown, settle } = await page(t)
   await ask(prompt("ask-1", requestId, "update"))
   assert.deepEqual(shown(), [], "no window opens by itself")
