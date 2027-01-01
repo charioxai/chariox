@@ -467,3 +467,132 @@ fn a_peer_receipt_keeps_its_first_decision_when_the_creator_follow_ends() {
     event.payload["success"] = false.into();
     assert!(f.store.agent_lifecycle(Operation::Occur(event)).is_err());
 }
+
+fn start_child(f: &tests::Fixture) {
+    f.apply(Operation::Begin {
+        room: ROOM.into(),
+        agent: "elm".into(),
+        owner: "owner".into(),
+        prompt: "pick".into(),
+        run: Some("picking".into()),
+        now: 1,
+    });
+}
+
+#[test]
+fn queued_or_earlier_messages_cannot_replace_the_result() {
+    for urgent in [false, true] {
+        let f = tests::Fixture::new();
+        start_child(&f);
+        let mut message = occurrence(ROOM, LEAD, "elm", "boxes", "message", json!({"message":"Ready"}));
+        message.urgent = urgent;
+        let Outcome::Event(sent) = f.apply(Operation::Send {
+            task: "pick".into(),
+            prompt: "pick".into(),
+            event: message,
+        }) else { panic!("missing message") };
+        if urgent {
+            handled(&f.store, &sent);
+            f.apply(Operation::Progress {
+                task: "pick".into(),
+                prompt: "pick".into(),
+                receipt: "second-box".into(),
+                now: sent.arrived_at_ms.unwrap() + 1,
+            });
+        }
+        let finish = record(&f.store, end("elm", "pick", json!({"notify":"results"})));
+        assert_eq!(front(&f.store), Some(finish), "urgent={urgent}");
+    }
+}
+
+#[test]
+fn a_nonurgent_peer_message_is_not_a_wake() {
+    let f = tests::Fixture::new();
+    record(&f.store, occurrence(
+        ROOM, LEAD, "peer:south:elm", "south:result", "message",
+        json!({"message":"Ready","sender_kernel_id":"south","sender_room_id":"orchard","sender_agent_id":"elm","sender_prompt_id":"pick"}),
+    ));
+    let finish = record(&f.store, occurrence(
+        ROOM, LEAD, "south/orchard/elm", "task-terminal-pick", "peer_event",
+        json!({"success":true,"turn":{"agent_id":"elm","turn_ref":"pick"}}),
+    ));
+    assert_eq!(front(&f.store), Some(finish));
+}
+
+#[test]
+fn an_unrelated_later_turn_does_not_replace_an_assigned_result() {
+    let f = tests::Fixture::new();
+    let finish = record(&f.store, end("elm", "spawn-prompt-elm", json!({"worked_since":true})));
+    assert_eq!(front(&f.store), Some(finish));
+}
+
+fn brief_in_running_turn(steer: bool) {
+    let f = tests::Fixture::new();
+    start_child(&f);
+    let mut message = occurrence(
+        ROOM, "elm", LEAD, "boxes", "message",
+        json!({"message":"Pick apples","sender_room_id":ROOM,"sender_agent_id":LEAD}),
+    );
+    message.urgent = steer;
+    let brief = record(&f.store, message);
+    if steer {
+        f.apply(Operation::Attempt {
+            room: ROOM.into(),
+            agent: "elm".into(),
+            sequence: brief.sequence,
+            prompt: brief.transport_prompt_id(false),
+            target: Some("pick".into()),
+            run: Some("picking".into()),
+            now: 2,
+            work: None,
+            through: 0,
+        });
+        f.apply(Operation::Receipt {
+            room: ROOM.into(), agent: "elm".into(), sequence: brief.sequence,
+            state: "accepted".into(), now: 3,
+        });
+    }
+    f.apply(Operation::MarkShown {
+        room: ROOM.into(),
+        agent: "elm".into(),
+        sequences: vec![brief.sequence],
+        reader: Some(InboxReader { task: "pick".into(), prompt: "pick".into() }),
+    });
+    let finish = record(&f.store, end("elm", "pick", json!({})));
+    assert_eq!(front(&f.store), Some(finish));
+}
+
+#[test]
+fn a_steered_brief_counts_for_the_turn_that_received_it() {
+    brief_in_running_turn(true);
+}
+
+#[test]
+fn a_brief_read_in_the_inbox_counts_for_the_reading_turn() {
+    brief_in_running_turn(false);
+}
+
+#[test]
+fn an_explicit_wait_survives_a_quiet_finish_in_either_order() {
+    for first in [true, false] {
+        let f = tests::Fixture::new();
+        f.begin("p");
+        f.register();
+        f.subscribe();
+        f.yield_now();
+        let quiet = || {
+            let mut finish = end("child", "pick", json!({"notify":"inbox_only"}));
+            finish.room_id = "room".into();
+            finish.agent_id = "parent".into();
+            assert!(record(&f.store, finish).quiet_notice());
+        };
+        if first { quiet(); }
+        f.apply(Operation::SourceOutcome {
+            now: 4, room: "room".into(), source: "child".into(),
+            occurrence: "task-terminal-pick".into(), success: true, public_answer: None,
+        });
+        if !first { quiet(); }
+        let receipt = f.store.agent_delivery_front("room", "parent").unwrap().expect("wait lost");
+        assert_eq!(receipt.kind, "source_completed");
+    }
+}
