@@ -174,6 +174,12 @@ export async function testSubscription(navigator: Navigator, entry: Subscription
   return result
 }
 
+export async function subscriptionTrace(navigator: Navigator, kernelId: KernelId, subscriptionId: string): Promise<readonly NotificationTraceLine[]> {
+  const lines = readNotificationTrace(await navigator.requestKernel(kernelId, readNotificationTraceRequest(subscriptionId)))
+  if (lines === null) throw new Error("The machine did not send the subscription's events. Close and reopen it.")
+  return lines
+}
+
 /** What each recent event of the inspected subscription did, read again with each Inbox revision of its kernel: the kernel moves it with
  *  every line it writes (a delivery, a filtered or held event, a dropped loop), so an open inspector follows without polling. */
 export function useSubscriptionTrace(navigator: Navigator, entry: SubscriptionEntry | null): readonly NotificationTraceLine[] {
@@ -184,9 +190,7 @@ export function useSubscriptionTrace(navigator: Navigator, entry: SubscriptionEn
     if (!kernelId || !subscriptionId || !key) return
     let current = true
     const stop = navigator.watchKernelResource(kernelId, personInboxResource, undefined, {}, () => {
-      void navigator.requestKernel(kernelId, readNotificationTraceRequest(subscriptionId)).then(response => {
-        const lines = readNotificationTrace(response)
-        if (lines === null) throw new Error("The machine did not send the subscription's events. Close and reopen it.")
+      void subscriptionTrace(navigator, kernelId, subscriptionId).then(lines => {
         if (current) setTrace({ key, lines })
       }).catch(error => reportBackgroundReadError("subscriptions.trace", error))
     })

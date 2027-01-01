@@ -117,6 +117,8 @@ export const notificationCenterStyles = `
 .terminal-os .center-view .center-card .work-icon-action.work-choice.primary { border-color:var(--ink); background:var(--ink); color:var(--paper); }
 .terminal-os .center-view .center-card .work-icon-action.work-choice.primary:hover, .terminal-os .center-view .center-card .work-icon-action.work-choice.primary:focus-visible { background:color-mix(in srgb, var(--ink) 85%, var(--paper)); color:var(--paper); }
 .terminal-os .center-menu-divider { margin:var(--density-pad-block) 0; border:0; border-top:var(--rule); }
+.terminal-os .center-view td[data-feed-delivery] > div { min-height:2lh; }
+.terminal-os .center-view td[data-feed-delivery] time { color:var(--muted); }
 .terminal-os .center-split { display:flex; min-height:0; flex:1 1 auto; gap:calc(var(--density-gap) * 1.5); }
 .terminal-os .center-split > .inventory-table-scroll { flex:1 1 auto; min-width:0; }
 .terminal-os .center-view .inventory-table { min-width:0; }

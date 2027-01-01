@@ -8,6 +8,7 @@ import { type Navigator, type NotificationSubscriptionHealth, type NotificationS
 import { ActionControl } from "../action-control.js"
 import { DataTable, type DataTableColumn } from "../data-table.js"
 import { testSubscription, useSubscriptionTrace, type SubscriptionEntry, type usePersonSubscriptions } from "../data/use-person-subscriptions.js"
+import { FeedDelivery } from "./feed-delivery.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { ServiceInspector } from "../service-inspector.js"
 import { useCompact } from "../use-compact.js"
@@ -31,7 +32,7 @@ const outcomeWords = (line: NotificationTraceLine, who: string) => {
     case "loop_stopped": return "Dropped: it came back to the subscription that caused it"
   }
 }
-const sourceKinds: Readonly<Record<string, string>> = { workflow_exit: "Workflow", workflow_run: "Workflow", owner_action: "Workflow", app_event: "App" }
+const sourceKinds: Readonly<Record<string, string>> = { workflow_exit: "Workflow", workflow_run: "Workflow", owner_action: "Workflow", app_event: "App", feed: "Feed" }
 /** How long ago, as the Machines table words it: "Now", "38m", "2h", "3d". */
 function when(atMs: number | null, now: number): string {
   if (atMs === null) return "Never"
@@ -54,7 +55,7 @@ function rowWords(entry: SubscriptionEntry, kernels: readonly OutlineKernel[]) {
   const machine = row.source ? kernels.find(kernel => kernel.id === row.source?.kernelId)?.name ?? "another machine" : null
   const why = row.prompt ? `${who} is asked: ${sentence(row.prompt)}` : row.target.kind === "workflow" ? `Each event starts a run of ${who}.` : `Each event goes to ${who}.`
   return { who, where, source: row.source?.name ?? "A removed source", sourceDetail: row.source ? `${sourceKinds[row.source.kind] ?? "Source"} · ${machine}` : "Removed",
-    filter: row.filter.length ? `Only ${row.filter.join(", ")}` : "Every event", why: row.once ? `${why} It ends after one delivery.` : why, fired: row.fired, lastFiredAtMs: row.lastFiredAtMs, health: row.health }
+    filter: row.source?.kind === "feed" ? (row.filter.length ? "Security only" : "Everything") : row.filter.length ? `Only ${row.filter.join(", ")}` : "Every event", why: row.once ? `${why} It ends after one delivery.` : why, fired: row.fired, lastFiredAtMs: row.lastFiredAtMs, health: row.health }
 }
 
 const modeChoices: readonly { readonly mode: NotificationSubscriptionMode; readonly label: string }[] = [{ mode: "queue", label: "Queue" }, { mode: "steer", label: "Steer" }]
@@ -192,9 +193,11 @@ export const SubscriptionsView = memo(function SubscriptionsView({ navigator, en
           <th scope="row"><ActionControl action="notifications.subscription"><button type="button" className="center-row-open" data-action="inspect" aria-expanded={entry.key === selected} onClick={event => { event.currentTarget.focus(); select(entry.key) }}>{identity(words.who, words.where)}</button></ActionControl></th>
           <td>{identity(words.source, words.sourceDetail)}</td>
           <td>{words.filter}</td>
-          <td data-align="right" data-numeric="true">{when(words.lastFiredAtMs, now)}</td>
-          <td data-align="right" data-numeric="true">{words.fired}</td>
-          <td>{flagged ? <span className="machines-status"><span className="machines-status-failed">{healthWords[words.health]}</span></span> : <span className={words.health === "paused" ? "machines-status machines-status-paused" : "machines-status"}>{healthWords[words.health]}</span>}</td>
+          {row?.source?.kind === "feed" ? <FeedDelivery navigator={navigator} entry={entry} row={row} now={now} status={healthWords[words.health]} /> : <>
+            <td data-align="right" data-numeric="true">{when(words.lastFiredAtMs, now)}</td>
+            <td data-align="right" data-numeric="true">{words.fired}</td>
+            <td>{flagged ? <span className="machines-status"><span className="machines-status-failed">{healthWords[words.health]}</span></span> : <span className={words.health === "paused" ? "machines-status machines-status-paused" : "machines-status"}>{healthWords[words.health]}</span>}</td>
+          </>}
           <td>{row && entry.connected ? <RowMenu entry={entry} row={row} who={words.who} actions={actions} test={() => void test(entry, row).catch(() => {})} /> : <span className="machines-menu-slot" aria-hidden="true" />}</td>
         </tr>
       }}
