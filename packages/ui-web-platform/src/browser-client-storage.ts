@@ -3,15 +3,39 @@
 import { settingsSectionStorageName, shellStateStorageName } from "@chariox/terminal-os-model"
 import type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "@chariox/terminal-domain"
 
-// Each tab owns its Desks and its Settings section; shared preferences use local storage.
+const tabOnly = "chariox.tab-only:", tabOpen = "chariox.tab-open"
+type Page = Pick<Window, "addEventListener" | "document">
+const openTabs = new WeakSet<Storage>()
+/**
+ * A browser that duplicates a tab copies its tab storage, also what is the first tab's alone. A page that closes or reloads
+ * takes its mark away, so a mark found while opening was copied from a tab that is still open: what came with it is dropped.
+ * A page that crashed leaves its mark too, and opens like a duplicate. A tab the browser discarded to save memory is the same tab.
+ */
+function openTab(tab: Storage, page: Page | null): void {
+  if (openTabs.has(tab)) return
+  openTabs.add(tab)
+  const drop = () => {
+    for (const name of Array.from({ length: tab.length }, (_, index) => tab.key(index))) if (name?.startsWith(tabOnly)) tab.removeItem(name)
+  }
+  const mark = () => { try { tab.setItem(tabOpen, "1") } catch { drop() } }
+  if (tab.getItem(tabOpen) !== null && (page?.document as { readonly wasDiscarded?: boolean } | undefined)?.wasDiscarded !== true) drop()
+  mark()
+  page?.addEventListener("pagehide", () => tab.removeItem(tabOpen))
+  page?.addEventListener("pageshow", mark)
+}
+
+// Each tab owns its Desks, its Settings section and every key marked `perTab`; shared preferences use local storage.
 // Private and hardened browser modes deny web storage: nothing is remembered,
 // and a write reports why so the caller can say so.
-export function browserClientStorage(storage: () => Storage = () => window.localStorage, tabStorage: () => Storage = () => window.sessionStorage): ClientStorage {
+export function browserClientStorage(storage: () => Storage = () => window.localStorage, tabStorage: () => Storage = () => window.sessionStorage, page: Page | null = typeof window === "undefined" ? null : window): ClientStorage {
+  try { openTab(tabStorage(), page) } catch { /* A browser without tab storage has nothing to keep for a tab. */ }
+  const startsFromLast = (key: { readonly name: string; readonly perTab?: true | "only" }) => key.perTab === true || key.name.startsWith(`${shellStateStorageName}:`)
   return {
     read<T>(key: ClientStorageKey<T>): T | undefined {
       let stored: string | null = null
       try {
-        if (key.name.startsWith(`${shellStateStorageName}:`)) {
+        if (key.perTab === "only") stored = tabStorage().getItem(tabOnly + key.name)
+        else if (startsFromLast(key)) {
           let tab: Storage | null = null
           try {
             tab = tabStorage()
@@ -21,19 +45,33 @@ export function browserClientStorage(storage: () => Storage = () => window.local
           }
           if (stored === null) {
             stored = storage().getItem(key.name)
-            if (stored !== null && tab) {
-              try { tab.setItem(key.name, stored) } catch { /* Tab hydration is best-effort; retain the value read from shared storage. */ }
+            // An empty entry says that this tab opened with nothing: a value another tab writes later is not its own.
+            if (tab && (stored !== null || key.perTab)) {
+              try { tab.setItem(key.name, stored ?? "") } catch { /* Tab hydration is best-effort; retain the value read from shared storage. */ }
             }
           }
         } else {
           stored = (key.name === settingsSectionStorageName ? tabStorage() : storage()).getItem(key.name)
         }
       } catch { return undefined }
-      return stored === null ? undefined : key.parse(stored)
+      return stored === null || (key.perTab && stored === "") ? undefined : key.parse(stored)
     },
     write<T>(key: ClientStorageKey<T>, value: T): ClientStorageWrite {
       try {
         const serialized = key.serialize(value)
+        if (key.perTab === "only") {
+          tabStorage().setItem(tabOnly + key.name, serialized)
+          return { saved: true }
+        }
+        if (key.perTab) {
+          // First the copy for new tabs: when that one fails nothing has changed, and the caller says so.
+          storage().setItem(key.name, serialized)
+          try { tabStorage().setItem(key.name, serialized) } catch {
+            // A tab without room, or without storage, goes on with the copy just written, never with an older value of its own.
+            try { tabStorage().removeItem(key.name) } catch { /* no tab storage at all */ }
+          }
+          return { saved: true }
+        }
         if (key.name.startsWith(`${shellStateStorageName}:`)) tabStorage().setItem(key.name, serialized)
         const preferences = key.name === settingsSectionStorageName ? tabStorage() : storage()
         preferences.setItem(key.name, serialized)

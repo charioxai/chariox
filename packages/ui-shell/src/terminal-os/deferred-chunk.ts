@@ -27,6 +27,8 @@ export function waitForForegroundChunks(): Promise<void> {
   return foregroundLoads.then(() => undefined)
 }
 
+export const preparePageReloadEvent = "chariox:prepare-page-reload"
+
 /** Subscribes to failed dynamic chunk fetches (e.g. HTTP 404 after a deploy) for on-demand build checks. */
 export function subscribeChunkLoadFailure(listener: () => void): () => void {
   chunkFailureListeners.add(listener)

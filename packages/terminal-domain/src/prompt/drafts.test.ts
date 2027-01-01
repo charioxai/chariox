@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { emptyPromptDraft, hasLargeDraftAttachments, holdUnsentPrompt, isExternalDraftAttachment, markUnsentPromptDispatched, PROMPT_UPLOAD_ATTACHMENT_PREFIX, promptDraftId, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, refuseUnsentPrompt, releaseUnsentPrompt, savePromptDraft, withoutExternalDraftAttachments, type PromptDraft } from "./drafts.js"
+import { emptyPromptDraft, hasLargeDraftAttachments, holdsUnsentPrompt, holdUnsentPrompt, isExternalDraftAttachment, markUnsentPromptDispatched, PROMPT_UPLOAD_ATTACHMENT_PREFIX, promptDraftId, readPromptDraft, readUnacceptedPrompt, recoverUnsentPrompts, refuseUnsentPrompt, releaseUnsentPrompt, savePromptDraft, sentPromptDraft, takeOverPromptDraft, withoutExternalDraftAttachments, type PromptDraft } from "./drafts.js"
 import { storedDraftAttachmentUrls, storedDraftDestinations } from "./draft-blob-index.js"
 import type { ClientStorage } from "../platform/client-storage.js"
 import type { KernelId } from "../platform/kernel-link.js"
@@ -245,4 +245,180 @@ for (let seed = 1; seed <= 24; seed++) test(`MP-08/09/10/11 storage state machin
     }
     assert.deepEqual(sorted(tokens(reachable)), sorted(expected), `reload reachability: seed ${seed} step ${step}: ${trace.join(",")}`)
   }
+})
+
+test("row 3107: two tabs on one assistant keep their own draft and share the text on its way", () => {
+  const shared = new Map<string, string>()
+  const tab = (): ClientStorage => {
+    const own = new Map<string, string>()
+    return {
+      read: key => { const value = (key.perTab ? own.get(key.name) : undefined) ?? shared.get(key.name); return value === undefined ? undefined : key.parse(value) },
+      write: (key, value) => { shared.set(key.name, key.serialize(value)); if (key.perTab) own.set(key.name, key.serialize(value)); return { saved: true } },
+    }
+  }
+  const text = (value: string): PromptDraft => ({ text: value, attachments: [] })
+  const first = tab(), second = tab()
+  savePromptDraft(first, "person", "d", text("for birch"))
+  savePromptDraft(second, "person", "d", { text: "for cedar", attachments: [file("b", 8)] })
+  assert.equal(readPromptDraft(first, "person", "d").text, "for birch")
+  assert.equal(readPromptDraft(second, "person", "d").text, "for cedar")
+  assert.equal(readPromptDraft(tab(), "person", "d").text, "for cedar", "a new tab starts from the last one saved")
+  assert.deepEqual(storedDraftAttachmentUrls(first, "person", "d"), ["attachment/b"], "a file of the last saved draft still counts as used")
+
+  holdUnsentPrompt(first, "person", { sendId: "1", draftId: "d", draft: text("sent from the first") })
+  savePromptDraft(second, "person", "d", text("for cedar, longer"))
+  assert.equal(holdsUnsentPrompt(first, "person", "d"), true, "typing in another tab never drops text on its way")
+  releaseUnsentPrompt(first, "person", "1")
+  assert.deepEqual(recoverUnsentPrompts(second, "person"), [])
+  assert.equal(readPromptDraft(second, "person", "d").text, "for cedar, longer", "text that arrived is not offered again")
+  assert.equal(readPromptDraft(first, "person", "d").text, "")
+})
+
+/** One browser: `open` is a new tab, which starts from what was saved last; calling a tab again is its reload; `duplicate` copies a tab as the browser does. */
+function browserTabs() {
+  const shared = new Map<string, string>(), tabs = new Map<() => ClientStorage, Map<string, string>>()
+  const page = (own: Map<string, string>): ClientStorage => ({
+    read: key => {
+      if (key.perTab === "only") { const only = own.get(`only:${key.name}`); return only === undefined ? undefined : key.parse(only) }
+      if (key.perTab && !own.has(key.name)) own.set(key.name, shared.get(key.name) ?? "")
+      const value = key.perTab ? own.get(key.name) : shared.get(key.name)
+      return value ? key.parse(value) : undefined
+    },
+    write: (key, value) => {
+      if (key.perTab === "only") { own.set(`only:${key.name}`, key.serialize(value)); return { saved: true } }
+      shared.set(key.name, key.serialize(value)); if (key.perTab) own.set(key.name, key.serialize(value)); return { saved: true }
+    },
+  })
+  const open = (own = new Map<string, string>()) => { const tab = () => page(own); tabs.set(tab, own); readPromptDraft(tab(), "person", "d"); return tab }
+  const duplicate = (tab: () => ClientStorage) => open(new Map([...tabs.get(tab)!].filter(([name]) => !name.startsWith("only:"))))
+  return { shared, open, duplicate }
+}
+const words = (text: string): PromptDraft => ({ text, attachments: [] })
+const read = (tab: ClientStorage) => readPromptDraft(tab, "person", "d").text
+const save = (tab: ClientStorage, text: string) => assert.equal(savePromptDraft(tab, "person", "d", words(text)).saved, true)
+const send = (tab: ClientStorage, text: string, keepsDraft = false) => {
+  assert.equal(holdUnsentPrompt(tab, "person", { sendId: text, draftId: "d", draft: words(text) }, [], keepsDraft).saved, true)
+  assert.equal(releaseUnsentPrompt(tab, "person", text).saved, true)
+}
+
+for (const reloaded of [false, true]) test(`row 3107: sent text is gone from every tab that only holds a copy${reloaded ? ", also when the sender was reloaded" : ""}`, () => {
+  const { shared, open } = browserTabs(), a = open()
+  let first = a()
+  save(first, "once")
+  const b = open(), closed = open()
+  assert.equal(read(b()), "once")
+  savePromptDraft(b(), "person", "d", words("once"))
+  if (reloaded) first = a()
+  save(first, "once, and more")
+  send(first, "once, and more")
+  assert.deepEqual(sentPromptDraft(b(), "person", "d"), words("once"), "the page knows what to take out of its field")
+  for (const tab of [a, b, closed, open()]) assert.equal(read(tab()), "")
+  assert.equal(readUnacceptedPrompt(b(), "person", "d").text, "", "nor does it go back to the machine")
+  assert.doesNotMatch([...shared.values()].join(), /once/, "nothing of the sent text stays in the browser")
+})
+
+test("row 3107: text a tab changed itself outlives every send of another tab", () => {
+  for (const change of [["copy, changed"], ["", "other words"]]) {
+    const { open } = browserTabs(), a = open(), first = a()
+    save(first, "copy")
+    const b = open(), second = b()
+    for (const text of change) save(second, text)
+    assert.equal(read(a()), "copy", "clearing or changing a copy leaves the other tab's words")
+    send(a(), "copy")
+    assert.equal(read(b()), change.at(-1))
+    assert.equal(sentPromptDraft(b(), "person", "d"), null)
+  }
+})
+
+test("row 3107: the copy is sent while the first tab wrote on: its words stay", () => {
+  const { open } = browserTabs(), a = open(), first = a()
+  save(first, "copy")
+  const b = open()
+  save(first, "copy, and what came after")
+  send(b(), "copy")
+  assert.equal(read(a()), "copy, and what came after")
+  send(first, "copy, and what came after")
+  assert.equal(read(a()), "")
+})
+
+test("row 3107: words added to a copy and sent take the first tab's words with them, other words do not", () => {
+  for (const [sent, left] of [["copy and more", ""], ["something else", "copy"]] as const) {
+    const { open } = browserTabs(), a = open()
+    save(a(), "copy")
+    const b = open(), second = b()
+    save(second, sent)
+    send(second, sent)
+    assert.equal(read(a()), left)
+  }
+})
+
+test("row 3107: a send that keeps the draft takes no other tab's copy", () => {
+  const { open } = browserTabs(), a = open(), first = a()
+  save(first, "still writing")
+  const b = open()
+  send(first, "a button's words", true)
+  assert.equal(read(b()), "still writing")
+})
+
+test("row 3107: words an empty tab takes from the machine go when the tab they came from sends them", () => {
+  const { open } = browserTabs(), a = open(), b = open()
+  save(a(), "through the machine")
+  assert.equal(read(b()), "")
+  takeOverPromptDraft(b(), "person", "d", words("through the machine"))
+  assert.equal(read(b()), "through the machine")
+  send(a(), "through the machine")
+  assert.equal(read(b()), "")
+  takeOverPromptDraft(b(), "person", "d", words("from the phone"))
+  assert.equal(read(b()), "from the phone")
+})
+
+for (const sentBefore of [null, "a button's words"]) test(`row 3107: a tab knows its own draft after its reload: reworded and sent, the old wording is gone everywhere${sentBefore ? ", also after a send that kept it" : ""}`, () => {
+  const { open } = browserTabs(), a = open()
+  save(a(), "meet at noon on Monday")
+  const b = open(), closed = open()
+  assert.equal(read(b()), "meet at noon on Monday")
+  if (sentBefore) {
+    const reloaded = a()
+    send(reloaded, sentBefore, true)
+    assert.equal(read(reloaded), "meet at noon on Monday")
+    save(reloaded, "meet at noon on Monday")
+  }
+  const reloaded = a()
+  save(reloaded, "meet at one on Monday")
+  send(reloaded, "meet at one on Monday")
+  for (const tab of [a, b, closed, open()]) assert.equal(read(tab()), "")
+  assert.deepEqual(sentPromptDraft(b(), "person", "d"), words("meet at noon on Monday"), "an open page takes it out of its field")
+})
+
+test("row 3107: a copy sent after a send that kept it takes the words with it from the tab they came from", () => {
+  const { open } = browserTabs(), a = open()
+  save(a(), "copy")
+  const b = open(), second = b()
+  send(second, "a button's words", true)
+  save(second, "copy")
+  send(second, "copy")
+  assert.equal(read(a()), "")
+})
+
+test("row 3107: a duplicated tab holds a copy: it goes with the sent draft, and what it changed itself stays", () => {
+  for (const changed of [false, true]) {
+    const { open, duplicate } = browserTabs(), a = open()
+    save(a(), "meet at noon on Monday")
+    const twin = duplicate(a)
+    assert.equal(read(twin()), "meet at noon on Monday")
+    if (changed) save(twin(), "meet at two on Monday")
+    save(a(), "meet at one on Monday")
+    send(a(), "meet at one on Monday")
+    assert.equal(read(twin()), changed ? "meet at two on Monday" : "")
+    assert.equal(read(a()), "")
+    if (changed) { send(twin(), "meet at two on Monday"); assert.equal(read(twin()), "") }
+  }
+})
+
+test("row 3107: a full storage that has no room for draft and send together still takes the send", () => {
+  const { open } = browserTabs(), tab = open()()
+  save(tab, "the draft")
+  const tight: ClientStorage = { ...tab, write: (key, value) => key.serialize(value).includes("the draft") ? { saved: false, reason: "full" } : tab.write(key, value) }
+  assert.deepEqual(holdUnsentPrompt(tight, "person", { sendId: "1", draftId: "d", draft: words("a button's words") }, [], true), { saved: true })
+  assert.equal(holdsUnsentPrompt(tab, "person", "d"), true)
 })

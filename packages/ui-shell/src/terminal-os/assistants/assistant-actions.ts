@@ -81,8 +81,7 @@ export async function runCreateAssistant(options: {
   readonly openAssistant: (row: PersonAssistantRow) => void
   readonly announce: (message: string) => void
 }): Promise<void> {
-  const target = (options.machineId ? options.outline.find(kernel => kernel.id === options.machineId) : null)
-    ?? options.selectedKernel ?? options.outline[0]
+  const target = options.machineId ? options.outline.find(kernel => kernel.id === options.machineId) : options.selectedKernel
   if (!target) {
     options.announce("Connect a machine before creating an assistant.")
     return

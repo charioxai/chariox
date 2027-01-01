@@ -12,7 +12,7 @@ import { fakeIndexedDb } from "@chariox/ui-web-platform/fake-indexeddb.testing"
 import type { LocalUiStatePayload } from "@chariox/kernel-client/local-ui-state"
 import type { KernelRequest } from "@chariox/terminal-domain"
 import { FakeKernel as FakeFilesKernel } from "@chariox/terminal-domain/dist/files/fake-kernel.testing.js"
-import { persistDraftWithBlobs } from "./prompt-draft-blobs.js"
+import { persistDraftWithBlobs, pruneDraftAttachmentBlobs, putDraftAttachmentBlobs, readDraftAttachmentBlobs } from "./prompt-draft-blobs.js"
 import { FakeKernel, id, memoryStorage, mount } from "./shell-test-support.js"
 
 const EIGHT_MB = 8 * 1024 * 1024
@@ -498,4 +498,19 @@ test("Row 3024 P2: concurrent typing during delayed hydration when storage refus
   assert.equal(sha256Hex(uploadedBytes), expectedSha)
   assert.equal(second.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, "typed during text-only hold")
   await until("IndexedDB cleans up the sent 8 MB blob after upload succeeds", () => idb.rows("attachments").size === 0)
+})
+
+test("row 3107: the sweep leaves a file another tab may still name, and takes it after a week", async t => {
+  installFakeIndexedDb(t)
+  const url = "chariox-terminal://prompt-upload/other-tab"
+  const attachment = { url, mime: "text/plain", filename: "other.txt" }
+  await putDraftAttachmentBlobs("person-1", [{ attachment, blob: new Blob(["hello"]) }])
+  await pruneDraftAttachmentBlobs("person-1", new Set())
+  assert.equal((await readDraftAttachmentBlobs("person-1", [url])).size, 1)
+  const now = Date.now()
+  t.mock.method(Date, "now", () => now + 8 * 24 * 60 * 60 * 1000)
+  await pruneDraftAttachmentBlobs("person-1", new Set([url]))
+  assert.equal((await readDraftAttachmentBlobs("person-1", [url])).size, 1, "a file in use stays")
+  await pruneDraftAttachmentBlobs("person-1", new Set())
+  assert.equal((await readDraftAttachmentBlobs("person-1", [url])).size, 0)
 })

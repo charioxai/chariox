@@ -13,7 +13,7 @@ import { KernelStatusOf, useKernelRoster } from "./kernel-status.js"
 import { newRoomKernelConnected, newRoomMachineChoices } from "./data/new-room-machines.js"
 import { createPortal } from "react-dom"
 import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, roomsOf, type KernelRooms, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { createWorktreeValue, defaultAgentName, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, roomsOf, type KernelRooms, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
@@ -70,7 +70,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const choices = directory.state === "ready" || kernels.order.length > 0 ? offered.map(id => ({ id, name: kernels.byId[id]?.name ?? id, machineId: kernels.byId[id]?.machineId, machineName: kernels.byId[id]?.machineName })) : []
   const [alias, setAlias] = useState(restored?.alias ?? initialNames?.alias ?? "")
   const [agentName, setAgentName] = useState(restored?.agentName ?? initialNames?.agentName ?? "")
-  const [savedPicks, setPicks] = useState<NewRoomPicks>(restored && restored.kernel === openedOn ? restored.picks : { ...(openedOn === null || openedOn === remembered.on ? remembered.picks : {}), ...initialPicks })
+  const [savedPicks, setPicks] = useState<NewRoomPicks>(restored && restored.kernel === openedOn ? restored.picks : { ...(openedOn === remembered.on ? remembered.picks : {}), ...initialPicks })
   const [refusal, setRefusal] = useState<NewRoomRowError | null>(restored?.refusal ?? null)
   useEffect(() => { setRefusal(restored?.refusal ?? null) }, [restored])
   const clearRefusalFor = (key: NewRoomRowKey) => {
@@ -93,7 +93,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   }
   const [editor, setEditor] = useState<{ readonly key: "alias" | "agentName" | "workspace"; readonly value: string } | null>(null)
   const cancelledEditor = useRef(false)
-  const selection = directory.state === "ready" ? listedRoomSelection({ kernel: pickedKernel as KernelId | null, picks: savedPicks }, offered, preferred ?? selectedKernelId, null) : { kernel: pickedKernel, picks: savedPicks }
+  const selection = directory.state === "ready" ? listedRoomSelection({ kernel: pickedKernel as KernelId | null, picks: savedPicks }, kernels, preferred ?? selectedKernelId, null) : { kernel: pickedKernel, picks: savedPicks }
   const typedPicks = editor?.key === "workspace" ? { ...selection.picks, workspace: editor.value.trim(), worktree: undefined, slice: selection.picks.slice?.startsWith("existing:") ? undefined : selection.picks.slice } : selection.picks
   // A Room that starts on a copy works in one of the ticked Projects, in one of the folders that Project brings.
   const picks = typedPicks
@@ -112,7 +112,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const [slices, setSlices] = useState<{ readonly kernel: string; readonly rows: readonly NewRoomSlice[] } | null>(null)
   const [choice, setChoice] = useState<{ readonly key: NewRoomRowKey; readonly trigger: HTMLElement } | null>(null)
   const menu = useRef<HTMLDivElement>(null)
-  const kernel: string = selection.kernel ?? defaultKernel(kernels) ?? choices[0]?.id ?? ""
+  const kernel: string = selection.kernel ?? ""
   // Once discovered, the default is a choice too: a later heartbeat must not retarget an open form.
   useLayoutEffect(() => {
     if (directory.state === "ready" && pickedKernel !== selection.kernel) { setPickedKernel(selection.kernel); setPicks(selection.picks) }
@@ -128,9 +128,9 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const machineChoices: readonly ChoiceOption[] = [...machines, ...(setupActions ? [{ value: newManagedMachine, label: "New managed machine…", icon: "plus", ...(setupActions.openSheet !== undefined ? { detail: pendingMachine ? "Change the new machine settings" : setupDescription } : { disabled: true, detail: "No managed machines or saved images are available right now" }) }] : [])]
   const focusMachine = machines.length > 1 || machines.some(item => item.disabled) || setupActions !== undefined
   // Until the directory answers, the choices are only remembered names; the chooser offers kernels the directory lists.
-  const kernelName = pendingMachine ? `New machine: ${pendingMachine.label}` : choices.find(choice => choice.id === kernel)?.name ?? ""
+  const kernelName = pendingMachine ? `New machine: ${pendingMachine.label}` : choices.find(choice => choice.id === kernel)?.name ?? kernels.byId[kernel]?.name ?? ""
   const present = kernels.byId[kernel]
-  const displayKernel = kernel || (kernels.order[0] ?? "")
+  const displayKernel = kernel
   const noMachine = directory.state === "ready" && kernels.order.length === 0 && !pendingMachine
   const kernelConnected = newRoomKernelConnected(kernels, kernel)
   const [retrySeq, setRetrySeq] = useState(0)

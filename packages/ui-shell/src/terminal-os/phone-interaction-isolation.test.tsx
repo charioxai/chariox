@@ -9212,7 +9212,6 @@ test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats", 
       <Profiler id="new-room-prompt-settings" onRender={() => { newRoomCommits += 1 }}>
         <NewRoomPromptSettings
           navigator={fakeNav}
-          preferred={"k1" as never}
           selection={selection}
           change={change}
           picked={picked}
@@ -11094,7 +11093,7 @@ test("1394 Wave 109: sameOutlineKernelChoices tracks roomList.state and root sel
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
   const kernelOutlineSource = readFileSync(new URL("../../src/terminal-os/data/kernel-outline.ts", import.meta.url), "utf8")
-  assert.match(indexSource, /useSelectedMachineState\(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset\)/)
+  assert.match(indexSource, /useSelectedMachineState\(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset/)
   assert.match(indexSource, /kernelChoicesOutline\.map\(kernel => \(\{ id: kernel\.id, name: kernel\.name \}\)\)/)
   assert.match(indexSource, /loadingRoomListKernels\(kernelChoicesOutline\)/)
   assert.match(kernelOutlineSource, /kernel\.roomList\.state === "loading"/)
@@ -11537,7 +11536,7 @@ test("1394 Wave 116: UiSurface defers shellUiState serialization post-paint and 
   assert.match(indexSource, /useEnforcedScreenBlanked\(kernelChoicesOutline\)/)
   assert.match(indexSource, /runCreateAssistant\(\{[\s\S]*outline: kernelChoicesOutline/)
   assert.match(indexSource, /runEnsureDefaultAssistant\(\{ draft, outline: kernelChoicesOutline/)
-  assert.match(indexSource, /defaultAssistantTargetKernel = \(selectedMachine\.kernel\?\.id \?\? kernelChoicesOutline\[0\]\?\.id\)/)
+  assert.match(indexSource, /defaultAssistantTargetKernel = selectedMachine\.kernel\?\.id/)
 })
 
 test("1394 Wave 117: NotificationCenter isolates Subscriptions/Sources live outline and ReadyDesktop skips full outline when no outline-sensitive tab is open", async () => {

@@ -204,7 +204,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                   data-action="create-assistant"
                   label="New assistant"
                   data-tooltip="New assistant"
-                  onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? selectedAssistant?.kernel_id ?? kernels[0]?.id ?? null)}
+                  onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? selectedAssistant?.kernel_id ?? null)}
                 >
                   <Icon name="plus" />
                 </ToolbarButton>
@@ -289,7 +289,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
             <ActionButton
               kind="inverted"
               data-action="create-first-assistant"
-              onClick={() => onCreate((activeMachineFilter as KernelId | null) ?? kernels[0]?.id ?? null)}
+              onClick={() => onCreate(activeMachineFilter as KernelId | null)}
             >
               <Icon name="plus" />
               <span>New assistant</span>

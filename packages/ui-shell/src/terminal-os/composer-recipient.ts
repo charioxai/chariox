@@ -22,7 +22,7 @@ export type Recipient =
 /** What the shell has in front of the composer: an assistant the person chose (by key; its row when known), or its own target. */
 export type RecipientFocus =
   | { readonly kind: "assistant"; readonly key: string; readonly row: PersonAssistantRow | null }
-  | { readonly kind: "shell"; readonly target: PromptTarget; readonly unfocusedDesk: boolean; readonly machine: KernelId | null }
+  | { readonly kind: "shell"; readonly target: PromptTarget; readonly unfocusedDesk: boolean; readonly machine: KernelId | null; /** After a reload: the assistant whose unsent text waits while its machine's list loads. */ readonly unsent?: string | null }
 
 /** What the lists say now: a machine's default assistant, and whether this composer can make one. */
 export interface RecipientLive {
@@ -57,6 +57,7 @@ function propose(focus: RecipientFocus, live: RecipientLive, previous: Recipient
   if (focus.kind === "assistant") return state({ kind: "assistant", key: focus.key, row: focus.row })
   // What the person put in front is pinned even while it loads (a `none` target): it is not a proposal.
   if (!focus.unfocusedDesk) return state({ kind: "shell", pin: focus.target })
+  if (focus.unsent) return state({ kind: "assistant", key: focus.unsent, row: null })
   const machineDefault = live.defaultOn(focus.machine)
   if (machineDefault) return state(chosenAssistant(machineDefault))
   if (!live.canEnsure) return state({ kind: "shell", pin: null })

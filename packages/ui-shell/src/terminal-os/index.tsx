@@ -27,9 +27,9 @@ import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, use
 import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 
-import { cloudSignedOut, createStore, deviceLockResource, isAssistantsLoading, localSessionRestarted, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type PersonInbox, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, assistantStatusDot, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type CallAgentRemedy, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { assistantListsSettled, cloudSignedOut, createStore, deviceLockResource, isAssistantsLoading, localSessionRestarted, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type PersonInbox, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, assistantStatusDot, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type CallAgentRemedy, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
-  deskName, activeDesk, activeTabForFrame, bringTabForward, closeWindow, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, shownRoomTab, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
+  deskName, activeDesk, activeTabForFrame, bindSettingsMachine, bringTabForward, closeWindow, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, shownRoomTab, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type Desk, type ShellState, type WindowFrame, type WindowTab,
 } from "@chariox/terminal-os-model"
 
@@ -68,8 +68,6 @@ import { cancelScreenshotCapture } from "../screenshot/cancel-state.js"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import type { LiveAudioDriver } from "./data/browser-live-audio.js"
 import type { DataStore, PromptNotesHost } from "@chariox/terminal-domain"
-import { restartKernelThrough } from "./data/restart-kernel-through.js"
-import { agentAccessThrough } from "./data/use-agent-access.js"
 import { ActionNoticeProvider, DataProvider } from "./data/data-context.js"
 import { formatRollbackReason } from "./data/use-action.js"
 import { withWindowDecoders } from "./data/window-decoders.js"
@@ -426,17 +424,19 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const notSaving = useMemo<ReadonlySet<string>>(() => new Set(notSavingKey ? notSavingKey.split("\n") : []), [notSavingKey])
   const componentUpdates = useComponentUpdates(navigator, kernelChoicesOutline, storage, notSaving)
   const handset = compact && topInset ? localKernelId : null
-  const rawSelectedMachine = useSelectedMachineState(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset)
+  const defaultAssistantKernel = useMemo<KernelId | null>(() => defaultAssistantOf(assistantRows)?.kernel_id ?? null, [assistantRows])
+  const assistantsSettled = directoryState === "ready" && (providedAssistants !== undefined || assistantListsSettled(outline, assistantsByKernel))
+  const rawSelectedMachine = useSelectedMachineState(storage, shellPrincipal, kernelChoicesOutline, localKernelId, !!handset, directoryState === "ready", defaultAssistantKernel, assistantsSettled)
   const change = session.status === "ready" ? session.change : null
   const selectMachine = useCallback((id: KernelId) => {
     rawSelectedMachine.select(id)
     change?.(current => switchShellMachine(current, id))
   }, [rawSelectedMachine.select, change])
-  const selectedMachine = useMemo(() => ({ kernel: rawSelectedMachine.kernel, select: selectMachine, handset }), [rawSelectedMachine.kernel, selectMachine, handset])
+  const selectedMachine = useMemo(() => ({ ...rawSelectedMachine, select: selectMachine, handset }), [rawSelectedMachine, selectMachine, handset])
   const selectedUpdateKernel = selectedMachine.kernel?.id ?? null
   const continuityKernelId = localKernelId ?? (compact ? selectedUpdateKernel : null)
   useLayoutEffect(() => {
-    if (change && selectedUpdateKernel) change(current => switchShellMachine(current, selectedUpdateKernel))
+    if (change && selectedUpdateKernel) change(current => bindSettingsMachine(switchShellMachine(current, selectedUpdateKernel), selectedUpdateKernel))
   }, [change, selectedUpdateKernel])
   const settingsUpdateBadgeCount = componentUpdates.countForKernel(selectedUpdateKernel)
   const notificationsBadgeCount = waitingCount(inbox)
@@ -671,11 +671,13 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const acknowledgeSettingsRequest = useCallback((handled: SettingsRequest) => {
     setSettingsRequest(pending => pending === handled ? null : pending)
   }, [])
-  const openSettings = useCallback((request: SettingsRequest | null = null) => {
+  const openSettings = useCallback((request: SettingsRequest | null = null, targetKernelId?: KernelId | null) => {
     if (compact && agentsPanel.open) agentsPanel.setOpen(false)
     setOverlay(null)
     setSettingsRequest(request)
-    change?.(state => openProgram(state, { programId: "settings", kernelId: null }))
+    const named = targetKernelId ?? request?.kernelId ?? null
+    const kernelId = named ?? selectedMachineRef.current.kernel?.id ?? null
+    change?.(state => openProgram(state, { programId: "settings", kernelId, showKernel: named !== null }))
   }, [change])
   // Opening another machine's Vault selects that machine and opens its Vault window.
   const openVaultForAction = useCallback((kernel: OutlineKernel) => {
@@ -717,8 +719,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   // Software Update shows the selected machine, so the press selects the one it is about.
   const openSoftwareUpdate = useCallback((kernelId: KernelId) => {
     if (kernelId !== selectedMachineRef.current.kernel?.id) selectedMachineRef.current.select(kernelId)
-    openSettingsSection("updates", null)
-  }, [openSettingsSection])
+    openSettings({ section: "updates", kernelId: null, sequence: ++settingsRequestSequence.current }, kernelId)
+  }, [openSettings])
   const openMachineUpdate = useCallback((kernelId: KernelId) => openSettingsSection("updates", kernelId), [openSettingsSection])
   const openAppSettings = useCallback((kernelId: KernelId) => openSettingsSection("apps", kernelId), [openSettingsSection])
   const bannerOpenAppRef = useRef<((kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean) | null>(null)
@@ -774,8 +776,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const dictationKernel = session.status === "ready" ? promptTargetKernel(resolvePromptTarget(shellPromptContext(session.state), room => agents[room.kernelId]?.[room.sessionId]?.filter(agent => !agent.hidden).map(agent => agent.id))) : null
   const { state: providerUsageState, setMenuOpen: setUsageViewerOpen, setPanelOpen: setPanelUsageOpen, refreshKernel: refreshProviderUsageKernel, refreshStaleKernel: refreshStaleProviderUsageKernel } = useOptionalProviderUsage(navigator, storage, session.status === "ready" ? session.principal : null)
   const phoneKernel = handset && !popouts.child ? kernels.byId[handset]?.id ?? null : null
-  const agentAccess = useMemo(() => agentAccessThrough(navigator), [navigator])
-  const settingsBase = useMemo(() => ({ phoneKernel, localKernelId, storage, principal: noticePrincipal, look, device, kernels: kernelChoicesOutline, onUninstallApp: requestAppUninstall, ...(navigator.canForgetKernels !== false ? { forgetKernel: async (id: KernelId) => { const result = await navigator.forgetKernel(id); if (!result.changed) throw new Error(result.reason) } } : {}), restartKernel: restartKernelThrough(navigator), agentAccess, ...(navigator.watchKernelRemovals && navigator.undoKernelRemoval ? { watchKernelRemovals: navigator.watchKernelRemovals, undoKernelRemoval: navigator.undoKernelRemoval } : {}), onShortcuts: () => setOverlay("shortcuts"), dictation: navigator.dictation, voiceNavigator: navigator, microphone: dictation, callNavigator: navigator, toolLoading: navigator.toolLoading, dictationKernel, ...(roomBrowser ? { roomBrowser } : {}), ...(extensions?.settings ? { extensions: extensions.settings } : {}), ...(extensions?.settings?.renderOutdatedUpgrade ? { renderOutdatedUpgrade: extensions.settings.renderOutdatedUpgrade } : {}), request: settingsRequest, acknowledgeRequest: acknowledgeSettingsRequest, updates: componentUpdates }), [phoneKernel, dictation, storage, noticePrincipal, look, device, kernelChoicesOutline, requestAppUninstall, navigator, agentAccess, dictationKernel, roomBrowser, extensions?.settings, settingsRequest, acknowledgeSettingsRequest, componentUpdates])
+  const settingsBase = useMemo(() => ({ phoneKernel, localKernelId, storage, principal: noticePrincipal, look, device, kernels: kernelChoicesOutline, onUninstallApp: requestAppUninstall, ...(navigator.canForgetKernels !== false ? { forgetKernel: async (id: KernelId) => { const result = await navigator.forgetKernel(id); if (!result.changed) throw new Error(result.reason) } } : {}), ...(navigator.watchKernelRemovals && navigator.undoKernelRemoval ? { watchKernelRemovals: navigator.watchKernelRemovals, undoKernelRemoval: navigator.undoKernelRemoval } : {}), onShortcuts: () => setOverlay("shortcuts"), dictation: navigator.dictation, voiceNavigator: navigator, microphone: dictation, callNavigator: navigator, toolLoading: navigator.toolLoading, dictationKernel, ...(roomBrowser ? { roomBrowser } : {}), ...(extensions?.settings ? { extensions: extensions.settings } : {}), ...(extensions?.settings?.renderOutdatedUpgrade ? { renderOutdatedUpgrade: extensions.settings.renderOutdatedUpgrade } : {}), request: settingsRequest, acknowledgeRequest: acknowledgeSettingsRequest, updates: componentUpdates }), [phoneKernel, dictation, storage, noticePrincipal, look, device, kernelChoicesOutline, requestAppUninstall, navigator, dictationKernel, roomBrowser, extensions?.settings, settingsRequest, acknowledgeSettingsRequest, componentUpdates])
   const settingsFor = useMemo(() => {
     const cache = new WeakMap<ProviderAccountsRegistry, { readonly usage: ProviderUsageAccountsSlice; readonly services: SettingsServices }>()
     return (accountRegistry: ProviderAccountsRegistry, usage: ProviderUsageAccountsSlice = emptyProviderUsageAccounts): SettingsServices => {
@@ -791,7 +792,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     }
   }, [settingsBase, machineEnrollment, announce, openVaultForAction, refreshProviderUsageKernel, refreshStaleProviderUsageKernel, navigator, setUsageViewerOpen])
 
-  const [pendingApp, setPendingApp] = useState<DockAppId | null>(null)
+  const [pendingApps, setPendingApps] = useState<readonly DockAppId[]>([])
   // In the focused Room, the workflow is created at once; with no Room in focus, its window opens on an empty canvas where the
   // person picks the Room.
   const newWorkflowWindow = useCallback(() => {
@@ -809,19 +810,14 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     setOverlay(null)
     void openRoom(room).catch(error => reportUiError("room.open", error))
   }, [openRoom])
+  const openFeatureRef = useRef<ShellOpeners["openApp"]>(() => {})
   // A click during cold discovery belongs to the person until the directory answers.
   // Its empty initial list is not evidence that they have no machine.
   useEffect(() => {
-    if (!pendingApp || !change || session.status !== "ready") return
-    const outcome = openDockApp(session.state, pendingApp, selectedMachine.kernel, directoryState === "ready")
-    if (outcome.kind === "waiting") return
-    setPendingApp(null)
-    if (outcome.kind === "problem") reportUiError("dock-app", outcome.message)
-    else if (outcome.kind === "changed") change(current => {
-      const latest = openDockApp(current, pendingApp, selectedMachine.kernel)
-      return latest.kind === "changed" ? latest.state : current
-    })
-  }, [pendingApp, change, session, selectedMachine.kernel, directoryState])
+    if (!pendingApps.length || selectedMachine.waiting || !change || session.status !== "ready") return
+    setPendingApps([])
+    for (const feature of pendingApps) openFeatureRef.current(feature)
+  }, [pendingApps, change, session, selectedMachine])
   const selectMachineIfDifferent = useCallback((kernelId: KernelId) => {
     if (kernelId !== selectedMachine.kernel?.id) selectedMachine.select(kernelId)
   }, [selectedMachine])
@@ -852,6 +848,31 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const onPhoneCloseTab = useCallback((id: string, tab: string) => change?.(state => closeWindowTab(state, id, tab)), [change])
   const onOpenDesks = useCallback(() => setOverlay("desks"), [])
   const onOpenShortcuts = useCallback(() => setOverlay("shortcuts"), [])
+  const openFeature = (feature: Parameters<ShellOpeners["openApp"]>[0]) => {
+    if (!change || session.status !== "ready") return
+    const eligible = feature === "messages" ? smsKernels : feature === "store" ? stores : null
+    const target = eligible ? eligible.find(entry => entry.id === selectedMachine.kernel?.id) ?? eligible[0] ?? null : selectedMachine.kernel
+    if (feature === "store" && !target) return
+    const machine = eligible ? { kernel: target } : selectedMachine
+    const outcome = openDockApp(session.state, feature, machine)
+    if (outcome.kind === "overview") setOverlay(outcome.of === "room" ? "rooms" : "workflows")
+    else if (outcome.kind === "new-workflow") newWorkflowWindow()
+    else if (outcome.kind === "apps") setOverlay("apps")
+    else if (outcome.kind === "waiting") setPendingApps(apps => [...apps.filter(app => app !== feature), feature])
+    else if (outcome.kind === "problem") reportUiError("dock-app", outcome.message)
+    else {
+      // A single-window app whose window is popped out is brought forward in its own browser window.
+      const existing = mostRecentlyFocused(session.state.desks.flatMap(desk => desk.windows.filter(frame => isFrameVisibleOnDesk(desk, frame))).filter(frame => tabsForFrame(frame).some(tab => featureId(tab) === feature)))
+      if (existing && popouts.focus(existing.id)) return
+      const openIt = () => change(current => { const latest = openDockApp(current, feature, machine); return latest.kind === "changed" ? latest.state : current })
+      if (feature === "terminal" && !existing && target && roomBrowser) {
+        const prep = prepareDesktopTerminal(roomBrowser, navigator, target.id, compact)
+        if (prep) { void prep.finally(openIt); return }
+      }
+      openIt()
+    }
+  }
+  openFeatureRef.current = openFeature
   const actions: ShellOpeners = {
     openProject: (kernel, project) => { if (compact && agentsPanel.open) agentsPanel.setOpen(false); setOverlay(null); change?.(state => openProjectWindow(state, kernel.id, project)) },
     openEnvironment: (kernel, project) => { if (compact && agentsPanel.open) agentsPanel.setOpen(false); setOverlay(null); change?.(state => openEnvironmentWindow(state, kernel.id, project)) },
@@ -860,28 +881,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       if (feature !== "apps") setOverlay(null)
       if (compact && feature === "desktop") { returnToDesk(); return }
       if (feature === "settings") { openSettings(); return }
-      setPendingApp(null)
-      if (!change || session.status !== "ready") return
-      const eligible = feature === "messages" ? smsKernels : feature === "store" ? stores : null
-      const target = eligible ? eligible.find(entry => entry.id === selectedMachine.kernel?.id) ?? eligible[0] ?? null : selectedMachine.kernel
-      if (feature === "store" && !target) return
-      const outcome = openDockApp(session.state, feature, target, directoryState === "ready")
-      if (outcome.kind === "overview") setOverlay(outcome.of === "room" ? "rooms" : "workflows")
-      else if (outcome.kind === "new-workflow") newWorkflowWindow()
-      else if (outcome.kind === "apps") setOverlay("apps")
-      else if (outcome.kind === "waiting") setPendingApp(feature)
-      else if (outcome.kind === "problem") reportUiError("dock-app", outcome.message)
-      else {
-        // A single-window app whose window is popped out is brought forward in its own browser window.
-        const existing = mostRecentlyFocused(session.state.desks.flatMap(desk => desk.windows.filter(frame => isFrameVisibleOnDesk(desk, frame))).filter(frame => tabsForFrame(frame).some(tab => featureId(tab) === feature)))
-        if (existing && popouts.focus(existing.id)) return
-        const openIt = () => change(current => { const latest = openDockApp(current, feature, target); return latest.kind === "changed" ? latest.state : current })
-        if (feature === "terminal" && !existing && target && roomBrowser) {
-          const prep = prepareDesktopTerminal(roomBrowser, navigator, target.id, compact)
-          if (prep) { void prep.finally(openIt); return }
-        }
-        openIt()
-      }
+      openFeature(feature)
     },
     toggleProjectPin: async (kernel, project) => {
       if (project.id === null) return
@@ -1389,15 +1389,25 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     personInput.current += 1
     if (!(event.target as Element).closest("[data-prompt-input]")) { shellPerson.current.acting = true; setTimeout(() => { shellPerson.current.acting = false }, 0) }
   }
-  const createAssistant = useCallback((machineId: KernelId | null) => {
-    const startInput = personInput.current
+  const pendingAssistantInput = useRef<number | null>(null)
+  const createAssistant = useCallback((machineId: KernelId | null, startInput = personInput.current) => {
+    if (!machineId && selectedMachine.waiting) {
+      pendingAssistantInput.current = startInput
+      return
+    }
     void import("./assistants/assistant-actions.js").then(m => m.runCreateAssistant({
       machineId, outline: kernelChoicesOutline, selectedKernel: selectedMachine.kernel, navigator, controller: assistantsController,
       // Opening it finishes the person's own click: that is their navigation.
       openAssistant: row => { if (personInput.current === startInput) openAssistant(row) },
       announce,
     }))
-  }, [kernelChoicesOutline, selectedMachine.kernel, navigator, assistantsController, openAssistant, announce])
+  }, [kernelChoicesOutline, selectedMachine, navigator, assistantsController, openAssistant, announce])
+  useEffect(() => {
+    const input = pendingAssistantInput.current
+    if (selectedMachine.waiting || input === null) return
+    pendingAssistantInput.current = null
+    createAssistant(null, input)
+  }, [selectedMachine.waiting, createAssistant])
   const mutateAssistant = useCallback((change: () => void | Promise<void>) => { void import("./assistants/assistant-actions.js").then(m => m.runAssistantMutation(change, announce)) }, [announce])
   const setDefaultAssistant = useCallback((key: string) => mutateAssistant(() => assistantsController.setDefault(key)), [mutateAssistant, assistantsController])
   const clearDefaultAssistant = useCallback((key: string) => mutateAssistant(() => assistantsController.clearDefault?.(key)), [mutateAssistant, assistantsController])
@@ -1406,7 +1416,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const ensureDefaultAssistant = useCallback(async (draft: EnsureDefaultAssistantInput): Promise<PersonAssistantRow | null> =>
     (await import("./assistants/assistant-actions.js")).runEnsureDefaultAssistant({ draft, outline: kernelChoicesOutline, controller: assistantsController, announce }),
   [kernelChoicesOutline, assistantsController, announce])
-  const defaultAssistantTargetKernel = (selectedMachine.kernel?.id ?? kernelChoicesOutline[0]?.id)
+  const defaultAssistantTargetKernel = selectedMachine.kernel?.id
   const canEnsureDefaultAssistant = Boolean(providedAssistants)
     || Boolean(defaultAssistantTargetKernel && kernelEntryMaySupportAssistants(kernels.byId[defaultAssistantTargetKernel]))
   const phoneRow = phoneAssistant && assistantRows.find(row => assistantKey(row) === phoneAssistant.key)
@@ -2197,7 +2207,7 @@ const AgentsPanelUsageBridge = memo(function AgentsPanelUsageBridge({ usageState
   return <AgentsPanelHost {...props} usageSummaries={usageSummaries} />
 })
 
-export const SettingsWindowSlot = memo(function SettingsWindowSlot({ entry, settingsFor, providerUsageState, navigator, state, current, openAppView, request, section }: {
+export const SettingsWindowSlot = memo(function SettingsWindowSlot({ entry, settingsFor, providerUsageState, navigator, state, current, openAppView, request, section, kernel, targetKernelId = null, directoryReady = true }: {
   readonly entry: Parameters<Parameters<typeof SettingsChunkedWindow>[0]["render"]>[0]
   readonly settingsFor: (accountRegistry: ProviderAccountsRegistry, usage?: ProviderUsageAccountsSlice) => SettingsServices
   readonly providerUsageState?: ProviderUsageStateStore
@@ -2207,15 +2217,27 @@ export const SettingsWindowSlot = memo(function SettingsWindowSlot({ entry, sett
   readonly openAppView: (kernelId: KernelId, installationId: string, name: string) => void
   readonly request: SettingsRequest | null
   readonly section: SettingsSection
+  readonly kernel?: OutlineKernel | null
+  readonly targetKernelId?: KernelId | null
+  readonly directoryReady?: boolean
 }) {
   const usage = useProviderUsageAccounts(providerUsageState)
+  const parentMachine = useContext(SelectedMachineContext)
+  // Stay bound to the machine Settings was opened for while it exists or while the directory loads; once removed for good, follow the shown machine.
+  const activeTargetKernelId = targetKernelId && (kernel || !directoryReady) ? targetKernelId : null
+  const boundMachine = useMemo(
+    () => activeTargetKernelId && parentMachine ? { ...parentMachine, kernel: kernel ?? null, waiting: false as const } : parentMachine,
+    [parentMachine, activeTargetKernelId, kernel],
+  )
   const openApp = useCallback(
     (kernelId: KernelId, app: { readonly installationId: string; readonly name: string }) => openAppView(kernelId, app.installationId, app.name),
     [openAppView],
   )
   const programs = useMemo(() => ({ navigator, shell: state, current, openApp }), [navigator, state, current, openApp])
   const services = settingsFor(entry.accountRegistryFor(navigator), usage)
-  return <entry.SettingsWindow services={services} programs={programs} request={request} section={section} />
+  const content = <entry.SettingsWindow services={services} programs={programs} request={request} section={section} targetKernelId={activeTargetKernelId} directoryReady={directoryReady} />
+  // Always the same layer: adding or dropping it would build the open window anew and close what the person has open in it.
+  return <SelectedMachineContext.Provider value={boundMachine}>{content}</SelectedMachineContext.Provider>
 })
 
 const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrincipal, environment, machines, machinesFocus, extensions, focusPopout, changeWindows, popOutWindow, returnWindow, favorites, favoriteActions, builtins, machineApps, onAppUninstalled, appUninstallRevision = 0, roomViews, openRoom, onCloseWindow, state, change, compact, sidePanelOpen, desktopCovered = false, navigator, data, outline, kernelChoices = outline, roomBrowser, storage, look, principal, settingsRequest, hasEnrollment, settingsFor, providerUsageState, files, inbox, focusedInboxCardId, clearFocusedInboxCard, onNewRoom, onOpenMachineUpdate, hasCharioxUpdateForKernel, onOpenAppSettings, onClaimRemoteCall, onReleaseRemoteCall, notify, withdraw, dictationRecorder, openDictationSettings, openVault, tabAudio, assistants, onCreateAssistant, onSetDefaultAssistant, onClearDefaultAssistant, onRenameAssistant, onDeleteAssistant, onOpenAssistantBrowserTab, registerOpenApp }: { /** Whose saved Room layouts the Desks draw until the session confirms the person. */ readonly rememberedPrincipal: string | null; readonly directoryReady: boolean; readonly files: FilesRegistryApi | undefined; readonly inbox: readonly InboxEntry[]; readonly focusedInboxCardId: string | null; readonly clearFocusedInboxCard: () => void; readonly environment: EnvironmentPopoutsState; readonly machines?: MachineContributions; readonly machinesFocus: MachinesFocus | null; readonly extensions?: TerminalOsExtensions; readonly focusPopout: (frameId: string) => boolean; readonly changeWindows: (action: WindowPopoutAction) => void; readonly popOutWindow: (deskId: string, frameId: string) => void; readonly returnWindow?: () => void; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly builtins: DesktopBuiltins; readonly machineApps: readonly MachineAppEntry[]; readonly onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void; readonly appUninstallRevision?: number; readonly roomViews: RoomViewRegistry; readonly openRoom: (room: RoomLaunch) => Promise<void>; readonly onCloseWindow: (windowId: string) => void; readonly outline: readonly OutlineKernel[]; readonly kernelChoices?: readonly OutlineKernel[]; readonly storage: ClientStorage; readonly look: SettingsServices["look"]; readonly principal: string | null; readonly settingsRequest: SettingsRequest | null; readonly hasEnrollment: boolean; readonly settingsFor: (accountRegistry: ProviderAccountsRegistry, usage?: ProviderUsageAccountsSlice) => SettingsServices; readonly providerUsageState: ProviderUsageStateStore; readonly state: ShellState; readonly change: Change; readonly compact: boolean; readonly sidePanelOpen: boolean; readonly desktopCovered?: boolean; readonly navigator: Navigator; readonly data: DataStore; readonly roomBrowser: RoomBrowserHost | undefined; readonly onNewRoom: () => void; readonly onOpenMachineUpdate?: (kernelId: KernelId) => void; readonly hasCharioxUpdateForKernel?: (kernelId: KernelId | null) => boolean; readonly onOpenAppSettings?: (kernelId: KernelId) => void; readonly onClaimRemoteCall: (claim: { readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string }) => void; readonly onReleaseRemoteCall: (kernelId: KernelId, callId: string) => void; readonly notify: (message: string) => void; readonly withdraw: (message: string) => void; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined; readonly openVault?: ((kernelId: KernelId) => void) | undefined; readonly assistants: readonly PersonAssistantRow[]; readonly onCreateAssistant: (machineId: KernelId | null) => void; readonly onSetDefaultAssistant: (key: string) => void; readonly onClearDefaultAssistant: (key: string) => void; readonly onRenameAssistant: (key: string, name: string) => void; readonly onDeleteAssistant: (key: string) => void; readonly onOpenAssistantBrowserTab?: ((kernelId: KernelId, tabId: string) => void) | undefined; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly registerOpenApp?: (fn: ((kernelId: KernelId, appId: string, item?: OpenAppItem) => boolean) | null) => void }) {
@@ -2376,8 +2398,9 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
   }
   const renderTab = (tab: WindowTab, windowId: string, focused: boolean, deskActive = true, covered = false) => {
     const key = windowKeyOf(tab)
-    const tabKernel = typeof tab.kernel === "string" ? outline.find(candidate => candidate.id === tab.kernel) ?? null : machine
-    const tabKernelChoice = typeof tab.kernel === "string" ? kernelChoices.find(candidate => candidate.id === tab.kernel) ?? null : machine
+    const tabKernelId = typeof tab.kernel === "string" ? tab.kernel as KernelId : null
+    const tabKernel = tabKernelId ? outline.find(candidate => candidate.id === tabKernelId) ?? (machine?.id === tabKernelId ? machine : null) : machine
+    const tabKernelChoice = tabKernelId ? kernelChoices.find(candidate => candidate.id === tabKernelId) ?? (machine?.id === tabKernelId ? machine : null) : machine
     return awaitsWorkflowRoom(tab)
     ? <ChunkedWindow key={tab.id} render={windows => <windows.NewWorkflowCanvas kernels={outline} newRoom={onNewRoom} create={room => createWorkflowIn(navigator, roomViews, room, workflow => change(current => placeNewWorkflow(current, tab.id, workflow))).catch(error => notify(failureText(error)))} />} />
     : (key === "room" || key === "workflow")
@@ -2389,9 +2412,9 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     : key === "environment"
       ? <ChunkedWindow key={tab.id} cached="environment" render={windows => <windows.EnvironmentWindow navigator={navigator} drafts={environmentDrafts(tab.id)} models={environmentModels(tab.id)} vaults={windows.accountRegistryFor(navigator)} kernels={outline} machine={tabKernel} kernelId={tab.kernel as KernelId} projectId={tab.projectId as string} title={String(tab.title)} />} />
     : key === "machines" ? <ChunkedWindow key={tab.id} cached="machines" render={windows => extensions?.machines?.renderWindow ? extensions.machines.renderWindow({ navigator, outline, focus: machinesFocus, notify, active: deskActive && (!compact || focused), accountRegistry: windows.accountRegistryFor(navigator) }) : <windows.MachinesWindow navigator={navigator} outline={outline} focus={machinesFocus} notify={notify} active={deskActive && (!compact || focused)} />} />
-    : key === "files" ? <ChunkedWindow key={tab.id} cached="files" render={windows => <windows.FilesWindow files={windows.filesRegistryFor(navigator, data)} kernel={tabKernelChoice} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} kernels={kernelChoices} directoryReady={directoryReady} place={{ saved: filesLocationOf(tab), save: place => change(current => setFilesLocation(current, windowId, tab.id, place)) }} split={{ ratio: filesSplitOf(tab), set: ratio => change(current => setFilesSplit(current, windowId, tab.id, ratio)) }} />} />
+    : key === "files" ? <ChunkedWindow key={tab.id} cached="files" render={windows => <windows.FilesWindow files={windows.filesRegistryFor(navigator, data)} kernel={tabKernelChoice} initial={tabKernelId} kernels={kernelChoices} directoryReady={directoryReady} place={{ saved: filesLocationOf(tab), save: place => change(current => setFilesLocation(current, windowId, tab.id, place)) }} split={{ ratio: filesSplitOf(tab), set: ratio => change(current => setFilesSplit(current, windowId, tab.id, ratio)) }} />} />
     : key === "notifications" ? <ChunkedWindow key={tab.id} cached="notifications" render={windows => <windows.NotificationCenterView navigator={navigator} kernels={kernelChoices} machines={machines} entries={inbox} storage={storage} principal={principal} roomBrowser={roomBrowser} notify={notify} active={deskActive && !covered && !desktopCovered && (!compact || focused)} openRoom={onNotificationOpenRoom} openPage={onNotificationOpenPage} openTurn={onNotificationOpenTurn} focusedCardId={focusedInboxCardId} onFocusedCardHandled={clearFocusedInboxCard} />} />
-    : key === "vault" ? <ChunkedWindow key={`${tab.id}:${vaultUnlockRequest(tab)}`} cached="vault" render={windows => <windows.VaultWindow vaults={windows.accountRegistryFor(navigator)} directoryReady={directoryReady} kernel={tabKernel} kernels={outline} deskActive={deskActive && (!compact || focused)} requestedUnlock={vaultUnlockRequest(tab) > 0} />} />
+    : key === "vault" ? <ChunkedWindow key={`${tab.id}:${vaultUnlockRequest(tab)}`} cached="vault" render={windows => <windows.VaultWindow vaults={windows.accountRegistryFor(navigator)} directoryReady={directoryReady} kernel={tabKernel} targetKernelId={tabKernelId} kernels={outline} deskActive={deskActive && (!compact || focused)} requestedUnlock={vaultUnlockRequest(tab) > 0} />} />
     : key === "terminal" ? <ChunkedWindow key={tab.id} secondary="terminal" preload={preloadRoomTerminal} render={windows => <windows.TerminalWindow navigator={navigator} host={roomBrowser} kernel={tabKernelChoice} kernels={singletonKernelChoice(tabKernelChoice)} title={String(tab.title)} deskActive={deskActive && (!compact || focused)} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} />} />
 
     : key === "extensions" ? <ChunkedWindow key={tab.id} cached="extensions" render={windows => <windows.ExtensionsWindow navigator={navigator} shell={state} kernelId={tab.kernel as KernelId} title={String(tab.title)} current={deskActive && focused} open={app => openAppView(tab.kernel as KernelId, app.installationId, app.name, app.windowMode)} />} />
@@ -2403,7 +2426,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
     : key === "assistants" ? <ChunkedWindow key={tab.id} render={windows => <windows.AssistantsWindow tab={tab} navigator={navigator} kernels={kernelChoices} assistants={assistants} selectedKey={selectedAssistantKey(tab)} focused={deskActive && focused} deskActive={deskActive} sidePanelOpen={sidePanelOpen} roomBrowser={roomBrowser} onOpenBrowserTab={onOpenAssistantBrowserTab} onSelect={assistant => change(current => windows.selectTabAssistant(current, windowId, tab.id, assistant))} onCreate={onCreateAssistant} onSetDefault={onSetDefaultAssistant} onClearDefault={onClearDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} />} />
     : key === "contacts" ? <ChunkedWindow key={tab.id} render={windows => <windows.ContactsWindow navigator={navigator} initial={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} initialImportPath={contactsImportPath(tab)} kernels={kernelChoices} />} />
     : key === "store" ? <ChunkedWindow key={tab.id} render={windows => <windows.StoreWindow navigator={navigator} kernels={kernelChoices} initialKernelId={typeof tab.kernel === "string" ? tab.kernel as KernelId : null} compact={compact} onAppUninstalled={onAppUninstalled} uninstallRevision={appUninstallRevision} openApp={(kernelId, installationId, name) => { const found = machineApps.find(entry => entry.kernelId === kernelId && entry.installationId === installationId); openAppView(kernelId, installationId, name, found?.windowMode) }} />} />
-    : key === "settings" ? <SettingsChunkedWindow key={tab.id} cached="settings" render={entry => <SettingsWindowSlot entry={entry} settingsFor={settingsFor} providerUsageState={providerUsageState} navigator={navigator} state={state} current={deskActive && focused} openAppView={openAppView} request={deskActive && focused ? settingsRequest : null} section={(hasEnrollment && kernelChoices.length === 0 ? "machines" : "appearance")} />} /> : renderProgramTab(tab)
+    : key === "settings" ? <SettingsChunkedWindow key={tab.id} cached="settings" render={entry => <SettingsWindowSlot entry={entry} settingsFor={settingsFor} providerUsageState={providerUsageState} navigator={navigator} state={state} current={deskActive && focused} openAppView={openAppView} request={deskActive && focused ? settingsRequest : null} section={(hasEnrollment && kernelChoices.length === 0 ? "machines" : "appearance")} kernel={tabKernel} targetKernelId={tabKernelId} directoryReady={directoryReady} />} /> : renderProgramTab(tab)
   }
   const openAppForNotification = useNotificationAppOpener(navigator, machineApps, kernelChoices, openAppView, notify, withdraw)
   useEffect(() => {

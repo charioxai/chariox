@@ -9,9 +9,10 @@ export const draftAttachmentLimitBytes = 2 * 1024 * 1024
 interface AttachmentHolder { readonly attachments?: readonly { readonly url?: unknown }[] }
 interface StoredRecordShape { readonly principal?: unknown; readonly draft?: AttachmentHolder; readonly recovery?: readonly { readonly draft?: AttachmentHolder }[] }
 
-function draftAttachmentsKey(principal: string, id: string): ClientStorageKey<readonly string[]> {
+function draftAttachmentsKey(principal: string, id: string, last = false): ClientStorageKey<readonly string[]> {
   return {
     name: `chariox.os.v1.prompt:${encodeURIComponent(principal)}:${encodeURIComponent(id)}`,
+    ...(last ? {} : { perTab: true as const }),
     parse(stored) {
       try {
         const value = JSON.parse(stored) as StoredRecordShape
@@ -43,9 +44,9 @@ function destinationIndexKey(principal: string): ClientStorageKey<readonly strin
   }
 }
 
-/** All attachment URLs currently referenced by a destination's stored draft or pending recovery parts. */
+/** All attachment URLs currently referenced by a destination's stored draft, of this tab and the last one saved, or pending recovery parts. */
 export const storedDraftAttachmentUrls = (storage: ClientStorage, principal: string, id: string): readonly string[] =>
-  storage.read(draftAttachmentsKey(principal, id)) ?? []
+  [...new Set([false, true].flatMap(last => storage.read(draftAttachmentsKey(principal, id, last)) ?? []))]
 
 /** All destination ids currently indexed for recovery under this principal. */
 export const storedDraftDestinations = (storage: ClientStorage, principal: string): readonly string[] =>

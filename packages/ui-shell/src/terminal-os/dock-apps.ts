@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The apps of the dock and the Desktop, and what opening one does: each opens its window on the Desk. The opener is a plain
 // function, so a dock tile, a Desktop tile and a shortcut all open an app the same way.
-import type { KernelId, OutlineKernel } from "@chariox/terminal-domain"
+import type { MachineChoice } from "./selected-machine.js"
+import type { KernelId } from "@chariox/terminal-domain"
 import { activeDesk, dockOf, minimizeWindow, visibleDeskWindows, visibleTabsForFrame, tabsForFrame, type DockLayout, type DockPreferences, type LayoutSection, type ShellState } from "@chariox/terminal-os-model"
 
 import { installedAppDockId } from "./machine-apps.js"
@@ -78,7 +79,7 @@ const machinePrograms: readonly DockAppId[] = ["vault", "files", "terminal", "br
  * Workflows opens the overview while a workflow window is open, else starts a new one. Every other
  * app is one window per machine (for machine programs) or one shared window: its tile brings that window forward.
  */
-export function openDockApp(state: ShellState, feature: DockAppId, selectedMachine: OutlineKernel | null, directoryReady = true): DockAppOutcome {
+export function openDockApp(state: ShellState, feature: DockAppId, machine: MachineChoice): DockAppOutcome {
   if (feature === "desktop") {
     return { kind: "changed", state: visibleDeskWindows(activeDesk(state)).reduce((current, frame) => minimizeWindow(current, frame.id), state) }
   }
@@ -86,9 +87,10 @@ export function openDockApp(state: ShellState, feature: DockAppId, selectedMachi
   if (feature === "room") return { kind: "overview", of: "room" }
   if (feature === "workflows") return hasWindowOf(state, "workflow") ? { kind: "overview", of: "workflows" } : { kind: "new-workflow" }
   if (feature === "store" || feature === "phone" || feature === "messages" || feature === "contacts") {
-    return { kind: "changed", state: openProgram(state, { programId: feature, kernelId: selectedMachine?.id ?? null }) }
+    return { kind: "changed", state: openProgram(state, { programId: feature, kernelId: machine.kernel?.id ?? null }) }
   }
   if (!machinePrograms.includes(feature)) return { kind: "changed", state: openProgram(state, { programId: feature, kernelId: null }) }
-  if (!selectedMachine) return directoryReady ? { kind: "problem", message: noMachineProblem } : { kind: "waiting" }
-  return { kind: "changed", state: openProgram(state, { programId: feature, kernelId: selectedMachine.id }) }
+  if (machine.waiting) return { kind: "waiting" }
+  if (!machine.kernel) return { kind: "problem", message: noMachineProblem }
+  return { kind: "changed", state: openProgram(state, { programId: feature, kernelId: machine.kernel.id }) }
 }

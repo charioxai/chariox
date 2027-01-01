@@ -7,6 +7,8 @@ import type { KernelVoice } from "@chariox/terminal-domain/voice"
 import type { SettingsSection } from "@chariox/terminal-os-model"
 import { ActionControl } from "./action-control.js"
 import { AppearancePage } from "./appearance/appearance-page.js"
+import { restartKernelThrough } from "./data/restart-kernel-through.js"
+import { agentAccessThrough } from "./data/use-agent-access.js"
 import type { useArchivedRooms } from "./data/use-archived-rooms.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { DictationSettings } from "./dictation-settings.js"
@@ -172,6 +174,8 @@ const unpaired = (setup: SetupKernel | undefined) => setup !== undefined && setu
 
 const Machines = memo(function Machines({ services, navigator, phone, updateKernelId, onOpenLock }: { readonly onOpenLock: () => void; readonly services: SettingsServices; readonly navigator: Navigator; readonly phone: boolean; readonly updateKernelId: KernelId | null }) {
   const selected = useSelectedMachine().kernel
+  const restartKernel = useMemo(() => services.restartKernel ?? restartKernelThrough(navigator), [services.restartKernel, navigator])
+  const agentAccess = useMemo(() => services.agentAccess ?? agentAccessThrough(navigator), [services.agentAccess, navigator])
   const { machineEnrollment } = services
   const kernels = useLiveSettingsOutline(navigator, services.kernels)
   const linked = kernels.filter(kernel => !kernel.shared)
@@ -220,7 +224,7 @@ const Machines = memo(function Machines({ services, navigator, phone, updateKern
           </div>
           <div className="settings-machine-update-actions">
             <a className="button-inverted" href="https://github.com/charioxai/chariox/releases/latest" target="_blank" rel="noreferrer" data-action="download-machine-update">Download update</a>
-            {updateTarget && services.restartKernel ? <KernelRestartButton kernel={updateTarget} restart={services.restartKernel} /> : null}
+            {updateTarget && restartKernel ? <KernelRestartButton kernel={updateTarget} restart={restartKernel} /> : null}
           </div>
         </div>
       ) : null}
@@ -233,11 +237,11 @@ const Machines = memo(function Machines({ services, navigator, phone, updateKern
       </Overlay>}
       {!hasContributedEmptyState ? (
         <div className="settings-kernels" aria-label="Machines">
-          {kernelSetup ? <SetupRows kernels={ordered} all={linked} setup={kernelSetup} restart={services.restartKernel} /> : <SettingsKernelInventory kernels={linked} localKernelId={services.localKernelId} remove={services.forgetKernel} watchRemovals={services.watchKernelRemovals} undo={services.undoKernelRemoval} restart={services.restartKernel} />}
+          {kernelSetup ? <SetupRows kernels={ordered} all={linked} setup={kernelSetup} restart={restartKernel} /> : <SettingsKernelInventory kernels={linked} localKernelId={services.localKernelId} remove={services.forgetKernel} watchRemovals={services.watchKernelRemovals} undo={services.undoKernelRemoval} restart={restartKernel} />}
         </div>
       ) : null}
       {phone ? <PhoneSignIns navigator={navigator} kernels={linked} onOpenLock={onOpenLock} /> : null}
-      {services.agentAccess ? <ServiceSection label="External agent access"><SettingsAgentAccess kernels={linked} access={services.agentAccess} /></ServiceSection> : null}
+      {agentAccess ? <ServiceSection label="External agent access"><SettingsAgentAccess kernels={linked} access={agentAccess} /></ServiceSection> : null}
       {services.toolLoading ? <ToolLoadingSettings key={selected?.id} service={services.toolLoading} kernels={ordered} /> : null}
       {afterList.map(item => <Fragment key={item.id}>{item.render(slotContext)}</Fragment>)}
     </div>

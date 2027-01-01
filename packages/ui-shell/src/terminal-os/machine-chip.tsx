@@ -7,7 +7,7 @@ import { useContext, useState, memo, useMemo, useSyncExternalStore } from "react
 
 import type { Desk } from "@chariox/terminal-os-model"
 import { activeTabForFrame } from "@chariox/terminal-os-model"
-import { agentsOfRoom, listedKernels, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { agentsOfRoom, listedKernels, needsUpdate, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
 import { renameMachineThrough } from "./data/rename-machine-through.js"
 import { useAction } from "./data/use-action.js"
@@ -17,6 +17,7 @@ import { kernelNeedsReconnect, KernelStatus, phoneAwayFallbackKernel, phoneConne
 import { MachineName, splitMachineName } from "./machine-name.js"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { KernelChooser } from "./lazy-surfaces.js"
+import { OpenSoftwareUpdateContext } from "./open-surface-contexts.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { windowKeyOf } from "./window-registry.js"
 
@@ -44,9 +45,10 @@ export function machineChipInSettings(desk: Desk | null): boolean {
 }
 
 export const MachineChip = memo(function MachineChip({ navigator, kernels: outline, desk, focusedRoom, inSettings = machineChipInSettings(desk ?? null), updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk?: Desk | null; readonly inSettings?: boolean; /** Pre-narrowed focused Room identity; when passed, MachineChip skips raw desk churn across non-Room transitions. */ readonly focusedRoom?: MachineChipFocusedRoom | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
-  const { kernel: selected, select, handset } = useSelectedMachine()
+  const { kernel: selected, select, handset, waiting } = useSelectedMachine()
   const thisPhone = useContext(LocalDeviceKernelContext)
-  const displayKernel = selected ?? (compact ? phoneAwayFallbackKernel(outline, thisPhone) : null)
+  const openSoftwareUpdate = useContext(OpenSoftwareUpdateContext)
+  const displayKernel = selected ?? (compact && !waiting ? phoneAwayFallbackKernel(outline, thisPhone) : null)
   const liveConnectivity = useKernelConnectivity(navigator.kernels, displayKernel?.id)
   const displayConnectivity = resolveKernelConnectivity(liveConnectivity, displayKernel)
   const renameMachine = useAction("machine.rename", async (id: KernelId, name: string) => renameMachineThrough(navigator)(id, name))
@@ -113,6 +115,8 @@ export const MachineChip = memo(function MachineChip({ navigator, kernels: outli
       const chosen = outline.find(kernel => kernel.id === id)
       if (kernelNeedsReconnect(chosen)) navigator.reconnectKernel(id as KernelId)
       select(id as KernelId)
+      // An open Settings window stays with its machine; an outdated machine is offered here only to be updated, so the window goes to its update.
+      if (chosen && needsUpdate(chosen)) openSoftwareUpdate?.(chosen.id)
     }} rename={renameMachine.run} close={() => setChooser(null)} /> : null}
   </>
 })

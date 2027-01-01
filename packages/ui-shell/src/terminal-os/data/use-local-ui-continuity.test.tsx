@@ -544,7 +544,7 @@ test("Row 1439: clearing a draft while kernel is offline persists across reconne
   const snapshotFor = (next: "online" | "offline") => ({
     order: [kernel.kernelId],
     byId: {
-      [kernel.kernelId]: { id: kernel.kernelId, presence: next },
+      [kernel.kernelId]: { id: kernel.kernelId, presence: next, link: next === "online" ? { state: "ready" } : null },
     },
   })
   let snapshot = snapshotFor("online")
@@ -662,4 +662,57 @@ test("Row 1881: saved Desks and drafts refused by a locked device are read again
   assert.equal(reads, 2, "what was answered is not asked for again")
   view.unmount()
   assert.equal(handlers.size, 0)
+})
+
+test("Row 3107: after a reload before the machine connects, sending removes the draft from a fresh phone page", async () => {
+  const kernel = new FakeKernelContinuityStore("cedar")
+  const storage = memoryStorage()
+  const original = await openPage(kernel, storage)
+  await original.type("assistant", "for cedar")
+  assert.equal(original.stored().assistant, "for cedar")
+  original.view.unmount()
+
+  // The saved machine can appear in the top bar before the navigator has its link.
+  const snapshot = (state: "connecting" | "ready") => ({
+    order: [kernel.kernelId],
+    byId: { [kernel.kernelId]: { id: kernel.kernelId, presence: "online", link: { state } } },
+  })
+  let current = snapshot("connecting")
+  const listeners = new Set<() => void>()
+  const kernels = {
+    get: () => current,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  const requestKernel = async (id: KernelId, request: Record<string, unknown>) => {
+    if (current.byId[id]?.link.state !== "ready") throw Error("The machine is not connected.")
+    return kernel.requestKernel(id, request)
+  }
+  function Reload() {
+    const identity = useMemo(() => makeIdentity("person-a"), [])
+    const navigator = useMemo(() => ({ onMissedEvents: nothingMissed, requestKernel, kernels: kernels as never }), [])
+    const session = useShellState(identity, storage, true)
+    useLocalUiContinuity({ kernelId: kernel.kernelId, identity, navigator, storage, session })
+    return null
+  }
+  const reloaded = render(<Reload />)
+  await flushAsync()
+  await act(async () => {
+    current = snapshot("ready")
+    for (const listener of listeners) listener()
+  })
+  await flushAsync()
+  const id = kernel.state!.drafts[0]!.draft_id
+  const cleared = { text: "", attachments: [] }
+  savePromptDraft(storage, "person-a", id, cleared)
+  notifyPromptDraftChanged("person-a", id, cleared, true)
+  await flushAsync()
+  reloaded.unmount()
+
+  const fresh = await openPage(kernel, memoryStorage())
+  assert.equal(fresh.shown("assistant"), "")
+  assert.deepEqual(kernel.state?.drafts, [])
+  fresh.view.unmount()
 })

@@ -23,7 +23,7 @@ import {
   noKernels,
   readPromptDraft,
   readUnacceptedPrompt,
-  savePromptDraft,
+  takeOverPromptDraft,
   withoutExternalDraftAttachments,
   type ClientStorage,
   type Identity,
@@ -133,7 +133,9 @@ export function useLocalUiContinuity({
 }: LocalUiContinuityOptions): void {
   const kernels = useStore(navigator.kernels ?? emptyKernelsStore)
   const kernelRecord = kernelId ? kernels.byId[kernelId] : undefined
-  const kernelOnline = kernelId !== null && (kernelRecord === undefined || kernelRecord.presence !== "offline")
+  // A saved machine can appear online before this page has a link. A failed first read
+  // would leave later edits, including a sent draft's removal, waiting for hydration.
+  const linkReady = kernelId !== null && (!navigator.kernels || kernelRecord?.link?.state === "ready")
   const ready = session.status === "ready"
   const principal = ready ? session.principal : null
   const shellState = ready ? session.state : null
@@ -223,7 +225,7 @@ export function useLocalUiContinuity({
           continue
         }
         if (holdsUnsentPrompt(storage, principal, draft.draft_id) || !isEmptyDraft(readPromptDraft(storage, principal, draft.draft_id))) continue
-        const saved = savePromptDraft(storage, principal, draft.draft_id, {
+        const saved = takeOverPromptDraft(storage, principal, draft.draft_id, {
           text: draft.text,
           attachments: draft.attachments.map(fromWireAttachment),
         })
@@ -376,9 +378,9 @@ export function useLocalUiContinuity({
         scheduleFlush(true)
       }
     }
-    // Silent background failure (UI Rule 1): read again once kernelOnline transitions, or once the link says that a gap ended
+    // Silent background failure (UI Rule 1): read again once linkReady transitions, or once the link says that a gap ended
     // (the kernel withholds the saved desks and drafts while the device's screen is locked).
-    const stopHydrating = kernelOnline ? askAgainWhenMissed(navigator, kernelId, hydrate, run => { run().catch(() => {}); return () => {} }) : null
+    const stopHydrating = linkReady ? askAgainWhenMissed(navigator, kernelId, hydrate, run => { run().catch(() => {}); return () => {} }) : null
 
     return () => {
       active = false
@@ -389,7 +391,7 @@ export function useLocalUiContinuity({
       hostWindow?.removeEventListener("pagehide", onPageHide)
       hostDocument?.removeEventListener("visibilitychange", onVisibilityChange)
     }
-  }, [kernelId, kernelOnline, principal, identity, navigator, storage, debounceMs, hostWindow, hostDocument])
+  }, [kernelId, linkReady, principal, identity, navigator, storage, debounceMs, hostWindow, hostDocument])
 
   const deskSig = shellState ? desksSignature(shellState) : null
   useEffect(() => {

@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { defaultKernel, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, listedKernelIds, resolveNewRoom, type KernelId, type KernelItem, type KernelLaunch, type KernelsState, type LaunchState, type LaunchWorktrees, type NewRoomForm, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, resolveNewRoom, type KernelId, type KernelItem, type KernelLaunch, type KernelsState, type LaunchState, type LaunchWorktrees, type NewRoomForm, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 /**
  * Paths, accounts, projects and slices belong to one machine. A selection with a machine of its own keeps its picks; one without
  * starts on `preferred` (the selected machine) and keeps the remembered picks only when they were made on that machine (`picksOn`).
  */
-export function listedRoomSelection(selection: { readonly kernel: KernelId | null; readonly picks: NewRoomPicks }, kernels: readonly KernelId[], preferred: KernelId | null, picksOn: KernelId | null) {
-  if (selection.kernel !== null && kernels.includes(selection.kernel)) return selection
-  const kernel = preferred !== null && kernels.includes(preferred) ? preferred : kernels[0] ?? null
+export function listedRoomSelection(selection: { readonly kernel: KernelId | null; readonly picks: NewRoomPicks }, kernels: KernelsState, preferred: KernelId | null, picksOn: KernelId | null) {
+  const allowed = (id: KernelId | null) => id !== null && Boolean(kernels.byId[id])
+  if (allowed(selection.kernel)) return selection
+  const kernel = allowed(preferred) ? preferred : null
   return { kernel, picks: selection.kernel === null && (picksOn === null || picksOn === kernel) ? selection.picks : {} }
 }
 
@@ -31,26 +32,15 @@ export interface FooterNewRoom {
 export function resolveFooterNewRoom(input: {
   readonly kernels: KernelsState
   readonly launches: LaunchState
-  readonly directoryReady: boolean
   readonly selection: { readonly kernel: KernelId | null; readonly picks: NewRoomPicks }
-  readonly preferred: KernelId | null
   readonly now: number
 }): FooterNewRoom {
-  const { kernels, launches, directoryReady, selection, preferred, now } = input
-  let listedIds: readonly KernelId[] | null = null
-  const listed = (id: KernelId | null) => {
-    if (id === null) return null
-    if (!directoryReady) return id
-    if (listedIds === null) listedIds = listedKernelIds(kernels)
-    return listedIds.includes(id) ? id : null
-  }
-  const kernel = listed(selection.kernel) ?? listed(preferred) ?? defaultKernel(kernels)
-  const known = (id: KernelId | null) => id !== null && Boolean(kernels.byId[id]) ? id : null
-  const displayKernel = kernel ?? known(selection.kernel) ?? known(preferred) ?? (kernels.order[0] ?? null)
-  const present = displayKernel ? kernels.byId[displayKernel] : undefined
-  const launch = launchOf(launches, (displayKernel ?? "") as KernelId)
+  const { kernels, launches, selection, now } = input
+  const { kernel, picks } = selection
+  const displayKernel = kernel
+  const present = kernel ? kernels.byId[kernel] : undefined
+  const launch = launchOf(launches, (kernel ?? "") as KernelId)
   const supportsServiceTier = kernelEntrySupportsServiceTier(present)
-  const { picks } = selection
   let project: NonNullable<KernelLaunch["projects"]>[number] | undefined
   if (picks.project?.startsWith("existing:") && launch.projects) {
     const targetId = picks.project.slice("existing:".length)

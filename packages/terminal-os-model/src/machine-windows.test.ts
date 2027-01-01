@@ -8,6 +8,7 @@ import {
   addDesk,
   addWindowTab,
   arrangeWindowTabs,
+  bindSettingsMachine,
   decodeShellState,
   desktopLayout,
   displayedTabArrangement,
@@ -24,8 +25,10 @@ import {
   setFloatRect,
   switchDesk,
   switchShellMachine,
+  tabsForFrame,
   toggleWindowMaximized,
   visibleDeskWindows,
+  type ShellState,
 } from "./index.js"
 
 const featureTab = (id: string, kernel?: string) => ({
@@ -246,4 +249,13 @@ test("1394 Wave 125: switchShellMachine preserves structural sharing (0 structur
   } finally {
     globalThis.structuredClone = realClone
   }
+})
+
+test("3107: Settings opened before a machine is known takes the first one and keeps it over a switch", () => {
+  const settings = (state: ShellState) => state.desks.flatMap(desk => desk.windows).flatMap(tabsForFrame).find(tab => (tab.feature as { id?: string } | undefined)?.id === "settings")
+  const opened = openWindow(initialShellState(), { id: "settings-1", kind: "feature", title: "Settings", feature: { id: "settings" }, kernel: null })
+  const settled = bindSettingsMachine(opened, "box-a")
+  assert.equal(settings(settled)?.kernel, "box-a")
+  assert.equal(settings(bindSettingsMachine(switchShellMachine(settled, "box-b"), "box-b"))?.kernel, "box-a")
+  assert.equal(bindSettingsMachine(settled, "box-b"), settled, "nothing left to write")
 })
