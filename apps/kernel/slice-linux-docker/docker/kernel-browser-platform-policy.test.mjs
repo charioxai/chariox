@@ -169,9 +169,13 @@ test("row 2894: chipVideoDeviceGroups preserves positive non-root device groups 
   assert.deepEqual(chipVideoDeviceGroups(1000, makeFs({ isChar: false })), [], "non-character devices are ignored");
   assert.deepEqual(chipVideoDeviceGroups(1000, makeFs({ withDecoder: false })), [], "computers without V4L2 decoder stay empty");
 
-  const withChip = rootPolicyLaunch("/tmp/layer", "/tmp/t", "/usr/bin/chrome", [], { uid: 1000, gid: 1000 }, "/tmp/w", "/usr/bin/unshare", "/var/storage", makeFs());
-  assert.ok(withChip.args.some(a => a.includes("--groups=44,109")), "rootPolicyLaunch keeps render+video groups when V4L2 decoder exists");
-  const desktopHost = rootPolicyLaunch("/tmp/layer", "/tmp/t", "/usr/bin/chrome", [], { uid: 1000, gid: 1000 }, "/tmp/w", "/usr/bin/unshare", "/var/storage", makeFs({ withDecoder: false }));
+  const defaultOnDecoderHost = rootPolicyLaunch("/tmp/layer", "/tmp/t", "/usr/bin/chrome", [], { uid: 1000, gid: 1000 }, "/tmp/w", "/usr/bin/unshare", "/var/storage", makeFs());
+  assert.ok(defaultOnDecoderHost.args.some(a => a.includes("--clear-groups")), "rootPolicyLaunch keeps --clear-groups when V4L2 is not active even if host has decoder");
+  const fallbackOnDecoderHost = rootPolicyLaunch("/tmp/layer", "/tmp/t", "/usr/bin/chrome", [], { uid: 1000, gid: 1000 }, "/tmp/w", "/usr/bin/unshare", "/var/storage", makeFs(), { allowChipDeviceGroups: false });
+  assert.ok(fallbackOnDecoderHost.args.some(a => a.includes("--clear-groups")), "rootPolicyLaunch keeps --clear-groups after V4L2 fallback");
+  const withChip = rootPolicyLaunch("/tmp/layer", "/tmp/t", "/usr/bin/chrome", [], { uid: 1000, gid: 1000 }, "/tmp/w", "/usr/bin/unshare", "/var/storage", makeFs(), { allowChipDeviceGroups: true });
+  assert.ok(withChip.args.some(a => a.includes("--groups=44,109")), "rootPolicyLaunch keeps render+video groups only when V4L2 is requested");
+  const desktopHost = rootPolicyLaunch("/tmp/layer", "/tmp/t", "/usr/bin/chrome", [], { uid: 1000, gid: 1000 }, "/tmp/w", "/usr/bin/unshare", "/var/storage", makeFs({ withDecoder: false }), { allowChipDeviceGroups: true });
   assert.ok(desktopHost.args.some(a => a.includes("--clear-groups")), "computers without V4L2 decoder stay on --clear-groups");
 });
 

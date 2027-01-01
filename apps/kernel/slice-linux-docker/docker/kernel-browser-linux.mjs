@@ -240,14 +240,14 @@ export function requireRootPolicyNamespace(user, run = spawnSync, launcher = nam
   if(/operation not permitted|permission denied/i.test(probe.stderr??''))throw browserConfinementFailure('namespaceCapability');
   throw browserUserFailure('probe');
 }
-export function rootPolicyLaunch(layer, temporary, binary, args, user, workspace, launcher = namespaceLauncher(), storage, fs = { accessSync, readdirSync, readFileSync, statSync }) {
+export function rootPolicyLaunch(layer, temporary, binary, args, user, workspace, launcher = namespaceLauncher(), storage, fs = { accessSync, readdirSync, readFileSync, statSync }, { allowChipDeviceGroups = false } = {}) {
   requireStorageRoot(storage);
   requireMountPath(layer, "policy layer", { forbidOverlayDelimiters: true });
   requireMountPath(temporary, "temporary");
   requireMountPath(workspace, "workspace");
   requireBinaryPath(binary);
   if (![user?.uid,user?.gid].every(n=>Number.isSafeInteger(n)&&n>0)) throw new Error('MP-11: invalid browser user');
-  const deviceGroups = chipVideoDeviceGroups(user.gid, fs);
+  const deviceGroups = allowChipDeviceGroups ? chipVideoDeviceGroups(user.gid, fs) : [];
   const groupFlag = deviceGroups.length > 0 ? `--groups=${deviceGroups.join(",")}` : "--clear-groups";
   const rootScript = script
     .replace('storage=$6; shift 6', 'storage=$6; workspace=$7; shift 7')

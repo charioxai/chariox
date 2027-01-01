@@ -134,7 +134,7 @@ export function ownedBrowserPid(processInfo, owned) {
 }
 
 export class HostChromium {
-  constructor(root, { environment = process.env, appStorageRoot, desktop, screen, videoDecode, v4l2Refused = null, onV4l2Refuse = null } = {}) {
+  constructor(root, { environment = process.env, appStorageRoot, desktop, screen, videoDecode, v4l2Refused = null, onV4l2Refuse = null, v4l2GpuWaitMs = 1500, v4l2GpuPollMs = 100 } = {}) {
     this.root = root;
     this.appStorageRoot = appStorageRoot;
     this.environment = environment;
@@ -145,6 +145,8 @@ export class HostChromium {
     this.launchWindowSize = null;
     this.v4l2Refused = v4l2Refused;
     this.onV4l2Refuse = onV4l2Refuse;
+    this.v4l2GpuWaitMs = v4l2GpuWaitMs;
+    this.v4l2GpuPollMs = v4l2GpuPollMs;
     this.videoDecode = videoDecode ?? null;
     // A resized browser window must remain inside its owned screen. Its page
     // renders at native density; screenshot DPR does not enlarge this desktop.
@@ -277,7 +279,7 @@ export class HostChromium {
       // parent. Chromium only receives the separate owned /tmp bind afterwards.
       if(this.browserUser)this.namespaceRoot=await mkdtemp(path.join(this.root,'browser-namespace-'));
       const launch = this.browserUser
-        ? linux.rootPolicyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, this.browserUser, this.namespaceRoot, undefined, this.appStorageRoot)
+        ? linux.rootPolicyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, this.browserUser, this.namespaceRoot, undefined, this.appStorageRoot, undefined, { allowChipDeviceGroups: v4l2Requested })
         : this.policy === "managed" ? linux.policyLaunch(await writePolicyLayer(this.root, this.environment), temporary, binary, args, undefined, undefined, undefined, this.appStorageRoot) : { command: binary, args };
       const command = ownedDesktop ? desktopCommand(launch.command, launch.args) : { binary: launch.command, args: launch.args };
       const spawnEnv = ownedDesktop ? { ...environment, CHARIOX_SUPERVISOR_REPORT_EXIT: '1' } : environment;
@@ -408,9 +410,19 @@ export class HostChromium {
       if (this.desktop?.binding()) await this.desktop.recordOwned(child, true);
       await connection.send('Browser.getVersion', {}, undefined, { timeoutMs: STARTUP_ANSWER_MS });
       if (this.desktop?.binding() || v4l2Requested) {
-        const processInfo = (await connection.send('SystemInfo.getProcessInfo')).processInfo;
-        if (v4l2Requested && !(Array.isArray(processInfo) && processInfo.some(item => item?.type === 'gpu'))) {
-          throw Object.assign(new Error('MD-2: V4L2 GPU process missing at startup'), { code: 'v4l2_gpu_missing' });
+        const hasGpuProcess = list => Array.isArray(list) && list.some(item => String(item?.type ?? '').toLowerCase() === 'gpu');
+        let processInfo = (await connection.send('SystemInfo.getProcessInfo')).processInfo;
+        if (v4l2Requested && !hasGpuProcess(processInfo)) {
+          const deadline = Date.now() + this.v4l2GpuWaitMs;
+          while (Date.now() < deadline && connection.isOpen()) {
+            await new Promise(resolve => { const timer = setTimeout(resolve, this.v4l2GpuPollMs); timer.unref?.(); });
+            if (!connection.isOpen()) break;
+            processInfo = (await connection.send('SystemInfo.getProcessInfo')).processInfo;
+            if (hasGpuProcess(processInfo)) break;
+          }
+          if (!hasGpuProcess(processInfo)) {
+            throw Object.assign(new Error('MD-2: V4L2 GPU process missing at startup'), { code: 'v4l2_gpu_missing' });
+          }
         }
         if (this.desktop?.binding()) {
           const owned = await this.desktop.browserProcesses();
