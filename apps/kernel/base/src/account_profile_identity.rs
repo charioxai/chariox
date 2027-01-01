@@ -197,7 +197,9 @@ impl StoredProviderAccountProfile {
             if !a.eq_ignore_ascii_case(b) {
                 return false;
             }
-            return true;
+            if provider_account_id_uniquely_identifies_account(&self.public.provider) {
+                return true;
+            }
         }
         if self.public.provider == "claude" {
             if let (Some(a), Some(b)) = (
@@ -495,6 +497,14 @@ pub struct ClaudeAccountMerge {
     profile_id: String,
     name: String,
     former_names: Vec<String>,
+}
+
+/// Whether `provider_account_id` uniquely identifies one person's account for `provider`.
+/// Codex's `auth.json` `tokens.account_id` is the ChatGPT workspace/team ID shared by all
+/// members of one ChatGPT Team workspace, so it may tell different workspaces apart but must
+/// never join two profiles without matching full email or lineage.
+pub(super) fn provider_account_id_uniquely_identifies_account(provider: &str) -> bool {
+    provider != "codex"
 }
 
 pub fn normalize_antigravity_account_id(raw: &str) -> Option<String> {

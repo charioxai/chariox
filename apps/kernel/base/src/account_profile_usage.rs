@@ -35,7 +35,9 @@ impl ProviderAccountProfileRegistry {
                 identity.update(b"chariox.provider-account.v1\0");
                 identity.update(profile.provider.as_bytes());
                 identity.update([0]);
-                if let Some(account_id) = &stored.provider_account_id {
+                if let Some(account_id) = stored.provider_account_id.as_deref().filter(|_| {
+                    identity::provider_account_id_uniquely_identifies_account(&profile.provider)
+                }) {
                     identity.update(b"provider-account-id\0");
                     identity.update(account_id.as_bytes());
                 } else if let Some(account_id) = stored.resolved_antigravity_account_id() {
@@ -52,6 +54,10 @@ impl ProviderAccountProfileRegistry {
                             .to_lowercase()
                             .as_bytes(),
                     );
+                    if let Some(workspace_id) = stored.provider_account_id.as_deref() {
+                        identity.update(b"\0provider-workspace-id\0");
+                        identity.update(workspace_id.to_ascii_lowercase().as_bytes());
+                    }
                 } else if let Some(lineage_id) = stored.lineage_id.as_deref() {
                     identity.update(b"lineage-id\0");
                     identity.update(lineage_id.as_bytes());

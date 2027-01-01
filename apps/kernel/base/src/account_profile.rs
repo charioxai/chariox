@@ -2033,7 +2033,8 @@ impl ProviderAccountProfileRegistry {
         } else {
             (identity_summary, plan)
         };
-        let has_provider_id = stored.provider_account_id.is_some();
+        let stored_provider_id = stored.provider_account_id.clone();
+        let has_provider_id = stored_provider_id.is_some();
         let incoming_antigravity_id = (provider == "antigravity")
             .then(|| stored.resolved_antigravity_account_id())
             .flatten();
@@ -2072,7 +2073,16 @@ impl ProviderAccountProfileRegistry {
                             && !candidate
                                 .locator
                                 .same_credential_scope(&document.profiles[profile_index].locator)
-                            && !(has_provider_id && candidate.provider_account_id.is_some())
+                            && !(provider == "claude"
+                                && has_provider_id
+                                && candidate.provider_account_id.is_some())
+                            && !matches!(
+                                (
+                                    stored_provider_id.as_deref(),
+                                    candidate.provider_account_id.as_deref(),
+                                ),
+                                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+                            )
                             && candidate.public.auth_state
                                 == ProviderAccountAuthState::Authenticated
                             && normalized_account_identity(
@@ -2645,10 +2655,11 @@ impl ProviderAccountProfileRegistry {
                 ),
             ));
         }
-        let provider_account_id = locator
-            .claude_account_id()
+        let claude_account_id = locator.claude_account_id();
+        let provider_account_id = claude_account_id
+            .clone()
             .or_else(|| locator.codex_account_id());
-        if let Some(existing) = provider_account_id
+        if let Some(existing) = claude_account_id
             .as_deref()
             .and_then(|id| document.claude_account(owner_user_id, id))
         {
@@ -2741,10 +2752,11 @@ impl ProviderAccountProfileRegistry {
         }) {
             return Ok(project_usage_freshness(existing.public.clone()));
         }
-        let provider_account_id = locator
-            .claude_account_id()
+        let claude_account_id = locator.claude_account_id();
+        let provider_account_id = claude_account_id
+            .clone()
             .or_else(|| locator.codex_account_id());
-        if let Some(existing) = provider_account_id
+        if let Some(existing) = claude_account_id
             .as_deref()
             .and_then(|id| document.claude_visible_profile(owner_user_id, id))
         {
@@ -3452,7 +3464,11 @@ impl ProviderAccountProfileRegistry {
                 })
                 .transpose()?;
             let profile = ProviderAccountReplicaMetadata {
-                provider_account_id: stored.provider_account_id.clone(),
+                // Only Claude's account UUID crosses in replica metadata; receivers reject
+                // non-Claude provider_account_id values in `imported_claude_account_id`.
+                provider_account_id: (stored.public.provider == "claude")
+                    .then(|| stored.provider_account_id.clone())
+                    .flatten(),
                 owner_user_id: stored.public.owner_user_id.clone(),
                 provider: stored.public.provider.clone(),
                 profile_id: stored.public.profile_id.clone(),
@@ -3591,7 +3607,9 @@ impl ProviderAccountProfileRegistry {
         files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         Ok(ProviderAccountMaterialization {
             profile: ProviderAccountReplicaMetadata {
-                provider_account_id: stored.provider_account_id.clone(),
+                provider_account_id: (stored.public.provider == "claude")
+                    .then(|| stored.provider_account_id.clone())
+                    .flatten(),
                 owner_user_id: stored.public.owner_user_id.clone(),
                 provider: stored.public.provider.clone(),
                 profile_id: stored.public.profile_id.clone(),

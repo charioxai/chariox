@@ -673,3 +673,333 @@ fn row3288_offline_machine_two_renames_out_of_order_and_clock_skew_converge() {
     let listed_after = reg_a.list("owner-a", Some("claude")).unwrap();
     assert!(listed_after[0].pending_rename_peers.is_empty());
 }
+
+fn write_codex_auth_json(
+    registry: &ProviderAccountProfileRegistry,
+    owner: &str,
+    profile_id: &str,
+    account_id: &str,
+) {
+    let doc = registry.read_document().unwrap();
+    let stored = resolve_stored_profile(&doc, owner, "codex", profile_id).unwrap();
+    let ProviderAccountLocator::Codex { codex_home } = &stored.locator else {
+        panic!("expected Codex locator");
+    };
+    fs::create_dir_all(codex_home).unwrap();
+    let payload = format!(
+        r#"{{"tokens":{{"account_id":"{account_id}","access_token":"tok-synthetic-{profile_id}"}}}}"#
+    );
+    fs::write(codex_home.join("auth.json"), payload).unwrap();
+}
+
+#[test]
+fn row3288_codex_with_account_id_exports_and_materializes_replica_on_other_machine() {
+    let root = crate::test_support::TestTempDir::new("row3288-codex-replica-export");
+    let reg_a = ProviderAccountProfileRegistry::open(root.join("machine-a/provider-accounts.json"))
+        .unwrap();
+    let reg_b = ProviderAccountProfileRegistry::open(root.join("machine-b/provider-accounts.json"))
+        .unwrap();
+
+    let acct = reg_a.create_managed("owner-a", "codex", "alice").unwrap();
+    write_codex_auth_json(&reg_a, "owner-a", &acct.profile_id, "ws-team-1111");
+    reg_a
+        .update_observation(
+            "owner-a",
+            "codex",
+            &acct.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@team.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let doc = reg_a.read_document().unwrap();
+    let stored = resolve_stored_profile(&doc, "owner-a", "codex", &acct.profile_id).unwrap();
+    assert_eq!(stored.provider_account_id.as_deref(), Some("ws-team-1111"));
+
+    let materialization = reg_a
+        .export_materialization("owner-a", "codex", &acct.profile_id)
+        .unwrap();
+    assert_eq!(
+        materialization.profile.provider_account_id, None,
+        "non-Claude materialization must not export provider_account_id because receivers reject non-Claude IDs"
+    );
+    reg_b
+        .materialize_replica("owner-a", &materialization)
+        .expect("receiver must materialize exported Codex account with tokens.account_id");
+
+    let managed_ctx = reg_a
+        .export_managed_context_materialization("owner-a", "codex", &acct.profile_id)
+        .unwrap();
+    assert_eq!(
+        managed_ctx.profile.provider_account_id, None,
+        "managed-context Codex materialization must not export provider_account_id"
+    );
+}
+
+#[test]
+fn row3288_codex_shared_workspace_id_does_not_join_different_members_or_unknown_email() {
+    let (_root, registry) = row3288_fixture();
+    let alice = registry
+        .create_managed("owner-a", "codex", "Alice")
+        .unwrap();
+    let unknown = registry
+        .create_managed("owner-a", "codex", "UnknownMember")
+        .unwrap();
+    let bob = registry.create_managed("owner-a", "codex", "Bob").unwrap();
+    let alice_personal = registry
+        .create_managed("owner-a", "codex", "AlicePersonal")
+        .unwrap();
+
+    write_codex_auth_json(&registry, "owner-a", &alice.profile_id, "ws-shared-team");
+    write_codex_auth_json(&registry, "owner-a", &unknown.profile_id, "ws-shared-team");
+    write_codex_auth_json(&registry, "owner-a", &bob.profile_id, "ws-shared-team");
+    write_codex_auth_json(
+        &registry,
+        "owner-a",
+        &alice_personal.profile_id,
+        "ws-personal-solo",
+    );
+
+    registry
+        .update_observation(
+            "owner-a",
+            "codex",
+            &alice.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@team.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    registry
+        .update_observation(
+            "owner-a",
+            "codex",
+            &unknown.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    registry
+        .update_observation(
+            "owner-a",
+            "codex",
+            &bob.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("bob@team.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    registry
+        .update_observation(
+            "owner-a",
+            "codex",
+            &alice_personal.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@team.example".into()),
+            None,
+            None,
+            None,
+        )
+        .expect("same email in a different ChatGPT workspace must coexist");
+
+    let listed = registry.list("owner-a", Some("codex")).unwrap();
+    assert_eq!(
+        listed.len(),
+        4,
+        "shared ChatGPT workspace ID must never merge colleagues or an unknown-email member"
+    );
+
+    let usage = registry.usage_accounts("owner-a", "machine-a").unwrap();
+    assert_eq!(usage.len(), 4);
+    let distinct_ids: BTreeSet<&str> = usage
+        .iter()
+        .map(|entry| entry.account_id.as_str())
+        .collect();
+    assert_eq!(
+        distinct_ids.len(),
+        4,
+        "colleagues in one ChatGPT workspace, an unknown-email member, and a second workspace must all have distinct usage account IDs"
+    );
+
+    let alice_dup = registry
+        .create_managed("owner-a", "codex", "AliceDup")
+        .unwrap();
+    write_codex_auth_json(
+        &registry,
+        "owner-a",
+        &alice_dup.profile_id,
+        "ws-shared-team",
+    );
+    let dup_err = registry
+        .update_observation(
+            "owner-a",
+            "codex",
+            &alice_dup.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@team.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(dup_err, DaemonError::DuplicateProviderAccount { .. }),
+        "same email in the same ChatGPT workspace must still be rejected as duplicate, got: {dup_err}"
+    );
+}
+
+#[test]
+fn row3288_codex_shared_workspace_id_does_not_drop_colleagues_pending_rename() {
+    let root = crate::test_support::TestTempDir::new("row3288-codex-shared-ws-rename");
+    let reg_a = ProviderAccountProfileRegistry::open(root.join("machine-a.json")).unwrap();
+    let reg_b = ProviderAccountProfileRegistry::open(root.join("machine-b.json")).unwrap();
+
+    let alice_a = reg_a.create_managed("owner-a", "codex", "Alice").unwrap();
+    let bob_a = reg_a.create_managed("owner-a", "codex", "Bob").unwrap();
+    write_codex_auth_json(&reg_a, "owner-a", &alice_a.profile_id, "ws-shared-team");
+    write_codex_auth_json(&reg_a, "owner-a", &bob_a.profile_id, "ws-shared-team");
+    reg_a
+        .update_observation(
+            "owner-a",
+            "codex",
+            &alice_a.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@team.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    reg_a
+        .update_observation(
+            "owner-a",
+            "codex",
+            &bob_a.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("bob@team.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let (_alice_renamed, pending_alice) = reg_a
+        .rename_with_everywhere(
+            "owner-a",
+            "codex",
+            &alice_a.profile_id,
+            "AliceRenamed",
+            true,
+            "kernel-a",
+            10_000,
+        )
+        .unwrap();
+    let pending_alice = pending_alice.unwrap();
+    reg_a
+        .record_pending_rename_delivery(
+            &pending_alice.stamp.op_id,
+            &[],
+            vec!["OfflineLaptop".to_string()],
+            false,
+        )
+        .unwrap();
+
+    let listed_a = reg_a.list("owner-a", Some("codex")).unwrap();
+    let bob_listed = listed_a
+        .iter()
+        .find(|p| p.profile_id == bob_a.profile_id)
+        .expect("bob listed");
+    assert!(
+        bob_listed.pending_rename_peers.is_empty(),
+        "Bob in the same ChatGPT workspace must not inherit Alice's pending_rename_peers"
+    );
+
+    let (_bob_renamed, _pending_bob) = reg_a
+        .rename_with_everywhere(
+            "owner-a",
+            "codex",
+            &bob_a.profile_id,
+            "BobRenamed",
+            true,
+            "kernel-a",
+            10_500,
+        )
+        .unwrap();
+    assert_eq!(
+        reg_a.pending_account_renames().unwrap().len(),
+        2,
+        "renaming Bob must not supersede Alice's open pending rename in the same ChatGPT workspace"
+    );
+
+    let bob_b = reg_b
+        .create_managed("owner-a", "codex", "BobLocal")
+        .unwrap();
+    let unknown_b = reg_b
+        .create_managed("owner-a", "codex", "UnknownLocal")
+        .unwrap();
+    write_codex_auth_json(&reg_b, "owner-a", &bob_b.profile_id, "ws-shared-team");
+    write_codex_auth_json(&reg_b, "owner-a", &unknown_b.profile_id, "ws-shared-team");
+    reg_b
+        .update_observation(
+            "owner-a",
+            "codex",
+            &bob_b.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("bob@team.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    reg_b
+        .update_observation(
+            "owner-a",
+            "codex",
+            &unknown_b.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let outcome = reg_b
+        .apply_remote_rename(
+            "owner-a",
+            "kernel-b",
+            &pending_alice.identity,
+            &pending_alice.label,
+            pending_alice.stamp.clone(),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        RemoteAccountRenameOutcome::NotPresent,
+        "remote rename for Alice must not match Bob or an unknown-email colleague sharing the ChatGPT workspace ID"
+    );
+    assert_eq!(
+        reg_b
+            .get("owner-a", "codex", &bob_b.profile_id)
+            .unwrap()
+            .label,
+        "BobLocal"
+    );
+    assert_eq!(
+        reg_b
+            .get("owner-a", "codex", &unknown_b.profile_id)
+            .unwrap()
+            .label,
+        "UnknownLocal"
+    );
+}

@@ -219,14 +219,40 @@ impl StoredProviderAccountProfile {
         if self.public.profile_id == identity.origin_profile_id {
             return true;
         }
-        if self.lineage_id.is_some() && self.lineage_id == identity.lineage_id {
-            return true;
-        }
         if let (Some(a), Some(b)) = (
             normalized_nonempty(self.provider_account_id.as_deref()),
             normalized_nonempty(identity.provider_account_id.as_deref()),
         ) {
-            if a == b {
+            if a != b {
+                return false;
+            }
+        }
+        if let (Some(a), Some(b)) = (
+            normalized_account_identity(self.public.identity_summary.as_deref()),
+            normalized_account_identity(identity.full_identity.as_deref()),
+        ) {
+            if !a.eq_ignore_ascii_case(b) {
+                return false;
+            }
+        }
+        if self.lineage_id.is_some() && self.lineage_id == identity.lineage_id {
+            return true;
+        }
+        if identity::provider_account_id_uniquely_identifies_account(&self.public.provider) {
+            if let (Some(a), Some(b)) = (
+                normalized_nonempty(self.provider_account_id.as_deref()),
+                normalized_nonempty(identity.provider_account_id.as_deref()),
+            ) {
+                if a == b {
+                    return true;
+                }
+            }
+        }
+        if let (Some(a), Some(b)) = (
+            normalized_account_identity(self.public.identity_summary.as_deref()),
+            normalized_account_identity(identity.full_identity.as_deref()),
+        ) {
+            if a.eq_ignore_ascii_case(b) {
                 return true;
             }
         }
@@ -285,9 +311,11 @@ impl StoredProviderAccountProfile {
             }
         }
 
-        if let (Some(a), Some(b)) = (&local_provider_id, &remote_provider_id) {
-            if a == b {
-                return true;
+        if identity::provider_account_id_uniquely_identifies_account(&self.public.provider) {
+            if let (Some(a), Some(b)) = (&local_provider_id, &remote_provider_id) {
+                if a == b {
+                    return true;
+                }
             }
         }
         if let (Some(a), Some(b)) = (&local_agy_id, &remote_agy_id) {
@@ -350,15 +378,33 @@ fn identity_matches_same_pending_account(
     if a.origin_kernel_id == b.origin_kernel_id && a.origin_profile_id == b.origin_profile_id {
         return true;
     }
-    if a.lineage_id.is_some() && a.lineage_id == b.lineage_id {
-        return true;
-    }
     if let (Some(pa), Some(pb)) = (
         normalized_nonempty(a.provider_account_id.as_deref()),
         normalized_nonempty(b.provider_account_id.as_deref()),
     ) {
-        if pa == pb {
-            return true;
+        if pa != pb {
+            return false;
+        }
+    }
+    if let (Some(fa), Some(fb)) = (
+        normalized_account_identity(a.full_identity.as_deref()),
+        normalized_account_identity(b.full_identity.as_deref()),
+    ) {
+        if !fa.eq_ignore_ascii_case(fb) {
+            return false;
+        }
+    }
+    if a.lineage_id.is_some() && a.lineage_id == b.lineage_id {
+        return true;
+    }
+    if identity::provider_account_id_uniquely_identifies_account(&a.provider) {
+        if let (Some(pa), Some(pb)) = (
+            normalized_nonempty(a.provider_account_id.as_deref()),
+            normalized_nonempty(b.provider_account_id.as_deref()),
+        ) {
+            if pa == pb {
+                return true;
+            }
         }
     }
     if let (Some(fa), Some(fb)) = (
