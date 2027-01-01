@@ -234,35 +234,8 @@ test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enfor
   run("scripts/sign-linux-setup-documents.mjs", join(x64Out, "signing"), sha256(await readFile(join(x64Out, "signing/request.json"))), pem, x64Signed)
   run("scripts/prepare-linux-setup.mjs", "assemble", "--platform", "linux-x64", "--version", version, "--public-key", pin, "--output", x64Out, "--signed", x64Signed, "--slice-image", amd64Image, "--assets", assets)
 
-  // Prepare codesigned macOS executables (including already codesigned bin/chariox-setup + receipt).
-  const macExec = join(scratch, "exec-mac"), macOut = join(scratch, "out-mac")
-  await mkdir(join(macExec, "bin"), { recursive: true })
-  const receiptFiles = []
-  for (const name of [...PLATFORMS["darwin-arm64"].bin, "chariox-setup"]) {
-    const content = name === "chariox-setup"
-      ? Buffer.from("#!/bin/sh\n# codesigned-macos-setup-marker\nexit 0\n")
-      : Buffer.from(`#!/bin/sh\n# codesigned-${name}\nexit 0\n`)
-    await writeFile(join(macExec, "bin", name), content, { mode: 0o755 })
-    receiptFiles.push({
-      path: `bin/${name}`,
-      role: name === "chariox-setup" || name === "chariox-app-wasm-worker" ? "jit-executable" : name === "chariox" ? "cli-executable" : "executable",
-      sha256: sha256(content),
-      size: content.length,
-      entitlements: name === "chariox" ? ["com.apple.security.cs.allow-jit", "com.apple.security.cs.disable-library-validation"] : name === "chariox-setup" || name === "chariox-app-wasm-worker" ? ["com.apple.security.cs.allow-jit"] : [],
-      verified: true,
-    })
-  }
-  const builder = await writeAppBuilderFixture(macExec, "darwin-arm64")
-  receiptFiles.push({ path: builder, role: "executable", sha256: sha256(await readFile(join(macExec, builder))) })
-  const macReceipt = join(scratch, "macos-signing-receipt.json")
-  await writeFile(macReceipt, JSON.stringify({
-    schema: "chariox.macos-release-signing.v1",
-    identity: "Developer ID Application: Chariox Test (ABCDE12345)",
-    teamId: "ABCDE12345",
-    notarization: { status: "Accepted", submissionId: "sub-test-1476", staple: "not-applicable" },
-    gatekeeper: { assessed: true },
-    files: receiptFiles,
-  }, null, 2))
+  const { macExec, macReceipt } = await signedMacFixture(scratch)
+  const macOut = join(scratch, "out-mac")
 
   // darwin-arm64 without --macos-signing-receipt must be refused.
   assert.throws(() => run("scripts/prepare-linux-setup.mjs", "prepare", "--platform", "darwin-arm64", "--platforms", platforms,
@@ -294,4 +267,65 @@ test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enfor
   assert.ok(verify(null, Buffer.from("chariox-setup-sha256:" + sha256(macSetupBytes)), publicKey, Buffer.from(macSetupSig, "hex")))
   const sums = await readFile(join(assets, "SHA256SUMS"), "utf8")
   assert.match(sums, new RegExp(`^[0-9a-f]{64}  chariox-setup-${version.replaceAll(".", "\\.")}-darwin-arm64$`, "m"))
+})
+
+async function signedMacFixture(scratch) {
+  // Prepare codesigned macOS executables (including already codesigned bin/chariox-setup + receipt).
+  const macExec = join(scratch, "exec-mac")
+  await mkdir(join(macExec, "bin"), { recursive: true })
+  const receiptFiles = []
+  for (const name of [...PLATFORMS["darwin-arm64"].bin, "chariox-setup"]) {
+    const content = name === "chariox-setup"
+      ? Buffer.from("#!/bin/sh\n# codesigned-macos-setup-marker\nexit 0\n")
+      : Buffer.from(`#!/bin/sh\n# codesigned-${name}\nexit 0\n`)
+    await writeFile(join(macExec, "bin", name), content, { mode: 0o755 })
+    receiptFiles.push({
+      path: `bin/${name}`,
+      role: name === "chariox-setup" || name === "chariox-app-wasm-worker" ? "jit-executable" : name === "chariox" ? "cli-executable" : "executable",
+      sha256: sha256(content),
+      size: content.length,
+      entitlements: name === "chariox" ? ["com.apple.security.cs.allow-jit", "com.apple.security.cs.disable-library-validation"] : name === "chariox-setup" || name === "chariox-app-wasm-worker" ? ["com.apple.security.cs.allow-jit"] : [],
+      verified: true,
+    })
+  }
+  const builder = await writeAppBuilderFixture(macExec, "darwin-arm64")
+  receiptFiles.push({ path: builder, role: "executable", sha256: sha256(await readFile(join(macExec, builder))) })
+  const macReceipt = join(scratch, "macos-signing-receipt.json")
+  await writeFile(macReceipt, JSON.stringify({
+    schema: "chariox.macos-release-signing.v1",
+    identity: "Developer ID Application: Chariox Test (ABCDE12345)",
+    teamId: "ABCDE12345",
+    notarization: { status: "Accepted", submissionId: "sub-test-1476", staple: "not-applicable" },
+    gatekeeper: { assessed: true },
+    files: receiptFiles,
+  }, null, 2))
+  return { macExec, macReceipt, builder }
+}
+
+test("Setup carries the codesigned App builder into the distribution and requires its receipt entry", async t => {
+  const scratch = await mkdtemp(join(tmpdir(), "prepare-builder-"))
+  t.after(() => rm(scratch, { recursive: true, force: true }))
+  const { macExec, macReceipt, builder } = await signedMacFixture(scratch)
+  const receipt = JSON.parse(await readFile(macReceipt, "utf8"))
+  const incomplete = join(scratch, "missing-builder.json")
+  await writeFile(incomplete, JSON.stringify({ ...receipt, files: receipt.files.filter(file => file.path !== builder) }))
+  const { publicKey } = generateKeyPairSync("ed25519")
+  const pin = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex")
+  const platform = "darwin-arm64", version = "0.1.0-staging.100"
+  const builtinApps = await mailFixture(scratch), gateway = await gatewayFixture(scratch)
+  const image = await sliceImageFixture(scratch, "arm64")
+  const prepare = (receiptPath, output) => execFileSync(process.execPath, [
+    "scripts/prepare-linux-setup.mjs", "prepare", "--platform", platform, "--platforms", platform,
+    "--version", version, "--public-key", pin, "--executables", macExec, "--macos-signing-receipt", receiptPath,
+    "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test",
+    "--agent-trigger-gateway", gateway,
+    "--builtin-apps-dir", builtinApps, "--slice-image", image, "--output", output,
+  ], { cwd: root, timeout: 120_000, stdio: "pipe" })
+  const output = join(scratch, "prepared")
+  prepare(macReceipt, output)
+  const bundle = join(output, `chariox-${version}-${platform}`)
+  for (const file of [builder, "share/chariox/app-builder/app-sdk-js/src/node.js"]) {
+    assert.deepEqual(await readFile(join(bundle, file)), await readFile(join(macExec, file)))
+  }
+  assert.throws(() => prepare(incomplete, join(scratch, "rejected")), /esbuild is not in the macOS signing receipt/)
 })

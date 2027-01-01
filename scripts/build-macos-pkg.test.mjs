@@ -103,8 +103,13 @@ test('the release bundle\'s darwin layout is accepted, and chariox-cli is packag
   assert.deepEqual(plan.release.ignored, ['manifest.json', 'manifest.sig']);
   for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md'])
     assert.ok(plan.payload.some(entry => entry.path === `${PACKAGE_DIR}/${name}` && entry.mode === 0o444));
-  assert.equal(plan.payload.find(entry => entry.path === `${PACKAGE_DIR}/bin.sha256`).content.split('\n').filter(line => line.includes('  /usr/local/bin/'))
-    .map(line => line.split('  ')[1]).join(), '/usr/local/bin/chariox,/usr/local/bin/chariox-app-node-worker,/usr/local/bin/chariox-app-package,/usr/local/bin/chariox-app-wasm-worker,/usr/local/bin/chariox-kernel,/usr/local/bin/chariox-relay');
+  const expected = plan.release.binaries.map(binary => `${binary.sha256}  /usr/local/bin/${binary.name}`);
+  const builderDir = 'share/chariox/app-builder';
+  const files = readdirSync(join(fixture.dir, builderDir), { recursive: true })
+    .map(name => join(builderDir, name)).filter(name => statSync(join(fixture.dir, name)).isFile());
+  for (const file of files) expected.push(`${sha256(await readFile(join(fixture.dir, file)))}  /usr/local/${file}`);
+  const inventory = plan.payload.find(entry => entry.path === `${PACKAGE_DIR}/bin.sha256`).content;
+  assert.deepEqual(inventory.trimEnd().split('\n').sort(), expected.sort());
   // An older bundle's chariox-cli still installs beside it.
   await writeFile(join(fixture.dir, 'bin/chariox-cli'), Buffer.concat([ARM64, Buffer.from('cli')]), { mode: 0o755 });
   const older = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}));
