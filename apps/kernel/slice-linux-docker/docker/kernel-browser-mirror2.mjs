@@ -206,7 +206,7 @@ async function pageWheelTargets(world) {
 }
 const MOVED = Symbol('document moved');
 // An idle viewer parks one credit this long: the answer to a quiet page is one heartbeat per wait.
-const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24, POST_SCROLL_SHOT_GRACE_MS = TILE_REFRESH_MS, UNBACKED_VIDEO_SHOT_GRACE_MS = 300;
+const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24, POST_SCROLL_SHOT_GRACE_MS = TILE_REFRESH_MS, UNBACKED_VIDEO_SHOT_GRACE_MS = 220, MAX_REGION_YIELD_MS = 500;
 // Reject a masked video still whose unmasked pixels are just a flat background margin (e.g. a cookie notice covering
 // the video's content and leaving only an empty white top strip): marking such a blank panel as a real still would
 // hold back a clean unmasked capture once the video scrolls clear.
@@ -3492,6 +3492,7 @@ export class Mirror2 {
     if (reset || !stream.maskedVideoStills) stream.maskedVideoStills = new Set();
     if (reset || !stream.deferredVideoShots) stream.deferredVideoShots = new Set();
     if (reset || !stream.failedVideoLeaseAt) stream.failedVideoLeaseAt = new Map();
+    if (reset) stream.regionYieldSince = 0;
     // Closed-root hosts whose viewer currently draws an external ink still (`b.ink`) and hosts cleared once their modal closed.
     if (reset || !stream.inkStills) stream.inkStills = new Set();
     if (reset || !stream.dormantInkStills) stream.dormantInkStills = new Set();
@@ -3700,8 +3701,18 @@ export class Mirror2 {
     // capture the crop on the immediately following credit once the page copy is already painted.
     if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     if (budget <= 0) return out;
-    // Never hold stream.chain inside a slow Page.captureScreenshot() ahead of a queued region lease resolve/validate.
-    if ((stream.regionWaiting ?? 0) > 0) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    // Never hold stream.chain inside a slow Page.captureScreenshot() ahead of a queued region lease resolve/validate,
+    // bounded by MAX_REGION_YIELD_MS so an unbacked video never starves under continuous 4 Hz checks of other live videos.
+    let regionYieldBypassed = false;
+    const shouldYieldToRegion = () => {
+      if (regionYieldBypassed) return false;
+      if (!((stream.regionWaiting ?? 0) > 0)) { stream.regionYieldSince = 0; return false; }
+      const now = Date.now();
+      if (!stream.regionYieldSince) stream.regionYieldSince = now;
+      if (now - stream.regionYieldSince >= MAX_REGION_YIELD_MS) { stream.regionYieldSince = 0; regionYieldBypassed = true; return false; }
+      return true;
+    };
+    if (shouldYieldToRegion()) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     // Give the viewer's post-scroll region resolve (SCROLL_SETTLE_MS + openSurface + RPC) a short grace window
     // on headed H.264 hosts before refreshing an ALREADY-BACKED tile via slow viewport screenshot crop, so live
     // video startup is never queued behind a still upgrade while unbacked tiles still get their first still at once.
@@ -3807,7 +3818,7 @@ export class Mirror2 {
     };
     const scrollBefore = boxes.find(b => Array.isArray(b.scroll) && b.scroll.length === 2)?.scroll ?? await readScroll();
     if (stream.movedAt !== scrollMark) { stream.tilesPending = true; return out; }
-    if ((stream.regionWaiting ?? 0) > 0) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    if (shouldYieldToRegion()) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     if (this.host.h264 !== false && this.host.chromium?.display) {
       const lateStarting = boxes.filter(b => this.hasStartingRegion(stream, b.id));
       if (lateStarting.length) {

@@ -132,6 +132,12 @@ export function hasOverlayOver(video: Element): boolean {
     if ((shadow || fixedOrSticky(at)) && (isMedia || hasBgImage || alpha > 0.01 || Boolean(style.backdropFilter && style.backdropFilter !== 'none') || (shadow && hasPaintedText(at, style, opacity)))) return true
     return false
   }
+  const NON_PAINT_TAGS = new Set(['style', 'script', 'template', 'link', 'meta', 'title', 'desc', 'defs', 'metadata'])
+  const points: ReadonlyArray<readonly [number, number]> = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95], [0.5, 0.05], [0.5, 0.95], [0.05, 0.5], [0.95, 0.5]]
+  const overlapsVideo = (el: Element): boolean => {
+    const r = el.getBoundingClientRect()
+    return r.width > 0 && r.height > 0 && r.left < right && r.right > left && r.top < bottom && r.bottom > top
+  }
   const checked = new Set<Element>()
   const covers = (at: Element): boolean => {
     if (checked.has(at)) return false
@@ -142,22 +148,41 @@ export function hasOverlayOver(video: Element): boolean {
     // A shadow host can be just a transparent click target. Match the kernel's
     // bounded inspection of the painted controls over the visible video.
     let count = 0
-    const roots = [at.shadowRoot]
-    for (const root of roots) {
-      const host = root.host ?? at
+    const seenRoots = new Set<ShadowRoot>()
+    const roots: ShadowRoot[] = [at.shadowRoot]
+    for (const shadow of roots) {
+      if (seenRoots.has(shadow)) continue
+      seenRoots.add(shadow)
+      const host = shadow.host ?? at
       const hostOp = effectiveOpacity(host)
-      if (hostOp > 0.01 && hasDirectText(root) && hasPaintedText({ childNodes: root.childNodes } as unknown as Element, styleOf(host), hostOp)) return true
-      for (const inner of root.querySelectorAll('*')) {
-        if (++count > 64) return true
-        if (inner.shadowRoot) roots.push(inner.shadowRoot)
-        if (!coverKind(inner, true)) continue
-        const r = inner.getBoundingClientRect()
-        if (r.width > 0 && r.height > 0 && r.left < right && r.right > left && r.top < bottom && r.bottom > top) return true
+      if (hostOp > 0.01 && hasDirectText(shadow) && hasPaintedText({ childNodes: shadow.childNodes } as unknown as Element, styleOf(host), hostOp)) return true
+      if (typeof shadow.elementsFromPoint === 'function') {
+        for (const [fx, fy] of points) {
+          for (const hit of shadow.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy)) {
+            if (!hit || hit === host || hit.contains(video) || video.contains(hit)) continue
+            if (hit.shadowRoot && !seenRoots.has(hit.shadowRoot)) roots.push(hit.shadowRoot)
+            if (coverKind(hit, true) && overlapsVideo(hit)) return true
+          }
+        }
+      }
+      if (count >= 512) continue
+      const walkChildren = Boolean(shadow.children?.length)
+      const stack: Element[] = walkChildren ? [...shadow.children] : [...shadow.querySelectorAll('*')]
+      while (stack.length && count < 512) {
+        const inner = stack.pop()!
+        if (!inner || inner.nodeType !== 1) continue
+        const tag = inner.localName
+        if (NON_PAINT_TAGS.has(tag)) continue
+        count++
+        if (inner.shadowRoot && !seenRoots.has(inner.shadowRoot)) roots.push(inner.shadowRoot)
+        if (coverKind(inner, true) && overlapsVideo(inner)) return true
+        if (walkChildren && tag !== 'svg' && inner.children?.length) {
+          for (let i = inner.children.length - 1; i >= 0; i--) stack.push(inner.children[i]!)
+        }
       }
     }
     return false
   }
-  const points: ReadonlyArray<readonly [number, number]> = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95], [0.5, 0.05], [0.5, 0.95], [0.05, 0.5], [0.95, 0.5]]
   for (const [fx, fy] of points) {
     const hits = root.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy), idx = hits.indexOf(video)
     if (idx < 0) continue

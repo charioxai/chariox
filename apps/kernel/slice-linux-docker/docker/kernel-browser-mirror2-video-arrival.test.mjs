@@ -911,6 +911,44 @@ test('a transparent shadow player keeps the still and only its painted controls 
     assert.deepEqual(Array.from(textMask[0]), [0, 316, 640, 44]);
     panel._style.color = 'rgba(255, 255, 255, 0)';
     assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'transparent text color does not mask');
+
+    // Large player shadow tree (~150 elements including <style>, <slot>, <svg>/<path> icons and a painted bottom bar):
+    // must NOT return null (which would block the video still); must mask only the painted control bar at the bottom.
+    const bar = makeNode('div', null, { x: 100, y: 440, width: 640, height: 40 });
+    bar._style.backgroundColor = 'rgb(20, 20, 20)';
+    bar.getRootNode = () => host.shadowRoot;
+    const largeNodes = [makeNode('style', null, { x: 0, y: 0, width: 0, height: 0 }), makeNode('slot', null, { ...rect })];
+    for (let i = 0; i < 148; i++) {
+      const btn = makeNode(i % 2 === 0 ? 'button' : 'span', null, { x: 104 + (i % 16) * 36, y: 446, width: 28, height: 28 });
+      btn.getRootNode = () => host.shadowRoot;
+      largeNodes.push(btn);
+    }
+    largeNodes.push(bar);
+    host.shadowRoot = { mode: 'open', host, querySelectorAll: () => largeNodes };
+    const largeMask = obs.videoLayers(id)?.mask;
+    assert.ok(Array.isArray(largeMask) && largeMask.length >= 1, '150-element shadow control bar must mask only the bar, never return null');
+    assert.deepEqual(Array.from(largeMask[0]), [0, 316, 640, 44]);
+
+    // Huge (>600 elements) transparent shadow tree with NO painted cover over the film must still allow the still (not null).
+    const hugeTransparent = [];
+    for (let i = 0; i < 600; i++) {
+      const n = makeNode('span', null, { x: 100, y: 120, width: 10, height: 10 });
+      n.getRootNode = () => host.shadowRoot;
+      hugeTransparent.push(n);
+    }
+    host.shadowRoot = { mode: 'open', host, querySelectorAll: () => hugeTransparent, elementsFromPoint: () => [] };
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'huge transparent shadow tree must not block video still');
+
+    // Huge (>600 elements) shadow tree containing a full-film opaque cover MUST still block baking the cover in (null).
+    const opaqueCoverEl = makeNode('div', null, { ...rect });
+    opaqueCoverEl._style.backgroundColor = 'rgb(255, 255, 255)';
+    opaqueCoverEl.getRootNode = () => host.shadowRoot;
+    host.shadowRoot = {
+      mode: 'open', host,
+      querySelectorAll: () => [...hugeTransparent, opaqueCoverEl],
+      elementsFromPoint: () => [opaqueCoverEl],
+    };
+    assert.equal(obs.videoLayers(id), null, 'opaque cover inside huge shadow tree must still block fallback still');
   } finally {
     obs.dispose();
   }
@@ -1343,12 +1381,24 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(screenshotCalls, 2, 'must not call screenshot() while pre-attach live lease is starting');
   assert.equal(stream.deferredVideoShots?.has('n2'), true, 'tracks pre-attach deferred video for backup/fallback');
 
-  // When a lease fails before presenting (failedVideoLeaseAt >= movedAt), the 300ms head-start is bypassed immediately.
+  // When a lease fails before presenting (failedVideoLeaseAt >= movedAt), the head-start is bypassed immediately.
   liveLease.clear();
   stream.movedAt = Date.now() - 160;
   stream.failedVideoLeaseAt = new Map([['n2', Date.now()]]);
   stream.tilesAt = 0;
   const outAfterFail = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.equal(outAfterFail.length, 1, 'failed live lease bypasses 300ms head-start for immediate fallback still');
+  assert.equal(outAfterFail.length, 1, 'failed live lease bypasses post-scroll head-start for immediate fallback still');
   assert.equal(screenshotCalls, 3);
+
+  // 8. Bounded regionWaiting yield: continuous regionWaiting > 0 (e.g. other live videos validating at 4 Hz)
+  //    must not starve an unbacked video's still forever; after MAX_REGION_YIELD_MS (500 ms), tiles() proceeds.
+  stream.realStills.delete('n2');
+  stream.tileHashes.clear();
+  stream.movedAt = Date.now() - 500;
+  stream.regionWaiting = 1;
+  stream.regionYieldSince = Date.now() - 600;
+  stream.tilesAt = 0;
+  const outBounded = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outBounded.length, 1, 'unbacked video must not starve indefinitely under continuous regionWaiting > 0');
+  assert.equal(screenshotCalls, 4);
 });

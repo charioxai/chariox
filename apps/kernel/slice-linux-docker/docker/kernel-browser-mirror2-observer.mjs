@@ -4187,6 +4187,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!layers.length) {
         const covers = new Set();
         for (const list of opaquePerPoint) for (const at of list) covers.add(at);
+        const NON_PAINT_TAGS = new Set(['style', 'script', 'template', 'link', 'meta', 'title', 'desc', 'defs', 'metadata']);
+        const samplePts = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95], [0.5, 0.05], [0.5, 0.95], [0.05, 0.5], [0.95, 0.5]];
+        const overlapsVideo = at => {
+          const [x, y, w, h] = box(at);
+          return w > 0 && h > 0 && x < right && x + w > left && y < bottom && y + h > top;
+        };
         // Hit testing returns the host for custom player controls. A transparent
         // host can span the whole movie while only a small panel paints over it.
         for (const at of new Set(over.flat())) {
@@ -4194,17 +4200,42 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (closedHosts.has(at) || ((at.shadowRoot || fixedOrSticky(at)) && visibleCover(at, Boolean(at.shadowRoot)))) covers.add(at);
           if (!at.shadowRoot) continue;
           let count = 0;
+          const seenRoots = new Set();
           const roots = [at.shadowRoot];
           for (const root of roots) {
+            if (seenRoots.has(root)) continue;
+            seenRoots.add(root);
             const host = root.host ?? at;
             const hostOp = effectiveOpacity(host);
             if (hostOp > 0.01 && hasPaintedText(root, styleAt(host), hostOp)) covers.add(host);
-            for (const inner of root.querySelectorAll('*')) {
-              if (++count > 64) return null;
-              if (inner.shadowRoot) roots.push(inner.shadowRoot);
-              if (!visibleCover(inner, true)) continue;
-              const [x, y, w, h] = box(inner);
-              if (w > 0 && h > 0 && x < right && x + w > left && y < bottom && y + h > top) covers.add(inner);
+            // Sample points directly inside the shadow root so an opaque/painted cover over the video
+            // is caught in O(1) even inside a very large (>512 element) shadow tree.
+            if (typeof root.elementsFromPoint === 'function') {
+              for (const [fx, fy] of samplePts) {
+                for (const hit of root.elementsFromPoint(left + (right - left) * fx, top + (bottom - top) * fy)) {
+                  if (!hit || hit === host || hit.contains(node) || node.contains(hit)) continue;
+                  if (hit.shadowRoot && !seenRoots.has(hit.shadowRoot)) roots.push(hit.shadowRoot);
+                  if (visibleCover(hit, true) && overlapsVideo(hit)) covers.add(hit);
+                }
+              }
+            }
+            if (count >= 512) continue;
+            const stack = root.children?.length ? [...root.children] : [...root.querySelectorAll('*')];
+            const walkChildren = Boolean(root.children?.length);
+            while (stack.length && count < 512) {
+              const inner = stack.pop();
+              if (!inner || inner.nodeType !== 1) continue;
+              const tag = inner.localName;
+              if (NON_PAINT_TAGS.has(tag)) continue;
+              count++;
+              if (inner.shadowRoot && !seenRoots.has(inner.shadowRoot)) roots.push(inner.shadowRoot);
+              if (visibleCover(inner, true) && overlapsVideo(inner)) {
+                covers.add(inner);
+                if (tag === 'svg') continue;
+              }
+              if (walkChildren && tag !== 'svg' && inner.children?.length) {
+                for (let i = inner.children.length - 1; i >= 0; i--) stack.push(inner.children[i]);
+              }
             }
           }
         }

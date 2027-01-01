@@ -304,6 +304,46 @@ test('layered video retiring while partially covered by a fixed cookie notice sk
   assert.equal(video.style.getPropertyValue('background-image'), '', 'transparent shadow control with painted text prevents a hold')
   panel.childNodes = []
 
+  // Large (>64, ~150 elements) transparent shadow tree with no painted cover over the film must still keep the hold.
+  video.style.removeProperty('background-image')
+  const largeTransparent: any[] = [makeEl('style', null, rect(0, 0, 0, 0)), makeEl('slot', null, rect(40, 200, 500, 500))]
+  for (let i = 0; i < 150; i++) {
+    const n = makeEl('span', null, rect(44 + (i % 10) * 20, 660, 16, 16))
+    largeTransparent.push(n)
+  }
+  controller.shadowRoot = { host: controller, querySelectorAll: () => largeTransparent, elementsFromPoint: () => [] }
+  for (const n of largeTransparent) n.getRootNode = () => controller.shadowRoot
+  const largeOk = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  largeOk.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  largeOk.close()
+  assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, '150-element transparent shadow tree keeps retirement hold')
+
+  // Painted bottom control bar inside a 150-element shadow tree must prevent a contaminated retirement hold.
+  video.style.removeProperty('background-image')
+  const bottomBar = makeEl('div', null, rect(40, 660, 500, 40), { backgroundColor: 'rgb(20, 20, 20)' })
+  bottomBar.getRootNode = () => controller.shadowRoot
+  controller.shadowRoot = { host: controller, querySelectorAll: () => [...largeTransparent, bottomBar], elementsFromPoint: () => [] }
+  const barCovered = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  barCovered.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  barCovered.close()
+  assert.equal(video.style.getPropertyValue('background-image'), '', 'painted bottom bar inside 150-element shadow tree prevents retirement hold')
+
+  // Huge (>600 elements) shadow tree with a real opaque cover must still prevent a contaminated retirement hold.
+  video.style.removeProperty('background-image')
+  const hugeTransparent: any[] = []
+  for (let i = 0; i < 600; i++) {
+    const n = makeEl('span', null, rect(40, 200, 10, 10))
+    hugeTransparent.push(n)
+  }
+  const hugeOpaque = makeEl('div', null, rect(40, 200, 500, 500), { backgroundColor: 'rgb(255, 255, 255)' })
+  controller.shadowRoot = { host: controller, querySelectorAll: () => [...hugeTransparent, hugeOpaque], elementsFromPoint: () => [hugeOpaque] }
+  for (const n of hugeTransparent) n.getRootNode = () => controller.shadowRoot
+  hugeOpaque.getRootNode = () => controller.shadowRoot
+  const hugeCovered = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  hugeCovered.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  hugeCovered.close()
+  assert.equal(video.style.getPropertyValue('background-image'), '', 'opaque cover inside huge shadow tree prevents retirement hold')
+
   doc.elementsFromPoint = () => [video, body, doc.documentElement]
   const surface2 = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
   surface2.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
