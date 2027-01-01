@@ -127,7 +127,7 @@ function installLandscapeHarness(t: TestContext, options: { readonly compact?: b
 
   let failFetch = Boolean(options.failFetch)
   const fetchedUrls: string[] = []
-  const decodes: { readonly src: string; readonly gate: Deferred<void> }[] = []
+  const decodes: { readonly src: string; readonly fetchPriority: string; readonly gate: Deferred<void> }[] = []
   let blobSeq = 0
   const blobUrls = new Map<string, Blob>()
 
@@ -148,13 +148,14 @@ function installLandscapeHarness(t: TestContext, options: { readonly compact?: b
 
   class ControllableImage {
     src = ""
+    fetchPriority = ""
     naturalWidth = 1440
     naturalHeight = 900
     decode() {
       fetchedUrls.push(this.src)
       if (failFetch && !this.src.startsWith("blob:")) return Promise.reject(new Error("offline"))
       const gate = deferred<void>()
-      decodes.push({ src: this.src, gate })
+      decodes.push({ src: this.src, fetchPriority: this.fetchPriority, gate })
       return gate.promise
     }
   }
@@ -1578,4 +1579,133 @@ test("Row 3061 (D27): desktop top bar keeps usage signs right of Desks, defers f
     3,
     "provider slot count stays 3 after session becomes ready",
   )
+})
+
+test("Row 3061 (D28): uncached wallpaper waits until after first reveal with low priority so it never contends with boot bundles, while browser-cached wallpaper paints before reveal", async t => {
+  // 1. Empty browser cache: preloadLandscape({ cacheOnly: true }) and pre-reveal startTerminalOs
+  //    must issue ZERO network wallpaper requests before data-terminal-boot="ready".
+  setupAppContainer(t)
+  const harness = installLandscapeHarness(t, { compact: false })
+  const view = document.defaultView!
+  preloadLandscape(view, "catppuccin-mocha", false, { cacheOnly: true })
+  await flush(15)
+  assert.equal(harness.decodes.length, 0, "cacheOnly preload on empty cache must NOT start network decode")
+  assert.equal(harness.fetchedUrls.length, 0, "cacheOnly preload on empty cache must NOT fetch over network")
+  const emptyStorage = memoryStorage()
+  const principalGate = deferred<string>()
+  const data = createDataStore({ principal: "person-d28-empty", persistence: null })
+  const nav = makeNav("k-d28-empty" as KernelId, data)
+  const look: TerminalOsOptions["look"] = {
+    current: () => builtInLook("catppuccin-mocha"),
+    subscribe: () => () => {},
+    changeLayout: () => {},
+    reset: () => {},
+    document: () => new Promise(() => {}),
+    known: true,
+    settled: () => Promise.resolve(),
+  }
+  const dispose = startTerminalOs(document, {
+    identity: { principal: () => principalGate.promise, lastPrincipal: () => "person-d28-empty", userId: () => "person-d28-empty" },
+    storage: emptyStorage as unknown as ClientStorage,
+    navigator: nav.navigator,
+    data,
+    look,
+    ...outOfReach,
+  })
+  t.after(async () => { principalGate.resolve("person-d28-empty"); await act(async () => dispose()); await nav.navigator.close() })
+
+  await flush(30)
+  assert.notEqual(document.documentElement.dataset.terminalBoot, "ready", "shell still waiting for boot reveal")
+  assert.equal(harness.decodes.length, 0, "uncached wallpaper must NOT start network decode before reveal")
+  assert.equal(harness.fetchedUrls.length, 0, "uncached wallpaper must NOT issue any network request before reveal")
+
+  await act(async () => { principalGate.resolve("person-d28-empty") })
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "shell revealed")
+  await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop/.test(d.src)), "network wallpaper decode starts after reveal")
+  const networkDecode = harness.decodes.find(d => /catppuccin-mocha-desktop/.test(d.src))!
+  assert.equal(networkDecode.fetchPriority, "low", "post-reveal network wallpaper uses low fetchPriority")
+  await act(async () => { harness.resolveAllDecodes() })
+  const root = document.querySelector<HTMLElement>(".terminal-os")!
+  await until(() => /catppuccin-mocha-desktop/.test(root.style.getPropertyValue("--landscape")), "wallpaper committed after reveal")
+
+  await act(async () => dispose())
+  await nav.navigator.close()
+
+  // 2. Warm browser Cache Storage: wallpaper decodes locally (0 network URLs) and paints before reveal.
+  setupAppContainer(t)
+  const cachedHarness = installLandscapeHarness(t, { compact: false })
+  const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+  Object.defineProperty(view, "caches", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: async (name: string) => ({
+        match: async (path: string) => name === "chariox-landscapes-v1" && /catppuccin-mocha-desktop/.test(path)
+          ? { ok: true, blob: async () => new Blob([webpBytes], { type: "image/webp" }) }
+          : undefined,
+        put: async () => {},
+      }),
+    },
+  })
+  const cachedGate = deferred<string>()
+  const cachedData = createDataStore({ principal: "person-d28-cached", persistence: null })
+  const cachedNav = makeNav("k-d28-cached" as KernelId, cachedData)
+  const disposeCached = startTerminalOs(document, {
+    identity: { principal: () => cachedGate.promise, lastPrincipal: () => "person-d28-cached", userId: () => "person-d28-cached" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: cachedNav.navigator,
+    data: cachedData,
+    look,
+    ...outOfReach,
+  })
+  t.after(async () => { cachedGate.resolve("person-d28-cached"); await act(async () => disposeCached()); await cachedNav.navigator.close() })
+
+  await until(() => cachedHarness.decodes.some(d => d.src.startsWith("blob:")), "cached wallpaper decodes locally before reveal")
+  assert.ok(cachedHarness.fetchedUrls.every(u => u.startsWith("blob:")), "warm Cache Storage must never fetch wallpaper over network before reveal")
+  await act(async () => { cachedHarness.resolveAllDecodes() })
+  const cachedRoot = document.querySelector<HTMLElement>(".terminal-os")!
+  await until(() => cachedRoot.style.getPropertyValue("--landscape").includes("blob:test-landscape-"), "cached wallpaper painted before reveal")
+  assert.notEqual(document.documentElement.dataset.terminalBoot, "ready", "cached wallpaper painted while shell is still pre-reveal")
+  await act(async () => { cachedGate.resolve("person-d28-cached") })
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "cached shell revealed")
+  await act(async () => disposeCached())
+  await cachedNav.navigator.close()
+
+  // 3. Warm browser Cache Storage + cacheOnly preloadLandscape before mount: decoded synchronously on Frame 0 with 0 network URLs.
+  setupAppContainer(t)
+  const preloadedHarness = installLandscapeHarness(t, { compact: false })
+  Object.defineProperty(view, "caches", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: async (name: string) => ({
+        match: async (path: string) => name === "chariox-landscapes-v1" && /catppuccin-mocha-desktop/.test(path)
+          ? { ok: true, blob: async () => new Blob([webpBytes], { type: "image/webp" }) }
+          : undefined,
+        put: async () => {},
+      }),
+    },
+  })
+  preloadLandscape(view, "catppuccin-mocha", false, { cacheOnly: true })
+  await until(() => preloadedHarness.decodes.some(d => d.src.startsWith("blob:")), "cacheOnly preload decoded from Cache Storage")
+  await act(async () => { preloadedHarness.resolveAllDecodes() })
+  await flush(15)
+  assert.ok(preloadedHarness.fetchedUrls.every(u => u.startsWith("blob:")), "cacheOnly preload never touched network")
+  const syncGate = deferred<string>()
+  const syncData = createDataStore({ principal: "person-d28-sync", persistence: null })
+  const syncNav = makeNav("k-d28-sync" as KernelId, syncData)
+  const disposeSync = startTerminalOs(document, {
+    identity: { principal: () => syncGate.promise, lastPrincipal: () => "person-d28-sync", userId: () => "person-d28-sync" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: syncNav.navigator,
+    data: syncData,
+    look,
+    ...outOfReach,
+  })
+  t.after(async () => { syncGate.resolve("person-d28-sync"); await act(async () => disposeSync()); await syncNav.navigator.close() })
+  const syncRoot = document.querySelector<HTMLElement>(".terminal-os")!
+  assert.match(syncRoot.style.getPropertyValue("--landscape"), /^url\("blob:test-landscape-/, "cacheOnly preloaded wallpaper painted synchronously before reveal")
+  assert.equal(preloadedHarness.decodes.length, 1, "decoded once from Cache Storage")
+  await act(async () => { syncGate.resolve("person-d28-sync") })
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "sync shell revealed")
 })

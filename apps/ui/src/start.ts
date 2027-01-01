@@ -55,12 +55,12 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
       } catch { /* ignore unavailable storage */ }
     }
     const hasValidOwnedLook = storedLook !== undefined && storedOwner !== null
-    // Warm the predicted full background image at t=0 only when a valid stored look is present (with an owner)
-    // or when falling back to built-in "original" on a clean browser, so decode adds ~0 ms to reveal.
+    // Warm the predicted full background image at t=0 only from browser Cache Storage (never over the network)
+    // so a cached wallpaper adds ~0 ms to reveal without contending with boot JS bundles on slow lines.
     const preloadTheme = hasValidOwnedLook
       ? (!storedLook.background ? storedLook.theme : null)
       : null
-    if (preloadTheme) preloadLandscape(view, preloadTheme, narrow)
+    if (preloadTheme) preloadLandscape(view, preloadTheme, narrow, { cacheOnly: true })
 
     // Exchange the short-lived ticket in parallel with loading the shell bundles. A failed
     // exchange still aborts before mount and never opens the pairing page or tries a hosted session.
@@ -77,7 +77,7 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
               const look = mod?.lookFromSyncedReply(reply, conn.localKernelId, lookKit) ?? null
               if (!look) return
               resolvedEarlyLook = look
-              if (!look.background) preloadLandscape(view, look.theme, narrow)
+              if (!look.background) preloadLandscape(view, look.theme, narrow, { cacheOnly: true })
             }, () => {})
           }
           // Asked as soon as the session answers: the page shows nothing stored before it knows whose it is.
