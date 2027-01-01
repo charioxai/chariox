@@ -1070,13 +1070,14 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // Other pages share this recipient's saved draft. A focused copy stays on screen,
   // but a Send or a delayed phone write must not bring a cleared draft back.
   const storedText = (key: string) => readPromptDraft(storage, principal, key).text
+  const clearedExternally = (key: string, before: string) => before.length > 0 && storedText(key).length === 0
   const pendingPersist = useRef<{ key: string; draft: PromptDraft; before: string; timer: ReturnType<typeof setTimeout> | null } | null>(null)
   const flushPersist = () => {
     const pending = pendingPersist.current
     if (!pending) return
     pendingPersist.current = null
     if (pending.timer !== null) clearTimeout(pending.timer)
-    if (storedText(pending.key) === pending.before) persist(pending.key, pending.draft)
+    if (!clearedExternally(pending.key, pending.before)) persist(pending.key, pending.draft)
   }
   const flushPersistRef = useRef(flushPersist)
   flushPersistRef.current = flushPersist
@@ -1111,8 +1112,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const changed = (event: StorageEvent) => {
       if (event.key !== name) return
       const pending = pendingPersist.current
-      // End the old burst so the next keystroke can save against the new value.
-      if (pending?.key === id && storedText(id) !== pending.before) cancelPendingPersist(id)
+      // End the old burst only when another page cleared the draft so a sent draft is never resurrected;
+      // a non-empty edit from another page does not discard this phone's newer local edit.
+      if (pending?.key === id && clearedExternally(id, pending.before)) cancelPendingPersist(id)
       if (!drafts.current.has(id)) redraw(value => value + 1)
     }
     view?.addEventListener("storage", changed)
@@ -1188,8 +1190,22 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useEffect(() => {
     return subscribeHydratedPromptDrafts((hydratedPrincipal, draftIds) => {
       if (hydratedPrincipal !== principal) return
-      // Hydration has already written storage. It is not a local edit.
-      if (draftIds.some(key => !drafts.current.has(key))) redraw(value => value + 1)
+      let changed = false
+      for (const draftId of draftIds) {
+        const existing = drafts.current.get(draftId)
+        if (existing && (existing.text.length > 0 || existing.attachments.length > 0)) continue
+        const hydrated = readPromptDraft(storage, principal, draftId)
+        if (!hydrated.text && hydrated.attachments.length === 0) continue
+        // Hydration has already written storage; keep it unowned unless focus is currently holding an empty draft.
+        if (heldDraft.current?.id === draftId && existing === heldDraft.current.draft) {
+          drafts.current.set(draftId, hydrated)
+          heldDraft.current = { id: draftId, draft: hydrated }
+        } else {
+          drafts.current.delete(draftId)
+        }
+        changed = true
+      }
+      if (changed) redraw(value => value + 1)
     })
   }, [storage, principal])
   const recoverDraft = (key: string) => {
