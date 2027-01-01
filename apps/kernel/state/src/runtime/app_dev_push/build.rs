@@ -531,6 +531,84 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn private_view_build_packs_the_edited_source_for_desktop() {
+        let dir = crate::test_support::TestWorktree::new("private-view");
+        let root = dir.path();
+        let bundle = root.join("bundle");
+        for folder in ["runtime", "ui", "schemas"] {
+            fs::create_dir_all(bundle.join(folder)).unwrap();
+        }
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../../packages/app-sdk-js/template/app.json"
+        ))
+        .unwrap();
+        let id = format!("{}{}", super::super::PRIVATE_APP_PREFIX, "a".repeat(64));
+        manifest["appId"] = json!(id);
+        fs::write(
+            root.join("app.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            bundle.join("runtime/index.mjs"),
+            "export const handlers = {};",
+        )
+        .unwrap();
+        fs::write(bundle.join("schemas/tools.json"), br#"{"tools":[]}"#).unwrap();
+        fs::write(bundle.join("ui/icon.svg"), "<svg/>").unwrap();
+        let script = "document.getElementById('app').textContent = 'Café </script>';\n";
+        let style = "#app { color: green }";
+        fs::write(bundle.join("ui/view.js"), script).unwrap();
+        fs::write(bundle.join("ui/view.css"), style).unwrap();
+        let compile = || {
+            build(
+                root,
+                &root.join("scratch"),
+                &AtomicBool::new(false),
+                Some(super::super::PrivateBuild {
+                    app_id: id.clone(),
+                    consent: crate::durable_state::app_installation_operations::OwnerTurnConsent {
+                        agent_id: "agent".into(),
+                        agent_name: "Assistant".into(),
+                        session_id: "room".into(),
+                        turn_id: "turn".into(),
+                    },
+                }),
+            )
+        };
+        let built = compile().unwrap_or_else(|error| panic!("{}", error.message));
+        let mut archive = tar::Archive::new(built.bytes.as_slice());
+        let mut files = BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().into_owned();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            files.insert(path, bytes);
+        }
+        // The Desktop host reads only the signed entry. The editable sources stay in the project.
+        let entry = files
+            .get(Path::new("ui/index.html"))
+            .expect("missing packed App view");
+        let payload = std::str::from_utf8(entry).unwrap()
+            .strip_prefix(r#"<!doctype html><meta charset="utf-8"><script type="application/octet-stream" id="chariox-app-view">"#)
+            .unwrap().strip_suffix("</script>").unwrap();
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let source = STANDARD.decode(payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&source).unwrap(),
+            json!({
+                "rootId": "app", "schema": "chariox.app-view-source.v1", "script": script, "style": style,
+            })
+        );
+        assert!(!files.contains_key(Path::new("ui/view.js")));
+        assert!(!files.contains_key(Path::new("ui/view.css")));
+        assert!(!bundle.join("ui/index.html").exists());
+        fs::write(bundle.join("ui/index.html"), "<title>Todo</title>").unwrap();
+        assert!(compile().err().unwrap().message.contains("view.js"));
+    }
+
+    #[test]
     fn dev_push_build_accepts_prebundled_node_v2_bundle_and_refuses_quickjs_wasm() {
         let dir = crate::test_support::TestWorktree::new("app-dev-push-node-v2");
         let scratch = dir.path().join("scratch");
