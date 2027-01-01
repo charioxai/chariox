@@ -1180,11 +1180,40 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     assert_eq!(retry.payload["directory"], first.payload["directory"]);
     assert_eq!(std::fs::read_to_string(entry).unwrap(), "// in progress");
     assert!(!state.app_dev_push_available(&agent).unwrap());
+
+    // A personal build reaches the normal compiler without enabling arbitrary
+    // directory pushes in this Room, even when the build fails.
+    assert!(tools.iter().any(|tool| tool.name == "app_build"));
+    let build = |input| state.dispatch_authenticated_runtime_tool_call(auth, "app_build", input);
+    let request = serde_json::json!({"request":wish});
+    for input in [
+        serde_json::json!({"request":"An earlier request"}),
+        serde_json::json!({"request":wish,"directory":workspace}),
+        serde_json::json!({"request":wish,"app_id":"com.example.other"}),
+    ] {
+        assert!(!matches!(build(input).await, Ok(result) if result.ok));
+    }
+    let file = source.join("app.json");
+    let original = std::fs::read(&file).unwrap();
+    let mut broken: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    broken["runtime"]["entry"] = serde_json::json!("outside.mjs");
+    std::fs::write(&file, serde_json::to_vec(&broken).unwrap()).unwrap();
+    let failed = build(request.clone()).await.unwrap();
+    assert!(!failed.ok);
+    let failure = &failed.payload["AppDevPushFailed"];
+    assert_eq!(failure["code"], "build_failed");
+    assert!(failure["message"]
+        .as_str()
+        .unwrap()
+        .contains("runtime.entry"));
+    assert!(!state.app_dev_push_available(&agent).unwrap());
+    std::fs::write(&file, original).unwrap();
     app.lock()
         .await
         .prompt_owner_complete_active_prompt_only(room.id(), agent.id())
         .unwrap();
     assert!(!matches!(create().await, Ok(result) if result.ok));
+    assert!(!matches!(build(request).await, Ok(result) if result.ok));
 }
 
 // MP-08 / MP-10 / MP-11: the dev tool is a Room capability, not an App binding.
