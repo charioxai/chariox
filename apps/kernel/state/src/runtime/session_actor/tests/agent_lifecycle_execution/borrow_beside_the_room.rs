@@ -72,6 +72,26 @@ async fn home(label: &str, cloud: Cloud) -> Home {
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
             .create_session(worktree.session_request())
             .expect("session should be created");
+        let provider = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "slow-structured",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .expect("the local agent has a provider");
+        app.update_provider_run_projection(provider);
+        let snapshot = crate::app::KernelSessionReadService::new(&app)
+            .session_snapshot(session.id())
+            .expect("the local agent is visible");
+        app.session_state_projection_store()
+            .update(snapshot.clone());
+        app.agent_runtime_projection_store()
+            .update_session(&snapshot);
         (
             session.id().to_string(),
             agent.id().to_owned(),
