@@ -939,6 +939,7 @@ impl KernelRuntimeState {
                             &args.attachments,
                             args.urgent,
                             args.reply_requested,
+                            args.notify,
                             args.idempotency_key.clone(),
                         )
                         .await?;
@@ -959,6 +960,7 @@ impl KernelRuntimeState {
                         &args.attachments,
                         args.urgent,
                         args.reply_requested,
+                        args.notify,
                         args.idempotency_key.clone(),
                     )
                     .await?;
@@ -1039,6 +1041,7 @@ impl KernelRuntimeState {
                     &args.attachments,
                     args.urgent,
                     args.reply_requested,
+                    args.notify,
                     Some(batch_request_id.clone()),
                 )
                 .await
@@ -1130,6 +1133,7 @@ impl KernelRuntimeState {
                     &args.attachments,
                     args.urgent,
                     args.reply_requested,
+                    args.notify,
                     per_target_key,
                 )
                 .await
@@ -1184,6 +1188,7 @@ impl KernelRuntimeState {
                     &args.attachments,
                     args.urgent,
                     args.reply_requested,
+                    args.notify,
                     per_target_key,
                 )
                 .await
@@ -1273,6 +1278,7 @@ impl KernelRuntimeState {
         attachments: &[crate::session::PromptAttachment],
         urgent: bool,
         reply_requested: bool,
+        notify: Option<ledger::finish_notice::Notify>,
         idempotency_key: Option<String>,
     ) -> Result<serde_json::Value, DaemonError> {
         let target_room = target.session_id();
@@ -1366,6 +1372,9 @@ impl KernelRuntimeState {
                 "cross_room_child": session.id() != target_room && target.parent_agent_id() == Some(sender.id()),
                 "no_reply":!reply_requested,"attachments":attachments}),
         );
+        if let Some(notify) = notify {
+            event.payload["notify"] = serde_json::json!(notify);
+        }
         if self.sends_for_a_guest(session, sender) {
             event.payload["for_a_guest"] = true.into();
         }
@@ -1577,6 +1586,7 @@ impl KernelRuntimeState {
         attachments: &[crate::session::PromptAttachment],
         urgent: bool,
         reply_requested: bool,
+        notify: Option<ledger::finish_notice::Notify>,
         idempotency_key: Option<String>,
     ) -> Result<serde_json::Value, DaemonError> {
         let Some(room) = room else {
@@ -1600,6 +1610,7 @@ impl KernelRuntimeState {
                     message: message.to_owned(),
                     urgent,
                     reply_requested,
+                    notify,
                 },
                 request_id.clone(),
             )

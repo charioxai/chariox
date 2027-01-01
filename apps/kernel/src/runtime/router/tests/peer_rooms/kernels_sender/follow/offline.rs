@@ -824,6 +824,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             message: "allow".into(),
             urgent: false,
             reply_requested: true,
+            notify: None,
             caller_authority: authority,
         },
         RelayPeerRequest::PeerAgentMessage {
@@ -834,6 +835,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             message: "allow".into(),
             urgent: true,
             reply_requested: false,
+            notify: None,
             caller_authority: authority,
         },
         RelayPeerRequest::PeerAppMessage {

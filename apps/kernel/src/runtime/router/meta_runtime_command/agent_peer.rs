@@ -44,6 +44,7 @@ struct ParsedAgentMessageCommand<'a> {
     room: Option<&'a str>,
     kernel: Option<&'a str>,
     reply_requested: bool,
+    notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
 }
 
 fn parse_agent_message_command(args: &[String]) -> Option<ParsedAgentMessageCommand<'_>> {
@@ -51,6 +52,7 @@ fn parse_agent_message_command(args: &[String]) -> Option<ParsedAgentMessageComm
     let mut room: Option<&str> = None;
     let mut kernel: Option<&str> = None;
     let mut reply_requested = false;
+    let mut notify = None;
     let mut to_list: Vec<String> = Vec::new();
     let mut saw_to = false;
     let mut scope: Option<SendAgentMessageScope> = None;
@@ -63,6 +65,11 @@ fn parse_agent_message_command(args: &[String]) -> Option<ParsedAgentMessageComm
             }
             "--kernel" | "--machine" if kernel.is_none() => {
                 kernel = Some(iter.next()?.as_str());
+            }
+            "--notify" if notify.is_none() => {
+                notify = Some(
+                    serde_json::from_value(serde_json::Value::String(iter.next()?.clone())).ok()?,
+                );
             }
             "--reply-requested" if !reply_requested => {
                 reply_requested = true;
@@ -112,6 +119,7 @@ fn parse_agent_message_command(args: &[String]) -> Option<ParsedAgentMessageComm
             room,
             kernel,
             reply_requested,
+            notify,
         });
     }
     if let Some(scope) = scope {
@@ -126,6 +134,7 @@ fn parse_agent_message_command(args: &[String]) -> Option<ParsedAgentMessageComm
             room,
             kernel,
             reply_requested,
+            notify,
         });
     }
     let [agent, text] = positionals.as_slice() else {
@@ -139,6 +148,7 @@ fn parse_agent_message_command(args: &[String]) -> Option<ParsedAgentMessageComm
         room,
         kernel,
         reply_requested,
+        notify,
     })
 }
 
@@ -159,9 +169,9 @@ impl CommandRouter {
             meta_command_failure_result(
                 command,
                 meta_command_error(if steer {
-                    "usage: agent steer <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] | agent steer (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested]; the text is one quoted argument"
+                    "usage: agent steer <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] | agent steer (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested] [--notify results|every_turn|inbox_only]; the text is one quoted argument"
                 } else {
-                    "usage: agent message <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] | agent message (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested]; the text is one quoted argument"
+                    "usage: agent message <agent-ref> <text> [--room <room> [--kernel <kernel>|--machine <machine>]] [--reply-requested] | agent message (--to <a,b,...> | --descendants | --all-room) <text> [--room <room>] [--reply-requested] [--notify results|every_turn|inbox_only]; the text is one quoted argument"
                 }),
             )
         };
@@ -207,6 +217,7 @@ impl CommandRouter {
             origin_prompt_id: prompt.id().to_owned(),
             urgent: steer,
             reply_requested: parsed.reply_requested,
+            notify: parsed.notify,
             attachments: Vec::new(),
             idempotency_key,
         });
@@ -303,5 +314,25 @@ impl CommandRouter {
             }
             Err(error) => meta_command_failure_result(command, error),
         }
+    }
+}
+
+#[test]
+fn task_notice_choice_for_one_or_many_recipients() {
+    use crate::durable_state::agent_lifecycle::finish_notice::Notify;
+    for target in ["Rowan", "--to Rowan,Oak", "--descendants", "--all-room"] {
+        let parse = |option: &str| {
+            let args = format!("{target} Plan {option}")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            parse_agent_message_command(&args).map(|p| p.notify)
+        };
+        assert_eq!(parse(""), Some(None));
+        assert_eq!(parse("--notify results"), Some(Some(Notify::Results)));
+        assert_eq!(parse("--notify every_turn"), Some(Some(Notify::EveryTurn)));
+        assert_eq!(parse("--notify inbox_only"), Some(Some(Notify::InboxOnly)));
+        assert_eq!(parse("--notify unknown"), None);
+        assert_eq!(parse("--notify results --notify inbox_only"), None);
     }
 }

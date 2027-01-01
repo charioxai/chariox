@@ -40,6 +40,8 @@ pub struct SendAgentMessageArgs {
     pub urgent: bool,
     #[serde(default)]
     pub reply_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     #[serde(default)]
     pub attachments: Vec<crate::session::PromptAttachment>,
     #[serde(default)]
@@ -176,6 +178,7 @@ pub fn agent_messaging_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                         }
                     },
                     "urgent": { "type": "boolean", "default": false, "description": "Steer the receiver's running turn, or start one if idle. False queues for the next turn." },
+                    "notify": { "type": "string", "enum": ["results", "every_turn", "inbox_only"], "default": "results", "description": "Results, Every turn or Inbox only for the task you assign. Questions, failures and stalled tasks always wake you." },
                     "reply_requested": { "type": "boolean", "default": false, "description": "Request one correlated reply. Default requires no courtesy response." },
                     "idempotency_key": {
                         "type": "string",

@@ -76,6 +76,10 @@ fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, Da
     let Some(task) = p["child_task_id"].as_str() else {
         return Ok(None);
     };
+    // Spawn dispatches its first prompt directly, without a message row.
+    if task == format!("spawn-prompt-{}", e.source_id) {
+        return Ok(Some(mode(&p["notify"])));
+    }
     let room = p["child_room_id"].as_str().unwrap_or(&e.room_id);
     let brief: Option<String> = tx
         .query_row(
