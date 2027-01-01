@@ -234,12 +234,45 @@ pub fn settle_in(transaction: &Transaction<'_>, owner: &str, room: &str) -> rusq
         &[],
         &stopped.encoded,
     )?;
-    transaction.execute(
-        &format!(
-            "DELETE FROM durable_workflow_hot_entities WHERE owner_id=?1 AND session_id=?2 AND {QUEUED_PROMPTS}"
-        ),
-        params![owner, room],
-    )?;
+    let preserved_queued: Vec<String> =
+        super::startup_set_aside::current_writer_preserved_workflow_hot_entities(room)
+            .into_iter()
+            .filter_map(|(kind, id)| (kind == "queued_prompt").then_some(id))
+            .collect();
+    if preserved_queued.is_empty() {
+        transaction.execute(
+            &format!(
+                "DELETE FROM durable_workflow_hot_entities WHERE owner_id=?1 AND session_id=?2 AND {QUEUED_PROMPTS}"
+            ),
+            params![owner, room],
+        )?;
+    } else {
+        transaction.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS durable_ended_room_preserved_queued_prompts (
+                entity_id TEXT PRIMARY KEY
+             );
+             DELETE FROM durable_ended_room_preserved_queued_prompts;",
+        )?;
+        {
+            let mut stmt = transaction.prepare(
+                "INSERT OR IGNORE INTO durable_ended_room_preserved_queued_prompts (entity_id) VALUES (?1)",
+            )?;
+            for entity_id in &preserved_queued {
+                stmt.execute([entity_id])?;
+            }
+        }
+        transaction.execute(
+            &format!(
+                "DELETE FROM durable_workflow_hot_entities
+                 WHERE owner_id=?1 AND session_id=?2 AND {QUEUED_PROMPTS}
+                   AND NOT EXISTS (
+                     SELECT 1 FROM durable_ended_room_preserved_queued_prompts keep
+                     WHERE keep.entity_id = durable_workflow_hot_entities.entity_id
+                   )"
+            ),
+            params![owner, room],
+        )?;
+    }
     write_workflow_runs(
         transaction,
         owner,

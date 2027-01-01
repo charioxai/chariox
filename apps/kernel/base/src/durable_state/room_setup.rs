@@ -26,8 +26,8 @@ impl DurableKernelStateStore {
         session_id: &str,
         setup: Option<(&str, &RoomSetupState)>,
     ) -> Result<(), DaemonError> {
-        if self.is_room_set_aside(session_id) {
-            return Ok(());
+        if self.startup_set_aside().is_room_setup_preserved(session_id) {
+            return Err(state_error());
         }
         let setup = setup
             .map(|(agent, state)| {
@@ -102,6 +102,7 @@ impl DurableKernelStateStore {
                     storage_failed,
                 }),
                 Err(_) if resilient => {
+                    self.startup_set_aside().record_room_setup(&session_id);
                     self.startup_set_aside().record(
                         "durable_room_setups",
                         "room_setup",
@@ -119,8 +120,8 @@ impl DurableKernelStateStore {
 }
 
 pub fn apply(transaction: &Transaction<'_>, write: &RoomSetupWrite) -> rusqlite::Result<u64> {
-    if super::startup_set_aside::current_writer_room_is_set_aside(&write.session_id) {
-        return Ok(0);
+    if super::startup_set_aside::current_writer_room_setup_is_preserved(&write.session_id) {
+        return Err(rusqlite::Error::InvalidQuery);
     }
     if let Some((agent_id, state_json)) = &write.setup {
         transaction.execute(

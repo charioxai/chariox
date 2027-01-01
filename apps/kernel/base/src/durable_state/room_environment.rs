@@ -19,6 +19,12 @@ impl DurableKernelStateStore {
         environment: &RoomEnvironment,
     ) -> Result<(), DaemonError> {
         let snapshot = environment.snapshot();
+        if self
+            .startup_set_aside()
+            .is_room_environment_preserved(&snapshot.session_id)
+        {
+            return Err(state_error());
+        }
         let payload_json = serde_json::to_string(environment).map_err(|_| state_error())?;
         self.writer
             .execute(DurableWriteOperation::RoomEnvironment(
@@ -67,6 +73,8 @@ impl DurableKernelStateStore {
                     restored.push(environment);
                 }
                 _ if resilient => {
+                    self.startup_set_aside()
+                        .record_room_environment(&session_id);
                     self.startup_set_aside().record(
                         "durable_room_environments",
                         "room_environment",
@@ -84,6 +92,9 @@ impl DurableKernelStateStore {
 }
 
 pub fn apply(transaction: &Transaction<'_>, write: &RoomEnvironmentWrite) -> rusqlite::Result<u64> {
+    if super::startup_set_aside::current_writer_room_environment_is_preserved(&write.session_id) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     transaction.execute(
         "INSERT INTO durable_room_environments (owner_id, session_id, payload_json) VALUES (?1, ?2, ?3)
          ON CONFLICT(owner_id, session_id) DO UPDATE SET payload_json = excluded.payload_json",

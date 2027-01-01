@@ -167,6 +167,8 @@ struct StartupSetAsideInner {
     preserved_workflow_hot_entities: BTreeMap<String, BTreeSet<(String, String)>>,
     preserved_workflow_runs: BTreeMap<String, BTreeSet<String>>,
     preserved_delivery_receipts: BTreeMap<String, BTreeSet<String>>,
+    preserved_room_environments: BTreeSet<String>,
+    preserved_room_setups: BTreeSet<String>,
 }
 
 thread_local! {
@@ -195,11 +197,19 @@ pub(crate) fn current_writer_has_any() -> bool {
     WRITER_SET_ASIDE.with(|slot| slot.borrow().as_ref().is_some_and(|store| store.has_any()))
 }
 
-pub(crate) fn current_writer_room_is_set_aside(session_id: &str) -> bool {
+pub(crate) fn current_writer_room_environment_is_preserved(session_id: &str) -> bool {
     WRITER_SET_ASIDE.with(|slot| {
         slot.borrow()
             .as_ref()
-            .is_some_and(|store| store.is_room_affected(session_id))
+            .is_some_and(|store| store.is_room_environment_preserved(session_id))
+    })
+}
+
+pub(crate) fn current_writer_room_setup_is_preserved(session_id: &str) -> bool {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|store| store.is_room_setup_preserved(session_id))
     })
 }
 
@@ -275,6 +285,50 @@ impl StartupSetAsideStore {
         guard.preserved_workflow_hot_entities.clear();
         guard.preserved_workflow_runs.clear();
         guard.preserved_delivery_receipts.clear();
+        guard.preserved_room_environments.clear();
+        guard.preserved_room_setups.clear();
+    }
+
+    pub fn record_room_environment(&self, session_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_room_environments
+            .insert(session_id.to_string());
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn is_room_environment_preserved(&self, session_id: &str) -> bool {
+        if !self.has_preserved() {
+            return false;
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.preserved_room_environments.contains(session_id)
+    }
+
+    pub fn record_room_setup(&self, session_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.preserved_room_setups.insert(session_id.to_string());
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn is_room_setup_preserved(&self, session_id: &str) -> bool {
+        if !self.has_preserved() {
+            return false;
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.preserved_room_setups.contains(session_id)
     }
 
     pub fn record_workflow_hot_entity(&self, session_id: &str, entity_kind: &str, entity_id: &str) {

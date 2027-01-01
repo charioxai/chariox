@@ -1926,7 +1926,7 @@ fn damaged_room_setup_and_room_environment_fail_safe_and_leave_rows_on_disk() {
     let conn = Connection::open(config.durable_state_path()).unwrap();
     conn.execute(
         "INSERT INTO durable_room_setups (owner_id, session_id, agent_id, state_json)
-         VALUES (?1, ?2, 'agent-1', '{corrupt-setup')",
+         VALUES (?1, ?2, 'setup-agent', '{corrupt-setup')",
         rusqlite::params![&config.daemon_id, &room_a],
     )
     .unwrap();
@@ -2139,7 +2139,7 @@ fn workflow_transition_and_room_setup_writes_preserve_set_aside_rows_on_disk() {
     .unwrap();
     conn.execute(
         "INSERT INTO durable_room_setups (owner_id, session_id, agent_id, state_json)
-         VALUES (?1, ?2, 'agent-1', '{corrupt-setup')",
+         VALUES (?1, ?2, 'setup-agent', '{corrupt-setup')",
         rusqlite::params![&config.daemon_id, &room_id],
     )
     .unwrap();
@@ -2160,20 +2160,27 @@ fn workflow_transition_and_room_setup_writes_preserve_set_aside_rows_on_disk() {
         )
         .unwrap();
 
-    // 2. Trigger both save_room_setup(Some(...)) and save_room_setup(None) on the set-aside Room.
-    store
-        .save_room_setup(
-            &config.daemon_id,
-            &room_id,
-            Some((
-                "agent-1",
-                &crate::session::RoomSetupState { steps: Vec::new() },
-            )),
-        )
-        .unwrap();
-    store
-        .save_room_setup(&config.daemon_id, &room_id, None)
-        .unwrap();
+    // 2. Trigger both save_room_setup(Some(...)) and save_room_setup(None) on the Room with a
+    //    damaged setup row: both must refuse to overwrite/delete instead of falsely succeeding.
+    assert!(
+        store
+            .save_room_setup(
+                &config.daemon_id,
+                &room_id,
+                Some((
+                    "setup-agent",
+                    &crate::session::RoomSetupState { steps: Vec::new() },
+                )),
+            )
+            .is_err(),
+        "saving over a set-aside room_setup row must return an error"
+    );
+    assert!(
+        store
+            .save_room_setup(&config.daemon_id, &room_id, None)
+            .is_err(),
+        "clearing a set-aside room_setup row must return an error"
+    );
 
     // Both damaged & unknown-kind workflow hot entities AND the damaged room_setup must remain untouched.
     let conn = Connection::open(config.durable_state_path()).unwrap();
@@ -2237,4 +2244,297 @@ fn damaged_move_journal_with_readable_room_id_attaches_room_notice() {
     let notices = room_notices(&app, &room_id);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("could not be read"));
+}
+
+#[test]
+fn workflow_prompt_transition_and_sibling_edits_persist_beside_set_aside_workflow() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id, sibling_wf_id) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "wf-sibling-room",
+                "wf-sibling-room",
+            ))
+            .unwrap();
+        let wf = app
+            .sessions_mut()
+            .create_workflow(room.id(), Some("before".into()))
+            .unwrap();
+        let session = app.sessions().get_session(room.id()).unwrap();
+        app.durable_state_store()
+            .persist_workflow_runtime_transition(&session, "create_sibling_workflow")
+            .unwrap();
+        (
+            room.id().to_string(),
+            agent.id().to_string(),
+            wf.id().to_string(),
+        )
+    };
+
+    // Inject both a damaged workflow row and an unknown-kind workflow hot entity in the same Room.
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_hot_entities
+            (owner_id, session_id, entity_kind, entity_id, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'workflow', 'wf-damaged', 1000, '{corrupt-wf')",
+        rusqlite::params![&config.daemon_id, &room_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_hot_entities
+            (owner_id, session_id, entity_kind, entity_id, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'future_kind_v99', 'fk-1', 1000, '{\"future\":true}')",
+        rusqlite::params![&config.daemon_id, &room_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup succeeds with damaged and unknown workflow hot entities");
+    let store = app.durable_state_store();
+
+    // Mutate the healthy sibling workflow and persist through the real production helper.
+    app.sessions_mut()
+        .assign_workflow_alias(&room_id, &sibling_wf_id, "after".into())
+        .unwrap();
+    let updated_session = app.sessions().get_session(&room_id).unwrap();
+    store
+        .persist_workflow_runtime_transition(&updated_session, "alias_sibling_workflow")
+        .expect("healthy sibling workflow edit must persist beside set-aside workflow rows");
+
+    // Persist a workflow prompt transition through the real production helper and confirm the
+    // append-only prompt ownership record is written rather than skipped.
+    let prompt_seq = store
+        .persist_workflow_prompt_transitions(
+            &app.prompt_state_owner,
+            &updated_session,
+            std::slice::from_ref(&agent_id),
+            "workflow_prompt_ownership",
+        )
+        .expect("workflow prompt transition must persist beside set-aside workflow rows");
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let prompt_kind: String = conn
+        .query_row(
+            "SELECT kind FROM durable_state_events WHERE sequence = ?1",
+            rusqlite::params![prompt_seq as i64],
+            |row| row.get(0),
+        )
+        .expect("prompt ownership event must be committed at returned sequence");
+    assert_eq!(
+        prompt_kind,
+        crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND
+    );
+
+    // Attempting to overwrite the colliding set-aside workflow id must fail instead of silently
+    // succeeding or touching disk bytes.
+    let mut colliding = updated_session.clone();
+    colliding.create_workflow(crate::session::WorkflowDefinition::new(
+        "wf-damaged".to_string(),
+        Some("OverwriteAttempt".into()),
+    ));
+    assert!(
+        store
+            .persist_workflow_runtime_transition(&colliding, "collide_damaged_workflow")
+            .is_err(),
+        "writing a colliding set-aside workflow id must return an error"
+    );
+    drop(conn);
+    drop(store);
+    drop(app);
+
+    // Restart and confirm the sibling edit survived AND set-aside rows stayed byte-identical.
+    let restarted = DaemonApp::bootstrap(config.clone()).expect("second restart succeeds");
+    let restored_room = restarted.sessions().get_session(&room_id).unwrap();
+    let restored_sibling = restored_room
+        .workflow(&sibling_wf_id)
+        .expect("sibling workflow must survive restart");
+    assert_eq!(restored_sibling.alias(), Some("after"));
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let wf_damaged: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2 AND entity_kind = 'workflow' AND entity_id = 'wf-damaged'",
+            rusqlite::params![&config.daemon_id, &room_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wf_damaged, "{corrupt-wf");
+    let wf_future: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2 AND entity_kind = 'future_kind_v99' AND entity_id = 'fk-1'",
+            rusqlite::params![&config.daemon_id, &room_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wf_future, "{\"future\":true}");
+}
+
+#[test]
+fn starting_room_environment_after_damaged_row_preserves_disk_bytes_and_refuses() {
+    let config = DaemonConfig::for_tests();
+    let room_id = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, _) = svc
+            .create_session(CreateSessionRequest::new(
+                "env-damaged-room",
+                "env-damaged-room",
+            ))
+            .unwrap();
+        room.id().to_string()
+    };
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "INSERT INTO durable_room_environments (owner_id, session_id, payload_json)
+         VALUES (?1, ?2, '{corrupt-room-env')",
+        rusqlite::params![&config.daemon_id, &room_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("startup must succeed when durable_room_environments row is damaged");
+    assert!(app.sessions().room_environment_snapshot(&room_id).is_err());
+
+    let viewport = crate::session::CanonicalViewport::new(1280, 800, 1, 1280, 800).unwrap();
+    let err = app
+        .sessions_mut()
+        .start_room_environment(&room_id, viewport)
+        .expect_err("starting a Room Environment over a damaged stored row must fail instead of overwriting it");
+    assert_eq!(
+        err,
+        crate::session::EnvironmentError::DurableStateUnavailable
+    );
+    assert!(
+        app.sessions().room_environment_snapshot(&room_id).is_err(),
+        "failed environment start must roll back in-memory state cleanly"
+    );
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let stored: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_room_environments WHERE owner_id = ?1 AND session_id = ?2",
+            rusqlite::params![&config.daemon_id, &room_id],
+            |row| row.get(0),
+        )
+        .expect("damaged durable_room_environments row must remain on disk");
+    assert_eq!(stored, "{corrupt-room-env");
+}
+
+#[test]
+fn marked_room_persists_new_workflow_run_and_room_setup_across_restart() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id, wf_id) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "marked-work-room",
+                "marked-work-room",
+            ))
+            .unwrap();
+        let wf = app
+            .sessions_mut()
+            .create_workflow(room.id(), Some("healthy-wf".into()))
+            .unwrap();
+        let session = app.sessions().get_session(room.id()).unwrap();
+        app.durable_state_store()
+            .persist_workflow_runtime_transition(&session, "create_workflow")
+            .unwrap();
+        (
+            room.id().to_string(),
+            agent.id().to_string(),
+            wf.id().to_string(),
+        )
+    };
+
+    // Inject one damaged workflow row into this Room so startup marks the Room.
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "INSERT INTO durable_workflow_hot_entities
+            (owner_id, session_id, entity_kind, entity_id, updated_at_ms, payload_json)
+         VALUES (?1, ?2, 'workflow', 'wf-corrupt-sibling', 1000, '{corrupt-wf-sibling')",
+        rusqlite::params![&config.daemon_id, &room_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Start 1: Room is marked; start a new workflow run AND change the Room's setup.
+    {
+        let app = DaemonApp::bootstrap(config.clone()).expect("degraded start succeeds");
+        let store = app.durable_state_store();
+        assert!(store.is_room_set_aside(&room_id));
+
+        let mut session = app.sessions().get_session(&room_id).unwrap();
+        let run = crate::session::WorkflowRun::new(
+            "run-after-marked-1",
+            &wf_id,
+            "endpoint-1",
+            "node-1",
+            Some("run after mark".into()),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        session.create_workflow_run(run);
+        store
+            .persist_workflow_runtime_transition(&session, "start_run_in_marked_room")
+            .expect("starting a workflow run in a marked Room must persist");
+
+        let setup_state = crate::session::RoomSetupState {
+            steps: vec![crate::session::RoomSetupStep {
+                id: crate::session::RoomSetupStepId::GitInit,
+                state: crate::session::RoomSetupStepState::Done,
+                message: None,
+            }],
+        };
+        store
+            .save_room_setup(&config.daemon_id, &room_id, Some((&agent_id, &setup_state)))
+            .expect(
+                "changing Room setup in a marked Room (whose own setup row is healthy) must persist",
+            );
+    }
+
+    // Start 2: BOTH the new workflow run AND the updated Room setup are restored, AND the
+    // damaged sibling workflow row remains byte-identical on disk.
+    let restarted = DaemonApp::bootstrap(config.clone()).expect("second restart succeeds");
+    let restored_room = restarted.sessions().get_session(&room_id).unwrap();
+    assert!(
+        restored_room
+            .workflow_runs()
+            .iter()
+            .any(|r| r.id() == "run-after-marked-1"),
+        "workflow run started in marked Room must survive restart: {:?}",
+        restored_room.workflow_runs()
+    );
+    let setups = restarted
+        .durable_state_store()
+        .load_room_setups_resilient(&config.daemon_id)
+        .unwrap();
+    let restored_setup = setups
+        .iter()
+        .find(|s| s.session_id == room_id)
+        .expect("updated Room setup in marked Room must survive restart");
+    assert_eq!(restored_setup.state.steps.len(), 1);
+    assert_eq!(
+        restored_setup.state.steps[0].id,
+        crate::session::RoomSetupStepId::GitInit
+    );
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let damaged_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2 AND entity_kind = 'workflow' AND entity_id = 'wf-corrupt-sibling'",
+            rusqlite::params![&config.daemon_id, &room_id],
+            |r| r.get(0),
+        )
+        .expect("damaged sibling workflow row must remain untouched on disk");
+    assert_eq!(damaged_raw, "{corrupt-wf-sibling");
 }

@@ -18,7 +18,10 @@ impl SessionService {
                 continue;
             }
             environment.reconcile_after_kernel_restart();
-            if !state.is_room_set_aside(&session_id) {
+            if !state
+                .startup_set_aside()
+                .is_room_environment_preserved(&session_id)
+            {
                 state.save_room_environment(&self.host_daemon_id, &environment)?;
             }
             self.room_environments.restore(environment);

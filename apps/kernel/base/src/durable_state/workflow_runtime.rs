@@ -165,11 +165,6 @@ impl DurableKernelStateStore {
             super::workflow_invocation_provenance::PeerWorkflowStartRecord,
         )>,
     ) -> Result<u64, DaemonError> {
-        if self.is_room_set_aside(session.id()) {
-            // Row 3248: never overwrite or prune normalized workflow tables for a Room
-            // whose stored startup records were set aside.
-            return self.latest_event_sequence();
-        }
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", super::rand_suffix());
         let payload_json =
@@ -178,6 +173,33 @@ impl DurableKernelStateStore {
                 message: error.to_string(),
             })?;
         let encoded = encode_workflow_session(session)?;
+        let set_aside = self.startup_set_aside();
+        let preserved_hot = set_aside.preserved_workflow_hot_entities(session.id());
+        let preserved_runs = set_aside.preserved_workflow_runs(session.id());
+        let preserved_receipts = set_aside.preserved_delivery_receipts(session.id());
+        let collides_hot = !preserved_hot.is_empty()
+            && encoded.hot_entities.iter().any(|entity| {
+                preserved_hot
+                    .iter()
+                    .any(|(kind, id)| kind == &entity.entity_kind && id == &entity.entity_id)
+            });
+        let collides_run = !preserved_runs.is_empty()
+            && encoded
+                .workflow_runs
+                .iter()
+                .any(|run| preserved_runs.iter().any(|id| id == &run.run_id));
+        let collides_receipt = !preserved_receipts.is_empty()
+            && encoded.delivery_receipts.iter().any(|receipt| {
+                preserved_receipts
+                    .iter()
+                    .any(|id| id == &receipt.delivery_id)
+            });
+        if collides_hot || collides_run || collides_receipt {
+            return Err(DaemonError::LocalTransport {
+                operation: "durable_state.persist_workflow_runtime_transition",
+                message: "a workflow record for this Room was set aside at startup and cannot be overwritten; repair durable state before retrying".to_string(),
+            });
+        }
         let sequence = self
             .writer
             .execute(DurableWriteOperation::WorkflowRuntimeTransition {
@@ -882,21 +904,109 @@ pub fn write_session_delete(
         )?;
         let sequence = transaction.last_insert_rowid().max(0) as u64;
         super::retired_sessions::apply_event(transaction, "session.deleted", payload_json)?;
-        transaction.execute(
-            "DELETE FROM durable_workflow_hot_entities
-             WHERE owner_id = ?1 AND session_id = ?2",
-            params![owner_id, session_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM durable_workflow_runs
-             WHERE owner_id = ?1 AND session_id = ?2",
-            params![owner_id, session_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM durable_event_delivery_receipts
-             WHERE owner_id = ?1 AND session_id = ?2",
-            params![owner_id, session_id],
-        )?;
+        let preserved_hot =
+            super::startup_set_aside::current_writer_preserved_workflow_hot_entities(session_id);
+        if preserved_hot.is_empty() {
+            transaction.execute(
+                "DELETE FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND session_id = ?2",
+                params![owner_id, session_id],
+            )?;
+        } else {
+            transaction.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS durable_workflow_hot_preserved_keys (
+                    entity_kind TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    PRIMARY KEY(entity_kind, entity_id)
+                 );
+                 DELETE FROM durable_workflow_hot_preserved_keys;",
+            )?;
+            {
+                let mut stmt = transaction.prepare(
+                    "INSERT OR IGNORE INTO durable_workflow_hot_preserved_keys (entity_kind, entity_id)
+                     VALUES (?1, ?2)",
+                )?;
+                for (entity_kind, entity_id) in &preserved_hot {
+                    stmt.execute(params![entity_kind, entity_id])?;
+                }
+            }
+            transaction.execute(
+                "DELETE FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM durable_workflow_hot_preserved_keys keep
+                     WHERE keep.entity_kind = durable_workflow_hot_entities.entity_kind
+                       AND keep.entity_id = durable_workflow_hot_entities.entity_id
+                   )",
+                params![owner_id, session_id],
+            )?;
+        }
+        let preserved_runs =
+            super::startup_set_aside::current_writer_preserved_workflow_runs(session_id);
+        if preserved_runs.is_empty() {
+            transaction.execute(
+                "DELETE FROM durable_workflow_runs
+                 WHERE owner_id = ?1 AND session_id = ?2",
+                params![owner_id, session_id],
+            )?;
+        } else {
+            transaction.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS durable_workflow_preserved_run_ids (
+                    run_id TEXT PRIMARY KEY
+                 );
+                 DELETE FROM durable_workflow_preserved_run_ids;",
+            )?;
+            {
+                let mut stmt = transaction.prepare(
+                    "INSERT OR IGNORE INTO durable_workflow_preserved_run_ids (run_id) VALUES (?1)",
+                )?;
+                for run_id in &preserved_runs {
+                    stmt.execute([run_id])?;
+                }
+            }
+            transaction.execute(
+                "DELETE FROM durable_workflow_runs
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM durable_workflow_preserved_run_ids keep
+                     WHERE keep.run_id = durable_workflow_runs.run_id
+                   )",
+                params![owner_id, session_id],
+            )?;
+        }
+        let preserved_receipts =
+            super::startup_set_aside::current_writer_preserved_delivery_receipts(session_id);
+        if preserved_receipts.is_empty() {
+            transaction.execute(
+                "DELETE FROM durable_event_delivery_receipts
+                 WHERE owner_id = ?1 AND session_id = ?2",
+                params![owner_id, session_id],
+            )?;
+        } else {
+            transaction.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS durable_workflow_preserved_delivery_ids (
+                    delivery_id TEXT PRIMARY KEY
+                 );
+                 DELETE FROM durable_workflow_preserved_delivery_ids;",
+            )?;
+            {
+                let mut stmt = transaction.prepare(
+                    "INSERT OR IGNORE INTO durable_workflow_preserved_delivery_ids (delivery_id) VALUES (?1)",
+                )?;
+                for delivery_id in &preserved_receipts {
+                    stmt.execute([delivery_id])?;
+                }
+            }
+            transaction.execute(
+                "DELETE FROM durable_event_delivery_receipts
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM durable_workflow_preserved_delivery_ids keep
+                     WHERE keep.delivery_id = durable_event_delivery_receipts.delivery_id
+                   )",
+                params![owner_id, session_id],
+            )?;
+        }
         Ok(sequence)
     })
 }
@@ -1015,7 +1125,7 @@ fn write_workflow_hot_entities(
             .iter()
             .any(|(kind, id)| kind == &entity.entity_kind && id == &entity.entity_id)
         {
-            continue;
+            return Err(rusqlite::Error::InvalidQuery);
         }
         if let Some(statement) = key_statement.as_mut() {
             statement.execute(params![entity.entity_kind, entity.entity_id])?;
@@ -1080,6 +1190,9 @@ pub fn write_workflow_runs(
         .iter()
         .any(|id| id == &workflow_run.run_id)
         {
+            if update_existing {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             continue;
         }
         statement.execute(params![
@@ -1132,6 +1245,9 @@ fn write_delivery_receipts(
             .iter()
             .any(|id| id == &receipt.delivery_id)
         {
+            if update_existing {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
             continue;
         }
         statement.execute(params![

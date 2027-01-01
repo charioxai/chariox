@@ -651,6 +651,11 @@ impl<'a> ReplayState<'a> {
                 continue;
             }
             if let Ok(before) = self.sessions.get_session(&room_id) {
+                for publication in before.workflow_publications() {
+                    durable_state
+                        .startup_set_aside()
+                        .record_workflow_hot_entity(&room_id, "publication", publication.id());
+                }
                 let mut after = before.clone();
                 after.close_extra_access_for_set_aside_record();
                 durable_state
