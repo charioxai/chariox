@@ -225,9 +225,6 @@ export class BrowserResponseBodies {
     }
     return false;
   }
-  hasLoaded(world, address) {
-    return this.has(world, address);
-  }
   pendingUntil(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
     const list = this.candidates(world);
     if (!list.length) return 0;

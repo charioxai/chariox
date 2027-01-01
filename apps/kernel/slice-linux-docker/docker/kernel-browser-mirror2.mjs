@@ -3041,10 +3041,9 @@ export class Mirror2 {
   }
   hasResponseBody(world, url) {
     const rb = this.host.browser?.responseBodies;
-    const check = typeof rb?.has === 'function' ? rb.has : typeof rb?.hasLoaded === 'function' ? rb.hasLoaded : null;
-    if (!check) return false;
+    if (typeof rb?.has !== 'function') return false;
     const unhashedUrl = url.includes('#') ? url.slice(0, url.indexOf('#')) : url;
-    return check.call(rb, world, url) || (unhashedUrl !== url && check.call(rb, world, unhashedUrl));
+    return rb.has(world, url) || (unhashedUrl !== url && rb.has(world, unhashedUrl));
   }
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
@@ -3067,8 +3066,8 @@ export class Mirror2 {
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
-      // The view is re-measured only after a root/container scroll, a packet or a page load:
-      // an idle long poll does not walk the page's images twice a second.
+      // The view is re-measured only after a root/container scroll, a layout-affecting packet or a page load:
+      // continuous cosmetic/SVG animations do not walk the page's images every frame.
       const margin = viewportOnly ? 0 : NEAR_PX;
       const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
       const layoutSeq = stream.imageLayoutSeq ?? stream.issued;

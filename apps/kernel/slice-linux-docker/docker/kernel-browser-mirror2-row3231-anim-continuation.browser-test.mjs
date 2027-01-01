@@ -307,7 +307,7 @@ test("Row 3231: filtering fetch/XHR/beacon/script from loadedCount never loses a
 
     // Simulate responseBodies eviction / cache-only hit so delivery relies strictly on loadedCount() + cached/ResourceTiming.
     const rb = host.browser.responseBodies;
-    rb.hasLoaded = () => false;
+    rb.has = () => false;
     rb.read = async () => null;
 
     // Script loads both extensionless tracked URLs via fetch() and clears Resource Timing buffer immediately

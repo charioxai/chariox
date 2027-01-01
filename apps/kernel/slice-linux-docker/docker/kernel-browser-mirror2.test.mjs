@@ -11372,7 +11372,7 @@ test('Row 3231: materialize shares pageSources across passes and ignores unrelat
     read: async () => null,
     pendingUntil: () => 0,
     hasInFlight: () => false,
-    hasLoaded: () => false,
+    has: () => false,
   };
   const connection = {
     send: async method => {
