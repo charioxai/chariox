@@ -123,9 +123,9 @@ for (const awaitingPassphrase of [true, false]) {
     assert.ok(dialog, `passphrase dialog should open automatically (awaitingPassphrase=${awaitingPassphrase})`)
     assert.ok(host.querySelector("[data-vault-window]"), "Vault window marker stays mounted")
     assert.equal(
-      host.querySelectorAll(".vault-unlock-button").length,
+      host.querySelectorAll("[data-vault-window]:not([hidden]) .vault-unlock-button").length,
       0,
-      `background .vault-unlock-button must not render behind the open passphrase dialog (awaitingPassphrase=${awaitingPassphrase})`,
+      `background .vault-unlock-button must not be visible behind the open passphrase dialog (awaitingPassphrase=${awaitingPassphrase})`,
     )
 
     const cancel = [...dialog.querySelectorAll("button")].find(b => b.textContent?.trim() === "Cancel")
@@ -137,5 +137,28 @@ for (const awaitingPassphrase of [true, false]) {
     const restored = host.querySelector<HTMLButtonElement>(".vault-unlock-button")
     assert.ok(restored, "background placeholder button reappears after dismissing the dialog")
     assert.equal(restored.textContent?.trim(), awaitingPassphrase ? "Create Vault" : "Unlock")
+
+    for (const dismiss of ["Cancel", "Escape"]) {
+      await act(async () => { restored.focus(); restored.click() })
+      await settle()
+      const reopened = doc.querySelector('[role="dialog"]')
+      assert.ok(reopened)
+      const input = reopened.querySelector<HTMLInputElement>("input")
+      assert.ok(input)
+      input.focus()
+      await act(async () => {
+        if (dismiss === "Escape") input.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+        else {
+          const button = [...reopened.querySelectorAll("button")].find(b => b.textContent?.trim() === "Cancel")
+          assert.ok(button)
+          button.focus()
+          button.click()
+        }
+      })
+      await settle()
+      assert.equal(doc.querySelector('[role="dialog"]'), null)
+      assert.ok(doc.activeElement === restored, `${dismiss} returns focus to the Vault opener`)
+      assert.equal(restored.closest("[hidden]"), null)
+    }
   })
 }

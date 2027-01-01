@@ -63,6 +63,7 @@ export const vaultStyles = `
 .terminal-os .vault-state > strong { color: var(--ink); font-weight: 600; }
 .terminal-os .vault-lease { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .vault-window-body { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.terminal-os .vault-window-body > .vault-placeholder[hidden] { display: none; }
 .terminal-os .vault-window-body > .vault-design, .terminal-os .vault-window-body > .vault-placeholder { flex: 1; min-height: 0; }
 .terminal-os .vault-toolbar-spacer { flex: 1; }
 .terminal-os .vault-window-toolbar > :is(.button-secondary, .workflow-settings-button) { height: var(--density-row-compact); min-height: var(--density-row-compact); margin-right: 0; }
