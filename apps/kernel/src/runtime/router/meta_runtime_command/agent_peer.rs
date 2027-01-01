@@ -317,22 +317,28 @@ impl CommandRouter {
     }
 }
 
-#[test]
-fn task_notice_choice_for_one_or_many_recipients() {
-    use crate::durable_state::agent_lifecycle::finish_notice::Notify;
-    for target in ["Rowan", "--to Rowan,Oak", "--descendants", "--all-room"] {
-        let parse = |option: &str| {
-            let args = format!("{target} Plan {option}")
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            parse_agent_message_command(&args).map(|p| p.notify)
-        };
-        assert_eq!(parse(""), Some(None));
-        assert_eq!(parse("--notify results"), Some(Some(Notify::Results)));
-        assert_eq!(parse("--notify every_turn"), Some(Some(Notify::EveryTurn)));
-        assert_eq!(parse("--notify inbox_only"), Some(Some(Notify::InboxOnly)));
-        assert_eq!(parse("--notify unknown"), None);
-        assert_eq!(parse("--notify results --notify inbox_only"), None);
+#[cfg(feature = "test-group-runtime")]
+#[cfg(test)]
+mod tests {
+    use super::parse_agent_message_command;
+
+    #[test]
+    fn task_notice_choice_for_one_or_many_recipients() {
+        use crate::durable_state::agent_lifecycle::finish_notice::Notify;
+        for target in ["Rowan", "--to Rowan,Oak", "--descendants", "--all-room"] {
+            let parse = |option: &str| {
+                let args = format!("{target} Plan {option}")
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                parse_agent_message_command(&args).map(|p| p.notify)
+            };
+            assert_eq!(parse(""), Some(None));
+            assert_eq!(parse("--notify results"), Some(Some(Notify::Results)));
+            assert_eq!(parse("--notify every_turn"), Some(Some(Notify::EveryTurn)));
+            assert_eq!(parse("--notify inbox_only"), Some(Some(Notify::InboxOnly)));
+            assert_eq!(parse("--notify unknown"), None);
+            assert_eq!(parse("--notify results --notify inbox_only"), None);
+        }
     }
 }
