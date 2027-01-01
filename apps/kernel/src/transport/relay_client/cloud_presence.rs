@@ -26,9 +26,10 @@ const CLOUD_PRESENCE_SHUTDOWN_TIMEOUT: Duration =
         .saturating_mul(2);
 
 const CLOUD_PRESENCE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
-// Keep the first retries prompt (1s, 2s, 4s) for transient drops, then back off up to 5 minutes
-// during prolonged offline / flight-mode outages so the phone does not wake every 5 s for hours.
-const CLOUD_PRESENCE_RETRY_MAX_DELAY: Duration = Duration::from_secs(300);
+// Keep online presence retries capped at 5 s so a connected kernel recovers promptly after a brief
+// Cloud rejection; back off up to 5 minutes only for offline intents during prolonged outages.
+const CLOUD_PRESENCE_ONLINE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+const CLOUD_PRESENCE_OFFLINE_RETRY_MAX_DELAY: Duration = Duration::from_secs(300);
 const CLOUD_PRESENCE_OFFLINE_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -225,7 +226,7 @@ where
         }
         let mut attempt = 0_u32;
         while publish_once(&publish, &intent, attempt).await.is_err() {
-            let delay = presence_retry_delay(attempt);
+            let delay = presence_retry_delay(attempt, intent.online);
             attempt = attempt.saturating_add(1);
             tokio::select! {
                 changed = intents.changed() => {
@@ -263,16 +264,21 @@ where
                 "reason": intent.reason,
                 "outcome": outcome,
                 "attempt": attempt,
-                "retry_ms": presence_retry_delay(attempt).as_millis(),
+                "retry_ms": presence_retry_delay(attempt, intent.online).as_millis(),
             }),
         );
     })
 }
 
-fn presence_retry_delay(attempt: u32) -> Duration {
+fn presence_retry_delay(attempt: u32, online: bool) -> Duration {
+    let (max_shift, max_delay) = if online {
+        (3, CLOUD_PRESENCE_ONLINE_RETRY_MAX_DELAY)
+    } else {
+        (9, CLOUD_PRESENCE_OFFLINE_RETRY_MAX_DELAY)
+    };
     CLOUD_PRESENCE_RETRY_BASE_DELAY
-        .saturating_mul(1_u32 << attempt.min(9))
-        .min(CLOUD_PRESENCE_RETRY_MAX_DELAY)
+        .saturating_mul(1_u32 << attempt.min(max_shift))
+        .min(max_delay)
 }
 
 #[cfg(feature = "test-group-surface")]
