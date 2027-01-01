@@ -342,6 +342,38 @@ pub(super) fn package_variant(
 pub fn inbox_package() -> (Vec<u8>, TrustedPublisher) {
     package_build(false, false, "1.0.0", 0, true, false)
 }
+pub fn nutrition_package() -> (Vec<u8>, TrustedPublisher) {
+    // Only the signed display name includes the word an owner will search for.
+    let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(json!({
+        "schema":"chariox.app.v2","appId":"com.example.private","version":"1.0.0","displayName":"Nutrition",
+        "publisher":{"id":"com.example","keyId":"state-key","name":"Developer"},
+        "appContractVersion":3,"resourcePolicy":"chariox.app.resources.v1","brokerContract":"1.2.0",
+        "requiredFeatures":[],"runtime":{"engine":"node","entry":"runtime/index.mjs"},
+        "build":{"language":"javascript","toolchain":"node-lts@24","sdkVersion":"0.1.0"},
+        "tools":"schemas/tools.json","capabilities":{},
+        "agentActions":[{"id":"meals","name":"Meals","does":"change","actions":["add"]}]
+    })).unwrap();
+    manifest.required_features = manifest.derive_features();
+    let files = BTreeMap::from([
+        (
+            "runtime/index.mjs".into(),
+            b"export default function register() {}".to_vec(),
+        ),
+        (
+            "schemas/tools.json".into(),
+            serde_json::to_vec(&json!({"tools":[{
+                "name":"add","description":"Log a meal.",
+                "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+            }]}))
+            .unwrap(),
+        ),
+    ]);
+    let key = SigningKey::from_bytes(&[71; 32]);
+    let bytes =
+        chariox_app_package::v2::pack(&manifest, &files, &key, &[], &Limits::default()).unwrap();
+    (bytes, publisher())
+}
+
 /// A node App that may open mail connections, with the given extra capabilities.
 pub fn mail_client_package(extra: serde_json::Value) -> (Vec<u8>, TrustedPublisher) {
     let mut capabilities =
