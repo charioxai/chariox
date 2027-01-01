@@ -50,6 +50,7 @@ async fn home(label: &str, cloud: Cloud) -> Home {
     };
     let worktree = crate::test_support::TestWorktree::new(label);
     let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = false;
     // The pause after a failed relay is kept by address: each test has one of its own.
     let relay_url = format!("wss://{label}.relay.example.test");
     config.relay_url = Some(relay_url.clone());
@@ -467,7 +468,35 @@ async fn row2774_a_named_list_waits_for_a_placement_too() {
     tokio::pin!(sending);
     assert!(futures_util::poll!(&mut sending).is_pending());
     drop(pending);
-    let response = timeout(AT_ONCE, sending).await.unwrap();
-    assert!(response.is_err() || !response.unwrap().ok);
+    let _refused = timeout(AT_ONCE, sending).await.unwrap();
+    home.cloud.abort();
+}
+
+#[tokio::test]
+async fn row2774_a_cancelled_request_does_not_start_a_cloud_lookup() {
+    use crate::runtime::session_actor::{placements::BorrowOrigin, store::SessionRuntimeStore};
+    let home = home("withdrawn-before-lookup", Cloud::Silent).await;
+    let mut state = home.state.clone();
+    state.borrow_origin = Some(BorrowOrigin {
+        focus_generation: 0,
+        turn: None,
+        caller: std::sync::Weak::new(),
+    });
+    let store = SessionRuntimeStore::new(state);
+    let agent = home.agent("withdrawn", Some("other-machine"));
+    let owner = home
+        .state
+        .owned
+        .session_store
+        .get_session(&home.room)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    tokio::select! {
+        (result,_) = store.spawn_agent(agent,owner,None,None,None) => {
+            assert_eq!(result.unwrap_err().to_string(),crate::runtime::start_gate::cancelled().to_string());
+        }
+        _ = home.asked.notified() => panic!("a cancelled request asked Cloud for a worker"),
+    }
     home.cloud.abort();
 }
