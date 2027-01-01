@@ -82,33 +82,64 @@ export async function buildAgentTriggerGateway({ output, repoRoot = REPO_ROOT, s
   }
   const entrySource = join(root, 'apps/server/dist/agent-trigger-main.js');
   const publicationSource = join(root, 'apps/server/dist/index.js');
+  const publicationViewerSource = join(root, 'apps/server/dist/publication-viewer.js');
   const assetsSource = join(root, 'packages/agent-trigger-gateway/dist/agent-trigger-assets');
+  const viewerFontsSource = join(root, 'packages/ui-shell/src/assets/fonts');
   if (!(await lstat(entrySource).then((info) => info.isFile(), () => false))) {
     fail(`missing compiled server entrypoint ${entrySource}; run pnpm --filter @chariox/server run build first`);
   }
   if (!(await lstat(publicationSource).then((info) => info.isFile(), () => false))) {
     fail(`missing compiled workflow publication entrypoint ${publicationSource}; run pnpm --filter @chariox/server run build first`);
   }
+  if (!(await lstat(publicationViewerSource).then((info) => info.isFile(), () => false))) {
+    fail(`missing compiled publication viewer module ${publicationViewerSource}; run pnpm --filter @chariox/server run build first`);
+  }
   if (!(await lstat(join(assetsSource, 'viewer.js')).then((info) => info.isFile(), () => false))) {
     fail(`missing compiled gateway viewer assets at ${assetsSource}; run pnpm --filter @chariox/agent-trigger-gateway run build first`);
+  }
+  const {
+    PUBLICATION_VIEWER_FONT_FILES: viewerFontFiles,
+    PUBLICATION_VIEWER_EMBEDDED_FONTS_GLOBAL: embeddedViewerFontsGlobal,
+  } = await import(pathToFileURL(publicationViewerSource).href);
+  if (!Array.isArray(viewerFontFiles) || viewerFontFiles.length === 0 || typeof embeddedViewerFontsGlobal !== 'string') {
+    fail(`compiled publication viewer module ${publicationViewerSource} is missing font manifest exports`);
   }
 
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true, mode: 0o755 });
   const assetsDest = join(outDir, GATEWAY_ASSETS_DIR);
-  const assets = await copyRegularTree(assetsSource, assetsDest);
-  if (!assets.includes('viewer.js')) {
+  const triggerAssets = await copyRegularTree(assetsSource, assetsDest);
+  if (!triggerAssets.includes('viewer.js')) {
     fail('bundled gateway assets are missing viewer.js');
   }
   // Embed the viewer asset tree inside `agent-trigger-main.mjs` so single-file
   // managed machine releases boot without a separate 100+ file directory.
   const embeddedAssets = {};
-  for (const rel of assets) {
+  for (const rel of triggerAssets) {
     embeddedAssets[rel] = (await readFile(join(assetsDest, rel))).toString('base64');
   }
   const embeddedAssetsGzBase64 = gzipSync(Buffer.from(JSON.stringify(embeddedAssets), 'utf8'), {
     level: 9,
   }).toString('base64');
+
+  // Copy the publication viewer fonts from their single repository source beside
+  // the other gateway page assets, and embed them in `workflow-publication-main.mjs`
+  // so single-file managed machine installs serve them too.
+  const embeddedViewerFonts = {};
+  const assets = [...triggerAssets];
+  for (const fontFile of viewerFontFiles) {
+    const fontSrc = join(viewerFontsSource, fontFile);
+    if (!(await lstat(fontSrc).then((info) => info.isFile(), () => false))) {
+      fail(`missing publication viewer font file ${fontSrc}`);
+    }
+    const fontDest = join(assetsDest, fontFile);
+    await copyFile(fontSrc, fontDest);
+    await chmod(fontDest, 0o644);
+    embeddedViewerFonts[fontFile] = (await readFile(fontDest)).toString('base64');
+    if (!assets.includes(fontFile)) assets.push(fontFile);
+  }
+  assets.sort();
+
   const esbuild = await loadEsbuild(root);
   const sharedBuild = {
     bundle: true,
@@ -135,7 +166,9 @@ export async function buildAgentTriggerGateway({ output, repoRoot = REPO_ROOT, s
     outfile: publicationDest,
     ...sharedBuild,
     banner: {
-      js: 'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);',
+      js:
+        'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);' +
+        ` globalThis[${JSON.stringify(embeddedViewerFontsGlobal)}] = ${JSON.stringify(embeddedViewerFonts)};`,
     },
   });
   await chmod(publicationDest, 0o644);

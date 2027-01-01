@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import type {
@@ -46,14 +48,29 @@ const VIEWER_FONT_FILES: Readonly<Record<string, { readonly mime: string; readon
   },
 }
 
+export const PUBLICATION_VIEWER_FONT_FILES: readonly string[] = Object.keys(VIEWER_FONT_FILES)
+export const PUBLICATION_VIEWER_EMBEDDED_FONTS_GLOBAL = "__charioxEmbeddedPublicationViewerFontsBase64"
+
 const viewerFontCache = new Map<string, Promise<Buffer | null>>()
+
+async function readViewerFont(file: string): Promise<Buffer | null> {
+  const packagedPath = fileURLToPath(new URL(`./agent-trigger-assets/${file}`, import.meta.url))
+  const fromPackage = await readFile(packagedPath).catch(() => null)
+  if (fromPackage) return fromPackage
+  const embedded = (globalThis as Record<string, unknown>)[PUBLICATION_VIEWER_EMBEDDED_FONTS_GLOBAL]
+  if (embedded && typeof embedded === "object" && Object.prototype.hasOwnProperty.call(embedded, file)) {
+    const encoded = (embedded as Record<string, unknown>)[file]
+    if (typeof encoded === "string" && encoded.length > 0) return Buffer.from(encoded, "base64")
+  }
+  const sourcePath = fileURLToPath(new URL(`../../../packages/ui-shell/src/assets/fonts/${file}`, import.meta.url))
+  return readFile(sourcePath).catch(() => null)
+}
 
 function loadViewerFont(file: string): Promise<Buffer | null> {
   if (!Object.prototype.hasOwnProperty.call(VIEWER_FONT_FILES, file)) return Promise.resolve(null)
   const cached = viewerFontCache.get(file)
   if (cached) return cached
-  const path = fileURLToPath(new URL(`../../../packages/ui-shell/src/assets/fonts/${file}`, import.meta.url))
-  const pending = readFile(path).catch(() => null)
+  const pending = readViewerFont(file)
   viewerFontCache.set(file, pending)
   return pending
 }
@@ -62,15 +79,7 @@ const VIEWER_FONT_FACES = Object.entries(VIEWER_FONT_FILES)
   .map(([file, spec]) => `    @font-face { font-family: "Instrument Sans"; src: url("${PUBLICATION_VIEWER_FONTS_PATH}/${file}") format("woff2"); font-style: normal; font-weight: 400 700; font-display: swap; unicode-range: ${spec.unicodeRange}; }`)
   .join("\n")
 
-export function installPublicationViewerRoutes(app: ViewerApp, publication: WorkflowPublicationConfig) {
-  app.get("/", async (_request, reply) => {
-    if (!viewerTransport(publication)) {
-      reply.code(404)
-      return { error: "not found" }
-    }
-    reply.type("text/html; charset=utf-8")
-    return publicationViewerPage(publication)
-  })
+export function installPublicationViewerFontRoutes(app: ViewerApp) {
   app.get(`${PUBLICATION_VIEWER_FONTS_PATH}/:file`, async (request, reply) => {
     const params = (request as { params?: Record<string, unknown> } | null)?.params
     const file = typeof params?.file === "string" ? params.file : ""
@@ -88,6 +97,18 @@ export function installPublicationViewerRoutes(app: ViewerApp, publication: Work
     reply.type(spec.mime)
     return bytes
   })
+}
+
+export function installPublicationViewerRoutes(app: ViewerApp, publication: WorkflowPublicationConfig) {
+  app.get("/", async (_request, reply) => {
+    if (!viewerTransport(publication)) {
+      reply.code(404)
+      return { error: "not found" }
+    }
+    reply.type("text/html; charset=utf-8")
+    return publicationViewerPage(publication)
+  })
+  installPublicationViewerFontRoutes(app)
 }
 
 export function publicationViewerResultPage(

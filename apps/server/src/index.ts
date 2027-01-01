@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { resolve as resolvePath } from "node:path"
 import process from "node:process"
 import { pathToFileURL } from "node:url"
@@ -59,7 +61,11 @@ import { pumpPublicationRuntime } from "./publication-runtime-pump.js"
 import { publicationHealthDetails } from "./publication-provider-readiness.js"
 import { publicationStatusPayload } from "./publication-status.js"
 import { readConnectedPublicationOperationalStatus } from "./publication-cloud-operational-status.js"
-import { installPublicationViewerRoutes, publicationViewerPage } from "./publication-viewer.js"
+import {
+  installPublicationViewerFontRoutes,
+  installPublicationViewerRoutes,
+  publicationViewerPage,
+} from "./publication-viewer.js"
 import type {
   GatewayDeps,
   GatewayRequest,
@@ -104,6 +110,8 @@ export const buildServer = (config?: WorkflowPublicationConfig, deps: GatewayDep
   const humanRootHandlesViewer = isHumanRootGetPublication(publication)
   if (takesRequests && !isAgentAppPublication(publication) && !humanRootHandlesViewer) {
     installPublicationViewerRoutes(app, publication)
+  } else if (takesRequests) {
+    installPublicationViewerFontRoutes(app)
   }
 
   app.get("/health", async () => {

@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
 import Fastify from "fastify"
+import { buildServer } from "./index.js"
 import { baseConfig } from "./index.test-support.js"
 import type { WorkflowPublicationConfig, WorkflowRun } from "./publication-types.js"
 import { collectPublicationTraceEvents, createPublicationTraceStreamState } from "./publication-trace-events.js"
@@ -337,6 +338,33 @@ test("row 3043: publication viewer serves Instrument Sans, renders running/finis
     url: "/.well-known/chariox/publication/viewer/fonts/..%2Fpackage.json",
   })
   assert.equal(badFont.statusCode, 404)
+
+  // Default human_http root publication (route "/") must also expose the font route through buildServer().
+  const { app: rootApp } = buildServer({
+    ...samplePublication,
+    route: "/",
+    methods: ["GET", "POST"],
+    transport: "human_http",
+  })
+  t.after(() => rootApp.close())
+  const rootPage = await rootApp.inject({
+    method: "GET",
+    url: "/",
+    headers: { accept: "text/html" },
+  })
+  assert.equal(rootPage.statusCode, 200)
+  for (const fontFile of [
+    "instrument-sans-latin-ext.a7bedd76b981e6cc.woff2",
+    "instrument-sans-latin.9a91efaa3599a6ef.woff2",
+  ]) {
+    const rootFont = await rootApp.inject({
+      method: "GET",
+      url: `/.well-known/chariox/publication/viewer/fonts/${fontFile}`,
+    })
+    assert.equal(rootFont.statusCode, 200, `root human_http buildServer must serve ${fontFile}`)
+    assert.match(String(rootFont.headers["content-type"]), /^font\/woff2\b/)
+    assert.ok(rootFont.rawPayload.length > 5000)
+  }
 
   const chromePath = [
     process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
