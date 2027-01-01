@@ -844,3 +844,195 @@ async fn row_3170_hard_error_5s_cooldown_disk_full_then_free_recovers_without_re
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].text.trim_end(), "Sent after disk freed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3170_already_accepted_queued_prompt_reaches_agent_when_history_fails() {
+    let worktree = crate::test_support::TestWorktree::new("row3170-queued-promote-history-fail");
+    let mut app =
+        DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon boots");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row3170-queued-promote",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment attached");
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "default",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .expect("provider run launches");
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = runtime.owned.operational_history_store.clone();
+
+    // 1. Submit first prompt (starts active turn).
+    let p1 = crate::app::KernelPreparedPromptSubmission {
+        session_id: session.id().to_string(),
+        prompt: crate::session::PromptQueueItem::new(
+            "prompt-active-1",
+            attachment.id(),
+            agent.id(),
+            "First active prompt",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let s1 = runtime
+        .owned
+        .submit_local_prepared_prompt_for_provider_run(&p1, Some(run.id()), None)
+        .expect("first prompt starts")
+        .expect("outcome");
+    assert!(matches!(
+        s1.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+
+    // 2. Submit second prompt while agent is busy (already accepted into queue).
+    let p2 = crate::app::KernelPreparedPromptSubmission {
+        session_id: session.id().to_string(),
+        prompt: crate::session::PromptQueueItem::new(
+            "prompt-queued-2",
+            attachment.id(),
+            agent.id(),
+            "Already accepted second prompt",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let s2 = runtime
+        .owned
+        .submit_local_prepared_prompt_for_provider_run(&p2, Some(run.id()), None)
+        .expect("second prompt queues")
+        .expect("outcome");
+    let queued_p2 = match s2.outcome {
+        crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt,
+        other => panic!("expected queued prompt, got {other:?}"),
+    };
+
+    // 3. History fails (e.g., disk full) before first turn ends.
+    store.set_writer_hard_error_for_test(Some("database or disk is full".into()));
+
+    // 4. First turn ends and promotes the already-accepted queued prompt:
+    //    must still return dispatch for `queued_p2` (never leave the agent stuck Working
+    //    without dispatching `queued_p2`) and post a Room notice.
+    let completion = runtime
+        .owned
+        .complete_local_prompt_with_queued_advance(
+            session.id(),
+            agent.id(),
+            Some(run.id()),
+            &queued_p2,
+        )
+        .expect("already-accepted queued prompt must not abort promotion when history fails")
+        .expect("completion");
+    let dispatch = match completion
+        .dispatch
+        .expect("promoted queued prompt must still be dispatched to the agent")
+    {
+        crate::runtime::state::owned::NextPromptDispatch::Submit(dispatch) => dispatch,
+        crate::runtime::state::owned::NextPromptDispatch::Failed(_, err) => {
+            panic!("promoted queued prompt failed instead of submitting: {err}")
+        }
+    };
+    assert_eq!(dispatch.prompt_id, queued_p2.id());
+    assert_eq!(dispatch.prompt, "Already accepted second prompt");
+
+    let notices = runtime.owned.terminal_stream.notice_records();
+    assert!(
+        notices.iter().any(|n| {
+            n.session_id == session.id()
+                && n.agent_id.as_deref() == Some(agent.id())
+                && n.message.contains("history")
+        }),
+        "expected a Room notice explaining the history write failure, got {notices:?}"
+    );
+    store.set_writer_hard_error_for_test(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3170_remote_prompt_submission_refuses_when_history_unwritable_and_leaves_agent_idle() {
+    let worktree = crate::test_support::TestWorktree::new("row3170-remote-admission-refuse");
+    let mut app =
+        DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).expect("daemon boots");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row3170-remote",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment attached");
+    app.agents()
+        .bind_remote_execution(
+            agent.id(),
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: "worker-kernel-1".into(),
+                worker_machine_id: "worker-machine-1".into(),
+                execution_lease_id: "lease-row3170".into(),
+                leased_agent_id: "leased-agent-1".into(),
+                active_worker_provider_run_id: Some("worker-run-1".into()),
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(
+                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                ),
+                worker_worktree_id: None,
+            },
+        )
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let store = runtime.owned.operational_history_store.clone();
+    store.set_writer_hard_error_for_test(Some("database or disk is full".into()));
+
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: session.id().to_string(),
+        prompt: crate::session::PromptQueueItem::new(
+            "prompt-remote-refuse",
+            attachment.id(),
+            agent.id(),
+            "Remote prompt when disk full",
+            crate::session::PromptStatus::Queued,
+        ),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let err = match runtime.owned.submit_remote_prepared_prompt(&prepared) {
+        Err(error) => error,
+        Ok(_) => panic!("remote prompt submission must refuse when history is unwritable"),
+    };
+    assert!(
+        err.to_string().contains(HISTORY_HARD_ERROR_MESSAGE)
+            || err.to_string().contains("database or disk is full"),
+        "expected plain hard-error sentence, got: {err}"
+    );
+    let snap = runtime
+        .owned
+        .session_store
+        .get_session(session.id())
+        .unwrap();
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&snap, agent.id())
+            .is_none(),
+        "refused remote prompt must never leave remote agent stuck Working"
+    );
+    store.set_writer_hard_error_for_test(None);
+}

@@ -1412,6 +1412,11 @@ impl OperationalHistoryStore {
         self.writer.hard_error_notice_count_for_test()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn writer_rejected_record_notice_count_for_test(&self) -> u64 {
+        self.writer.rejected_record_notice_count_for_test()
+    }
+
     pub(super) fn enqueue_direct_sqlite_write(
         &self,
         session_id: Option<&str>,
@@ -1571,7 +1576,7 @@ impl OperationalHistoryStore {
         records: Vec<OperationalHistoryWriteRecord>,
     ) -> Result<Arc<WriteSlot<Result<(), String>>>, DaemonError> {
         if records.is_empty() {
-            self.writer.enqueue_flush()
+            self.writer.enqueue_flush().map(|(slot, _)| slot)
         } else {
             self.writer.enqueue_append(records).map(|(slot, _)| slot)
         }
@@ -1590,11 +1595,21 @@ impl OperationalHistoryStore {
     // Caller holds the projection mutex. Every previously queued record is
     // projected and committed before invalidation, and no new record can enqueue until
     // the protected mutation releases that mutex. No writer takes this mutex.
+    // Bounded so a busy or unwritable history file never holds the projection mutex
+    // indefinitely and blocks unrelated history writes.
     pub fn flush_public_history_appends_locked(&self) -> Result<(), DaemonError> {
-        let slot = self.writer.enqueue_flush()?;
-        block_on_wait(|| slot.wait())
-            .ok_or_else(|| history_writer_error("operational history writer stopped".into()))?
-            .map_err(history_writer_error)
+        let (slot, timeout) = self.writer.enqueue_flush()?;
+        match block_on_wait(|| slot.wait_timeout(timeout)) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(message)) => Err(history_writer_error(message)),
+            None => Err(DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "flush operational history",
+                message:
+                    "The history file stayed busy longer than the flush limit; try again shortly."
+                        .to_string(),
+            }),
+        }
     }
 }
 

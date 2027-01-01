@@ -959,3 +959,223 @@ fn closing_the_store_does_not_wait_longer_than_one_attempt() {
     );
     other.join().unwrap();
 }
+
+#[test]
+fn flush_while_holding_public_history_lock_is_bounded_and_unblocks_later_appends() {
+    let root = TestTempDir::new("history-writer-bounded-flush");
+    let store = std::sync::Arc::new(reopened_store(&root));
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+    let (release, holder) = hold_write_lock(store.path());
+
+    // One pending append stays at the head while the file is held.
+    assert_eq!(
+        store
+            .append_outcome(&make_notice_event(&store, "held-head"))
+            .unwrap(),
+        HistoryWriteOutcome::KeptPending
+    );
+
+    // Thread 2 holds `lock_public_history` (as secret registration, purge, or public history do)
+    // and flushes pending appends.
+    let (flush_started_tx, flush_started_rx) = mpsc::channel();
+    let (flush_done_tx, flush_done_rx) = mpsc::channel();
+    let store_t2 = std::sync::Arc::clone(&store);
+    let t2 = thread::spawn(move || {
+        let _guard = store_t2.lock_public_history().unwrap();
+        let _ = flush_started_tx.send(());
+        let res = store_t2.flush_public_history_appends_locked();
+        let _ = flush_done_tx.send(res);
+    });
+    flush_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    // Give thread 2 a moment to enter the flush wait while holding `lock_public_history`.
+    thread::sleep(Duration::from_millis(50));
+
+    // Thread 3 tries a normal append while the file is still held.
+    let (append_done_tx, append_done_rx) = mpsc::channel();
+    let store_t3 = std::sync::Arc::clone(&store);
+    let t3 = thread::spawn(move || {
+        let started = Instant::now();
+        let res = store_t3.append_outcome(&make_notice_event(&store_t3, "after-flush"));
+        let _ = append_done_tx.send((res, started.elapsed()));
+    });
+
+    // Both flush and the blocked append must settle within the bounded flush window (~5s),
+    // never hanging indefinitely until the external lock clears.
+    let flush_result = flush_done_rx.recv_timeout(Duration::from_secs(7));
+    let append_result = append_done_rx.recv_timeout(Duration::from_secs(2));
+
+    // Always release the external lock before asserting so a red test does not leak threads.
+    let _ = release.send(());
+    holder.join().unwrap();
+    t2.join().unwrap();
+    t3.join().unwrap();
+
+    let flush_res = flush_result.expect("flush while holding public lock must time out cleanly");
+    assert!(
+        flush_res.is_err(),
+        "flush while file remains busy must fail with an error, got {flush_res:?}"
+    );
+    let (append_res, append_elapsed) =
+        append_result.expect("later append must complete once bounded flush releases the lock");
+    assert_eq!(
+        append_res.expect("later append must still be kept pending"),
+        HistoryWriteOutcome::KeptPending
+    );
+    assert!(
+        append_elapsed < Duration::from_secs(7),
+        "append waited too long: {append_elapsed:?}"
+    );
+
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+    assert_eq!(stored_words(&store), ["held-head", "after-flush"]);
+
+    // Disk-full / hard-error with a kept pending write at the head must fail flush promptly
+    // instead of wedging room deletion or secret registration forever.
+    let (release2, holder2) = hold_write_lock(store.path());
+    assert_eq!(
+        store
+            .append_outcome(&make_notice_event(&store, "kept-before-disk-full"))
+            .unwrap(),
+        HistoryWriteOutcome::KeptPending
+    );
+    store.set_writer_hard_error_for_test(Some("database or disk is full".into()));
+    let hard_wait = Instant::now();
+    while store.writer_hard_error_notice_count_for_test() == 0
+        && hard_wait.elapsed() < Duration::from_secs(3)
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        store.writer_hard_error_notice_count_for_test(),
+        1,
+        "kept pending write must hit the injected hard error before releasing the lock"
+    );
+    let _ = release2.send(());
+    holder2.join().unwrap();
+
+    let (hard_flush_tx, hard_flush_rx) = mpsc::channel();
+    let store_t4 = std::sync::Arc::clone(&store);
+    let t4 = thread::spawn(move || {
+        let _guard = store_t4.lock_public_history().unwrap();
+        let _ = hard_flush_tx.send(store_t4.flush_public_history_appends_locked());
+    });
+    let hard_flush = hard_flush_rx.recv_timeout(Duration::from_secs(2));
+    store.set_writer_hard_error_for_test(None);
+    t4.join().unwrap();
+    let hard_flush = hard_flush.expect("flush behind a hard-errored kept write must fail promptly");
+    assert!(
+        hard_flush.is_err(),
+        "flush behind a hard-errored write must return Err, got {hard_flush:?}"
+    );
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        stored_words(&store),
+        ["held-head", "after-flush", "kept-before-disk-full"]
+    );
+}
+
+#[test]
+fn unwritable_record_is_dropped_without_wedging_subsequent_history_writes() {
+    let root = TestTempDir::new("history-writer-record-rejected");
+    let store = reopened_store(&root);
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+
+    // Seed one damaged stored row whose `event_json` cannot be decoded by `commit_upsert_transcript`.
+    {
+        let conn = Connection::open(store.path()).unwrap();
+        conn.execute(
+            OPERATIONAL_HISTORY_INSERT_SQL,
+            rusqlite::params![
+                "evt-corrupt-1",
+                1i64,
+                1_700_000_000_000i64,
+                "provider_output",
+                "session-corrupt",
+                Some("agent-corrupt"),
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Some("corrupt row"),
+                Option::<&str>::None,
+                "",
+                Some("corrupt-row:1"),
+                "{}",
+            ],
+        )
+        .unwrap();
+    }
+
+    // Hold the file so the upsert caller times out (as if kept pending), then release the lock
+    // so the writer hits `FromSqlConversionFailure` on the damaged row in the background.
+    let (release, holder) = hold_write_lock(store.path());
+    let entry = SessionHistoryEntry::provider_output(
+        "session-corrupt",
+        "run-1",
+        Some("agent-corrupt"),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("corrupt-row:1".to_string()),
+        "updated text for corrupt row",
+    );
+    let ctx = HistoryEventTurnContext {
+        session_id: Some("session-corrupt".into()),
+        agent_id: Some("agent-corrupt".into()),
+        ..Default::default()
+    };
+    let _ = store.replace_transcript_by_merge_key(
+        "session-corrupt",
+        Some("agent-corrupt"),
+        "corrupt-row:1",
+        &entry,
+        ctx,
+    );
+    release.send(()).unwrap();
+    holder.join().unwrap();
+
+    // Give the writer time to attempt the damaged upsert and move past it.
+    let wait_start = Instant::now();
+    while store.pending_write_counts().0 > 0 && wait_start.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        store.pending_write_counts().0,
+        0,
+        "one unwritable record must be dropped instead of staying at the head of the queue forever"
+    );
+    assert_eq!(
+        store.writer_rejected_record_notice_count_for_test(),
+        1,
+        "dropping one unwritable record must record a rejected-record notice"
+    );
+    assert_eq!(
+        store.writer_hard_error_notice_count_for_test(),
+        0,
+        "one damaged row must not trigger a storage hard-error notice"
+    );
+    store
+        .ensure_writable_for_admission()
+        .expect("a single damaged row must not poison future history admission");
+    assert_eq!(
+        store
+            .append_outcome(&make_notice_event(&store, "healthy-after-corrupt"))
+            .expect("healthy subsequent append must succeed"),
+        HistoryWriteOutcome::Committed
+    );
+    store
+        .flush_for_shutdown()
+        .expect("shutdown flush must succeed");
+    assert!(
+        stored_words(&store).contains(&"healthy-after-corrupt".to_string()),
+        "healthy subsequent append must commit cleanly"
+    );
+}

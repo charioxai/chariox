@@ -41,6 +41,7 @@ const OPERATIONAL_HISTORY_HARD_ERROR_RETRY_PAUSE: Duration = Duration::from_mill
 const OPERATIONAL_HISTORY_CALLER_WAIT: Duration = Duration::from_millis(1_500);
 const OPERATIONAL_HISTORY_BACKLOGGED_CALLER_WAIT: Duration = Duration::from_millis(50);
 const OPERATIONAL_HISTORY_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+const OPERATIONAL_HISTORY_PUBLIC_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const OPERATIONAL_HISTORY_HARD_ERROR_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub const HISTORY_QUEUE_FULL_MESSAGE: &str =
@@ -349,6 +350,7 @@ pub(super) struct WriterQueueState {
     bytes_limit: usize,
     caller_wait: Duration,
     shutdown_flush_timeout: Duration,
+    public_flush_timeout: Duration,
     hard_error_cooldown: Duration,
     injected_hard_error: Option<String>,
     #[cfg(test)]
@@ -375,6 +377,7 @@ impl Default for WriterQueueState {
             bytes_limit: OPERATIONAL_HISTORY_PENDING_BYTES_LIMIT,
             caller_wait: OPERATIONAL_HISTORY_CALLER_WAIT,
             shutdown_flush_timeout: OPERATIONAL_HISTORY_SHUTDOWN_FLUSH_TIMEOUT,
+            public_flush_timeout: OPERATIONAL_HISTORY_PUBLIC_FLUSH_TIMEOUT,
             hard_error_cooldown: OPERATIONAL_HISTORY_HARD_ERROR_COOLDOWN,
             injected_hard_error: None,
             #[cfg(test)]
@@ -391,6 +394,7 @@ pub(super) struct OperationalHistoryWriterHealth {
     pub(super) committed_records: AtomicU64,
     pub(super) max_batch_records: AtomicU64,
     pub(super) hard_error_notices: AtomicU64,
+    pub(super) rejected_record_notices: AtomicU64,
     pub(super) closing: AtomicBool,
 }
 
@@ -609,10 +613,35 @@ impl OperationalHistoryWriter {
         Ok((slot, wait))
     }
 
-    pub(super) fn enqueue_flush(&self) -> Result<Arc<WriteSlot<Result<(), String>>>, DaemonError> {
+    pub(super) fn enqueue_flush(
+        &self,
+    ) -> Result<(Arc<WriteSlot<Result<(), String>>>, Duration), DaemonError> {
         let slot = WriteSlot::new();
-        let _ = self.enqueue_op(WriterOp::Flush(Arc::clone(&slot)))?;
-        Ok(slot)
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closing {
+            return Err(history_writer_error(
+                "operational history writer stopped".into(),
+            ));
+        }
+        let has_pending = self.shared.pending_records.load(Ordering::Acquire) > 0
+            || self.shared.in_flight.load(Ordering::SeqCst);
+        if has_pending {
+            if let Some((error, _)) = &guard.hard_error {
+                return Err(history_writer_error(error.clone()));
+            }
+        }
+        let timeout = guard.public_flush_timeout;
+        guard.queue.push_back(WriterOp::Flush(Arc::clone(&slot)));
+        let should_wake = guard.worker_waiting;
+        drop(guard);
+        if should_wake {
+            self.shared.cvar.notify_one();
+        }
+        Ok((slot, timeout))
     }
 
     fn enqueue_op(&self, op: WriterOp) -> Result<Duration, DaemonError> {
@@ -795,6 +824,14 @@ impl OperationalHistoryWriter {
             .load(Ordering::Acquire)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn rejected_record_notice_count_for_test(&self) -> u64 {
+        self.shared
+            .health
+            .rejected_record_notices
+            .load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
     pub(super) fn stall_next_commit_for_test(
         &self,
@@ -868,6 +905,25 @@ pub(super) fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
         error.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     )
+}
+
+fn is_sqlite_storage_hard_error(error: &rusqlite::Error) -> bool {
+    crate::durable_state::storage_full::is_storage_full(error)
+        || matches!(
+            error.sqlite_error_code(),
+            Some(
+                rusqlite::ErrorCode::SystemIoFailure
+                    | rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::DatabaseCorrupt
+                    | rusqlite::ErrorCode::NotADatabase
+                    | rusqlite::ErrorCode::OutOfMemory
+                    | rusqlite::ErrorCode::PermissionDenied
+                    | rusqlite::ErrorCode::FileLockingProtocolFailed
+                    | rusqlite::ErrorCode::AuthorizationForStatementDenied
+                    | rusqlite::ErrorCode::NoLargeFileSupport
+            )
+        )
 }
 
 fn push_unique_identity(
@@ -1096,7 +1152,7 @@ fn run_operational_history_writer(
                     let _ = release.recv();
                 }
                 if let Some(msg) = injected {
-                    Err(AttemptError::Hard(msg.clone()))
+                    Err(AttemptError::StorageHard(msg.clone()))
                 } else {
                     commit_append_batch(&mut connection, ops, *record_count, &projector)
                         .map(|()| AttemptOutcome::Appended {
@@ -1107,7 +1163,7 @@ fn run_operational_history_writer(
             }
             MovedWork::Upsert { op, injected } => {
                 if let Some(msg) = injected {
-                    Err(AttemptError::Hard(msg.clone()))
+                    Err(AttemptError::StorageHard(msg.clone()))
                 } else {
                     commit_upsert_transcript(
                         &mut connection,
@@ -1126,7 +1182,7 @@ fn run_operational_history_writer(
             }
             MovedWork::Archive { op, injected } => {
                 if let Some(msg) = injected {
-                    Err(AttemptError::Hard(msg.clone()))
+                    Err(AttemptError::StorageHard(msg.clone()))
                 } else {
                     commit_archive_items(&mut connection, &op.items)
                         .map(|()| AttemptOutcome::Archived)
@@ -1135,7 +1191,7 @@ fn run_operational_history_writer(
             }
             MovedWork::DirectSql { op, injected } => {
                 if let Some(msg) = injected {
-                    Err(AttemptError::Hard(msg.clone()))
+                    Err(AttemptError::StorageHard(msg.clone()))
                 } else {
                     (op.work)(&mut connection)
                         .map(|()| AttemptOutcome::DirectSqlCommitted)
@@ -1306,7 +1362,7 @@ fn run_operational_history_writer(
                         .wait_timeout(guard, OPERATIONAL_HISTORY_BUSY_PAUSE);
                 }
             }
-            Err(AttemptError::Hard(detail)) => {
+            Err(AttemptError::StorageHard(detail)) => {
                 #[cfg(test)]
                 {
                     let stall = {
@@ -1429,6 +1485,155 @@ fn run_operational_history_writer(
                     }
                 }
             }
+            Err(AttemptError::RecordRejected(detail)) => {
+                // One unwritable record (damaged existing row, constraint, conversion
+                // error) must not poison `guard.hard_error` or wedge healthy subsequent
+                // writes. For a multi-op append batch, isolate per request so only the
+                // failing request is dropped.
+                match moved_work {
+                    MovedWork::Append { mut ops, .. } if ops.len() > 1 => {
+                        let mut requeue: Vec<WriterOp> = Vec::new();
+                        let mut dropped_any = false;
+                        {
+                            let mut drain_iter = ops.drain(..);
+                            while let Some(req) = drain_iter.next() {
+                                let req_records = req.records.len();
+                                let req_bytes = req.bytes;
+                                match commit_append_batch(
+                                    &mut connection,
+                                    std::slice::from_ref(&req),
+                                    req_records,
+                                    &projector,
+                                )
+                                .map_err(AttemptError::from_sqlite)
+                                {
+                                    Ok(()) => {
+                                        shared
+                                            .pending_records
+                                            .fetch_sub(req_records, Ordering::AcqRel);
+                                        shared.pending_bytes.fetch_sub(req_bytes, Ordering::AcqRel);
+                                        shared
+                                            .health
+                                            .committed_batches
+                                            .fetch_add(1, Ordering::AcqRel);
+                                        shared
+                                            .health
+                                            .committed_records
+                                            .fetch_add(req_records as u64, Ordering::AcqRel);
+                                        shared
+                                            .health
+                                            .max_batch_records
+                                            .fetch_max(req_records as u64, Ordering::AcqRel);
+                                        if req_records > 0 {
+                                            committed_revision.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                        req.response.complete(Ok(()));
+                                    }
+                                    Err(AttemptError::RecordRejected(item_detail)) => {
+                                        dropped_any = true;
+                                        shared
+                                            .pending_records
+                                            .fetch_sub(req_records, Ordering::AcqRel);
+                                        shared.pending_bytes.fetch_sub(req_bytes, Ordering::AcqRel);
+                                        shared
+                                            .health
+                                            .rejected_record_notices
+                                            .fetch_add(1, Ordering::AcqRel);
+                                        crate::logging::error_with_fields(
+                                            "daemon.history_writer",
+                                            "dropping unwritable operational history record so subsequent writes continue",
+                                            serde_json::json!({
+                                                "error": item_detail,
+                                                "dropped_records": req_records,
+                                            }),
+                                        );
+                                        req.response.complete(Err(item_detail));
+                                    }
+                                    Err(AttemptError::Busy(_) | AttemptError::StorageHard(_)) => {
+                                        requeue.push(WriterOp::Append(req));
+                                        requeue.extend(drain_iter.by_ref().map(WriterOp::Append));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        reusable_ops = ops;
+                        let notify_drained = {
+                            let mut guard = shared
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            shared.in_flight.store(false, Ordering::SeqCst);
+                            for op in requeue.into_iter().rev() {
+                                guard.queue.push_front(op);
+                            }
+                            if dropped_any && !guard.pending_upsert_identities.is_empty() {
+                                rebuild_pending_merge_keys(&mut guard);
+                            }
+                            let drained = if guard.queue.is_empty() {
+                                guard.busy_backlogged = false;
+                                guard.busy_warned = false;
+                                guard.pending_upsert_identities.clear();
+                                guard.drain_waiters > 0
+                            } else {
+                                false
+                            };
+                            shared.sync_post_commit_flags(&guard);
+                            drained
+                        };
+                        if notify_drained {
+                            shared.drained_cvar.notify_all();
+                        }
+                    }
+                    other => {
+                        let (dropped_records, dropped_bytes) = other.accounted_counts();
+                        shared
+                            .pending_records
+                            .fetch_sub(dropped_records, Ordering::AcqRel);
+                        shared
+                            .pending_bytes
+                            .fetch_sub(dropped_bytes, Ordering::AcqRel);
+                        let notify_drained = {
+                            let mut guard = shared
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            shared.in_flight.store(false, Ordering::SeqCst);
+                            if !guard.pending_upsert_identities.is_empty() {
+                                rebuild_pending_merge_keys(&mut guard);
+                            }
+                            let drained = if guard.queue.is_empty() {
+                                guard.busy_backlogged = false;
+                                guard.busy_warned = false;
+                                guard.pending_upsert_identities.clear();
+                                guard.drain_waiters > 0
+                            } else {
+                                false
+                            };
+                            shared.sync_post_commit_flags(&guard);
+                            drained
+                        };
+                        if notify_drained {
+                            shared.drained_cvar.notify_all();
+                        }
+                        shared
+                            .health
+                            .rejected_record_notices
+                            .fetch_add(1, Ordering::AcqRel);
+                        crate::logging::error_with_fields(
+                            "daemon.history_writer",
+                            "dropping unwritable operational history record so subsequent writes continue",
+                            serde_json::json!({
+                                "error": detail,
+                                "dropped_records": dropped_records,
+                            }),
+                        );
+                        for op in other.into_ops() {
+                            op.fail(detail.clone());
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1489,15 +1694,18 @@ enum AttemptOutcome {
 
 enum AttemptError {
     Busy(String),
-    Hard(String),
+    StorageHard(String),
+    RecordRejected(String),
 }
 
 impl AttemptError {
     fn from_sqlite(error: rusqlite::Error) -> Self {
         if is_sqlite_busy(&error) {
             Self::Busy(error.to_string())
+        } else if is_sqlite_storage_hard_error(&error) {
+            Self::StorageHard(error.to_string())
         } else {
-            Self::Hard(error.to_string())
+            Self::RecordRejected(error.to_string())
         }
     }
 }

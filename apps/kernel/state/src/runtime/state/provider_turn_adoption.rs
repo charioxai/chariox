@@ -208,14 +208,20 @@ impl KernelRuntimeState {
             // A held task's notification turn waits behind another prompt: its output is the
             // held task's, not that prompt's, from here on.
             let agent = owned.agent_store.get_agent(agent_id)?;
-            owned.append_resumed_prompt_history(
+            if let Err(error) = owned.append_resumed_prompt_history(
                 session_id,
                 &self.ensure_agent_message_attachment(session_id, &agent)?,
                 agent_id,
                 PROVIDER_OWN_TURN_TEXT,
                 &held_prompt,
                 crate::session::unix_epoch_ms(),
-            )?;
+            ) {
+                owned.notify_accepted_prompt_history_write_failed(
+                    session_id,
+                    Some(agent_id),
+                    &error,
+                );
+            }
         }
         // A receipt can precede opening the held segment, which must come before the fold.
         self.fold_delivered_prompt_into_pending_held_turn(&session, agent_id, provider_run_id)?;
@@ -318,14 +324,20 @@ impl KernelRuntimeState {
                 if let Some(prompt) = resume_prompt {
                     // The notification's ending batch is now in its held segment. Restore the prompt
                     // written before or during it, so the following answer belongs to that prompt alone.
-                    self.owned.append_resumed_prompt_history(
+                    if let Err(error) = self.owned.append_resumed_prompt_history(
                         session_id,
                         prompt.source_attachment_id(),
                         &agent_id,
                         prompt.prompt(),
                         prompt.id(),
                         crate::session::unix_epoch_ms(),
-                    )?;
+                    ) {
+                        self.owned.notify_accepted_prompt_history_write_failed(
+                            session_id,
+                            Some(&agent_id),
+                            &error,
+                        );
+                    }
                 }
                 for task in self.owned.held_tasks_after_notification(
                     session_id,
@@ -441,18 +453,26 @@ impl KernelRuntimeState {
             OwnTurnBinding::Held { .. } if segment_open => {}
             // A held child's task exists and stays Working; the turn resumes its prompt, and the
             // task's answer reads this segment too.
-            OwnTurnBinding::Held { .. } => owned.append_resumed_prompt_history(
-                session_id,
-                prompt.source_attachment_id(),
-                agent_id,
-                PROVIDER_OWN_TURN_TEXT,
-                prompt.id(),
-                started_at_ms,
-            )?,
+            OwnTurnBinding::Held { .. } => {
+                if let Err(error) = owned.append_resumed_prompt_history(
+                    session_id,
+                    prompt.source_attachment_id(),
+                    agent_id,
+                    PROVIDER_OWN_TURN_TEXT,
+                    prompt.id(),
+                    started_at_ms,
+                ) {
+                    owned.notify_accepted_prompt_history_write_failed(
+                        session_id,
+                        Some(agent_id),
+                        &error,
+                    );
+                }
+            }
             // Any other turn begins its own task, and its answer is the output after its own
             // boundary.
             OwnTurnBinding::Fresh => {
-                owned.append_user_prompt_history(
+                if let Err(error) = owned.append_user_prompt_history(
                     session_id,
                     prompt.source_attachment_id(),
                     agent_id,
@@ -464,7 +484,13 @@ impl KernelRuntimeState {
                     None,
                     Some(started_at_ms),
                     None,
-                )?;
+                ) {
+                    owned.notify_accepted_prompt_history_write_failed(
+                        session_id,
+                        Some(agent_id),
+                        &error,
+                    );
+                }
                 owned.note_started_prompt_sent_at(session_id, agent_id, started_at_ms)?;
                 if owned.config_projection.snapshot().room_agent_tools {
                     owned.ensure_agent_task(

@@ -1560,12 +1560,21 @@ impl KernelRuntimeOwnedState {
         // turn start. Persist the activation time here so history hydration
         // cannot place a promoted prompt inside the preceding active turn.
         let prompt_sent_at_ms = crate::session::unix_epoch_ms();
-        self.append_started_user_prompt_history(
+        if let Err(error) = self.append_started_user_prompt_history(
             session_id,
             source_attachment_id,
             prompt,
             prompt_sent_at_ms,
-        )?;
+        ) {
+            // The prompt was already accepted and promoted to the active turn.
+            // Keep dispatching so the message is never lost or stranded in Working,
+            // and notify the Room that its history boundary could not be written.
+            self.notify_accepted_prompt_history_write_failed(
+                session_id,
+                Some(prompt.target_agent_id()),
+                &error,
+            );
+        }
         self.note_started_prompt_sent_at(session_id, prompt.target_agent_id(), prompt_sent_at_ms)?;
         Ok(prompt_sent_at_ms)
     }
