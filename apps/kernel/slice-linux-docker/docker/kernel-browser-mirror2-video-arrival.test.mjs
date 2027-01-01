@@ -1211,26 +1211,27 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(screenshotCalls, 1, 'must not compete with new live display startup when still is already painted');
   assert.equal(stream.tilesPending, false, 'already-backed video does not schedule extra retry while display starts');
 
-  // 6. Right after scroll settles (160ms < 320ms grace window), Mirror2.tiles() defers slow screenshot crops
-  //    so the viewer's region resolve() arrives first without queuing behind Page.captureScreenshot().
+  // 6. Right after scroll settles (160ms < 320ms grace window), an ALREADY-BACKED tile defers its screenshot refresh
+  //    so the viewer's region resolve() arrives first without queuing behind Page.captureScreenshot(), while an
+  //    UNBACKED tile (no still yet) captures immediately so the first picture is never delayed.
   active.clear();
   presented.clear();
-  stream.realStills.clear();
+  stream.realStills.add('n2');
   stream.tileHashes.clear();
   stream.deferredVideoShots.clear();
   stream.movedAt = Date.now() - 160;
   stream.tilesAt = 0;
   const outGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.equal(outGrace.length, 0, 'post-scroll grace window must defer screenshot crop so viewer resolve() runs first');
-  assert.equal(screenshotCalls, 1, 'must not call screenshot() during post-scroll grace window');
+  assert.equal(outGrace.length, 0, 'post-scroll grace window must defer screenshot refresh for already-backed tile');
+  assert.equal(screenshotCalls, 1, 'must not call screenshot() during post-scroll grace window for already-backed tile');
   assert.equal(stream.tilesPending, true, 'grace-deferred screenshot stays pending');
-  assert.equal(stream.deferredVideoShots.has('n2'), true, 'unbacked video deferred during grace window is tracked for quiet backup still');
   assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires (no spin)');
 
-  // Once the 320ms grace window has elapsed with no starting live display, screenshot fallback captures immediately.
-  stream.movedAt = Date.now() - 400;
+  // An unbacked tile (!realStills.has) MUST NOT wait for the 320ms grace window so first picture is never delayed.
+  stream.realStills.delete('n2');
+  stream.movedAt = Date.now() - 160;
   stream.tilesAt = 0;
-  const outAfterGrace = await mirror.tiles(world, tab, stream, false, true, false, false);
-  assert.equal(outAfterGrace.length, 1, 'after grace window expires with no live display, screenshot fallback runs');
+  const outUnbacked = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outUnbacked.length, 1, 'unbacked tile must capture first still immediately without 320ms grace delay');
   assert.equal(screenshotCalls, 2);
 });

@@ -3659,15 +3659,19 @@ export class Mirror2 {
     // Never hold stream.chain inside a slow Page.captureScreenshot() ahead of a queued region lease resolve/validate.
     if ((stream.regionWaiting ?? 0) > 0) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     // Give the viewer's post-scroll region resolve (SCROLL_SETTLE_MS + openSurface + RPC) a short grace window
-    // on headed H.264 hosts before taking a slow viewport screenshot crop, so live video startup is never queued
-    // behind Page.captureScreenshot().
+    // on headed H.264 hosts before refreshing an ALREADY-BACKED tile via slow viewport screenshot crop, so live
+    // video startup is never queued behind a still upgrade while unbacked tiles still get their first still at once.
     if (this.host.h264 !== false && this.host.chromium?.display && stream.movedAt > 0) {
       const graceUntil = stream.movedAt + POST_SCROLL_SHOT_GRACE_MS;
       if (Date.now() < graceUntil) {
-        for (const b of shots) if (b.video && !stream.realStills.has(b.id)) stream.deferredVideoShots.add(b.id);
-        stream.tilesAt = Math.min(stream.tilesAt, graceUntil - TILE_REFRESH_MS);
-        stream.tilesPending = true;
-        return out;
+        const backedShots = shots.filter(b => stream.realStills.has(b.id));
+        if (backedShots.length) {
+          stream.tilesAt = Math.min(stream.tilesAt, graceUntil - TILE_REFRESH_MS);
+          stream.tilesPending = true;
+          const backedIds = new Set(backedShots.map(b => b.id));
+          shots.splice(0, shots.length, ...shots.filter(b => !backedIds.has(b.id)));
+          if (!shots.length) return out;
+        }
       }
     }
     // Never compete with an actively starting live region display (hasActiveDisplay && !hasPresentedDisplay):
