@@ -2216,33 +2216,29 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     let attachment_id = command.attachment_id.clone();
                     let ran_fresh = std::sync::atomic::AtomicBool::new(false);
                     let display_event_failed = std::sync::atomic::AtomicBool::new(false);
-                    let mut turn = turn;
-                    let settled = runtime
-                        .external_agent_ledger
-                        .run_local(&cache_command_id, fingerprint, async {
-                            ran_fresh.store(true, std::sync::atomic::Ordering::Release);
-                            let reach_ready = if let Some(reach_id) = reach_unlock_wait {
-                                router
-                                    .runtime_state()
-                                    .wait_and_authorize_reach(&reach_id, &request, false)
-                                    .await
-                            } else {
-                                Ok(())
-                            };
-                            let response = match reach_ready {
-                                Ok(()) => {
-                                    let turn = match turn.take() {
-                                        Some(turn) => turn.enter(false).await,
-                                        None => None,
-                                    };
-                                    crate::transport::relay_client::serve_holding(
-                                        turn,
-                                        Box::pin(router.dispatch(command, request)),
-                                    )
-                                    .await
-                                }
-                                Err(error) => Err(error),
-                            };
+                    let turn = match turn {
+                        Some(turn) => turn.enter(false).await,
+                        None => None,
+                    };
+                    let settled = crate::transport::relay_client::serve_holding(
+                        turn,
+                        Box::pin(runtime.external_agent_ledger.run_local(
+                            &cache_command_id,
+                            fingerprint,
+                            async {
+                                ran_fresh.store(true, std::sync::atomic::Ordering::Release);
+                                let reach_ready = if let Some(reach_id) = reach_unlock_wait {
+                                    router
+                                        .runtime_state()
+                                        .wait_and_authorize_reach(&reach_id, &request, false)
+                                        .await
+                                } else {
+                                    Ok(())
+                                };
+                                let response = match reach_ready {
+                                    Ok(()) => router.dispatch(command, request).await,
+                                    Err(error) => Err(error),
+                                };
                             match response {
                                 Ok(response) => {
                                     let mut value =
@@ -2286,8 +2282,9 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                                     })
                                 }
                             }
-                        })
-                        .await;
+                        }),
+                    ))
+                    .await;
                     if display_event_failed.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }

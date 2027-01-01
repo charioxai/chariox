@@ -12,6 +12,22 @@ pub fn is_receipt_capacity_error(error: &io::Error) -> bool {
         .is_some_and(|error| error.is::<ReceiptCapacityError>())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "corrupt at-most-once receipt storage (journal={journal_corrupt}, expired={expired_corrupt})"
+)]
+pub struct AtMostOnceCorruptionError {
+    pub journal_corrupt: bool,
+    pub expired_corrupt: bool,
+}
+
+pub fn at_most_once_corruption_error(error: &io::Error) -> Option<AtMostOnceCorruptionError> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<AtMostOnceCorruptionError>())
+        .copied()
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("receipt expired")]
 struct ReceiptExpiredError;
@@ -85,22 +101,7 @@ impl CommandResultCache {
         fingerprint: &CommandFingerprint,
         response: &Value,
     ) -> Result<(), u64> {
-        Self::receipt_room_within(
-            command_id,
-            fingerprint,
-            response,
-            COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES,
-        )
-    }
-
-    /// Whether `response` fits within `max_record_bytes` (capped at the persisted record limit).
-    pub fn receipt_room_within(
-        command_id: &str,
-        fingerprint: &CommandFingerprint,
-        response: &Value,
-        max_record_bytes: u64,
-    ) -> Result<(), u64> {
-        let cap = max_record_bytes.min(COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES);
+        let cap = COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES;
         let record = PersistentCommandResult {
             command_id: command_id.to_string(),
             completed_at_ms: crate::session::unix_epoch_ms(),

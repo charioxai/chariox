@@ -10,9 +10,9 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::runtime_transport::command_cache::{
-    is_receipt_capacity_error, is_receipt_expired_error, quarantine_damaged_at_most_once_files,
-    should_persist_completed_result, CommandConflictDetail, CommandFingerprint, CommandReservation,
-    CommandResultCache, ReceiptStatus,
+    at_most_once_corruption_error, is_receipt_capacity_error, is_receipt_expired_error,
+    quarantine_damaged_at_most_once_files, should_persist_completed_result, CommandConflictDetail,
+    CommandFingerprint, CommandReservation, CommandResultCache, ReceiptStatus,
 };
 
 /// A refusal or failure the request itself ended with.
@@ -39,9 +39,6 @@ pub enum Settled {
 /// after 512 terminal inputs and locked an agent out of state-changing requests for a day.
 const RECEIPT_WINDOW_MS: u64 = 15 * 60 * 1_000;
 const LEDGER_ENTRIES: usize = 4096;
-/// Bound each persisted receipt so 4096 live entries stay well below the 50 MiB
-/// compaction threshold (4096 * 8 KiB = 32 MiB) and can never approach the 100 MiB load limit.
-const LEDGER_MAX_PERSISTED_RECEIPT_BYTES: u64 = 8 * 1024;
 
 #[cfg(any(test, feature = "test-support"))]
 type TestPauseSlot = Arc<
@@ -131,41 +128,54 @@ impl GatewayLedger {
     }
 
     fn open_expiring(path: PathBuf, receipt_window_ms: u64, max_entries: usize) -> Self {
-        match CommandResultCache::new_at_most_once_expiring(
-            path.clone(),
-            receipt_window_ms,
-            max_entries,
-        ) {
-            Ok(cache) => Self {
-                cache: Some(Arc::new(cache)),
-                #[cfg(any(test, feature = "test-support"))]
-                settlement_pause: Arc::new(tokio::sync::Mutex::new(None)),
-            },
-            Err(error) => {
-                let (kept_journal, kept_expired) = quarantine_damaged_at_most_once_files(&path);
-                crate::logging::warn_with_fields(
-                    "daemon.kernel_gateway",
-                    "The saved command ledger was damaged; moved it aside and started a fresh ledger.",
-                    json!({
-                        "path": path.display().to_string(),
-                        "kept_beside": kept_journal.as_ref().map(|p| p.display().to_string()),
-                        "kept_expired_beside": kept_expired.as_ref().map(|p| p.display().to_string()),
-                        "error": error.to_string(),
-                    }),
-                );
-                let cache = CommandResultCache::new_at_most_once_expiring(
-                    path,
-                    receipt_window_ms,
-                    max_entries,
-                )
-                .ok()
-                .map(Arc::new);
-                Self {
-                    cache,
-                    #[cfg(any(test, feature = "test-support"))]
-                    settlement_pause: Arc::new(tokio::sync::Mutex::new(None)),
+        let mut cache = None;
+        for _ in 0..3 {
+            match CommandResultCache::new_at_most_once_expiring(
+                path.clone(),
+                receipt_window_ms,
+                max_entries,
+            ) {
+                Ok(opened) => {
+                    cache = Some(Arc::new(opened));
+                    break;
+                }
+                Err(error) => {
+                    let Some(corruption) = at_most_once_corruption_error(&error) else {
+                        crate::logging::warn_with_fields(
+                            "daemon.kernel_gateway",
+                            "The saved command ledger could not be opened; failing closed without moving ledger files.",
+                            json!({
+                                "path": path.display().to_string(),
+                                "error": error.to_string(),
+                            }),
+                        );
+                        break;
+                    };
+                    let (kept_journal, kept_expired) = quarantine_damaged_at_most_once_files(
+                        &path,
+                        corruption.journal_corrupt,
+                        corruption.expired_corrupt,
+                    );
+                    crate::logging::warn_with_fields(
+                        "daemon.kernel_gateway",
+                        "The saved command ledger was damaged; moved the damaged file aside and continued.",
+                        json!({
+                            "path": path.display().to_string(),
+                            "kept_beside": kept_journal.as_ref().map(|p| p.display().to_string()),
+                            "kept_expired_beside": kept_expired.as_ref().map(|p| p.display().to_string()),
+                            "error": error.to_string(),
+                        }),
+                    );
+                    if kept_journal.is_none() && kept_expired.is_none() {
+                        break;
+                    }
                 }
             }
+        }
+        Self {
+            cache,
+            #[cfg(any(test, feature = "test-support"))]
+            settlement_pause: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -282,12 +292,8 @@ impl GatewayLedger {
                                     || fingerprint.command_type() != "interaction.respond"));
                         if exclude_details {
                             stored_of(&Ok(completed_without_details(response)))
-                        } else if compact_writes {
-                            stored_of(&Ok(response.clone()))
                         } else {
-                            let mut compact_receipt = response.clone();
-                            super::write_receipt::compact(&mut compact_receipt);
-                            stored_of(&Ok(compact_receipt))
+                            stored_of(&Ok(response.clone()))
                         }
                     }
                     Err(failure) if failure.retryable => {
@@ -295,17 +301,7 @@ impl GatewayLedger {
                     }
                     Err(failure) => stored_of(&Err(failure.clone())),
                 };
-                // Keep each persisted receipt bounded so 4096 entries stay below compaction
-                // and load limits. Gateway live callers only replace the live result when a
-                // single reply exceeds the full 256 KiB record limit.
-                let exceeds_full_record =
-                    CommandResultCache::receipt_room(key, &fingerprint, &stored).is_err();
-                if let Err(limit) = CommandResultCache::receipt_room_within(
-                    key,
-                    &fingerprint,
-                    &stored,
-                    LEDGER_MAX_PERSISTED_RECEIPT_BYTES,
-                ) {
+                if let Err(limit) = CommandResultCache::receipt_room(key, &fingerprint, &stored) {
                     let compacted = match &result {
                         Ok(response) => Ok(completed_without_details(response)),
                         Err(failure) => {
@@ -323,7 +319,7 @@ impl GatewayLedger {
                         }
                     };
                     stored = stored_of(&compacted);
-                    if compact_writes && exceeds_full_record {
+                    if compact_writes {
                         result = compacted;
                     }
                 }
@@ -336,10 +332,13 @@ impl GatewayLedger {
                     Err(_) => Settled::OutcomeUnknown,
                 }
             }
-            Ok(CommandReservation::Wait(wait)) => match wait.await {
-                Ok(cached) => decode(*cached.response_value()),
-                Err(_) => Settled::OutcomeUnknown,
-            },
+            Ok(CommandReservation::Wait(wait)) => {
+                drop(execute);
+                match wait.await {
+                    Ok(cached) => decode(*cached.response_value()),
+                    Err(_) => Settled::OutcomeUnknown,
+                }
+            }
             Ok(CommandReservation::Conflict(detail)) => Settled::Conflict(detail),
             Err(error) if is_receipt_expired_error(&error) => Settled::OutcomeUnknown,
             Err(error) if is_receipt_capacity_error(&error) => Settled::Unavailable(
@@ -2015,5 +2014,317 @@ mod tests {
             1,
             "damaged ledger must be kept aside for inspection"
         );
+    }
+
+    #[tokio::test]
+    async fn row3296_20kb_output_is_preserved_on_replay_and_gateway_status() {
+        let dir = crate::test_support::TestTempDir::new("row3296-20kb-preserve");
+        let path = dir.path().join("ledger.jsonl");
+        let stdout_20kb = "o".repeat(20_000);
+        let answer = json!({"ShellCommandCompleted": {"result": {
+            "session_id": "room", "exit_code": 0, "stdout": stdout_20kb
+        }}});
+        let key_gw = key_for_grant("paired-key", "grant-a", "cmd-20kb-gw");
+        let key_local = "local-20kb";
+
+        let ledger = GatewayLedger::open(path.clone());
+        let first_gw = ledger
+            .run(
+                &key_gw,
+                fingerprint(&create()).with_gateway_grant("grant-a"),
+                async { Ok(answer.clone()) },
+            )
+            .await;
+        assert!(matches!(first_gw, Settled::Done(Ok(ref v)) if v == &answer));
+        let first_local = ledger
+            .run_local(key_local, fingerprint(&create()), async {
+                Ok(answer.clone())
+            })
+            .await;
+        assert!(matches!(first_local, Settled::Done(Ok(ref v)) if v == &answer));
+        drop(ledger);
+
+        let reopened = GatewayLedger::open(path);
+        let replay_gw = reopened
+            .run(
+                &key_gw,
+                fingerprint(&create()).with_gateway_grant("grant-a"),
+                async { panic!("gateway 20KB receipt must replay without re-running") },
+            )
+            .await;
+        assert!(
+            matches!(replay_gw, Settled::Done(Ok(ref v)) if v == &answer),
+            "20KB gateway replay must keep its full output, got: {replay_gw:?}"
+        );
+        let status_gw = reopened
+            .status(&key_gw, "grant-a")
+            .await
+            .expect("status read must succeed");
+        assert!(
+            matches!(
+                status_gw,
+                crate::local::GatewayCommandStatus::Ran {
+                    result: crate::local::GatewayCommandResult::Response(ref v)
+                } if v == &answer
+            ),
+            "GetGatewayCommandStatus must return the full 20KB output, got: {status_gw:?}"
+        );
+        let replay_local = reopened
+            .run_local(key_local, fingerprint(&create()), async {
+                panic!("local 20KB receipt must replay without re-running")
+            })
+            .await;
+        assert!(
+            matches!(replay_local, Settled::Done(Ok(ref v)) if v == &answer),
+            "20KB local replay must keep its full output, got: {replay_local:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row3296_valid_last_line_without_newline_keeps_receipt_and_allows_clean_next_append() {
+        let dir = crate::test_support::TestTempDir::new("row3296-no-trailing-nl");
+        let path = dir.path().join("external-ledger.jsonl");
+
+        let ledger = GatewayLedger::open(path.clone());
+        let first = ledger
+            .run_local("k-no-nl", fingerprint(&create()), async {
+                Ok(json!({"SessionCreated": {"session": {"id": "room-1"}}}))
+            })
+            .await;
+        assert!(matches!(first, Settled::Done(Ok(_))));
+        drop(ledger);
+
+        // Simulate a crash after writing the complete JSON record but before writing '\n'.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let trimmed = raw.trim_end_matches('\n');
+        std::fs::write(&path, trimmed).unwrap();
+
+        let after_first_restart = GatewayLedger::open(path.clone());
+        let replayed = after_first_restart
+            .run_local("k-no-nl", fingerprint(&create()), async {
+                panic!("valid receipt lacking trailing newline must still replay")
+            })
+            .await;
+        assert!(matches!(replayed, Settled::Done(Ok(_))));
+
+        let second = after_first_restart
+            .run_local("k-second", fingerprint(&create()), async {
+                Ok(json!({"SessionCreated": {"session": {"id": "room-2"}}}))
+            })
+            .await;
+        assert!(matches!(second, Settled::Done(Ok(_))));
+        drop(after_first_restart);
+
+        // Second restart must load both records cleanly without quarantining the ledger.
+        let after_second_restart = GatewayLedger::open(path.clone());
+        let replay_1 = after_second_restart
+            .run_local("k-no-nl", fingerprint(&create()), async {
+                panic!("first receipt must survive the second restart without quarantine")
+            })
+            .await;
+        assert!(matches!(replay_1, Settled::Done(Ok(_))));
+        let replay_2 = after_second_restart
+            .run_local("k-second", fingerprint(&create()), async {
+                panic!("second receipt must survive the second restart without quarantine")
+            })
+            .await;
+        assert!(matches!(replay_2, Settled::Done(Ok(_))));
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("external-ledger.jsonl.damaged-")
+            })
+            .collect();
+        assert!(
+            backups.is_empty(),
+            "complete final line without newline must be healed, not quarantined later"
+        );
+    }
+
+    #[tokio::test]
+    async fn row3296_non_corruption_open_errors_fail_closed_without_quarantine() {
+        // 1. Oversized .expired (> 50 MiB load limit) must fail closed without moving files.
+        let dir = crate::test_support::TestTempDir::new("row3296-oversized-expired");
+        let path = dir.path().join("external-ledger.jsonl");
+        let ledger = GatewayLedger::open(path.clone());
+        let first = ledger
+            .run_local("k-keep", fingerprint(&create()), async {
+                Ok(json!({"SessionCreated": {"session": {"id": "room-1"}}}))
+            })
+            .await;
+        assert!(matches!(first, Settled::Done(Ok(_))));
+        drop(ledger);
+
+        let expired_path = path.with_extension("expired");
+        let oversized = std::fs::File::create(&expired_path).unwrap();
+        oversized.set_len(50 * 1024 * 1024 + 65).unwrap();
+        drop(oversized);
+
+        let failed = GatewayLedger::open(path.clone());
+        let res = failed
+            .run_local("k-after-oversized", fingerprint(&create()), async {
+                panic!("fail-closed ledger must not execute commands")
+            })
+            .await;
+        assert!(matches!(res, Settled::Unavailable(_)));
+        assert!(
+            path.exists(),
+            "journal must not be quarantined on load limit"
+        );
+        assert!(
+            expired_path.exists(),
+            "oversized .expired must not be quarantined on load limit"
+        );
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".damaged-"))
+            .collect();
+        assert!(
+            backups.is_empty(),
+            "load-limit failure must not quarantine files: {backups:?}"
+        );
+
+        // 2. Non-regular-file OS error (directory at journal path) must fail closed without quarantine.
+        let dir2 = crate::test_support::TestTempDir::new("row3296-dir-journal");
+        let dir_journal = dir2.path().join("external-ledger.jsonl");
+        std::fs::create_dir(&dir_journal).unwrap();
+        let failed2 = GatewayLedger::open(dir_journal.clone());
+        let res2 = failed2
+            .run_local("k-dir", fingerprint(&create()), async {
+                panic!("fail-closed ledger must not execute commands")
+            })
+            .await;
+        assert!(matches!(res2, Settled::Unavailable(_)));
+        assert!(
+            dir_journal.is_dir(),
+            "non-regular path must remain untouched on OS error"
+        );
+    }
+
+    #[tokio::test]
+    async fn row3296_corrupt_journal_preserves_healthy_expired_fence_and_mode_0600() {
+        let dir = crate::test_support::TestTempDir::new("row3296-keep-expired");
+        let path = dir.path().join("external-ledger.jsonl");
+        let ledger = GatewayLedger::open_expiring(path.clone(), 0, 1);
+        let first = ledger
+            .run_local("k-expired", fingerprint(&create()), async {
+                Ok(json!({"SessionCreated": {"session": {"id": "room-1"}}}))
+            })
+            .await;
+        assert!(matches!(first, Settled::Done(Ok(_))));
+        let second = ledger
+            .run_local("k-second", fingerprint(&create()), async {
+                Ok(json!({"SessionCreated": {"session": {"id": "room-2"}}}))
+            })
+            .await;
+        assert!(matches!(second, Settled::Done(Ok(_))));
+        drop(ledger);
+
+        let expired_path = path.with_extension("expired");
+        assert!(expired_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&expired_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, ".expired file must be created with mode 0600");
+        }
+
+        // Corrupt only the journal; leave .expired intact.
+        std::fs::write(&path, b"{not valid json}\n{\"still\":\"bad\"}\n").unwrap();
+
+        let reopened = GatewayLedger::open_expiring(path.clone(), 0, 4);
+        assert!(
+            expired_path.exists(),
+            "healthy .expired fence must remain in place when only journal is corrupt"
+        );
+        let expired_backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("external-ledger.expired.damaged-")
+            })
+            .collect();
+        assert!(
+            expired_backups.is_empty(),
+            "healthy .expired must not be quarantined"
+        );
+        let replay_expired = reopened
+            .run_local("k-expired", fingerprint(&create()), async {
+                panic!("expired command_id must remain fenced after journal-only quarantine")
+            })
+            .await;
+        assert!(matches!(replay_expired, Settled::OutcomeUnknown));
+        let fresh = reopened
+            .run_local("k-fresh", fingerprint(&create()), async {
+                Ok(json!({"SessionCreated": {"session": {"id": "room-3"}}}))
+            })
+            .await;
+        assert!(matches!(fresh, Settled::Done(Ok(_))));
+    }
+
+    #[tokio::test]
+    async fn row3296_wait_drops_execute_future_before_awaiting_in_flight_leader() {
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = crate::test_support::TestTempDir::new("row3296-wait-drops-exec");
+        let ledger = Arc::new(GatewayLedger::open(
+            dir.path().join("external-ledger.jsonl"),
+        ));
+        let (entered, release) = ledger.pause_next_dispatch_for_test().await;
+
+        let leader_ledger = Arc::clone(&ledger);
+        let leader = tokio::spawn(async move {
+            leader_ledger
+                .run_local("k-dup", fingerprint(&create()), async {
+                    Ok(json!({"SessionCreated": {"session": {"id": "room-1"}}}))
+                })
+                .await
+        });
+        entered.await.expect("leader should pause before dispatch");
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter_dropped = Arc::clone(&dropped);
+        let waiter_ledger = Arc::clone(&ledger);
+        let waiter = tokio::spawn(async move {
+            let guard = DropFlag(waiter_dropped);
+            waiter_ledger
+                .run_local("k-dup", fingerprint(&create()), async move {
+                    let _keep = guard;
+                    panic!("duplicate waiter must never run execute")
+                })
+                .await
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "waiter must drop its execute future before awaiting the leader"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let _ = release.send(());
+        let leader_res = leader.await.unwrap();
+        let waiter_res = waiter.await.unwrap();
+        assert!(matches!(leader_res, Settled::Done(Ok(_))));
+        assert!(matches!(waiter_res, Settled::Done(Ok(_))));
     }
 }

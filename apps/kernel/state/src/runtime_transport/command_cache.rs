@@ -20,13 +20,19 @@ use crate::transport::kernel_protocol::{KernelOutgoingFrame, KernelTransportErro
 pub mod at_most_once;
 pub use at_most_once::ReceiptStatus;
 pub mod receipt_retention;
-pub use at_most_once::{is_receipt_capacity_error, is_receipt_expired_error};
+pub use at_most_once::{
+    at_most_once_corruption_error, is_receipt_capacity_error, is_receipt_expired_error,
+    AtMostOnceCorruptionError,
+};
 use receipt_retention::ReceiptRetention;
 
 pub const COMMAND_RESULT_CACHE_LIMIT: usize = 512;
 const RETRY_ANSWER_INTERVAL_MS: u64 = 10_000;
 const COMMAND_RESULT_CACHE_MAX_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
 const COMMAND_RESULT_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// Bound the sum of kept at-most-once receipt payloads so 4096 live receipts up to
+/// 256 KiB each stay well below the 50 MiB compaction threshold and 100 MiB load limit.
+const AT_MOST_ONCE_MAX_TOTAL_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const COMMAND_RESULT_CACHE_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 /// App receipts reuse the existing durable command receipt retention window.
 pub const APP_RECEIPT_RETENTION_MS: u64 = COMMAND_RESULT_CACHE_MAX_AGE_MS;
@@ -986,6 +992,36 @@ impl CommandResultCache {
         let now_ms = crate::session::unix_epoch_ms();
 
         if self.retention.at_most_once {
+            if memory_accounting.total_estimated_bytes > AT_MOST_ONCE_MAX_TOTAL_PAYLOAD_BYTES {
+                for command_id in order.iter() {
+                    if memory_accounting.total_estimated_bytes
+                        <= AT_MOST_ONCE_MAX_TOTAL_PAYLOAD_BYTES
+                    {
+                        break;
+                    }
+                    if command_id == completed_command_id {
+                        continue;
+                    }
+                    let Some(CommandResultEntry::Completed(cached)) = results.get_mut(command_id)
+                    else {
+                        continue;
+                    };
+                    if compact_at_most_once_cached_result(cached) {
+                        let next_bytes = cached_command_result_memory_bytes(command_id, cached);
+                        if let Some(previous_bytes) = memory_accounting
+                            .by_command_id
+                            .insert(command_id.clone(), next_bytes)
+                        {
+                            memory_accounting.total_estimated_bytes = memory_accounting
+                                .total_estimated_bytes
+                                .saturating_sub(previous_bytes);
+                        }
+                        memory_accounting.total_estimated_bytes = memory_accounting
+                            .total_estimated_bytes
+                            .saturating_add(next_bytes);
+                    }
+                }
+            }
             return;
         }
 
@@ -1285,7 +1321,13 @@ fn read_persistent_results_with_receipt_fence(
                     truncate_torn_at_most_once_tail(path, current_line_offset)?;
                     break;
                 }
-                return Err(io::Error::other("oversized at-most-once receipt"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    AtMostOnceCorruptionError {
+                        journal_corrupt: true,
+                        expired_corrupt: false,
+                    },
+                ));
             }
             damaged = true;
             compact_after_load = true;
@@ -1305,7 +1347,10 @@ fn read_persistent_results_with_receipt_fence(
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid UTF-8 in at-most-once receipt",
+                    AtMostOnceCorruptionError {
+                        journal_corrupt: true,
+                        expired_corrupt: false,
+                    },
                 ));
             }
             damaged = true;
@@ -1318,6 +1363,9 @@ fn read_persistent_results_with_receipt_fence(
             continue;
         };
         if retention.at_most_once && supports_expiry && line == RECEIPT_EXPIRY_FENCE {
+            if !ended_with_newline {
+                compact_after_load = true;
+            }
             continue;
         }
         let jsonl_bytes = line.len().saturating_add(1) as u64;
@@ -1328,7 +1376,13 @@ fn read_persistent_results_with_receipt_fence(
                     truncate_torn_at_most_once_tail(path, current_line_offset)?;
                     break;
                 }
-                return Err(io::Error::other("oversized at-most-once receipt"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    AtMostOnceCorruptionError {
+                        journal_corrupt: true,
+                        expired_corrupt: false,
+                    },
+                ));
             }
             damaged = true;
             compact_after_load = true;
@@ -1340,7 +1394,12 @@ fn read_persistent_results_with_receipt_fence(
             continue;
         }
         let mut entry = match serde_json::from_str::<PersistentCommandResult>(line) {
-            Ok(entry) => entry,
+            Ok(entry) => {
+                if retention.at_most_once && !ended_with_newline {
+                    compact_after_load = true;
+                }
+                entry
+            }
             Err(_) => {
                 if !retention.at_most_once {
                     if let Ok(lost) = serde_json::from_str::<LostCommandResult>(line) {
@@ -1360,7 +1419,13 @@ fn read_persistent_results_with_receipt_fence(
                         truncate_torn_at_most_once_tail(path, current_line_offset)?;
                         break;
                     }
-                    return Err(io::Error::other("corrupt at-most-once receipt"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        AtMostOnceCorruptionError {
+                            journal_corrupt: true,
+                            expired_corrupt: false,
+                        },
+                    ));
                 }
                 damaged = true;
                 compact_after_load = true;
@@ -1437,7 +1502,10 @@ fn apply_persistent_retention(
     retention: CommandResultRetentionPolicy,
 ) -> bool {
     if retention.at_most_once {
-        return false;
+        return compact_at_most_once_entries_to_budget(
+            entries,
+            AT_MOST_ONCE_MAX_TOTAL_PAYLOAD_BYTES,
+        );
     }
     let original_len = entries.len();
     let now_ms = crate::session::unix_epoch_ms();
@@ -1652,11 +1720,118 @@ fn truncate_torn_at_most_once_tail(path: &std::path::Path, valid_bytes: u64) -> 
     Ok(())
 }
 
+fn compact_at_most_once_cached_result(cached: &mut CachedCommandResult) -> bool {
+    let Some(mut stored) = *cached.response_value() else {
+        return false;
+    };
+    let changed = match stored.as_object_mut() {
+        Some(obj) if obj.contains_key("ok") => {
+            let ok = obj.get("ok").unwrap();
+            if ok.get("GatewayWriteCompleted").is_some() {
+                false
+            } else if let Some((response_kind, payload)) =
+                ok.as_object().and_then(|tagged| tagged.iter().next())
+            {
+                let session_id = payload
+                    .get("session_id")
+                    .or_else(|| payload.pointer("/result/session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let exit_code = payload
+                    .pointer("/result/exit_code")
+                    .and_then(Value::as_i64)
+                    .and_then(|code| i32::try_from(code).ok());
+                obj.insert(
+                    "ok".to_string(),
+                    serde_json::json!(crate::local::LocalDaemonResponse::GatewayWriteCompleted {
+                        response_kind: response_kind.clone(),
+                        session_id,
+                        exit_code,
+                    }),
+                );
+                true
+            } else {
+                false
+            }
+        }
+        Some(obj) if obj.contains_key("err") => {
+            if let Some(err) = obj.get_mut("err").and_then(Value::as_object_mut) {
+                if err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.len() > 512)
+                {
+                    err.insert(
+                        "message".to_string(),
+                        Value::String(
+                            "The request failed and its error details were compacted to stay within the ledger payload limit."
+                                .to_string(),
+                        ),
+                    );
+                    err.insert("retryable".to_string(), Value::Bool(false));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if !changed {
+        return false;
+    }
+    let next_response = serialized_response(&Some(stored));
+    let before = cached.response.as_ref().map_or(0, |raw| raw.get().len());
+    let after = next_response.as_ref().map_or(0, |raw| raw.get().len());
+    if after >= before {
+        return false;
+    }
+    cached.response = next_response;
+    true
+}
+
+fn compact_at_most_once_entries_to_budget(
+    entries: &mut [PersistentCommandResultWithBytes],
+    max_total_bytes: u64,
+) -> bool {
+    let mut total_bytes = entries.iter().fold(0_u64, |total, entry| {
+        total.saturating_add(entry.jsonl_bytes)
+    });
+    if total_bytes <= max_total_bytes {
+        return false;
+    }
+    let mut compacted = false;
+    let keep_newest = entries.len().saturating_sub(1);
+    for entry in entries.iter_mut().take(keep_newest) {
+        if total_bytes <= max_total_bytes {
+            break;
+        }
+        if compact_at_most_once_cached_result(&mut entry.entry.result) {
+            let next_bytes =
+                persistent_result_jsonl_bytes(&entry.entry).unwrap_or(entry.jsonl_bytes);
+            total_bytes = total_bytes
+                .saturating_sub(entry.jsonl_bytes)
+                .saturating_add(next_bytes);
+            entry.jsonl_bytes = next_bytes;
+            compacted = true;
+        }
+    }
+    compacted
+}
+
 pub(crate) fn quarantine_damaged_at_most_once_files(
     path: &std::path::Path,
+    quarantine_journal: bool,
+    quarantine_expired: bool,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    let kept_journal = keep_damaged_file_beside(path);
-    let kept_expired = keep_damaged_file_beside(&ReceiptRetention::marker_path(path));
+    let kept_journal = quarantine_journal
+        .then(|| keep_damaged_file_beside(path))
+        .flatten();
+    let kept_expired = quarantine_expired
+        .then(|| keep_damaged_file_beside(&ReceiptRetention::marker_path(path)))
+        .flatten();
     if let Some(parent) = path.parent() {
         let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
     }

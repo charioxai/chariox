@@ -55,7 +55,13 @@ impl ReceiptRetention {
                     .iter()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
             {
-                return Err(io::Error::other("corrupt expired receipt marker"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    at_most_once::AtMostOnceCorruptionError {
+                        journal_corrupt: false,
+                        expired_corrupt: true,
+                    },
+                ));
             }
             let digest = std::array::from_fn(|index| {
                 u8::from_str_radix(
@@ -114,10 +120,14 @@ impl ReceiptRetention {
         if let Some(parent) = marker_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&marker_path)?;
+        let mut options = fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&marker_path)?;
         let before = file.metadata()?.len();
         let append_bytes = (command_ids.len() as u64).saturating_mul(65);
         if before.saturating_add(append_bytes) > COMMAND_RESULT_CACHE_MAX_BYTES {
@@ -170,10 +180,14 @@ impl ReceiptRetention {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut options = fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
         // Refuse new work rather than discard a replay fence at the storage bound.
         let before = file.metadata()?.len();
         if before.saturating_add(65) > COMMAND_RESULT_CACHE_MAX_BYTES {
