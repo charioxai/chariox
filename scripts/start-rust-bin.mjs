@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { spawn } from "node:child_process"
-import { access, readdir, stat } from "node:fs/promises"
+import { access, readdir, stat, utimes } from "node:fs/promises"
 import path from "node:path"
 import process from "node:process"
 import { fileURLToPath } from "node:url"
@@ -14,22 +14,44 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, "..")
 
-export async function rustBuildInputs(root = repoRoot) {
-  const kernelDir = path.join(root, "apps/kernel")
-  const claudeHookDir = path.join(root, "packages/claude-hook")
-  const relayDir = path.join(root, "apps/relay")
-  return [
+export async function rustBuildInputs(binaryName = "chariox-kernel", root = repoRoot) {
+  const rootInputs = [
     path.join(root, "Cargo.toml"),
     path.join(root, "Cargo.lock"),
     path.join(root, ".cargo/config.toml"),
+  ]
+  const kernelDir = path.join(root, "apps/kernel")
+  const claudeHookDir = path.join(root, "packages/claude-hook")
+  const relayDir = path.join(root, "apps/relay")
+
+  if (binaryName === "chariox-claude-hook") {
+    return [
+      ...rootInputs,
+      path.join(claudeHookDir, "Cargo.toml"),
+      ...await collectFiles(path.join(claudeHookDir, "src"), [".rs"]),
+    ]
+  }
+  if (binaryName === "chariox-relay") {
+    return [
+      ...rootInputs,
+      path.join(relayDir, "Cargo.toml"),
+      ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
+    ]
+  }
+  const kernelInputs = [
+    ...rootInputs,
     path.join(kernelDir, "Cargo.toml"),
-    path.join(claudeHookDir, "Cargo.toml"),
-    path.join(relayDir, "Cargo.toml"),
     ...await collectFiles(path.join(kernelDir, "src"), [".rs", ".md"]),
     ...await collectFiles(path.join(kernelDir, "speech"), [".c", ".cmake"]),
-    ...await collectFiles(path.join(claudeHookDir, "src"), [".rs"]),
-    ...await collectFiles(path.join(relayDir, "src"), [".rs"]),
   ]
+  if (binaryName === "chariox-kernel") {
+    return [
+      ...kernelInputs,
+      path.join(claudeHookDir, "Cargo.toml"),
+      ...await collectFiles(path.join(claudeHookDir, "src"), [".rs"]),
+    ]
+  }
+  return kernelInputs
 }
 
 /** On Linux the kernel contains every provider process in a cgroup of its
@@ -41,11 +63,13 @@ export function delegatedCommand(binaryPath, args, { platform = process.platform
 
 export async function startRustBin(binaryName, { delegated = false } = {}) {
   const binaryPath = rustBinaryPath(repoRoot, binaryName)
-  const inputs = await rustBuildInputs(repoRoot)
   const buildWithClaudeHook = binaryName === "chariox-kernel"
-  const outputs = buildWithClaudeHook
-    ? [binaryPath, rustBinaryPath(repoRoot, "chariox-claude-hook")]
-    : [binaryPath]
+  const targets = buildWithClaudeHook
+    ? [
+      [binaryPath, await rustBuildInputs("chariox-kernel", repoRoot)],
+      [rustBinaryPath(repoRoot, "chariox-claude-hook"), await rustBuildInputs("chariox-claude-hook", repoRoot)],
+    ]
+    : [[binaryPath, await rustBuildInputs(binaryName, repoRoot)]]
   const cargoArgs = buildWithClaudeHook
     ? [
       "build",
@@ -62,10 +86,31 @@ export async function startRustBin(binaryName, { delegated = false } = {}) {
     ]
     : ["build", "--manifest-path", rustManifestPath(repoRoot, binaryName), "--bin", binaryName]
 
-  if (await needsBuild(inputs, outputs)) {
+  let shouldBuild = false
+  for (const [outputPath, inputPaths] of targets) {
+    if (await needsBuild(inputPaths, outputPath)) {
+      shouldBuild = true
+      break
+    }
+  }
+
+  if (shouldBuild) {
     // stderr: stdout belongs to the command's own output, which agents parse.
     process.stderr.write(`Building ${binaryName} first: this takes about 5 minutes once; later runs start at once.\n`)
     await run("cargo", cargoArgs, repoRoot)
+    // Cargo leaves unchanged binaries at their prior mtime when an unrelated workspace
+    // manifest/lockfile edit triggered the check; refresh mtime after a successful build so
+    // the next start does not re-enter cargo.
+    const now = new Date()
+    for (const [outputPath, inputPaths] of targets) {
+      if (await needsBuild(inputPaths, outputPath)) {
+        try {
+          await utimes(outputPath, now, now)
+        } catch {
+          // Missing binary will fail at spawn below.
+        }
+      }
+    }
   }
 
   const [command, args] = delegated
@@ -86,17 +131,16 @@ export async function startRustBin(binaryName, { delegated = false } = {}) {
   })
 }
 
-async function needsBuild(inputPaths, outputPaths) {
-  for (const outputPath of outputPaths) {
-    try {
-      await access(outputPath)
-    } catch {
-      return true
-    }
+async function needsBuild(inputPaths, outputPath) {
+  let outputStat
+  try {
+    await access(outputPath)
+    outputStat = await stat(outputPath)
+  } catch {
+    return true
   }
   const newestInput = await newestModifiedTime(inputPaths)
-  const oldestOutput = await oldestModifiedTime(outputPaths)
-  return newestInput > oldestOutput
+  return newestInput > outputStat.mtimeMs
 }
 
 async function newestModifiedTime(paths) {
@@ -106,15 +150,6 @@ async function newestModifiedTime(paths) {
     newest = Math.max(newest, mtimeMs)
   }
   return newest
-}
-
-async function oldestModifiedTime(paths) {
-  let oldest = Number.POSITIVE_INFINITY
-  for (const filePath of paths) {
-    const { mtimeMs } = await stat(filePath)
-    oldest = Math.min(oldest, mtimeMs)
-  }
-  return oldest
 }
 
 async function collectFiles(root, extensions) {

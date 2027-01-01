@@ -91,3 +91,47 @@ test("start-kernel rebuilds when the standalone Claude hook is missing and track
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("second start-kernel does not rebuild when cargo leaves the unchanged Claude hook untouched", () => {
+  const dir = mkdtempSync(join(tmpdir(), "chx-start-kernel-no-loop-"))
+  try {
+    mkdirSync(join(dir, "bin"))
+    mkdirSync(join(dir, "target/debug"), { recursive: true })
+    const kernelBin = join(dir, "target/debug/chariox-kernel")
+    const hookBin = join(dir, "target/debug/chariox-claude-hook")
+    // Simulate cargo rebuilding only chariox-kernel (e.g. after an apps/kernel or Cargo.lock edit)
+    // and leaving the unchanged chariox-claude-hook at its older mtime.
+    writeFileSync(
+      join(dir, "bin/cargo"),
+      `#!/bin/sh
+echo "CARGO-RAN" >&2
+printf '#!/bin/sh\\necho KERNEL-RAN >&2\\nexit 0\\n' > "${kernelBin}"
+chmod +x "${kernelBin}"
+exit 0
+`,
+    )
+    chmodSync(join(dir, "bin/cargo"), 0o755)
+    writeFileSync(hookBin, "unchanged-hook")
+    chmodSync(hookBin, 0o755)
+    const stale = new Date(1_000)
+    utimesSync(hookBin, stale, stale)
+
+    const env = {
+      ...process.env,
+      PATH: `${join(dir, "bin")}:${process.env.PATH}`,
+      CARGO_TARGET_DIR: join(dir, "target"),
+    }
+    const first = spawnSync(process.execPath, [startKernel], { encoding: "utf8", env })
+    assert.equal(first.status, 0, first.stderr)
+    assert.match(first.stderr, /CARGO-RAN/)
+    assert.match(first.stderr, /KERNEL-RAN/)
+
+    const second = spawnSync(process.execPath, [startKernel], { encoding: "utf8", env })
+    assert.equal(second.status, 0, second.stderr)
+    assert.doesNotMatch(second.stderr, /CARGO-RAN/)
+    assert.doesNotMatch(second.stderr, /Building chariox-kernel first/)
+    assert.match(second.stderr, /KERNEL-RAN/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
