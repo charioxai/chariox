@@ -102,7 +102,7 @@ fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, Da
     if p["unrelated_turn"] == true {
         return Ok(None);
     }
-    if e.kind == "peer_event" || p["assigned_by"].as_str() == Some(e.agent_id.as_str()) {
+    if e.kind == "peer_event" {
         return Ok(Some(mode(&p["notify"])));
     }
     let Some(task) = p["child_task_id"].as_str() else {
