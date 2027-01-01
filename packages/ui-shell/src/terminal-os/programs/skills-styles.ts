@@ -57,7 +57,7 @@ export const skillsStyles = `
 .terminal-os .skills-empty { padding: calc(var(--density-gap) * 3) 0; color: var(--muted); }
 .terminal-os .skills-load-error { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); flex-wrap: wrap; color: var(--ink); }
 @media (max-width: 700px) {
-  .terminal-os .skills-load-error > button { min-height: var(--touch-target); }
+  .terminal-os .skills-load-error > button.button-secondary.button-secondary { height: auto; min-height: var(--touch-target); }
 }
 @container skills (max-width: 576px) {
   .terminal-os .skills-design .view-tabs { padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-gap) * 1.5); }

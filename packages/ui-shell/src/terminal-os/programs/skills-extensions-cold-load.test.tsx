@@ -81,7 +81,7 @@ test("SkillsWindow surfaces cold catalog failure with Try again and recovers on 
 
   const retryBtn = host.querySelector<HTMLButtonElement>('[data-action="skills-retry"]')
   assert.ok(retryBtn, "expected Try again button on skills failure")
-  assert.match(skillsStyles, /@media \(max-width: 700px\)[^}]*\.skills-load-error > button \{[^}]*min-height:\s*var\(--touch-target\)/, "phone Try again button must meet 44px touch target")
+  assert.match(skillsStyles, /@media \(max-width: 700px\)[^}]*\.skills-load-error > button\.button-secondary\.button-secondary \{[^}]*height:\s*auto;[^}]*min-height:\s*var\(--touch-target\)/, "phone Try again button must override .button-secondary.button-secondary to reach 44px")
 
   failCatalog = false
   await act(async () => { retryBtn.click() })
