@@ -2205,6 +2205,10 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 let replay_job_token = connection.access_job_token.map(str::to_owned);
                 let replay_bound_grant = Arc::clone(connection.bound_grant);
                 let replay_agent_holder = agent_holder.cloned();
+                // Reserve send-now order on arrival before spawning so two messages on one
+                // connection cannot swap across the async disk reservation (row 1770).
+                let turn = crate::transport::relay_client::send_now_key(&request)
+                    .map(|key| runtime.send_order.reserve_payload(key));
                 tokio::spawn(async move {
                     use crate::runtime::kernel_gateway::ledger::{Failure, Settled};
                     let _permit = permit;
@@ -2212,6 +2216,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                     let attachment_id = command.attachment_id.clone();
                     let ran_fresh = std::sync::atomic::AtomicBool::new(false);
                     let display_event_failed = std::sync::atomic::AtomicBool::new(false);
+                    let mut turn = turn;
                     let settled = runtime
                         .external_agent_ledger
                         .run_local(&cache_command_id, fingerprint, async {
@@ -2226,9 +2231,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                             };
                             let response = match reach_ready {
                                 Ok(()) => {
-                                    let turn = crate::transport::relay_client::send_now_key(&request)
-                                        .map(|key| runtime.send_order.reserve_payload(key));
-                                    let turn = match turn {
+                                    let turn = match turn.take() {
                                         Some(turn) => turn.enter(false).await,
                                         None => None,
                                     };

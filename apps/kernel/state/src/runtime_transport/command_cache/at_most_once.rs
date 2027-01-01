@@ -85,6 +85,22 @@ impl CommandResultCache {
         fingerprint: &CommandFingerprint,
         response: &Value,
     ) -> Result<(), u64> {
+        Self::receipt_room_within(
+            command_id,
+            fingerprint,
+            response,
+            COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES,
+        )
+    }
+
+    /// Whether `response` fits within `max_record_bytes` (capped at the persisted record limit).
+    pub fn receipt_room_within(
+        command_id: &str,
+        fingerprint: &CommandFingerprint,
+        response: &Value,
+        max_record_bytes: u64,
+    ) -> Result<(), u64> {
+        let cap = max_record_bytes.min(COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES);
         let record = PersistentCommandResult {
             command_id: command_id.to_string(),
             completed_at_ms: crate::session::unix_epoch_ms(),
@@ -96,12 +112,12 @@ impl CommandResultCache {
             },
         };
         let bytes = persistent_result_jsonl_bytes(&record).unwrap_or(u64::MAX);
-        if bytes <= COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES {
+        if bytes <= cap {
             return Ok(());
         }
         let own = serde_json::to_vec(response).map_or(0, |bytes| bytes.len() as u64);
         let overhead = bytes.saturating_sub(own);
-        Err(COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES.saturating_sub(overhead))
+        Err(cap.saturating_sub(overhead))
     }
 
     /// No result is visible until its final receipt has been appended and synced.
@@ -125,6 +141,9 @@ impl CommandResultCache {
             fingerprint,
             completed_at_ms,
         };
+        // Strip private call/message words before measuring, persisting, or publishing
+        // the replay receipt; live callers already hold their own response value.
+        cached.drop_private_words();
         let record = PersistentCommandResult {
             command_id: command_id.clone(),
             completed_at_ms: cached.completed_at_ms,

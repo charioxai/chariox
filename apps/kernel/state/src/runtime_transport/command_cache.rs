@@ -195,6 +195,10 @@ pub struct CommandFingerprint {
 }
 
 impl CommandFingerprint {
+    pub(crate) fn command_type(&self) -> &str {
+        &self.command_type
+    }
+
     pub fn with_browser_protection_revision(mut self, revision: Option<u64>) -> Self {
         self.browser_protection_revision = revision;
         self
@@ -620,7 +624,11 @@ impl CommandResultCache {
                 io_lock: Mutex::new(()),
                 skipped_compactions: AtomicU64::new(0),
                 max_file_bytes_before_compaction: retention.max_total_bytes.map(|bytes| {
-                    bytes.saturating_mul(COMMAND_RESULT_COMPACTION_FILE_GROWTH_MULTIPLIER)
+                    if retention.at_most_once {
+                        bytes
+                    } else {
+                        bytes.saturating_mul(COMMAND_RESULT_COMPACTION_FILE_GROWTH_MULTIPLIER)
+                    }
                 }),
             }),
         };
@@ -1254,8 +1262,9 @@ fn read_persistent_results_with_receipt_fence(
     let mut damaged = false;
     let now_ms = crate::session::unix_epoch_ms();
     let mut raw_line = Vec::new();
+    let mut line_start_offset: u64 = 0;
     loop {
-        let (bytes_read, exceeded_cap) = read_raw_line_bounded(
+        let (bytes_read, exceeded_cap, ended_with_newline) = read_raw_line_bounded(
             &mut reader,
             &mut raw_line,
             COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES,
@@ -1263,12 +1272,19 @@ fn read_persistent_results_with_receipt_fence(
         if bytes_read == 0 {
             break;
         }
+        let current_line_offset = line_start_offset;
+        line_start_offset = line_start_offset.saturating_add(bytes_read as u64);
         let trimmed_bytes = trim_ascii_line_end(&raw_line);
         if trimmed_bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         if exceeded_cap {
             if retention.at_most_once {
+                if !ended_with_newline && reader.fill_buf()?.is_empty() {
+                    drop(reader);
+                    truncate_torn_at_most_once_tail(path, current_line_offset)?;
+                    break;
+                }
                 return Err(io::Error::other("oversized at-most-once receipt"));
             }
             damaged = true;
@@ -1282,6 +1298,11 @@ fn read_persistent_results_with_receipt_fence(
         }
         let Ok(line) = std::str::from_utf8(trimmed_bytes) else {
             if retention.at_most_once {
+                if !ended_with_newline && reader.fill_buf()?.is_empty() {
+                    drop(reader);
+                    truncate_torn_at_most_once_tail(path, current_line_offset)?;
+                    break;
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid UTF-8 in at-most-once receipt",
@@ -1302,6 +1323,11 @@ fn read_persistent_results_with_receipt_fence(
         let jsonl_bytes = line.len().saturating_add(1) as u64;
         if jsonl_bytes > COMMAND_RESULT_CACHE_MAX_PERSISTED_RECORD_BYTES {
             if retention.at_most_once {
+                if !ended_with_newline && reader.fill_buf()?.is_empty() {
+                    drop(reader);
+                    truncate_torn_at_most_once_tail(path, current_line_offset)?;
+                    break;
+                }
                 return Err(io::Error::other("oversized at-most-once receipt"));
             }
             damaged = true;
@@ -1329,6 +1355,11 @@ fn read_persistent_results_with_receipt_fence(
                     }
                 }
                 if retention.at_most_once {
+                    if !ended_with_newline && reader.fill_buf()?.is_empty() {
+                        drop(reader);
+                        truncate_torn_at_most_once_tail(path, current_line_offset)?;
+                        break;
+                    }
                     return Err(io::Error::other("corrupt at-most-once receipt"));
                 }
                 damaged = true;
@@ -1457,7 +1488,7 @@ fn answers_with_messages(command_type: &str) -> bool {
     command_type == "messages" || command_type.starts_with("person_inbox.")
 }
 
-fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
+pub(crate) fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
     // A change in the Inbox that is repeated after a restart is made again and answers with what is there then.
     if answers_with_messages(&fingerprint.command_type) {
         return false;
@@ -1606,11 +1637,37 @@ fn keep_damaged_file_beside(path: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
+fn truncate_torn_at_most_once_tail(path: &std::path::Path, valid_bytes: u64) -> io::Result<()> {
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.set_len(valid_bytes)?;
+    file.sync_all()?;
+    crate::logging::warn_with_fields(
+        "daemon.runtime_transport",
+        "Truncated a torn final line in the at-most-once receipt journal so prior receipts stay intact.",
+        serde_json::json!({
+            "path": path.display().to_string(),
+            "truncated_to_bytes": valid_bytes,
+        }),
+    );
+    Ok(())
+}
+
+pub(crate) fn quarantine_damaged_at_most_once_files(
+    path: &std::path::Path,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let kept_journal = keep_damaged_file_beside(path);
+    let kept_expired = keep_damaged_file_beside(&ReceiptRetention::marker_path(path));
+    if let Some(parent) = path.parent() {
+        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
+    (kept_journal, kept_expired)
+}
+
 fn read_raw_line_bounded(
     reader: &mut impl BufRead,
     out: &mut Vec<u8>,
     max_bytes: u64,
-) -> io::Result<(usize, bool)> {
+) -> io::Result<(usize, bool, bool)> {
     out.clear();
     let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let mut total = 0_usize;
@@ -1618,7 +1675,7 @@ fn read_raw_line_bounded(
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            return Ok((total, exceeded));
+            return Ok((total, exceeded, false));
         }
         let (consume, found_newline) = match available.iter().position(|&byte| byte == b'\n') {
             Some(pos) => (pos + 1, true),
@@ -1637,7 +1694,7 @@ fn read_raw_line_bounded(
         total = total.saturating_add(consume);
         reader.consume(consume);
         if found_newline {
-            return Ok((total, exceeded));
+            return Ok((total, exceeded, true));
         }
     }
 }
