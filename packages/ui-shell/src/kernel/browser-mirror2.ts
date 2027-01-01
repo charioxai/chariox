@@ -4864,6 +4864,45 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     if (!closed && base && !base.fallback && (base.snapshot_complete === true || base.snapshot_viewport_complete === true) && renderer.painted !== false && renderer.frame.dataset.mirrorSequence === String(base.sequence)) handlers.presented?.(base)
   }
   let chain: Promise<void> = Promise.resolve()
+  // Pace rapid page_wheel scroll deltas (<= 1 per frame) so bursts arriving within one frame
+  // do not overwrite scrollY before requestAnimationFrame paints, while capping backlog at 2 frames.
+  let glidePaint: Promise<void> | null = null
+  const waitAfterPaint = (): Promise<void> | null => {
+    if (typeof requestAnimationFrame !== 'function') return null
+    return new Promise<void>(resolve => {
+      let done = false
+      let channel: MessageChannel | null = null
+      const finish = (): void => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        if (channel) { channel.port1.onmessage = null; channel.port1.close(); channel.port2.close(); channel = null }
+        resolve()
+      }
+      const timer = setTimeout(finish, 18)
+      requestAnimationFrame(() => {
+        if (done) return
+        if (typeof MessageChannel === 'function') {
+          channel = new MessageChannel()
+          channel.port1.onmessage = finish
+          channel.port2.postMessage(undefined)
+        } else setTimeout(finish, 0)
+      })
+    })
+  }
+  const isPageWheelGlideDelta = (packet: Mirror2Packet, prev: Mirror2Packet | null): boolean =>
+    !packet.reset
+    && !packet.fallback
+    && packet.page_wheel === true
+    && !packet.resources.length
+    && !packet.tiles.length
+    && (!packet.sheets || Object.keys(packet.sheets).length === 0)
+    && (packet.focused ?? null) === (prev?.focused ?? null)
+    && Boolean(packet.focus_visible) === Boolean(prev?.focus_visible)
+    && Array.isArray(packet.scroll)
+    && Array.isArray(prev?.scroll)
+    && (packet.scroll[0] !== prev.scroll[0] || packet.scroll[1] !== prev.scroll[1])
+    && !packet.ops?.some(op => op.op === 'css' || op.op === 'adopted' || op.op === 'fonts')
   // Packets apply one at a time. A failed application rejects only its own
   // caller (which asks for a reset); later packets still drain.
   const drain = (): Promise<void> => { const run = chain.then(async () => {
@@ -4871,6 +4910,11 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       for (const seq of buffered.keys()) if (seq <= wire.sequence) buffered.delete(seq)
       const next = await expand(wire)
       if (closed) return
+      const glideDelta = isPageWheelGlideDelta(next, base)
+      if (glideDelta && glidePaint && buffered.size <= 2 && !wantReset && !wantResend) {
+        await glidePaint
+        if (closed) return
+      }
       if (next.fallback === 'navigation_preview' && handlers.preparing) { renderer.holdForHandover?.(); handlers.preparing(next) }
       else if (!next.fallback) {
         // native fallback recovery can start with an
@@ -4881,6 +4925,13 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       }
       // Only an applied packet ends a failure streak (a reply that cannot be applied does not).
       base = next; failures = 0; failingSince = 0
+      if (glideDelta) {
+        if (!glidePaint) {
+          const frame = waitAfterPaint()
+          glidePaint = frame
+          if (frame) void frame.then(() => { if (glidePaint === frame) glidePaint = null })
+        }
+      } else glidePaint = null
       if (next.fallback && next.fallback !== 'navigation_preview' || renderer.painted === undefined) releasePriority()
       if (next.reset || next.fallback === 'navigation_preview' || next.ops?.length || next.resources.length || next.tiles.length) activeAt = performance.now()
       applied = next.sequence

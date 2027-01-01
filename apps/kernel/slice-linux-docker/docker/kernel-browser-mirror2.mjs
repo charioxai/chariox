@@ -248,7 +248,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, SETTLE_MS = 150, GLIDE_QUIET_MS = 350, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -2128,9 +2128,9 @@ export class Mirror2 {
       // its positive native-font requirements still fence the paint handover.
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
-      if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
+      if (!reset && !this.inputBurst(stream) && !this.glidingPageWheel(stream)) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.resourcesReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.resourcesReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.resourcesReady(stream) && !this.glidingPageWheel(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -2153,14 +2153,14 @@ export class Mirror2 {
           if (waited === MOVED) assertDocument();
           continue;
         }
-        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
-        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
-        await this.syncScriptFonts(world, tab);
+        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now, glide = stream.pageWheel === true ? (stream.scrollInputAt ?? 0) + GLIDE_QUIET_MS - now : 0;
+        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500, glide > 0 ? glide + 1 : 500);
+        if (!this.glidingPageWheel(stream)) await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
         if (this.sheetsDue(stream)) break;
         const settledBefore = stream.responseSettledSeq ?? 0;
-        if (this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0)) {
+        if (this.resourcesReady(stream) && !this.inputBurst(stream) && !this.glidingPageWheel(stream) && !(yieldable && stream.regionWaiting > 0)) {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
           if (!retriedSettled && (stream.responseSettledSeq ?? 0) > settledBefore) { retriedSettled = true; continue; }
@@ -2177,9 +2177,9 @@ export class Mirror2 {
         if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
-          await this.refreshFonts(stream, world);
+          if (!this.glidingPageWheel(stream)) await this.refreshFonts(stream, world);
           assertLiveStream();
-          resources = this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) ? await this.materialize(world, stream, null, more.loaded) : [];
+          resources = this.resourcesReady(stream) && !this.inputBurst(stream) && !this.glidingPageWheel(stream) && !(yieldable && stream.regionWaiting > 0) ? await this.materialize(world, stream, null, more.loaded) : [];
         } else if (this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || this.prunedSheetsOnly(stream, source))) {
           const prunedRide = this.prunedSheetsOnly(stream, source);
           resources = await this.materialize(world, stream, null, more.loaded, prunedRide);
@@ -2302,7 +2302,7 @@ export class Mirror2 {
         const countGrew = opaqueCount !== null && opaqueCount > (stream.opaqueCount ?? 0);
         const childReveal = source?.childOpaqueGrew === true || (stream.frames.size > 0 && ((source?.childSheets?.length ?? 0) > 0 || source?.ops?.some(op => slotOf(op.id) > 0 && this.hasTileRevealDelta([op]))));
         if (videoReadyGen !== (stream.videoReadyGen ?? 0)) {
-          videoReadyStill = !sized && !this.recentInput(stream);
+          videoReadyStill = !sized && !this.recentInput(stream) && !this.glidingPageWheel(stream);
           stream.tilesPending = true;
           stream.videoReadyGen = videoReadyGen;
         }
@@ -2316,9 +2316,10 @@ export class Mirror2 {
     const videoReadyChanged = !reset && !fallback && this.videoReadyDue(stream, source);
     if (reset || Number.isInteger(source?.video_ready_gen)) stream.videoReadyGen = nextVideoReadyGen;
     if (videoReadyChanged) stream.tilesPending = true;
-    const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
-    const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
-    const still = reset || sized || inputStill || scrollStill || videoReadyStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
+    const gliding = this.glidingPageWheel(stream);
+    const scrollStill = !reset && !sized && !fallback && !gliding && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
+    const dueStill = !reset && !sized && !fallback && !gliding && !this.recentInput(stream) && this.tilesDue(stream);
+    const still = reset || sized || inputStill || scrollStill || videoReadyStill || dueStill || (quietDom && !this.recentInput(stream) && !gliding && !this.scrollingTiles(stream));
     assertLiveStream();
     if (!fallback && !leavingSource) {
       const freshKinds = new Map();
@@ -2573,6 +2574,7 @@ export class Mirror2 {
     return delta;
   }
   videoReadyDue(stream, source) {
+    if (this.glidingPageWheel(stream)) return false;
     const next = Number.isInteger(source?.video_ready_gen) ? source.video_ready_gen : 0;
     return next > 0 && next !== (stream.videoReadyGen ?? 0);
   }
@@ -2604,6 +2606,7 @@ export class Mirror2 {
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
   resourcesRide(stream, source) {
+    if (this.glidingPageWheel(stream)) return false;
     return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream);
   }
   // DOM mutations that can introduce elements or selector states whose rules were pruned from first-paint CSS.
@@ -2729,6 +2732,9 @@ export class Mirror2 {
   recentInput(stream) { return Date.now() - (stream.inputAt ?? 0) < QUIET_MS; }
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
+  // Active pageWheel glide: defer non-essential image/font/tile work so scroll updates stay at 60 Hz,
+  // then flush immediately once the wheel pauses for GLIDE_QUIET_MS.
+  glidingPageWheel(stream) { return stream.pageWheel === true && Date.now() - (stream.scrollInputAt ?? 0) < GLIDE_QUIET_MS; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
   merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; const videoReadyGen = Math.max(Number.isInteger(a.video_ready_gen) ? a.video_ready_gen : 0, Number.isInteger(b.video_ready_gen) ? b.video_ready_gen : 0); return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}), ...(videoReadyGen > 0 ? { video_ready_gen: videoReadyGen } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).
@@ -2792,7 +2798,7 @@ export class Mirror2 {
   }
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
-  tilesDue(stream) { return this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream); }
+  tilesDue(stream) { return !this.glidingPageWheel(stream) && (this.scrollTilesDue(stream) || (this.hasUnbackedTiles(stream) || stream.tilesPending) && Date.now() - stream.tilesAt >= TILE_REFRESH_MS && !this.recentInput(stream) && !this.scrollingTiles(stream)); }
   hasUnbackedTiles(stream) {
     if (!stream.tileKeys) return false;
     for (const id of stream.tileKeys.split(',')) if (id && !this.hasPresentedRegion(stream, id)) return true;
@@ -3416,7 +3422,7 @@ export class Mirror2 {
     if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills?.clear(); stream.dormantInkStills?.clear(); return []; }
     // MP-08/MP-10: a DOM packet right after viewer input carries no still; its regions (and the 25% budget)
     // are measured by the next quiet packet, so an echo does not wait for an evaluation in a busy page.
-    if (!reset && !still && this.recentInput(stream)) { stream.tilesPending = true; return []; }
+    if (!reset && !still && (this.recentInput(stream) || this.glidingPageWheel(stream))) { stream.tilesPending = true; return []; }
     if (!reset && !force && !this.scrollTilesDue(stream) && !stream.tilesPending && stream.tileKeys && !this.hasUnbackedTiles(stream)) return [];
     if (!reset && !force && (Date.now() - stream.tilesAt < TILE_REFRESH_MS || (!still && stream.tileKeys !== ''))) {
       if (!stream.tileKeys) stream.tilesPending = true;
