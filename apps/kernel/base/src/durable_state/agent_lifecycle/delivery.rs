@@ -1515,12 +1515,16 @@ fn admit(
     // turn is still current, without marking an unread steer as shown.
     if e.kind == "message" {
         if let Some(target) = target {
-            let task = tasks.iter().find(|t| t.prompt_id == target)
-                .or_else(|| tasks.iter().find(|t| t.pending_prompt_id.as_deref() == Some(target)));
+            let task = tasks.iter().find(|t| t.prompt_id == target).or_else(|| {
+                tasks
+                    .iter()
+                    .find(|t| t.pending_prompt_id.as_deref() == Some(target))
+            });
             tx.execute(
                 "UPDATE agent_inbox SET steered_task=?1 WHERE sequence=?2",
                 params![task.map(|t| &t.task_id), sql_integer(e.sequence)?],
-            ).map_err(sql)?;
+            )
+            .map_err(sql)?;
         }
     }
     // A wake retains the original task and its progress clock.

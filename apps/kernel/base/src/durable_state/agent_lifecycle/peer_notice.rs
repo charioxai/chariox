@@ -68,12 +68,18 @@ pub(super) fn facts(
         if id != &task.task_id {
             let prior = load(tx, id)?;
             started_by_creator |= *id == spawn;
-            if let Some(choice) = prior.notify.or_else(|| (*id == spawn).then_some(Notify::Results)) {
+            if let Some(choice) = prior
+                .notify
+                .or_else(|| (*id == spawn).then_some(Notify::Results))
+            {
                 notify = Some(notify.map_or(choice, |mode| mode.combine(choice)));
             }
         }
-        for ((_, sender), choice) in finish_notice::requesters(tx,room,agent,id,kernel)? {
-            requesters.entry(sender).and_modify(|mode| *mode = mode.combine(choice)).or_insert(choice);
+        for ((_, sender), choice) in finish_notice::requesters(tx, room, agent, id, kernel)? {
+            requesters
+                .entry(sender)
+                .and_modify(|mode| *mode = mode.combine(choice))
+                .or_insert(choice);
         }
     }
     let continuing = intermediate

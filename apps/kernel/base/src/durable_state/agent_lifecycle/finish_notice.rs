@@ -164,17 +164,21 @@ pub(super) fn requesters(
     agent: &str,
     task: &str,
     kernel: Option<&str>,
-) -> Result<std::collections::BTreeMap<(String,String), Notify>, DaemonError> {
+) -> Result<std::collections::BTreeMap<(String, String), Notify>, DaemonError> {
     let mut modes = std::collections::BTreeMap::new();
     for brief in briefs(tx, room, agent, task, kernel)? {
         let sender = if kernel.is_some() {
-            let Some(id) = brief.payload["sender_agent_id"].as_str() else {continue};
+            let Some(id) = brief.payload["sender_agent_id"].as_str() else {
+                continue;
+            };
             id
         } else {
             &brief.source_id
         };
         let from = brief.payload["sender_room_id"].as_str().unwrap_or(room);
-        let mode = modes.entry((from.to_owned(),sender.to_owned())).or_default();
+        let mode = modes
+            .entry((from.to_owned(), sender.to_owned()))
+            .or_default();
         if let Some(choice) = brief.payload.get("notify").filter(|v| v.is_string()) {
             *mode = serde_json::from_value(choice.clone()).unwrap_or_default();
         }
@@ -190,7 +194,9 @@ pub(super) fn assignment(
     if p["unrelated_turn"] == true {
         return Ok(None);
     }
-    let choice = p.get("notify").filter(|v| v.is_string())
+    let choice = p
+        .get("notify")
+        .filter(|v| v.is_string())
         .map(|v| serde_json::from_value::<Notify>(v.clone()).unwrap_or_default());
     if e.kind == "peer_event" {
         return Ok(Some(choice.unwrap_or_default()));
@@ -198,11 +204,11 @@ pub(super) fn assignment(
     let Some(task) = p["child_task_id"].as_str() else {
         return Ok(None);
     };
-    let mut mode = task_assignment(tx,e,task,choice)?;
+    let mut mode = task_assignment(tx, e, task, choice)?;
     if let Some(earlier) = p["ends_earlier_tasks"].as_array() {
         for id in earlier.iter().filter_map(Value::as_str) {
             let prior = load(tx, id)?;
-            if let Some(other) = task_assignment(tx,e,id,prior.notify)? {
+            if let Some(other) = task_assignment(tx, e, id, prior.notify)? {
                 mode = Some(mode.map_or(other, |m| m.combine(other)));
             }
         }
@@ -218,7 +224,7 @@ fn task_assignment(
 ) -> Result<Option<Notify>, DaemonError> {
     let room = e.payload["child_room_id"].as_str().unwrap_or(&e.room_id);
     let modes = requesters(tx, room, &e.source_id, task, None)?;
-    if let Some(mode) = modes.get(&(e.room_id.clone(),e.agent_id.clone())) {
+    if let Some(mode) = modes.get(&(e.room_id.clone(), e.agent_id.clone())) {
         return Ok(Some(*mode));
     }
     // Spawn dispatches its first prompt directly, without a message row.

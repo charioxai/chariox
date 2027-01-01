@@ -126,8 +126,8 @@ pub(super) fn tasks_ended_in(
     db: &Connection,
     task: &AgentTaskExecution,
 ) -> Result<Vec<String>, DaemonError> {
-        // The inbox is read through its indexes on the turn: both expressions repeat theirs.
-        let mut query = db
+    // The inbox is read through its indexes on the turn: both expressions repeat theirs.
+    let mut query = db
             .prepare_cached(
                 "WITH ends AS (
                      SELECT i.source_id,i.payload FROM agent_inbox i WHERE i.room_id=?2 AND i.agent_id=?3
@@ -158,11 +158,11 @@ pub(super) fn tasks_ended_in(
                  ORDER BY k.task_id",
             )
             .map_err(sql)?;
-        let rows = query
-            .query_map(
-                params![task.task_id, task.room_id, task.agent_id, task.prompt_id],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(sql)?;
-        rows.collect::<Result<_, _>>().map_err(sql)
+    let rows = query
+        .query_map(
+            params![task.task_id, task.room_id, task.agent_id, task.prompt_id],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(sql)?;
+    rows.collect::<Result<_, _>>().map_err(sql)
 }
