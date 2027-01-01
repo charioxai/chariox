@@ -117,6 +117,8 @@ impl AppCatalog {
         if declarations.tools.len() > limits.max_declarations {
             return Err(CatalogError::Limit);
         }
+        let agent_actions = package.agent_actions();
+        let display_name = candidate.release_metadata().display_name.as_deref();
         let mut tools = BTreeMap::new();
         for declaration in &declarations.tools {
             let name = tool_name(&binding.token().installation_id, &declaration.name);
@@ -132,18 +134,25 @@ impl AppCatalog {
                         .ok_or(CatalogError::Provenance)
                 })
                 .transpose()?;
+            let group = chariox_app_package::v2::group_of(&agent_actions, &declaration.name);
             let spec = ToolSpec {
                 name: name.clone(),
                 local_name: declaration.name.clone(),
                 app_id: package.manifest().app_id.clone(),
                 installation_id: binding.token().installation_id.clone(),
-                description: format!(
-                    "{} / {} (installation {}). {}",
-                    package.manifest().app_id,
-                    declaration.name,
-                    binding.token().installation_id,
-                    declaration.description
-                ),
+                description: match (display_name, group) {
+                    (Some(app), Some(group)) => {
+                        format!("{app} / {}. {}", group.name, declaration.description)
+                    }
+                    (Some(app), None) => format!("{app}. {}", declaration.description),
+                    (None, _) => format!(
+                        "{} / {} (installation {}). {}",
+                        package.manifest().app_id,
+                        declaration.name,
+                        binding.token().installation_id,
+                        declaration.description
+                    ),
+                },
                 input_schema: declaration.input_schema.clone(),
                 output_schema: declaration.output_schema.clone(),
                 action,
@@ -178,7 +187,7 @@ impl AppCatalog {
             release: candidate.release_metadata().clone(),
             tools,
             ui_actions: package.ui_actions(),
-            agent_actions: package.agent_actions(),
+            agent_actions,
             leaves_the_machine: package.manifest().capabilities.leaves_the_machine(),
             clipboard_write: package
                 .manifest()
