@@ -64,14 +64,22 @@ function context(root, baseline) {
   }
 }
 
-async function loadChecks(only) {
-  const names = readdirSync(here).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && f !== 'run.mjs').sort()
+async function loadChecks(root, only) {
+  const dirs = [here]
+  const pinnedUiChecks = resolve(root, 'oss-ui/scripts/checks')
+  if (pinnedUiChecks !== here && existsSync(pinnedUiChecks)) dirs.push(pinnedUiChecks)
+  const seen = new Set()
   const checks = []
-  for (const file of names) {
-    const check = (await import(pathToFileURL(resolve(here, file)).href)).default
-    if (!only || only.includes(check.name)) checks.push(check)
+  for (const dir of dirs) {
+    const names = readdirSync(dir).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && f !== 'run.mjs').sort()
+    for (const file of names) {
+      const check = (await import(pathToFileURL(resolve(dir, file)).href)).default
+      if (seen.has(check.name)) continue
+      seen.add(check.name)
+      if (!only || only.includes(check.name)) checks.push(check)
+    }
   }
-  return checks
+  return checks.sort((a, b) => a.name.localeCompare(b.name))
 }
 
 // One entry per line keeps a shrinking diff to the lines that went.
@@ -87,7 +95,7 @@ const listOf = check => {
 async function main() {
   const root = resolve(option('root') ?? resolve(here, '../..'))
   const only = option('only')?.split(',')
-  const checks = await loadChecks(only)
+  const checks = await loadChecks(root, only)
   const env = process.env
   const ratcheted = checks.filter(check => check.ratchet !== 'diff' && check.ratchet !== 'none')
   let accepted
