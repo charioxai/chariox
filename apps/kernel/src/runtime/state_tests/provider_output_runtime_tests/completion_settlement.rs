@@ -3930,7 +3930,13 @@ async fn row2628_restart_after_stop_does_not_restore_or_repeat_the_turn() {
     check_refused_turn_settlement(Refusal::RestartAfterStop).await;
 }
 
+#[tokio::test]
+async fn row2628_restart_after_refused_failure_keeps_the_provider_reason() {
+    check_refused_turn_settlement(Refusal::RestartAfterFailure).await;
+}
+
 enum Refusal {
+    RestartAfterFailure,
     RestartAfterStop,
     RestartAfterCommit,
     Restart,
@@ -3943,10 +3949,13 @@ enum Refusal {
 async fn check_refused_turn_settlement(refusal: Refusal) {
     let history_full = !matches!(refusal, Refusal::Writer);
     let mid_answer = matches!(refusal, Refusal::MidAnswer);
-    let failure = matches!(refusal, Refusal::Failed);
+    let failure = matches!(refusal, Refusal::Failed | Refusal::RestartAfterFailure);
     let restart = matches!(
         refusal,
-        Refusal::Restart | Refusal::RestartAfterStop | Refusal::RestartAfterCommit
+        Refusal::Restart
+            | Refusal::RestartAfterFailure
+            | Refusal::RestartAfterStop
+            | Refusal::RestartAfterCommit
     );
     let stopped = matches!(refusal, Refusal::RestartAfterStop);
     use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
@@ -4167,6 +4176,18 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
             let snapshot = restored.owned.build_session_snapshot(session.id()).unwrap();
             assert!(snapshot.active_prompt_for_agent(agent.id()).is_none());
             assert_eq!(copies(), i64::from(!stopped));
+            if failure {
+                let activity = restored.agent_activity_for_session(&snapshot);
+                let completed = activity[agent.id()].last_completed_turn.as_ref().unwrap();
+                assert_eq!(
+                    completed.settlement_status,
+                    crate::git_observer::CompletedTurnSettlementStatus::Failed
+                );
+                assert_eq!(
+                    completed.provider_termination.as_ref().unwrap().reason,
+                    "provider stopped unexpectedly"
+                );
+            }
             return;
         }
         if mid_answer {

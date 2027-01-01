@@ -1336,12 +1336,6 @@ impl KernelRuntimeState {
                     if !settle_prompt {
                         return Ok(records);
                     }
-                    self.defer_for_storage(
-                        session_id,
-                        provider_run_id,
-                        Vec::new(),
-                        prompt_completed && terminal_failure.is_none(),
-                    );
                     if let Some(message) = terminal_failure.as_ref() {
                         owned.structured_output_records.retain_terminal_outcome(
                             provider_run_id,
@@ -1352,6 +1346,12 @@ impl KernelRuntimeState {
                             suppress_opencode_compaction_replay,
                         );
                     }
+                    self.defer_for_storage(
+                        session_id,
+                        provider_run_id,
+                        Vec::new(),
+                        prompt_completed && terminal_failure.is_none(),
+                    );
                     if prompt_completed
                         || (terminal_failure.is_some() && prompt_metadata.prompt_id.is_some())
                     {
@@ -1612,7 +1612,7 @@ fn provider_notice_message(message: &str) -> String {
     }
 }
 
-fn provider_error_message(message: &str) -> Option<String> {
+pub(super) fn provider_error_message(message: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(message).ok()?;
     value
         .get("error")

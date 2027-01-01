@@ -5,7 +5,7 @@
 //! The live writer is still authoritative until a restart.
 use super::*;
 use crate::history::{SessionHistoryEntry, SessionHistoryEntryKind};
-use crate::provider::FinishedProviderOutputPollJob;
+use crate::provider::{FinishedProviderOutputPollJob, ProviderRunTermination, TurnOutcome};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Mutex as StdMutex, PoisonError};
@@ -34,8 +34,28 @@ pub(super) fn turn_key(room: &str, agent: &str, prompt: &str) -> Key {
 pub(super) struct Recovery {
     first_sequence: u64,
     entries: Vec<SessionHistoryEntry>,
-    finished: bool,
-    stopped: bool,
+    status: AnswerStatus,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+enum AnswerStatus {
+    #[default]
+    Incomplete,
+    Stopped,
+    Complete,
+    Failed {
+        outcome: TurnOutcome,
+        termination: Option<ProviderRunTermination>,
+    },
+}
+
+impl Recovery {
+    pub(super) fn settled(&self) -> bool {
+        matches!(
+            self.status,
+            AnswerStatus::Complete | AnswerStatus::Failed { .. }
+        )
+    }
 }
 
 struct Slots {
@@ -186,7 +206,7 @@ impl RestartRecords {
         self.write(
             key,
             Some(&Recovery {
-                stopped: true,
+                status: AnswerStatus::Stopped,
                 ..Default::default()
             }),
         );
@@ -206,7 +226,7 @@ impl KernelRuntimeState {
         &self,
         room: &str,
         agent: &str,
-        run: &str,
+        provider: &crate::provider::RuntimeProviderRun,
         prompt: Option<&crate::session::PromptQueueItem>,
         jobs: &[FinishedProviderOutputPollJob],
         finished: bool,
@@ -215,13 +235,34 @@ impl KernelRuntimeState {
         if !owned.operational_history_store.capture_enabled() {
             return Recovery::default();
         }
+        let run = provider.id();
+        let adapter = provider.adapter_key();
         let mut answer = self.provider_history_appends.refused_answer(run);
         let id = prompt.map(|prompt| prompt.id().to_owned());
-        answer.finished = finished
-            && owned
-                .structured_output_records
-                .terminal_outcome(run, &id)
-                .is_none();
+        let failed = |message: &str,
+                      outcome: Option<TurnOutcome>,
+                      mut termination: Option<ProviderRunTermination>| {
+            let scrub = |text| owned.scrub_room_provider_diagnostic(room, text);
+            if let Some(evidence) = &mut termination {
+                evidence.reason = scrub(std::mem::take(&mut evidence.reason));
+                if let Some(cause) = &mut evidence.failure {
+                    cause.reason = scrub(std::mem::take(&mut cause.reason));
+                }
+            }
+            let mut outcome = outcome
+                .or_else(|| termination.as_ref().and_then(|t| t.failure.clone()))
+                .unwrap_or_else(|| TurnOutcome::classify(adapter, message));
+            outcome.reason = scrub(outcome.reason);
+            AnswerStatus::Failed {
+                outcome,
+                termination,
+            }
+        };
+        if let Some(error) = owned.structured_output_records.terminal_outcome(run, &id) {
+            answer.status = failed(&error.message, error.outcome, error.termination);
+        } else if finished {
+            answer.status = AnswerStatus::Complete;
+        }
         if !jobs.is_empty() && self.turn_holds_call_words(room, agent, prompt) {
             return answer;
         }
@@ -231,9 +272,25 @@ impl KernelRuntimeState {
             let Ok(Some(batch)) = &job.result else {
                 continue;
             };
-            answer.finished = batch.prompt_completed
-                && batch.terminal_failure.is_none()
-                && !batch.explicit_provider_error;
+            if let Some(message) = &batch.terminal_failure {
+                let message = owned.scrub_room_provider_diagnostic(room, message.clone());
+                let message =
+                    super::structured_provider_output_runtime::provider_error_message(&message)
+                        .unwrap_or(message);
+                let termination = batch.explicit_provider_error.then(|| {
+                    ProviderRunTermination::explicit_provider_error(
+                        adapter,
+                        &message,
+                        crate::session::unix_epoch_ms(),
+                    )
+                });
+                answer.status = failed(&message, batch.turn_outcome.clone(), termination);
+            } else if batch.prompt_completed
+                && !batch.explicit_provider_error
+                && !matches!(answer.status, AnswerStatus::Failed { .. })
+            {
+                answer.status = AnswerStatus::Complete;
+            }
             for chunk in &batch.chunks {
                 if chunk.kind != crate::terminal::TerminalOutputKind::ProviderOutput {
                     continue;
@@ -265,7 +322,9 @@ impl KernelRuntimeState {
         prompt: &crate::session::PromptQueueItem,
         record: Recovery,
     ) -> Result<bool, DaemonError> {
-        if record.stopped || prompt.status() == crate::session::PromptStatus::Cancelling {
+        if matches!(record.status, AnswerStatus::Stopped)
+            || prompt.status() == crate::session::PromptStatus::Cancelling
+        {
             return Ok(false);
         }
         let Some(run) = prompt.durable_delivery_provider_run_id() else {
@@ -310,11 +369,39 @@ impl KernelRuntimeState {
             let prepared = owned.prepare_history_entries(room, missing);
             owned.append_prepared_history_entries(prepared)?;
         }
-        if !record.finished {
-            return Ok(false);
+        match record.status {
+            AnswerStatus::Complete => {
+                self.complete_local_prompt_of_run(room, agent, Some(run), Some(prompt.id()))
+                    .await?;
+            }
+            AnswerStatus::Failed {
+                outcome,
+                termination,
+            } => {
+                // A restart has no running provider to retire or substitute.
+                // Persist the same failed ending without sending the prompt again.
+                let notice = outcome.notice();
+                let ending = super::prompt_cancellation_owned_state::TurnEnding {
+                    provider_run_id: Some(run.to_owned()),
+                    failure: Some(outcome),
+                    step_failure: Some(notice.clone()),
+                    provider_termination: termination,
+                    ..Default::default()
+                };
+                owned.end_turn(
+                    room,
+                    agent,
+                    Some(prompt.id()),
+                    crate::runtime::prompt_state::TurnTake::Any,
+                    ending,
+                )?;
+                owned
+                    .agent_store
+                    .set_agent_state(agent, crate::agent::AgentState::Error)?;
+                owned.block_failed_prompt_task(room, agent, prompt, Some(run), &notice)?;
+            }
+            AnswerStatus::Incomplete | AnswerStatus::Stopped => return Ok(false),
         }
-        self.complete_local_prompt_of_run(room, agent, Some(run), Some(prompt.id()))
-            .await?;
         self.recover_queue_head_after_restart(room, agent)?;
         Ok(true)
     }
@@ -345,7 +432,7 @@ mod tests {
         let path = temp.path().join("state.db");
         let mut slots = Slots::open(&path).unwrap();
         let reply = Recovery {
-            finished: true,
+            status: AnswerStatus::Complete,
             first_sequence: 5,
             ..Recovery::default()
         };
@@ -358,7 +445,7 @@ mod tests {
         drop(slots);
         let mut slots = Slots::open(&path).unwrap();
         assert_eq!(slots.file.metadata().unwrap().len(), RESERVE as u64);
-        assert!(slots.read(&[1; 32]).unwrap().finished);
+        assert!(slots.read(&[1; 32]).unwrap().settled());
         assert!(slots.put([1; 32], None).unwrap());
         assert!(slots.put(other, Some(&reply)).unwrap());
         assert!(slots.read(&[1; 32]).is_none());
@@ -366,8 +453,8 @@ mod tests {
         // A torn payload must never appear to be a completed turn.
         slots.file.seek(SeekFrom::Start(HEADER as u64)).unwrap();
         slots.file.write_all(b"!").unwrap();
-        assert!(!slots.read(&other).unwrap().finished);
-        assert!(slots.read(&[2; 32]).unwrap().finished);
+        assert!(!slots.read(&other).unwrap().settled());
+        assert!(slots.read(&[2; 32]).unwrap().settled());
     }
 
     #[test]
@@ -384,13 +471,13 @@ mod tests {
             "a".repeat(SLOT),
         );
         let reply = Recovery {
-            finished: true,
+            status: AnswerStatus::Complete,
             entries: vec![answer],
             ..Recovery::default()
         };
         assert!(!slots.put(key, Some(&reply)).unwrap());
         let marker = slots.read(&key).unwrap();
-        assert!(!marker.finished);
+        assert!(!marker.settled());
         assert!(marker.entries.is_empty());
     }
 }

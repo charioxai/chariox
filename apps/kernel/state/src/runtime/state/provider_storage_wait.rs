@@ -130,11 +130,20 @@ impl KernelRuntimeState {
             let key = agent
                 .zip(prompt_id.as_deref())
                 .map(|(agent, id)| turn_key(session_id, agent, id));
-            let saved = key.zip(agent).is_some_and(|(key, agent)| {
-                let record =
-                    self.pending_answer(session_id, agent, run, prompt.as_ref(), &jobs, finished);
-                storage.records.write(key, Some(&record))
-            });
+            let saved =
+                key.zip(agent)
+                    .zip(provider.as_ref())
+                    .is_some_and(|((key, agent), provider)| {
+                        let record = self.pending_answer(
+                            session_id,
+                            agent,
+                            provider,
+                            prompt.as_ref(),
+                            &jobs,
+                            finished,
+                        );
+                        storage.records.write(key, Some(&record)) && record.settled()
+                    });
             Wait {
                 key,
                 saved,
