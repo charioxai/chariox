@@ -115,6 +115,23 @@ fn default_input_source_in_dump(dump: &serde_json::Value) -> Option<String> {
     has_input_source_in_dump(dump, default_name).then(|| default_name.to_owned())
 }
 
+/// Presence and default status of a specific PipeWire `Audio/Source` `node.name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputSourceStatus {
+    pub present: bool,
+    pub is_default: bool,
+}
+
+/// Resolves both presence and default status of `node_name` from a single `pw-dump` JSON array.
+fn input_source_status_in_dump(dump: &serde_json::Value, node_name: &str) -> InputSourceStatus {
+    let present = has_input_source_in_dump(dump, node_name);
+    let is_default = present && default_input_source_in_dump(dump).as_deref() == Some(node_name);
+    InputSourceStatus {
+        present,
+        is_default,
+    }
+}
+
 /// Whether `node_name` exists as an `Audio/Source` node in a `pw-dump` JSON array.
 fn has_input_source_in_dump(dump: &serde_json::Value, node_name: &str) -> bool {
     let objects = dump.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -207,8 +224,12 @@ impl Sound {
         Ok(default_input_source_in_dump(&dump))
     }
 
-    /// Whether a specific PipeWire `Audio/Source` `node.name` is currently present.
-    pub async fn input_source_present(&self, node_name: &str) -> Result<bool, DaemonError> {
+    /// Presence and default status of a specific PipeWire `Audio/Source` `node.name`,
+    /// resolved from a single `pw-dump`.
+    pub async fn input_source_status(
+        &self,
+        node_name: &str,
+    ) -> Result<InputSourceStatus, DaemonError> {
         let dump = self.read(&self.pw_dump, &[]).await?;
         let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|error| {
             log_warn(
@@ -217,7 +238,7 @@ impl Sound {
             );
             unavailable()
         })?;
-        Ok(has_input_source_in_dump(&dump, node_name))
+        Ok(input_source_status_in_dump(&dump, node_name))
     }
 
     /// Whether the default PipeWire audio input is muted right now (`wpctl get-volume
@@ -1040,5 +1061,26 @@ mod hey_phone_source_tests {
         assert!(has_input_source_in_dump(&dump, "virtual-mic"));
         assert!(has_input_source_in_dump(&dump, "alsa_input.builtin"));
         assert!(!has_input_source_in_dump(&dump, "missing-mic"));
+        assert_eq!(
+            input_source_status_in_dump(&dump, "virtual-mic"),
+            InputSourceStatus {
+                present: true,
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            input_source_status_in_dump(&dump, "alsa_input.builtin"),
+            InputSourceStatus {
+                present: true,
+                is_default: false,
+            }
+        );
+        assert_eq!(
+            input_source_status_in_dump(&dump, "missing-mic"),
+            InputSourceStatus {
+                present: false,
+                is_default: false,
+            }
+        );
     }
 }

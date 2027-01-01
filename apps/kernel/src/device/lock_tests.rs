@@ -2285,28 +2285,31 @@ impl Drop for SlowSave {
 async fn row_1409_a_double_press_reaches_the_machine_and_is_taken_back() {
     let temp = TestTempDir::new("device-lock-talk-press");
     let phone = KioskPhone::start(temp.path(), 60).await;
-    let mut presses = phone.services.subscribe_talk_press();
-    let kiosk = |pressed: Option<u64>, pid: u32| {
+    let mut signal = phone.services.subscribe_talk_signal();
+    let kiosk = |pressed: Option<u64>, stop: Option<u64>, pid: u32| {
         serde_json::json!({ "screen_blanked": false, "pid": pid, "in_use": true, "uses": 1,
-            "talk_pressed_ms": pressed })
+            "talk_pressed_ms": pressed, "talk_stop_ms": stop })
     };
     let own = std::process::id();
-    phone.kiosk_says(kiosk(None, own)).await;
-    assert_eq!(*presses.borrow_and_update(), None);
+    phone.kiosk_says(kiosk(None, None, own)).await;
+    assert_eq!(signal.borrow_and_update().pending_press(0), None);
 
     let next = phone.screen_file.with_extension("next");
-    std::fs::write(&next, kiosk(Some(1234), own).to_string()).unwrap();
+    std::fs::write(&next, kiosk(Some(1234), None, own).to_string()).unwrap();
     let started = std::time::Instant::now();
     std::fs::rename(&next, &phone.screen_file).unwrap();
-    presses.changed().await.unwrap();
-    assert_eq!(*presses.borrow_and_update(), Some(1234));
+    signal.changed().await.unwrap();
+    assert_eq!(signal.borrow_and_update().pending_press(0), Some(1234));
     assert!(started.elapsed() < Duration::from_millis(100));
 
-    phone.kiosk_says(kiosk(None, own)).await;
-    assert_eq!(*presses.borrow_and_update(), None);
-    // A press left behind by a kiosk session that ended is none.
-    phone.kiosk_says(kiosk(Some(5678), 0)).await;
-    assert_eq!(*presses.borrow_and_update(), None);
+    // Monotonic stop watermark E >= N ends the press without resetting talk_pressed_ms to null.
+    phone.kiosk_says(kiosk(Some(1234), Some(1234), own)).await;
+    let sig = *signal.borrow_and_update();
+    assert!(sig.ended_talk(1234));
+    assert_eq!(sig.pending_press(0), None);
+    // A press left behind by a kiosk session that ended (dead pid 0) is ignored.
+    phone.kiosk_says(kiosk(Some(5678), Some(1234), 0)).await;
+    assert_eq!(signal.borrow_and_update().pending_press(0), None);
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -2423,7 +2426,7 @@ async fn row_1409_the_speech_models_stay_only_for_who_talks_to_the_locked_phone(
 async fn row_1409_a_tap_makes_the_phone_listen_and_a_tap_or_a_dark_screen_ends_it() {
     let temp = TestTempDir::new("device-lock-talk-tap");
     let phone = KioskPhone::start(temp.path(), 60).await;
-    let presses = phone.services.subscribe_talk_press();
+    let signal = phone.services.subscribe_talk_signal();
     let kiosk = |dark: bool, uses: u64| serde_json::json!({ "screen_blanked": dark, "pid": std::process::id(), "in_use": !dark, "uses": uses });
     let tap = async |on: bool| {
         phone
@@ -2434,20 +2437,27 @@ async fn row_1409_a_tap_makes_the_phone_listen_and_a_tap_or_a_dark_screen_ends_i
     };
     phone.kiosk_says(kiosk(false, 1)).await;
     tap(true).await;
-    let pressed = presses.borrow().expect("a tap counts as a press");
-    assert!(crate::device_interface::since_boot_ms().unwrap() - pressed < 2_000);
+    let pressed = signal
+        .borrow()
+        .pending_press(0)
+        .expect("a tap counts as a press");
+    assert!(crate::device_interface::since_boot_ms().unwrap() + 10 >= pressed);
 
     // The key handler knows nothing of the tap: what else it writes does not end the listening.
     phone.kiosk_says(kiosk(false, 2)).await;
-    assert_eq!(*presses.borrow(), Some(pressed));
+    assert_eq!(signal.borrow().pending_press(0), Some(pressed));
     tap(false).await;
-    assert_eq!(*presses.borrow(), None);
+    assert!(signal.borrow().ended_talk(pressed));
+    assert_eq!(signal.borrow().pending_press(0), None);
 
     tap(true).await;
+    let pressed2 = signal
+        .borrow()
+        .pending_press(pressed)
+        .expect("second tap counts as a press");
     phone.kiosk_says(kiosk(true, 2)).await;
-    assert_eq!(
-        *presses.borrow(),
-        None,
+    assert!(
+        signal.borrow().ended_talk(pressed2),
         "one press of the power key makes it dark"
     );
 }
