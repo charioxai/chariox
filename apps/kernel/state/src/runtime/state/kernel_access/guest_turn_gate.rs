@@ -4,7 +4,7 @@
 //! Central guest-turn request and file-fence gate (row 2823).
 //!
 //! When an owner's agent works on a guest's words (`!OwnerConsent::carries_owners_consent()`),
-//! every `LocalDaemonRequest` passes through an exhaustive match with no catch-all:
+//! every `LocalDaemonRequest` passes through a default-deny allowlist (`_ => Refused`):
 //! own-Room work stays, owner-only and cross-Room requests return `Refusal::GuestAsked`.
 
 use std::path::{Component, Path, PathBuf};
@@ -17,8 +17,8 @@ use crate::runtime::session_membership::scope::{request_session_scope, SessionMe
 
 pub mod mcp_tools;
 
-/// Exhaustive classification of every `LocalDaemonRequest` variant when a Room agent
-/// acts on a guest's words.
+/// Default-deny classification of every `LocalDaemonRequest` variant when a Room agent
+/// acts on a guest's words (`_ => Refused`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestTurnRule {
     /// Refused on a guest turn with `Refusal::GuestAsked`.
