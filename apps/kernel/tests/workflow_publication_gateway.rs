@@ -1204,3 +1204,6 @@ fn published_workflows_recover_across_real_kernel_restart() {
         drop(kernel5);
     });
 }
+
+#[path = "workflow_publication_gateway/port_recovery.rs"]
+mod port_recovery;

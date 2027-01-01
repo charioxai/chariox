@@ -98,8 +98,6 @@ pub struct PublicationRuntimeLaunchContext {
     pub cloud_deployment_id: Option<String>,
     pub expected_package_digest: Option<String>,
     pub binding: Option<WorkflowPublicationDeploymentBinding>,
-    /// Preferred loopback port when automatically recovering a local publication after restart.
-    pub preferred_port: Option<u16>,
 }
 
 pub async fn execute_control_workflow_publication_runtime_request(
@@ -178,6 +176,13 @@ pub async fn execute_control_workflow_publication_runtime_request(
             })
         }
         WorkflowPublicationRuntimeAction::Start | WorkflowPublicationRuntimeAction::Restart => {
+            // Refuse a conflicting request before stopping a working gateway.
+            if let Some(port) = request
+                .port
+                .filter(|_| publication_has_ingress(&publication))
+            {
+                check_requested_port(port, &other_publication_ports(runtime_state, &publication))?;
+            }
             if request.action == WorkflowPublicationRuntimeAction::Restart {
                 stop_publication_runtime(runtime_state, &process_key).await?;
             }
@@ -308,7 +313,6 @@ pub async fn execute_bind_workflow_publication_deployment_request(
             cloud_deployment_id: Some(binding.deployment_id.clone()),
             expected_package_digest: Some(binding.package_digest.clone()),
             binding: Some(binding.clone()),
-            preferred_port: None,
         },
     )
     .await?;
@@ -470,6 +474,50 @@ pub fn local_publication_wants_running(publication: &WorkflowPublicationDefiniti
         )
 }
 
+// The saved port belongs to the publication. Its current process may be
+// listening elsewhere while another program occupies that port.
+fn saved_publication_port(publication: &WorkflowPublicationDefinition) -> Option<u16> {
+    publication
+        .deployment()?
+        .get("port")?
+        .as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|port| *port != 0)
+}
+
+fn last_gateway_port(publication: &WorkflowPublicationDefinition) -> Option<u16> {
+    let url = publication.deployment()?.get("local_url")?.as_str()?;
+    url::Url::parse(url).ok()?.port_or_known_default()
+}
+
+fn other_publication_ports(
+    state: &KernelRuntimeState,
+    current: &WorkflowPublicationDefinition,
+) -> BTreeSet<u16> {
+    // Look across all Rooms, including publications that will never enter
+    // the restart queue. A stopped gateway does not release its address.
+    state
+        .owned
+        .session_store
+        .read()
+        .durable_session_refs()
+        .flat_map(|session| session.workflow_publications())
+        .filter(|other| other.id() != current.id() || other.session_id() != current.session_id())
+        .flat_map(|other| [saved_publication_port(other), last_gateway_port(other)])
+        .flatten()
+        .collect()
+}
+
+fn check_requested_port(port: u16, reserved: &BTreeSet<u16>) -> Result<(), DaemonError> {
+    if reserved.contains(&port) {
+        return Err(publication_runtime_error(
+            "start workflow publication runtime",
+            "That port belongs to another published workflow. Choose a different port.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn saved_local_publication_endpoint(
     publication: &WorkflowPublicationDefinition,
 ) -> (String, Option<u16>, Option<u32>, Option<String>) {
@@ -481,11 +529,7 @@ pub fn saved_local_publication_endpoint(
         .filter(|value| !value.is_empty())
         .unwrap_or(DEFAULT_PUBLICATION_RUNTIME_HOST)
         .to_string();
-    let port = deployment
-        .and_then(|value| value.get("port"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| u16::try_from(value).ok())
-        .filter(|port| *port != 0);
+    let port = saved_publication_port(publication);
     let process_id = deployment
         .and_then(|value| value.get("process_id"))
         .and_then(serde_json::Value::as_u64)
@@ -578,7 +622,7 @@ async fn try_adopt_surviving_publication_runtime(
     let deployment = publication_runtime_deployment_metadata(
         "running",
         host,
-        port,
+        saved_publication_port(publication).unwrap_or(port),
         Some(local_url.as_str()),
         &kernel_url,
         process_id,
@@ -691,7 +735,7 @@ async fn reconcile_local_workflow_publication_runtimes(
         let (saved_host, saved_port, saved_pid, saved_identity) =
             saved_local_publication_endpoint(&publication);
         if publication_has_ingress(&publication) {
-            if let Some(port) = saved_port {
+            if let Some(port) = last_gateway_port(&publication).or(saved_port) {
                 if try_adopt_surviving_publication_runtime(
                     runtime_state,
                     &publication,
@@ -720,10 +764,7 @@ async fn reconcile_local_workflow_publication_runtimes(
             },
             publication.clone(),
             process_key.clone(),
-            PublicationRuntimeLaunchContext {
-                preferred_port: saved_port,
-                ..PublicationRuntimeLaunchContext::default()
-            },
+            PublicationRuntimeLaunchContext::default(),
         )
         .await;
         let finished_ms = crate::session::unix_epoch_ms();
@@ -803,7 +844,6 @@ pub async fn recover_bound_publication_runtime(
             cloud_deployment_id: Some(binding.deployment_id.clone()),
             expected_package_digest: Some(binding.package_digest.clone()),
             binding: Some(binding.clone()),
-            preferred_port: None,
         },
     )
     .await;
@@ -1164,11 +1204,19 @@ pub async fn start_publication_runtime_claimed(
         ),
         _ => None,
     };
+    let reserved = if no_ingress {
+        BTreeSet::new()
+    } else {
+        other_publication_ports(runtime_state, &publication)
+    };
+    let preferred = saved_publication_port(&publication)
+        .filter(|_| !no_ingress && launch_context.binding.is_none());
     let port = match publication_runtime_port_with_preferred(
         &host,
         request.port,
-        launch_context.preferred_port,
+        preferred,
         no_ingress,
+        &reserved,
     ) {
         Ok(port) => port,
         Err(error) => {
@@ -1426,7 +1474,11 @@ pub async fn start_publication_runtime_claimed(
     let mut deployment = publication_runtime_deployment_metadata(
         runtime_status,
         &host,
-        port,
+        request
+            .port
+            .or(preferred)
+            .filter(|_| !no_ingress)
+            .unwrap_or(port),
         local_url.as_deref(),
         &kernel_url,
         process_id,
@@ -2025,6 +2077,18 @@ pub fn publication_runtime_metadata_preserving_binding(
     publication: &WorkflowPublicationDefinition,
     mut metadata: serde_json::Value,
 ) -> serde_json::Value {
+    // Stop, inspect and start intent all replace the deployment object.
+    // Preserve the address, but never carry a stopped process's identity.
+    if publication_deployment_binding(publication).is_none() {
+        if let Some(port) = saved_publication_port(publication) {
+            metadata["port"] = serde_json::json!(port);
+            if metadata.get("host").is_none() {
+                if let Some(host) = publication.deployment().and_then(|d| d.get("host")) {
+                    metadata["host"] = host.clone();
+                }
+            }
+        }
+    }
     for key in ["binding", "app_copy_session_id"] {
         let Some(value) = publication
             .deployment()
@@ -2657,27 +2721,40 @@ pub fn publication_runtime_port(
     }
 }
 
-pub fn publication_runtime_port_with_preferred(
+fn publication_runtime_port_with_preferred(
     host: &str,
     requested_port: Option<u16>,
     preferred_port: Option<u16>,
     no_ingress: bool,
+    reserved: &BTreeSet<u16>,
 ) -> Result<u16, DaemonError> {
     if no_ingress {
         return Ok(0);
     }
     if let Some(port) = requested_port {
+        check_requested_port(port, reserved)?;
         return Ok(port);
     }
-    if let Some(preferred) = preferred_port.filter(|port| *port != 0) {
-        if TcpListener::bind((host, preferred)).is_ok() {
+    let available = |port| !reserved.contains(&port) && TcpListener::bind((host, port)).is_ok();
+    if let Some(preferred) = preferred_port {
+        if available(preferred) {
             return Ok(preferred);
         }
-        if let Ok(port) = first_free_runtime_port(host, preferred.saturating_add(1)) {
+        if let Ok(port) = first_free_runtime_port_in(
+            host,
+            preferred.saturating_add(1),
+            PUBLICATION_RUNTIME_PORT_SEARCH,
+            &available,
+        ) {
             return Ok(port);
         }
     }
-    first_free_runtime_port(host, DEFAULT_PUBLICATION_RUNTIME_PORT)
+    first_free_runtime_port_in(
+        host,
+        DEFAULT_PUBLICATION_RUNTIME_PORT,
+        PUBLICATION_RUNTIME_PORT_SEARCH,
+        &available,
+    )
 }
 
 pub fn first_free_runtime_port(host: &str, first: u16) -> Result<u16, DaemonError> {
