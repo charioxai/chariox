@@ -1620,7 +1620,7 @@ test("Row 3061 (D27): desktop top bar keeps usage signs right of Desks, defers f
   )
 })
 
-test("Row 3061 (D28): uncached wallpaper waits until after first reveal with low priority so it never contends with boot bundles, while browser-cached wallpaper paints before reveal", async t => {
+test("Row 3061 (D28): uncached wallpaper waits until after first reveal so it never contends with boot bundles, then fetches without low priority, while browser-cached wallpaper paints before reveal", async t => {
   // 1. Empty browser cache: preloadLandscape({ cacheOnly: true }) and pre-reveal startTerminalOs
   //    must issue ZERO network wallpaper requests before data-terminal-boot="ready".
   setupAppContainer(t)
@@ -1662,7 +1662,7 @@ test("Row 3061 (D28): uncached wallpaper waits until after first reveal with low
   await until(() => document.documentElement.dataset.terminalBoot === "ready", "shell revealed")
   await until(() => harness.decodes.some(d => /catppuccin-mocha-desktop\./.test(harness.decodeSource(d))), "network wallpaper decode starts after reveal")
   const fullFetch = harness.fetchCalls.find(c => /catppuccin-mocha-desktop\./.test(c.url))!
-  assert.equal(fullFetch.priority, "low", "post-reveal network wallpaper uses low fetch priority")
+  assert.notEqual(fullFetch.priority, "low", "post-reveal visible wallpaper must not be downgraded to low fetch priority")
   await act(async () => { harness.resolveAllDecodes() })
   const root = document.querySelector<HTMLElement>(".terminal-os")!
   await until(() => /catppuccin-mocha-desktop\./.test(harness.wallSource(root.style.getPropertyValue("--landscape"))), "wallpaper committed after reveal")
@@ -1803,7 +1803,7 @@ test("Row 3061 (D29): pre-reveal cache miss from width change or look change is 
   await until(() => widthHarness.decodes.some(d => /catppuccin-mocha-phone\./.test(widthHarness.decodeSource(d))), "uncached phone crop fetched once after reveal")
   const phoneFetches = widthHarness.fetchCalls.filter(c => /catppuccin-mocha-phone\./.test(c.url))
   assert.equal(phoneFetches.length, 1, "phone crop fetched exactly once after reveal")
-  assert.equal(phoneFetches[0]!.priority, "low", "post-reveal phone crop uses low fetch priority")
+  assert.notEqual(phoneFetches[0]!.priority, "low", "post-reveal visible phone crop must not use low fetch priority")
   await act(async () => { widthHarness.resolveAllDecodes() })
   await until(() => /catppuccin-mocha-phone\./.test(widthHarness.wallSource(widthRoot.style.getPropertyValue("--landscape"))), "phone wallpaper painted after reveal")
 
@@ -1862,7 +1862,7 @@ test("Row 3061 (D29): pre-reveal cache miss from width change or look change is 
   const fullFetches = lookHarness.fetchCalls.filter(c => !c.url.includes("-preview."))
   assert.equal(fullFetches.length, 1, "only the then-current sharp picture (dracula-phone) is fetched once after reveal")
   assert.match(fullFetches[0]!.url, /dracula-phone\./)
-  assert.equal(fullFetches[0]!.priority, "low")
+  assert.notEqual(fullFetches[0]!.priority, "low", "visible post-reveal switched theme must not use low fetch priority")
   await act(async () => { lookHarness.resolveAllDecodes() })
   await until(() => /dracula-phone\./.test(lookHarness.wallSource(lookRoot.style.getPropertyValue("--landscape"))), "dracula-phone wallpaper painted after reveal")
 })
@@ -1944,7 +1944,7 @@ test("Row 3061 (D30): uncached look shows preview right after reveal then sharp 
   await flush(40)
   const fullReqs1 = h1.fetchedUrls.filter(u => /catppuccin-mocha-phone\./.test(u))
   assert.equal(fullReqs1.length, 1, `sharp picture must be downloaded exactly once (saw ${JSON.stringify(fullReqs1)})`)
-  assert.equal(h1.fetchCalls.find(c => /catppuccin-mocha-phone\./.test(c.url))?.priority, "low", "sharp picture uses low fetch priority")
+  assert.notEqual(h1.fetchCalls.find(c => /catppuccin-mocha-phone\./.test(c.url))?.priority, "low", "visible sharp picture must not use low fetch priority")
   assert.ok(mem1.puts.some(p => /catppuccin-mocha-phone\./.test(p)), "same downloaded bytes are stored in Cache Storage")
   await act(async () => dispose1())
   await nav1.navigator.close()
@@ -2064,4 +2064,58 @@ test("Row 3061 (D30): uncached look shows preview right after reveal then sharp 
   const root4 = document.querySelector<HTMLElement>(".terminal-os")!
   await until(() => h4.wallSource(root4.style.getPropertyValue("--landscape")).includes("dracula-phone."), "new dracula-phone sharp picture painted")
   assert.doesNotMatch(h4.wallSource(root4.style.getPropertyValue("--landscape")), /catppuccin-mocha/, "old look preview and full are both dropped")
+})
+
+test("Row 3061 (D31): visible wallpapers the person waits for never use low priority, while speculative preloadLandscape keeps low priority", async t => {
+  // 1. Visible non-preview theme (original) prepared post-reveal must NOT set fetchPriority="low".
+  setupAppContainer(t)
+  const hOrig = installLandscapeHarness(t, { compact: false })
+  const dataOrig = createDataStore({ principal: "person-d31-orig", persistence: null })
+  const navOrig = makeNav("k-d31-orig" as KernelId, dataOrig)
+  const lookOrig: TerminalOsOptions["look"] = {
+    current: () => builtInLook("original"),
+    subscribe: () => () => {},
+    changeLayout: () => {},
+    reset: () => {},
+    document: () => new Promise(() => {}),
+    known: true,
+    settled: () => Promise.resolve(),
+  }
+  const disposeOrig = startTerminalOs(document, {
+    identity: { principal: async () => "person-d31-orig", lastPrincipal: () => "person-d31-orig", userId: () => "person-d31-orig" },
+    storage: memoryStorage() as unknown as ClientStorage,
+    navigator: navOrig.navigator,
+    data: dataOrig,
+    look: lookOrig,
+    ...outOfReach,
+  })
+  t.after(async () => { await act(async () => disposeOrig()); await navOrig.navigator.close() })
+
+  await until(() => document.documentElement.dataset.terminalBoot === "ready", "original revealed")
+  await until(() => hOrig.decodes.some(d => /original-desktop\./.test(d.src)), "original-desktop decode started")
+  const origDecode = hOrig.decodes.find(d => /original-desktop\./.test(d.src))!
+  assert.notEqual(origDecode.fetchPriority, "low", "visible non-preview wallpaper must not use low fetchPriority")
+  await act(async () => { hOrig.resolveAllDecodes() })
+  await act(async () => disposeOrig())
+  await navOrig.navigator.close()
+
+  // 2. Speculative background preloadLandscape (when nobody is waiting to see it) keeps low priority for both preview-backed and non-preview crops.
+  setupAppContainer(t)
+  const hPre = installLandscapeHarness(t, { compact: false })
+  const view = document.defaultView!
+  preloadLandscape(view, "catppuccin-mocha", false)
+  await until(() => hPre.fetchCalls.some(c => /catppuccin-mocha-desktop\./.test(c.url)), "speculative mocha preload fetched")
+  assert.equal(
+    hPre.fetchCalls.find(c => /catppuccin-mocha-desktop\./.test(c.url))?.priority,
+    "low",
+    "speculative background preloadLandscape keeps low fetch priority",
+  )
+  preloadLandscape(view, "original", false)
+  await until(() => hPre.decodes.some(d => /original-desktop\./.test(d.src)), "speculative original preload decoded")
+  assert.equal(
+    hPre.decodes.find(d => /original-desktop\./.test(d.src))?.fetchPriority,
+    "low",
+    "speculative background non-preview preloadLandscape keeps low fetchPriority",
+  )
+  await act(async () => { hPre.resolveAllDecodes() })
 })

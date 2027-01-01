@@ -519,7 +519,8 @@ export function createLandscape(
           })()
         }
         // Single network download for the sharp full crop: the same bytes are both displayed and saved to Cache Storage.
-        const file = await fetchCropBlob(url, active, "low")
+        // Because this runs strictly after reveal when the person is waiting to see the picture, keep default (main) priority.
+        const file = await fetchCropBlob(url, active)
         active.throwIfAborted()
         blobUrl = URL.createObjectURL(file)
         const image = new view!.Image()
@@ -539,7 +540,6 @@ export function createLandscape(
         }, epoch)
       }
       const image = new view!.Image()
-      setLowFetchPriority(image)
       image.src = url
       await image.decode()
       active.throwIfAborted()
