@@ -4687,6 +4687,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) cachedScroll = pos; }
         else { const element = live(request.node_id, request.copy), id = mirrored(element); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; if (!id || !pos[0] && !pos[1]) scrolledIds.delete(id); else scrolledIds.add(id); }
       }
+      if (continuation) {
+        continuation.invalidateRank?.();
+        if (continuation.hasInView?.()) wake();
+      }
       if (!Array.isArray(request.watch) || !request.watch.length) return clamped ? { pos, clamped } : pos;
       const regions = [];
       for (const id of request.watch) { try { regions.push(regionShape(id)); } catch {} }
