@@ -668,6 +668,11 @@ mod tests {
         };
         for (request, expected) in [
             (agent(None, None), "session-1"),
+            (agent(Some(" "), Some(" ")), "session-1"),
+            (
+                agent(Some("  "), Some("linux")),
+                "session-1::agent-placement:linux",
+            ),
             (
                 agent(Some(" studio "), None),
                 "session-1::agent-placement:studio",

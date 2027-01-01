@@ -643,3 +643,53 @@ fn row2774_two_distinct_commands_for_one_alias_get_one_agent_and_one_conflict() 
         connected.stop().await;
     });
 }
+
+#[test]
+fn row2774_a_batch_selects_its_last_member_unless_the_person_chose() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("borrow-batch-selection", || async {
+        let _relay_guard = relay_client_test_guard().await;
+        let _home = RelayTestHome::new();
+        let connected = connected().await;
+        let Connected {
+            home,
+            room,
+            lead,
+            folder,
+            worker_id,
+            ..
+        } = &connected;
+        let request = |one: &str, two: &str, second: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+            "SpawnAgents": {"session_id": room.id(), "agents":[
+                {"alias":one,"provider":"managed-dev-stub","kernel_ref":worker_id,"worktree_id":folder.path()},
+                {"alias":two,"provider":"managed-dev-stub","kernel_ref":second,"worktree_id":folder.path()}
+            ]}
+        })).unwrap()
+        };
+        let state = home.router.runtime_state();
+        let result = home
+            .send("first-batch", request("one", "two", Some(worker_id)))
+            .await;
+        let Ok(LocalDaemonResponse::AgentsSpawned { agents, .. }) = result else {
+            panic!("{result:?}")
+        };
+        let current = || state.owned.session_store.get_session(room.id()).unwrap();
+        assert_eq!(current().focused_agent_id(), Some(agents[1].id()));
+
+        let busy = home.worker.lock().await;
+        let sender = home.clone();
+        let batch = sender.send("next-batch", request("three", "four", None));
+        tokio::pin!(batch);
+        assert!(futures_util::poll!(&mut batch).is_pending());
+        let choose = serde_json::from_value(
+            serde_json::json!({"FocusAgent":{"session_id":room.id(),"agent_id":lead.id()}}),
+        )
+        .unwrap();
+        home.send("pick", choose).await.unwrap();
+        drop(busy);
+        batch.await.unwrap();
+        assert_eq!(current().focused_agent_id(), Some(lead.id()));
+        connected.stop().await;
+    });
+}

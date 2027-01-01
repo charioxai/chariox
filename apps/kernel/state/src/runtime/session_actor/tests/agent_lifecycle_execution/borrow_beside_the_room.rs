@@ -14,6 +14,7 @@ enum Cloud {
 }
 
 struct Home {
+    state: KernelRuntimeState,
     runtime: SessionRuntime,
     messages: crate::runtime::agent_actor::AgentRuntime,
     lead: String,
@@ -112,7 +113,7 @@ async fn home(label: &str, cloud: Cloud) -> Home {
         crate::session::PromptIdAllocator::default(),
     );
     let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
-        state,
+        state.clone(),
         4,
         focus,
         session_projection.clone(),
@@ -120,6 +121,7 @@ async fn home(label: &str, cloud: Cloud) -> Home {
         terminal_stream,
     );
     Home {
+        state,
         runtime,
         messages,
         lead,
@@ -420,4 +422,52 @@ async fn row2774_outstanding_borrows_share_the_rooms_queue_limit() {
     for result in pending {
         assert!(result.await.is_err());
     }
+}
+
+#[tokio::test]
+async fn row2774_a_visible_agent_is_still_pending_until_its_batch_finishes() {
+    let home = home("pending-member", Cloud::Silent).await;
+    let request = LocalDaemonRequest::SpawnAgent(home.agent("ready", Some("worker")));
+    let pending = home
+        .state
+        .placements
+        .begin(&home.room, &request, 4)
+        .unwrap();
+    // The local store already exposes the first member while its batch can still roll back.
+    let local = LocalDaemonRequest::SpawnAgent(home.agent("ready", None));
+    at_once("the first member", home.send("first", local)).await;
+    let alias = home
+        .messages
+        .resolve_submit_agent_alias(&home.room, "ready");
+    tokio::pin!(alias);
+    assert!(futures_util::poll!(&mut alias).is_pending());
+    drop(pending);
+    assert!(alias.await.is_ok());
+    home.cloud.abort();
+}
+
+#[tokio::test]
+async fn row2774_a_named_list_waits_for_a_placement_too() {
+    let home = home("pending-list", Cloud::Silent).await;
+    let request = LocalDaemonRequest::SpawnAgent(home.agent("incoming", Some("worker")));
+    let pending = home
+        .state
+        .placements
+        .begin(&home.room, &request, 4)
+        .unwrap();
+    let (room, lead) = home
+        .state
+        .session_agent_snapshot(&home.room, &home.lead)
+        .unwrap();
+    let sending = home.state.handle_send_agent_message_runtime_tool(
+        &room,
+        &lead,
+        serde_json::json!({"agents":["incoming"], "message":"hello"}),
+    );
+    tokio::pin!(sending);
+    assert!(futures_util::poll!(&mut sending).is_pending());
+    drop(pending);
+    let response = timeout(AT_ONCE, sending).await.unwrap();
+    assert!(response.is_err() || !response.unwrap().ok);
+    home.cloud.abort();
 }
