@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { writeAppBuilderFixture } from './lib/app-builder-fixture.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -58,9 +59,11 @@ async function bundle(t) {
     // Group-writable sources still install as root's 0644, and the provisioner as 0755.
     await chmod(join(dir, CONTEXT, path), path === PROVISIONER ? 0o775 : 0o664);
   }
+  const builder = await writeAppBuilderFixture(dir, 'darwin-arm64');
+  await writeFile(join(dir, builder), ARM64);
   await writeFile(join(dir, 'SHA256SUMS'), 'not packaged\n');
   for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md']) await writeFile(join(dir, name), 'licence text\n');
-  return { root, dir, output: join(root, 'Chariox-1.2.3.pkg') };
+  return { root, dir, builder, output: join(root, 'Chariox-1.2.3.pkg') };
 }
 
 const args = (fixture, extra = []) => ['--bundle', fixture.dir, '--output', fixture.output, '--version', '1.2.3',
@@ -100,7 +103,7 @@ test('the release bundle\'s darwin layout is accepted, and chariox-cli is packag
   assert.deepEqual(plan.release.ignored, ['manifest.json', 'manifest.sig']);
   for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md'])
     assert.ok(plan.payload.some(entry => entry.path === `${PACKAGE_DIR}/${name}` && entry.mode === 0o444));
-  assert.equal(plan.payload.find(entry => entry.path === `${PACKAGE_DIR}/bin.sha256`).content.split('\n').filter(Boolean)
+  assert.equal(plan.payload.find(entry => entry.path === `${PACKAGE_DIR}/bin.sha256`).content.split('\n').filter(line => line.includes('  /usr/local/bin/'))
     .map(line => line.split('  ')[1]).join(), '/usr/local/bin/chariox,/usr/local/bin/chariox-app-node-worker,/usr/local/bin/chariox-app-package,/usr/local/bin/chariox-app-wasm-worker,/usr/local/bin/chariox-kernel,/usr/local/bin/chariox-relay');
   // An older bundle's chariox-cli still installs beside it.
   await writeFile(join(fixture.dir, 'bin/chariox-cli'), Buffer.concat([ARM64, Buffer.from('cli')]), { mode: 0o755 });
@@ -229,6 +232,18 @@ test('package preparation refuses a missing, linked or foreign-architecture WASM
   }
 })
 
+test('the Mac package ships the matching native App builder and read-only SDK sources', async t => {
+  const fixture = await bundle(t);
+  const options = parseArguments(args(fixture, ['--unsigned']), {});
+  const plan = await packagePlan(options);
+  const native = `usr/local/${fixture.builder}`;
+  assert.equal(plan.payload.find(entry => entry.path === native).mode, 0o755);
+  assert.equal(plan.payload.find(entry => entry.path === 'usr/local/share/chariox/app-builder/app-sdk-js/src/index.js').mode, 0o644);
+  assert.ok(plan.payload.find(entry => entry.path === `${PACKAGE_DIR}/bin.sha256`).content.includes(`${sha256(ARM64)}  /${native}\n`));
+  await writeFile(join(fixture.dir, fixture.builder), X86_64);
+  await assert.rejects(packagePlan(options), /esbuild.*architecture/);
+});
+
 test('the uninstaller removes every packaged file, and keeps an App file that changed', async t => {
   const fixture = await bundle(t)
   await mkdir(join(fixture.dir, 'share/chariox/apps'))
@@ -254,6 +269,7 @@ test('the uninstaller removes every packaged file, and keeps an App file that ch
     return readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)
   }
   assert.deepEqual(await uninstall(), [])
+  assert.deepEqual(await uninstall(root => writeFile(join(root, 'usr/local', fixture.builder), 'changed')), ['esbuild'])
   assert.deepEqual(await uninstall(root => writeFile(join(root, 'usr/local/share/chariox/apps/mail.chariox-app'), 'edited')), ['mail.chariox-app'])
 })
 
