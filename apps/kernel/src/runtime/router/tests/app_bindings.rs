@@ -1162,6 +1162,22 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         first.payload["app_id"].as_str()
     );
     assert!(!manifest.app_id.is_empty());
+    // The builder can wire the first screen from the creation result alone.
+    let declared: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(source.join("bundle/schemas/tools.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        first.payload["starter_tools"], declared["tools"],
+        "app_create must describe the working starter tools"
+    );
+    let names = declared["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["list", "add"]);
+    assert_eq!(declared["tools"][1]["inputSchema"]["required"][0], "title");
     let view = source.join("bundle/ui/view.js");
     assert!(std::fs::read_to_string(&view)
         .unwrap()

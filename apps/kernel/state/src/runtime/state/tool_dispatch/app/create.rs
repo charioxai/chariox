@@ -25,7 +25,7 @@ pub(super) const BUILD: &str = "app_build";
 pub(super) fn specs() -> [RuntimeToolSpec; 2] {
     [RuntimeToolSpec {
         name: NAME.into(),
-        description: "When the person asks to build a Chariox App, start its private project here instead of serving a web page. Pass the original request verbatim and choose a short name. Edit app.ts and the screen in bundle/ui/view.js and view.css in place, then call app_build. Repeating this call for the same request preserves your work.".into(),
+        description: "When the person asks to build a Chariox App, start its private project here instead of serving a web page. Pass the original request verbatim and choose a short name. Say what you are making in plain words. Start with a usable screen in bundle/ui/view.js and view.css, then call app_build. The starter already saves entries. Repeating this call for the same request preserves your work.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
@@ -102,6 +102,7 @@ impl KernelRuntimeState {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let project = self.private_project(run, &input.request)?;
         let Project { id, directory, .. } = project;
+        let starter: StarterTools = serde_json::from_str(STARTER_TOOLS).map_err(app_error)?;
         create_source(
             directory.parent().ok_or_else(unavailable)?,
             &directory,
@@ -112,7 +113,16 @@ impl KernelRuntimeState {
             ok: true,
             payload: json!({
                 "directory":directory, "app_id":id,
-                "screen":"Replace the starter in bundle/ui/view.js and bundle/ui/view.css. Render into #app using plain JavaScript with click handlers. Use window.chariox.call(method, input) for app.ts tools declared in bundle/schemas/tools.json. The builder creates ui/index.html. Do not write HTML files or start a server."
+                "starter_tools": starter.tools,
+                "screen": concat!(
+                    "Work in the returned directory. Edit bundle/ui/view.js and bundle/ui/view.css. ",
+                    "Render into #app using plain JavaScript. The starter saves entries locally. ",
+                    "Both await window.chariox.call('list', {}) and await window.chariox.call('add', {title}) return the full array of {title} entries. ",
+                    "If these fit, keep the handlers and call app_build as soon as the screen works. ",
+                    "For other actions keep app.ts, bundle/schemas/tools.json and app.json agentActions in sync. ",
+                    "Preserve previous edits on retry. The builder supplies the SDK and ui/index.html. ",
+                    "Do not install packages, create HTML files or start a server."
+                )
             }),
         })
     }
@@ -232,6 +242,15 @@ macro_rules! template {
     };
 }
 
+// Describe the shipped starter even on retry. The working copy may already
+// contain edits that are incomplete or belong to a different tool set.
+const STARTER_TOOLS: &str = template!("bundle/schemas/tools.json");
+
+#[derive(serde::Deserialize)]
+struct StarterTools {
+    tools: Vec<serde_json::Value>,
+}
+
 fn create_source(root: &Path, directory: &Path, id: &str, name: String) -> Result<(), DaemonError> {
     let mut manifest: ManifestV2 =
         serde_json::from_str(template!("app.json")).map_err(app_error)?;
@@ -258,10 +277,7 @@ fn create_source(root: &Path, directory: &Path, id: &str, name: String) -> Resul
         for (file, contents) in [
             ("LICENSE", template!("LICENSE")),
             ("app.ts", template!("app.ts")),
-            (
-                "bundle/schemas/tools.json",
-                template!("bundle/schemas/tools.json"),
-            ),
+            ("bundle/schemas/tools.json", STARTER_TOOLS),
             ("bundle/ui/view.js", template!("view.js")),
             ("bundle/ui/view.css", template!("view.css")),
             ("bundle/ui/icon.svg", template!("bundle/ui/icon.svg")),
