@@ -93,6 +93,9 @@ const SHORT: usize = SECOND_OF_SOUND * 3;
 /// Where working out the words is slow, as on a phone, it starts at a breath of this many frames. Such a machine works on
 /// one piece of sound at a time and cannot drop it, so the same sound is not worked on again and again.
 const BREATH: usize = 12;
+/// Silence frames (160 ms) before triggering an early owner-voice check during `ManualStop`,
+/// matching `AutoEnd`'s `ready_for_early_decode` trigger on `main`.
+const EARLY_VOICE_SILENCE: usize = 8;
 /// After a breath, the words of a piece this long stay, and only what follows is worked out.
 const KEPT: usize = SECOND_OF_SOUND * 2;
 /// Without a breath, a piece this long is cut at its quietest place, and its words stay as well. On a phone that shows
@@ -531,6 +534,7 @@ pub struct CapturedAutoEnd {
     transcriber: Arc<dyn CallTranscriber>,
     owner: Option<Arc<dyn CallerVoiceCheck>>,
     owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
+    owner_stream: Option<super::owner_segment_filter::StreamingOwnerSegmentFilter>,
 }
 
 impl CapturedAutoEnd {
@@ -567,6 +571,8 @@ pub async fn capture_auto_end<S: AsyncRead + Unpin>(
         detector = detector.with_initial_noise_floor(floor);
     }
     let mut heard: Vec<u8> = Vec::new();
+    // Created lazily on first speech onset so pre-speech PRE_ROLL drains never spawn tasks.
+    let mut owner_stream: Option<super::owner_segment_filter::StreamingOwnerSegmentFilter> = None;
     let mut chunk = [0u8; VAD_FRAME_BYTES];
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
     // How much of the sound the words stand for; a failed try leaves the earlier words.
@@ -657,6 +663,9 @@ pub async fn capture_auto_end<S: AsyncRead + Unpin>(
         microphone_works |= sound.iter().any(|byte| *byte != 0);
         first_sound.get_or_insert_with(|| started.elapsed());
         heard.extend_from_slice(sound);
+        if let Some(stream) = owner_stream.as_mut() {
+            stream.push(sound);
+        }
         if levels.feed(sound) {
             listening(&words, &levels);
         }
@@ -684,6 +693,7 @@ pub async fn capture_auto_end<S: AsyncRead + Unpin>(
             }
             if recorder.is_some() && heard.len() > PRE_ROLL {
                 heard.drain(..heard.len() - PRE_ROLL);
+                owner_stream = None;
                 (voiced_until, decoded, compared, understood) = (0, 0, 0, 0);
                 (decode, recognise) = (None, None);
                 (spoken, whose) = (0, None);
@@ -696,6 +706,17 @@ pub async fn capture_auto_end<S: AsyncRead + Unpin>(
                 }
             }
             continue;
+        }
+        if owner_stream.is_none() {
+            if let Some(check) = owner_filter.as_ref() {
+                let mut stream = super::owner_segment_filter::StreamingOwnerSegmentFilter::new(
+                    Some(Arc::clone(check)),
+                    super::owner_segment_filter::OwnerFilterMode::DropStrangerOnly,
+                )
+                .with_expected_trailing_silence_frames(PAUSE);
+                stream.push(&heard);
+                owner_stream = Some(stream);
+            }
         }
         if detector.voiced_frame() {
             let at_a_breath = silence >= BREATH && decoded > voiced_until;
@@ -795,6 +816,7 @@ pub async fn capture_auto_end<S: AsyncRead + Unpin>(
         transcriber,
         owner,
         owner_filter,
+        owner_stream,
     }
 }
 
@@ -833,6 +855,7 @@ pub async fn finish_auto_end(
         );
     };
     if !cap.spoke {
+        drop(cap.owner_stream.take());
         measured(None, None);
         return talk(
             if cap.microphone_works {
@@ -853,6 +876,7 @@ pub async fn finish_auto_end(
     let cuts = &cap.cuts;
     let transcriber = &cap.transcriber;
     let owner_filter = &cap.owner_filter;
+    let mut owner_stream = cap.owner_stream.take();
     let owner = &cap.owner;
     let voiced_at = cap.voiced_at;
     let voiced_until = cap.voiced_until;
@@ -872,7 +896,16 @@ pub async fn finish_auto_end(
         // dropped, keep the fast early-decoded path unchanged with zero extra transcription
         // latency. If all segments were dropped, return `dropped_all_stranger = true` so the lock
         // panel shows the explicit AnotherVoice sentence instead of closing silently.
-        if let Some(filter) = owner_filter.as_deref() {
+        if let Some(stream) = owner_stream.take() {
+            let filtered = stream.finish().await;
+            if filtered.segments_dropped > 0 {
+                if filtered.pcm.is_empty() {
+                    return (Ok(String::new()), voiced_at.elapsed(), true);
+                }
+                let clean = decode_words(transcriber, filtered.pcm).result().await;
+                return (clean, voiced_at.elapsed(), false);
+            }
+        } else if let Some(filter) = owner_filter.as_deref() {
             let filtered = super::owner_segment_filter::filter_pcm_for_owner(
                 heard.clone(),
                 Some(filter),
@@ -1011,20 +1044,9 @@ async fn listen_auto_end<S: AsyncRead + Unpin>(
 // -----------------------------------------------------------------------------
 
 enum WorkerCommitResult {
-    Words {
-        text: String,
-        segments_dropped: usize,
-    },
-    AllStranger {
-        segments_dropped: usize,
-    },
-    Empty {
-        segments_dropped: usize,
-    },
-    Failed {
-        error: DaemonError,
-        segments_dropped: usize,
-    },
+    Words { text: String },
+    Empty,
+    Failed { error: DaemonError },
 }
 
 struct CommitJob {
@@ -1102,53 +1124,24 @@ struct Piece {
     /// true when no `owner_filter` is configured). Unfiltered `shown` previews are only eligible
     /// for delivery fallback when `preview_safe` is true.
     preview_safe: bool,
+    /// Whether this piece's current `status` text has been verified by the recording-wide
+    /// `owner_segment_filter` (always true when no `owner_filter` is configured). On timeout,
+    /// unfiltered piece text is never returned.
+    owner_verified: bool,
     status: PieceStatus,
 }
 
-async fn run_commit_job(
-    job: CommitJob,
-    transcriber: &Arc<dyn CallTranscriber>,
-    owner_filter: Option<&Arc<dyn CallerVoiceCheck>>,
-) -> WorkerEvent {
-    let mut segments_dropped = 0usize;
-    let pcm_to_decode = if let Some(filter) = owner_filter {
-        let filtered = super::owner_segment_filter::filter_pcm_for_owner(
-            job.pcm.clone(),
-            Some(filter.as_ref()),
-            super::owner_segment_filter::OwnerFilterMode::DropStrangerOnly,
-        )
-        .await;
-        segments_dropped = filtered.segments_dropped;
-        if segments_dropped > 0 {
-            if filtered.pcm.is_empty() {
-                return WorkerEvent::Committed {
-                    index: job.index,
-                    result: WorkerCommitResult::AllStranger { segments_dropped },
-                };
-            }
-            filtered.pcm
-        } else {
-            job.pcm
-        }
-    } else {
-        job.pcm
-    };
-    let result = match transcriber.transcribe_16khz_pcm(&pcm_to_decode).await {
+async fn run_commit_job(job: CommitJob, transcriber: &Arc<dyn CallTranscriber>) -> WorkerEvent {
+    let result = match transcriber.transcribe_16khz_pcm(&job.pcm).await {
         Ok(raw) => {
             let text = raw.trim().to_owned();
             if text.is_empty() {
-                WorkerCommitResult::Empty { segments_dropped }
+                WorkerCommitResult::Empty
             } else {
-                WorkerCommitResult::Words {
-                    text,
-                    segments_dropped,
-                }
+                WorkerCommitResult::Words { text }
             }
         }
-        Err(error) => WorkerCommitResult::Failed {
-            error,
-            segments_dropped,
-        },
+        Err(error) => WorkerCommitResult::Failed { error },
     };
     WorkerEvent::Committed {
         index: job.index,
@@ -1157,10 +1150,9 @@ async fn run_commit_job(
 }
 
 /// Spawns ONE ordered background worker so the ManualStop microphone read loop never blocks on
-/// STT or owner-voice filtering. `CommitJob`s run strictly in FIFO order ahead of `PreviewJob`s.
+/// STT. `CommitJob`s run strictly in FIFO order ahead of `PreviewJob`s.
 fn spawn_decode_worker(
     transcriber: Arc<dyn CallTranscriber>,
-    owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<CommitJob>,
     tokio::sync::watch::Sender<Option<PreviewJob>>,
@@ -1175,7 +1167,7 @@ fn spawn_decode_worker(
         let mut preview_open = true;
         loop {
             if let Ok(job) = commit_rx.try_recv() {
-                let ev = run_commit_job(job, &transcriber, owner_filter.as_ref()).await;
+                let ev = run_commit_job(job, &transcriber).await;
                 if event_tx.send(ev).is_err() {
                     break;
                 }
@@ -1185,7 +1177,7 @@ fn spawn_decode_worker(
                 biased;
                 maybe_job = commit_rx.recv() => match maybe_job {
                     Some(job) => {
-                        let ev = run_commit_job(job, &transcriber, owner_filter.as_ref()).await;
+                        let ev = run_commit_job(job, &transcriber).await;
                         if event_tx.send(ev).is_err() {
                             break;
                         }
@@ -1470,6 +1462,7 @@ pub struct CapturedManualTalk {
     commit_tx: Option<tokio::sync::mpsc::UnboundedSender<CommitJob>>,
     worker_rx: tokio::sync::mpsc::UnboundedReceiver<WorkerEvent>,
     worker_handle: tokio::task::JoinHandle<()>,
+    owner_stream: Option<super::owner_segment_filter::StreamingOwnerSegmentFilter>,
     microphone_works: bool,
     spoke: bool,
     end_reason: ListenEndReason,
@@ -1520,7 +1513,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
     let mut last_voiced_end: usize = 0;
     let mut continuous_voiced_bytes: usize = 0;
     let mut pending_commits: usize = 0;
-    let mut drained_segments_dropped: usize = 0;
+    let drained_segments_dropped: usize = 0;
 
     // Rule 4: display frontier = end of contiguous resolved pieces[0..]; live preview stays
     // anchored at `frontier_end.max(queued_end)` so a NeedsRetry piece never makes previews grow
@@ -1535,8 +1528,14 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
     let mut last_shown = String::new();
 
     let requires_owner_filter = owner_filter.is_some();
+    let mut owner_stream = owner_filter.as_ref().map(|filter| {
+        super::owner_segment_filter::StreamingOwnerSegmentFilter::new(
+            Some(Arc::clone(filter)),
+            super::owner_segment_filter::OwnerFilterMode::DropStrangerOnly,
+        )
+    });
     let (commit_tx, preview_tx, mut worker_rx, worker_handle) =
-        spawn_decode_worker(Arc::clone(&transcriber), owner_filter.clone());
+        spawn_decode_worker(Arc::clone(&transcriber));
     let commit_tx = Some(commit_tx);
     let mut preview_tx = Some(preview_tx);
 
@@ -1617,69 +1616,30 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                         pending_commits = pending_commits.saturating_sub(1);
                         if let Some(piece) = pieces.get_mut(index) {
                             match result {
-                                WorkerCommitResult::AllStranger { segments_dropped } => {
-                                    // F6: clear unfiltered preview so stranger words can never be re-injected.
-                                    piece.shown.clear();
-                                    piece.min_words = 0;
-                                    piece.preview_safe = false;
-                                    drained_segments_dropped += segments_dropped;
-                                    piece.status = PieceStatus::AllStranger;
-                                    consecutive_empty_commits =
-                                        consecutive_empty_commits.saturating_add(1);
-                                }
-                                WorkerCommitResult::Words { text, segments_dropped } => {
-                                    if segments_dropped > 0 {
-                                        piece.shown.clear();
-                                        piece.min_words = 0;
-                                        piece.preview_safe = false;
-                                    } else {
-                                        piece.preview_safe = true;
-                                    }
+                                WorkerCommitResult::Words { text } => {
                                     let got_words = text.split_whitespace().count();
                                     if got_words < piece.min_words {
                                         // Rule 2 & cal1 #3: shorter than shown -> mark NeedsRetry
                                         // while keeping the first text as fallback.
                                         piece.status = PieceStatus::NeedsRetry(Some(text));
                                     } else {
-                                        drained_segments_dropped += segments_dropped;
                                         piece.status = PieceStatus::Ready(text);
                                         spoke_any = true;
                                         consecutive_empty_commits = 0;
                                         last_speech_at = Instant::now();
                                     }
                                 }
-                                WorkerCommitResult::Empty { segments_dropped } => {
+                                WorkerCommitResult::Empty => {
                                     consecutive_empty_commits =
                                         consecutive_empty_commits.saturating_add(1);
-                                    if segments_dropped > 0 {
-                                        piece.shown.clear();
-                                        piece.min_words = 0;
-                                        piece.preview_safe = false;
-                                        drained_segments_dropped += segments_dropped;
-                                        piece.status = PieceStatus::Ready(String::new());
-                                    } else if piece.has_speech {
-                                        piece.preview_safe = true;
+                                    if piece.has_speech {
                                         // Rule 2: empty on spoken piece -> mark only, retry once at end.
                                         piece.status = PieceStatus::NeedsRetry(None);
                                     } else {
-                                        piece.preview_safe = true;
                                         piece.status = PieceStatus::Ready(String::new());
                                     }
                                 }
-                                WorkerCommitResult::Failed {
-                                    error: _,
-                                    segments_dropped,
-                                } => {
-                                    // Preserve the segment-filter verdict independently of STT
-                                    // failure so rejected stranger previews are dropped immediately.
-                                    if segments_dropped > 0 {
-                                        piece.shown.clear();
-                                        piece.min_words = 0;
-                                        piece.preview_safe = false;
-                                        drained_segments_dropped += segments_dropped;
-                                    } else {
-                                        piece.preview_safe = true;
-                                    }
+                                WorkerCommitResult::Failed { error: _ } => {
                                     // Rule 2: failed -> mark only, retry once at end (zero retry storm).
                                     piece.status = PieceStatus::NeedsRetry(None);
                                 }
@@ -1774,6 +1734,9 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
             show_listening(&current, &mut last_shown, &levels);
         }
         heard.extend_from_slice(sound);
+        if let Some(stream) = owner_stream.as_mut() {
+            stream.push(sound);
+        }
         if levels.feed(sound) {
             let current = last_shown.clone();
             show_listening(&current, &mut last_shown, &levels);
@@ -1814,7 +1777,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
         let voice_is_due = settled_voice.is_none()
             && last_voiced_end.min(whose.unwrap_or(usize::MAX)) > compared
             && (whose.is_some()
-                || (clock.silence_frames >= BREATH
+                || (clock.silence_frames >= EARLY_VOICE_SILENCE
                     && total_speech_frames >= CALL_MIN_UTTERANCE_SPEECH_FRAMES))
             && recognise.as_ref().is_none_or(Early::is_over);
         if let Some(owner_check) = owner.as_ref().filter(|_| voice_is_due) {
@@ -1868,6 +1831,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                     min_words,
                     shown,
                     preview_safe: !requires_owner_filter,
+                    owner_verified: !requires_owner_filter,
                     status: PieceStatus::Pending,
                 });
                 let pcm = piece_of(&heard, queued_end, split_at, &cuts);
@@ -1918,6 +1882,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                     min_words,
                     shown,
                     preview_safe: !requires_owner_filter,
+                    owner_verified: !requires_owner_filter,
                     status: PieceStatus::Pending,
                 });
                 let pcm = piece_of(&heard, queued_end, cut_at, &cuts);
@@ -1993,6 +1958,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
         commit_tx,
         worker_rx,
         worker_handle,
+        owner_stream,
         microphone_works,
         spoke,
         end_reason,
@@ -2047,6 +2013,7 @@ pub async fn finish_manual_stop(
     };
 
     if !cap.spoke {
+        drop(cap.owner_stream.take());
         drop(cap.commit_tx.take());
         cap.worker_handle.abort();
         measured(None, None);
@@ -2066,6 +2033,7 @@ pub async fn finish_manual_stop(
     let cuts_ref = &cap.cuts;
     let pieces_ref = &mut cap.pieces;
     let commit_tx_ref = &cap.commit_tx;
+    let owner_stream_ref = &mut cap.owner_stream;
     let worker_rx_ref = &mut cap.worker_rx;
     let drained_dropped_ref = &mut cap.drained_segments_dropped;
     let requires_owner_filter = cap.requires_owner_filter;
@@ -2109,6 +2077,7 @@ pub async fn finish_manual_stop(
                 min_words,
                 shown,
                 preview_safe: !requires_owner_filter,
+                owner_verified: !requires_owner_filter,
                 status: PieceStatus::Pending,
             });
             let pcm = piece_of(heard_ref, queued_end, heard_ref.len(), cuts_ref);
@@ -2122,83 +2091,143 @@ pub async fn finish_manual_stop(
             }
         }
 
-        // 2. Drain all pending commits from the background worker.
-        while *pending_ref > 0 {
-            let Some(ev) = worker_rx_ref.recv().await else {
-                break;
-            };
-            if let WorkerEvent::Committed { index, result } = ev {
-                *pending_ref = pending_ref.saturating_sub(1);
-                if let Some(piece) = pieces_ref.get_mut(index) {
-                    match result {
-                        WorkerCommitResult::AllStranger { segments_dropped } => {
-                            piece.shown.clear();
-                            piece.min_words = 0;
-                            piece.preview_safe = false;
-                            *drained_dropped_ref += segments_dropped;
-                            piece.status = PieceStatus::AllStranger;
-                        }
-                        WorkerCommitResult::Words {
-                            text,
-                            segments_dropped,
-                        } => {
-                            if segments_dropped > 0 {
-                                piece.shown.clear();
-                                piece.min_words = 0;
-                                piece.preview_safe = false;
-                            } else {
-                                piece.preview_safe = true;
+        // 2. Drain all pending STT commits in parallel with ONE recording-wide
+        //    StreamingOwnerSegmentFilter over `heard` (matching AutoEnd / `main`).
+        let drain_commits = async {
+            while *pending_ref > 0 {
+                let Some(ev) = worker_rx_ref.recv().await else {
+                    break;
+                };
+                if let WorkerEvent::Committed { index, result } = ev {
+                    *pending_ref = pending_ref.saturating_sub(1);
+                    if let Some(piece) = pieces_ref.get_mut(index) {
+                        match result {
+                            WorkerCommitResult::Words { text } => {
+                                if text.split_whitespace().count() < piece.min_words {
+                                    piece.status = PieceStatus::NeedsRetry(Some(text));
+                                } else {
+                                    piece.status = PieceStatus::Ready(text);
+                                }
                             }
-                            if text.split_whitespace().count() < piece.min_words {
-                                piece.status = PieceStatus::NeedsRetry(Some(text));
-                            } else {
-                                *drained_dropped_ref += segments_dropped;
-                                piece.status = PieceStatus::Ready(text);
+                            WorkerCommitResult::Empty => {
+                                if piece.has_speech {
+                                    piece.status = PieceStatus::NeedsRetry(None);
+                                } else {
+                                    piece.status = PieceStatus::Ready(String::new());
+                                }
                             }
-                        }
-                        WorkerCommitResult::Empty { segments_dropped } => {
-                            if segments_dropped > 0 {
-                                piece.shown.clear();
-                                piece.min_words = 0;
-                                piece.preview_safe = false;
-                                *drained_dropped_ref += segments_dropped;
-                                piece.status = PieceStatus::Ready(String::new());
-                            } else if piece.has_speech {
-                                piece.preview_safe = true;
+                            WorkerCommitResult::Failed { error: _ } => {
                                 piece.status = PieceStatus::NeedsRetry(None);
-                            } else {
-                                piece.preview_safe = true;
-                                piece.status = PieceStatus::Ready(String::new());
                             }
-                        }
-                        WorkerCommitResult::Failed {
-                            error: _,
-                            segments_dropped,
-                        } => {
-                            if segments_dropped > 0 {
-                                piece.shown.clear();
-                                piece.min_words = 0;
-                                piece.preview_safe = false;
-                                *drained_dropped_ref += segments_dropped;
-                            } else {
-                                piece.preview_safe = true;
-                            }
-                            piece.status = PieceStatus::NeedsRetry(None);
                         }
                     }
                 }
             }
+        };
+        let owner_filter_fut = async {
+            match owner_stream_ref.take() {
+                Some(stream) => Some(stream.finish_recording().await),
+                None => None,
+            }
+        };
+        let (_, filtered_recording) = tokio::join!(drain_commits, owner_filter_fut);
+
+        // 2b. Apply the recording-wide owner filter verdict to pieces:
+        //     - If zero segments were dropped, every piece's early STT is clean and verified.
+        //     - If all speech was stranger, drop everything immediately.
+        //     - On mixed owner+stranger drops, keep clean pieces' early STT intact and
+        //       re-transcribe only pieces overlapped by a dropped stranger segment.
+        if let Some(rec) = filtered_recording
+            .as_ref()
+            .filter(|r| r.speech.segments_dropped > 0)
+        {
+            *drained_dropped_ref += rec.speech.segments_dropped;
+            if rec.speech.pcm.is_empty() {
+                for piece in pieces_ref.iter_mut() {
+                    piece.shown.clear();
+                    piece.min_words = 0;
+                    piece.preview_safe = false;
+                    piece.owner_verified = true;
+                    piece.status = PieceStatus::AllStranger;
+                }
+                return (Ok(String::new()), voiced_at.elapsed(), true);
+            }
+            for (index, piece) in pieces_ref.iter_mut().enumerate() {
+                if !rec.range_has_dropped_segment(piece.start, piece.end) {
+                    piece.owner_verified = true;
+                    piece.preview_safe = true;
+                    continue;
+                }
+                // Drop unfiltered preview and text immediately so stranger words can never leak
+                // on retry or timeout (`r3150_p1`).
+                piece.shown.clear();
+                piece.min_words = 0;
+                piece.preview_safe = false;
+                piece.status = PieceStatus::Pending;
+                let kept = rec.slice_kept_pcm(heard_ref, piece.start, piece.end);
+                if kept.is_empty() {
+                    piece.owner_verified = true;
+                    piece.status = PieceStatus::AllStranger;
+                    continue;
+                }
+                let (clean_pcm, _) =
+                    super::owner_segment_filter::trim_dictation_foreground_pcm(&kept);
+                if clean_pcm.is_empty() {
+                    piece.owner_verified = true;
+                    piece.status = PieceStatus::AllStranger;
+                    continue;
+                }
+                if let Some(tx) = commit_tx_ref.as_ref() {
+                    let _ = tx.send(CommitJob {
+                        index,
+                        pcm: clean_pcm,
+                    });
+                }
+                while let Some(ev) = worker_rx_ref.recv().await {
+                    if let WorkerEvent::Committed { index: got, result } = ev {
+                        if got == index {
+                            piece.owner_verified = true;
+                            match result {
+                                WorkerCommitResult::Words { text } => {
+                                    piece.status = PieceStatus::Ready(text);
+                                }
+                                WorkerCommitResult::Empty => {
+                                    piece.status = PieceStatus::Ready(String::new());
+                                }
+                                WorkerCommitResult::Failed { error: _ } => {
+                                    piece.status = PieceStatus::NeedsRetry(None);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            for piece in pieces_ref.iter_mut() {
+                piece.owner_verified = true;
+                piece.preview_safe = true;
+            }
         }
 
-        // 3. Rule 2 & cal1 #3: retry each `NeedsRetry` piece ONCE from the kept sound.
-        //    First text is only replaced by a better one; Empty/Failed retry keeps the first text.
+        // 3. Rule 2: retry each `NeedsRetry` piece ONCE from the kept sound (STT only;
+        //    never re-runs owner voice filtering). First text is only replaced by a better one;
+        //    Empty/Failed retry keeps the first text.
         let mut last_hard_err: Option<DaemonError> = None;
         for (index, piece) in pieces_ref.iter_mut().enumerate() {
             let fallback = match &mut piece.status {
                 PieceStatus::NeedsRetry(first) => first.take(),
                 _ => continue,
             };
-            let pcm = piece_of(heard_ref, piece.start, piece.end, cuts_ref);
+            let pcm = if let Some(rec) = filtered_recording
+                .as_ref()
+                .filter(|r| r.range_has_dropped_segment(piece.start, piece.end))
+            {
+                let kept = rec.slice_kept_pcm(heard_ref, piece.start, piece.end);
+                super::owner_segment_filter::trim_dictation_foreground_pcm(&kept).0
+            } else {
+                piece_of(heard_ref, piece.start, piece.end, cuts_ref)
+            };
             if pcm.is_empty() {
                 let shown = if piece.preview_safe {
                     piece.shown.as_str()
@@ -2215,60 +2244,23 @@ pub async fn finish_manual_stop(
                 if let WorkerEvent::Committed { index: got, result } = ev {
                     if got == index {
                         match result {
-                            WorkerCommitResult::AllStranger { segments_dropped } => {
-                                piece.shown.clear();
-                                piece.min_words = 0;
-                                piece.preview_safe = false;
-                                *drained_dropped_ref += segments_dropped;
-                                piece.status = PieceStatus::AllStranger;
-                            }
-                            WorkerCommitResult::Words {
-                                text,
-                                segments_dropped,
-                            } => {
-                                if segments_dropped > 0 {
-                                    piece.shown.clear();
-                                    piece.min_words = 0;
-                                    piece.preview_safe = false;
-                                } else {
-                                    piece.preview_safe = true;
-                                }
-                                *drained_dropped_ref += segments_dropped;
-                                let chosen = if segments_dropped > 0 || !piece.preview_safe {
+                            WorkerCommitResult::Words { text } => {
+                                let chosen = if !piece.preview_safe {
                                     text
                                 } else {
                                     best_candidate(&piece.shown, fallback.as_deref(), Some(&text))
                                 };
                                 piece.status = PieceStatus::Ready(chosen);
                             }
-                            WorkerCommitResult::Empty { segments_dropped } => {
-                                if segments_dropped > 0 {
-                                    piece.shown.clear();
-                                    piece.min_words = 0;
-                                    piece.preview_safe = false;
-                                } else {
-                                    piece.preview_safe = true;
-                                }
-                                *drained_dropped_ref += segments_dropped;
-                                let chosen = if segments_dropped > 0 || !piece.preview_safe {
+                            WorkerCommitResult::Empty => {
+                                let chosen = if !piece.preview_safe {
                                     String::new()
                                 } else {
                                     best_candidate(&piece.shown, fallback.as_deref(), None)
                                 };
                                 piece.status = PieceStatus::Ready(chosen);
                             }
-                            WorkerCommitResult::Failed {
-                                error,
-                                segments_dropped,
-                            } => {
-                                if segments_dropped > 0 {
-                                    piece.shown.clear();
-                                    piece.min_words = 0;
-                                    piece.preview_safe = false;
-                                    *drained_dropped_ref += segments_dropped;
-                                } else {
-                                    piece.preview_safe = true;
-                                }
+                            WorkerCommitResult::Failed { error } => {
                                 let shown = if piece.preview_safe {
                                     piece.shown.as_str()
                                 } else {
@@ -2342,6 +2334,7 @@ pub async fn finish_manual_stop(
 
     // F10 (`cal1` 1023255 Line 4): drop commit_tx and abort the decode worker AFTER step 3 retries
     // have completed inside `timeout`, so `finish_manual_stop` never blocks on an unbounded join.
+    drop(cap.owner_stream.take());
     drop(cap.commit_tx.take());
     cap.worker_handle.abort();
     match joined_res {
@@ -2377,8 +2370,10 @@ pub async fn finish_manual_stop(
                     .iter()
                     .filter_map(|p| match &p.status {
                         PieceStatus::AllStranger => None,
-                        PieceStatus::Ready(t) if !t.is_empty() => Some(t.clone()),
-                        PieceStatus::NeedsRetry(first) => {
+                        PieceStatus::Ready(t) if p.owner_verified && !t.is_empty() => {
+                            Some(t.clone())
+                        }
+                        PieceStatus::NeedsRetry(first) if p.owner_verified => {
                             let shown = if p.preview_safe { p.shown.as_str() } else { "" };
                             let best = best_candidate(shown, first.as_deref(), None);
                             (!best.is_empty()).then_some(best)

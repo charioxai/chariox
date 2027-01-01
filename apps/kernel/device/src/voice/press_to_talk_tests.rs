@@ -5152,3 +5152,622 @@ async fn r3150_part2_room_noise_with_periodic_bumps_ends_after_two_minutes() {
     let done = finish_manual_stop(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
     assert_eq!(done.state, LockTalkState::NothingHeard);
 }
+
+// -----------------------------------------------------------------------------
+// Row 3205 Step 6b wired into press_to_talk.rs: streaming owner voice filter
+// -----------------------------------------------------------------------------
+
+fn step6b_tone_frames(frames: usize, rms_dbfs: f32, freq_hz: f32) -> Vec<u8> {
+    let rms = 10.0_f32.powf(rms_dbfs / 20.0);
+    let amp = (rms * std::f32::consts::SQRT_2 * 32_767.0).min(32_767.0);
+    let samples = frames * (VAD_FRAME_BYTES / 2);
+    let mut out = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let t = i as f32 / 16_000.0;
+        let sample = (amp * (2.0 * std::f32::consts::PI * freq_hz * t).sin())
+            .round()
+            .clamp(-32_767.0, 32_767.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+fn step6b_paced_reader(pcm: Vec<u8>, close_at_end: bool) -> DuplexStream {
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        for frame in pcm.chunks(VAD_FRAME_BYTES) {
+            if writer.write_all(frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !close_at_end {
+            std::future::pending::<()>().await;
+        }
+    });
+    reader
+}
+
+fn step6b_zero_crossing_hz(pcm: &[u8]) -> f32 {
+    let samples: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let crossings = samples
+        .windows(2)
+        .filter(|w| (w[0] < 0 && w[1] >= 0) || (w[0] >= 0 && w[1] < 0))
+        .count();
+    (crossings as f32 / 2.0) / (samples.len() as f32 / 16_000.0)
+}
+
+struct Step6bDelayedFreqCheck {
+    delay: Duration,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CallerVoiceCheck for Step6bDelayedFreqCheck {
+    fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+        let delay = self.delay;
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+            let hz = step6b_zero_crossing_hz(&speech);
+            if hz > 600.0 {
+                Ok(VoiceMatch::AnotherVoice)
+            } else {
+                Ok(VoiceMatch::Fits)
+            }
+        })
+    }
+}
+
+struct Step6bFreqLabelStt;
+
+impl CallTranscriber for Step6bFreqLabelStt {
+    fn early_decode(&self) -> bool {
+        true
+    }
+
+    fn decodes_slowly(&self) -> bool {
+        false
+    }
+
+    fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+        let mut saw_owner = false;
+        let mut saw_stranger = false;
+        for frame in sound.as_chunks::<VAD_FRAME_BYTES>().0 {
+            if crate::dictation::streaming::pcm16_rms_dbfs(frame) > -40.0 {
+                if step6b_zero_crossing_hz(frame) > 600.0 {
+                    saw_stranger = true;
+                } else {
+                    saw_owner = true;
+                }
+            }
+        }
+        let text = match (saw_stranger, saw_owner) {
+            (true, true) => "stranger owner".to_owned(),
+            (true, false) => "stranger".to_owned(),
+            (false, true) => "owner words".to_owned(),
+            (false, false) => String::new(),
+        };
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+/// AutoEnd (`capture_auto_end` + `finish_auto_end`): streams owner-voice checks during live
+/// speech (including after a pre-speech `PRE_ROLL` drain), drops stranger speech identically to
+/// batch `filter_pcm_for_owner`, and finishes after end of speech with only the trailing piece.
+#[tokio::test(start_paused = true)]
+async fn step6b_auto_end_streams_owner_checks_during_speech_and_drops_stranger_identically() {
+    let mut pcm = Vec::new();
+    // 2.0 s pre-speech silence (exercises PRE_ROLL drain before speech onset).
+    pcm.extend_from_slice(&step6b_tone_frames(100, -68.0, 100.0));
+    // 3.0 s stranger (900 Hz) + 700 ms pause + 3.0 s owner (220 Hz) + 700 ms pause + 3.0 s owner
+    // + 1.6 s trailing silence (AutoEnd triggers after PAUSE).
+    pcm.extend_from_slice(&step6b_tone_frames(150, -28.0, 900.0));
+    pcm.extend_from_slice(&step6b_tone_frames(35, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(150, -24.0, 220.0));
+    pcm.extend_from_slice(&step6b_tone_frames(35, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(150, -24.0, 220.0));
+    pcm.extend_from_slice(&step6b_tone_frames(80, -68.0, 100.0));
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let filter_check = Arc::new(Step6bDelayedFreqCheck {
+        delay: Duration::from_millis(250),
+        calls: Arc::clone(&calls),
+    });
+    let cap = capture_auto_end(
+        step6b_paced_reader(pcm, false),
+        Arc::new(Step6bFreqLabelStt),
+        None,
+        Some(Arc::clone(&filter_check) as Arc<dyn CallerVoiceCheck>),
+        None,
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(cap.spoke(), "auto-end must detect speech");
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "earlier closed segments must already have been checked during speech, got {}",
+        calls.load(Ordering::SeqCst)
+    );
+
+    let finish_started = tokio::time::Instant::now();
+    let res = finish_auto_end(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    let finish_elapsed = finish_started.elapsed();
+    assert_eq!(res.state, LockTalkState::Heard);
+    assert_eq!(
+        res.words, "owner words",
+        "stranger segment must be dropped and owner words kept"
+    );
+    assert!(
+        finish_elapsed < Duration::from_millis(400),
+        "post-speech finish should score at most 1 tail segment (250 ms), took {finish_elapsed:?}"
+    );
+}
+
+/// ManualStop (`#5013`): pause does NOT end the sentence, Power ends it, stranger speech is
+/// dropped without losing owner words, and the 9 s continuous owner tail before Power already
+/// caches its earlier 4 s segments during live speech.
+#[tokio::test(start_paused = true)]
+async fn step6b_manual_stop_keeps_5013_rules_and_streams_final_tail_before_power() {
+    let mut pcm = Vec::new();
+    // 400 ms quiet start + 3.0 s stranger + 1.5 s pause (must NOT end ManualStop!)
+    // + 9.0 s continuous owner (4s + 4s + 1s tail) before Power ends capture.
+    pcm.extend_from_slice(&step6b_tone_frames(20, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(150, -28.0, 900.0));
+    pcm.extend_from_slice(&step6b_tone_frames(75, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(450, -24.0, 220.0));
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let filter_check = Arc::new(Step6bDelayedFreqCheck {
+        delay: Duration::from_millis(250),
+        calls: Arc::clone(&calls),
+    });
+    let ext = Arc::new(Mutex::new(Some(ListenEndReason::Power)));
+    let cap = capture_manual_stop(
+        step6b_paced_reader(pcm, true),
+        Arc::new(Step6bFreqLabelStt),
+        None,
+        Some(Arc::clone(&filter_check) as Arc<dyn CallerVoiceCheck>),
+        Some(ext),
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        cap.end_reason,
+        ListenEndReason::Power,
+        "1.5 s pause must not end ManualStop; Power must end it"
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "earlier segments of the stranger piece and 9 s owner tail must run during capture"
+    );
+
+    let finish_started = tokio::time::Instant::now();
+    let res = finish_manual_stop(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    let finish_elapsed = finish_started.elapsed();
+    assert_eq!(res.state, LockTalkState::Heard);
+    assert!(
+        !res.words.contains("stranger") && res.words.contains("owner words"),
+        "expected owner words with zero stranger leakage, got {:?}",
+        res.words
+    );
+    assert!(
+        finish_elapsed < Duration::from_millis(450),
+        "post-Power finish should score at most the final unclosed tail (250 ms), took {finish_elapsed:?}"
+    );
+}
+
+/// Missing voice print, corrupted voice print JSON on disk, and failing voice-model checks must
+/// all preserve exact `main` behaviour without dropping owner words.
+#[tokio::test(start_paused = true)]
+async fn step6b_missing_or_broken_owner_voice_print_matches_main_exactly() {
+    use crate::calls::owner_voice_fixture::{put_model, test_service};
+    use sha2::{Digest, Sha256};
+
+    struct FailingVoiceCheck;
+    impl CallerVoiceCheck for FailingVoiceCheck {
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            Box::pin(async { Err(crate::voice::refuse("test", "broken voice model", false)) })
+        }
+    }
+
+    let tmp = crate::test_support::TestTempDir::new("step6b-broken-voiceprint");
+    put_model(tmp.path());
+    let (voice_service, _model) = test_service(tmp.path());
+    // 1. Missing voice print -> check_for_dictation_filter returns None.
+    assert!(voice_service
+        .check_for_dictation_filter("owner-1")
+        .is_none());
+
+    // 2. Corrupted voice print JSON on disk (with model present) -> returns None.
+    let prints_dir = tmp.path().join("owner-voice").join("prints");
+    std::fs::create_dir_all(&prints_dir).unwrap();
+    let print_name = format!("{:x}.json", Sha256::digest(b"owner-1"));
+    std::fs::write(prints_dir.join(print_name), b"{corrupted-not-json").unwrap();
+    assert!(
+        voice_service
+            .check_for_dictation_filter("owner-1")
+            .is_none(),
+        "corrupted voice print JSON must fall back to None"
+    );
+
+    let mut pcm = Vec::new();
+    pcm.extend_from_slice(&step6b_tone_frames(20, -68.0, 100.0));
+    pcm.extend_from_slice(&step6b_tone_frames(120, -24.0, 220.0));
+    pcm.extend_from_slice(&step6b_tone_frames(80, -68.0, 100.0));
+
+    let filters: [Option<Arc<dyn CallerVoiceCheck>>; 2] = [
+        voice_service.check_for_dictation_filter("owner-1"),
+        Some(Arc::new(FailingVoiceCheck)),
+    ];
+    for filter in filters {
+        // AutoEnd
+        let cap_auto = capture_auto_end(
+            step6b_paced_reader(pcm.clone(), false),
+            Arc::new(Step6bFreqLabelStt),
+            None,
+            filter.clone(),
+            None,
+            None,
+            |_| {},
+        )
+        .await;
+        let out_auto = finish_auto_end(cap_auto, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+        assert_eq!(out_auto.state, LockTalkState::Heard);
+        assert_eq!(out_auto.words, "owner words");
+
+        // ManualStop
+        let ext = Arc::new(Mutex::new(Some(ListenEndReason::Power)));
+        let cap_man = capture_manual_stop(
+            step6b_paced_reader(pcm.clone(), true),
+            Arc::new(Step6bFreqLabelStt),
+            None,
+            filter,
+            Some(ext),
+            |_| {},
+        )
+        .await;
+        let out_man = finish_manual_stop(cap_man, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+        assert_eq!(out_man.state, LockTalkState::Heard);
+        assert_eq!(out_man.words, "owner words");
+    }
+}
+
+/// Recorder that never closes + abandoned capture or timed-out finish must immediately cancel
+/// queued owner-voice checks so abandoned recordings never keep running checks in the background.
+#[tokio::test]
+async fn step6b_recorder_that_does_not_close_aborts_streaming_worker_on_drop_or_timeout() {
+    struct GatedCheck {
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        first_started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl CallerVoiceCheck for GatedCheck {
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let started = Arc::clone(&self.started);
+            let first_started = Arc::clone(&self.first_started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                if started.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_started.notify_one();
+                }
+                release.notified().await;
+                Ok(VoiceMatch::Fits)
+            })
+        }
+    }
+
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let check = Arc::new(GatedCheck {
+        started: Arc::clone(&started),
+        first_started: Arc::clone(&first_started),
+        release: Arc::clone(&release),
+    });
+
+    // Feed 14 s of continuous audio into a duplex recorder that NEVER closes, then drop
+    // capture_manual_stop mid-flight (simulating abandoned/cancelled talk).
+    let (mut writer, reader) = tokio::io::duplex(256 * 1024);
+    let pcm = step6b_tone_frames(700, -24.0, 220.0);
+    let feeder = tokio::spawn(async move {
+        let _ = writer.write_all(&pcm).await;
+        // Keep writer open forever: recorder never closes.
+        std::future::pending::<()>().await;
+    });
+
+    let check_dyn: Arc<dyn CallerVoiceCheck> = Arc::clone(&check) as Arc<dyn CallerVoiceCheck>;
+    let capture_task = tokio::spawn(async move {
+        capture_manual_stop(
+            reader,
+            Arc::new(Step6bFreqLabelStt),
+            None,
+            Some(check_dyn),
+            None,
+            |_| {},
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+        .await
+        .expect(
+            "streaming owner worker should start first queued segment while recorder stays open",
+        );
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+
+    // Abort capture (simulates external stop/cancel when recorder never closes), then release gate.
+    capture_task.abort();
+    let _ = capture_task.await;
+    feeder.abort();
+    release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        1,
+        "queued streaming owner checks must never start after capture is abandoned"
+    );
+}
+
+/// Row 3205 (`short3` + no-pause short utterances): after Stop, ManualStop must NEVER run more
+/// owner-voice checks than AutoEnd (`main`) for any sentence length (with or without `< 0.6 s`
+/// breath pauses), while still dropping stranger speech and accepting a real owner address.
+#[tokio::test(start_paused = true)]
+async fn step6b_short_sentence_never_exceeds_main_post_stop_owner_checks() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// Models `LocalModel::worker`: `owner` and `owner_filter` share one serialized worker mutex
+    /// and take phone-speed time (`~0.45x` audio duration) per check, recording how many checks
+    /// complete before vs after Stop.
+    struct SerializedPhoneVoiceCheck {
+        worker: tokio::sync::Mutex<()>,
+        stopped: AtomicBool,
+        before_stop: AtomicUsize,
+        after_stop: AtomicUsize,
+        total_started: AtomicUsize,
+    }
+
+    impl SerializedPhoneVoiceCheck {
+        fn new() -> Self {
+            Self {
+                worker: tokio::sync::Mutex::new(()),
+                stopped: AtomicBool::new(false),
+                before_stop: AtomicUsize::new(0),
+                after_stop: AtomicUsize::new(0),
+                total_started: AtomicUsize::new(0),
+            }
+        }
+
+        fn mark_stopped(&self) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.before_stop.load(Ordering::SeqCst),
+                self.after_stop.load(Ordering::SeqCst),
+                self.total_started.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    struct SharedCheck(Arc<SerializedPhoneVoiceCheck>);
+
+    impl CallerVoiceCheck for SharedCheck {
+        fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let inner = Arc::clone(&self.0);
+            Box::pin(async move {
+                inner.total_started.fetch_add(1, Ordering::SeqCst);
+                let _guard = inner.worker.lock().await;
+                let audio_ms = (speech.len() as u64 * 1000) / (16_000 * 2);
+                let work_ms = (audio_ms * 45 / 100).max(250);
+                tokio::time::sleep(Duration::from_millis(work_ms)).await;
+                if inner.stopped.load(Ordering::SeqCst) {
+                    inner.after_stop.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    inner.before_stop.fetch_add(1, Ordering::SeqCst);
+                }
+                let hz = step6b_zero_crossing_hz(&speech);
+                if hz > 600.0 {
+                    Ok(VoiceMatch::AnotherVoice)
+                } else {
+                    Ok(VoiceMatch::Fits)
+                }
+            })
+        }
+    }
+
+    // Helper: run ManualStop (Power stop at end of `manual_pcm`) and AutoEnd (same speech + 1.5 s
+    // auto-end silence) and return `(manual_counts, auto_counts, man_end_to_finish, auto_end_to_finish, manual_result)`.
+    async fn run_pair(
+        speech_pcm: &[u8],
+    ) -> (
+        (usize, usize, usize),
+        (usize, usize, usize),
+        Duration,
+        Duration,
+        LockTalk,
+    ) {
+        let speech_end_offset =
+            Duration::from_millis((15 * 20) + ((speech_pcm.len() as u64 * 1000) / (16_000 * 2)));
+
+        let mut manual_pcm = Vec::new();
+        manual_pcm.extend_from_slice(&step6b_tone_frames(15, -68.0, 100.0));
+        manual_pcm.extend_from_slice(speech_pcm);
+        // 200 ms after speech ends, person presses Power stop (exact short3 shape).
+        manual_pcm.extend_from_slice(&step6b_tone_frames(10, -68.0, 100.0));
+
+        let mut auto_pcm = Vec::new();
+        auto_pcm.extend_from_slice(&step6b_tone_frames(15, -68.0, 100.0));
+        auto_pcm.extend_from_slice(speech_pcm);
+        auto_pcm.extend_from_slice(&step6b_tone_frames(80, -68.0, 100.0));
+
+        // 1. AutoEnd baseline (main's batch filter_pcm_for_owner after AutoEnd).
+        let auto_started = tokio::time::Instant::now();
+        let auto_state = Arc::new(SerializedPhoneVoiceCheck::new());
+        let auto_owner: Arc<dyn CallerVoiceCheck> = Arc::new(SharedCheck(Arc::clone(&auto_state)));
+        let auto_filter: Arc<dyn CallerVoiceCheck> = Arc::new(SharedCheck(Arc::clone(&auto_state)));
+        let cap_auto = capture_auto_end(
+            step6b_paced_reader(auto_pcm, false),
+            Arc::new(Step6bFreqLabelStt),
+            Some(auto_owner),
+            Some(auto_filter),
+            None,
+            None,
+            |_| {},
+        )
+        .await;
+        auto_state.mark_stopped();
+        let res_auto = finish_auto_end(cap_auto, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+        let auto_end_to_finish = auto_started.elapsed().saturating_sub(speech_end_offset);
+        assert_eq!(res_auto.state, LockTalkState::Heard, "{res_auto:?}");
+        let auto_counts = auto_state.counts();
+
+        // 2. ManualStop (Power stop).
+        let man_started = tokio::time::Instant::now();
+        let man_state = Arc::new(SerializedPhoneVoiceCheck::new());
+        let man_owner: Arc<dyn CallerVoiceCheck> = Arc::new(SharedCheck(Arc::clone(&man_state)));
+        let man_filter: Arc<dyn CallerVoiceCheck> = Arc::new(SharedCheck(Arc::clone(&man_state)));
+        let ext = Arc::new(Mutex::new(Some(ListenEndReason::Power)));
+        let cap_man = capture_manual_stop(
+            step6b_paced_reader(manual_pcm, true),
+            Arc::new(Step6bFreqLabelStt),
+            Some(man_owner),
+            Some(man_filter),
+            Some(ext),
+            |_| {},
+        )
+        .await;
+        man_state.mark_stopped();
+        let res_man = finish_manual_stop(cap_man, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+        let man_end_to_finish = man_started.elapsed().saturating_sub(speech_end_offset);
+        let man_counts = man_state.counts();
+
+        (
+            man_counts,
+            auto_counts,
+            man_end_to_finish,
+            auto_end_to_finish,
+            res_man,
+        )
+    }
+
+    // Case 1: `short3` shape (4.4 s speech with 0.4 s and 0.5 s gaps, both < 0.6 s pause split).
+    let mut short3 = Vec::new();
+    short3.extend_from_slice(&step6b_tone_frames(65, -24.0, 220.0)); // 1.3 s
+    short3.extend_from_slice(&step6b_tone_frames(20, -68.0, 100.0)); // 0.4 s (< 0.6 s)
+    short3.extend_from_slice(&step6b_tone_frames(55, -24.0, 220.0)); // 1.1 s
+    short3.extend_from_slice(&step6b_tone_frames(25, -68.0, 100.0)); // 0.5 s (< 0.6 s)
+    short3.extend_from_slice(&step6b_tone_frames(55, -24.0, 220.0)); // 1.1 s (total 4.4 s)
+    let (man_short3, auto_short3, man_ms, auto_ms, res_short3) = run_pair(&short3).await;
+    assert_eq!(res_short3.state, LockTalkState::Heard, "{res_short3:?}");
+    assert!(
+        !res_short3.words.contains("stranger") && res_short3.words.contains("owner words"),
+        "expected owner words without stranger, got {:?}",
+        res_short3.words
+    );
+    assert!(
+        man_short3.1 <= auto_short3.1,
+        "short3 ManualStop post-Stop owner checks ({}) must not exceed AutoEnd ({}) (manual={man_short3:?}, auto={auto_short3:?})",
+        man_short3.1,
+        auto_short3.1,
+    );
+    assert!(
+        man_short3.2 <= auto_short3.2,
+        "short3 ManualStop total owner checks ({}) must not exceed AutoEnd ({}) (manual={man_short3:?}, auto={auto_short3:?})",
+        man_short3.2,
+        auto_short3.2,
+    );
+    assert!(
+        man_ms <= auto_ms,
+        "short3 ManualStop end_of_speech->finish ({man_ms:?}) must not exceed AutoEnd ({auto_ms:?})"
+    );
+
+    // Case 2: Continuous sentences with NO pause at all across short and medium lengths
+    // (3.0 s, 4.4 s, and 5.4 s crossing NO_BREATH = 5.0 s).
+    for (label, frames) in [
+        ("3.0s_no_pause", 150),
+        ("4.4s_no_pause", 220),
+        ("5.4s_no_pause", 270),
+    ] {
+        let continuous = step6b_tone_frames(frames, -24.0, 220.0);
+        let (man_c, auto_c, man_c_ms, auto_c_ms, res_c) = run_pair(&continuous).await;
+        assert_eq!(res_c.state, LockTalkState::Heard, "{label}: {res_c:?}");
+        assert!(
+            !res_c.words.contains("stranger") && res_c.words.contains("owner words"),
+            "{label}: expected owner words without stranger, got {:?}",
+            res_c.words
+        );
+        assert!(
+            man_c.2 <= auto_c.2,
+            "{label} ManualStop total owner checks ({}) must not exceed AutoEnd ({}) (manual={man_c:?}, auto={auto_c:?})",
+            man_c.2,
+            auto_c.2,
+        );
+        assert!(
+            man_c_ms <= auto_c_ms + Duration::from_millis(20),
+            "{label} ManualStop end_of_speech->finish ({man_c_ms:?}) must not exceed AutoEnd ({auto_c_ms:?}) by more than 1 frame (manual={man_c:?}, auto={auto_c:?})",
+        );
+    }
+
+    // Case 3: Stranger-only short sentence is still rejected as AnotherVoice.
+    let mut stranger_only = Vec::new();
+    stranger_only.extend_from_slice(&step6b_tone_frames(15, -68.0, 100.0));
+    stranger_only.extend_from_slice(&step6b_tone_frames(175, -24.0, 900.0));
+    stranger_only.extend_from_slice(&step6b_tone_frames(10, -68.0, 100.0));
+    let s_state = Arc::new(SerializedPhoneVoiceCheck::new());
+    let cap_stranger = capture_manual_stop(
+        step6b_paced_reader(stranger_only, true),
+        Arc::new(Step6bFreqLabelStt),
+        Some(Arc::new(SharedCheck(Arc::clone(&s_state)))),
+        Some(Arc::new(SharedCheck(Arc::clone(&s_state)))),
+        Some(Arc::new(Mutex::new(Some(ListenEndReason::Power)))),
+        |_| {},
+    )
+    .await;
+    s_state.mark_stopped();
+    let res_stranger = finish_manual_stop(cap_stranger, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    assert_eq!(
+        res_stranger.state,
+        LockTalkState::AnotherVoice,
+        "{res_stranger:?}"
+    );
+    assert!(res_stranger.words.is_empty());
+
+    // Case 4: Mixed owner + stranger with >= 0.6 s pause drops stranger and keeps owner words.
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(&step6b_tone_frames(15, -68.0, 100.0));
+    mixed.extend_from_slice(&step6b_tone_frames(125, -24.0, 220.0)); // 2.5 s owner
+    mixed.extend_from_slice(&step6b_tone_frames(35, -68.0, 100.0)); // 0.7 s pause
+    mixed.extend_from_slice(&step6b_tone_frames(80, -24.0, 900.0)); // 1.6 s stranger
+    mixed.extend_from_slice(&step6b_tone_frames(35, -68.0, 100.0)); // 0.7 s pause
+    mixed.extend_from_slice(&step6b_tone_frames(80, -24.0, 220.0)); // 1.6 s owner
+    mixed.extend_from_slice(&step6b_tone_frames(10, -68.0, 100.0));
+    let m_state = Arc::new(SerializedPhoneVoiceCheck::new());
+    let cap_mixed = capture_manual_stop(
+        step6b_paced_reader(mixed, true),
+        Arc::new(Step6bFreqLabelStt),
+        Some(Arc::new(SharedCheck(Arc::clone(&m_state)))),
+        Some(Arc::new(SharedCheck(Arc::clone(&m_state)))),
+        Some(Arc::new(Mutex::new(Some(ListenEndReason::Power)))),
+        |_| {},
+    )
+    .await;
+    m_state.mark_stopped();
+    let res_mixed = finish_manual_stop(cap_mixed, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    assert_eq!(res_mixed.state, LockTalkState::Heard, "{res_mixed:?}");
+    assert!(
+        !res_mixed.words.contains("stranger") && res_mixed.words.contains("owner words"),
+        "stranger must be dropped, got {:?}",
+        res_mixed.words
+    );
+}
