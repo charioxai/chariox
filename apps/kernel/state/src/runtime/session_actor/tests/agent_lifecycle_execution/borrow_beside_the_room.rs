@@ -463,7 +463,7 @@ async fn row2774_a_named_list_waits_for_a_placement_too() {
     let sending = home.state.handle_send_agent_message_runtime_tool(
         &room,
         &lead,
-        serde_json::json!({"agents":["incoming"], "message":"hello"}),
+        serde_json::json!({"agents":["incoming"], "message":"hello", "origin_prompt_id":"list-turn"}),
     );
     tokio::pin!(sending);
     assert!(futures_util::poll!(&mut sending).is_pending());
