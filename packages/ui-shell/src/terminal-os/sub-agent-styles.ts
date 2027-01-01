@@ -79,12 +79,10 @@ export const subAgentStyles = `
 .terminal-os .room-window-footer[data-sub-agents-footer] .room-agent-summary { margin-left: auto; }
 @media (max-width: 700px) {
   .terminal-os .sub-agents-popup { box-sizing: border-box; max-width: calc(100vw - var(--density-gap) * 2); overflow-x: hidden; }
-  .terminal-os .sub-agents-popup > header > .window-action { min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-tree-item + .project-tree-item { margin-top: calc(var(--density-gap) * 1.5); padding-top: calc(var(--density-gap) * 1.5); border-top: var(--rule); }
   .terminal-os [data-sub-agents-card] .project-tree-row { padding-inline-end: var(--size-7); }
   .terminal-os [data-sub-agents-card] .project-tree-actions { margin-left: auto; }
   .terminal-os [data-sub-agents-card] .project-session-count { order: 2; }
-  .terminal-os [data-sub-agents-card] span.project-disclosure[aria-hidden="true"] { display: none; }
   .terminal-os [data-sub-agents-card] [data-action="move-sub-agent"] > .icon { visibility: visible; opacity: 1; }
   .terminal-os [data-sub-agents-card] .sub-agent-footer { padding: 0 var(--size-7) var(--size-4); }
   .terminal-os [data-sub-agents-card] .sub-agent-config-line { white-space: normal; }

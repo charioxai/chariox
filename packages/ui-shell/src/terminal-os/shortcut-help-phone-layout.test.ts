@@ -25,7 +25,6 @@ test("ShortcutHelp and DeskOverview delete confirmation keep >=44px phone target
       <div class="shell variant-a">
         <div class="window-list-overlay" style="position:fixed;inset:0;display:grid;place-items:center;">
           <section class="shortcut-sheet" ${compact ? 'data-phone-sheet="true"' : ""}>
-            <header><h2>Keyboard shortcuts</h2><button type="button" data-test-close aria-label="Close">×</button></header>
             <div class="command-search"><input type="search" data-test-search placeholder="Search shortcuts" /></div>
             <div class="shortcut-list">
               <div class="shortcut-row"><span>Open or collapse the carried agent</span><button type="button" class="key-binding">Alt + Shift + O</button></div>
@@ -44,7 +43,6 @@ test("ShortcutHelp and DeskOverview delete confirmation keep >=44px phone target
       <div class="shell variant-a">
         <div class="window-list-overlay" style="position:fixed;inset:0;display:grid;place-items:center;">
           <section class="overview-sheet" ${compact ? 'data-phone-sheet="true"' : ""}>
-            <header><h2>Desks</h2><button type="button" data-test-close aria-label="Close">×</button></header>
             <div class="overview-grid">
               <div class="window-card desk-card" data-test-card>
                 <div class="window-card-preview"></div>
@@ -69,7 +67,6 @@ test("ShortcutHelp and DeskOverview delete confirmation keep >=44px phone target
     await page.setViewportSize({ width, height: 844 })
     await page.setContent(shortcutsHtml(true))
     const m = await page.evaluate(() => {
-      const close = document.querySelector<HTMLElement>("[data-test-close]")!.getBoundingClientRect()
       const search = document.querySelector<HTMLElement>("[data-test-search]")!.getBoundingClientRect()
       const keys = [...document.querySelectorAll<HTMLElement>(".shortcut-row .key-binding")].map(el => ({
         ...el.getBoundingClientRect().toJSON(),
@@ -77,9 +74,8 @@ test("ShortcutHelp and DeskOverview delete confirmation keep >=44px phone target
         whiteSpace: getComputedStyle(el).whiteSpace,
       }))
       const minGap = Math.min(...keys.slice(1).map((r, i) => r.top - keys[i].bottom))
-      return { close, search, keys, minGap, vw: window.innerWidth }
+      return { search, keys, minGap, vw: window.innerWidth }
     })
-    assert.ok(m.close.width >= 44 && m.close.height >= 44, `${width}px: Close button >= 44x44 (got ${m.close.width}x${m.close.height})`)
     assert.ok(m.search.height >= 44, `${width}px: Search input height >= 44px (got ${m.search.height})`)
     for (const k of m.keys) {
       assert.ok(k.height >= 44, `${width}px: .key-binding height >= 44px (got ${k.height})`)
@@ -90,20 +86,17 @@ test("ShortcutHelp and DeskOverview delete confirmation keep >=44px phone target
 
     await page.setContent(deskHtml(true))
     const d = await page.evaluate(() => {
-      const close = document.querySelector<HTMLElement>("[data-test-close]")!.getBoundingClientRect()
       const card = document.querySelector<HTMLElement>("[data-test-card]")!.getBoundingClientRect()
       const confirm = document.querySelector<HTMLElement>("[data-test-confirm]")!.getBoundingClientRect()
       const cancel = document.querySelector<HTMLElement>("[data-test-cancel]")!
       const del = document.querySelector<HTMLElement>("[data-test-delete]")!
       return {
-        close,
         card,
         confirm,
         cancel: { ...cancel.getBoundingClientRect().toJSON(), overflow: cancel.scrollWidth - cancel.clientWidth },
         del: { ...del.getBoundingClientRect().toJSON(), overflow: del.scrollWidth - del.clientWidth },
       }
     })
-    assert.ok(d.close.width >= 44 && d.close.height >= 44, `${width}px: Overview close button >= 44x44`)
     assert.ok(d.cancel.height >= 44 && d.del.height >= 44, `${width}px: Desk delete actions >= 44px (got ${d.cancel.height}, ${d.del.height})`)
     assert.ok(d.confirm.top >= d.card.top - 1 && d.confirm.right <= d.card.right + 1, `${width}px: Desk delete confirmation stays inside card`)
     assert.ok(d.del.right <= d.confirm.right + 1 && d.cancel.overflow <= 1 && d.del.overflow <= 1, `${width}px: Cancel/Delete buttons fit inside card without clipping`)

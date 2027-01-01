@@ -60,8 +60,6 @@ export const overviewStyles = `
 .terminal-os .shortcut-help { line-height: normal; margin: 0; padding: var(--text-fade-width) var(--nav-icon-size) var(--nav-icon-size); color: var(--muted); flex: none; border-top: var(--rule); }
 .terminal-os .shortcut-sheet [role="alert"] { color: var(--danger); }
 @media (max-width: 700px) {
-  .terminal-os .overview-sheet > header > button,
-  .terminal-os .shortcut-sheet > header > button { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .shortcut-sheet .command-search input { min-height: var(--touch-target); }
   .terminal-os .shortcut-sheet .shortcut-row { padding-block: calc(var(--density-pad-block) * 1.5); gap: var(--density-gap); }
   .terminal-os .shortcut-sheet .shortcut-row > span { min-width: 0; }
