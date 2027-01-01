@@ -3,7 +3,7 @@
 use super::*;
 use crate::durable_state::agent_lifecycle::Registration;
 
-fn follow(f: &Fixture) {
+pub(super) fn follow(f: &Fixture) {
     f.store()
         .agent_lifecycle(Operation::Begin {
             owner: "local".into(),
