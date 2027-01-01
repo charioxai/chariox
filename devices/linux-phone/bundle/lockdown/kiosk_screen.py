@@ -749,7 +749,12 @@ class ScreenController:
         if listens and self.talking and self._talk_started_unlocked:
             self._saw_page_listens = True
         elif not listens and self.talking and self._talk_started_unlocked and self._saw_page_listens:
-            self._end_talk()
+            # Row 3370: the page losing its listening sign is not the person pressing Power.
+            # Clear local kiosk state so a later Power press locks cleanly if talk ended,
+            # without writing talk_pressed_ms=None or talk_stop_ms to stop kernel talk.
+            self.talking = False
+            self._talk_started_unlocked = False
+            self._saw_page_listens = False
         if self.locked and not self.screen_off:
             self._arm_idle(now)
 

@@ -326,25 +326,20 @@ impl LockController {
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn update_talk_press(&self, pressed_ms: Option<u64>, went_dark: bool) {
-        let mut ended = false;
+        let mut cleared_press = false;
         self.0.talk_press.send_if_modified(|known| {
             let changed = *known != pressed_ms;
             if known.is_some() && pressed_ms.is_none() {
-                ended = true;
+                cleared_press = true;
             }
             *known = pressed_ms;
             changed
         });
-        if !ended && went_dark && pressed_ms.is_none() && self.talk_in_progress() {
-            ended = true;
-        }
-        if ended {
-            let source = if went_dark {
-                TalkStopSource::DarkScreen
-            } else {
-                TalkStopSource::Power
-            };
-            self.record_talk_stop(source);
+        // Row 3370: only screen blanking (went_dark) stops talk here. Clearing talk_pressed_ms
+        // without talk_stop_ms is not a Power press (Power arrives via stop_talk_from_power,
+        // and the Stop button arrives via LockCommand::Talk { on: false }).
+        if went_dark && pressed_ms.is_none() && (cleared_press || self.talk_in_progress()) {
+            self.record_talk_stop(TalkStopSource::DarkScreen);
         }
     }
 
@@ -2356,5 +2351,76 @@ mod row_1409_talk_stop_tests {
         assert_eq!(*presses.borrow(), Some(200));
         assert!(lock.clear_talk_press_if(200));
         assert_eq!(*presses.borrow(), None);
+    }
+
+    #[tokio::test]
+    async fn row_3370_cleared_talk_press_while_listening_does_not_stop_talk() {
+        let dir = TestTempDir::new("chariox-row3370-listening");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        let mut stop_event = lock.subscribe_talk_stop_event();
+        let _ = *stop_event.borrow_and_update();
+
+        // Unlocked Talk begins listening.
+        lock.set_talk_press(Some(100));
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        let _ = *stop_event.borrow_and_update();
+
+        // Clearing talk_pressed_ms without Power (talk_stop_ms) and without DarkScreen (went_dark)
+        // must NOT emit a stop event while listening.
+        lock.update_talk_press(None, false);
+        assert!(
+            !stop_event.has_changed().unwrap(),
+            "clearing talk_pressed_ms while listening must not be treated as a Power press"
+        );
+
+        // Real stop sources still stop listening as today: Power, Stop button, DarkScreen.
+        lock.stop_talk_from_power();
+        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Power);
+
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.run_command(LockCommand::Talk { on: false }, None, async { false })
+            .await
+            .unwrap();
+        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Button);
+
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.update_talk_press(None, true);
+        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
+    }
+
+    #[tokio::test]
+    async fn row_3370_cleared_talk_press_after_question_sent_does_not_stop_thinking_or_speaking() {
+        let dir = TestTempDir::new("chariox-row3370-after-question");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        let mut stop_event = lock.subscribe_talk_stop_event();
+        let _ = *stop_event.borrow_and_update();
+
+        for state in [LockTalkState::Thinking, LockTalkState::Answering] {
+            lock.set_talk_press(Some(200));
+            lock.set_talk(Some(LockTalk::new(state)));
+            let _ = *stop_event.borrow_and_update();
+
+            // Page losing its listening sign (or clearing talk_pressed_ms) after the question was
+            // sent must NOT abort thinking or the spoken answer.
+            lock.update_talk_press(None, false);
+            assert!(
+                !stop_event.has_changed().unwrap(),
+                "clearing talk_pressed_ms during {state:?} must not emit TalkStopSource::Power"
+            );
+
+            // Real stop sources still stop thinking / speaking cleanly.
+            lock.stop_talk_from_power();
+            assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Power);
+
+            lock.set_talk(Some(LockTalk::new(state)));
+            lock.run_command(LockCommand::Talk { on: false }, None, async { false })
+                .await
+                .unwrap();
+            assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Button);
+
+            lock.set_talk(Some(LockTalk::new(state)));
+            lock.update_talk_press(None, true);
+            assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
+        }
     }
 }
