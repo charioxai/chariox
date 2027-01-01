@@ -499,6 +499,8 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
     let instructions =
         include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
     for required in [
+        "app_create",
+        "app_build",
         "ToolSearch",
         "chariox.tools.find",
         "chariox.ui_catalog",
@@ -609,6 +611,8 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
         .as_array()
         .expect("tools/list should return tools");
     for tool_name in [
+        "app_create",
+        "app_build",
         "chariox.ui_catalog",
         "chariox.ui_invoke",
         "chariox.list_extensions",
