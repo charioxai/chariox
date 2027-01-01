@@ -799,9 +799,11 @@ pub struct LaunchProviderRequest {
     /// namespace gets the command, read-only, wherever the command is installed.
     #[serde(skip)]
     pub chariox_command: bool,
-    /// Host-local Node.js (>= 22) resolved once off async worker threads and locks before launch.
+    /// Host-local Node.js for Claude hooks resolved once off async worker threads and locks before
+    /// launch (`None` = not pre-resolved yet, `Some(Some(path))` = resolved executable,
+    /// `Some(None)` = no trusted Node found, fall back to plain `node`).
     #[serde(skip)]
-    pub resolved_hook_node: Option<Result<PathBuf, String>>,
+    pub resolved_hook_node: Option<Option<PathBuf>>,
     #[serde(
         default,
         skip_serializing_if = "ProviderWriteAccessMode::is_unrestricted"

@@ -26,6 +26,7 @@ use std::{
 
 const MIN_SUPPORTED_NODE_MAJOR: u32 = 22;
 const NODE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const NODE_IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CACHED_NODE_PROBES: usize = 128;
 const PROBE_CACHE_LIMIT: usize = 64;
 
@@ -433,10 +434,40 @@ fn cached_supported_node_verdict(canonical: &Path) -> Option<bool> {
         .and_then(|map| map.get(&key).copied())
 }
 
+fn is_deterministic_exec_incompatibility(err: &std::io::Error) -> bool {
+    match err.raw_os_error() {
+        Some(
+            libc::EACCES
+            | libc::EPERM
+            | libc::ENOEXEC
+            | libc::ENOENT
+            | libc::ENOTDIR
+            | libc::EISDIR
+            | libc::ELOOP
+            | libc::ENAMETOOLONG,
+        ) => true,
+        #[cfg(target_os = "linux")]
+        Some(libc::ELIBBAD) => true,
+        _ => false,
+    }
+}
+
 /// Verifies directory/file trust and probes `node --version` (`>= 22`) with a short timeout,
 /// caching the verdict per `(canonical_path, dev, ino, size, mtime, ctime)` without holding
 /// any lock across exec, and re-checking file identity after exec before caching.
+///
+/// Only deterministic incompatibility (unexecutable binary, non-zero exit code, or Node `< 22`)
+/// becomes `AotError::Incompatible`; transient faults (timeouts, signals such as OOM kill,
+/// `ENOMEM`/`EMFILE`/`EAGAIN`, or output limits) are preserved as `Compile`/`Io`/`Limit` and are
+/// never negatively cached.
 fn probe_supported_node_binary(path: &Path) -> Result<PathBuf, AotError> {
+    probe_supported_node_binary_with_timeout(path, NODE_VERSION_PROBE_TIMEOUT)
+}
+
+fn probe_supported_node_binary_with_timeout(
+    path: &Path,
+    timeout: Duration,
+) -> Result<PathBuf, AotError> {
     let canonical = verify_trusted_node_binary(path).ok_or(AotError::Runtime)?;
     let before_key = node_version_cache_key(&canonical);
     if let Some(key) = before_key.as_ref() {
@@ -454,17 +485,16 @@ fn probe_supported_node_binary(path: &Path) -> Result<PathBuf, AotError> {
         }
     }
 
-    let output = compile::run_with_timeout(
-        &canonical,
-        &["--version"],
-        &[],
-        256,
-        NODE_VERSION_PROBE_TIMEOUT,
-    )
-    .map_err(|err| match err {
-        AotError::Io(_) | AotError::Compile(_) | AotError::Limit => AotError::Incompatible,
-        other => other,
-    })?;
+    let output = compile::run_with_timeout_raw(&canonical, &["--version"], &[], 256, timeout)
+        .map_err(|err| match err {
+            compile::SubprocessFailure::Spawn(io_err)
+                if is_deterministic_exec_incompatibility(&io_err) =>
+            {
+                AotError::Incompatible
+            }
+            compile::SubprocessFailure::Exited(_) => AotError::Incompatible,
+            other => other.into_aot_error(),
+        })?;
     let version = String::from_utf8_lossy(&output);
     let supported = parse_supported_node_major(&version).is_some();
     let after_key = node_version_cache_key(&canonical);
@@ -533,6 +563,14 @@ impl NodeRuntime {
     /// Open and verify an installed `chariox-app-node-worker` binary together
     /// with a pinned Node.js LTS executable.
     pub fn open(program: &Path, node_binary: &Path) -> Result<Self, AotError> {
+        Self::open_with_timeout(program, node_binary, NODE_IDENTITY_PROBE_TIMEOUT)
+    }
+
+    fn open_with_timeout(
+        program: &Path,
+        node_binary: &Path,
+        timeout: Duration,
+    ) -> Result<Self, AotError> {
         let mut installed = open_worker(program)?;
         let canonical_node = verify_trusted_node_binary(node_binary).ok_or(AotError::Runtime)?;
         let worker_stamp = FileStamp::from_metadata(&installed.metadata()?);
@@ -588,14 +626,19 @@ impl NodeRuntime {
         let verified = copy.path(&executable)?;
 
         let node_arg = canonical_node.to_str().ok_or(AotError::Runtime)?;
-        let output =
-            match compile::run(&verified, &["identity", "--node", node_arg], &[], 16 * 1024) {
-                Ok(output) => output,
-                Err(AotError::Compile(stderr)) if is_unusable_node_probe(&stderr) => {
-                    return Err(AotError::Incompatible);
-                }
-                Err(err) => return Err(err),
-            };
+        let output = match compile::run_with_timeout(
+            &verified,
+            &["identity", "--node", node_arg],
+            &[],
+            16 * 1024,
+            timeout,
+        ) {
+            Ok(output) => output,
+            Err(AotError::Compile(stderr)) if is_unusable_node_probe(&stderr) => {
+                return Err(AotError::Incompatible);
+            }
+            Err(err) => return Err(err),
+        };
         let identity: NodeRuntimeIdentity =
             serde_json::from_slice(&output).map_err(|_| AotError::Incompatible)?;
         if identity.worker_build != build || identity.node_sha256 != expected_node_sha {
@@ -629,13 +672,24 @@ impl NodeRuntime {
 
         let candidates = collect_trusted_node_candidates(parent, path_env);
         let mut last_error = AotError::Runtime;
+        let mut transient_error = None;
         for candidate in candidates {
             match probe_supported_node_binary(&candidate) {
                 Ok(canonical) => return Ok(canonical),
-                Err(error) => last_error = error,
+                Err(error) => {
+                    if matches!(
+                        error,
+                        AotError::Compile(_) | AotError::Io(_) | AotError::Limit
+                    ) && transient_error.is_none()
+                    {
+                        transient_error = Some(error);
+                    } else {
+                        last_error = error;
+                    }
+                }
             }
         }
-        Err(last_error)
+        Err(transient_error.unwrap_or(last_error))
     }
 
     /// Single kernel-wide chooser for a trusted Node.js `>= 22` executable, shared by
@@ -651,68 +705,66 @@ impl NodeRuntime {
         Self::resolve_supported_node_in(parent, None, joined.as_deref())
     }
 
-    /// Resolver for Claude's hook scripts: prefers a trusted native Node.js `>= 22`, and when
-    /// none is installed (e.g. macOS with Node 20 or an existing Linux install using a trusted
-    /// Node wrapper script), falls back to the first trusted executable `node`. Refuses only when
-    /// no trusted Node exists at all (or when an explicit `CHARIOX_NODE_BIN` is missing/untrusted).
+    /// Resolver for Claude's hook scripts: prefers a trusted native Node.js `>= 22`, falls back
+    /// through a stale/missing `CHARIOX_NODE_BIN` to `PATH` and standard paths, then falls back
+    /// to the first trusted executable `node` (e.g. Node 20 on macOS or a trusted wrapper).
+    /// Returns `None` if no trusted Node is found so callers can fall back to plain `node`.
     pub fn resolve_any_trusted_node_in(
         parent: &Path,
         explicit_node: Option<&OsStr>,
         path_env: Option<&OsStr>,
-    ) -> Result<PathBuf, AotError> {
-        if let Ok(supported) = Self::resolve_supported_node_in(parent, explicit_node, path_env) {
-            return Ok(supported);
-        }
+    ) -> Option<PathBuf> {
         if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
-            return verify_trusted_node_executable(Path::new(explicit))
-                .map(|(canonical, _)| canonical)
-                .ok_or(AotError::Runtime);
+            if let Ok(supported) = probe_supported_node_binary(Path::new(explicit)) {
+                return Some(supported);
+            }
+            if let Some((canonical, _)) = verify_trusted_node_executable(Path::new(explicit)) {
+                return Some(canonical);
+            }
+        }
+        if let Ok(supported) = Self::resolve_supported_node_in(parent, None, path_env) {
+            return Some(supported);
         }
         collect_trusted_node_executables(parent, path_env)
             .into_iter()
             .next()
-            .ok_or(AotError::Runtime)
     }
 
-    /// Kernel-wide resolver for Claude's hook scripts (prefers native Node >= 22, falls back to
-    /// any trusted Node executable, refuses only when no trusted Node is available).
-    pub fn resolve_any_trusted_node_for_kernel() -> Result<PathBuf, AotError> {
-        let kernel = std::env::current_exe()?;
-        let parent = kernel.parent().ok_or(AotError::Incompatible)?;
+    /// Kernel-wide resolver for Claude's hook scripts (prefers native Node >= 22, falls through
+    /// stale `CHARIOX_NODE_BIN` to `PATH`, then falls back to any trusted Node executable, or
+    /// `None` so callers fall back to plain `node`).
+    pub fn resolve_any_trusted_node_for_kernel() -> Option<PathBuf> {
+        let kernel = std::env::current_exe().ok()?;
+        let parent = kernel.parent()?;
         let explicit = std::env::var_os("CHARIOX_NODE_BIN");
-        if explicit.as_deref().is_some_and(|value| !value.is_empty()) {
-            return Self::resolve_any_trusted_node_in(parent, explicit.as_deref(), None);
-        }
         let joined = kernel_node_search_path();
-        Self::resolve_any_trusted_node_in(parent, None, joined.as_deref())
+        Self::resolve_any_trusted_node_in(parent, explicit.as_deref(), joined.as_deref())
     }
 
     /// Non-blocking (zero subprocess spawns) hook-node lookup for synchronous paths running on a
     /// Tokio worker thread: returns `(path, cache_hit)` where `cache_hit` is true if a cached
     /// Node >= 22 was found, else returns the first trusted executable immediately without running
-    /// `node --version`.
-    pub fn resolve_cached_or_trusted_node_for_kernel() -> Result<(PathBuf, bool), AotError> {
-        let kernel = std::env::current_exe()?;
-        let parent = kernel.parent().ok_or(AotError::Incompatible)?;
+    /// `node --version`, falling through a stale `CHARIOX_NODE_BIN` to `PATH`.
+    pub fn resolve_cached_or_trusted_node_for_kernel() -> Option<(PathBuf, bool)> {
+        let kernel = std::env::current_exe().ok()?;
+        let parent = kernel.parent()?;
         let explicit = std::env::var_os("CHARIOX_NODE_BIN");
         if let Some(explicit) = explicit.as_deref().filter(|value| !value.is_empty()) {
-            let canonical = verify_trusted_node_executable(Path::new(explicit))
-                .map(|(canonical, _)| canonical)
-                .ok_or(AotError::Runtime)?;
-            let cached = cached_supported_node_verdict(&canonical) == Some(true);
-            return Ok((canonical, cached));
+            if let Some((canonical, _)) = verify_trusted_node_executable(Path::new(explicit)) {
+                let cached = cached_supported_node_verdict(&canonical) == Some(true);
+                return Some((canonical, cached));
+            }
         }
         let joined = kernel_node_search_path();
         for candidate in collect_trusted_node_candidates(parent, joined.as_deref()) {
             if cached_supported_node_verdict(&candidate) == Some(true) {
-                return Ok((candidate, true));
+                return Some((candidate, true));
             }
         }
         collect_trusted_node_executables(parent, joined.as_deref())
             .into_iter()
             .next()
             .map(|canonical| (canonical, false))
-            .ok_or(AotError::Runtime)
     }
 
     /// Open `chariox-app-node-worker` inside `parent`, resolving Node.js LTS
@@ -725,10 +777,23 @@ impl NodeRuntime {
         explicit_node: Option<&OsStr>,
         path_env: Option<&OsStr>,
     ) -> Result<Self, AotError> {
+        Self::open_beside_dir_with_timeout(
+            parent,
+            explicit_node,
+            path_env,
+            NODE_IDENTITY_PROBE_TIMEOUT,
+        )
+    }
+
+    fn open_beside_dir_with_timeout(
+        parent: &Path,
+        explicit_node: Option<&OsStr>,
+        path_env: Option<&OsStr>,
+        timeout: Duration,
+    ) -> Result<Self, AotError> {
         let worker = parent.join("chariox-app-node-worker");
         if let Some(explicit) = explicit_node.filter(|value| !value.is_empty()) {
-            let canonical = probe_supported_node_binary(Path::new(explicit))?;
-            return Self::open(&worker, &canonical);
+            return Self::open_with_timeout(&worker, Path::new(explicit), timeout);
         }
 
         let candidates = collect_trusted_node_candidates(parent, path_env);
@@ -737,14 +802,16 @@ impl NodeRuntime {
         let mut sandbox_error = None;
         let mut transient_error = None;
         for candidate in candidates {
-            match probe_supported_node_binary(&candidate)
-                .and_then(|canonical| Self::open(&worker, &canonical))
-            {
+            match Self::open_with_timeout(&worker, &candidate, timeout) {
                 Ok(runtime) => return Ok(runtime),
                 Err(error) => {
                     if Self::is_sandbox_error(&error) && sandbox_error.is_none() {
                         sandbox_error = Some(error);
-                    } else if matches!(error, AotError::Compile(_)) && transient_error.is_none() {
+                    } else if matches!(
+                        error,
+                        AotError::Compile(_) | AotError::Io(_) | AotError::Limit
+                    ) && transient_error.is_none()
+                    {
                         transient_error = Some(error);
                     } else {
                         last_error = error;
@@ -1768,7 +1835,7 @@ alice:x:1000:
     #[cfg(unix)]
     #[test]
     fn row3110_any_trusted_node_prefers_node_22_else_falls_back_to_node_20_or_wrapper() {
-        use super::{AotError, NodeRuntime};
+        use super::NodeRuntime;
         use std::os::unix::fs::PermissionsExt;
 
         struct RemoveOnDrop(std::path::PathBuf);
@@ -1849,11 +1916,167 @@ alice:x:1000:
             .unwrap(),
             canonical_script
         );
-        // Refuses when there is no Node at all.
+        // Returns None when there is no trusted Node so callers fall back to plain `node`.
         let empty = std::env::join_paths([&empty_path_dir]).unwrap();
-        assert!(matches!(
+        assert_eq!(
             NodeRuntime::resolve_any_trusted_node_in(&empty_parent, None, Some(empty.as_os_str())),
-            Err(AotError::Runtime)
+            None
+        );
+        // Falls through a stale/missing explicit CHARIOX_NODE_BIN to PATH.
+        let missing = root.join("deleted-nvm-node");
+        assert_eq!(
+            NodeRuntime::resolve_any_trusted_node_in(
+                &empty_parent,
+                Some(missing.as_os_str()),
+                Some(all.as_os_str())
+            ),
+            Some(canonical24)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row2954_row3110_sleeping_node_through_open_beside_dir_is_transient_not_no_node() {
+        use super::{
+            probe_supported_node_binary, probe_supported_node_binary_with_timeout, AotError,
+            NodeRuntime,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "chariox-r2954-r3110-sleep-node-{}",
+            std::process::id()
         ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = RemoveOnDrop(root.clone());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bin_dir = root.join("bin");
+        let hang_dir = root.join("hang-bin");
+        let killed_dir = root.join("killed-bin");
+        let exit1_dir = root.join("exit1-bin");
+        let node24_dir = root.join("node24-bin");
+        for sub in [&bin_dir, &hang_dir, &killed_dir, &exit1_dir, &node24_dir] {
+            std::fs::create_dir_all(sub).unwrap();
+            std::fs::set_permissions(sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Worker stand-in that invokes the --node binary so a sleeping node times out inside open().
+        let worker = compile_native_node_stub(
+            &bin_dir,
+            "chariox-app-node-worker",
+            "#include <unistd.h>\nint main(int argc, char **argv){ if (argc >= 4) { char *a[] = {argv[3], \"--version\", NULL}; execv(argv[3], a); } return 1; }\n",
+        );
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let sleeping_node = compile_native_node_stub(
+            &hang_dir,
+            "node",
+            "#include <unistd.h>\nint main(void){sleep(30);return 0;}\n",
+        );
+        let killed_node = compile_native_node_stub(
+            &killed_dir,
+            "node",
+            "#include <signal.h>\nint main(void){raise(SIGKILL);return 0;}\n",
+        );
+        let exit1_node =
+            compile_native_node_stub(&exit1_dir, "node", "int main(void){return 1;}\n");
+        let node24 = compile_native_node_stub(
+            &node24_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.2\");return 0;}\n",
+        );
+        let canonical24 = std::fs::canonicalize(&node24).unwrap();
+        let only_hang = std::env::join_paths([&hang_dir]).unwrap();
+
+        // open_beside_dir uses the full 120s identity timeout (never shortened to 5s) and keeps
+        // timeouts as transient app_aot_compile rather than "no Node.js".
+        assert_eq!(super::NODE_IDENTITY_PROBE_TIMEOUT, Duration::from_secs(120));
+        let probe_timeout = Duration::from_millis(300);
+        let discovered_err = NodeRuntime::open_beside_dir_with_timeout(
+            &bin_dir,
+            None,
+            Some(only_hang.as_os_str()),
+            probe_timeout,
+        )
+        .err()
+        .expect("sleeping node must fail with timeout");
+        assert_eq!(
+            NodeRuntime::open_error_code(&discovered_err, Some(&worker), false),
+            "app_aot_compile",
+            "timeout probing Node must stay a transient error, never app_install_node_runtime_unavailable (got {discovered_err:?})"
+        );
+        assert_eq!(
+            NodeRuntime::unavailable_for_error(&discovered_err, &worker, false),
+            None,
+            "timeout probing Node must not claim Node.js is missing"
+        );
+
+        let configured_err = NodeRuntime::open_beside_dir_with_timeout(
+            &bin_dir,
+            Some(sleeping_node.as_os_str()),
+            None,
+            probe_timeout,
+        )
+        .err()
+        .expect("explicit sleeping node must fail with timeout");
+        assert_eq!(
+            NodeRuntime::open_error_code(&configured_err, Some(&worker), true),
+            "app_aot_compile",
+            "timeout probing configured Node must stay transient, never app_install_node_configured_unusable (got {configured_err:?})"
+        );
+        assert_eq!(
+            NodeRuntime::unavailable_for_error(&configured_err, &worker, true),
+            None
+        );
+
+        // probe_supported_node_binary itself must preserve timeout and signal-kill (e.g. OOM)
+        // as transient Compile errors, while deterministic non-zero exit stays Incompatible.
+        let timeout_err = probe_supported_node_binary_with_timeout(&sleeping_node, probe_timeout)
+            .expect_err("timed-out probe must fail");
+        assert!(
+            matches!(timeout_err, AotError::Compile(_)),
+            "timed-out probe must be transient Compile, got {timeout_err:?}"
+        );
+        let killed_err =
+            probe_supported_node_binary(&killed_node).expect_err("signal-killed probe must fail");
+        assert!(
+            matches!(killed_err, AotError::Compile(_)),
+            "signal-killed probe must be transient Compile, got {killed_err:?}"
+        );
+        assert!(matches!(
+            probe_supported_node_binary(&exit1_node),
+            Err(AotError::Incompatible)
+        ));
+
+        // resolve_supported_node_in skips a signal-killed candidate when a later Node 24 works,
+        // and preserves the transient error when no later candidate works.
+        let killed_only = std::env::join_paths([&killed_dir]).unwrap();
+        let killed_only_err =
+            NodeRuntime::resolve_supported_node_in(&bin_dir, None, Some(killed_only.as_os_str()))
+                .expect_err("only killed candidate must fail");
+        assert!(
+            matches!(killed_only_err, AotError::Compile(_)),
+            "resolve_supported_node_in must preserve transient error, got {killed_only_err:?}"
+        );
+        let killed_then_24 = std::env::join_paths([&killed_dir, &node24_dir]).unwrap();
+        assert_eq!(
+            NodeRuntime::resolve_supported_node_in(
+                &bin_dir,
+                None,
+                Some(killed_then_24.as_os_str())
+            )
+            .expect("later Node 24 must still succeed after earlier killed candidate"),
+            canonical24
+        );
     }
 }

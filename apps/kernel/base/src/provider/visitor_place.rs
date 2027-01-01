@@ -979,12 +979,10 @@ pub fn fence(
         .clone()
         .or_else(super::claude::current_pre_resolved_hook_node);
     let real_node = match pre_resolved {
-        Some(Ok(path)) => path.canonicalize().ok(),
-        Some(Err(_)) => None,
+        Some(Some(path)) => path.canonicalize().ok(),
+        Some(None) => None,
         None if tokio::runtime::Handle::try_current().is_ok() => {
-            super::claude::resolve_hook_node_nonblocking()
-                .ok()
-                .and_then(|path| path.canonicalize().ok())
+            super::claude::resolve_hook_node_nonblocking().and_then(|path| path.canonicalize().ok())
         }
         None => super::claude::hook_node().and_then(|path| path.canonicalize().ok()),
     };

@@ -647,21 +647,8 @@ impl KernelRuntimeState {
                     return;
                 }
             };
-            if let Err(error) = self
-                .pre_resolve_provider_launch_hook_node(&mut launch_request)
-                .await
-            {
-                crate::logging::debug_with_fields(
-                    "daemon.provider",
-                    "assistant provider pre-warm hook node lookup failed",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "agent_id": agent_id,
-                        "reason": error.to_string(),
-                    }),
-                );
-                return;
-            }
+            self.pre_resolve_provider_launch_hook_node(&mut launch_request)
+                .await;
             #[cfg(any(test, feature = "test-support"))]
             pause_assistant_prewarm_after_prep(session_id, agent_id).await;
             let start_outcome = self

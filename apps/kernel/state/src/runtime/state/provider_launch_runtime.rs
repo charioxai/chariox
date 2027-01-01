@@ -47,7 +47,7 @@ impl KernelRuntimeState {
                 )
                 .await?;
             self.pre_resolve_provider_launch_hook_node(&mut launch_request)
-                .await?;
+                .await;
             crate::logging::info_with_fields(
                 "daemon.app",
                 "launching remote lease provider run",
@@ -423,8 +423,8 @@ impl KernelRuntimeState {
     pub(crate) async fn pre_resolve_provider_launch_hook_node(
         &self,
         launch_request: &mut crate::provider::LaunchProviderRequest,
-    ) -> Result<(), DaemonError> {
-        pre_resolve_provider_launch_hook_node_request(launch_request).await
+    ) {
+        pre_resolve_provider_launch_hook_node_request(launch_request).await;
     }
 
     /// Resolves Claude's hook Node.js executable off the Tokio worker pool and off every kernel
@@ -433,7 +433,7 @@ impl KernelRuntimeState {
     pub(crate) async fn pre_resolve_hook_node_for_agent(
         &self,
         agent_id: &str,
-    ) -> Option<Result<std::path::PathBuf, String>> {
+    ) -> Option<Option<std::path::PathBuf>> {
         let needs_hook_node =
             self.owned
                 .agent_store
@@ -448,8 +448,8 @@ impl KernelRuntimeState {
         }
         let resolved = tokio::task::spawn_blocking(crate::provider::resolve_claude_hook_node)
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|res| res.map_err(|error| error.to_string()));
+            .ok()
+            .flatten();
         Some(resolved)
     }
 
@@ -522,12 +522,12 @@ impl KernelRuntimeState {
                 .await?;
             self.validate_provider_launch_model(&mut launch_request, explicit_model_requested)
                 .await?;
+            self.pre_resolve_provider_launch_hook_node(&mut launch_request)
+                .await;
             self.authorize_provider_launch_grant(external_grant_id, &request)?;
             if let Some(run) = owned.reusable_provider_run_for_launch(&launch_request)? {
                 return Ok(ProviderLaunchStartOutcome::Reused(run));
             }
-            self.pre_resolve_provider_launch_hook_node(&mut launch_request)
-                .await?;
             crate::logging::info_with_fields(
                 "daemon.app",
                 "launching provider run",
@@ -1009,25 +1009,22 @@ impl KernelRuntimeState {
 
 pub(crate) async fn pre_resolve_provider_launch_hook_node_request(
     launch_request: &mut crate::provider::LaunchProviderRequest,
-) -> Result<(), DaemonError> {
+) {
     if launch_request.resolved_hook_node.is_some() {
-        return Ok(());
+        return;
     }
     let needs_hook_node = crate::provider::canonical_provider_family(&launch_request.provider)
         == Some("claude")
         || crate::provider::visitor_place::shared_folder(&launch_request.provider_config_overrides)
             .is_some();
     if !needs_hook_node {
-        return Ok(());
+        return;
     }
     let resolved = tokio::task::spawn_blocking(crate::provider::resolve_claude_hook_node)
         .await
-        .map_err(|error| DaemonError::LocalTransport {
-            operation: "resolve claude hook node",
-            message: error.to_string(),
-        })?;
-    launch_request.resolved_hook_node = Some(resolved.map_err(|error| error.to_string()));
-    Ok(())
+        .ok()
+        .flatten();
+    launch_request.resolved_hook_node = Some(resolved);
 }
 
 fn provider_launch_completion_is_stale(state: crate::provider::ProviderRunState) -> bool {
@@ -1123,9 +1120,7 @@ mod tests {
                 "claude-sonnet-4-6",
             );
             let probe_task = tokio::spawn(async move {
-                pre_resolve_provider_launch_hook_node_request(&mut request)
-                    .await
-                    .unwrap();
+                pre_resolve_provider_launch_hook_node_request(&mut request).await;
                 request
             });
 
@@ -1149,7 +1144,7 @@ mod tests {
                 request
                     .resolved_hook_node
                     .as_ref()
-                    .and_then(|res| res.as_ref().ok()),
+                    .and_then(|res| res.as_ref()),
                 Some(&canonical24),
                 "pre-resolution must skip stalling candidate and resolve Node 24"
             );
@@ -1157,9 +1152,7 @@ mod tests {
             // Reusing the pre-resolved request must not re-run the 5s stalling candidate.
             let reuse_started = Instant::now();
             let mut reused = request;
-            pre_resolve_provider_launch_hook_node_request(&mut reused)
-                .await
-                .unwrap();
+            pre_resolve_provider_launch_hook_node_request(&mut reused).await;
             assert!(
                 reuse_started.elapsed() < Duration::from_millis(250),
                 "pre-resolved request must reuse cached hook node without re-probing"

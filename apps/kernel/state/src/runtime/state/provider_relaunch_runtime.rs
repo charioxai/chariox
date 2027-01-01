@@ -19,6 +19,10 @@ impl KernelRuntimeState {
             if launch_delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(launch_delay_ms)).await;
             }
+            let mut launch_request = launch_request;
+            state
+                .pre_resolve_provider_launch_hook_node(&mut launch_request)
+                .await;
             if let Some(agent_id) = launch_request.agent_id.as_deref() {
                 if let Some(current_run) = state
                     .owned
@@ -48,21 +52,6 @@ impl KernelRuntimeState {
                     "daemon.provider",
                     "provider policy relaunch authority invalidated",
                     serde_json::json!({"error":error.to_string()}),
-                );
-                state
-                    .drop_leased_prompt_without_relaunch(terminated_run_id.as_deref(), &error)
-                    .await;
-                return;
-            }
-            let mut launch_request = launch_request;
-            if let Err(error) = state
-                .pre_resolve_provider_launch_hook_node(&mut launch_request)
-                .await
-            {
-                crate::logging::warn_with_fields(
-                    "daemon.provider",
-                    "provider policy relaunch hook node resolution failed",
-                    serde_json::json!({ "error": error.to_string() }),
                 );
                 state
                     .drop_leased_prompt_without_relaunch(terminated_run_id.as_deref(), &error)
@@ -560,5 +549,171 @@ mod tests {
             probe.observed_exactly("runtime_binding"),
             "runtime binding got the credential"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn row3110_p3_relaunch_and_launch_check_existing_run_after_hook_node_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::isolated_env_test!();
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3110-p3-race");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hang_dir = dir.path().join("bin-hang");
+        let node24_dir = dir.path().join("bin24");
+        let home_dir = dir.path().join("home");
+        for sub in [&hang_dir, &node24_dir, &home_dir] {
+            std::fs::create_dir(sub).unwrap();
+            std::fs::set_permissions(sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let compile = |folder: &std::path::Path, src_code: &str| {
+            let src = folder.join("node.c");
+            let bin = folder.join("node");
+            std::fs::write(&src, src_code).unwrap();
+            let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+            let status = std::process::Command::new(cc)
+                .args(["-O0", "-o"])
+                .arg(&bin)
+                .arg(&src)
+                .status()
+                .expect("cc available");
+            let _ = std::fs::remove_file(&src);
+            assert!(status.success());
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        compile(
+            &hang_dir,
+            "#include <unistd.h>\nint main(void){sleep(30);return 0;}\n",
+        );
+        let node24 = compile(
+            &node24_dir,
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.2\");return 0;}\n",
+        );
+        let canonical24 = std::fs::canonicalize(&node24).unwrap();
+
+        std::env::remove_var("CHARIOX_NODE_BIN");
+        std::env::set_var("HOME", &home_dir);
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&hang_dir, &node24_dir]).unwrap(),
+        );
+
+        let worktree = crate::test_support::TestWorktree::new("r3110-p3-relaunch-race");
+        let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let (session, agent_a) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let agent_b = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(crate::agent::CreateAgentRequest::new(
+                session.id(),
+                "dev-stub",
+            ))
+            .unwrap();
+        let owner_user_id = agent_b.owner_user_id().to_string();
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+
+        // 1. provider_relaunch_runtime: while relaunch awaits hook-node lookup (5s hang),
+        //    a newer run starts for agent_a. The stale relaunch MUST re-check after lookup
+        //    and skip without overwriting the newer run.
+        let relaunch_req = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "dev-stub",
+            "claude",
+            "default",
+            "haiku",
+        )
+        .with_agent_id(agent_a.id())
+        .with_working_directory(worktree.path().to_path_buf());
+        runtime.spawn_provider_relaunch(relaunch_req, 0, Some("old-run-0".into()), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let mut newer_req = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "dev-stub",
+            "claude",
+            "default",
+            "haiku",
+        )
+        .with_agent_id(agent_a.id())
+        .with_working_directory(worktree.path().to_path_buf());
+        newer_req.resolved_hook_node = Some(Some(canonical24.clone()));
+        let newer_started = runtime.owned.start_provider_launch(newer_req).unwrap();
+        let newer_run_id = newer_started.run.id().to_string();
+
+        // Wait past the 5s hanging node timeout so the stale relaunch completes its lookup.
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        let current_a = runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(session.id(), agent_a.id())
+            .expect("agent_a must still have its newer run");
+        assert_eq!(
+            current_a.id(),
+            newer_run_id,
+            "stale provider relaunch must not overwrite a newer run started during hook-node lookup"
+        );
+
+        // 2. start_provider_launch_with_grant: while launch awaits hook-node lookup (5s hang),
+        //    a reusable run starts for agent_b. The launch MUST check reuse after lookup and
+        //    reuse it rather than starting a second run that ends the first.
+        let local_req = crate::local::LaunchProviderRunRequest {
+            session_id: session.id().to_string(),
+            agent_id: Some(agent_b.id().to_string()),
+            adapter_key: "dev-stub".to_string(),
+            provider: "claude".to_string(),
+            account_profile: "default".to_string(),
+            model: "haiku".to_string(),
+            variant: None,
+            structured_endpoint: None,
+            provider_session_id: None,
+            native_tui: true,
+            native_checkpoint_binding: None,
+        };
+        let local_req_for_launch = local_req.clone();
+        let rt_clone = runtime.clone();
+        let launch_task = tokio::spawn(async move {
+            rt_clone
+                .start_provider_launch_with_grant(local_req_for_launch, owner_user_id, None)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let mut reusable_req = runtime
+            .prepare_provider_launch_request_with_vault(
+                runtime
+                    .owned
+                    .launch_provider_request_from_local_request(local_req),
+                "test reusable launch",
+            )
+            .await
+            .unwrap();
+        reusable_req.resolved_hook_node = Some(Some(canonical24));
+        let reusable_started = runtime.owned.start_provider_launch(reusable_req).unwrap();
+        let reusable_run_id = reusable_started.run.id().to_string();
+
+        let outcome = launch_task
+            .await
+            .expect("launch task joined")
+            .expect("launch must succeed");
+        match outcome {
+            crate::runtime::state::ProviderLaunchStartOutcome::Reused(run) => {
+                assert_eq!(
+                    run.id(),
+                    reusable_run_id,
+                    "must reuse the run started during hook-node lookup"
+                );
+            }
+            crate::runtime::state::ProviderLaunchStartOutcome::Started(started, _) => {
+                panic!(
+                    "expected Reused({reusable_run_id}), but started a competing run {} (previous={:?})",
+                    started.run.id(),
+                    started.previous_active_run_id
+                );
+            }
+        }
     }
 }
