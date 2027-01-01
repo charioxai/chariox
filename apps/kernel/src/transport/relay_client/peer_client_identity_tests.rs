@@ -1077,7 +1077,6 @@ async fn direct_signal_request_survives_absent_and_disconnecting_relay() {
 #[tokio::test]
 async fn row979_relay_peer_request_refreshes_cloud_identity_and_replays_once_on_expired_identity() {
     use base64::Engine as _;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn synthetic_jwt(thumbprint: &str, machine_id: &str, exp_secs: u64, jti: &str) -> String {
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD

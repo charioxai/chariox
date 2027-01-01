@@ -3485,7 +3485,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_retry_is_not_turned_away_while_the_failure_report_waits_on_cloud() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = DaemonConfig::for_tests();
         config.cloud_relay = Some(PersistedCloudRelayProfile {
@@ -4138,7 +4137,6 @@ mod tests {
 
     #[tokio::test]
     async fn owner_cloud_outage_preserves_original_package_and_upload_checkpoint() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = DaemonConfig::for_tests();
         config.cloud_relay = Some(PersistedCloudRelayProfile {
