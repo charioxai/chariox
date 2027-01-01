@@ -564,7 +564,29 @@ fn a_hot_reload_keeps_a_running_terminal_command_and_its_output() {
 
 #[test]
 fn a_reload_to_a_program_that_cannot_take_the_handover_changes_nothing() {
-    let scratch = TestTempDir::new("hr-refused");
+    a_refused_reload_changes_nothing("hr-refused", |scratch| {
+        // An older program that knows no handover format.
+        install(
+            |staged| std::fs::write(staged, "#!/bin/sh\nexit 2\n").unwrap(),
+            &scratch.join("bin/chariox-kernel"),
+        );
+    });
+}
+
+/// A handover that cannot be written is found while the kernel can still refuse the reload, not
+/// after it stopped every terminal and turn for it.
+#[test]
+fn a_reload_whose_handover_cannot_be_written_changes_nothing() {
+    a_refused_reload_changes_nothing("hr-unwritten", |scratch| {
+        // A folder in the place of the file the kernel writes the handover to.
+        let state = scratch.join("home/.chariox/state");
+        assert!(state.is_dir(), "the kernel's state folder moved");
+        std::fs::create_dir(state.join("handover.partial")).unwrap();
+    });
+}
+
+fn a_refused_reload_changes_nothing(name: &str, spoil: impl FnOnce(&Path)) {
+    let scratch = TestTempDir::new(name);
     let kernel = start_kernel(&scratch);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -591,12 +613,7 @@ fn a_reload_to_a_program_that_cannot_take_the_handover_changes_nothing() {
         )
         .await;
         let terminal_id = opened["terminal"]["terminal_id"].as_str().unwrap();
-        // An older program that knows no handover format.
-        let installed = scratch.join("bin/chariox-kernel");
-        install(
-            |staged| std::fs::write(staged, "#!/bin/sh\nexit 2\n").unwrap(),
-            &installed,
-        );
+        spoil(&scratch);
         let pid = kernel.child.id() as i32;
         assert!(pid > 1);
         unsafe { libc::kill(pid, libc::SIGUSR2) };
@@ -1595,12 +1612,26 @@ fn a_hot_reload_that_cannot_hand_over_stops_the_jobs_like_a_restart() {
         let session_id = session_in(&mut socket, &scratch).await;
         let pid = terminal_that_left_a_job(&mut socket, &session_id, &scratch).await;
         let tick = start_tick(pid).expect("the job runs");
-        // The handover file cannot be written once the kernel has stopped.
-        std::fs::create_dir_all(scratch.join("home/.chariox/state/handover.json/keep")).unwrap();
+        // The kernel's trial of the handover file succeeds, and only then a folder takes the
+        // place the handover itself is written to.
+        let partial = scratch.join("home/.chariox/state/handover.partial");
+        let blocked = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !partial.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the kernel tried the handover file"
+                );
+            }
+            while std::fs::create_dir(&partial).is_err() {
+                assert!(Instant::now() < deadline, "the kernel finished its trial");
+            }
+        });
         let kernel_pid = kernel.child.id() as i32;
         assert!(kernel_pid > 1);
         unsafe { libc::kill(kernel_pid, libc::SIGUSR2) };
         closed_by_the_old_program(socket).await;
+        blocked.join().unwrap();
         (pid, tick)
     });
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1893,8 +1924,6 @@ fn a_hot_reload_keeps_a_claude_turn_whose_login_is_in_the_vault() {
 }
 
 /// Launch credentials larger than a pipe holds still reach the next program.
-/// (Linux hands them over in memory; other Unix kernels refuse such a reload.)
-#[cfg(target_os = "linux")]
 #[test]
 fn a_hot_reload_keeps_a_claude_turn_with_launch_credentials_larger_than_a_pipe() {
     claude_turn_across_a_hot_reload(Login::LargeVault);
@@ -1904,7 +1933,6 @@ fn a_hot_reload_keeps_a_claude_turn_with_launch_credentials_larger_than_a_pipe()
 enum Login {
     Native,
     Vault,
-    #[cfg(target_os = "linux")]
     LargeVault,
 }
 
@@ -1914,7 +1942,6 @@ impl Login {
             Login::Native => None,
             Login::Vault => Some("fixture-token".into()),
             // More than a pipe holds (64 KiB), less than one exec string (128 KiB).
-            #[cfg(target_os = "linux")]
             Login::LargeVault => Some("t".repeat(100 << 10)),
         }
     }
@@ -2637,7 +2664,7 @@ fn codex_turn_across_a_hot_reload(
                 assert!(
                     captured_fds
                         .values()
-                        .any(|t| t.as_str().is_some_and(|s| s.contains("chariox-handover-credentials"))),
+                        .any(|t| t.as_str().is_some_and(|s| s.contains("memfd:chariox-handover"))),
                     "expected credentials_fd in captured handover descriptors: {captured_fds:?}"
                 );
                 assert!(

@@ -14,7 +14,7 @@ use crate::config::ListenPort;
 use crate::runtime::bounded_process::AsyncBoundedCommandExt as _;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -28,7 +28,7 @@ use crate::boundary_types::{
 };
 use crate::room_terminal::{RoomTerminalService, TerminalHandover};
 
-mod job_state_file;
+mod memory_file;
 mod read;
 
 use read::{end_unreadable, read_handover, salvage_document, ReadHandover};
@@ -44,9 +44,9 @@ use read::{end_unreadable, read_handover, salvage_document, ReadHandover};
 /// (`PREVIOUS_HANDOVER_FORMAT`). A field added to a handover shape needs no
 /// bump when it has a serde default. `handover_compatibility` in the tests
 /// reads the previous release's documents and fails on either slip.
-pub const HANDOVER_FORMAT: u32 = 18;
+pub const HANDOVER_FORMAT: u32 = 19;
 /// The format of the documents the previous release writes, which this one still reads.
-pub const PREVIOUS_HANDOVER_FORMAT: u32 = 17;
+pub const PREVIOUS_HANDOVER_FORMAT: u32 = 18;
 const HANDOVER_ENV: &str = "CHARIOX_HANDOVER";
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -93,7 +93,7 @@ struct Handover {
     // keep their open MCP HTTP/1.1 connection alive across `exec` so the person's answer reaches
     // the waiting agent after the reload.
     waiting_tool_calls: Vec<WaitingToolCallHandover>,
-    // A pipe holding the providers' launch credentials: they stay in memory.
+    // A memory file holding the providers' launch credentials: they never reach the handover file.
     credentials_fd: Option<i32>,
     // A memory file holding the unlocked Vault keys, so a program update does
     // not lock the Vault again. Keys never reach the handover file.
@@ -815,17 +815,22 @@ pub fn tcp_listener(
 }
 
 fn receive_credentials(fd: i32, providers: &mut [ProviderHandover]) {
-    use std::io::Read;
-    use std::os::fd::FromRawFd;
-    // SAFETY: the previous program named this file for this handover alone.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut body = zeroize::Zeroizing::new(Vec::new());
-    if file.read_to_end(&mut body).is_err() {
-        return;
-    }
-    let Ok(mut runs) = serde_json::from_slice::<BTreeMap<String, BTreeMap<String, String>>>(&body)
-    else {
-        return;
+    type Runs = BTreeMap<String, BTreeMap<String, String>>;
+    // The parser's own words could quote a credential.
+    let received = read_memory_file(fd).and_then(|body| {
+        serde_json::from_slice::<Runs>(&body)
+            .map_err(|_| std::io::Error::other("they are not in the form this release reads"))
+    });
+    let mut runs = match received {
+        Ok(runs) => runs,
+        Err(error) => {
+            note_for_log(
+                true,
+                "the launch credentials of running turns could not be restored",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            return;
+        }
     };
     for provider in providers {
         let mut credentials = crate::provider::ProviderCredentialEnvironment::default();
@@ -843,13 +848,8 @@ fn receive_credentials(fd: i32, providers: &mut [ProviderHandover]) {
 /// Reads the Vault unlocks the previous program left and closes the
 /// descriptor: it is read once. A Vault that cannot be restored stays locked.
 fn receive_vault_unlocks(fd: i32) {
-    use std::io::Read;
-    use std::os::fd::FromRawFd;
-    // SAFETY: the previous program named this file for this handover alone.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut body = zeroize::Zeroizing::new(Vec::new());
-    let restored = match file.read_to_end(&mut body) {
-        Ok(_) => crate::secret::adopt_vault_unlocks(&body)
+    let restored = match read_memory_file(fd) {
+        Ok(body) => crate::secret::adopt_vault_unlocks(&body)
             .map(drop)
             .map_err(|error| error.to_string()),
         Err(error) => Err(error.to_string()),
@@ -870,7 +870,7 @@ fn send_vault_unlocks() -> std::io::Result<Option<i32>> {
     if body.is_empty() {
         return Ok(None);
     }
-    memory_file_for_next_program(c"chariox-handover-vault", &body).map(Some)
+    memory_file_for_next_program(&body).map(Some)
 }
 
 /// Stages live local UI session cookies for the kernel that replaces this one.
@@ -907,12 +907,8 @@ pub fn take_local_ui_sessions() -> BTreeMap<String, u64> {
 /// Reads the local UI sessions the previous program left and closes the
 /// descriptor: it is read once. Corrupt data is ignored safely.
 fn receive_local_ui_sessions(fd: i32) {
-    use std::io::Read;
-    // SAFETY: the previous program named this memory file for this handover alone.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut body = zeroize::Zeroizing::new(Vec::new());
-    let restored = match file.read_to_end(&mut body) {
-        Ok(_) => serde_json::from_slice::<BTreeMap<String, u64>>(&body)
+    let restored = match read_memory_file(fd) {
+        Ok(body) => serde_json::from_slice::<BTreeMap<String, u64>>(&body)
             .map(|sessions| {
                 *lock(&RECEIVED_LOCAL_UI_SESSIONS) = sessions;
             })
@@ -939,12 +935,11 @@ fn send_local_ui_sessions(
     if body.is_empty() {
         return Ok(None);
     }
-    memory_file_for_next_program(c"chariox-handover-local-ui", &body).map(Some)
+    memory_file_for_next_program(&body).map(Some)
 }
 
 /// Hands the providers' credentials to the next program in a descriptor it
-/// inherits. Nothing reads it before `exec`, so writing must never wait for a
-/// reader.
+/// inherits.
 fn send_credentials(providers: &[ProviderHandover]) -> std::io::Result<Option<i32>> {
     if providers.is_empty() {
         return Ok(None);
@@ -962,57 +957,17 @@ fn send_credentials(providers: &[ProviderHandover]) -> std::io::Result<Option<i3
         })
         .collect();
     let body = zeroize::Zeroizing::new(serde_json::to_vec(&runs)?);
-    memory_file_for_next_program(c"chariox-handover-credentials", &body).map(Some)
+    memory_file_for_next_program(&body).map(Some)
 }
 
-/// A file only in memory, of any size, read from its start. It carries keys
-/// and credentials: it is never a path on disk.
-#[cfg(target_os = "linux")]
-fn memory_file_for_next_program(name: &std::ffi::CStr, body: &[u8]) -> std::io::Result<i32> {
-    use std::io::{Seek, Write};
-    use std::os::fd::{FromRawFd, IntoRawFd};
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor was just created here.
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    file.write_all(body)?;
-    file.rewind()?;
-    Ok(file.into_raw_fd())
+fn memory_file_for_next_program(body: &[u8]) -> std::io::Result<i32> {
+    memory_file::write(body).map(IntoRawFd::into_raw_fd)
 }
 
-/// Without memory-only files: a pipe, which must hold the whole body since
-/// nothing reads it before `exec`. A larger body fails the hot reload instead
-/// of waiting for ever.
-#[cfg(not(target_os = "linux"))]
-fn memory_file_for_next_program(_name: &std::ffi::CStr, body: &[u8]) -> std::io::Result<i32> {
-    use std::io::Write;
-    use std::os::fd::{FromRawFd, IntoRawFd};
-    const PIPE_CAPACITY: usize = 16 << 10;
-    if body.len() > PIPE_CAPACITY {
-        return Err(std::io::Error::other(format!(
-            "{} bytes for the next program do not fit a pipe",
-            body.len()
-        )));
-    }
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    for fd in fds {
-        set_close_on_exec(fd, true);
-    }
-    // SAFETY: both ends were just created here.
-    let (read, mut write) = unsafe {
-        (
-            std::fs::File::from_raw_fd(fds[0]),
-            std::fs::File::from_raw_fd(fds[1]),
-        )
-    };
-    write.write_all(body)?;
-    drop(write);
-    Ok(read.into_raw_fd())
+/// Reads what the previous program left and closes the descriptor: it is read once.
+fn read_memory_file(fd: i32) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    // SAFETY: the previous program named this descriptor for this handover alone.
+    memory_file::read(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// The launch credentials of the agent's handed-over turn: its launch needs no
@@ -1907,7 +1862,7 @@ pub fn hand_over_job(
     log: OwnedFd,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let state = job_state_file::write(body)?;
+    let state = memory_file::write(body)?;
     let mut prepared = lock(&PREPARED);
     let prepared = prepared
         .as_mut()
@@ -1947,8 +1902,7 @@ pub fn discard_unclaimed_jobs() {
 }
 
 pub fn read_job_state(fd: i32) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
-    // The previous program named this descriptor for this job alone.
-    job_state_file::read(unsafe { OwnedFd::from_raw_fd(fd) })
+    read_memory_file(fd)
 }
 
 /// Keeps the users' focus and grants for the next program.
@@ -2851,6 +2805,7 @@ async fn prepare(
         return Err(ReloadRefusal::HoldEnded);
     }
     verified?;
+    check_handover_can_be_written(handover_path, kernel_token_file(start).as_deref())?;
     loop {
         if hold_ended(hold) {
             return Err(ReloadRefusal::HoldEnded);
@@ -2987,16 +2942,15 @@ fn replace_program() -> Option<String> {
         .handover
         .local_ui_sessions_fd
         .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-    if let Err(error) = write_private(&prepared.path, &prepared.handover) {
+    let written = serde_json::to_vec(&prepared.handover)
+        .map_err(std::io::Error::from)
+        .and_then(|document| write_private(&prepared.path, &document));
+    if let Err(error) = written {
         return Some(format!("the handover could not be written: {error}"));
     }
     // The kernel deleted the token file its supervisor wrote once it read it:
     // write it again for the new program to read the same way.
-    let token_file = start
-        .env
-        .iter()
-        .find(|(name, _)| name == crate::boundary_constants::KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV)
-        .map(|(_, path)| PathBuf::from(path));
+    let token_file = kernel_token_file(start);
     if let (Some(path), Some(token)) = (
         &token_file,
         crate::boundary_helpers::configured_kernel_local_auth_token(),
@@ -3155,19 +3109,69 @@ async fn verify(program: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_private(path: &std::path::Path, handover: &Handover) -> std::io::Result<()> {
+/// The file the kernel's supervisor wrote its local auth token to, if it did.
+fn kernel_token_file(start: &Start) -> Option<PathBuf> {
+    start
+        .env
+        .iter()
+        .find(|(name, _)| name == crate::boundary_constants::KERNEL_LOCAL_AUTH_TOKEN_FILE_ENV)
+        .map(|(_, path)| PathBuf::from(path))
+}
+
+/// More than a handover with hundreds of running agents takes.
+const HANDOVER_ROOM: usize = 16 << 20;
+
+/// What the kernel writes for its successor is written only after everything stopped, when a
+/// failure could no longer be refused but would end every running turn: each place has to take a
+/// trial of it now, while the kernel still runs on.
+fn check_handover_can_be_written(
+    handover: &std::path::Path,
+    token_file: Option<&std::path::Path>,
+) -> Result<(), String> {
+    memory_file::write(&vec![0; HANDOVER_ROOM])
+        .and_then(memory_file::read)
+        .map_err(|error| format!("memory for the new program is not available: {error}"))?;
+    write_private(handover, &vec![b' '; HANDOVER_ROOM])
+        .and_then(|()| std::fs::remove_file(handover))
+        .map_err(|error| {
+            format!(
+                "the handover could not be written to {}: {error}",
+                handover.display()
+            )
+        })?;
+    if let Some(token_file) = token_file {
+        let trial = token_file.with_extension("trial");
+        crate::config::write_private_file(&trial, b"")
+            .and_then(|()| std::fs::remove_file(&trial))
+            .map_err(|error| {
+                format!(
+                    "the local auth token could not be written beside {}: {error}",
+                    token_file.display()
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn write_private(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let partial = path.with_extension("partial");
-    let mut file = std::fs::OpenOptions::new()
+    let written = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&partial)?;
-    file.write_all(&serde_json::to_vec(handover)?)?;
-    file.sync_all()?;
-    std::fs::rename(partial, path)
+        .open(&partial)
+        .and_then(|mut file| {
+            file.write_all(body)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
 }
 
 pub fn set_close_on_exec(fd: i32, close: bool) {
