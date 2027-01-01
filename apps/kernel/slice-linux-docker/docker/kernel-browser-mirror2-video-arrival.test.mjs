@@ -959,6 +959,24 @@ test('a transparent shadow player keeps the still and only its painted controls 
       elementsFromPoint: () => [host, video, behindPoster, body, doc.documentElement],
     };
     assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'poster/background behind video in shadow elementsFromPoint must not count as a cover');
+
+    // When video is absent from shadowRoot.elementsFromPoint() (idx < 0), light-DOM elements behind the film
+    // are still ignored while a shadow-local opaque cover is still caught.
+    host.shadowRoot = {
+      mode: 'open', host,
+      querySelectorAll: () => [makeNode('div', null, { ...rect })],
+      elementsFromPoint: () => [host, behindPoster, body, doc.documentElement],
+    };
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'missing video in shadow elementsFromPoint still ignores behind-film poster');
+    const localCover = makeNode('div', null, { ...rect });
+    localCover._style.backgroundColor = 'rgb(255, 255, 255)';
+    host.shadowRoot = {
+      mode: 'open', host,
+      querySelectorAll: () => [...hugeTransparent, localCover],
+      elementsFromPoint: () => [localCover, body, doc.documentElement],
+    };
+    localCover.getRootNode = () => host.shadowRoot;
+    assert.equal(obs.videoLayers(id), null, 'missing video in shadow elementsFromPoint still catches shadow-local opaque cover');
   } finally {
     obs.dispose();
   }
@@ -1401,7 +1419,8 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(screenshotCalls, 3);
 
   // 8. Bounded regionWaiting yield: continuous regionWaiting > 0 (e.g. other live videos validating at 4 Hz)
-  //    must not starve an unbacked video's still forever; after MAX_REGION_YIELD_MS (500 ms), tiles() proceeds.
+  //    must not starve an unbacked video's still forever; after MAX_REGION_YIELD_MS (500 ms), tiles() proceeds,
+  //    and the second check (after readVideoLayers) never starts a fresh 500 ms wait when regionYieldSince === 0.
   stream.realStills.delete('n2');
   stream.tileHashes.clear();
   stream.movedAt = Date.now() - 500;
@@ -1411,4 +1430,19 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   const outBounded = await mirror.tiles(world, tab, stream, false, true, false, true);
   assert.equal(outBounded.length, 1, 'unbacked video must not starve indefinitely under continuous regionWaiting > 0');
   assert.equal(screenshotCalls, 4);
+
+  stream.realStills.delete('n2');
+  stream.tileHashes.clear();
+  stream.regionWaiting = 0;
+  stream.regionYieldSince = 0;
+  stream.tilesAt = 0;
+  const origEvalForLate = mirror.evaluate;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.videoLayers(')) stream.regionWaiting = 1;
+    return origEvalForLate(w, expr);
+  };
+  const outLateWait = await mirror.tiles(world, tab, stream, false, true, false, true);
+  mirror.evaluate = origEvalForLate;
+  assert.equal(outLateWait.length, 1, 'second regionWaiting check must not start a new 500 ms yield when no wait was already running');
+  assert.equal(screenshotCalls, 5);
 });

@@ -4217,7 +4217,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
                 const atVideo = hits.indexOf(node);
                 const above = atVideo >= 0
                   ? hits.slice(0, atVideo)
-                  : hits.filter(e => e && e !== node && !e.contains(node) && !node.contains(e) && (e.getRootNode?.() === root || paintsBehind(node, e)));
+                  : hits.filter(e => e && e.getRootNode?.() === root);
                 for (const hit of above) {
                   if (!hit || hit === host || hit.contains(node) || node.contains(hit)) continue;
                   if (hit.shadowRoot && !seenRoots.has(hit.shadowRoot)) roots.push(hit.shadowRoot);

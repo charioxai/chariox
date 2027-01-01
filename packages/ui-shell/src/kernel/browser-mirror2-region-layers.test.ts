@@ -354,6 +354,23 @@ test('layered video retiring while partially covered by a fixed cookie notice sk
   behindOk.close()
   assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, 'poster/background behind video in shadow elementsFromPoint must not block retirement hold')
 
+  // When video is absent from shadowRoot.elementsFromPoint() (idx < 0), behind-film light-DOM elements are ignored
+  // while a shadow-local opaque cover still blocks the retirement hold.
+  video.style.removeProperty('background-image')
+  controller.shadowRoot = { host: controller, querySelectorAll: () => [makeEl('div', null, rect(40, 200, 500, 500))], elementsFromPoint: () => [controller, behindPoster, body, doc.documentElement] }
+  const missingVidOk = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  missingVidOk.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  missingVidOk.close()
+  assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, 'missing video in shadow elementsFromPoint still ignores behind-film poster')
+
+  video.style.removeProperty('background-image')
+  controller.shadowRoot = { host: controller, querySelectorAll: () => [...hugeTransparent, hugeOpaque], elementsFromPoint: () => [hugeOpaque, body, doc.documentElement] }
+  hugeOpaque.getRootNode = () => controller.shadowRoot
+  const missingVidCovered = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  missingVidCovered.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  missingVidCovered.close()
+  assert.equal(video.style.getPropertyValue('background-image'), '', 'missing video in shadow elementsFromPoint still catches shadow-local opaque cover')
+
   doc.elementsFromPoint = () => [video, body, doc.documentElement]
   const surface2 = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
   surface2.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)

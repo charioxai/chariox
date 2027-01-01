@@ -3492,7 +3492,7 @@ export class Mirror2 {
     if (reset || !stream.maskedVideoStills) stream.maskedVideoStills = new Set();
     if (reset || !stream.deferredVideoShots) stream.deferredVideoShots = new Set();
     if (reset || !stream.failedVideoLeaseAt) stream.failedVideoLeaseAt = new Map();
-    if (reset || !((stream.regionWaiting ?? 0) > 0)) stream.regionYieldSince = 0;
+    if (reset) stream.regionYieldSince = 0;
     // Closed-root hosts whose viewer currently draws an external ink still (`b.ink`) and hosts cleared once their modal closed.
     if (reset || !stream.inkStills) stream.inkStills = new Set();
     if (reset || !stream.dormantInkStills) stream.dormantInkStills = new Set();
@@ -3704,15 +3704,18 @@ export class Mirror2 {
     // Never hold stream.chain inside a slow Page.captureScreenshot() ahead of a queued region lease resolve/validate,
     // bounded by MAX_REGION_YIELD_MS so an unbacked video never starves under continuous 4 Hz checks of other live videos.
     let regionYieldBypassed = false;
-    const shouldYieldToRegion = () => {
+    const shouldYieldToRegion = (allowStart = true) => {
       if (regionYieldBypassed) return false;
-      if (!((stream.regionWaiting ?? 0) > 0)) { stream.regionYieldSince = 0; return false; }
+      if (!((stream.regionWaiting ?? 0) > 0)) return false;
       const now = Date.now();
-      if (!stream.regionYieldSince) stream.regionYieldSince = now;
+      if (!stream.regionYieldSince) {
+        if (!allowStart) return false;
+        stream.regionYieldSince = now;
+      }
       if (now - stream.regionYieldSince >= MAX_REGION_YIELD_MS) { stream.regionYieldSince = 0; regionYieldBypassed = true; return false; }
       return true;
     };
-    if (shouldYieldToRegion()) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    if (shouldYieldToRegion(true)) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     // Give the viewer's post-scroll region resolve (SCROLL_SETTLE_MS + openSurface + RPC) a short grace window
     // on headed H.264 hosts before refreshing an ALREADY-BACKED tile via slow viewport screenshot crop, so live
     // video startup is never queued behind a still upgrade while unbacked tiles still get their first still at once.
@@ -3818,7 +3821,8 @@ export class Mirror2 {
     };
     const scrollBefore = boxes.find(b => Array.isArray(b.scroll) && b.scroll.length === 2)?.scroll ?? await readScroll();
     if (stream.movedAt !== scrollMark) { stream.tilesPending = true; return out; }
-    if (shouldYieldToRegion()) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    if (shouldYieldToRegion(false)) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    stream.regionYieldSince = 0;
     if (this.host.h264 !== false && this.host.chromium?.display) {
       const lateStarting = boxes.filter(b => this.hasStartingRegion(stream, b.id));
       if (lateStarting.length) {
