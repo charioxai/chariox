@@ -610,7 +610,12 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     }
                 }
                 closed = super::settled_waits::close_if_last_owner_cancel(tx, &mut holder)?;
-                if is_delegate_wait || closed {
+                let pruned = !closed
+                    && super::settled_waits::prune_owner_cancelled_registration(
+                        &mut holder,
+                        &reg.id,
+                    );
+                if is_delegate_wait || closed || pruned {
                     holder.last_progress_at_ms =
                         crate::session::unix_epoch_ms().max(holder.last_progress_at_ms);
                     holder.revision += 1;
