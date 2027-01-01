@@ -12,6 +12,12 @@ use std::sync::{Mutex as StdMutex, PoisonError};
 
 const SLOT: usize = 256 * 1024;
 const SLOTS: usize = 4;
+const RECORD_BYTES: usize = SLOT * SLOTS;
+// Some volumes charge even an overwrite against available space. Release
+// only our padding, in small steps, leaving every record in place.
+const BLOCK: usize = 4096;
+const PADDING_STEP: usize = BLOCK * 4;
+const RESERVE: usize = RECORD_BYTES + 2 * SLOTS * PADDING_STEP;
 const HEADER: usize = 32 + 32 + 4;
 type Key = [u8; 32];
 
@@ -52,9 +58,9 @@ impl Slots {
             .truncate(false)
             .open(database.with_added_extension("unsaved-turns"))?;
         let length = file.metadata()?.len() as usize;
-        if length < SLOT * SLOTS {
+        if length < RECORD_BYTES {
             file.seek(SeekFrom::End(0))?;
-            file.write_all(&vec![0; SLOT * SLOTS - length])?;
+            file.write_all(&vec![0; RECORD_BYTES - length])?;
             file.sync_all()?;
         }
         let mut keys = [[0; 32]; SLOTS];
@@ -62,7 +68,47 @@ impl Slots {
             file.seek(SeekFrom::Start((i * SLOT) as u64))?;
             file.read_exact(key)?;
         }
-        Ok(Self { file, keys })
+        let mut slots = Self { file, keys };
+        slots.replenish_padding();
+        Ok(slots)
+    }
+
+    fn replenish_padding(&mut self) {
+        // A restart may still be short of space. Failure to top up must
+        // never hide a previously saved answer.
+        let result = self.file.seek(SeekFrom::End(0)).and_then(|length| {
+            let missing = RESERVE.saturating_sub(length as usize);
+            if missing != 0 {
+                self.file.write_all(&vec![0; missing])?;
+                self.file.sync_data()?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not replenish unsaved answer reserve");
+        }
+    }
+
+    fn write_slot(&mut self, index: usize, slot: &[u8]) -> std::io::Result<()> {
+        for (i, block) in slot.chunks(BLOCK).enumerate() {
+            let offset = index * SLOT + i * BLOCK;
+            loop {
+                self.file.seek(SeekFrom::Start(offset as u64))?;
+                match self.file.write_all(block) {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::StorageFull => {
+                        let length = self.file.metadata()?.len() as usize;
+                        if length <= RECORD_BYTES {
+                            return Err(error);
+                        }
+                        self.file
+                            .set_len((length - PADDING_STEP).max(RECORD_BYTES) as u64)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        self.file.sync_data()
     }
 
     fn put(&mut self, key: Key, value: Option<&Recovery>) -> std::io::Result<bool> {
@@ -90,10 +136,11 @@ impl Slots {
         let Some(i) = index else {
             return Ok(value.is_none());
         };
-        self.file.seek(SeekFrom::Start((i * SLOT) as u64))?;
-        self.file.write_all(&slot)?;
-        self.file.sync_data()?;
+        self.write_slot(i, &slot)?;
         self.keys[i].copy_from_slice(&slot[..32]);
+        if value.is_none() {
+            self.replenish_padding();
+        }
         Ok(fits)
     }
 
@@ -285,5 +332,65 @@ impl Recovery {
             entries,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row2628_reserve_keeps_records_when_padding_is_spent_and_reuses_cleared_slots() {
+        let temp = crate::test_support::TestTempDir::new("disk-full-reserve");
+        let path = temp.path().join("state.db");
+        let mut slots = Slots::open(&path).unwrap();
+        let reply = Recovery {
+            finished: true,
+            first_sequence: 5,
+            ..Recovery::default()
+        };
+        for i in 1..=SLOTS {
+            assert!(slots.put([i as u8; 32], Some(&reply)).unwrap());
+        }
+        let other = [9; 32];
+        assert!(!slots.put(other, Some(&reply)).unwrap());
+        slots.file.set_len(RECORD_BYTES as u64).unwrap();
+        drop(slots);
+        let mut slots = Slots::open(&path).unwrap();
+        assert_eq!(slots.file.metadata().unwrap().len(), RESERVE as u64);
+        assert!(slots.read(&[1; 32]).unwrap().finished);
+        assert!(slots.put([1; 32], None).unwrap());
+        assert!(slots.put(other, Some(&reply)).unwrap());
+        assert!(slots.read(&[1; 32]).is_none());
+        assert_eq!(slots.read(&other).unwrap().first_sequence, 5);
+        // A torn payload must never appear to be a completed turn.
+        slots.file.seek(SeekFrom::Start(HEADER as u64)).unwrap();
+        slots.file.write_all(b"!").unwrap();
+        assert!(!slots.read(&other).unwrap().finished);
+        assert!(slots.read(&[2; 32]).unwrap().finished);
+    }
+
+    #[test]
+    fn row2628_oversized_answer_leaves_an_interruption_marker() {
+        let temp = crate::test_support::TestTempDir::new("disk-full-limit");
+        let mut slots = Slots::open(&temp.path().join("state.db")).unwrap();
+        let key = turn_key("room", "agent", "prompt");
+        let answer = SessionHistoryEntry::provider_output(
+            "room",
+            "run",
+            Some("agent"),
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            None,
+            "a".repeat(SLOT),
+        );
+        let reply = Recovery {
+            finished: true,
+            entries: vec![answer],
+            ..Recovery::default()
+        };
+        assert!(!slots.put(key, Some(&reply)).unwrap());
+        let marker = slots.read(&key).unwrap();
+        assert!(!marker.finished);
+        assert!(marker.entries.is_empty());
     }
 }
