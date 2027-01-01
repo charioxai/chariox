@@ -1277,6 +1277,7 @@ fn peer_urgent_resend_promotion_reports_undelivered_for_stopped_target() {
                 "queued from peer".into(),
                 false,
                 false,
+                None,
             )
             .await
             .expect("initial queued peer message should be admitted");
@@ -1298,6 +1299,7 @@ fn peer_urgent_resend_promotion_reports_undelivered_for_stopped_target() {
                 String::new(),
                 true,
                 false,
+                None,
             )
             .await
             .expect("urgent peer resend should be admitted");
