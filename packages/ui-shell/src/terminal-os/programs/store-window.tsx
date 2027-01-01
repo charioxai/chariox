@@ -20,6 +20,11 @@ import "../press-styles.js"
 
 ensureStoreStyles()
 
+const STORE_SECTIONS = [
+  { id: "apps", label: "Apps" },
+  { id: "feeds", label: "Feeds" },
+] as const
+
 type FilterTab = "all" | "installed"
 
 const RING_RADIUS = 13
@@ -105,7 +110,7 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
-  const [section, setSection] = useState<"apps" | "feeds">("apps")
+  const [section, setSection] = useState<(typeof STORE_SECTIONS)[number]["id"]>("apps")
   const [feedDetail, setFeedDetail] = useState(false)
   const inspecting = selectedAppId !== null || feedDetail
   const { apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry } = useAppStore(
@@ -241,7 +246,7 @@ export const StoreWindow = memo(function StoreWindow({
       <div className="store-body">
         {!inspecting && (
           <div className="view-tabs" role="tablist" aria-label="Store">
-            {(["apps", "feeds"] as const).map(item => (
+            {STORE_SECTIONS.map(({ id: item, label }) => (
               <button key={item} type="button" className="view-tab" role="tab" data-store-section={item}
                 aria-selected={section === item} onClick={() => {
                   if (section === item) return
@@ -249,7 +254,7 @@ export const StoreWindow = memo(function StoreWindow({
                   setQuery("")
                   setFilter("all")
                 }}>
-                {item === "apps" ? "Apps" : "Feeds"}
+                {label}
               </button>
             ))}
           </div>
