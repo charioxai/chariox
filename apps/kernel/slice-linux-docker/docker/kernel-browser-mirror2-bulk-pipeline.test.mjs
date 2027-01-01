@@ -368,3 +368,31 @@ test('recent-scroll continuation packets do not ride large image batches, and ac
   assert.ok(drainCalls.some(e => e.includes('.waitDrain(') && e.includes(',true')), 'initial waitDrain had full hold');
   assert.ok(drainCalls.at(-1).includes('.drain()'), `expected immediate relaxed .drain(), got ${JSON.stringify(drainCalls)}`);
 });
+
+test('scrolling an incomplete page sends visible photos before buffering offscreen images', async () => {
+  const { mirror, stream } = makeFixture({ batches: [] });
+  delete mirror.materialize;
+  stream.header.snapshot_complete = 'false';
+  const evaluate = mirror.evaluate;
+  mirror.evaluate = async (world, expr) => {
+    if (expr.includes('.nearImages(')) {
+      const near = [['r1', 320, 200, 64000]];
+      if (!expr.includes('.nearImages(0)')) near.push(['r2', 320, 200, 0]);
+      return { near, all: ['r1', 'r2'] };
+    }
+    const result = await evaluate(world, expr);
+    return { ...result, snapshot_complete: false, loaded: 2 };
+  };
+  for (const key of ['r1', 'r2']) {
+    const resource = { key, resource_id: key.slice(1).repeat(64), mime_type: 'image/jpeg', data_base64: 'A'.repeat(48000) };
+    stream.resources.set(key, { key, kind: 'image', state: 'ok', resource, sent: false });
+  }
+  const next = after_sequence => mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence, wait_ms: 500 }, 'scope');
+  stream.scrollInputAt = Date.now();
+  const moving = await next(1);
+  assert.deepEqual(moving.resources.map(r => r.key), ['r1']);
+  assert.deepEqual(await mirror.materialize(stream.world, stream, null, 2), []);
+  stream.scrollInputAt = 0;
+  const settled = await next(moving.sequence);
+  assert.deepEqual(settled.resources.map(r => r.key), ['r2']);
+});
