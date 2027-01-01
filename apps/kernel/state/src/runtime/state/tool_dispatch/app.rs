@@ -19,7 +19,7 @@ pub mod view_agent;
 #[cfg(any(test, feature = "test-support"))]
 pub fn app_builtin_tool_specs_for_test() -> Vec<RuntimeToolSpec> {
     let mut specs = view_agent::specs();
-    specs.push(create::spec());
+    specs.extend(create::specs());
     specs.push(dev_push::spec());
     specs
 }
@@ -353,6 +353,9 @@ impl KernelRuntimeState {
     ) -> Result<Option<RuntimeToolResult>, DaemonError> {
         if tool_name == create::NAME {
             return self.create_private_app(provider_run, input).await.map(Some);
+        }
+        if tool_name == create::BUILD {
+            return self.build_private_app(provider_run, input).await.map(Some);
         }
         if tool_name == "app_dev_push" {
             return self

@@ -44,15 +44,20 @@ impl AppInstallControl {
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
     }
 
-    pub async fn begin_built_dev_push(
+    pub(in crate::runtime) async fn begin_built_dev_push(
         &self,
         owner: String,
         session: String,
         id: String,
         upload: String,
-        digest: String,
-        app_id: String,
+        build: crate::runtime::app_dev_push::Build,
     ) -> Result<(), AppRequestErrorCode> {
+        let crate::runtime::app_dev_push::Build {
+            digest,
+            app_id,
+            owner_turn_consent,
+            ..
+        } = build;
         let permit = self
             .0
             .shared
@@ -99,7 +104,7 @@ impl AppInstallControl {
                 upload_handle: upload,
                 update: target,
                 deployment: None,
-                owner_turn_consent: None,
+                owner_turn_consent,
             };
             store
                 .reserve_app_install(&owner, &id, input, &digest, budget)

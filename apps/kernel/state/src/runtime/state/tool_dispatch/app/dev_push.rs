@@ -1,5 +1,6 @@
 //! The Room that owns a DEV installation gets its kernel development tool.
 use super::*;
+use crate::runtime::app_dev_push::{PrivateBuild, PRIVATE_APP_PREFIX};
 
 pub fn spec() -> RuntimeToolSpec {
     RuntimeToolSpec {
@@ -36,7 +37,16 @@ impl KernelRuntimeState {
             .durable_state_store
             .active_dev_app_installations()?
             .iter()
-            .any(|(owner, room, _)| owner == agent.owner_user_id() && room == agent.session_id()))
+            .any(|app| {
+                app.owner == agent.owner_user_id()
+                    && app.room == agent.session_id()
+                    && !app
+                        .app_id
+                        .strip_prefix(PRIVATE_APP_PREFIX)
+                        .is_some_and(|key| {
+                            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+            }))
     }
 
     pub async fn dispatch_app_dev_push(
@@ -55,17 +65,28 @@ impl KernelRuntimeState {
         if !available {
             return Err(unavailable());
         }
-        let id = input
-            .request_id
-            .unwrap_or_else(|| format!("dev-agent-{:016x}", rand::random::<u64>()));
+        self.push_app_source(run, &agent, input.directory, input.request_id, None)
+            .await
+    }
+
+    pub(super) async fn push_app_source(
+        &self,
+        run: &crate::provider::RuntimeProviderRun,
+        agent: &crate::agent::AgentInstance,
+        directory: String,
+        request_id: Option<String>,
+        private: Option<PrivateBuild>,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        let id = request_id.unwrap_or_else(|| format!("dev-agent-{:016x}", rand::random::<u64>()));
         let mut response = self
             .app_control()
             .dev_push()
-            .request(
+            .request_build(
                 agent.owner_user_id().into(),
                 agent.session_id().into(),
                 id.clone(),
-                Some(input.directory),
+                Some(directory),
+                private,
             )
             .await;
         let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);

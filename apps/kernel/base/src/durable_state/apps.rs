@@ -14,6 +14,13 @@ use crate::error::DaemonError;
 
 use super::{DurableKernelStateStore, DurableWriterRequest};
 
+pub struct DevAppInstallation {
+    pub owner: String,
+    pub room: String,
+    pub installation: String,
+    pub app_id: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppRegistryError {
     #[error(transparent)]
@@ -196,14 +203,19 @@ impl DurableKernelStateStore {
         Ok(latest.as_deref() != Some("app.binding.owner_revoked"))
     }
 
-    pub fn active_dev_app_installations(
-        &self,
-    ) -> Result<Vec<(String, String, String)>, DaemonError> {
+    pub fn active_dev_app_installations(&self) -> Result<Vec<DevAppInstallation>, DaemonError> {
         let connection = self.lock_connection("durable_state.dev_app_installations")?;
-        let mut statement = connection.prepare("SELECT owner_id,dev_room_id,installation_id FROM app_installations WHERE channel='dev' AND active_json IS NOT NULL ORDER BY installation_id")
+        let mut statement = connection.prepare("SELECT owner_id,dev_room_id,installation_id,app_id FROM app_installations WHERE channel='dev' AND active_json IS NOT NULL ORDER BY installation_id")
             .map_err(|error| DaemonError::InternalInvariant {operation:"apps.dev_bindings", message:error.to_string()})?;
         let rows = statement
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| {
+                Ok(DevAppInstallation {
+                    owner: r.get(0)?,
+                    room: r.get(1)?,
+                    installation: r.get(2)?,
+                    app_id: r.get(3)?,
+                })
+            })
             .map_err(|error| DaemonError::InternalInvariant {
                 operation: "apps.dev_bindings",
                 message: error.to_string(),
