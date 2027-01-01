@@ -1441,6 +1441,19 @@ pub async fn wait_for_wake(
 /// to `PRESS_HANDOFF_PRE_ROLL_BYTES` of trailing PCM so locked double-press captures byte 0 with
 /// zero PipeWire teardown/re-open gap.
 #[allow(clippy::too_many_arguments)]
+fn finish_press_handoff(
+    recorder: Box<dyn AsyncRead + Send + Unpin>,
+    pre_roll: Vec<u8>,
+    target_is_default: bool,
+) -> WakeOutcome {
+    if target_is_default {
+        WakeOutcome::HandedOff { recorder, pre_roll }
+    } else {
+        drop(recorder);
+        WakeOutcome::Stopped
+    }
+}
+
 pub async fn wait_for_wake_with_handoff(
     pinned_source: &mut Option<String>,
     monitor: &dyn WakeSourceMonitor,
@@ -1454,8 +1467,17 @@ pub async fn wait_for_wake_with_handoff(
     tokio::pin!(handoff);
     let mut consecutive_worker_failures: u32 = 0;
     loop {
-        let target = match pinned_source.as_deref() {
-            Some(existing) => existing.to_owned(),
+        let (target, mut target_is_default) = match pinned_source.as_deref() {
+            Some(existing) => {
+                let target = existing.to_owned();
+                let current_default = tokio::select! {
+                    biased;
+                    () = &mut handoff => return WakeOutcome::Stopped,
+                    source = monitor.default_source() => source,
+                };
+                let is_default = current_default.as_deref() == Some(target.as_str());
+                (target, is_default)
+            }
             None => {
                 let source = tokio::select! {
                     biased;
@@ -1465,7 +1487,7 @@ pub async fn wait_for_wake_with_handoff(
                 match source {
                     Some(source) => {
                         *pinned_source = Some(source.clone());
-                        source
+                        (source, true)
                     }
                     None => {
                         on_status(Some(WakePauseReason::NoMicrophone.message().to_owned()));
@@ -1515,10 +1537,7 @@ pub async fn wait_for_wake_with_handoff(
         let worker_res = tokio::select! {
             biased;
             () = &mut handoff => {
-                return WakeOutcome::HandedOff {
-                    recorder,
-                    pre_roll: Vec::new(),
-                };
+                return finish_press_handoff(recorder, Vec::new(), target_is_default);
             }
             res = worker_factory.start() => res,
         };
@@ -1558,10 +1577,7 @@ pub async fn wait_for_wake_with_handoff(
         let Some(ready) = ready else {
             worker.close_stdin();
             drop(worker);
-            return WakeOutcome::HandedOff {
-                recorder,
-                pre_roll: Vec::new(),
-            };
+            return finish_press_handoff(recorder, Vec::new(), target_is_default);
         };
         if !matches!(ready, Ok(Ok(()))) {
             worker.close_stdin();
@@ -1631,10 +1647,11 @@ pub async fn wait_for_wake_with_handoff(
                 Step::Handoff => {
                     worker.close_stdin();
                     drop(worker);
-                    return WakeOutcome::HandedOff {
+                    return finish_press_handoff(
                         recorder,
-                        pre_roll: trailing_press_pre_roll(&press_tail, recorder_bytes_read),
-                    };
+                        trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                        target_is_default,
+                    );
                 }
                 Step::CheckSource => {
                     let still_present = tokio::select! {
@@ -1642,10 +1659,11 @@ pub async fn wait_for_wake_with_handoff(
                         () = &mut handoff => {
                             worker.close_stdin();
                             drop(worker);
-                            return WakeOutcome::HandedOff {
+                            return finish_press_handoff(
                                 recorder,
-                                pre_roll: trailing_press_pre_roll(&press_tail, recorder_bytes_read),
-                            };
+                                trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                                target_is_default,
+                            );
                         }
                         present = monitor.source_present(&target) => present,
                     };
@@ -1653,6 +1671,20 @@ pub async fn wait_for_wake_with_handoff(
                         pinned_lost = true;
                         break;
                     }
+                    let current_default = tokio::select! {
+                        biased;
+                        () = &mut handoff => {
+                            worker.close_stdin();
+                            drop(worker);
+                            return finish_press_handoff(
+                                recorder,
+                                trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                                target_is_default,
+                            );
+                        }
+                        source = monitor.default_source() => source,
+                    };
+                    target_is_default = current_default.as_deref() == Some(target.as_str());
                     None
                 }
                 Step::AudioStalled => {
@@ -1696,10 +1728,11 @@ pub async fn wait_for_wake_with_handoff(
                     let Some(write_outcome) = write_outcome else {
                         worker.close_stdin();
                         drop(worker);
-                        return WakeOutcome::HandedOff {
+                        return finish_press_handoff(
                             recorder,
-                            pre_roll: trailing_press_pre_roll(&press_tail, recorder_bytes_read),
-                        };
+                            trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                            target_is_default,
+                        );
                     };
                     match write_outcome {
                         WorkerWriteOutcome::Written => {
@@ -1785,10 +1818,28 @@ pub async fn wait_for_wake_with_handoff(
                             }
                             outcome = &mut verify => break Some(outcome),
                             _ = source_check.tick() => {
-                                if !monitor.source_present(&target).await {
+                                let still_present = tokio::select! {
+                                    biased;
+                                    () = &mut handoff => {
+                                        handed_off_during_verify = true;
+                                        break None;
+                                    }
+                                    present = monitor.source_present(&target) => present,
+                                };
+                                if !still_present {
                                     mic_lost_during_verify = true;
                                     break None;
                                 }
+                                let current_default = tokio::select! {
+                                    biased;
+                                    () = &mut handoff => {
+                                        handed_off_during_verify = true;
+                                        break None;
+                                    }
+                                    source = monitor.default_source() => source,
+                                };
+                                target_is_default =
+                                    current_default.as_deref() == Some(target.as_str());
                             }
                         }
                     }
@@ -1796,10 +1847,11 @@ pub async fn wait_for_wake_with_handoff(
                 if handed_off_during_verify {
                     worker.close_stdin();
                     drop(worker);
-                    return WakeOutcome::HandedOff {
+                    return finish_press_handoff(
                         recorder,
-                        pre_roll: trailing_press_pre_roll(&press_tail, recorder_bytes_read),
-                    };
+                        trailing_press_pre_roll(&press_tail, recorder_bytes_read),
+                        target_is_default,
+                    );
                 }
                 if mic_lost_during_verify {
                     pinned_lost = true;

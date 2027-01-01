@@ -2050,3 +2050,192 @@ async fn row_3150_rejected_wake_verify_drain_does_not_skew_worker_offset_for_nex
         "post-wake-2 pre_roll must contain strictly post-wake-2 audio (0x77), not stale pre-wake bytes"
     );
 }
+
+#[tokio::test]
+async fn default_microphone_change_after_pin_drops_press_handoff_recorder() {
+    let monitor = Arc::new(ScriptedSourceMonitor::new(
+        "builtin-mic",
+        &["builtin-mic", "usb-headset"],
+    ));
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(64 * 1024);
+    monitor.push_recorder(rec_rx);
+
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let (w_in_tx, mut w_in_rx) = tokio::io::duplex(64 * 1024);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(4 * 1024);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel::<()>();
+    let monitor_task = Arc::clone(&monitor);
+    let factory_task = Arc::clone(&factory);
+    let voice_task: Arc<dyn CallerVoiceCheck> = ScriptedVoice::new([VoiceMatch::Fits]);
+    let timings = fast_timings();
+    let check_interval = timings.source_check_interval;
+
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake_with_handoff(
+            &mut pinned,
+            monitor_task.as_ref(),
+            factory_task.as_ref(),
+            voice_task,
+            timings,
+            || true,
+            |_| {},
+            async move {
+                let _ = handoff_rx.await;
+            },
+        )
+        .await
+    });
+
+    let (seen_bytes_tx, mut seen_bytes_rx) = tokio::sync::watch::channel(0usize);
+    let drain_stdin = tokio::spawn(async move {
+        let mut sink = [0u8; 2048];
+        let mut total = 0usize;
+        while let Ok(n) = w_in_rx.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+            total += n;
+            let _ = seen_bytes_tx.send_replace(total);
+        }
+        total
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let prelude = vec![0x11u8; PRESS_HANDOFF_PRE_ROLL_BYTES];
+    rec_tx.write_all(&prelude).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let _ = seen_bytes_rx.wait_for(|&n| n >= prelude.len()).await;
+    })
+    .await
+    .expect("KWS worker must receive prelude audio on pinned builtin-mic");
+
+    // User switches the default microphone to usb-headset while builtin-mic stays present.
+    monitor.set_sources(Some("usb-headset"), &["builtin-mic", "usb-headset"]);
+    tokio::time::sleep(check_interval * 4).await;
+
+    // Locked double-press fires: the stale builtin-mic recorder must NOT be handed over so
+    // the press opens a fresh recorder targeting the newly selected default microphone.
+    handoff_tx.send(()).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), wake_task)
+        .await
+        .expect("wait_for_wake_with_handoff must yield immediately on handoff")
+        .unwrap();
+    assert!(
+        matches!(outcome, WakeOutcome::Stopped),
+        "expected WakeOutcome::Stopped when default mic changed away from pinned source"
+    );
+    assert!(
+        w_closed.load(Ordering::SeqCst),
+        "KWS worker stdin must be closed when dropping stale handoff"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain_stdin)
+        .await
+        .expect("KWS worker stdin EOF must end drain promptly");
+    assert!(
+        rec_tx.write_all(&[0x44u8; 32]).await.is_err(),
+        "stale pinned recorder must be dropped rather than held open"
+    );
+}
+
+#[tokio::test]
+async fn default_microphone_unchanged_after_source_checks_still_hands_off_without_gap() {
+    let monitor = Arc::new(ScriptedSourceMonitor::new(
+        "builtin-mic",
+        &["builtin-mic", "usb-headset"],
+    ));
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(64 * 1024);
+    monitor.push_recorder(rec_rx);
+
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let (w_in_tx, mut w_in_rx) = tokio::io::duplex(64 * 1024);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(4 * 1024);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel::<()>();
+    let monitor_task = Arc::clone(&monitor);
+    let factory_task = Arc::clone(&factory);
+    let voice_task: Arc<dyn CallerVoiceCheck> = ScriptedVoice::new([VoiceMatch::Fits]);
+    let timings = fast_timings();
+    let check_interval = timings.source_check_interval;
+
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake_with_handoff(
+            &mut pinned,
+            monitor_task.as_ref(),
+            factory_task.as_ref(),
+            voice_task,
+            timings,
+            || true,
+            |_| {},
+            async move {
+                let _ = handoff_rx.await;
+            },
+        )
+        .await
+    });
+
+    let (seen_bytes_tx, mut seen_bytes_rx) = tokio::sync::watch::channel(0usize);
+    let drain_stdin = tokio::spawn(async move {
+        let mut sink = [0u8; 2048];
+        let mut total = 0usize;
+        while let Ok(n) = w_in_rx.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+            total += n;
+            let _ = seen_bytes_tx.send_replace(total);
+        }
+        total
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let recent_tail = vec![0x22u8; PRESS_HANDOFF_PRE_ROLL_BYTES];
+    rec_tx.write_all(&recent_tail).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let _ = seen_bytes_rx.wait_for(|&n| n >= recent_tail.len()).await;
+    })
+    .await
+    .expect("KWS worker must receive prelude audio");
+
+    // Several periodic source checks pass while builtin-mic remains the default.
+    tokio::time::sleep(check_interval * 4).await;
+
+    handoff_tx.send(()).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), wake_task)
+        .await
+        .expect("wait_for_wake_with_handoff must yield immediately on handoff")
+        .unwrap();
+    let WakeOutcome::HandedOff { recorder, pre_roll } = outcome else {
+        panic!("expected WakeOutcome::HandedOff when default microphone is unchanged");
+    };
+    assert!(w_closed.load(Ordering::SeqCst));
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain_stdin).await;
+    assert_eq!(pre_roll, recent_tail);
+
+    let after_press = vec![0x55u8; 640];
+    rec_tx.write_all(&after_press).await.unwrap();
+    drop(rec_tx);
+    let mut combined = PreRollAudio::new(pre_roll, recorder);
+    let mut delivered = Vec::new();
+    combined.read_to_end(&mut delivered).await.unwrap();
+    let mut expected = recent_tail;
+    expected.extend_from_slice(&after_press);
+    assert_eq!(
+        delivered, expected,
+        "gapless handover must preserve pre_roll + post-press bytes when default is unchanged"
+    );
+}
