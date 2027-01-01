@@ -22,6 +22,7 @@ for (const compact of [false, true]) {
           : { agent_id: "Orchard" } })
       },
     })
+    await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1167 }))
     await shell.openRoom()
     const open = async () => {
       await shell.click(menu)
@@ -50,6 +51,7 @@ for (const compact of [false, true]) {
 
 test("a prompt without a leader has no audience choice", async t => {
   const shell = await mount(t)
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1167 }))
   await shell.openRoom()
   await shell.click(menu)
   assert.ok(shell.doc.querySelector(".prompt-plus-menu"))
