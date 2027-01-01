@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url"
 
 import { prepareHost } from "./host.mjs"
 import { requireUnlocked, takeLock } from "./lock.mjs"
-import { recoverUpgrade, upgradeRelease } from "./upgrade.mjs"
+import { finishCutUpdate, ownLeftover, recoverUpgrade, releaseOfCutUpdate, updateLeftovers, upgradeRelease } from "./upgrade.mjs"
 
 const FORMAT = "chariox.machine-install.v1"
 const here = dirname(fileURLToPath(import.meta.url))
@@ -217,6 +217,8 @@ async function preflightMachine(r, home, stage, serviceManager, control) {
 export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, releaseAdapter, serviceDefinition, prepareServiceEnvironment, upgradeServiceUnit, hostPreparation = prepareHost, control = userControl(), serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
   validateRequest(r)
   const verify = releaseAdapter?.verify ?? verifyImage
+  // What a new release must carry is asked of the chosen one only: an installed release may be older than that part.
+  const verifyInstalled = releaseAdapter?.verifyInstalled ?? verify
   const kernelPath = releaseAdapter?.kernelPath ?? "usr/local/bin/chariox-kernel"
   const manifestPath = releaseAdapter?.manifestPath ?? "usr/lib/chariox/release-manifest.json"
   const installing = ["install", "upgrade", "repair"].includes(r.action)
@@ -264,15 +266,19 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
     if (rootMeta) {
       await directory(root, false)
       const expected = ["builder-public-pin", "current", "install.json", "release-public-pin", "releases"]
-      if (await metadata(join(root, "upgrade.json"))) {
-        expected.push("upgrade.json")
-        for (const name of [".current-new", "install.json.new"]) if (await metadata(join(root, name))) expected.push(name)
-      }
+      const upgrading = Boolean(await metadata(join(root, "upgrade.json")))
+      if (upgrading) expected.push("upgrade.json")
+      const leftovers = []
+      for (const name of updateLeftovers) if (await metadata(join(root, name)) && (upgrading || await ownLeftover(root, name))) leftovers.push(name)
+      expected.push(...leftovers)
       if (await metadata(join(root, "removal.json"))) expected.push("removal.json")
       expected.sort()
       if (JSON.stringify((await readdir(root)).sort()) !== JSON.stringify(expected)) fail("unexpected material in install root; retain it and resolve ownership before uninstall")
       marker = JSON.parse(await regular(markerPath))
-      if (marker.format !== FORMAT || marker.installId !== r.installId || marker.service !== service || marker.port !== r.port || (marker.releaseDigest !== r.releaseDigest && r.action !== "upgrade")) fail("existing install identity differs; use explicit upgrade rather than replacing it")
+      const active = upgrading ? null : await releaseOfCutUpdate(root, marker)
+      // These actions take the installed release as it is; their request was made from the note that is out of date.
+      if (active && r.releaseDigest === marker.releaseDigest && !["install", "upgrade"].includes(r.action)) r = { ...r, releaseDigest: active }
+      if (marker.format !== FORMAT || marker.installId !== r.installId || marker.service !== service || marker.port !== r.port || ((active ?? marker.releaseDigest) !== r.releaseDigest && r.action !== "upgrade")) fail("existing install identity differs; use explicit upgrade rather than replacing it")
       if (fields.FragmentPath && fields.FragmentPath !== unitPath) foreignUnit()
       removing = await pendingRemoval(root, marker, serviceManager)
       if (removing && r.action !== "remove") fail("removal in progress; retry remove before reinstalling")
@@ -291,13 +297,16 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
       await directory(join(root, "releases"), false)
       const releases = await readdir(join(root, "releases"))
       if (releases.some(digest => !/^[a-f0-9]{64}$/.test(digest))) fail("unexpected release material")
-      marker = await recoverUpgrade({ root, markerPath, marker, r, service, unitPath, stage, verify, serviceManager })
+      marker = await recoverUpgrade({ root, markerPath, marker, r, service, unitPath, stage, verify: verifyInstalled, serviceManager })
+      const installed = active ?? marker.releaseDigest
       const current = await lstat(join(root, "current"))
-      if (!current.isSymbolicLink() || await readlink(join(root, "current")) !== `releases/${marker.releaseDigest.slice(7)}`) fail("active release pointer was changed")
+      if (!current.isSymbolicLink() || await readlink(join(root, "current")) !== `releases/${installed.slice(7)}`) fail("active release pointer was changed")
       await directory(join(root, "releases"), false)
-      await directory(join(root, "releases", marker.releaseDigest.slice(7)), false)
+      await directory(join(root, "releases", installed.slice(7)), false)
       if (r.action !== "stop") {
-        await verify(join(root, "releases", marker.releaseDigest.slice(7)), marker.releaseDigest, root, stage)
+        await verifyInstalled(join(root, "releases", installed.slice(7)), installed, root, stage)
+        if (active && !removing) marker = await finishCutUpdate({ root, markerPath, marker, digest: active, manifestPath })
+        for (const name of leftovers) await rm(join(root, name), { force: true })
       }
       if (!await metadata(unitPath) && r.action === "repair") {
         const unit = marker.unitContent ?? renderUnit()
@@ -313,7 +322,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
       if (!marker) fail("no owned install found")
       if (!removing) await serviceManager(["disable", "--now", service])
       if (r.action === "remove") {
-        for (const digest of await readdir(join(root, "releases"))) await verify(join(root, "releases", digest), `sha256:${digest}`, root, stage)
+        for (const digest of await readdir(join(root, "releases"))) await verifyInstalled(join(root, "releases", digest), `sha256:${digest}`, root, stage)
         if (!removing) {
           const state = await serviceState(serviceManager, service)
           if (state.active || state.enabled) fail("removal requires an owned stopped, disabled service")
@@ -363,7 +372,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
     // Keep staging and the exclusive install lock through activation or rollback.
     if (marker) {
       const nextUnit = await upgradeServiceUnit?.(marker)
-      return await upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env: kernelEnvironment(home, stateRelative, r), service, unitPath, nextUnit })
+      return await upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify: verifyInstalled, serviceManager, kernelCommand, kernelPath, env: kernelEnvironment(home, stateRelative, r), service, unitPath, nextUnit })
     }
     const unit = renderUnit(await prepareServiceEnvironment?.())
     const state = await tree(home, stateRelative)

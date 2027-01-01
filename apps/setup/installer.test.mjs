@@ -979,3 +979,107 @@ test("row 2316: --upgrade on an unsigned-in machine says it must be signed in fi
   assert.equal(await readFile(join(h.root, "install.json"), "utf8"), beforeMarker, "install marker unchanged")
   assert.equal(await readlink(join(h.root, "current")), beforeCurrent, "active release unchanged")
 })
+
+const workflowServer = "share/chariox/agent-trigger-gateway/workflow-publication-main.mjs"
+/** An install whose release is older than the workflow trigger server, beside the release that the feed offers now. */
+async function olderInstall(t, { foreignKey = false, platform } = {}) {
+  const h = await harness(t); await installLocal(h.options)
+  const dir = join(h.dir, "older"); await mkdir(dir)
+  const older = await setupFixture(dir, { version: "0.2.0", ...(platform ? { platform } : {}), ...(foreignKey ? {} : { keys: h.f.keys }), without: [workflowServer] })
+  const note = async digest => writeFile(join(h.root, "install.json"), JSON.stringify({ ...JSON.parse(await readFile(join(h.root, "install.json"))), releaseDigest: digest }), { mode: 0o600 })
+  const link = async (digest, name = "current") => { await rm(join(h.root, name), { force: true }); await symlink(`releases/${digest.slice(7)}`, join(h.root, name)) }
+  await cp(older.bundle, join(h.root, "releases", older.digest.slice(7)), { recursive: true })
+  await rm(join(h.root, "releases", h.f.digest.slice(7)), { recursive: true })
+  await link(older.digest); await note(older.digest)
+  /** The kernel's own update puts the new release beside the old one, then moves the link, then the note. */
+  const place = () => cp(h.f.bundle, join(h.root, "releases", h.f.digest.slice(7)), { recursive: true })
+  const state = async () => ({ link: await readlink(join(h.root, "current")), note: JSON.parse(await readFile(join(h.root, "install.json"))).releaseDigest, names: (await readdir(h.root)).sort() })
+  const settled = digest => ({ link: `releases/${digest.slice(7)}`, note: digest, names: ["builder-public-pin", "current", "install.json", "release-public-pin", "releases"] })
+  const upgrade = { ...h.options, action: "upgrade", kernelCommand: async () => ({ connected: true }) }
+  return { ...h, older, note, link, place, state, settled, upgrade }
+}
+test("row 3394: an installed release without a newer part can be upgraded, goes back when the new one fails, and can be removed", async t => {
+  const h = await olderInstall(t)
+  assert.equal((await installLocal({ ...h.options, action: "repair" })).releaseDigest, h.older.digest)
+  let calls = 0
+  await assert.rejects(installLocal({ ...h.upgrade, kernelCommand: async () => { if (++calls === 1) return { connected: true }; throw new Error("not ready") } }), /not ready/)
+  assert.deepEqual(await h.state(), h.settled(h.older.digest), "back on the old release")
+  const previous = JSON.parse(await readFile(join(h.root, "install.json")))
+  await h.link(h.f.digest)
+  await writeFile(join(h.root, "upgrade.json"), JSON.stringify({ previous, target: h.f.digest }), { mode: 0o600 })
+  assert.equal((await installLocal({ ...h.options, action: "repair" })).releaseDigest, h.older.digest)
+  assert.deepEqual(await h.state(), h.settled(h.older.digest), "an upgrade cut in the middle goes back too")
+  assert.equal((await installLocal(h.upgrade)).status, "upgraded")
+  assert.deepEqual(await h.state(), h.settled(h.f.digest))
+  assert.equal((await readdir(join(h.root, "releases"))).length, 2, "the old release stays on disk and is checked at the removal")
+  assert.equal((await installLocal({ ...h.options, action: "remove" })).status, "removed")
+  await assert.rejects(lstat(h.root), { code: "ENOENT" })
+})
+test("row 3394: an install that the kernel itself moved to the new release can be removed", async t => {
+  const h = await olderInstall(t); await h.place(); await h.link(h.f.digest); await h.note(h.f.digest)
+  assert.equal((await installLocal({ ...h.options, action: "remove" })).status, "removed")
+  await assert.rejects(lstat(h.root), { code: "ENOENT" })
+})
+test("row 3394: the chosen release must still carry every part, and nothing changes when it does not", async t => {
+  const h = await olderInstall(t), before = await h.state()
+  const dir = join(h.dir, "incomplete"); await mkdir(dir)
+  const incomplete = await setupFixture(dir, { version: "0.5.0", keys: h.f.keys, without: [workflowServer] }); await h.serve(incomplete)
+  await assert.rejects(installLocal({ ...h.upgrade, version: incomplete.version }), /does not carry the workflow trigger server/)
+  assert.deepEqual(await h.state(), before)
+  await assert.rejects(installLocal({ ...h.options, version: incomplete.version, installId: "second", port: await availablePortPair() }), /does not carry the workflow trigger server/)
+})
+test("row 3394: an installed release still has to match its signature, its files and this platform", async t => {
+  const changed = await olderInstall(t), file = join(changed.root, "releases", changed.older.digest.slice(7), "bin/chariox")
+  await writeFile(file, "#!/bin/sh\nexit 1\n")
+  const foreign = await olderInstall(t, { foreignKey: true }), otherPlatform = await olderInstall(t, { platform: "linux-arm64" })
+  for (const [h, reason] of [[changed, /does not match the manifest/], [foreign, /signature/], [otherPlatform, /identity\/platform/]]) {
+    const before = await h.state()
+    for (const options of [h.upgrade, { ...h.options, action: "repair" }, { ...h.options, action: "remove" }]) await assert.rejects(installLocal(options), reason, options.action)
+    assert.deepEqual(await h.state(), before)
+  }
+})
+test("row 3394: a kernel update cut between the link and the note is finished by the next Setup", async t => {
+  for (const [name, action] of [["the same Setup again", "install"], ["repair", "repair"], ["upgrade", "upgrade"], ["remove", "remove"]]) await t.test(name, async t => {
+    const h = await olderInstall(t); await h.place(); await h.link(h.f.digest)
+    await writeFile(join(h.root, "install.json.new"), "{", { mode: 0o600 })
+    const result = await installLocal({ ...(action === "upgrade" ? h.upgrade : h.options), action })
+    if (action === "remove") return assert.rejects(lstat(h.root), { code: "ENOENT" })
+    assert.deepEqual([result.status, result.releaseDigest], ["installed", h.f.digest])
+    assert.deepEqual(await h.state(), h.settled(h.f.digest))
+    const note = JSON.parse(await readFile(join(h.root, "install.json")))
+    assert.equal(note.sourceCommit, JSON.parse(h.f.manifest).sourceCommit)
+    assert.equal(note.port, h.options.port)
+  })
+  await t.test("the way back was cut", async t => {
+    const h = await olderInstall(t); await h.place(); await h.note(h.f.digest)
+    assert.equal((await installLocal({ ...h.options, action: "repair" })).releaseDigest, h.older.digest)
+    assert.deepEqual(await h.state(), h.settled(h.older.digest), "the release that the link names is the one that runs")
+  })
+  await t.test("before the link moved", async t => {
+    const h = await olderInstall(t); await h.place(); await h.link(h.f.digest, ".current-new")
+    assert.equal((await installLocal({ ...h.options, action: "repair" })).releaseDigest, h.older.digest)
+    assert.deepEqual(await h.state(), h.settled(h.older.digest))
+  })
+})
+test("row 3394: a link or a leftover that no update makes is refused and stays", async t => {
+  const refused = async (h, reason) => {
+    const before = await h.state()
+    for (const options of [h.options, h.upgrade, { ...h.options, action: "repair" }, { ...h.options, action: "remove" }]) await assert.rejects(installLocal(options), reason, options.action)
+    assert.deepEqual(await h.state(), before)
+  }
+  const elsewhere = await olderInstall(t); await rm(join(elsewhere.root, "current")); await symlink(elsewhere.older.bundle, join(elsewhere.root, "current"))
+  await refused(elsewhere, /active release pointer was changed|existing install identity differs/)
+  const absent = await olderInstall(t); await absent.link(absent.f.digest)
+  await refused(absent, /active release pointer was changed|existing install identity differs/)
+  const unsigned = await olderInstall(t); await unsigned.place(); await unsigned.link(unsigned.f.digest)
+  await writeFile(join(unsigned.root, "releases", unsigned.f.digest.slice(7), "bin/chariox"), "changed")
+  await refused(unsigned, /does not match the manifest/)
+  const file = await olderInstall(t); await writeFile(join(file.root, ".current-new"), "a person's file")
+  await refused(file, /unexpected material|existing install identity differs/)
+  const earlier = await olderInstall(t), other = { ...earlier.options, version: "0.9.0" }
+  const dir = join(earlier.dir, "other"); await mkdir(dir); await earlier.serve(await setupFixture(dir, { version: "0.9.0", keys: earlier.f.keys }))
+  await earlier.place(); await earlier.link(earlier.f.digest)
+  const before = await earlier.state()
+  await assert.rejects(installLocal(other), /use explicit upgrade/, "another release still needs --upgrade")
+  assert.deepEqual(await earlier.state(), before)
+})
