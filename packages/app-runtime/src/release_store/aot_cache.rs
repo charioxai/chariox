@@ -38,6 +38,13 @@ pub enum AotError {
     Compile(String),
     #[error("app_wasm_runtime: the native App worker beside the kernel is missing, not owned by root or the kernel's user, or writable by the kernel's user; reinstall Chariox")]
     Runtime,
+    /// The worker is installed where it belongs but does not run. No App is involved yet.
+    #[error("app_wasm_runtime: the native App worker beside the kernel does not run: {0}; reinstall Chariox")]
+    BrokenRuntime(String),
+    /// The machine gave the worker no time or memory to answer. That says nothing about the
+    /// worker, so nobody is told to reinstall anything; the next try may succeed.
+    #[error("app_aot_busy: the native App worker beside the kernel gave no answer: {0}; retry")]
+    Interrupted(String),
 }
 impl From<FsError> for AotError {
     fn from(error: FsError) -> Self {

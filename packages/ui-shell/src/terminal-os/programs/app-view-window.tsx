@@ -112,6 +112,8 @@ function focusAppContent(surface: HTMLElement) {
   }
 }
 
+interface FailureCard { readonly kind: AppViewFailure["kind"]; readonly line: string }
+
 interface MountSlotBridge {
   readonly bridge: AppChromeBridge
   readonly viewId?: string
@@ -297,6 +299,10 @@ export const AppViewWindow = memo(function AppViewWindow({
   const bootCallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const wasReadyRef = useRef(false)
   const [failure, setFailure] = useState<AppViewFailure | null>(null)
+  /** What the failure card said before the App opened again, by a press or by itself; it stays until the App shows or fails again. */
+  const [reopening, setReopening] = useState<FailureCard | null>(null)
+  const shownCard = useRef<FailureCard | null>(null)
+  const failureLine = useRef<(failure: AppViewFailure) => string>(() => "")
   const [viewGeneration, setViewGeneration] = useState<string | null>(null)
   const [containmentGuidance, setContainmentGuidance] = useState<string>("")
   const [footer, setFooter] = useState<AppFooterState>(emptyAppFooter)
@@ -339,7 +345,8 @@ export const AppViewWindow = memo(function AppViewWindow({
 
   const fileHandoff = useAppFileHandoff({ navigator, kernelId, installationId, roomId: effectiveRoomId, viewGeneration })
 
-  const showLoading = phase === "opening" || (phase === "ready" && !contentReady)
+  const showReopening = reopening !== null && (phase === "opening" || (phase === "ready" && !contentReady))
+  const showLoading = !showReopening && (phase === "opening" || (phase === "ready" && !contentReady))
 
   useEffect(() => {
     if (!showLoading) {
@@ -370,6 +377,18 @@ export const AppViewWindow = memo(function AppViewWindow({
     const updateContentReady = (ready: boolean) => {
       contentReadyRef.current = ready
       setContentReady(ready)
+      if (ready) setReopening(null)
+    }
+    const fail = (next: AppViewFailure) => {
+      clearContentTimers()
+      bootCallInFlightRef.current = null
+      updateContentReady(false)
+      setLoadProgress(null)
+      setReopening(null)
+      // The page may open the App again before this card is drawn; the reason has to be known by then.
+      shownCard.current = { kind: next.kind, line: failureLine.current(next) }
+      setFailure(next)
+      setPhase("failed")
     }
     const revealContent = (token: number) => {
       if (!mountedRef.current || activeMountTokenRef.current !== token || startFailedToken === token) return
@@ -399,6 +418,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     updateContentReady(false)
     setLoadProgress(null)
     setFailure(null)
+    setReopening(null)
     setFooter(emptyAppFooter)
     setRecovery(null)
     setHandoffPhase("idle")
@@ -517,11 +537,7 @@ export const AppViewWindow = memo(function AppViewWindow({
                 const detail = readAppStartFailure(error)
                 if (!detail) return
                 startFailedToken = token
-                clearContentTimers()
-                bootCallInFlightRef.current = null
-                updateContentReady(false)
-                setLoadProgress(null)
-                setFailure(
+                fail(
                   detail.action === "update-app"
                     ? { kind: "app-needs-update" }
                     : {
@@ -530,7 +546,6 @@ export const AppViewWindow = memo(function AppViewWindow({
                         action: detail.action,
                       },
                 )
-                setPhase("failed")
               },
             )
           }
@@ -596,6 +611,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         bootCallInFlightRef.current = null
         setFailure(null)
         updateContentReady(false)
+        setReopening(shownCard.current)
         setLoadProgress(null)
         setPhase("opening")
       },
@@ -603,7 +619,10 @@ export const AppViewWindow = memo(function AppViewWindow({
         if (!mountedRef.current) return
         setLoadProgress(progress)
       },
+      startFailed: () => startFailedToken === activeMountTokenRef.current,
       onReady: () => {
+        // The App's first call already said why it cannot start; its empty page being mounted changes nothing.
+        if (startFailedToken === activeMountTokenRef.current) return
         wasReadyRef.current = true
         setFailure(null)
         setPhase("ready")
@@ -634,20 +653,14 @@ export const AppViewWindow = memo(function AppViewWindow({
         const containment = checkAppViewContainment(viewWindow, tier)
         return containment.allowed ? null : containment.guidance
       },
-      onFailed: reason => {
-        clearContentTimers()
-        bootCallInFlightRef.current = null
-        updateContentReady(false)
-        setLoadProgress(null)
-        setFailure(reason ?? { kind: "failed" })
-        setPhase("failed")
-      },
+      onFailed: reason => fail(reason ?? { kind: "failed" }),
       onRefused: guidance => {
         clearContentTimers()
         bootCallInFlightRef.current = null
         updateContentReady(false)
         setLoadProgress(null)
         setFailure(null)
+        setReopening(null)
         setContainmentGuidance(guidance)
         setPhase("blocked")
       },
@@ -682,8 +695,11 @@ export const AppViewWindow = memo(function AppViewWindow({
         activeSlotRef.current = nextSlot
         setActiveSlot(nextSlot)
         clearContentTimers()
+        // From here on a late answer to the replaced page says nothing about the page on screen.
+        activeMountTokenRef.current += 1
+        bootCallInFlightRef.current = null
         contentReadySignaledRef.current = true
-        setContentReady(true)
+        updateContentReady(true)
         setLoadProgress(null)
         const promoted = stagedBridgeRef.current
         if (promoted) {
@@ -1111,7 +1127,9 @@ export const AppViewWindow = memo(function AppViewWindow({
   const isStartFailed = phase === "failed" && failure?.kind === "start-failed"
   const startAppWorker = useAction("app-view.start-worker", async () => {
     await startStoppedAppWorker(navigator, kernelId, installationId)
-    sessionRef.current?.retry()
+    // It runs now, so "The App is stopped." must not stay while the window opens it.
+    shownCard.current = null
+    openAgain()
   })
   const appContractUpdate = useAppContractUpdate({
     active: isAppUpdateNeeded,
@@ -1121,17 +1139,26 @@ export const AppViewWindow = memo(function AppViewWindow({
     installationId,
     appId,
     title,
-    onUpdated: () => sessionRef.current?.retry(),
+    onUpdated: () => {
+      shownCard.current = null
+      sessionRef.current?.retry({ replace: true })
+    },
   })
-  const failureMessage = isUpdateNeeded
+  failureLine.current = next => next.kind === "needs-update"
     ? formatAppViewUpdateNeededMessage(machineLabel, title)
-    : isAppUpdateNeeded
-      ? (appContractUpdate.state.kind === "idle"
-        ? formatAppUpdateRequiredMessage(title)
-        : appContractUpdate.state.message)
-      : isStartFailed
-        ? failure.message
+    : next.kind === "app-needs-update"
+      ? formatAppUpdateRequiredMessage(title)
+      : next.kind === "start-failed"
+        ? next.message
         : `Could not open ${title}. Open it again.`
+  const failureMessage = isAppUpdateNeeded && appContractUpdate.state.kind !== "idle"
+    ? appContractUpdate.state.message
+    : failureLine.current(failure ?? { kind: "failed" })
+  useLayoutEffect(() => {
+    shownCard.current = phase === "failed" ? { kind: failure?.kind ?? "failed", line: failureMessage } : showReopening ? reopening : null
+  })
+  const openAgain = () => sessionRef.current?.retry({ replace: true })
+  const retryView = () => phase === "failed" ? openAgain() : sessionRef.current?.retry()
   const appIconNode = appIcon
     ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><AppIconArtwork src={appIcon} /></span>
     : <span className="app-view-placeholder-icon" data-app-view-icon="fallback"><InstalledAppIcon icon={null} /></span>
@@ -1166,7 +1193,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         void submitFileGesture(dropped, "drop")
       }}
     >
-      <AppConnectCard navigator={navigator} kernelId={kernelId} installationId={installationId} name={title} onConnected={() => sessionRef.current?.retry()} />
+      <AppConnectCard navigator={navigator} kernelId={kernelId} installationId={installationId} name={title} onConnected={retryView} />
       {fileHandoff.error || hasFailedOpenWith ? (
         <div className="app-view-recovery" role="alert" data-app-file-handoff-error>
           <span className="app-view-recovery-text">{fileHandoff.error ?? "Could not open the selected file."}</span>
@@ -1266,6 +1293,19 @@ export const AppViewWindow = memo(function AppViewWindow({
               </div>
             )
           })() : null}
+          {showReopening ? (
+            <PlaceholderView
+              icon="extensions"
+              iconNode={appIconNode}
+              title={title}
+              line={reopening.line}
+              data-app-view-failed
+              data-app-view-failure-kind={reopening.kind}
+              data-app-view-reopening
+            >
+              <button type="button" className="button-inverted" data-action="retry-app-view" disabled>Opening…</button>
+            </PlaceholderView>
+          ) : null}
           {phase === "failed" ? (
             <PlaceholderView
               icon="extensions"
@@ -1308,7 +1348,7 @@ export const AppViewWindow = memo(function AppViewWindow({
                     type="button"
                     className="button-inverted"
                     data-action="retry-app-view"
-                    onClick={() => sessionRef.current?.retry()}
+                    onClick={openAgain}
                   >
                     Retry
                   </button>
@@ -1357,7 +1397,7 @@ export const AppViewWindow = memo(function AppViewWindow({
                         type="button"
                         className="button-secondary"
                         data-action="retry-app-view"
-                        onClick={() => sessionRef.current?.retry()}
+                        onClick={openAgain}
                       >
                         Open again
                       </button>
@@ -1367,7 +1407,7 @@ export const AppViewWindow = memo(function AppViewWindow({
                       type="button"
                       className="button-inverted"
                       data-action="retry-app-view"
-                      onClick={() => sessionRef.current?.retry()}
+                      onClick={openAgain}
                     >
                       Open again
                     </button>
@@ -1378,7 +1418,7 @@ export const AppViewWindow = memo(function AppViewWindow({
                   type="button"
                   className="button-inverted"
                   data-action="retry-app-view"
-                  onClick={() => sessionRef.current?.retry()}
+                  onClick={openAgain}
                 >
                   Open again
                 </button>
@@ -1402,7 +1442,7 @@ export const AppViewWindow = memo(function AppViewWindow({
               onOpenCommittedInstallation(committedInstallationId, targetRoomId ?? roomId ?? null)
               return
             }
-            sessionRef.current?.retry()
+            retryView()
           }}
           onPackRemoteFolder={effectivePackRemoteFolder}
           onReadSignedPackage={effectiveReadSignedPackage}

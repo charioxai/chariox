@@ -57,8 +57,12 @@ export type AppViewMountTarget = "active" | "staged"
 export interface AppViewSession {
   /** Ends the view and releases the link once the kernel has closed what the open allocated. */
   close(): Promise<void>
-  /** Retries opening/restoring the App view from any retained recovery checkpoint. */
-  retry(): void
+  /**
+   * Retries opening/restoring the App view from any retained recovery checkpoint. `replace` closes the
+   * mounted view first: one whose start failed holds nothing worth keeping beside the next. When the page
+   * opened the App by itself after the press, that opening is the answer: a working view is never torn down.
+   */
+  retry(options?: { readonly replace?: boolean }): void
   /** Explicitly discards any retained recovery draft and opens a fresh view. */
   discardDraft(): void
   /** Queues a user input captured while the edit fence is held during an update. */
@@ -111,6 +115,8 @@ export interface AppViewSessionCallbacks {
   readonly onOpening?: () => void
   readonly onProgress?: (progress: AppViewLoadProgress) => void
   readonly onReady: () => void
+  /** Whether the mounted view ended at a start failure and shows nothing of the App: an update then opens it anew, seen and judged like any opening. */
+  readonly startFailed?: () => boolean
   readonly onFailed: (failure?: AppViewFailure) => void
   /** This client cannot open the App; the reason says where it opens instead. */
   readonly onRefused?: (reason: string) => void
@@ -150,6 +156,7 @@ export function startAppViewSession({
   onOpening,
   onProgress,
   onReady,
+  startFailed = () => false,
   onFailed,
   onRefused,
   onHandoffPhase,
@@ -173,6 +180,8 @@ export function startAppViewSession({
   let activeReplaySeq: number | null = null
   let recoveryActive = false
   let restoreTarget: AppViewMountTarget = "active"
+  /** Counts the openings, so a press knows whether the page opened the App by itself meanwhile. */
+  let openings = 0
 
   // One step at a time: a reconnect or update event that arrives while the view opens is judged once the view is there.
   let steps: Promise<void> = Promise.resolve()
@@ -298,6 +307,7 @@ export function startAppViewSession({
   }
 
   const open = async (staged = false) => {
+    openings += 1
     let refusal: string | null = null
     try {
       const opened = await openNativeAppView(link, kernelId, installationId, tier => {
@@ -367,7 +377,7 @@ export function startAppViewSession({
   const replace = async (preferStaged = false) => {
     clearPrepareTimer()
     clearRestoreTimer()
-    if (preferStaged && mounted !== null) {
+    if (preferStaged && mounted !== null && !startFailed()) {
       setHandoff("staging", true)
       discardStagedMount()
       await open(true)
@@ -603,12 +613,16 @@ export function startAppViewSession({
     : () => {}
 
   return {
-    retry: () => {
+    retry: (options = {}) => {
       if (closed) return
       recoveryActive = false
       onRecovery?.(null)
       onOpening?.()
-      step(async () => { if (!closed) await replace(mounted !== null) })
+      const pressedAt = openings
+      step(async () => {
+        if (closed || (options.replace && openings !== pressedAt)) return
+        await replace(mounted !== null && options.replace !== true)
+      })
     },
     discardDraft: () => {
       if (closed) return

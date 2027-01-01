@@ -43,7 +43,7 @@ struct CachedActiveReleaseMetadata {
 #[derive(Clone)]
 enum CachedActiveReleaseEntry {
     Verified(Arc<CachedActiveReleaseMetadata>),
-    IncompatibleContract,
+    Refused(ActiveReleaseError),
 }
 
 // The startup update scan and the first feed subscription can ask for the
@@ -123,16 +123,39 @@ pub enum ActiveReleaseError {
     NotActive,
     Untrusted,
     Unavailable,
+    /// The App is older than this Chariox: the App needs an update.
     IncompatibleContract,
+    /// The App is newer than this Chariox: Chariox on this machine needs an update.
+    NeedsNewerChariox,
     Invalid,
     Storage,
 }
 
-fn map_verify_error(error: chariox_app_package::PackageError) -> ActiveReleaseError {
+impl ActiveReleaseError {
+    /// The App and this Chariox do not fit together until one of them is updated.
+    /// The answer stays the same for the life of this kernel and this release.
+    fn is_version_refusal(self) -> bool {
+        matches!(self, Self::IncompatibleContract | Self::NeedsNewerChariox)
+    }
+}
+
+/// Tells an App that is too old from one that is too new; each needs the other side's update.
+fn map_verify_error(bytes: &[u8], error: &chariox_app_package::PackageError) -> ActiveReleaseError {
+    use chariox_app_package::ErrorCode;
     match error.code {
-        chariox_app_package::ErrorCode::IncompatibleContract => {
-            ActiveReleaseError::IncompatibleContract
+        ErrorCode::IncompatibleContract => {
+            let order = chariox_app_package::inspect_manifest(
+                bytes,
+                &chariox_app_package::Limits::default(),
+            )
+            .map(|manifest| manifest.contract_order());
+            match order {
+                Ok(std::cmp::Ordering::Greater) => ActiveReleaseError::NeedsNewerChariox,
+                _ => ActiveReleaseError::IncompatibleContract,
+            }
         }
+        // The package asks for a protocol or a feature this kernel does not have yet.
+        ErrorCode::IncompatibleProtocol => ActiveReleaseError::NeedsNewerChariox,
         _ => ActiveReleaseError::Invalid,
     }
 }
@@ -216,7 +239,7 @@ impl ActiveRelease {
                     "reason": error.message,
                 }),
             );
-            map_verify_error(error)
+            map_verify_error(&self.bytes, &error)
         })?;
         if verified.package_digest() != self.binding.package_digest() {
             crate::logging::warn_with_fields(
@@ -242,7 +265,9 @@ impl From<ActiveReleaseError> for crate::local::AppRequestErrorCode {
         match error {
             ActiveReleaseError::NotActive => Self::NotFound,
             ActiveReleaseError::IncompatibleContract => Self::AppUpdateRequired,
-            ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => Self::Conflict,
+            ActiveReleaseError::Untrusted
+            | ActiveReleaseError::NeedsNewerChariox
+            | ActiveReleaseError::Invalid => Self::Conflict,
             ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
                 Self::StorageUnavailable
             }
@@ -319,9 +344,7 @@ impl DurableKernelStateStore {
         if let Some(cached) = entry.clone() {
             return match cached {
                 CachedActiveReleaseEntry::Verified(metadata) => Ok((generation, metadata)),
-                CachedActiveReleaseEntry::IncompatibleContract => {
-                    Err(ActiveReleaseError::IncompatibleContract)
-                }
+                CachedActiveReleaseEntry::Refused(error) => Err(error),
             };
         }
         let release = ActiveRelease::load(self.path(), binding, trust)?;
@@ -331,11 +354,12 @@ impl DurableKernelStateStore {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let verified = match release.verify() {
             Ok(verified) => verified,
-            Err(ActiveReleaseError::IncompatibleContract) => {
-                *entry = Some(CachedActiveReleaseEntry::IncompatibleContract);
-                return Err(ActiveReleaseError::IncompatibleContract);
+            Err(err) => {
+                if err.is_version_refusal() {
+                    *entry = Some(CachedActiveReleaseEntry::Refused(err));
+                }
+                return Err(err);
             }
-            Err(err) => return Err(err),
         };
         let capabilities = verified.manifest().capabilities.clone();
         let capabilities_json =
@@ -376,10 +400,20 @@ impl DurableKernelStateStore {
     /// True when the installation's active release uses an older App contract
     /// than this kernel runs and needs an update before it can start.
     pub fn active_app_needs_update(&self, owner: &str, installation: &str) -> bool {
-        matches!(
-            self.cached_active_app_metadata(owner, installation),
-            Err(ActiveReleaseError::IncompatibleContract)
-        )
+        self.active_app_version_refusal(owner, installation)
+            == Some(ActiveReleaseError::IncompatibleContract)
+    }
+
+    /// Why this Chariox and the installation's active release do not fit together, or
+    /// `None`: `IncompatibleContract` waits for the App, `NeedsNewerChariox` for Chariox.
+    pub fn active_app_version_refusal(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Option<ActiveReleaseError> {
+        self.cached_active_app_metadata(owner, installation)
+            .err()
+            .filter(|error| error.is_version_refusal())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -494,7 +528,7 @@ impl DurableKernelStateStore {
                 vec![trust.publisher().clone()],
             ),
         )
-        .map_err(map_verify_error)?;
+        .map_err(|error| map_verify_error(&bytes, &error))?;
         if verified.package_digest() != package_digest {
             return Err(ActiveReleaseError::Invalid);
         }

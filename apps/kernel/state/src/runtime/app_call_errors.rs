@@ -32,6 +32,12 @@ const NEEDS_UPDATE: (&str, &str) = (
     "This App needs an update for this version of Chariox. Update it from the Store, then try again.",
 );
 
+/// The App's installed release is newer than this kernel.
+const NEEDS_NEWER_CHARIOX: (&str, &str) = (
+    "APP_START_UPDATE_MACHINE",
+    "Chariox on this machine needs an update to run this App. Update Chariox on this machine, then try again.",
+);
+
 pub fn tool_call_error(error: &AppToolsError) -> (String, String) {
     match error {
         AppToolsError::Catalog(CatalogError::Worker(remote)) => {
@@ -60,6 +66,23 @@ pub fn updating() -> (String, String) {
 /// The App's installed release uses an older App contract and must be updated.
 pub fn needs_update() -> (String, String) {
     owned(NEEDS_UPDATE)
+}
+
+/// The App's installed release needs a newer Chariox on this machine.
+pub fn needs_newer_chariox() -> (String, String) {
+    owned(NEEDS_NEWER_CHARIOX)
+}
+
+/// What the caller of an App reads when the App and this Chariox do not fit together.
+pub fn version_refusal(
+    error: crate::durable_state::app_active_release::ActiveReleaseError,
+) -> Option<(String, String)> {
+    use crate::durable_state::app_active_release::ActiveReleaseError;
+    match error {
+        ActiveReleaseError::IncompatibleContract => Some(needs_update()),
+        ActiveReleaseError::NeedsNewerChariox => Some(needs_newer_chariox()),
+        _ => None,
+    }
 }
 
 /// The input breaks the tool's declared input schema; the App never ran.

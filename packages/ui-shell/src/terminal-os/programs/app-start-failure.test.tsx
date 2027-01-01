@@ -274,8 +274,16 @@ test("row 2978: readAppStartFailure maps only the kernel's five codes and leaves
 async function mountHostedView(
   t: TestContext,
   onCall: (method: string, input: unknown) => Promise<unknown>,
+  { onOpen = () => undefined, listViews = async () => ({}), mounted = true }: {
+    readonly onOpen?: (attempt: number) => unknown
+    readonly listViews?: () => Promise<unknown>
+    /** false: the host connects and does not say yet that it mounted the App. */
+    readonly mounted?: boolean
+  } = {},
 ) {
   let openAttempts = 0
+  const statusListeners = new Set<(status: unknown) => void>()
+  const eventListeners = new Set<(record: unknown) => void>()
   let hostPort: MessagePort | null = null
   const packModule = "@chariox/app-view-host/pack.mjs"
   const { packView } = await import(packModule) as {
@@ -327,6 +335,7 @@ async function mountHostedView(
       const req = request as Record<string, unknown>
       if ("OpenUserAppView" in req) {
         openAttempts += 1
+        await onOpen(openAttempts)
         return {
           UserAppViewOpened: {
             view: {
@@ -356,13 +365,14 @@ async function mountHostedView(
         const result = await onCall(call.method, call.input)
         return { UserAppViewCallResult: { result } } as T
       }
+      if ("ListUserAppViews" in req) return await listViews() as T
       if ("CloseUserAppView" in req) return { UserAppViewClosed: { view_id: viewId } } as T
       if ("SubscribeUserAppViews" in req) return { AppRequestFailed: { code: "unsupported" } } as T
       return {} as T
     },
     status: () => ({ state: "ready", protocol: 1103 }),
-    onStatus: () => () => {},
-    onEvent: () => () => {},
+    onStatus: (listener: (status: unknown) => void) => { statusListeners.add(listener); return () => { statusListeners.delete(listener) } },
+    onEvent: (listener: (record: unknown) => void) => { eventListeners.add(listener); return () => { eventListeners.delete(listener) } },
     close: async () => {},
   } as unknown as KernelLink
   const navigator = {
@@ -375,8 +385,10 @@ async function mountHostedView(
   } as unknown as Navigator
 
   const root = createRoot(container)
+  // An open port keeps the test process alive, also the one of a page that was replaced.
+  const ports = new Set<MessagePort>()
   t.after(async () => {
-    hostPort?.close()
+    for (const open of ports) open.close()
     await act(async () => { root.unmount() })
     dom.window.close()
     Object.assign(globalThis, prev)
@@ -394,33 +406,47 @@ async function mountHostedView(
     )
   })
   await settle(40)
-  const iframe = container.querySelector<HTMLIFrameElement>("iframe[title='App host']")
-  assert.ok(iframe, "mounts App host iframe")
-  const pageFrame = dom.window.document.createElement("iframe")
-  pageFrame.title = "App"
-  const fakeContentDoc = {
-    querySelector: (sel: string) => (sel === 'iframe[title="App"]' ? pageFrame : null),
+  let port = null as unknown as MessagePort
+  const connected = new WeakSet<HTMLIFrameElement>()
+  const hosts = () => Array.from(container.querySelectorAll<HTMLIFrameElement>("iframe[title='App host']"))
+  /** Answers the App host frame that no one answered yet; every opening mounts its own. */
+  const connectHost = async ({ mounted = true, keep = false }: { readonly mounted?: boolean; readonly keep?: boolean } = {}) => {
+    if (!keep) hostPort?.close()
+    hostPort = null
+    const iframe = hosts().find(frame => !connected.has(frame))
+    assert.ok(iframe, "mounts App host iframe")
+    connected.add(iframe)
+    const pageFrame = dom.window.document.createElement("iframe")
+    pageFrame.title = "App"
+    const fakeContentDoc = {
+      querySelector: (sel: string) => (sel === 'iframe[title="App"]' ? pageFrame : null),
+    }
+    const fakeContentWindow = {
+      postMessage(_msg: unknown, _origin: string, transfer?: Transferable[]) {
+        hostPort = (transfer?.[0] as MessagePort | undefined) ?? null
+      },
+      focus() {},
+    }
+    Object.defineProperty(iframe, "contentDocument", { configurable: true, value: fakeContentDoc })
+    Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeContentWindow })
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.MessageEvent("message", {
+        data: { type: "chariox.app-host.ready" },
+        origin: "https://example.test",
+        source: fakeContentWindow as unknown as Window,
+      }))
+    })
+    assert.ok(hostPort, "host handshake transfers MessagePort")
+    port = hostPort as MessagePort
+    ports.add(port)
+    port.start()
+    if (mounted) await hostMounted()
   }
-  const fakeContentWindow = {
-    postMessage(_msg: unknown, _origin: string, transfer?: Transferable[]) {
-      hostPort = (transfer?.[0] as MessagePort | undefined) ?? null
-    },
-    focus() {},
+  const hostMounted = async () => {
+    await act(async () => { port.postMessage({ type: "chariox.app-host.mounted" }) })
+    await settle(30)
   }
-  Object.defineProperty(iframe, "contentDocument", { configurable: true, value: fakeContentDoc })
-  Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeContentWindow })
-  await act(async () => {
-    dom.window.dispatchEvent(new dom.window.MessageEvent("message", {
-      data: { type: "chariox.app-host.ready" },
-      origin: "https://example.test",
-      source: fakeContentWindow as unknown as Window,
-    }))
-  })
-  assert.ok(hostPort, "host handshake transfers MessagePort")
-  const port = hostPort as MessagePort
-  port.start()
-  await act(async () => { port.postMessage({ type: "chariox.app-host.mounted" }) })
-  await settle(30)
+  await connectHost({ mounted })
 
   let nextCallId = 0
   const callBackend = (method: string, input: unknown = {}) => new Promise<{ ok: boolean; result?: unknown; error?: { message: string; code?: string } }>(resolve => {
@@ -437,9 +463,18 @@ async function mountHostedView(
 
   return {
     container,
-    port,
+    connectHost,
+    hostMounted,
+    hosts,
     callBackend,
+    appUpdated: async () => {
+      await act(async () => {
+        for (const listener of eventListeners) listener({ event: "app_view_generation_changed", data: { installationId: "inst-camera", generation: "2" } })
+      })
+      await settle(60)
+    },
     openAttempts: () => openAttempts,
+    linkReady: async () => { await act(async () => { for (const listener of statusListeners) listener({ state: "ready", protocol: 1103 }) }) },
     signalContentReady: async () => {
       await act(async () => { port.postMessage({ type: "chariox.app-host.content-ready" }) })
       await settle(30)
@@ -489,4 +524,247 @@ test("row 2978: foreground boot call APP_START_RETRY before first content still 
   assert.ok(failed, "boot failure before first content shows failure screen")
   assert.ok((failed.textContent ?? "").includes("The App did not finish starting."))
   assert.deepEqual(Array.from(failed.querySelectorAll("button")).map(button => button.textContent?.trim()), ["Open again"])
+})
+
+test("row 2978: pressing Open again after a failed boot call keeps the reason on screen until the App opens", async t => {
+  let broken = true
+  const { container, connectHost, callBackend, openAttempts, signalContentReady } = await mountHostedView(t, async method => {
+    if (broken) throw startFailure("APP_START_RETRY", "Chariox on this machine cannot run Apps until it is reinstalled.")
+    return { method, status: "live" }
+  })
+  const card = () => container.querySelector("[data-app-view-failed]")
+  const button = () => card()?.querySelector<HTMLButtonElement>("button") ?? null
+  await callBackend("view_state")
+  await settle(40)
+  assert.ok((card()?.textContent ?? "").includes("cannot run Apps until it is reinstalled"), "the first start names the reason")
+
+  // Still broken: the page of the App must never show through with its own inner code.
+  await act(async () => { button()!.click() })
+  assert.ok((card()?.textContent ?? "").includes("cannot run Apps until it is reinstalled"), "the reason stays while the App opens")
+  assert.equal(button()?.disabled, true, "one press opens once")
+  assert.equal(button()?.textContent?.trim(), "Opening…")
+  await settle(80)
+  assert.equal(openAttempts(), 2)
+  await connectHost()
+  await callBackend("view_state")
+  await settle(40)
+  await signalContentReady()
+  assert.ok((card()?.textContent ?? "").includes("cannot run Apps until it is reinstalled"), "a second failed start shows the reason again")
+  assert.equal(button()?.disabled, false, "and can be tried again")
+  assert.equal(button()?.textContent?.trim(), "Open again")
+
+  // Repaired: the card goes when the App shows, not before.
+  broken = false
+  await act(async () => { button()!.click() })
+  await settle(80)
+  await connectHost()
+  const opened = await callBackend("view_state")
+  assert.equal(opened.ok, true)
+  assert.ok(card(), "the card waits for the App's own content")
+  await signalContentReady()
+  await settle(40)
+  assert.equal(card(), null, "the App is open and the card is gone")
+  assert.equal(openAttempts(), 3)
+})
+
+test("row 2978: an App newer than Chariox says so when it opens, and Open again keeps saying so", async t => {
+  const sentence = "Chariox on this machine needs an update to run this App."
+  const { container } = await mountWindow(
+    t,
+    async request => {
+      if ("OpenUserAppView" in request) throw startFailure("APP_START_UPDATE_MACHINE", sentence, false)
+      if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+      return {}
+    },
+  )
+  await settle(60)
+  for (let press = 0; press < 2; press += 1) {
+    const failed = container.querySelector("[data-app-view-failed]")
+    assert.equal(failed?.getAttribute("data-app-view-failure-kind"), "start-failed")
+    const text = failed?.textContent ?? ""
+    assert.ok(text.includes(sentence), text)
+    assert.doesNotMatch(text, INTERNAL_CODE_PATTERN)
+    assert.doesNotMatch(text, /Store|publisher|rebuild/i, "nothing sends the person to the wrong side")
+    await act(async () => { failed!.querySelector<HTMLButtonElement>("[data-action='retry-app-view']")!.click() })
+    await settle(60)
+  }
+})
+
+test("row 2978: Open again pressed while the page reopens the App by itself opens it once and keeps it", async t => {
+  let broken = true
+  const asked: ((views: unknown) => void)[] = []
+  let answered = false
+  const { container, connectHost, callBackend, openAttempts, signalContentReady, linkReady } = await mountHostedView(t, async method => {
+    if (broken) throw startFailure("APP_START_RETRY", "The App did not finish starting.")
+    return { method, status: "live" }
+  }, {
+    // Only the first question waits; afterwards the kernel holds the view it opened last.
+    listViews: () => answered
+      ? Promise.resolve({ UserAppViewsListed: { views: [{ view_id: "user-app-" + "b".repeat(32) }] } })
+      : new Promise(resolve => { asked.push(resolve) }),
+  })
+  await callBackend("view_state")
+  await settle(40)
+  const card = () => container.querySelector("[data-app-view-failed]")
+  assert.ok(card())
+
+  // The link is back: the page asks the kernel whether it still holds the view. Meanwhile the person presses.
+  broken = false
+  await linkReady()
+  await settle(20)
+  await act(async () => { card()!.querySelector<HTMLButtonElement>("button")!.click() })
+  assert.ok(asked.length > 0, "the page asks before the press")
+  answered = true
+  await act(async () => { for (const answer of asked) answer({ UserAppViewsListed: { views: [] } }) })
+  await settle(80)
+  assert.equal(openAttempts(), 2, "one opening answers both")
+  const host = container.querySelector("iframe[title='App host']")
+  await connectHost()
+  await callBackend("view_state")
+  await signalContentReady()
+  await settle(80)
+  assert.equal(card(), null, "the App is open")
+  assert.equal(openAttempts(), 2, "and is not opened anew")
+  assert.ok(container.querySelector("iframe[title='App host']") === host, "the working view is the same one")
+})
+
+test("row 2978: the reason stays on screen when the page tries again by itself", async t => {
+  const sentence = "Chariox on this machine cannot run Apps until it is reinstalled."
+  let release = () => {}
+  const { container, callBackend, linkReady, openAttempts } = await mountHostedView(t, async () => {
+    throw startFailure("APP_START_RETRY", sentence)
+  }, {
+    onOpen: attempt => attempt === 1 ? undefined : new Promise<void>((_resolve, reject) => { release = () => reject(startFailure("APP_START_RETRY", sentence)) }),
+    listViews: async () => ({ UserAppViewsListed: { views: [{ view_id: "user-app-" + "b".repeat(32) }] } }),
+  })
+  await callBackend("view_state")
+  await settle(40)
+  const shows = (when: string) => {
+    const card = container.querySelector("[data-app-view-failed]")
+    assert.ok(card?.textContent?.includes(sentence), `the reason is on screen ${when}`)
+  }
+  shows("after the first start")
+  await act(async () => { container.querySelector<HTMLButtonElement>("[data-app-view-failed] button")!.click() })
+  await settle(40)
+  shows("while the App opens by the press")
+  await linkReady()
+  await act(async () => { release() })
+  await settle(40)
+  assert.equal(openAttempts(), 3, "the page tries again by itself")
+  shows("while the page tries again by itself")
+  await act(async () => { release() })
+  await settle(40)
+  shows("after that failed too")
+  assert.equal(container.querySelector<HTMLButtonElement>("[data-app-view-failed] button")?.disabled, false)
+})
+
+test("row 2978: the reason is there although the page opens the App again in the same moment", async t => {
+  const sentence = "Chariox on this machine cannot run Apps until it is reinstalled."
+  const { container, callBackend, openAttempts } = await mountHostedView(t, async () => {
+    throw startFailure("APP_START_RETRY", sentence)
+  }, {
+    onOpen: attempt => attempt === 1 ? undefined : new Promise<void>(() => {}),
+    // The kernel holds the view no more, so its refusal alone makes the page open the next one.
+    listViews: async () => ({ UserAppViewsListed: { views: [] } }),
+  })
+  await callBackend("view_state")
+  await settle(40)
+  assert.equal(openAttempts(), 2, "the page opens the App again by itself")
+  const card = container.querySelector("[data-app-view-failed]")
+  assert.ok(card?.textContent?.includes(sentence), "the reason is on screen, not an empty bar")
+  assert.equal(card?.querySelector("button")?.textContent?.trim(), "Opening…")
+})
+
+test("row 2978: a start that fails before the App's page is mounted keeps its reason", async t => {
+  const { container, callBackend, hostMounted } = await mountHostedView(t, async () => {
+    throw startFailure("APP_START_RETRY", "The App did not finish starting.")
+  }, { mounted: false })
+  await callBackend("view_state")
+  await settle(40)
+  const card = () => container.querySelector("[data-app-view-failed]")
+  assert.ok(card()?.textContent?.includes("The App did not finish starting."))
+  await hostMounted()
+  await settle(40)
+  assert.ok(card()?.textContent?.includes("The App did not finish starting."), "the mounted empty page does not take the reason away")
+  assert.equal(card()?.querySelector("button")?.disabled, false)
+})
+
+test("row 2978: an App updated while its failure is on screen opens like a new one and is judged like a new one", async t => {
+  let failure: string | null = "The App exited unexpectedly while starting."
+  const { container, callBackend, connectHost, hosts, appUpdated, signalContentReady } = await mountHostedView(t, async method => {
+    if (failure) throw startFailure("APP_START_RETRY", failure)
+    return { method, status: "live" }
+  })
+  const card = () => container.querySelector("[data-app-view-failed]")
+  await callBackend("view_state")
+  await settle(40)
+  assert.ok(card()?.textContent?.includes("exited unexpectedly"))
+
+  // The update does not help: its own reason shows, never an empty window.
+  failure = "This machine needs Node.js 22 or newer to run this App."
+  await appUpdated()
+  assert.equal(hosts().length, 1, "nothing waits beside a page that never showed the App")
+  await connectHost()
+  await callBackend("view_state")
+  await signalContentReady()
+  await settle(40)
+  assert.ok(card()?.textContent?.includes("needs Node.js 22"), "the updated App says why it does not start")
+
+  // The next one does.
+  failure = null
+  await appUpdated()
+  await connectHost()
+  await callBackend("view_state")
+  await signalContentReady()
+  await settle(40)
+  assert.equal(card(), null)
+  assert.equal(container.querySelector("[data-app-view-window]")?.getAttribute("data-state"), "ready")
+})
+
+test("row 2978: a late answer to the replaced page does not cover the updated App", async t => {
+  let refuse = () => {}
+  let calls = 0
+  const { container, callBackend, connectHost, appUpdated } = await mountHostedView(t, method => {
+    calls += 1
+    if (calls === 1) return Promise.reject(startFailure("APP_START_RETRY", "The App did not finish starting."))
+    if (calls === 2) return new Promise((_resolve, reject) => { refuse = () => reject(startFailure("APP_START_RETRY", "The App did not finish starting.")) })
+    return Promise.resolve({ method, status: "live" })
+  })
+  const card = () => container.querySelector("[data-app-view-failed]")
+  await callBackend("view_state")
+  await settle(40)
+  await act(async () => { card()!.querySelector<HTMLButtonElement>("button")!.click() })
+  await settle(80)
+  await connectHost()
+  void callBackend("view_state")
+  await settle(40)
+  assert.ok(card(), "the reason stays while the App starts")
+
+  await appUpdated()
+  await connectHost({ keep: true })
+  await settle(80)
+  assert.equal(card(), null, "the updated App is on screen")
+  await act(async () => { refuse() })
+  await settle(40)
+  assert.equal(card(), null, "the old page's failure is not the new page's")
+  assert.equal(container.querySelector("[data-app-view-window]")?.getAttribute("data-state"), "ready")
+})
+
+test("row 2978: an App that was just started is not called stopped while it opens", async t => {
+  let opened = 0
+  const { container } = await mountWindow(t, async request => {
+    if ("OpenUserAppView" in request) {
+      opened += 1
+      if (opened > 1) return await new Promise(() => {})
+      throw startFailure("APP_START_STOPPED", "The App is stopped.", false)
+    }
+    if ("ControlAppWorker" in request) return { AppWorkerControlled: { installation_id: "inst-camera", phase: "running" } }
+    if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+    return {}
+  })
+  await settle(60)
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[data-action="start-app-worker"]')!.click() })
+  await settle(60)
+  assert.equal(opened, 2, "the window opens the started App")
+  assert.doesNotMatch(container.textContent ?? "", /The App is stopped/)
 })

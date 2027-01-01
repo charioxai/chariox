@@ -105,6 +105,8 @@ pub(crate) fn view_start_error(raw_code: &str) -> (&'static str, &'static str) {
 }
 
 const ACTIVE_CONTRACT_FAILURE: &str = "app_install_package_incompatible_contract";
+/// The App is newer than this Chariox: nothing in the Store repairs it, an update of Chariox does.
+pub(crate) const NEWER_APP_FAILURE: &str = "app_install_package_incompatible_contract_app_newer";
 
 fn classify_app_start_failure(failure: Option<&str>, deferred: bool) -> AppStartOutcome {
     use std::borrow::Cow;
@@ -147,8 +149,8 @@ fn classify_app_start_failure(failure: Option<&str>, deferred: bool) -> AppStart
             action: AppStartAction::Retry,
         },
         Some("app_wasm_runtime") => AppStartOutcome {
-            page_sentence: "This machine could not load Chariox's App runner.",
-            agent_message: Cow::Borrowed("Chariox could not start its App runner on this machine. Check this machine's Chariox installation, then try again."),
+            page_sentence: "Chariox on this machine cannot run Apps until it is reinstalled.",
+            agent_message: Cow::Borrowed("Chariox on this machine cannot run Apps: a part of it is missing or broken. Reinstall Chariox on this machine. Try again when that is done."),
             action: AppStartAction::Retry,
         },
         Some("app_wasm_containment") => AppStartOutcome {
@@ -358,15 +360,23 @@ impl OnDemandApps<'_> {
             // Even when a dormant catalog is still cached (for example after a background wake
             // tried to start the paused App and crashed into backoff), an explicit person open or
             // press checks the durable status so it restarts immediately instead of waiting.
-            if explicit_person {
-                if let Some(current) = self.app_worker_status(owner, installation).await {
-                    if !current.desired_running {
-                        control.forget_app_dormant(owner, installation);
-                        return Err(user_stopped_unavailable(explicit_person));
-                    }
-                    if current.phase == WorkerPhase::Failed {
+            // So does an agent's call after Chariox was updated: the refusal of its predecessor is over.
+            if let Some(current) = self.app_worker_status(owner, installation).await {
+                if explicit_person && !current.desired_running {
+                    control.forget_app_dormant(owner, installation);
+                    return Err(user_stopped_unavailable(explicit_person));
+                }
+                if current.desired_running && current.phase == WorkerPhase::Failed {
+                    if current.failure.as_deref() == Some(NEWER_APP_FAILURE) {
+                        if let Some(error) = self
+                            .version_refusal(owner, installation, None, explicit_person)
+                            .await
+                        {
+                            return Err(error);
+                        }
                         restart_failed_explicitly = true;
                     }
+                    restart_failed_explicitly |= explicit_person;
                 }
             }
         } else {
@@ -380,11 +390,15 @@ impl OnDemandApps<'_> {
             if status
                 .as_ref()
                 .is_none_or(|s| s.phase == WorkerPhase::Failed || !s.desired_running)
-                && self
-                    .app_needs_update(owner, installation, status.as_ref())
-                    .await
             {
-                return Err(app_needs_update_error(explicit_person));
+                // Only the package answers here: a Chariox that was updated since may run what
+                // its predecessor refused and stored.
+                if let Some(error) = self
+                    .version_refusal(owner, installation, None, explicit_person)
+                    .await
+                {
+                    return Err(error);
+                }
             }
             let now_ms = crate::session::unix_epoch_ms();
             if let Some(ref current) = status {
@@ -392,7 +406,13 @@ impl OnDemandApps<'_> {
                     return Err(user_stopped_unavailable(explicit_person));
                 }
                 if current.phase == WorkerPhase::Failed {
-                    if explicit_person {
+                    // The package fits, yet an earlier start was refused for its version: Chariox
+                    // was updated since, and the wait of that refusal is over for an agent too.
+                    let chariox_caught_up = matches!(
+                        current.failure.as_deref(),
+                        Some(NEWER_APP_FAILURE | ACTIVE_CONTRACT_FAILURE)
+                    );
+                    if explicit_person || chariox_caught_up {
                         restart_failed_explicitly = true;
                     } else if !starts_on_demand(Some(current), now_ms) {
                         return Err(app_start_failure_error(
@@ -420,6 +440,8 @@ impl OnDemandApps<'_> {
             }
         }
         let mut started_attempt: Option<String> = None;
+        let mut started_again = false;
+        let mut polls_without_record = 0;
         let mut next_eviction = tokio::time::Instant::now();
         let mut eviction_queued = false;
         loop {
@@ -494,6 +516,14 @@ impl OnDemandApps<'_> {
                         control.forget_app_dormant(owner, installation);
                         return Err(app_needs_update_error(explicit_person));
                     }
+                    Err(LifecycleError::NeedsNewerChariox) => {
+                        control.forget_app_dormant(owner, installation);
+                        return Err(app_start_failure_error(
+                            Some(NEWER_APP_FAILURE),
+                            false,
+                            explicit_person,
+                        ));
+                    }
                     Err(LifecycleError::Stopped) => {
                         control.forget_app_dormant(owner, installation);
                         return Err(user_stopped_unavailable(explicit_person));
@@ -529,22 +559,48 @@ impl OnDemandApps<'_> {
                 if let Some(lease) = control.active_app_lease(owner, installation) {
                     return Ok(lease);
                 }
-                if let Some(status) = self.app_worker_status(owner, installation).await {
-                    if !status.desired_running {
+                let status = self.app_worker_status(owner, installation).await;
+                if status
+                    .as_ref()
+                    .is_some_and(|status| !status.desired_running)
+                {
+                    control.forget_app_dormant(owner, installation);
+                    return Err(user_stopped_unavailable(explicit_person));
+                }
+                // The start is over, yet the newest record is not its own: it ended before it
+                // could store anything, it was interrupted although the App may run, or another
+                // start ran since. Nothing will ever name it.
+                let ours = status.as_ref().is_some_and(|status| {
+                    started_attempt.as_deref() == Some(&status.attempt)
+                        && status.phase != WorkerPhase::Stopped
+                });
+                polls_without_record = if ours { 0 } else { polls_without_record + 1 };
+                let settled = ours || polls_without_record >= 3;
+                let failed = status.filter(|status| status.phase == WorkerPhase::Failed);
+                if settled && !ours && failed.is_none() {
+                    let gate = self.app_start_gate(owner, installation).await;
+                    if gate != Some(StartGate::Allowed) || started_again {
                         control.forget_app_dormant(owner, installation);
-                        return Err(user_stopped_unavailable(explicit_person));
+                        return Err(match gate {
+                            Some(StartGate::UserStopped) => {
+                                user_stopped_unavailable(explicit_person)
+                            }
+                            Some(StartGate::Refused) => authority_unavailable(explicit_person),
+                            _ => app_start_failure_error(None, false, explicit_person),
+                        });
                     }
-                    if status.phase == WorkerPhase::Failed
-                        && started_attempt
-                            .as_deref()
-                            .is_none_or(|attempt| status.attempt == attempt)
-                    {
+                    started_again = true;
+                    polls_without_record = 0;
+                    started_attempt = None;
+                }
+                if let Some(status) = failed {
+                    if settled {
                         control.forget_app_dormant(owner, installation);
-                        if self
-                            .app_needs_update(owner, installation, Some(&status))
+                        if let Some(error) = self
+                            .version_refusal(owner, installation, Some(&status), explicit_person)
                             .await
                         {
-                            return Err(app_needs_update_error(explicit_person));
+                            return Err(error);
                         }
                         return Err(app_start_failure_error(
                             status.failure.as_deref(),
@@ -682,20 +738,36 @@ impl OnDemandApps<'_> {
             .flatten()
     }
 
-    async fn app_needs_update(
+    /// The refusal of an App that does not fit this Chariox, in the words of the side that
+    /// needs the update. What the package says now wins over what an earlier start stored:
+    /// an updated Chariox runs an App its predecessor refused as too new.
+    async fn version_refusal(
         &self,
         owner: &str,
         installation: &str,
         status: Option<&crate::durable_state::app_worker_lifecycle::WorkerStatus>,
-    ) -> bool {
-        if status.is_some_and(|s| s.failure.as_deref() == Some(ACTIVE_CONTRACT_FAILURE)) {
-            return true;
-        }
+        explicit_person: bool,
+    ) -> Option<DaemonError> {
+        use crate::durable_state::app_active_release::ActiveReleaseError;
         let store = self.store.clone();
         let (owner, installation) = (owner.to_owned(), installation.to_owned());
-        tokio::task::spawn_blocking(move || store.active_app_needs_update(&owner, &installation))
-            .await
-            .unwrap_or(false)
+        let refusal = tokio::task::spawn_blocking(move || {
+            store.active_app_version_refusal(&owner, &installation)
+        })
+        .await
+        .ok()
+        .flatten();
+        match refusal {
+            Some(ActiveReleaseError::NeedsNewerChariox) => Some(app_start_failure_error(
+                Some(NEWER_APP_FAILURE),
+                false,
+                explicit_person,
+            )),
+            Some(_) => Some(app_needs_update_error(explicit_person)),
+            None => status
+                .is_some_and(|s| s.failure.as_deref() == Some(ACTIVE_CONTRACT_FAILURE))
+                .then(|| app_needs_update_error(explicit_person)),
+        }
     }
 }
 
@@ -1276,6 +1348,29 @@ mod on_demand_tests {
             contract("app_install_package_incompatible_contract"),
             "This App isn't compatible with this version of Chariox. Update Chariox or choose a compatible App version."
         );
+    }
+
+    /// Row 2978: a runner that is missing or breaks is this machine's fault. Both readers hear
+    /// what is wrong and the next step; nobody is sent to the Store or told to rebuild the App.
+    #[test]
+    fn a_broken_runner_names_chariox_and_the_next_step_to_both_readers() {
+        let outcome = classify_app_start_failure(Some("app_wasm_runtime"), false);
+        assert_eq!(
+            outcome.page_sentence,
+            "Chariox on this machine cannot run Apps until it is reinstalled."
+        );
+        assert!(outcome
+            .agent_message
+            .contains("Chariox on this machine cannot run Apps"));
+        assert!(outcome
+            .agent_message
+            .contains("Reinstall Chariox on this machine"));
+        for text in [outcome.page_sentence, outcome.agent_message.as_ref()] {
+            assert!(
+                !text.contains("Store") && !text.contains("ebuild"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

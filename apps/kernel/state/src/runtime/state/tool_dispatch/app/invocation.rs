@@ -96,6 +96,11 @@ impl KernelRuntimeState {
             Err(DaemonError::RelayTransport { code, .. }) if code == "app_update_required" => {
                 return Err(coded(app_call_errors::needs_update()));
             }
+            Err(DaemonError::RelayTransport { code, .. })
+                if code == crate::runtime::app_on_demand::NEWER_APP_FAILURE =>
+            {
+                return Err(coded(app_call_errors::needs_newer_chariox()));
+            }
             Err(error) => return Err(error),
         };
         // Readiness has its own budget; execution starts its budget afterward.
@@ -239,14 +244,20 @@ impl KernelRuntimeState {
             .unwrap_or(false)
     }
 
-    /// Whether the App's active release uses an older App contract that requires
-    /// an update before agents can call it.
-    pub async fn app_needs_update(&self, owner: &str, installation: &str) -> bool {
+    /// What an agent reads when the App's active release and this Chariox do not fit
+    /// together: which of the two needs an update before agents can call the App.
+    pub async fn app_version_refusal(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Option<(String, String)> {
         let store = self.owned.durable_state_store.clone();
         let (owner, installation) = (owner.to_owned(), installation.to_owned());
-        tokio::task::spawn_blocking(move || store.active_app_needs_update(&owner, &installation))
+        tokio::task::spawn_blocking(move || store.active_app_version_refusal(&owner, &installation))
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
+            .and_then(app_call_errors::version_refusal)
     }
 
     fn app_call_turn_cancellation(

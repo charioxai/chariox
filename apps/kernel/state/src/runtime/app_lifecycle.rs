@@ -68,6 +68,9 @@ pub enum LifecycleError {
     Preparation,
     #[error("app_install_package_incompatible_contract")]
     IncompatibleContract,
+    /// The active release is newer than this kernel; Chariox needs the update.
+    #[error("app_install_package_incompatible_contract_app_newer")]
+    NeedsNewerChariox,
     #[error("{0}")]
     Wasm(&'static str),
     #[error("app_lifecycle_registration")]

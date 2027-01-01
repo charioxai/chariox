@@ -67,11 +67,11 @@ impl WasmRuntime {
         let verified = executable_path(std::os::fd::AsRawFd::as_raw_fd(&executable));
         #[cfg(target_os = "macos")]
         let verified = copy.path(&executable)?;
-        let output = compile::run(&verified, &["identity"], &[], 16 * 1024)?;
-        let identity: AotRuntimeIdentity =
-            serde_json::from_slice(&output).map_err(|_| AotError::Incompatible)?;
+        let identity: AotRuntimeIdentity = compile::identity(&verified, &["identity"])?;
         if identity.worker_build != build {
-            return Err(AotError::Integrity);
+            return Err(AotError::BrokenRuntime(
+                "it reports another build than the installed file".into(),
+            ));
         }
         Ok(Self {
             executable,
@@ -327,9 +327,9 @@ pub fn aot_error_code(error: &AotError) -> &'static str {
         AotError::Integrity => "app_aot_integrity",
         AotError::Incompatible => "app_aot_incompatible",
         AotError::Compile(_) => "app_aot_compile",
-        AotError::Busy => "app_aot_busy",
+        AotError::Busy | AotError::Interrupted(_) => "app_aot_busy",
         AotError::Limit => "app_aot_limit",
-        AotError::Runtime => "app_wasm_runtime",
+        AotError::Runtime | AotError::BrokenRuntime(_) => "app_wasm_runtime",
         _ => "app_aot_store",
     }
 }

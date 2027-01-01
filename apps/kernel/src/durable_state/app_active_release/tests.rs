@@ -243,25 +243,66 @@ fn active_release_metadata_cache_verifies_once_and_invalidates_on_upgrade_trust_
     assert_eq!(store.active_release_cache.cached_entry_count(), 0);
 }
 
+/// Row 2978: an App newer than this Chariox waits for Chariox, not for the Store.
 #[test]
-fn active_release_reports_incompatible_contract_for_old_app_contract() {
+fn active_release_of_a_newer_app_contract_asks_for_a_newer_chariox() {
+    let newer = chariox_app_package::v2::APP_CONTRACT_VERSION_V2 + 1;
+    let (_scratch, store) = store_with_app_contract(newer);
+    let refused = ActiveReleaseError::NeedsNewerChariox;
+    let release = store.active_app_release("alice", "installed").unwrap();
+    assert_eq!(release.verify().err(), Some(refused));
+    for _ in 0..3 {
+        assert_eq!(
+            store.active_app_version_refusal("alice", "installed"),
+            Some(refused)
+        );
+        assert!(
+            !store.active_app_needs_update("alice", "installed"),
+            "no update from the Store repairs an App that is too new"
+        );
+    }
+    assert_eq!(
+        store.active_release_verify_count(),
+        1,
+        "the answer is remembered like the one for an old App"
+    );
+    let view = store
+        .app_view_release_without_files("alice", "installed")
+        .err()
+        .unwrap();
+    assert_eq!(
+        view,
+        crate::durable_state::app_view_assets::AppViewAssetsError::Release(refused)
+    );
+    assert!(view.message().contains("Update Chariox on this machine"));
+    assert_ne!(
+        crate::local::AppRequestErrorCode::from(refused),
+        crate::local::AppRequestErrorCode::AppUpdateRequired
+    );
+}
+
+/// An installed App whose stored release is signed for `contract`, as it stands after this
+/// machine's Chariox changed under it.
+fn store_with_app_contract(
+    contract: u32,
+) -> (crate::test_temp_dir::TestTempDir, DurableKernelStateStore) {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
-    let scratch = crate::test_temp_dir::TestTempDir::new("active-release-old-contract");
+    let scratch = crate::test_temp_dir::TestTempDir::new("active-release-contract");
     let db_path = scratch.path().join("kernel.sqlite");
     let store = DurableKernelStateStore::open_owned(db_path.clone()).unwrap();
     crate::durable_state::app_state::fixture_staged_inbox_installation(&store, "alice");
 
     // Replace the staged archive with a valid signature from the same trusted
-    // publisher carrying App contract 2 (an installation kept across a kernel update).
+    // publisher carrying the other App contract.
     let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
     let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(serde_json::json!({
         "schema": chariox_app_package::v2::APP_SCHEMA_V2,
         "appId": "com.example.old.contract",
         "version": "1.0.0",
         "publisher": { "id": "com.example", "keyId": "state-key", "name": "Example" },
-        "appContractVersion": 2,
+        "appContractVersion": contract,
         "resourcePolicy": "chariox.app.resources.v1",
         "brokerContract": "1.0.0",
         "requiredFeatures": ["node-v8"],
@@ -328,6 +369,12 @@ fn active_release_reports_incompatible_contract_for_old_app_contract() {
     .unwrap();
     drop(conn);
 
+    (scratch, store)
+}
+
+#[test]
+fn active_release_reports_incompatible_contract_for_old_app_contract() {
+    let (_scratch, store) = store_with_app_contract(2);
     let release = store.active_app_release("alice", "installed").unwrap();
     assert_eq!(
         release.verify().err(),

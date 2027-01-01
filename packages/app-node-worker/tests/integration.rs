@@ -1988,6 +1988,63 @@ fn release_layout_discovers_supported_node_lts_and_rejects_old_versions() {
         NodeUnavailable::Worker
     );
 
+    // Row 2978: a worker that ends at once is Chariox's to repair, whichever Node.js comes
+    // after it; a Node.js that ends at once is the machine's.
+    let good_node = fs::canonicalize(find_node()).unwrap();
+    let broken_dir = root.join("broken-worker");
+    fs::create_dir(&broken_dir).unwrap();
+    fs::set_permissions(&broken_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let broken_worker = broken_dir.join("chariox-app-node-worker");
+    fs::copy("/bin/false", &broken_worker).unwrap();
+    fs::set_permissions(&broken_worker, fs::Permissions::from_mode(0o555)).unwrap();
+    let both = std::env::join_paths([good_node.parent().unwrap(), old_dir.as_path()]).unwrap();
+    let error = NodeRuntime::open_beside_dir(&broken_dir, None, Some(both.as_os_str()))
+        .err()
+        .expect("a worker that ends with 1 never opens");
+    assert!(matches!(error, AotError::BrokenRuntime(_)), "{error:?}");
+    for configured in [false, true] {
+        assert_eq!(
+            NodeRuntime::why_unavailable(&error, &broken_worker, configured),
+            NodeUnavailable::Worker
+        );
+    }
+    let dead_node = root.join("old-node-bin").join("dead-node");
+    fs::write(&dead_node, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&dead_node, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = NodeRuntime::open_beside_dir(&bin_dir, Some(dead_node.as_os_str()), None)
+        .err()
+        .expect("a Node.js that ends with 1 never opens");
+    assert!(matches!(error, AotError::Incompatible), "{error:?}");
+    assert_eq!(
+        NodeRuntime::why_unavailable(&error, &worker, true),
+        NodeUnavailable::Configured
+    );
+
+    // A worker this machine ends from outside says nothing about Chariox or Node.js, and the
+    // same Node.js is not asked a second time. This one ends the worker that asks it.
+    let asked = root.join("asked-once");
+    let again = root.join("asked-again");
+    let ending_node = root.join("old-node-bin").join("ending-node");
+    fs::write(
+        &ending_node,
+        format!(
+            "#!/bin/sh\nif [ -e '{0}' ]; then touch '{1}'; exit 1; fi\ntouch '{0}'\nkill -9 $PPID\n",
+            asked.display(),
+            again.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ending_node, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = NodeRuntime::open_beside_dir(&bin_dir, Some(ending_node.as_os_str()), None)
+        .err()
+        .expect("a worker that is ended never opens");
+    assert!(matches!(error, AotError::Interrupted(_)), "{error:?}");
+    assert!(asked.exists() && !again.exists(), "Node.js is asked once");
+    assert_eq!(
+        NodeRuntime::why_unavailable(&error, &worker, true),
+        NodeUnavailable::Busy
+    );
+
     // When only an unsupported Node (< v22) is on PATH, discovery fails closed.
     let only_old = std::env::join_paths([&old_dir]).unwrap();
     assert!(matches!(

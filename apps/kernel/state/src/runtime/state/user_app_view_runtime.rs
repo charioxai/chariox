@@ -1067,6 +1067,19 @@ impl KernelRuntimeState {
                     retryable: false,
                 });
             }
+            Ok(Err(crate::durable_state::app_view_assets::AppViewAssetsError::Release(
+                crate::durable_state::app_active_release::ActiveReleaseError::NeedsNewerChariox,
+            ))) => {
+                let (code, message) = crate::runtime::app_on_demand::view_start_error(
+                    crate::runtime::app_on_demand::NEWER_APP_FAILURE,
+                );
+                return Err(DaemonError::RelayTransport {
+                    operation: "user_app_view.open",
+                    code: code.into(),
+                    message: message.into(),
+                    retryable: false,
+                });
+            }
             Ok(Err(error)) => {
                 use crate::durable_state::app_view_assets::AppViewAssetsError;
                 return Ok(Err(match error {

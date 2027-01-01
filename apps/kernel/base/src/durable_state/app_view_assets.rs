@@ -26,6 +26,7 @@ impl AppViewAssetsError {
             Self::Release(ActiveReleaseError::Untrusted) => "The App publisher is no longer trusted. Review publisher trust before opening it.",
             Self::Release(ActiveReleaseError::Invalid) => "The App's stored release failed verification. Reinstall a valid signed package before opening it.",
             Self::Release(ActiveReleaseError::IncompatibleContract) => "This App needs an update to open on this version of Chariox. Update it from the Store.",
+            Self::Release(ActiveReleaseError::NeedsNewerChariox) => "Chariox on this machine needs an update to run this App. Update Chariox on this machine, then try again.",
             Self::Release(ActiveReleaseError::Unavailable) => "The App is installed, but its stored package is unavailable. Reinstall the package with /app update <installation-id> <package> before opening it.",
             Self::Release(ActiveReleaseError::NotActive) => "The App's active release has no usable trust binding. Review /app status <installation-id> and reinstall the signed package.",
             Self::Release(ActiveReleaseError::Storage) => "App storage is unavailable. Restore access to kernel storage and try again.",

@@ -35,6 +35,18 @@ impl ReleaseManifest {
             Self::Wasm(_) => None,
         }
     }
+    /// The package's App contract next to the one this kernel runs: `Less` is an App
+    /// that needs an update, `Greater` one that needs a newer Chariox.
+    pub fn contract_order(&self) -> std::cmp::Ordering {
+        match self {
+            Self::Node(manifest) => manifest
+                .app_contract_version
+                .cmp(&crate::APP_CONTRACT_VERSION),
+            Self::Wasm(manifest) => manifest
+                .app_contract_version
+                .cmp(&v2::APP_CONTRACT_VERSION_V2),
+        }
+    }
     pub fn wasm(&self) -> Option<&v2::ManifestV2> {
         match self {
             Self::Wasm(manifest) => Some(manifest),
