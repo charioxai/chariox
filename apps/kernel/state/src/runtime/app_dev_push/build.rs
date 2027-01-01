@@ -220,7 +220,7 @@ impl Drop for Scratch {
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
-const NODE_UNAVAILABLE_ERR: &str = "Could not locate a trusted Node.js >= 22 executable to build this Node App; run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then retry.";
+const NODE_UNAVAILABLE_ERR: &str = "Could not locate a trusted Node.js >= 22 executable to build this Node App; install Node.js 22 or newer with this machine's package manager, then retry.";
 const NODE_CONFIGURED_UNUSABLE_ERR: &str = "Configured CHARIOX_NODE_BIN is missing, untrusted, or not a native executable (wrapper scripts are not accepted) to build this Node App; point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then retry.";
 
 enum ProbeOutcome {

@@ -240,13 +240,20 @@ pub fn prepare_claude_native_tui_files(
     let permission_response_dir = root.path().join("permission-responses");
     let settings_file = root.path().join("settings.json");
     let hook_handler_file = root.path().join("hook-handler.mjs");
-    let hook_node = match &request.resolved_hook_node {
-        Some(Ok(path)) => path.clone(),
+    let pre_resolved = request
+        .resolved_hook_node
+        .clone()
+        .or_else(super::usage_capture::current_pre_resolved_hook_node);
+    let hook_node = match pre_resolved {
+        Some(Ok(path)) => path,
         Some(Err(message)) => {
             return Err(DaemonError::LocalTransport {
                 operation: "resolve claude hook node",
-                message: message.clone(),
+                message,
             });
+        }
+        None if tokio::runtime::Handle::try_current().is_ok() => {
+            super::usage_capture::resolve_hook_node_nonblocking()?
         }
         None => super::usage_capture::resolve_hook_node()?,
     };

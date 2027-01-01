@@ -34,9 +34,8 @@ const BUILTIN_BUSY_MAX_ATTEMPTS: usize = 20;
 const BUILTIN_BUSY_BACKOFF: Duration = Duration::from_millis(50);
 /// Node.js unpacked by hand often belongs to another user, and the App runtime refuses it; a
 /// package manager installs it for the whole machine.
-const NODE_MISSING: &str = "this machine has no Node.js 22 or newer that Chariox can use. Run \
-    Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, \
-    then restart Chariox.";
+const NODE_MISSING: &str = "this machine has no Node.js 22 or newer that Chariox can use. \
+    Install Node.js 22 or newer with this machine's package manager, then restart Chariox.";
 /// Longer than the lifecycle service gives a first start; only a store that lost its outcome
 /// never answers.
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -1250,9 +1249,9 @@ mod tests {
             ])
             .unwrap(),
             "Mail could not be added: this machine has no Node.js 22 or newer that Chariox can \
-             use. Run Chariox Setup's repair on this machine (Setup brings its own) or install \
-             Node.js 22 or newer, then restart Chariox. Camera could not be added: something went \
-             wrong on this machine. Restart Chariox to try again."
+             use. Install Node.js 22 or newer with this machine's package manager, then restart \
+             Chariox. Camera could not be added: something went wrong on this machine. Restart \
+             Chariox to try again."
         );
         // Another Node.js would not help: only the configured one is tried.
         assert_eq!(

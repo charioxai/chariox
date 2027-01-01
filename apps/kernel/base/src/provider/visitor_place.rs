@@ -974,9 +974,18 @@ pub fn fence(
             launch.pty_env_remove.push(name);
         }
     }
-    let real_node = match request.resolved_hook_node.as_ref() {
+    let pre_resolved = request
+        .resolved_hook_node
+        .clone()
+        .or_else(super::claude::current_pre_resolved_hook_node);
+    let real_node = match pre_resolved {
         Some(Ok(path)) => path.canonicalize().ok(),
         Some(Err(_)) => None,
+        None if tokio::runtime::Handle::try_current().is_ok() => {
+            super::claude::resolve_hook_node_nonblocking()
+                .ok()
+                .and_then(|path| path.canonicalize().ok())
+        }
         None => super::claude::hook_node().and_then(|path| path.canonicalize().ok()),
     };
     let hook_dir = match launch.pty_env.get("CHARIOX_CLAUDE_SETTINGS_FILE") {

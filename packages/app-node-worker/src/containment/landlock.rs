@@ -129,6 +129,24 @@ fn externalized_builtin_dirs(node_real: &Path) -> Vec<PathBuf> {
 }
 
 pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedLandlock> {
+    prepare_with_app(
+        &paths.node_binary,
+        Some((
+            &paths.release_root,
+            &paths.harness_file,
+            &paths.writable_dirs,
+        )),
+    )
+}
+
+pub(super) fn prepare_probe(node_binary: &Path) -> io::Result<PreparedLandlock> {
+    prepare_with_app(node_binary, None)
+}
+
+fn prepare_with_app(
+    node_binary: &Path,
+    app: Option<(&Path, &Path, &[PathBuf])>,
+) -> io::Result<PreparedLandlock> {
     let abi = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -179,7 +197,7 @@ pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedLandlock> 
     let private_rw =
         handled & !(EXECUTE | MAKE_CHAR | MAKE_SOCK | MAKE_FIFO | MAKE_BLOCK | IOCTL_DEV);
 
-    let node_real = std::fs::canonicalize(&paths.node_binary)?;
+    let node_real = std::fs::canonicalize(node_binary)?;
     add_path(ruleset.as_raw_fd(), &node_real, read_exec, true)?;
     if let Some(prefix_lib) = node_real
         .parent()
@@ -238,16 +256,18 @@ pub(super) fn prepare(paths: &ContainmentPaths) -> io::Result<PreparedLandlock> 
         false,
     )?;
 
-    // Read-only App release payload and supervisor-owned harness file.
-    let release_real = std::fs::canonicalize(&paths.release_root)?;
-    let harness_real = std::fs::canonicalize(&paths.harness_file)?;
-    add_path(ruleset.as_raw_fd(), &release_real, read_only, true)?;
-    add_path(ruleset.as_raw_fd(), &harness_real, read_only, true)?;
+    if let Some((release_root, harness_file, writable_dirs)) = app {
+        // Read-only App release payload and supervisor-owned harness file.
+        let release_real = std::fs::canonicalize(release_root)?;
+        let harness_real = std::fs::canonicalize(harness_file)?;
+        add_path(ruleset.as_raw_fd(), &release_real, read_only, true)?;
+        add_path(ruleset.as_raw_fd(), &harness_real, read_only, true)?;
 
-    // Read/write private installation `data` and `tmp` directories only.
-    for dir in &paths.writable_dirs {
-        let dir_real: PathBuf = std::fs::canonicalize(dir)?;
-        add_path(ruleset.as_raw_fd(), &dir_real, private_rw, true)?;
+        // Read/write private installation `data` and `tmp` directories only.
+        for dir in writable_dirs {
+            let dir_real: PathBuf = std::fs::canonicalize(dir)?;
+            add_path(ruleset.as_raw_fd(), &dir_real, private_rw, true)?;
+        }
     }
 
     Ok(PreparedLandlock { ruleset })

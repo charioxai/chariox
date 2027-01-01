@@ -1024,13 +1024,16 @@ impl KernelRuntimeState {
                             &target_agent_id,
                             &prepared.prompt,
                         )?;
-                        let (provider_run_id, retired_provider_run_id) = owned
-                            .workflow_ensure_provider_run(
-                                &session_id,
-                                &target_agent_id,
-                                fresh_context,
-                                prepared.prompt.workflow_node_run_id(),
-                            )?;
+                        let hook_node = self.pre_resolve_hook_node_for_agent(&target_agent_id).await;
+                        let (provider_run_id, retired_provider_run_id) =
+                            crate::provider::with_pre_resolved_claude_hook_node(hook_node, || {
+                                owned.workflow_ensure_provider_run(
+                                    &session_id,
+                                    &target_agent_id,
+                                    fresh_context,
+                                    prepared.prompt.workflow_node_run_id(),
+                                )
+                            })?;
                         if let Some(retired) = retired_provider_run_id {
                             workflow_run_retirement = Some((provider_run_id.clone(), retired));
                         }

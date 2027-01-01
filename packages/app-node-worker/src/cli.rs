@@ -8,9 +8,15 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Write},
-    os::{fd::FromRawFd, unix::net::UnixStream},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            net::UnixStream,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -69,55 +75,183 @@ fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(format!("sha256:{:x}", hash.finalize()))
 }
 
-fn resolve_node_binary(explicit: Option<&str>) -> io::Result<PathBuf> {
+fn resolve_node_candidates(explicit: Option<&str>) -> io::Result<Vec<PathBuf>> {
     if let Some(p) = explicit {
-        return std::fs::canonicalize(p);
+        return Ok(vec![std::fs::canonicalize(p)?]);
     }
-    if let Some(env_bin) = std::env::var_os("CHARIOX_NODE_BIN") {
-        return std::fs::canonicalize(env_bin);
+    if let Some(env_bin) = std::env::var_os("CHARIOX_NODE_BIN").filter(|v| !v.is_empty()) {
+        return Ok(vec![std::fs::canonicalize(env_bin)?]);
     }
+    let mut candidates = Vec::new();
+    let mut push = |path: &Path| {
+        if path.is_file() {
+            if let Ok(canonical) = std::fs::canonicalize(path) {
+                if !candidates.contains(&canonical) {
+                    candidates.push(canonical);
+                }
+            }
+        }
+    };
     let exe = std::env::current_exe()?;
     if let Some(sibling) = exe.parent().map(|d| d.join("node")) {
-        if sibling.is_file() {
-            return std::fs::canonicalize(sibling);
-        }
+        push(&sibling);
     }
     for candidate in [
         "/usr/local/bin/node",
         "/opt/homebrew/bin/node",
         "/usr/bin/node",
     ] {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return std::fs::canonicalize(p);
+        push(Path::new(candidate));
+    }
+    if candidates.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "pinned node binary not found; pass --node or set CHARIOX_NODE_BIN",
+        ));
+    }
+    Ok(candidates)
+}
+
+fn create_cloexec_pipe() -> io::Result<(File, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = unsafe { File::from_raw_fd(fds[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "pinned node binary not found; pass --node or set CHARIOX_NODE_BIN",
-    ))
+    Ok((read, write))
+}
+
+fn is_deterministic_exec_incompatibility(err: &io::Error) -> bool {
+    match err.raw_os_error() {
+        Some(
+            libc::EACCES
+            | libc::EPERM
+            | libc::ENOEXEC
+            | libc::ENOENT
+            | libc::ENOTDIR
+            | libc::EISDIR
+            | libc::ELOOP
+            | libc::ENAMETOOLONG,
+        ) => true,
+        #[cfg(target_os = "linux")]
+        Some(libc::ELIBBAD) => true,
+        _ => false,
+    }
+}
+
+fn classify_probe_spawn_error(err: io::Error, sandbox_apply_failed: bool) -> io::Error {
+    if sandbox_apply_failed {
+        return io::Error::other(format!("APP_SANDBOX_APPLY: {err}"));
+    }
+    if is_deterministic_exec_incompatibility(&err) {
+        return io::Error::other(format!("APP_NODE_PROBE_UNUSABLE: {err}"));
+    }
+    err
+}
+
+fn classify_probe_exit_status(status: std::process::ExitStatus) -> io::Error {
+    if status.code().is_some() {
+        io::Error::other("APP_NODE_PROBE_UNUSABLE: node --version failed inside containment")
+    } else {
+        io::Error::other(format!(
+            "node --version terminated by signal {:?}",
+            status.signal()
+        ))
+    }
+}
+
+/// Probe `node --version` inside the worker's own OS containment so wrapper scripts
+/// and shims that cannot execute inside the App sandbox are rejected here rather than
+/// failing silently at App startup.
+fn probe_contained_node_version(node_path: &Path) -> io::Result<String> {
+    let prepared = containment::PreparedContainment::prepare_probe(node_path)?;
+    let (mut sandbox_read, sandbox_write) = create_cloexec_pipe()?;
+    let sandbox_write_fd = sandbox_write.as_raw_fd();
+    let mut cmd = Command::new(node_path);
+    cmd.arg("--version")
+        .env_clear()
+        .env("LANG", "C.UTF-8")
+        .env("TZ", "UTC")
+        .env("OPENSSL_CONF", "/dev/null")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: `apply_in_child` and `libc::write` perform only async-signal-safe
+    // syscalls using data pre-allocated before `fork()`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if let Err(err) = prepared.apply_in_child() {
+                let marker = b'S';
+                let _ = libc::write(
+                    sandbox_write_fd,
+                    (&marker as *const u8).cast::<libc::c_void>(),
+                    1,
+                );
+                return Err(err);
+            }
+            Ok(())
+        });
+    }
+    let spawn_result = cmd.spawn();
+    drop(sandbox_write);
+    let mut marker = [0u8; 1];
+    let sandbox_apply_failed = sandbox_read.read(&mut marker).unwrap_or(0) > 0;
+    match spawn_result {
+        Err(err) => Err(classify_probe_spawn_error(err, sandbox_apply_failed)),
+        Ok(child) => {
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                return Err(classify_probe_exit_status(out.status));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        }
+    }
 }
 
 fn print_identity(explicit_node: Option<&str>) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let worker_build = sha256_file(&exe)?;
-    let node_path = resolve_node_binary(explicit_node)?;
-    let node_sha256 = sha256_file(&node_path)?;
-    let out = Command::new(&node_path).arg("--version").output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("node --version failed"));
+    let candidates = resolve_node_candidates(explicit_node)?;
+    let mut last_error = None;
+    for node_path in candidates {
+        match probe_contained_node_version(&node_path) {
+            Ok(node_version) => {
+                if explicit_node.is_none()
+                    && !chariox_app_runtime::worker_process::node::NodeRuntime::is_supported_node_version(&node_version)
+                {
+                    last_error = Some(io::Error::other(format!(
+                        "APP_NODE_PROBE_UNUSABLE: unsupported Node.js version {node_version}"
+                    )));
+                    continue;
+                }
+                let node_sha256 = sha256_file(&node_path)?;
+                let identity = NodeRuntimeIdentity {
+                    worker_build,
+                    node_version,
+                    node_sha256,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string(&identity)
+                        .map_err(|e| io::Error::other(e.to_string()))?
+                );
+                return Ok(());
+            }
+            Err(err) => last_error = Some(err),
+        }
     }
-    let node_version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let identity = NodeRuntimeIdentity {
-        worker_build,
-        node_version,
-        node_sha256,
-    };
-    println!(
-        "{}",
-        serde_json::to_string(&identity).map_err(|e| io::Error::other(e.to_string()))?
-    );
-    Ok(())
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "pinned node binary not found; pass --node or set CHARIOX_NODE_BIN",
+        )
+    }))
 }
 
 fn send_uncontained_refusal() {
@@ -280,5 +414,55 @@ fn run() -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "usage: chariox-app-node-worker identity [--node PATH] | serve-supervised | serve CONFIG",
         )),
+    }
+}
+
+#[cfg(test)]
+mod probe_classification_tests {
+    use super::{classify_probe_exit_status, classify_probe_spawn_error};
+    use std::{io, process::Command};
+
+    #[test]
+    fn transient_spawn_errors_and_signal_exits_omit_unusable_marker() {
+        for errno in [libc::EAGAIN, libc::ENOMEM, libc::EMFILE, libc::ENFILE] {
+            let err = classify_probe_spawn_error(io::Error::from_raw_os_error(errno), false);
+            assert!(
+                !err.to_string().contains("APP_NODE_PROBE_UNUSABLE:"),
+                "transient errno {errno} must not be marked unusable: {err}"
+            );
+        }
+
+        for errno in [libc::EACCES, libc::EPERM, libc::ENOEXEC, libc::ENOENT] {
+            let err = classify_probe_spawn_error(io::Error::from_raw_os_error(errno), false);
+            assert!(
+                err.to_string().contains("APP_NODE_PROBE_UNUSABLE:"),
+                "deterministic errno {errno} must carry APP_NODE_PROBE_UNUSABLE: {err}"
+            );
+        }
+
+        let sandbox_err =
+            classify_probe_spawn_error(io::Error::from_raw_os_error(libc::EPERM), true);
+        assert!(sandbox_err.to_string().contains("APP_SANDBOX_APPLY:"));
+
+        let exit_status = Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .status()
+            .expect("spawn exit 1");
+        assert!(
+            classify_probe_exit_status(exit_status)
+                .to_string()
+                .contains("APP_NODE_PROBE_UNUSABLE:"),
+            "non-zero exit must carry APP_NODE_PROBE_UNUSABLE"
+        );
+
+        let signal_status = Command::new("/bin/sh")
+            .args(["-c", "kill -9 $$"])
+            .status()
+            .expect("spawn signal exit");
+        let signal_err = classify_probe_exit_status(signal_status);
+        assert!(
+            !signal_err.to_string().contains("APP_NODE_PROBE_UNUSABLE:"),
+            "signal exit must not carry APP_NODE_PROBE_UNUSABLE: {signal_err}"
+        );
     }
 }

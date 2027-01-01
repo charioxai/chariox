@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::DaemonError;
 
@@ -53,27 +55,97 @@ pub fn claude_hook_node_command() -> Result<String, DaemonError> {
     resolve_hook_node().map(|path| claude_hook_node_command_for(&path))
 }
 
-/// Resolves the trusted native Node.js (>= 22) executable Claude's hooks run.
-/// Never falls back silently to bare `"node"`.
+thread_local! {
+    static PRE_RESOLVED_HOOK_NODE: RefCell<Option<Result<PathBuf, String>>> =
+        const { RefCell::new(None) };
+}
+
+static HOOK_NODE_WARMUP_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `f` with a hook-node lookup already computed off-lock on a blocking thread so
+/// synchronous `DaemonApp` / workflow launch paths reuse it without blocking Tokio workers.
+pub fn with_pre_resolved_hook_node<R>(
+    resolved: Option<Result<PathBuf, String>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<Result<PathBuf, String>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PRE_RESOLVED_HOOK_NODE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let previous =
+        PRE_RESOLVED_HOOK_NODE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), resolved));
+    let _guard = Guard(previous);
+    f()
+}
+
+pub(in crate::provider) fn current_pre_resolved_hook_node() -> Option<Result<PathBuf, String>> {
+    PRE_RESOLVED_HOOK_NODE.with(|cell| cell.borrow().clone())
+}
+
+fn hook_node_error(configured: bool) -> DaemonError {
+    if configured {
+        DaemonError::LocalTransport {
+            operation: "resolve claude hook node",
+            message: "CHARIOX_NODE_BIN points to a Node.js that is missing or untrusted for Claude hooks. Point CHARIOX_NODE_BIN to a trusted Node.js executable or unset it, then restart Chariox.".into(),
+        }
+    } else {
+        DaemonError::LocalTransport {
+            operation: "resolve claude hook node",
+            message: "This machine has no Node.js that Chariox can use for Claude hooks. Install Node.js with this machine's package manager, then restart Chariox.".into(),
+        }
+    }
+}
+
+/// Resolves the Node.js executable Claude's hooks run: prefers a trusted native Node.js (>= 22),
+/// else falls back to the first trusted Node executable (including Node 20 on macOS or trusted
+/// wrappers on existing Linux installs). Refuses only when no trusted Node is available at all.
 pub fn resolve_hook_node() -> Result<PathBuf, DaemonError> {
     let configured = std::env::var_os("CHARIOX_NODE_BIN")
         .as_deref()
         .is_some_and(|value| !value.is_empty());
-    match chariox_app_runtime::worker_process::node::NodeRuntime::resolve_supported_node_for_kernel(
-    ) {
+    match chariox_app_runtime::worker_process::node::NodeRuntime::resolve_any_trusted_node_for_kernel()
+    {
         Ok(path) => Ok(path),
-        Err(_) if configured => Err(DaemonError::LocalTransport {
-            operation: "resolve claude hook node",
-            message: "CHARIOX_NODE_BIN points to a Node.js that is missing, older than 22, untrusted, or a wrapper script. Point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox.".into(),
-        }),
-        Err(_) => Err(DaemonError::LocalTransport {
-            operation: "resolve claude hook node",
-            message: "This machine has no Node.js 22 or newer that Chariox can use for Claude hooks. Run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then restart Chariox.".into(),
-        }),
+        Err(_) => Err(hook_node_error(configured)),
     }
 }
 
-/// The Node.js (>= 22) program Claude's hooks run; none when no trusted Node >= 22 is found.
+/// Non-blocking (zero subprocess spawns) hook-node lookup for synchronous paths that run on a
+/// Tokio worker thread without an explicit off-lock pre-resolution. Uses a cached Node >= 22 if
+/// present, else returns the first trusted Node immediately and triggers a one-shot background
+/// warm-up off the async worker pool so subsequent launches pick Node >= 22 from cache.
+pub(in crate::provider) fn resolve_hook_node_nonblocking() -> Result<PathBuf, DaemonError> {
+    let configured = std::env::var_os("CHARIOX_NODE_BIN")
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    match chariox_app_runtime::worker_process::node::NodeRuntime::resolve_cached_or_trusted_node_for_kernel() {
+        Ok((path, cache_hit)) => {
+            if !cache_hit
+                && !configured
+                && HOOK_NODE_WARMUP_RUNNING
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(|| {
+                        let _ = chariox_app_runtime::worker_process::node::NodeRuntime::resolve_supported_node_for_kernel();
+                        HOOK_NODE_WARMUP_RUNNING.store(false, Ordering::Release);
+                    });
+                } else {
+                    HOOK_NODE_WARMUP_RUNNING.store(false, Ordering::Release);
+                }
+            }
+            Ok(path)
+        }
+        Err(_) => Err(hook_node_error(configured)),
+    }
+}
+
+/// The Node.js program Claude's hooks run; prefers Node >= 22, else any trusted Node.
 pub fn hook_node() -> Option<PathBuf> {
     resolve_hook_node().ok()
 }
@@ -277,19 +349,133 @@ mod tests {
             "Claude usage hook must skip wrapper script and Node 20 and select Node 24"
         );
 
-        // Explicit CHARIOX_NODE_BIN pointing to a script is refused with no fallback to bare "node".
-        std::env::set_var("CHARIOX_NODE_BIN", &script_node);
+        // Explicit CHARIOX_NODE_BIN pointing to a missing path is refused with no fallback to PATH.
+        std::env::set_var("CHARIOX_NODE_BIN", dir.path().join("missing-node"));
         assert_eq!(
             hook_node(),
             None,
-            "explicit wrapper script CHARIOX_NODE_BIN must be refused with no PATH fallback"
+            "explicit missing CHARIOX_NODE_BIN must be refused with no PATH fallback"
         );
         let err = claude_hook_node_command()
-            .expect_err("explicit wrapper script CHARIOX_NODE_BIN must not fall back to bare node")
+            .expect_err("explicit missing CHARIOX_NODE_BIN must not fall back to bare node")
             .to_string();
         assert!(
-            err.contains("CHARIOX_NODE_BIN") && err.contains("wrapper script"),
+            err.contains("CHARIOX_NODE_BIN") && err.contains("missing or untrusted"),
             "expected clear CHARIOX_NODE_BIN refusal, got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_p1_claude_hook_accepts_node_20_and_wrapper_and_has_truthful_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::test_support::isolated_env_test!();
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3110-p1-claude-hook");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let script_dir = dir.path().join("bin-script");
+        let node20_dir = dir.path().join("bin20");
+        fs::create_dir(&script_dir).unwrap();
+        fs::create_dir(&node20_dir).unwrap();
+        fs::set_permissions(&script_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&node20_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script_node = script_dir.join("node");
+        fs::write(&script_node, "#!/bin/sh\necho v20.20.2\n").unwrap();
+        fs::set_permissions(&script_node, fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical_script = fs::canonicalize(&script_node).unwrap();
+
+        let node20 = compile_native_node_stub(
+            &node20_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v20.20.2\");return 0;}\n",
+        );
+        let canonical20 = fs::canonicalize(&node20).unwrap();
+
+        // P1-1: Claude hooks must not refuse a machine with only Node 20 (e.g. macOS).
+        std::env::set_var("CHARIOX_NODE_BIN", &node20);
+        assert_eq!(
+            resolve_hook_node().expect("Claude hooks must accept trusted Node 20"),
+            canonical20
+        );
+
+        // P1-1: Claude hooks must not refuse an existing Linux install with a trusted wrapper.
+        std::env::set_var("CHARIOX_NODE_BIN", &script_node);
+        assert_eq!(
+            resolve_hook_node().expect("Claude hooks must accept trusted Node wrapper script"),
+            canonical_script
+        );
+
+        // P1-2: Refusal wording must not falsely claim Setup's repair brings its own Node on
+        // macOS or upgraded Linux machines.
+        std::env::set_var("CHARIOX_NODE_BIN", dir.path().join("missing-node"));
+        let err = resolve_hook_node()
+            .expect_err("missing CHARIOX_NODE_BIN must still fail")
+            .to_string();
+        assert!(
+            !err.contains("Setup brings its own") && !err.contains("Setup's repair"),
+            "refusal message must not make false Setup repair claims: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_p1_prepare_claude_native_tui_files_does_not_block_tokio_worker_on_hanging_node() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        crate::test_support::isolated_env_test!();
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3110-p1-nonblock");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let hang_dir = dir.path().join("bin-hang");
+        let node24_dir = dir.path().join("bin24");
+        let home_dir = dir.path().join("home");
+        fs::create_dir(&hang_dir).unwrap();
+        fs::create_dir(&node24_dir).unwrap();
+        fs::create_dir(&home_dir).unwrap();
+        fs::set_permissions(&hang_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&node24_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        compile_native_node_stub(
+            &hang_dir,
+            "node",
+            "#include <unistd.h>\nint main(void){sleep(30);return 0;}\n",
+        );
+        compile_native_node_stub(
+            &node24_dir,
+            "node",
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.2\");return 0;}\n",
+        );
+
+        std::env::remove_var("CHARIOX_NODE_BIN");
+        std::env::set_var("HOME", &home_dir);
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&hang_dir, &node24_dir]).unwrap(),
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let request = crate::provider::LaunchProviderRequest::new(
+                "session-r3110-p1",
+                "claude",
+                "claude",
+                "default",
+                "claude-sonnet-4-6",
+            );
+            let started = Instant::now();
+            let _files = super::super::native_tui::prepare_claude_native_tui_files(&request)
+                .expect("prepare_claude_native_tui_files must succeed without blocking Tokio");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "prepare_claude_native_tui_files blocked Tokio async worker for {elapsed:?}"
+            );
+        });
     }
 }

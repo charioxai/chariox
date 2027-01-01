@@ -1792,12 +1792,18 @@ impl KernelRuntimeState {
             {
                 return Ok(provider_run_id);
             }
+            let hook_node = self.pre_resolve_hook_node_for_agent(agent_id).await;
             return self
                 .launch_provider_without_app(
                     |app| {
-                        let run = app.with_delivered_turn_substitute(agent_id, prompt, |app| {
-                            app.start_prompt_provider_run_for_agent(session_id, agent_id)
-                        })?;
+                        let run = crate::provider::with_pre_resolved_claude_hook_node(
+                            hook_node.clone(),
+                            || {
+                                app.with_delivered_turn_substitute(agent_id, prompt, |app| {
+                                    app.start_prompt_provider_run_for_agent(session_id, agent_id)
+                                })
+                            },
+                        )?;
                         Ok((run, ()))
                     },
                     |_, provider_run_id, ()| Ok(provider_run_id),
@@ -1811,17 +1817,23 @@ impl KernelRuntimeState {
                     operation: "recover workflow provider",
                     message: "workflow prompt has no node binding".into(),
                 })?;
+        let hook_node = self.pre_resolve_hook_node_for_agent(agent_id).await;
         self.launch_provider_without_app(
             |app| {
-                let run = app.with_delivered_turn_substitute(agent_id, prompt, |app| {
-                    crate::app::workflow_runtime::start_workflow_provider_run_for_node_from_runtime(
-                        app,
-                        session_id,
-                        agent_id,
-                        workflow_run_id,
-                        node_run_id,
-                    )
-                })?;
+                let run = crate::provider::with_pre_resolved_claude_hook_node(
+                    hook_node.clone(),
+                    || {
+                        app.with_delivered_turn_substitute(agent_id, prompt, |app| {
+                            crate::app::workflow_runtime::start_workflow_provider_run_for_node_from_runtime(
+                                app,
+                                session_id,
+                                agent_id,
+                                workflow_run_id,
+                                node_run_id,
+                            )
+                        })
+                    },
+                )?;
                 Ok((run, ()))
             },
             |_, provider_run_id, ()| Ok(provider_run_id),

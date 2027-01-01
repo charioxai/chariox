@@ -248,7 +248,7 @@ pub fn resolve_browser_controller_node() -> Result<PathBuf, String> {
             "MD-2: configured CHARIOX_NODE_BIN is missing, untrusted, or not a native executable for the browser controller; verify CHARIOX_NODE_BIN and retry".into(),
         ),
         Err(_) => Err(
-            "MD-2: could not locate a trusted Node.js executable (22 or newer) for the browser controller; run Chariox Setup's repair on this machine or install Node.js 22 or newer, or set CHARIOX_NODE_BIN".into(),
+            "MD-2: could not locate a trusted Node.js executable (22 or newer) for the browser controller; install Node.js 22 or newer or set CHARIOX_NODE_BIN".into(),
         ),
     }
 }

@@ -6,7 +6,7 @@ export function appInstallFailureReason(code: string | null): string {
   if (code?.startsWith("app_update_migration_failed_")) code = "app_update_migration_failed"
   switch (code) {
     case "app_install_node_runtime_unavailable":
-      return "This machine has no Node.js 22 or newer that Chariox can use. Run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer, then try again."
+      return "This machine has no Node.js 22 or newer that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again."
     case "app_install_node_configured_unusable":
       return "Chariox is set via CHARIOX_NODE_BIN to use a Node.js that is missing, older than 22, untrusted, or a wrapper script. Point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox."
     case "app_wasm_runtime":

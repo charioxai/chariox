@@ -418,13 +418,39 @@ impl KernelRuntimeState {
         .await
     }
 
-    /// Resolves the Node.js (>= 22) executable needed by Claude hooks or visitor views once on a
+    /// Resolves the Node.js executable needed by Claude hooks or visitor views once on a
     /// blocking thread off the Tokio async worker pool and off every kernel lock.
     pub(crate) async fn pre_resolve_provider_launch_hook_node(
         &self,
         launch_request: &mut crate::provider::LaunchProviderRequest,
     ) -> Result<(), DaemonError> {
         pre_resolve_provider_launch_hook_node_request(launch_request).await
+    }
+
+    /// Resolves Claude's hook Node.js executable off the Tokio worker pool and off every kernel
+    /// lock when `agent_id` runs on Claude, so synchronous `DaemonApp` / workflow launch paths
+    /// reuse it via `with_pre_resolved_claude_hook_node`.
+    pub(crate) async fn pre_resolve_hook_node_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Option<Result<std::path::PathBuf, String>> {
+        let needs_hook_node =
+            self.owned
+                .agent_store
+                .get_agent(agent_id)
+                .ok()
+                .is_some_and(|agent| {
+                    let provider = crate::provider::provider_id_for_launch(agent.provider());
+                    crate::provider::canonical_provider_family(provider) == Some("claude")
+                });
+        if !needs_hook_node {
+            return None;
+        }
+        let resolved = tokio::task::spawn_blocking(crate::provider::resolve_claude_hook_node)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|res| res.map_err(|error| error.to_string()));
+        Some(resolved)
     }
 
     pub async fn start_provider_launch(

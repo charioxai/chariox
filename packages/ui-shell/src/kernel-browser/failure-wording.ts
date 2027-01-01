@@ -47,7 +47,7 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_root_user_unsupported", "the machine's browser cannot run as the root user, so the machine must run as a normal user"],
   ["browser_launch_failed", "the browser could not start on this machine"],
   ["browser_executable_missing", "no browser is installed on this machine"],
-  ["browser_runtime_node_missing", "this machine has no Node.js 22 or newer that Chariox can use. Run Chariox Setup's repair on this machine (Setup brings its own) or install Node.js 22 or newer"],
+  ["browser_runtime_node_missing", "this machine has no Node.js 22 or newer that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then restart Chariox"],
   ["browser_runtime_node_configured_unusable", "CHARIOX_NODE_BIN points to a Node.js that is missing, older than 22, untrusted, or a wrapper script. Point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox"],
   ["browser_controller_missing", "the browser component is not installed on this machine. Run Chariox Setup's repair on this machine"],
   ["desktop_prerequisite_xvfb_unavailable", "the display program Xvfb is missing on this machine. Run Chariox Setup's repair on this machine"],
