@@ -1675,12 +1675,59 @@ browserTest("row 2924: 10. shown bar + open menu (model, account, variant, mode,
   await h.page.waitForTimeout(60)
   assert.equal(await h.page.evaluate(() => globalThis.__closeSignalCount) - beforeFloat, 1, "floating open -> close must fire signal exactly once (no double signal)")
 
-  // 5) First load with hidden bar fires 0 signals.
+  // 5) First load with hidden bar fires 0 signals (both fast and with the floating part held back).
   const hInit = await openHarness(browser, { hidden: true, delayLateMs: 0 })
   t.after(() => hInit.context.close())
-  await hInit.page.locator("[data-prompt-bar]").waitFor({ state: "attached", timeout: 8000 })
+  await hInit.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
   await hInit.page.waitForTimeout(150)
   assert.equal(await hInit.page.evaluate(() => globalThis.__initCloseSignals), 0, "first load with hidden bar must fire 0 signals")
+
+  const hHeld = await openHarness(browser, { hidden: true, delayLateMs: "manual" })
+  t.after(() => hHeld.context.close())
+  await hHeld.page.locator('[data-prompt-bar][data-desktop-hidden-pending="true"]').waitFor({ state: "attached", timeout: 8000 })
+  await hHeld.page.waitForTimeout(150)
+  assert.equal(await hHeld.page.evaluate(() => globalThis.__initCloseSignals), 0, "first load with hidden bar must fire 0 signals while floating part is held back")
+  hHeld.releaseLate()
+  await hHeld.page.locator('[data-prompt-bar][data-desktop-hidden="true"]').waitFor({ state: "attached", timeout: 8000 })
+  await hHeld.page.waitForTimeout(150)
+  assert.equal(await hHeld.page.evaluate(() => globalThis.__initCloseSignals), 0, "first load with hidden bar must fire 0 signals after held-back floating part arrives")
+
+  // 6) Shown bar + open menu, agent hides the bar while the floating part is held back: menu closes once and draft stays.
+  const hLateHide = await openHarness(browser, { hidden: false, delayLateMs: "manual" })
+  t.after(() => hLateHide.context.close())
+  const lateAgentRow = hLateHide.page.locator(".agents-panel [data-agent]").first()
+  await lateAgentRow.waitFor({ state: "visible", timeout: 5000 })
+  await lateAgentRow.click({ timeout: 5000 })
+  await hLateHide.page.locator(".window-frame").first().waitFor({ state: "visible", timeout: 5000 })
+  await hLateHide.page.waitForTimeout(150)
+  const lateTa = hLateHide.page.locator("[data-prompt-input]")
+  await lateTa.click()
+  await lateTa.fill("keep held-hide draft")
+  await hLateHide.page.evaluate(() => {
+    globalThis.__lateHideSignals = 0
+    document.querySelector("[data-prompt-bar]")?.addEventListener("chariox:floating-prompt-closed", () => {
+      globalThis.__lateHideSignals += 1
+    })
+  })
+  await hLateHide.page.locator('[data-prompt-bar] [data-prompt-config-field="model"]').first().click({ timeout: 5000 })
+  await hLateHide.page.locator(".model-chooser-menu").first().waitFor({ state: "visible", timeout: 5000 })
+  await hLateHide.page.evaluate(() => globalThis.__agentHidePrompt(true))
+  await hLateHide.page.waitForTimeout(150)
+  hLateHide.releaseLate()
+  await hLateHide.page.locator('[data-prompt-bar][data-desktop-hidden="true"][data-desktop-floating="false"]').waitFor({ state: "attached", timeout: 8000 })
+  await hLateHide.page.waitForTimeout(80)
+  const lateState = await hLateHide.page.evaluate(() => ({
+    menus: document.querySelectorAll(".provider-menu, .model-chooser-menu, .prompt-plus-menu, .prompt-options-menu, .agent-trigger-menu").length,
+    expandedPromptFields: document.querySelectorAll('[data-prompt-bar] [data-prompt-config-field][aria-expanded="true"]').length,
+    draft: document.querySelector("[data-prompt-input]")?.value,
+    signals: globalThis.__lateHideSignals,
+  }))
+  assert.equal(lateState.menus, 0, "held-back agent hide: open menu must close")
+  assert.equal(lateState.expandedPromptFields, 0, "held-back agent hide: prompt setting menu state must clear")
+  assert.equal(lateState.draft, "keep held-hide draft", "held-back agent hide: draft must be preserved")
+  assert.equal(lateState.signals, 1, "held-back agent hide: signal must fire exactly once")
   assert.deepEqual(h.errors, [])
   assert.deepEqual(hInit.errors, [])
+  assert.deepEqual(hHeld.errors, [])
+  assert.deepEqual(hLateHide.errors, [])
 })
