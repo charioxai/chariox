@@ -667,6 +667,10 @@ test("row 3237: Settings > Apps says the machine cannot be reached while offline
     roomList: { state: "idle" },
     projects: [],
   } as unknown as OutlineKernel
+  const connectingKernel = {
+    ...offlineKernel,
+    connectivity: { state: "connecting" },
+  } as unknown as OutlineKernel
   const connectedKernel = {
     ...offlineKernel,
     connectivity: { state: "connected", protocol: 1100 },
@@ -692,6 +696,19 @@ test("row 3237: Settings > Apps says the machine cannot be reached while offline
   document.body.append(container)
   const root = createRoot(container)
   t.after(async () => { await act(async () => root.unmount()); container.remove() })
+
+  // 0. Connecting machine: must not flash an unreachable alert or claim it cannot restart its browser.
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel: connectingKernel, select: () => undefined }}>
+          <AppsSettings kernels={[connectingKernel]} host={host} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  assert.equal(container.querySelector("[data-apps-unreachable]"), null, "connecting machine must not flash unreachable alert")
+  assert.equal(container.querySelector("[data-empty-apps]"), null, "connecting machine must not claim it cannot restart its browser")
 
   // 1. Offline machine: must say machine cannot be reached, NEVER "This machine cannot restart its browser."
   await act(async () => {

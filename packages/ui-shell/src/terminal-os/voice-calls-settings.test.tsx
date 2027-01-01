@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { createDataStore, decodeWindowResources, deviceLockResource, type DeviceLockState, type KernelId, type KernelLink, type KernelRequest, type OutlineKernel } from "@chariox/terminal-domain"
+import { createDataStore, decodeWindowResources, deviceLockResource, KernelRefusal, type DeviceLockState, type KernelId, type KernelLink, type KernelRequest, type OutlineKernel } from "@chariox/terminal-domain"
 import { startKernelCalls } from "@chariox/terminal-domain/voice/kernel-calls"
 
 import { DataProvider } from "./data/data-context.js"
@@ -308,6 +308,10 @@ test("row 3237: Phone calls recovers by itself after a failed first load once th
   await act(async () => { await Promise.resolve(); await Promise.resolve() })
   assert.ok(host.querySelector("[data-calls-load-error]"), "failed first load shows error row")
 
+  // While reconnecting, polling must not thrash by closing and reopening the active link on every tick.
+  await act(async () => { t.mock.timers.tick(2_000); await Promise.resolve(); await Promise.resolve() })
+  assert.equal(openedLinks, 1, "active reconnecting link must not be closed and reopened while reconnecting")
+
   // Machine reconnects — Phone calls must recover by itself without pressing Try again.
   fail = false
   for (let step = 0; step < 6; step++) {
@@ -320,5 +324,69 @@ test("row 3237: Phone calls recovers by itself after a failed first load once th
   }
   assert.equal(host.querySelector("[data-calls-load-error]"), null, "error clears automatically when machine reconnects")
   assert.equal(host.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Ask me")
-  assert.ok(openedLinks >= 2, "dead link is replaced cleanly after unreachable failure")
+  assert.equal(openedLinks, 1, "reconnected link is reused cleanly")
+})
+
+test("row 3237: explicit KernelRefusal clears cached Phone calls instead of showing offline stale and preserves the live link", async t => {
+  const store = createDataStore({ principal: "person-refusal", persistence: null })
+  let refuse = false
+  let closes = 0
+  const link: KernelLink = {
+    kernelId,
+    async send<T>(_request: KernelRequest) {
+      if (refuse) throw new KernelRefusal("grant ended")
+      return {
+        Call: {
+          result: {
+            event: "status",
+            status: {
+              modem: { state: "no_modem" },
+              policy: {
+                inbound_mode: "ask_owner",
+                allowed_numbers: [],
+                blocked_numbers: [],
+                max_call_duration_secs: 600,
+                quiet_hours: null,
+              },
+              open_calls: [],
+            },
+          },
+        },
+      } as T
+    },
+    onEvent: () => () => {},
+    async watchRoomList() {},
+    async watchResources() { return [] },
+    async watchSession() {},
+    async unwatchSession() {},
+    status: () => ({ state: "ready", protocol: 1100 }),
+    onStatus: () => () => {},
+    async close() { closes++ },
+  }
+  const calls = startKernelCalls(() => link)
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => {
+    store.close()
+    await act(async () => { root.unmount() })
+    host.remove()
+    await calls.close()
+  })
+
+  await act(async () => {
+    root.render(<DataProvider store={store}><VoiceCallsSettings calls={calls} kernel={kernel} /></DataProvider>)
+  })
+  await settle()
+  assert.equal(host.querySelector("[data-calls-inbound-rule] .nav-row-count")?.textContent, "Ask me")
+
+  // Explicit KernelRefusal (even with a non-keyword message like "grant ended") must clear cached values and keep the link alive.
+  refuse = true
+  await act(async () => { root.render(<DataProvider store={store}><div /></DataProvider>) })
+  await act(async () => {
+    root.render(<DataProvider store={store}><VoiceCallsSettings calls={calls} kernel={kernel} /></DataProvider>)
+  })
+  await settle()
+  assert.ok(host.querySelector("[data-calls-load-error]"), "explicit kernel refusal clears stale Phone calls and shows error row")
+  assert.equal(host.querySelector("[data-calls-stale='true']"), null, "explicit refusal must not label cached Phone calls as offline")
+  assert.equal(closes, 0, "explicit kernel refusal must not tear down the live link")
 })

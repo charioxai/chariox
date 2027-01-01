@@ -19,7 +19,7 @@ import { useSlowSetting } from "./choice-row.js"
 import { Icon } from "./icon.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useBrowserH264 } from "./data/use-browser-h264.js"
-import { useBrowserRestart, type BrowserRestartMode, type BrowserRestartProgress } from "./data/use-browser-restart.js"
+import { appsBrowserAvailability, useBrowserRestart, type BrowserRestartMode, type BrowserRestartProgress } from "./data/use-browser-restart.js"
 import { useBrowserSignedInSites, type BrowserSitesState } from "./data/use-browser-signed-in-sites.js"
 import { useSettingsCommands } from "./ui-actions/settings-commands.js"
 import type { UninstallAppTarget } from "./uninstall-app-confirm.js"
@@ -261,8 +261,8 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
   const root = useRef<HTMLDivElement>(null)
   const prevSitesStatusRef = useRef<Map<KernelId, BrowserSitesState["status"]>>(new Map())
   const selected = useSelectedMachine().kernel
-  const targetKernel = selected ? (kernels.find(kernel => kernel.id === selected.id) ?? selected) : null
-  const unreachable = !targetKernel || targetKernel.connectivity.state !== "connected"
+  const browserAvailability = appsBrowserAvailability(kernels, selected, host)
+  const connectingSlow = useSlowSetting(browserAvailability === "connecting")
   const selectedKernels = kernels.filter(kernel => kernel.id === selected?.id && !kernel.shared)
   const allRestartable = host ? kernels.filter(kernel => !kernel.shared && kernelSupportsBrowserRestart(kernel)) : []
   const restartable = allRestartable.filter(kernel => kernel.id === selected?.id)
@@ -315,9 +315,11 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
           <KernelInstalledApps key={`apps:${kernel.id}`} kernel={kernel} navigator={navigator} openApp={openApp} onUninstallApp={onUninstallApp} />
         ))}
         {restartable.length === 0
-          ? unreachable
-            ? <p className="settings-accounts-note" role="alert" data-apps-unreachable>This machine cannot be reached right now. Apps will load when it is back.</p>
-            : <small className="nav-row-count" data-empty-apps>This machine cannot restart its browser.</small>
+          ? browserAvailability === "connecting"
+            ? (connectingSlow ? <small className="nav-row-count" data-apps-connecting>Loading…</small> : null)
+            : browserAvailability === "unreachable"
+              ? <p className="settings-accounts-note" role="alert" data-apps-unreachable>This machine cannot be reached right now. Browser settings will load when it is back.</p>
+              : <small className="nav-row-count" data-empty-apps>This machine cannot restart its browser.</small>
           : restartable.map(kernel => {
             const state = progress.get(kernel.id)
             const supportsSites = kernelSupportsBrowserSignedInSites(kernel)

@@ -179,3 +179,76 @@ test("ToolLoadingSettings stays hidden when disconnected with no remembered valu
   const { host } = await mountToolLoading(t, service, kernel("offline"))
   assert.ok(host.querySelector("[data-tool-loading-settings]") === null)
 })
+
+test("row 3236: ToolLoadingSettings runs supports and read in one RTT on protocol >= 1051, caches support across reopen, and commits in-flight reads after unmount", async t => {
+  const store = createDataStore({ principal: "person-3236", persistence: null })
+  const supportsGate = deferred<boolean>()
+  const readGate = deferred<ToolLoadingValue>()
+  let supportsCalls = 0
+  let readCalls = 0
+  let stallNext = false
+  const service: KernelToolLoading = {
+    supports: () => {
+      supportsCalls++
+      if (stallNext) return new Promise<boolean>(() => {})
+      return supportsGate.promise
+    },
+    read: () => {
+      readCalls++
+      if (stallNext) return new Promise<ToolLoadingValue>(() => {})
+      return readGate.promise
+    },
+    write: async (_id, _target, mode) => mode,
+  }
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => { store.close(); await act(async () => { root.unmount() }); host.remove() })
+
+  const machine = kernel("connected", 1100)
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel: machine, select: () => {} }}>
+          <ToolLoadingSettings service={service} kernels={[machine]} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+
+  // Both supports() and read() must be in flight together in one RTT before supports() resolves.
+  assert.equal(supportsCalls, 1, "supports() called once")
+  assert.equal(readCalls, 1, "read() must start in the same RTT as supports() on protocol >= 1051")
+
+  // Close Settings > Machines before either resolves, then let both resolve after unmount.
+  await act(async () => { root.render(<DataProvider store={store}><div /></DataProvider>) })
+  stallNext = true
+  await act(async () => {
+    supportsGate.resolve(true)
+    readGate.resolve({ assistant: "upfront", roomAgent: "on_demand" })
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+
+  // Reopen with stalled reads -> Frame 1 paints remembered choices immediately without re-asking supports() or showing Loading….
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel: machine, select: () => {} }}>
+          <ToolLoadingSettings service={service} kernels={[machine]} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  assert.equal(host.querySelector("[data-assistant-tool-loading-choice] .nav-row-count")?.textContent, "Ready upfront", "reopen paints remembered Assistant tools on Frame 1")
+  assert.equal(host.querySelector("[data-room-agent-tool-loading-choice] .nav-row-count")?.textContent, "Load as needed", "reopen paints remembered Room agent tools on Frame 1")
+  assert.equal(supportsCalls, 1, "confirmed support is cached across reopen instead of re-querying schema")
+})
