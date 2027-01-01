@@ -156,6 +156,8 @@ struct LockInner {
     last_talk_ended_at: Mutex<Option<std::time::Instant>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     lock_after_dark_talk_stop: std::sync::atomic::AtomicBool,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    talk_started_seq: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -209,6 +211,8 @@ impl LockController {
             last_talk_ended_at: Mutex::new(None),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             lock_after_dark_talk_stop: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            talk_started_seq: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -322,6 +326,13 @@ impl LockController {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(in crate::device) fn talk_started_seq(&self) -> u64 {
+        self.0
+            .talk_started_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn update_talk_press(&self, pressed_ms: Option<u64>, went_dark: bool) {
         if went_dark {
             let had_press = self.0.talk_press.borrow().is_some();
@@ -348,11 +359,20 @@ impl LockController {
         }
         // Row 3370: clearing talk_pressed_ms without went_dark and without talk_stop_ms is not
         // a Power press (Power arrives via stop_talk_from_power, Stop button via LockCommand::Talk).
+        let mut new_press = false;
         self.0.talk_press.send_if_modified(|known| {
             let changed = *known != pressed_ms;
+            if changed && pressed_ms.is_some() {
+                new_press = true;
+            }
             *known = pressed_ms;
             changed
         });
+        if new_press {
+            self.0
+                .talk_started_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
     /// Clears a handled or cancelled press without incrementing `talk_stop` and without
@@ -424,10 +444,16 @@ impl LockController {
             .talk
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let started = known.is_none() && talk.is_some();
         let ended = known.is_some() && talk.is_none();
         let changed = *known != talk;
         *known = talk;
         drop(known);
+        if started {
+            self.0
+                .talk_started_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if ended {
             *self
                 .0
@@ -557,6 +583,17 @@ impl LockController {
         shell_locked: Option<bool>,
         screen_blanked: Option<bool>,
     ) -> bool {
+        self.set_shell_observation_from_probe(shell_locked, screen_blanked, None)
+    }
+
+    pub(in crate::device) fn set_shell_observation_from_probe(
+        &self,
+        shell_locked: Option<bool>,
+        screen_blanked: Option<bool>,
+        talk_seq_before_probe: Option<u64>,
+    ) -> bool {
+        #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
+        let _ = talk_seq_before_probe;
         let mut guard = self.lock_runtime();
         let mut changed = false;
         if let Some(locked) = shell_locked {
@@ -571,18 +608,35 @@ impl LockController {
                 changed = true;
             }
         }
+        #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
         let mut went_dark = false;
+        #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+        let kiosk_file_active = matches!(
+            guard.screen_use,
+            ScreenUse::InUse { .. } | ScreenUse::Idle { .. }
+        );
         if let Some(blanked) = screen_blanked {
             if guard.screen_blanked != blanked {
-                went_dark = blanked && !guard.screen_blanked;
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                {
+                    went_dark = blanked && !guard.screen_blanked;
+                }
                 guard.screen_blanked = blanked;
                 changed = true;
             }
         }
         drop(guard);
         #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-        if went_dark {
-            self.update_talk_press(None, true);
+        {
+            // When the kiosk screen state file is active, watch_kiosk_screen_state already
+            // reports dark transitions synchronously; a slower hardware/D-Bus probe must not
+            // kill a Talk started by a double-press on a lit locked phone. On non-kiosk hosts,
+            // bind each probe to the Talk generation that existed before the probe started.
+            let probe_matches_talk =
+                talk_seq_before_probe.is_none_or(|before| self.talk_started_seq() == before);
+            if went_dark && !kiosk_file_active && probe_matches_talk {
+                self.update_talk_press(None, true);
+            }
         }
         #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
         if changed && !self.is_locked() {
@@ -2137,6 +2191,18 @@ pub mod linux {
                         .connect_rpc(environment, Bus::Session, environment.waits.call)
                         .await
                         .ok();
+                    let screen_use = crate::device_interface::KioskScreenFile::read_use(
+                        environment.runtime_dir.as_deref(),
+                    );
+                    kiosk_in_use = match screen_use {
+                        ScreenUse::InUse { pid, .. } if kiosk_ended != Some(pid) => Some(pid),
+                        _ => None,
+                    };
+                    controller.set_screen_use(match screen_use {
+                        ScreenUse::InUse { .. } if kiosk_in_use.is_none() => ScreenUse::Unknown,
+                        known => known,
+                    });
+                    let talk_seq_before_probe = controller.talk_started_seq();
                     let (shell_locked, screen_blanked) = probe_shell_and_screen(
                         system.as_ref(),
                         session.as_ref(),
@@ -2144,7 +2210,11 @@ pub mod linux {
                         environment.screen_state(),
                     )
                     .await;
-                    if controller.set_shell_observation(Some(shell_locked), Some(screen_blanked)) {
+                    if controller.set_shell_observation_from_probe(
+                        Some(shell_locked),
+                        Some(screen_blanked),
+                        Some(talk_seq_before_probe),
+                    ) {
                         log_debug(
                             "device lock observation changed",
                             serde_json::json!({
@@ -2163,17 +2233,6 @@ pub mod linux {
                         );
                         tell.changed();
                     }
-                    let screen_use = crate::device_interface::KioskScreenFile::read_use(
-                        environment.runtime_dir.as_deref(),
-                    );
-                    kiosk_in_use = match screen_use {
-                        ScreenUse::InUse { pid, .. } if kiosk_ended != Some(pid) => Some(pid),
-                        _ => None,
-                    };
-                    controller.set_screen_use(match screen_use {
-                        ScreenUse::InUse { .. } if kiosk_in_use.is_none() => ScreenUse::Unknown,
-                        known => known,
-                    });
                     let own_screen = has_own_screen(system.as_ref(), environment).await;
                     if controller.set_own_screen(own_screen).await {
                         log_info(
@@ -2532,5 +2591,75 @@ mod row_1409_talk_stop_tests {
         lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
         assert_eq!(*presses.borrow(), Some(800));
         assert!(!stop_event.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn row_3370_late_blank_observation_after_lit_locked_double_press_does_not_stop_talk() {
+        let dir = TestTempDir::new("chariox-row3370-late-probe");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        lock.set_own_screen_for_test();
+        assert!(lock.lock_from_power_or_sleep().await);
+        assert!(lock.is_locked());
+        // Lit, locked phone (screen_blanked=false, kiosk state file active).
+        let _ = lock.set_shell_observation(Some(true), Some(false));
+        let mut stop_event = lock.subscribe_talk_stop_event();
+        let presses = lock.subscribe_talk_press();
+        let _ = *stop_event.borrow_and_update();
+
+        // Press 1 of double-press blanks the screen; press 2 within 0.35 s wakes and starts Talk.
+        lock.update_talk_press(None, true);
+        lock.update_talk_press(Some(900), false);
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        let _ = *stop_event.borrow_and_update();
+
+        // Late hardware/D-Bus probe from press 1 (or reading panel backlight still off) reports
+        // screen_blanked=true after press 2: Talk must go on uninterrupted.
+        let _ = lock.set_shell_observation(Some(true), Some(true));
+        assert_eq!(
+            *presses.borrow(),
+            Some(900),
+            "late blank observation while kiosk file is active must not clear the new Talk press"
+        );
+        assert!(
+            !stop_event.has_changed().unwrap(),
+            "late blank observation must not emit DarkScreen and kill the new Talk"
+        );
+
+        // Non-kiosk host: a probe started BEFORE a new Talk press must not kill the new Talk,
+        // whereas a fresh probe started AFTER the Talk began still stops it on dark screen.
+        let dir2 = TestTempDir::new("chariox-row3370-late-probe-nonkiosk");
+        let non_kiosk = LockController::new(dir2.path().join("lock.json"));
+        non_kiosk.set_own_screen(Some(true)).await;
+        let _ = non_kiosk.set_shell_observation(Some(false), Some(false));
+        let mut stop2 = non_kiosk.subscribe_talk_stop_event();
+        let presses2 = non_kiosk.subscribe_talk_press();
+        let _ = *stop2.borrow_and_update();
+
+        let seq_before_press = non_kiosk.talk_started_seq();
+        non_kiosk.update_talk_press(Some(950), false);
+        non_kiosk.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        let _ = non_kiosk.set_shell_observation_from_probe(
+            Some(false),
+            Some(true),
+            Some(seq_before_press),
+        );
+        assert_eq!(
+            *presses2.borrow(),
+            Some(950),
+            "stale probe begun before Talk started must not clear the new Talk press"
+        );
+        assert!(!stop2.has_changed().unwrap());
+
+        // Reset blanked -> false, then a fresh probe begun AFTER Talk started reports true -> stops Talk.
+        let _ = non_kiosk.set_shell_observation(Some(false), Some(false));
+        let seq_during_talk = non_kiosk.talk_started_seq();
+        let _ = non_kiosk.set_shell_observation_from_probe(
+            Some(false),
+            Some(true),
+            Some(seq_during_talk),
+        );
+        assert!(stop2.has_changed().unwrap());
+        assert_eq!(stop2.borrow_and_update().1, TalkStopSource::DarkScreen);
+        assert_eq!(*presses2.borrow(), None);
     }
 }
