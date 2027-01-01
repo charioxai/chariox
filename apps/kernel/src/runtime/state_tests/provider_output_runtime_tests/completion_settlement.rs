@@ -4091,7 +4091,15 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                 let ready =
                     runtime.take_ready_provider_output_run_ids(crate::session::unix_epoch_ms());
                 assert!(ready.contains(run.id()));
-                runtime.pump_ready_provider_output_run(run.id()).await;
+                // This stub normally uses the PTY pump. Feed its scripted
+                // chunks through the same structured entry point as the first.
+                let refused = runtime
+                    .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+                    .await;
+                assert!(matches!(
+                    refused,
+                    Err(crate::error::DaemonError::StorageFull { .. })
+                ));
                 assert_eq!(copies(), 0);
             }
             tokio::time::advance(std::time::Duration::from_secs(60)).await;
@@ -4116,6 +4124,10 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                         ..crate::provider::ProviderPromptSignalBatch::default()
                     })),
                 );
+            runtime
+                .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
+                .await
+                .unwrap();
         }
     } else {
         tokio::time::sleep(std::time::Duration::from_millis(
