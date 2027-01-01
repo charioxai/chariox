@@ -213,3 +213,112 @@ fn worked_since_is_quiet_except_for_an_unseen_failure() {
     );
     assert!(front(&f.store).is_none());
 }
+
+#[test]
+fn the_accepted_brief_in_another_room_decides_which_finish_may_wake() {
+    let f = tests::Fixture::new();
+    f.apply(Operation::Begin {
+        room: ROOM.into(),
+        agent: LEAD.into(),
+        owner: "owner".into(),
+        prompt: "plan".into(),
+        run: Some("planning".into()),
+        now: 1,
+    });
+    for (n, mode, running, wakes) in [
+        ("delegate", None, false, true),
+        ("brief", Some("inbox_only"), false, false),
+        ("all", Some("every_turn"), true, true),
+    ] {
+        let mut message = occurrence(
+            "orchard",
+            "elm",
+            LEAD,
+            n,
+            "message",
+            json!({"message":"Pick apples","sender_room_id":ROOM,"sender_agent_id":LEAD,"cross_room_child":true,"notify":mode}),
+        );
+        message.urgent = true;
+        let Outcome::Event(brief) = f.apply(Operation::Send {
+            task: "plan".into(),
+            prompt: "plan".into(),
+            event: message,
+        }) else {
+            panic!("missing brief")
+        };
+        let id = brief.transport_prompt_id(false);
+        f.apply(Operation::Attempt {
+            room: "orchard".into(),
+            agent: "elm".into(),
+            sequence: brief.sequence,
+            prompt: id.clone(),
+            target: None,
+            run: Some("picking".into()),
+            now: 2,
+            work: None,
+            through: 0,
+        });
+        f.apply(Operation::Receipt {
+            room: "orchard".into(),
+            agent: "elm".into(),
+            sequence: brief.sequence,
+            state: "accepted".into(),
+            now: 3,
+        });
+        let mut finish = end(
+            "elm",
+            &id,
+            json!({"child_room_id":"orchard","waiting":running}),
+        );
+        finish
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("assigned_by");
+        let row = record(&f.store, finish);
+        assert_eq!(front(&f.store).is_some(), wakes, "{n}");
+        if wakes {
+            handled(&f.store, &row);
+        }
+    }
+}
+
+#[test]
+fn the_quiet_outcome_cannot_lead_or_block_an_urgent_delivery() {
+    let f = tests::Fixture::new();
+    let mut progress = end("ash", "ongoing", json!({"waiting":true}));
+    progress.urgent = true;
+    record(&f.store, progress);
+    assert!(f
+        .store
+        .agent_urgent_delivery_front(ROOM, LEAD)
+        .unwrap()
+        .is_none());
+    let mut error = end(
+        "elm",
+        "refusal",
+        json!({"notify":"inbox_only","success":false,"outcome":{"kind":"model_refused"}}),
+    );
+    error.urgent = true;
+    let error = record(&f.store, error);
+    assert_eq!(
+        error.payload["wake_summary"],
+        "elm: refused by its provider"
+    );
+    assert_eq!(
+        f.store.agent_urgent_delivery_front(ROOM, LEAD).unwrap(),
+        Some(error.clone())
+    );
+    assert_eq!(f.store.agent_read_cursor(&error, None).unwrap(), 0);
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: LEAD.into(),
+        sequence: error.sequence,
+        prompt: "follow".into(),
+        target: None,
+        run: Some("read".into()),
+        now: 4,
+        work: None,
+        through: 0,
+    });
+}
