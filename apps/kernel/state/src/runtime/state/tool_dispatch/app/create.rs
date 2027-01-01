@@ -114,15 +114,7 @@ impl KernelRuntimeState {
             payload: json!({
                 "directory":directory, "app_id":id,
                 "starter_tools": starter.tools,
-                "screen": concat!(
-                    "Work in the returned directory. Edit bundle/ui/view.js and bundle/ui/view.css. ",
-                    "Render into #app using plain JavaScript. The starter saves entries locally. ",
-                    "Both await window.chariox.call('list', {}) and await window.chariox.call('add', {title}) return the full array of {title} entries. ",
-                    "If these fit, keep the handlers and call app_build as soon as the screen works. ",
-                    "For other actions keep app.ts, bundle/schemas/tools.json and app.json agentActions in sync. ",
-                    "Preserve previous edits on retry. The builder supplies the SDK and ui/index.html. ",
-                    "Do not install packages, create HTML files or start a server."
-                )
+                "screen": crate::runtime::metaagent_guides::APP_GUIDE,
             }),
         })
     }
@@ -276,6 +268,7 @@ fn create_source(root: &Path, directory: &Path, id: &str, name: String) -> Resul
         fs::create_dir_all(path.join("bundle/schemas")).map_err(app_error)?;
         for (file, contents) in [
             ("LICENSE", template!("LICENSE")),
+            ("AGENTS.md", crate::runtime::metaagent_guides::APP_GUIDE),
             ("app.ts", template!("app.ts")),
             ("bundle/schemas/tools.json", STARTER_TOOLS),
             ("bundle/ui/view.js", template!("view.js")),

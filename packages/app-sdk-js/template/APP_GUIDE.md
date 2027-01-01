@@ -17,3 +17,5 @@ Implement functions in `app.ts` with `defineApp`. Describe each in `bundle/schem
 Keep entries on the person’s machine with `state.get` and `state.transact` as in the starter. Check the version before writing. Load entries again on open, including on another device. Only temporary choices like the selected tab belong in the screen. Use the SDK for notifications, reminders, files and starting agents only when requested and available.
 
 Build the first usable screen before adding more. Check that closing and reopening preserves data. Have another agent try every action by asking, with the screen open.
+
+If your role is coordination only, give the worker this guide. Do not implement directly in that role. Check the worker’s results with turn_overview or workflow get-run.
