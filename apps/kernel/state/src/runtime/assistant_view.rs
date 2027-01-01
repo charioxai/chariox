@@ -11,10 +11,12 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
         .agents()
         .iter()
         .find(|agent| room.is_assistant_agent(agent))?;
-    // One rule for Room agents and Assistants (Error beats Waiting, matching room list and pane).
+    // One rule for Room agents and Assistants. `agent_live_status` already suppresses held
+    // pending wakes on `AgentState::Error` while preserving real live waits (cards, timers,
+    // running children, watched processes), matching `origin/main` because `AssistantActivity`
+    // has no `Error` variant.
     let activity = match room.agent_live_status(agent.id()) {
         AgentLiveStatus::Working => AssistantActivity::Working,
-        _ if agent.state() == crate::agent::AgentState::Error => AssistantActivity::Idle,
         AgentLiveStatus::Waiting => AssistantActivity::Waiting,
         AgentLiveStatus::Inactive => AssistantActivity::Idle,
     };
@@ -259,6 +261,28 @@ mod tests {
             assistant_view_of(&room, "mac").unwrap().activity,
             AssistantActivity::Idle,
             "failed assistant with queued prompt or pending wake must not show Working or Waiting"
+        );
+
+        // A real live wait (open question card) on an errored Assistant must still report Waiting.
+        room.add_interaction_fixture(
+            crate::session::RuntimeInteraction::new(
+                "card-err-1",
+                "agent-asst",
+                crate::session::RuntimeInteractionKind::Choice,
+                crate::session::RuntimeInteractionLevel::Warning,
+                Some("Approve?".into()),
+                "Need your answer",
+                Vec::new(),
+                None,
+                None,
+                None,
+            )
+            .with_card_type("question"),
+        );
+        assert_eq!(
+            assistant_view_of(&room, "mac").unwrap().activity,
+            AssistantActivity::Waiting,
+            "errored assistant with a live question card must still report Waiting"
         );
     }
 }

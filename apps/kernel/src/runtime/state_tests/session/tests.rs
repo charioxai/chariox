@@ -1759,3 +1759,1014 @@ async fn row2448_row2995_four_running_direct_sub_agents_keep_parent_waiting_ever
         }
     }
 }
+
+/// Row 2448 truth table: every live state checked through `RuntimeSession::agent_live_status`
+/// across all four places — Room list, Room totals, Pane (including explicit `pane.waiting`),
+/// and Assistants view — for both a normal Room and an Assistant Room.
+#[tokio::test]
+async fn row2448_truth_table_all_states_across_all_four_places() {
+    use crate::agent::{
+        AgentInstance, AgentRef, AgentState, GridPosition, UsageLimitStop, UsageLimitStopState,
+    };
+    use crate::durable_state::agent_lifecycle::{ExecutionState, InboxEvent, Outcome};
+    use crate::local::AssistantActivity;
+    use crate::runtime::process_resources::{PreparedDomain, SessionProcessOwner};
+    use crate::runtime::projection::AgentRuntimeStatus;
+    use crate::runtime::room_list_activity::{
+        room_list_agent_activity_summary, room_list_session_activity_summary,
+    };
+    use crate::session::{PromptQueueItem, PromptStatus, SessionAssistant};
+    use chariox_kernel_state::runtime::assistant_view::assistant_view_of;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ExpectedPlaces {
+        room_working: bool,
+        room_error: bool,
+        room_waiting: bool,
+        room_unread: bool,
+        pane_status: AgentRuntimeStatus,
+        pane_waiting: bool,
+        pane_unread: bool,
+        assistant: AssistantActivity,
+    }
+
+    const IDLE: ExpectedPlaces = ExpectedPlaces {
+        room_working: false,
+        room_error: false,
+        room_waiting: false,
+        room_unread: false,
+        pane_status: AgentRuntimeStatus::Idle,
+        pane_waiting: false,
+        pane_unread: false,
+        assistant: AssistantActivity::Idle,
+    };
+    const DONE: ExpectedPlaces = ExpectedPlaces {
+        room_working: false,
+        room_error: false,
+        room_waiting: false,
+        room_unread: true,
+        pane_status: AgentRuntimeStatus::Idle,
+        pane_waiting: false,
+        pane_unread: true,
+        assistant: AssistantActivity::Idle,
+    };
+    const WORKING: ExpectedPlaces = ExpectedPlaces {
+        room_working: true,
+        room_error: false,
+        room_waiting: false,
+        room_unread: false,
+        pane_status: AgentRuntimeStatus::Working,
+        pane_waiting: false,
+        pane_unread: false,
+        assistant: AssistantActivity::Working,
+    };
+    const WAITING: ExpectedPlaces = ExpectedPlaces {
+        room_working: false,
+        room_error: false,
+        room_waiting: true,
+        room_unread: false,
+        pane_status: AgentRuntimeStatus::Idle,
+        pane_waiting: true,
+        pane_unread: false,
+        assistant: AssistantActivity::Waiting,
+    };
+    const ERROR_IDLE_ASST: ExpectedPlaces = ExpectedPlaces {
+        room_working: false,
+        room_error: true,
+        room_waiting: false,
+        room_unread: false,
+        pane_status: AgentRuntimeStatus::Error,
+        pane_waiting: false,
+        pane_unread: false,
+        assistant: AssistantActivity::Idle,
+    };
+    const ERROR_WAITING_ASST: ExpectedPlaces = ExpectedPlaces {
+        room_working: false,
+        room_error: true,
+        room_waiting: false,
+        room_unread: false,
+        pane_status: AgentRuntimeStatus::Error,
+        pane_waiting: false,
+        pane_unread: false,
+        assistant: AssistantActivity::Waiting,
+    };
+
+    #[derive(Debug, Clone, Copy)]
+    enum Case {
+        IdleRead,
+        DoneUnread,
+        WorkingActivePrompt,
+        WorkingSubmittingInbox,
+        WorkingDurablePendingPrompt,
+        WaitingScheduledTimer,
+        WaitingYieldedTask,
+        WaitingHeldCommand,
+        WaitingOpenCard,
+        WaitingRunningChild,
+        WaitingAwaitedWorker,
+        WaitingPendingWakeOnIdle,
+        QuietQueuedMessage,
+        PausedGoalWithDeferredWake,
+        BlockedTaskWithDeferredWake,
+        CancelledPausedGoalThenDoneWithWake,
+        FailedWithQueuedPromptAndDeferredWake,
+        FailedWithLiveTimer,
+        FailedWithLiveCard,
+        FailedWithRunningChild,
+        FailedWithHeldCommand,
+        UsageLimitAskingWithQueuedAndWake,
+        UsageLimitDeclinedWithQueuedAndWake,
+        UsageLimitArmedWithQueuedAndWake,
+        OwnerStoppedWithDeferredWakeAfter35RoomTurns,
+    }
+
+    let cases: &[(Case, &str, ExpectedPlaces)] = &[
+        (Case::IdleRead, "idle (read)", IDLE),
+        (Case::DoneUnread, "done (unread)", DONE),
+        (
+            Case::WorkingActivePrompt,
+            "working (active prompt)",
+            WORKING,
+        ),
+        (
+            Case::WorkingSubmittingInbox,
+            "working (submitting inbox)",
+            WORKING,
+        ),
+        (
+            Case::WorkingDurablePendingPrompt,
+            "working (durable task pending prompt)",
+            WORKING,
+        ),
+        (Case::WaitingScheduledTimer, "waiting (timer)", WAITING),
+        (Case::WaitingYieldedTask, "waiting (yielded task)", WAITING),
+        (
+            Case::WaitingHeldCommand,
+            "waiting (program/held command)",
+            WAITING,
+        ),
+        (Case::WaitingOpenCard, "waiting (open card)", WAITING),
+        (
+            Case::WaitingRunningChild,
+            "waiting (running child)",
+            WAITING,
+        ),
+        (
+            Case::WaitingAwaitedWorker,
+            "waiting (awaited worker)",
+            WAITING,
+        ),
+        (
+            Case::WaitingPendingWakeOnIdle,
+            "waiting (pending wake on idle)",
+            WAITING,
+        ),
+        (Case::QuietQueuedMessage, "quiet queued message", IDLE),
+        (
+            Case::PausedGoalWithDeferredWake,
+            "paused goal + deferred wake",
+            IDLE,
+        ),
+        (
+            Case::BlockedTaskWithDeferredWake,
+            "blocked task + deferred wake",
+            IDLE,
+        ),
+        (
+            Case::CancelledPausedGoalThenDoneWithWake,
+            "cancelled paused goal then done + new wake",
+            WAITING,
+        ),
+        (
+            Case::FailedWithQueuedPromptAndDeferredWake,
+            "failed + queued prompt + deferred wake",
+            ERROR_IDLE_ASST,
+        ),
+        (
+            Case::FailedWithLiveTimer,
+            "failed + live timer",
+            ERROR_WAITING_ASST,
+        ),
+        (
+            Case::FailedWithLiveCard,
+            "failed + live card",
+            ERROR_WAITING_ASST,
+        ),
+        (
+            Case::FailedWithRunningChild,
+            "failed + running child",
+            ERROR_WAITING_ASST,
+        ),
+        (
+            Case::FailedWithHeldCommand,
+            "failed + held command",
+            ERROR_WAITING_ASST,
+        ),
+        (
+            Case::UsageLimitAskingWithQueuedAndWake,
+            "usage limit (asking) + queued + wake",
+            ERROR_IDLE_ASST,
+        ),
+        (
+            Case::UsageLimitDeclinedWithQueuedAndWake,
+            "usage limit (declined) + queued + wake",
+            ERROR_IDLE_ASST,
+        ),
+        (
+            Case::UsageLimitArmedWithQueuedAndWake,
+            "usage limit (armed) + queued + wake",
+            IDLE,
+        ),
+        (
+            Case::OwnerStoppedWithDeferredWakeAfter35RoomTurns,
+            "owner-stopped + deferred wake past 32 Room turns",
+            IDLE,
+        ),
+    ];
+
+    let append_urgent_message = |state: &crate::runtime::state::KernelRuntimeState,
+                                 room_id: &str,
+                                 agent_id: &str,
+                                 occurrence: &str,
+                                 urgent: bool,
+                                 now: u64|
+     -> u64 {
+        let msg = InboxEvent {
+            sequence: 0,
+            room_id: room_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            source_id: "peer-sender".to_owned(),
+            occurrence_id: occurrence.to_owned(),
+            kind: "message".to_owned(),
+            payload: serde_json::json!({ "message": "ping", "sender_agent_id": "peer-sender" }),
+            urgent,
+            reply_requested: false,
+            state: "pending".to_owned(),
+            prompt_id: None,
+            target_prompt_id: None,
+            provider_run_id: None,
+            arrived_at_ms: Some(now),
+            attempted_at_ms: None,
+            submit_epoch: None,
+            resumed_at_ms: None,
+        };
+        let Outcome::Event(ev) = state
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Occur(msg))
+            .unwrap()
+        else {
+            panic!("expected inbox event");
+        };
+        ev.sequence
+    };
+
+    for (case, label, expected) in cases {
+        let case = *case;
+        let label = *label;
+        for as_assistant in [false, true] {
+            let state = crate::test_support::allocation::runtime_with_rooms(1);
+            let mut room = state.owned.session_store.list_all_sessions().pop().unwrap();
+            let owner = room.owner_user_id().to_owned();
+            if as_assistant {
+                room.set_assistant(Some(SessionAssistant::new("Assistant".into())));
+                state
+                    .owned
+                    .session_store
+                    .write()
+                    .restore_session(room.clone());
+            }
+            let mut agent = state
+                .owned
+                .agent_store
+                .get_session_agents(room.id())
+                .pop()
+                .unwrap();
+            let now = crate::session::unix_epoch_ms();
+            let mut held_child = None;
+            let mut awaited_rx = None;
+
+            match case {
+                Case::IdleRead => {}
+                Case::DoneUnread => {
+                    let mut sessions = state.owned.session_store.write();
+                    let mut s = sessions.get_session(room.id()).unwrap();
+                    s.note_agent_output_sequence(agent.id(), 10);
+                    sessions.restore_session(s);
+                }
+                Case::WorkingActivePrompt => {
+                    state
+                        .owned
+                        .prompt_state_owner
+                        .submit_prepared_prompt(
+                            &room,
+                            PromptQueueItem::new(
+                                "p-active",
+                                "att-active",
+                                agent.id(),
+                                "run turn",
+                                PromptStatus::Running,
+                            ),
+                            false,
+                        )
+                        .unwrap();
+                }
+                Case::WorkingSubmittingInbox => {
+                    let seq =
+                        append_urgent_message(&state, room.id(), agent.id(), "occ-sub", true, now);
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::TryAttempt {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-sub".into(),
+                            target: None,
+                            run: None,
+                            now: now + 1,
+                            work: None,
+                            through: seq,
+                        })
+                        .unwrap();
+                }
+                Case::WorkingDurablePendingPrompt => {
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-initial".into(),
+                            run: Some("run-initial".into()),
+                            now,
+                        })
+                        .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::PrepareCatalogContinuation {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-initial".into(),
+                            run: "run-initial".into(),
+                            next_prompt: "task-catalog:p-initial".into(),
+                            now: now + 1,
+                        })
+                        .unwrap();
+                }
+                Case::WaitingScheduledTimer | Case::FailedWithLiveTimer => {
+                    let Outcome::Task(task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-timer".into(),
+                            run: None,
+                            now,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected task");
+                    };
+                    let wake: AgentWake = serde_json::from_value(serde_json::json!({
+                        "id": "wake-table-timer",
+                        "task_id": task.task_id,
+                        "room_id": room.id(),
+                        "agent_id": agent.id(),
+                        "registration_id": "completion-wake-table-timer",
+                        "kind": "timer",
+                        "label": "check later",
+                        "state": "scheduled",
+                        "created_at_ms": now,
+                        "verified_at_ms": now,
+                        "next_due_ms": now + 60_000,
+                        "interval_ms": null,
+                        "command": [],
+                        "match_text": null,
+                        "matched_at_ms": null,
+                        "pid": null,
+                        "exit_code": null,
+                        "fire_count": 0,
+                        "missed_fires": 0,
+                        "last_fired_at_ms": null,
+                        "last_sequence": null,
+                        "last_delivery": null,
+                        "last_delivered_at_ms": null,
+                        "last_acknowledged_at_ms": null,
+                        "alerted_sequence": null
+                    }))
+                    .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::ArmWake {
+                            task: task.task_id,
+                            prompt: "p-timer".into(),
+                            wake: Box::new(wake),
+                        })
+                        .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Settle {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-timer".into(),
+                            run: "run-timer".into(),
+                            has_answer: true,
+                            cancelled: false,
+                            now: now + 5,
+                        })
+                        .unwrap();
+                    if matches!(case, Case::FailedWithLiveTimer) {
+                        agent.set_state(AgentState::Error);
+                        state.owned.agent_store.write().restore_agent(agent.clone());
+                    }
+                }
+                Case::WaitingYieldedTask => {
+                    let Outcome::Task(task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-yield".into(),
+                            run: None,
+                            now,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected task");
+                    };
+                    let wake: AgentWake = serde_json::from_value(serde_json::json!({
+                        "id": "wake-table-yield",
+                        "task_id": task.task_id,
+                        "room_id": room.id(),
+                        "agent_id": agent.id(),
+                        "registration_id": "completion-wake-table-yield",
+                        "kind": "timer",
+                        "label": "yield wait",
+                        "state": "scheduled",
+                        "created_at_ms": now,
+                        "verified_at_ms": now,
+                        "next_due_ms": now + 60_000,
+                        "interval_ms": null,
+                        "command": [],
+                        "match_text": null,
+                        "matched_at_ms": null,
+                        "pid": null,
+                        "exit_code": null,
+                        "fire_count": 0,
+                        "missed_fires": 0,
+                        "last_fired_at_ms": null,
+                        "last_sequence": null,
+                        "last_delivery": null,
+                        "last_delivered_at_ms": null,
+                        "last_acknowledged_at_ms": null,
+                        "alerted_sequence": null
+                    }))
+                    .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::ArmWake {
+                            task: task.task_id.clone(),
+                            prompt: "p-yield".into(),
+                            wake: Box::new(wake),
+                        })
+                        .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Yield {
+                            task: task.task_id,
+                            prompt: "p-yield".into(),
+                            registrations: vec!["completion-wake-table-yield".into()],
+                            cursor: 0,
+                            deadline: Some(now + 60_000),
+                            reason: "waiting for check".into(),
+                            now: now + 2,
+                        })
+                        .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Settle {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-yield".into(),
+                            run: "run-yield".into(),
+                            has_answer: true,
+                            cancelled: false,
+                            now: now + 3,
+                        })
+                        .unwrap();
+                }
+                Case::WaitingHeldCommand | Case::FailedWithHeldCommand => {
+                    let child = std::process::Command::new("sleep")
+                        .arg("30")
+                        .spawn()
+                        .expect("spawn sleep child");
+                    let domain = PreparedDomain::for_tests()
+                        .start(child.id())
+                        .expect("start test process domain");
+                    let key = format!("row2448-table-{}-{as_assistant}", room.id());
+                    domain.bind_key(&key);
+                    domain.list_as(room.id(), SessionProcessOwner::Agent(agent.id().to_owned()));
+                    domain.record_frozen_for_test(child.id());
+                    held_child = Some((child, domain));
+                    if matches!(case, Case::FailedWithHeldCommand) {
+                        agent.set_state(AgentState::Error);
+                        state.owned.agent_store.write().restore_agent(agent.clone());
+                    }
+                }
+                Case::WaitingOpenCard | Case::FailedWithLiveCard => {
+                    let card = RuntimeInteraction::for_kernel_operation(
+                        "card-table-1",
+                        "card-table-1",
+                        "Question",
+                        "Proceed?",
+                        vec![],
+                    )
+                    .with_card_type("Question")
+                    .with_related_agent_id(agent.id().to_owned());
+                    let mut sessions = state.owned.session_store.write();
+                    let mut s = sessions.get_session(room.id()).unwrap();
+                    s.add_interaction_fixture(card);
+                    sessions.restore_session(s);
+                    if matches!(case, Case::FailedWithLiveCard) {
+                        agent.set_state(AgentState::Error);
+                        state.owned.agent_store.write().restore_agent(agent.clone());
+                    }
+                }
+                Case::WaitingRunningChild | Case::FailedWithRunningChild => {
+                    let mut child = AgentInstance::new(
+                        "worker-child-sub",
+                        "ref-child-sub",
+                        room.id(),
+                        Some("Sub".into()),
+                        "codex",
+                        None,
+                        None,
+                        None,
+                        GridPosition::new(1, 0, 1, 1),
+                    );
+                    child.set_parent_agent(Some(AgentRef::local(agent.id())));
+                    state.owned.agent_store.write().restore_agent(child.clone());
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: child.id().into(),
+                            prompt: "p-child".into(),
+                            run: Some("run-child".into()),
+                            now,
+                        })
+                        .unwrap();
+                    if matches!(case, Case::FailedWithRunningChild) {
+                        agent.set_state(AgentState::Error);
+                        state.owned.agent_store.write().restore_agent(agent.clone());
+                    }
+                }
+                Case::WaitingAwaitedWorker => {
+                    awaited_rx = Some(state.owned.agent_run_waiters.register(
+                        agent.id(),
+                        "remote-worker-alpha",
+                        "helper",
+                    ));
+                }
+                Case::WaitingPendingWakeOnIdle => {
+                    append_urgent_message(&state, room.id(), agent.id(), "occ-urgent", true, now);
+                }
+                Case::QuietQueuedMessage => {
+                    append_urgent_message(&state, room.id(), agent.id(), "occ-quiet", false, now);
+                }
+                Case::PausedGoalWithDeferredWake => {
+                    let Outcome::Task(task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-goal".into(),
+                            run: None,
+                            now,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected task");
+                    };
+                    let Outcome::Task(goal_task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::StartGoal {
+                            task: task.task_id,
+                            owner: owner.clone(),
+                            objective: "watch builds".into(),
+                            minutes: 10,
+                            now: now + 1,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected goal task");
+                    };
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::ControlGoal {
+                            task: goal_task.task_id,
+                            owner: owner.clone(),
+                            revision: goal_task.revision,
+                            action: "pause".into(),
+                            value: None,
+                            now: now + 2,
+                        })
+                        .unwrap();
+                    append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-paused",
+                        true,
+                        now + 3,
+                    );
+                }
+                Case::BlockedTaskWithDeferredWake => {
+                    let Outcome::Task(task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-blocked".into(),
+                            run: None,
+                            now,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected task");
+                    };
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Block {
+                            task: task.task_id,
+                            prompt: "p-blocked".into(),
+                            reason: "needs owner reply".into(),
+                        })
+                        .unwrap();
+                    append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-blocked",
+                        true,
+                        now + 2,
+                    );
+                }
+                Case::CancelledPausedGoalThenDoneWithWake => {
+                    let Outcome::Task(task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-goal-cancel".into(),
+                            run: None,
+                            now,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected task");
+                    };
+                    let Outcome::Task(goal_task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::StartGoal {
+                            task: task.task_id,
+                            owner: owner.clone(),
+                            objective: "old goal".into(),
+                            minutes: 10,
+                            now: now + 1,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected goal task");
+                    };
+                    let Outcome::Task(paused_task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::ControlGoal {
+                            task: goal_task.task_id,
+                            owner: owner.clone(),
+                            revision: goal_task.revision,
+                            action: "pause".into(),
+                            value: None,
+                            now: now + 2,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected paused goal");
+                    };
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::ControlGoal {
+                            task: paused_task.task_id,
+                            owner: owner.clone(),
+                            revision: paused_task.revision,
+                            action: "cancel".into(),
+                            value: None,
+                            now: now + 3,
+                        })
+                        .unwrap();
+                    // A later normal turn runs and completes, leaving the cancelled paused goal
+                    // in visible_agent_tasks; a new urgent wake must now show Waiting.
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-after-cancel".into(),
+                            run: None,
+                            now: now + 4,
+                        })
+                        .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Settle {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-after-cancel".into(),
+                            run: "run-after-cancel".into(),
+                            has_answer: true,
+                            cancelled: false,
+                            now: now + 5,
+                        })
+                        .unwrap();
+                    append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-after-goal-cancel",
+                        true,
+                        now + 6,
+                    );
+                }
+                Case::FailedWithQueuedPromptAndDeferredWake => {
+                    agent.set_state(AgentState::Error);
+                    state.owned.agent_store.write().restore_agent(agent.clone());
+                    state
+                        .owned
+                        .prompt_state_owner
+                        .submit_prepared_prompt(
+                            &room,
+                            PromptQueueItem::new(
+                                "p-queued-err",
+                                "att-queued-err",
+                                agent.id(),
+                                "queued while failed",
+                                PromptStatus::Queued,
+                            ),
+                            true,
+                        )
+                        .unwrap();
+                    append_urgent_message(&state, room.id(), agent.id(), "occ-err", true, now);
+                }
+                Case::UsageLimitAskingWithQueuedAndWake
+                | Case::UsageLimitDeclinedWithQueuedAndWake
+                | Case::UsageLimitArmedWithQueuedAndWake => {
+                    let (stop_state, resumes_at_ms) = match case {
+                        Case::UsageLimitAskingWithQueuedAndWake => {
+                            (UsageLimitStopState::Asking, None)
+                        }
+                        Case::UsageLimitDeclinedWithQueuedAndWake => {
+                            (UsageLimitStopState::Declined, None)
+                        }
+                        Case::UsageLimitArmedWithQueuedAndWake => (
+                            UsageLimitStopState::Armed {
+                                at_ms: now + 60_000,
+                            },
+                            Some(now + 60_000),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    agent.set_state(AgentState::Error);
+                    agent.set_usage_limit_stop(Some(UsageLimitStop {
+                        prompt_id: "p-ul".into(),
+                        provider: agent.provider().into(),
+                        account_profile: agent.provider_account_profile().into(),
+                        account_label: "Work".into(),
+                        stopped_at_ms: now,
+                        resumes_at_ms,
+                        refused: 0,
+                        state: stop_state,
+                    }));
+                    state.owned.agent_store.write().restore_agent(agent.clone());
+                    state
+                        .owned
+                        .prompt_state_owner
+                        .submit_prepared_prompt(
+                            &room,
+                            PromptQueueItem::new(
+                                "p-queued-ul",
+                                "att-queued-ul",
+                                agent.id(),
+                                "queued while usage-limited",
+                                PromptStatus::Queued,
+                            ),
+                            true,
+                        )
+                        .unwrap();
+                    append_urgent_message(&state, room.id(), agent.id(), "occ-ul", true, now);
+                }
+                Case::OwnerStoppedWithDeferredWakeAfter35RoomTurns => {
+                    let Outcome::Task(stopped_task) = state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Begin {
+                            owner: owner.clone(),
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            prompt: "p-stopped".into(),
+                            run: None,
+                            now,
+                        })
+                        .unwrap()
+                    else {
+                        panic!("expected task");
+                    };
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::CancelTask {
+                            task: stopped_task.task_id,
+                            owner: owner.clone(),
+                            revision: stopped_task.revision,
+                        })
+                        .unwrap();
+                    let seq = append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-stopped-defer",
+                        true,
+                        now + 2,
+                    );
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Defer {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            now: now + 3,
+                        })
+                        .unwrap();
+                    // Push 35 finished turns from another peer in the same Room so the stopped
+                    // task scrolls past VISIBLE_FINISHED_TASKS (32).
+                    let peer = AgentInstance::new(
+                        "worker-busy-peer",
+                        "ref-busy-peer",
+                        room.id(),
+                        Some("Peer".into()),
+                        "codex",
+                        None,
+                        None,
+                        None,
+                        GridPosition::new(2, 0, 1, 1),
+                    );
+                    state.owned.agent_store.write().restore_agent(peer.clone());
+                    for turn in 0..35u64 {
+                        let p = format!("p-peer-{turn}");
+                        state
+                            .owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::Begin {
+                                owner: owner.clone(),
+                                room: room.id().into(),
+                                agent: peer.id().into(),
+                                prompt: p.clone(),
+                                run: None,
+                                now: now + 10 + turn * 2,
+                            })
+                            .unwrap();
+                        state
+                            .owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::Settle {
+                                room: room.id().into(),
+                                agent: peer.id().into(),
+                                prompt: p,
+                                run: format!("run-peer-{turn}"),
+                                has_answer: true,
+                                cancelled: false,
+                                now: now + 11 + turn * 2,
+                            })
+                            .unwrap();
+                    }
+                }
+            }
+
+            let snap = state.owned.session_snapshot(room.id()).unwrap();
+            let current_agent = snap
+                .agents()
+                .iter()
+                .find(|candidate| candidate.id() == agent.id())
+                .expect("target agent in snapshot");
+            // 1. Room list
+            let room_row = room_list_agent_activity_summary(&snap, current_agent, &owner);
+            assert_eq!(
+                (
+                    room_row.working,
+                    room_row.error,
+                    room_row.waiting,
+                    room_row.unread_idle_output
+                ),
+                (
+                    expected.room_working,
+                    expected.room_error,
+                    expected.room_waiting,
+                    expected.room_unread
+                ),
+                "Room list mismatch for '{label}' (as_assistant={as_assistant})"
+            );
+
+            // 2. Room totals
+            let totals = room_list_session_activity_summary(&snap, &owner);
+            assert_eq!(
+                (
+                    totals.working_agent_count,
+                    totals.error_agent_count,
+                    totals.waiting_agent_count,
+                    totals.unread_idle_agent_count
+                ),
+                (
+                    usize::from(expected.room_working),
+                    usize::from(expected.room_error),
+                    usize::from(expected.room_waiting),
+                    usize::from(expected.room_unread)
+                ),
+                "Room totals mismatch for '{label}' (as_assistant={as_assistant})"
+            );
+
+            // 3. Pane (including explicit `pane.waiting`)
+            let pane_map = state.agent_activity_for_session_with_unread(&snap, Some(&owner));
+            let pane = pane_map.get(agent.id()).expect("target agent in pane");
+            assert_eq!(
+                (pane.status.clone(), pane.waiting, pane.unread_idle_output),
+                (
+                    expected.pane_status.clone(),
+                    expected.pane_waiting,
+                    expected.pane_unread
+                ),
+                "Pane mismatch for '{label}' (as_assistant={as_assistant})"
+            );
+
+            // 4. Assistants view
+            if as_assistant {
+                let asst = assistant_view_of(&snap, "local")
+                    .expect("assistant view")
+                    .activity;
+                assert_eq!(
+                    asst, expected.assistant,
+                    "Assistant view mismatch for '{label}'"
+                );
+            }
+            if matches!(case, Case::OwnerStoppedWithDeferredWakeAfter35RoomTurns) {
+                assert!(
+                    !snap
+                        .agent_tasks()
+                        .iter()
+                        .any(|t| t.agent_id == agent.id() && t.state == ExecutionState::Cancelled),
+                    "stopped task must have scrolled past the 32-task Room cap"
+                );
+            }
+            if let Some(mut rx) = awaited_rx {
+                let _ = state
+                    .owned
+                    .agent_run_waiters
+                    .abandon("remote-worker-alpha", &mut rx);
+            }
+            if let Some((mut child, domain)) = held_child {
+                domain.clear_frozen_for_test(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(domain);
+            }
+        }
+    }
+}

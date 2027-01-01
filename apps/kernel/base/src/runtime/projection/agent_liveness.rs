@@ -597,8 +597,8 @@ pub fn annotate_waits(
         {
             activity.liveness.stalled = false;
         }
-        if has_listed_child_wait(&child_waits)
-            || (has_command_wait && activity.status == AgentRuntimeStatus::Idle)
+        if activity.status == AgentRuntimeStatus::Idle
+            && (has_listed_child_wait(&child_waits) || has_command_wait)
         {
             activity.waiting = true;
             activity.unread_idle_output = false;
@@ -3375,6 +3375,40 @@ mod tests {
                 .unwrap()
                 .detail,
             "agent helper-b"
+        );
+    }
+
+    #[test]
+    fn row2448_second_look_errored_parent_with_running_child_does_not_set_pane_waiting() {
+        let sources = YieldedSources {
+            children: vec![ChildAgent {
+                parent_id: "parent-a".into(),
+                agent_id: "child-w1".into(),
+                task_id: Some("task-w1".into()),
+                room_id: "room".into(),
+                owner_user_id: "owner".into(),
+                label: "sub-agent w1".into(),
+                since_ms: 1_000,
+            }],
+            ..Default::default()
+        };
+        let mut errored = idle_activity();
+        errored.status = AgentRuntimeStatus::Error;
+        let mut errored_map = BTreeMap::from([("parent-a".to_string(), errored)]);
+        annotate_waits(&mut errored_map, &[], &sources, &SourceLabels::default());
+        assert!(
+            !errored_map["parent-a"].waiting,
+            "errored parent with running child must not set pane waiting=true"
+        );
+
+        let mut idle = idle_activity();
+        idle.status = AgentRuntimeStatus::Idle;
+        idle.busy = false;
+        let mut idle_map = BTreeMap::from([("parent-a".to_string(), idle)]);
+        annotate_waits(&mut idle_map, &[], &sources, &SourceLabels::default());
+        assert!(
+            idle_map["parent-a"].waiting,
+            "idle parent with running child must set pane waiting=true"
         );
     }
 }

@@ -1088,7 +1088,11 @@ impl RuntimeSession {
                 task.agent_id == agent_id
                     && (task.state
                         == crate::durable_state::agent_lifecycle::ExecutionState::Blocked
-                        || task.goal.as_ref().is_some_and(|goal| goal.paused))
+                        || (!matches!(
+                            task.state,
+                            crate::durable_state::agent_lifecycle::ExecutionState::Done
+                                | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                        ) && task.goal.as_ref().is_some_and(|goal| goal.paused)))
             })
             || self
                 .agent_work

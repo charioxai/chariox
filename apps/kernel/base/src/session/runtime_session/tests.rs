@@ -621,6 +621,41 @@ fn row2448_second_look_held_pending_wakes_do_not_mark_blocked_paused_or_stopped_
         AgentLiveStatus::Inactive,
         "owner-stopped agent with held urgent message must not show Waiting"
     );
+
+    // 4. A cancelled paused goal left in visible_agent_tasks must NOT suppress future pending wakes.
+    let cancelled_paused = make_room(serde_json::json!({
+        "task_id": "task-cancelled-paused", "room_id": "room", "agent_id": "worker-alpha", "prompt_id": "p4",
+        "provider_run_id": null, "revision": 2, "state": "cancelled", "reason": "Goal cancelled",
+        "goal": crate::durable_state::agent_lifecycle::goals::AgentGoal {
+            schema_version: 1,
+            id: "goal-2".into(),
+            owner_user_id: "local".into(),
+            room_id: "room".into(),
+            agent_id: "worker-alpha".into(),
+            objective: "finish work".into(),
+            original_prompt_id: "p4".into(),
+            legacy_run_id: None,
+            objective_revision: 1,
+            created_at_ms: 1,
+            active_elapsed_ms: 0,
+            waiting_elapsed_ms: 0,
+            state_since_ms: 1,
+            check_in_minutes: 30,
+            next_check_in_ms: None,
+            paused: true,
+            continuation_sequence: 0,
+            check_count: 0,
+            evaluation: None,
+            final_answer: None,
+            evidence: Vec::new(),
+        },
+        "obligations": [], "wait": null, "last_progress_at_ms": 1, "correction_used": false, "pending_prompt_id": null,
+    }));
+    assert_eq!(
+        cancelled_paused.agent_live_status("worker-alpha"),
+        AgentLiveStatus::Waiting,
+        "cancelled paused goal in history must not hide future pending wakes"
+    );
 }
 
 #[test]
