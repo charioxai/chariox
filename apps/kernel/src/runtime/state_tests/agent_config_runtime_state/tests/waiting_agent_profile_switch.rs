@@ -328,21 +328,18 @@ impl WaitingAgentRig {
     }
 
     async fn trigger_wake_and_deliver(&self, occurrence_id: &str) {
-        self.runtime
-            .wake_sink(WAKE_KIND)
-            .occurred(WakeOccurrence {
+        deliver_wake_occurrence(
+            &self.runtime,
+            WakeOccurrence {
                 wake_id: self.wake.id.clone(),
                 occurrence_id: occurrence_id.to_string(),
                 kind: "output_matched".to_string(),
                 payload: serde_json::json!({"result": "ready"}),
                 summary: Some("ready".to_string()),
                 end: Some(WakeEnd::Succeeded),
-            })
-            .expect("wake occurrence should enqueue");
-        self.runtime
-            .sweep_agent_lifecycle_for_test()
-            .await
-            .expect("lifecycle sweep should deliver wake");
+            },
+        )
+        .await;
     }
 
     fn assert_context_handoff_contains(
@@ -401,6 +398,65 @@ impl WaitingAgentRig {
             .remove_terminated_provider_processes(runs)
             .await;
     }
+}
+
+async fn deliver_wake_occurrence(runtime: &KernelRuntimeState, occurrence: WakeOccurrence) {
+    let wake_id = occurrence.wake_id.clone();
+    runtime
+        .wake_sink(WAKE_KIND)
+        .occurred(occurrence)
+        .expect("wake occurrence should enqueue");
+    let sequence = runtime
+        .owned
+        .durable_state_store
+        .agent_wake(&wake_id)
+        .expect("wake lookup should succeed")
+        .expect("wake should exist")
+        .last_sequence
+        .expect("wake occurrence should record an inbox sequence");
+    // `WakeSink::occurred` spawns `schedule_wake_delivery` asynchronously. When that task is
+    // already launching the replacement run, `sweep_agent_lifecycle_for_test` joins it for at most
+    // `IN_FLIGHT_DELIVERY_JOIN_WAIT` (500 ms) before returning `HandedOff`. Wait directly on the
+    // delivery watch channels until this wake's inbox row leaves `pending`/`submitting`.
+    let mut pending_sweeps = 0usize;
+    let mut submitting_waits = 0usize;
+    loop {
+        let state = runtime
+            .owned
+            .durable_state_store
+            .agent_inbox_event(sequence)
+            .expect("inbox event lookup should succeed")
+            .expect("wake inbox event should exist")
+            .0
+            .state;
+        match state.as_str() {
+            "pending" => {
+                pending_sweeps += 1;
+                assert!(
+                    pending_sweeps <= 4,
+                    "wake inbox event {sequence} remained pending after {pending_sweeps} lifecycle sweeps"
+                );
+                runtime
+                    .sweep_agent_lifecycle_for_test()
+                    .await
+                    .expect("lifecycle sweep should deliver wake");
+            }
+            "submitting" => {
+                submitting_waits += 1;
+                assert!(
+                    submitting_waits <= 2,
+                    "wake inbox event {sequence} remained submitting after its in-flight delivery finished"
+                );
+                runtime
+                    .inbox_delivery_flights
+                    .wait_for(sequence, std::time::Duration::from_secs(30))
+                    .await;
+                runtime.wait_for_inbox_deliveries_for_tests().await;
+            }
+            _ => break,
+        }
+    }
+    runtime.wait_for_inbox_deliveries_for_tests().await;
 }
 
 /// 1. Agent waits (`chariox.events.yield`), settings change (provider + account + model), wait
@@ -762,21 +818,18 @@ async fn waiting_agent_changed_then_kernel_restarted_wakes_on_new_settings_with_
         .expect("chariox.wait row should survive restart");
     assert_eq!(restored_wait_row["status"], "running");
 
-    restarted_runtime
-        .wake_sink(WAKE_KIND)
-        .occurred(WakeOccurrence {
+    deliver_wake_occurrence(
+        &restarted_runtime,
+        WakeOccurrence {
             wake_id,
             occurrence_id: "occ-after-restart".to_string(),
             kind: "output_matched".to_string(),
             payload: serde_json::json!({"result": "after-restart"}),
             summary: Some("after-restart".to_string()),
             end: Some(WakeEnd::Succeeded),
-        })
-        .expect("wake occurrence after restart should enqueue");
-    restarted_runtime
-        .sweep_agent_lifecycle_for_test()
-        .await
-        .expect("restarted kernel must deliver wake");
+        },
+    )
+    .await;
 
     let new_run = restarted_runtime
         .owned
