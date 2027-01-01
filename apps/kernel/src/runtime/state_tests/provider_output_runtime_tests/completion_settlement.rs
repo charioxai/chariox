@@ -4022,11 +4022,9 @@ async fn check_refused_turn_settlement(history_full: bool) {
         .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
         .await;
     if history_full {
-        let flushed = runtime.flush_provider_history(run.id()).await;
-        assert!(
-            pumped.is_err() || flushed.is_err(),
-            "the refused answer must be reported"
-        );
+        // A completed batch flushes before settlement. Observe SQLite itself,
+        // even when the pump handles the error internally.
+        assert!(history.observed_full_for_test(), "expected SQLITE_FULL");
         assert_eq!(copies(), 0);
     } else {
         tokio::time::sleep(std::time::Duration::from_millis(

@@ -714,6 +714,8 @@ struct OperationalHistoryWriter {
 struct OperationalHistoryWriterHealth {
     #[cfg(any(test, feature = "test-support"))]
     limit_next_output: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    refused_full: AtomicBool,
     committed_batches: AtomicU64,
     committed_records: AtomicU64,
     max_batch_records: AtomicU64,
@@ -1425,6 +1427,11 @@ impl OperationalHistoryStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn observed_full_for_test(&self) -> bool {
+        self.writer.health.refused_full.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn limit_next_output_pages_for_test(&self) {
         self.writer
             .health
@@ -1655,6 +1662,10 @@ fn commit_operational_history_batch(
             }
         }
         Err(error) => {
+            #[cfg(any(test, feature = "test-support"))]
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+                health.refused_full.store(true, Ordering::Release);
+            }
             send_operational_history_batch_error(batch, error.to_string());
         }
     }
