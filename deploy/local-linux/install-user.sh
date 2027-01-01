@@ -305,6 +305,13 @@ put_symlink() {
   return 0
 }
 
+# Keep each running kernel paired with the exact compiler and SDK it started with.
+app_builder_digest() {
+  local dir=$1
+  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$dir" -cf - . | sha256sum | awk '{print $1}'
+}
+
 compute_release_id() {
   local cli_src=$1 kernel_src=$2 worker_src=$3 node_worker_src=$4 codec_src_dir=$5
   local file
@@ -313,6 +320,7 @@ compute_release_id() {
     for file in "${CODEC_FILES[@]}"; do
       sha256sum -- "$codec_src_dir/$file" | awk '{print $1}'
     done
+    if [[ -n "$builder_digest" ]]; then printf '%s\n' "$builder_digest"; fi
   } | sha256sum | awk '{print substr($1, 1, 32)}'
 }
 
@@ -324,6 +332,9 @@ release_file_matches() {
 release_dir_matches() {
   local dir=$1 cli_src=$2 kernel_src=$3 worker_src=$4 node_worker_src=$5 codec_src_dir=$6
   is_installer_owned_release_dir "$dir" || return 1
+  if [[ -n "$builder_digest" ]]; then
+    [[ "$(app_builder_digest "$dir/share/chariox/app-builder")" == "$builder_digest" ]] || return 1
+  fi
   release_file_matches "$cli_src" "$dir/bin/chariox" 0755 || return 1
   release_file_matches "$kernel_src" "$dir/bin/chariox-kernel" 0755 || return 1
   release_file_matches "$worker_src" "$dir/bin/chariox-app-wasm-worker" 0555 || return 1
@@ -374,6 +385,11 @@ stage_release() {
   for file in "${CODEC_FILES[@]}"; do
     install -m 0644 -- "$codec_src_dir/$file" "$staging/lib/chariox/display-codecs/$file" || die "failed to stage $file"
   done
+  if [[ -n "$builder_digest" ]]; then
+    install -d -m 0755 "$staging/share/chariox"
+    cp -a --no-preserve=ownership -- "$bundle_builder" "$staging/share/chariox/app-builder" || die "failed to stage App builder"
+    [[ "$(app_builder_digest "$staging/share/chariox/app-builder")" == "$builder_digest" ]] || die "App builder changed during installation"
+  fi
   printf 'release_id=%s\n' "$release_id" > "$staging/$RELEASE_MARKER" || die "failed to write release marker"
   chmod 0444 "$staging/$RELEASE_MARKER" || die "failed to set mode on release marker"
   chmod 0755 "$staging" || die "failed to set mode on $staging"
@@ -1050,6 +1066,20 @@ case "$command" in
     cli=$(dirname -- "$kernel")/chariox
     [[ -f "$cli" && -x "$cli" ]] || die "$cli is missing; use the chariox CLI bundled with this kernel"
     bundle_bin=$(dirname -- "$kernel")
+    bundle_builder=$(dirname -- "$bundle_bin")/share/chariox/app-builder
+    builder_digest=
+    # Unbundled development binaries do not include a release manifest or SDK.
+    if [[ -d "$bundle_builder" || -f "$bundle_bin/../manifest.json" ]]; then
+      case "$(uname -m)" in
+        x86_64) builder_arch=linux-x64 ;;
+        aarch64) builder_arch=linux-arm64 ;;
+        *) die "unsupported App builder architecture" ;;
+      esac
+      native="$bundle_builder/app-sdk-tools/node_modules/@esbuild/$builder_arch/bin/esbuild"
+      [[ -f "$bundle_builder/app-sdk-tools/build-node.mjs" && -f "$bundle_builder/app-sdk-js/src/node.js" && -f "$native" && -x "$native" ]] \
+        || die "incomplete App builder in $bundle_builder; reinstall the complete release"
+      builder_digest=$(app_builder_digest "$bundle_builder") || die "failed to read bundled App builder"
+    fi
     bundle_codecs=$(dirname -- "$bundle_bin")/lib/chariox/display-codecs
     if [[ ! -d "$bundle_codecs" ]]; then bundle_codecs=$bundle_bin; fi
     for file in "${CODEC_FILES[@]}"; do
