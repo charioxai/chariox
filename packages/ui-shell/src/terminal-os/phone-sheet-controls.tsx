@@ -14,6 +14,7 @@ warmHeadStyle("phone-work-sheet", phoneWorkSheetStyles)
 
 const controls = "button:not(:disabled), input:not(:disabled):not([type=hidden]), textarea:not(:disabled), select:not(:disabled), [href], [tabindex='0']"
 const sheets: HTMLElement[] = []
+const scrims = new Map<HTMLElement, HTMLDivElement>()
 const covered = new Map<HTMLElement, () => void>()
 let lastContainedFocus: HTMLElement | null = null
 type PendingRestore = {
@@ -57,6 +58,7 @@ function coverBackground() {
     }
   }
   for (const element of next) if (!covered.has(element) && !element.inert) covered.set(element, cover(element, Boolean(top?.closest(".shell-overlay"))))
+  for (const [sheet, scrim] of scrims) scrim.style.visibility = sheet === top ? "" : "hidden"
 }
 
 /**
@@ -217,6 +219,8 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, onHome, open
       // Append rather than insertBefore so Blink does not invalidate following .shell siblings;
       // the open menu sits on --z-menu, strictly above scrim's --z-sheet, preserving identical stacking order.
       sheet.parentElement.appendChild(scrim)
+      scrims.set(sheet, scrim)
+      coverBackground()
     }
     scrimRef.current = scrim
     viewport?.addEventListener("resize", resize)
@@ -266,6 +270,7 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, onHome, open
       }
       delete sheet.dataset.sheetGone
       releasePhoneOverlay?.()
+      scrims.delete(sheet)
       scrim?.remove()
       shellObserver?.disconnect()
       sheets.splice(sheets.indexOf(sheet), 1)
@@ -330,7 +335,15 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, onHome, open
         pending.deferredFocus.push(applyFocus)
         return
       }
-      ;(sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+      const keyboardOpener = (() => {
+        if (!opener) return true
+        try { return opener.matches(":focus-visible") } catch { return true }
+      })()
+      const target = sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]")
+        ?? (keyboardOpener ? sheet.querySelector<HTMLElement>(controls) : null)
+        ?? (sheet.hasAttribute("tabindex") ? sheet : sheet.querySelector<HTMLElement>(controls))
+        ?? sheet
+      target.focus({ preventScroll: true })
     }
     const view = sheet.ownerDocument.defaultView
     if (deferFocus && typeof view?.requestAnimationFrame === "function") {

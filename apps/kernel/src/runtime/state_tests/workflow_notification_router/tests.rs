@@ -956,3 +956,567 @@ fn a02_security_g11_workflow_child_binds_only_the_invoking_task() {
     drop(runtime);
     cleanup(f);
 }
+
+#[tokio::test]
+async fn row_3395_notification_sources_order_names_ended_rooms_and_agent_parity() {
+    let mut f = Fixture::new();
+    let (live_wf, _, live_pub) = f.workflow("review-new-library-versions");
+    let live_room = f.session.clone();
+    // Create three extra Rooms: one unsubscribed ended Room, one subscribed ended Room,
+    // and one live sibling Room to check Room title scoping.
+    let mk_room = |f: &mut Fixture, alias: &str, agent_id: &str| {
+        let mut s = f
+            .sessions
+            .create_session(crate::session::CreateSessionRequest::new(
+                "workspace",
+                "worktree",
+            ))
+            .unwrap();
+        s.set_alias(Some(alias.into()));
+        s.set_agents(vec![crate::agent::AgentInstance::new(
+            "agent",
+            agent_id,
+            s.id(),
+            None,
+            "dev-stub",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        )]);
+        let id = s.id().to_owned();
+        f.sessions.restore_session(s);
+        id
+    };
+    let ended_room_id = mk_room(&mut f, "Old Room", "ended-agent");
+    f.session = ended_room_id.clone();
+    let (ended_wf, _, _) = f.workflow("stale-workflow");
+    let sub_ended_room_id = mk_room(&mut f, "Retired Room", "retired-agent");
+    f.session = sub_ended_room_id.clone();
+    let (sub_ended_wf, _, _) = f.workflow("subscribed-old-wf");
+    let other_live_room_id = mk_room(&mut f, "Releases", "releases-agent");
+    f.session = other_live_room_id.clone();
+    let (other_live_wf, _, _) = f.workflow("release-notes");
+    f.session = live_room.clone();
+    let mut live_sess = f.sessions.get_session(&live_room).unwrap();
+    live_sess.set_alias(Some("Garden".into()));
+    let agent = live_sess.agents()[0].clone();
+    f.sessions.restore_session(live_sess);
+
+    let mut cfg = router_config(&f);
+    cfg.machine_name_for_tests = Some("Orchard".into());
+    cfg.room_agent_tools = true;
+    let app = DaemonApp::bootstrap(cfg).unwrap();
+    let router = router_on(&mut f, app);
+    let runtime = router.runtime_state();
+
+    // Register an App installation with a signed icon and an AppEvent source so we verify
+    // icon enrichment + room_title workspace fallback alongside ended-Room exclusion.
+    let gh_icon = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6'/></svg>";
+    let crate::durable_state::apps::AppRegistryOutcome::Update(staged) = runtime
+        .owned
+        .durable_state_store
+        .mutate_app_installation(
+            "local",
+            crate::durable_state::apps::AppRegistryMutation::CreateAndStage {
+                installation_id: "inst-github".into(),
+                release: chariox_app_runtime::installation::ReleaseMetadata {
+                    app_id: "com.chariox.github".into(),
+                    version: "1.0.0".into(),
+                    publisher_id: "com.chariox".into(),
+                    package_digest: format!("sha256:{:064x}", 1),
+                    schema_version: 2,
+                    capabilities_digest: format!("sha256:{:064x}", 2),
+                    catalog_digest: format!("sha256:{:064x}", 3),
+                    view_digest: format!("sha256:{:064x}", 4),
+                    display_name: Some("GitHub".into()),
+                    icon: Some(gh_icon.into()),
+                    window_mode: None,
+                    links: Vec::new(),
+                    has_view: true,
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected staged app installation");
+    };
+    runtime
+        .owned
+        .durable_state_store
+        .mutate_app_installation(
+            "local",
+            crate::durable_state::apps::AppRegistryMutation::Decide {
+                token: staged.token.clone(),
+                decision: chariox_app_runtime::installation::CapabilityDecision::Approved {
+                    approval: chariox_app_runtime::installation::CapabilityApproval {
+                        decision_id: "row3395".into(),
+                        authority_ref: "row3395".into(),
+                    },
+                },
+                now_ms: 2,
+            },
+        )
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .mutate_app_installation(
+            "local",
+            crate::durable_state::apps::AppRegistryMutation::Quiesce {
+                token: staged.token.clone(),
+                now_ms: 3,
+            },
+        )
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .mutate_app_installation(
+            "local",
+            crate::durable_state::apps::AppRegistryMutation::MarkPrepared {
+                token: staged.token.clone(),
+                now_ms: 4,
+            },
+        )
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .mutate_app_installation(
+            "local",
+            crate::durable_state::apps::AppRegistryMutation::Commit {
+                token: staged.token,
+                now_ms: 5,
+            },
+        )
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .notify(NotificationOperation::Register(SourceAdmission {
+            source: WorkflowNotificationSource {
+                kind: NotificationSourceKind::AppEvent,
+                source_id: "app_github_pr".into(),
+                owner_user_id: "local".into(),
+                kernel_id: runtime.owned.config_projection.snapshot().daemon_id,
+                session_id: "inst-github".into(),
+                workflow_id: "route-gh".into(),
+                exit_node_id: "pr_opened".into(),
+                enabled: true,
+                available: true,
+                name: "pr_opened".into(),
+                exit_ordinal: 0,
+                display_name: "GitHub · Pull request opened".into(),
+                options: Vec::new(),
+            },
+            workflow_json: "{}".into(),
+        }))
+        .unwrap();
+
+    // Register both workflow exits through the real request path, then end the second Room.
+    runtime
+        .execute_workflow_notification_request(
+            LocalDaemonRequest::RegisterWorkflowNotificationSource(
+                RegisterWorkflowNotificationSourceRequest {
+                    session_id: f.session.clone(),
+                    workflow_ref: live_wf.clone(),
+                    enabled: true,
+                    exit_node_id: "exit-1".into(),
+                },
+            ),
+            "local",
+        )
+        .unwrap();
+    let LocalDaemonResponse::WorkflowNotificationSourceRegistered {
+        source: ended_source,
+    } = runtime
+        .execute_workflow_notification_request(
+            LocalDaemonRequest::RegisterWorkflowNotificationSource(
+                RegisterWorkflowNotificationSourceRequest {
+                    session_id: ended_room_id.clone(),
+                    workflow_ref: ended_wf.clone(),
+                    enabled: true,
+                    exit_node_id: "exit-1".into(),
+                },
+            ),
+            "local",
+        )
+        .unwrap()
+    else {
+        panic!("expected WorkflowNotificationSourceRegistered");
+    };
+    let ended_source_id = ended_source.source_id;
+    let LocalDaemonResponse::WorkflowNotificationSourceRegistered {
+        source: sub_ended_source,
+    } = runtime
+        .execute_workflow_notification_request(
+            LocalDaemonRequest::RegisterWorkflowNotificationSource(
+                RegisterWorkflowNotificationSourceRequest {
+                    session_id: sub_ended_room_id.clone(),
+                    workflow_ref: sub_ended_wf.clone(),
+                    enabled: true,
+                    exit_node_id: "exit-1".into(),
+                },
+            ),
+            "local",
+        )
+        .unwrap()
+    else {
+        panic!("expected WorkflowNotificationSourceRegistered");
+    };
+    let sub_ended_source_id = sub_ended_source.source_id;
+    runtime
+        .execute_workflow_notification_request(
+            LocalDaemonRequest::RegisterWorkflowNotificationSource(
+                RegisterWorkflowNotificationSourceRequest {
+                    session_id: other_live_room_id.clone(),
+                    workflow_ref: other_live_wf.clone(),
+                    enabled: true,
+                    exit_node_id: "exit-1".into(),
+                },
+            ),
+            "local",
+        )
+        .unwrap();
+    // Subscribe live_room's workflow endpoint to sub_ended_source_id BEFORE ending sub_ended_room_id.
+    runtime
+        .execute_workflow_notification_request(
+            LocalDaemonRequest::AttachWorkflowNotification(AttachWorkflowNotificationRequest {
+                session_id: live_room.clone(),
+                source_id: sub_ended_source_id.clone(),
+                publication_ref: live_pub.clone(),
+            }),
+            "local",
+        )
+        .unwrap();
+    {
+        let mut sessions = runtime.owned.session_store.write();
+        for id in [&ended_room_id, &sub_ended_room_id] {
+            let mut ended_sess = sessions.get_session(id).unwrap();
+            assert!(ended_sess.transition_to(crate::session::SessionStatus::Ended));
+            sessions.restore_session(ended_sess);
+        }
+    }
+    let (stored, _, _) = runtime
+        .owned
+        .durable_state_store
+        .notification_inventory("local")
+        .unwrap();
+    runtime
+        .owned
+        .ensure_person_cards_notification_source("local", &stored)
+        .unwrap();
+    runtime
+        .owned
+        .ensure_kernel_presence_notification_source("local", &stored)
+        .unwrap();
+
+    // Cache one offline peer ("Cedar") and one online peer ("Willow") — offline cached first on purpose.
+    let offline_peer = "kernel-offline-cedar".to_owned();
+    let online_peer = "kernel-online-willow".to_owned();
+    runtime
+        .owned
+        .durable_state_store
+        .notify(NotificationOperation::Cache {
+            owner: "local".into(),
+            kernel: offline_peer.clone(),
+            sources: vec![WorkflowNotificationSourceSummary {
+                kind: NotificationSourceKind::PersonCards,
+                source_id: "person_cards_cedar".into(),
+                kernel_id: offline_peer.clone(),
+                session_id: offline_peer.clone(),
+                workflow_id: "person_cards".into(),
+                exit_node_id: "event".into(),
+                exit_ordinal: 0,
+                name: "person_cards".into(),
+                display_name: "Cards that need you".into(),
+                available: false,
+                options: Vec::new(),
+                machine_name: Some("Cedar".into()),
+                room_title: None,
+                icon: None,
+            }],
+        })
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .notify(NotificationOperation::Cache {
+            owner: "local".into(),
+            kernel: online_peer.clone(),
+            sources: vec![
+                WorkflowNotificationSourceSummary {
+                    kind: NotificationSourceKind::AppEvent,
+                    source_id: "app_mail_willow".into(),
+                    kernel_id: online_peer.clone(),
+                    session_id: "inst-mail".into(),
+                    workflow_id: "route-mail".into(),
+                    exit_node_id: "new_message".into(),
+                    exit_ordinal: 0,
+                    name: "new_message".into(),
+                    display_name: "Mail · New message".into(),
+                    available: true,
+                    options: Vec::new(),
+                    machine_name: Some("Willow".into()),
+                    room_title: None,
+                    icon: Some(gh_icon.into()),
+                },
+                WorkflowNotificationSourceSummary {
+                    kind: NotificationSourceKind::Device,
+                    source_id: "device_willow".into(),
+                    kernel_id: online_peer.clone(),
+                    session_id: online_peer.clone(),
+                    workflow_id: "device".into(),
+                    exit_node_id: "event".into(),
+                    exit_ordinal: 0,
+                    name: "Device events".into(),
+                    display_name: "Device events".into(),
+                    available: true,
+                    options: Vec::new(),
+                    machine_name: Some("Willow".into()),
+                    room_title: None,
+                    icon: None,
+                },
+            ],
+        })
+        .unwrap();
+
+    // ListWorkflowNotifications: unsubscribed ended Room excluded, subscribed ended Room kept
+    // unavailable with its display name, Workflows before Machines, online before offline.
+    let list_req =
+        LocalDaemonRequest::ListWorkflowNotifications(ListWorkflowNotificationsRequest {
+            session_id: f.session.clone(),
+        });
+    let LocalDaemonResponse::WorkflowNotifications {
+        sources,
+        subscriptions,
+        ..
+    } = runtime
+        .execute_workflow_notification_request(list_req.clone(), "local")
+        .unwrap()
+    else {
+        panic!("expected WorkflowNotifications");
+    };
+    assert!(
+        !sources.iter().any(|s| s.source_id == ended_source_id),
+        "unsubscribed workflows of ended Rooms must not be listed: {sources:?}"
+    );
+    let sub_ended = sources
+        .iter()
+        .find(|s| s.source_id == sub_ended_source_id)
+        .expect("subscribed ended-Room workflow must stay named for existing bindings");
+    assert_eq!(sub_ended.display_name, "subscribed-old-wf");
+    assert!(!sub_ended.available);
+    assert!(
+        subscriptions
+            .iter()
+            .any(|s| s.source_id == sub_ended_source_id && !s.source_available),
+        "existing subscription to ended Room must be marked unavailable: {subscriptions:?}"
+    );
+    let other_live = sources
+        .iter()
+        .find(|s| s.display_name == "release-notes")
+        .expect("sibling live Room workflow present for owner");
+    assert_eq!(other_live.room_title.as_deref(), Some("Releases"));
+
+    // A non-owner grant sees room_title only for the requested Room, not sibling Rooms.
+    let grant = runtime.insert_access_grant_for_test(&live_room);
+    let LocalDaemonResponse::WorkflowNotifications {
+        sources: granted_sources,
+        ..
+    } = runtime
+        .with_external_command_authority(Some((grant.as_str(), &list_req)))
+        .execute_workflow_notification_request(list_req, "local")
+        .unwrap()
+    else {
+        panic!("expected WorkflowNotifications for grant");
+    };
+    let granted_own = granted_sources
+        .iter()
+        .find(|s| s.display_name == "review-new-library-versions")
+        .expect("own Room workflow visible to grant");
+    assert_eq!(granted_own.room_title.as_deref(), Some("Garden"));
+    let granted_other = granted_sources
+        .iter()
+        .find(|s| s.display_name == "release-notes")
+        .expect("home kernel workflow visible to grant");
+    assert_eq!(
+        granted_other.room_title, None,
+        "room_title must be omitted for other Rooms outside owner scope"
+    );
+
+    let app_pos = sources
+        .iter()
+        .position(|s| s.source_id == "app_github_pr")
+        .expect("app event source present");
+    assert_eq!(
+        sources[app_pos].icon.as_deref(),
+        Some(gh_icon),
+        "installed App icon must be attached to AppEvent summaries"
+    );
+    // Installed App name must match across installation projection (person list) and agent list.
+    let installed_github = runtime
+        .owned
+        .durable_state_store
+        .get_app_installation("local", "inst-github")
+        .unwrap();
+    let agent_app_name =
+        crate::runtime::state::tool_dispatch::notification::installed_app_display_name(
+            &installed_github,
+        );
+    let projected_github =
+        crate::runtime::app_control::projection::installation(installed_github.clone());
+    let person_app_name = projected_github
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&projected_github.app_id)
+        .to_owned();
+    assert_eq!(person_app_name, "GitHub");
+    assert_eq!(
+        agent_app_name, person_app_name,
+        "installed App display name must match in person and agent lists"
+    );
+    let mut unnamed_github = installed_github;
+    if let Some(active) = unnamed_github.active.as_mut() {
+        active.release.display_name = None;
+    }
+    let projected_unnamed =
+        crate::runtime::app_control::projection::installation(unnamed_github.clone());
+    assert_eq!(
+        crate::runtime::state::tool_dispatch::notification::installed_app_display_name(
+            &unnamed_github
+        ),
+        projected_unnamed
+            .display_name
+            .as_deref()
+            .unwrap_or(&projected_unnamed.app_id),
+        "fallback to app_id must also match in person and agent lists"
+    );
+    assert_eq!(
+        sources[app_pos].display_name,
+        "GitHub · Pull request opened"
+    );
+    let wf_pos = sources
+        .iter()
+        .position(|s| s.display_name == "review-new-library-versions")
+        .expect("live workflow present");
+    assert_eq!(sources[wf_pos].room_title.as_deref(), Some("Garden"));
+    assert_eq!(sources[wf_pos].machine_name.as_deref(), Some("Orchard"));
+    let willow_pos = sources
+        .iter()
+        .position(|s| s.source_id == "device_willow")
+        .expect("online peer machine source present");
+    let cedar_pos = sources
+        .iter()
+        .position(|s| s.source_id == "person_cards_cedar")
+        .expect("offline peer machine source present");
+    assert!(
+        app_pos < wf_pos && wf_pos < willow_pos && willow_pos < cedar_pos,
+        "expected Apps before Workflows before online Machines before offline Machines: app={app_pos} wf={wf_pos} willow={willow_pos} cedar={cedar_pos}"
+    );
+
+    // Agent tool chariox.notification_sources must return the same groups (Apps, Workflows, Machines),
+    // with machines grouped and online before offline, and no ended-Room workflow.
+    let session = runtime
+        .owned
+        .session_store
+        .read()
+        .get_session(&f.session)
+        .unwrap();
+    runtime.owned.agent_store.restore_agent(agent.clone());
+    let run = runtime
+        .owned
+        .provider_store
+        .launch_run_detached(
+            crate::provider::LaunchProviderRequest::new(
+                &f.session,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "room-model",
+            )
+            .with_agent_id(agent.id())
+            .with_owner_user_id(agent.owner_user_id()),
+        )
+        .unwrap();
+    let tool_out = runtime
+        .with_room_provider_origin(Some(agent.id()), Some(run.id()))
+        .dispatch_notification_tool(
+            &session,
+            &agent,
+            crate::transport::runtime_tools::NOTIFICATION_SOURCES,
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(
+        tool_out["groups"],
+        serde_json::json!(["Apps", "Workflows", "Machines"]),
+        "agent tool must omit Feeds when none exist and keep canonical group order: {tool_out}"
+    );
+    assert!(
+        tool_out.get("feeds").is_none(),
+        "agent tool must omit feeds array when none exist: {tool_out}"
+    );
+    let with_feed =
+        crate::runtime::state::tool_dispatch::notification::notification_sources_payload(
+            vec![serde_json::json!({
+                "kind": "feed",
+                "display_name": "Software updates",
+                "available": true,
+            })],
+            tool_out["apps"].as_array().cloned().unwrap_or_default(),
+            tool_out["workflows"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            tool_out["machines"].as_array().cloned().unwrap_or_default(),
+        );
+    assert_eq!(
+        with_feed["groups"],
+        serde_json::json!(["Feeds", "Apps", "Workflows", "Machines"]),
+        "agent tool must place Feeds first as soon as a feed exists: {with_feed}"
+    );
+    assert_eq!(with_feed["feeds"].as_array().map(Vec::len), Some(1));
+    let agent_apps = tool_out["apps"].as_array().unwrap();
+    assert!(
+        agent_apps
+            .iter()
+            .any(|a| a["display_name"] == "Mail · New message" && a["machine_name"] == "Willow"),
+        "agent list must expose App events with matching display names: {agent_apps:?}"
+    );
+    let machines = tool_out["machines"]
+        .as_array()
+        .expect("agent tool must group machine sources under machines");
+    assert!(
+        machines.iter().any(|m| m["machine_name"] == "Orchard"),
+        "home machine must appear by name Orchard: {machines:?}"
+    );
+    assert_eq!(
+        machines.last().and_then(|m| m["available"].as_bool()),
+        Some(false),
+        "offline machine must appear at the end of machines: {machines:?}"
+    );
+    let workflows = tool_out["workflows"].as_array().unwrap();
+    assert!(
+        !workflows
+            .iter()
+            .any(|w| w["source"]["workflow"]["source_id"] == ended_source_id),
+        "ended Room workflow must not appear in agent tool: {workflows:?}"
+    );
+    assert!(
+        !workflows
+            .iter()
+            .any(|w| w["display_name"] == "Cards that need you"
+                || w["display_name"] == "Device events"),
+        "machine sources must not be mixed into workflows: {workflows:?}"
+    );
+
+    drop((router, runtime));
+    cleanup(f);
+}

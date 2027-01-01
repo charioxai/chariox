@@ -681,7 +681,9 @@ impl DurableKernelStateStore {
         owner: &str,
     ) -> Result<Vec<crate::local::WorkflowNotificationSourceSummary>, DaemonError> {
         let db = self.lock_connection("notification sources")?;
-        let mut q=db.prepare("SELECT payload_json FROM workflow_notification_source_cache WHERE owner_id=?1 LIMIT 128").map_err(sql)?;
+        let mut q = db
+            .prepare("SELECT payload_json FROM workflow_notification_source_cache WHERE owner_id=?1 ORDER BY kernel_id LIMIT 128")
+            .map_err(sql)?;
         let rows = q
             .query_map([owner], |r| r.get::<_, String>(0))
             .map_err(sql)?;

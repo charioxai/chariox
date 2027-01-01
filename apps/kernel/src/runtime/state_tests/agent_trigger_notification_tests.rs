@@ -329,6 +329,9 @@ async fn a_notification_trigger_follows_the_availability_of_its_remote_source() 
                     display_name: "Studio pipeline".into(),
                     available: true,
                     options: Vec::new(),
+                    machine_name: None,
+                    room_title: None,
+                    icon: None,
                 }],
             })
             .unwrap();

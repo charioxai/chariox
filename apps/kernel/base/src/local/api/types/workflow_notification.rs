@@ -148,6 +148,15 @@ pub struct WorkflowNotificationSourceSummary {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<NotificationSourceOption>,
+    /// Human-readable machine name for this source's kernel (never a raw kernel ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
+    /// Human-readable Room title for Room-scoped sources (workflows and owner actions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_title: Option<String>,
+    /// Optional signed App icon (`data:` URL) for `AppEvent` sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

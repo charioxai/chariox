@@ -503,7 +503,7 @@ impl KernelRuntimeState {
                             .owned
                             .durable_state_store
                             .notification_inventory(owner)?;
-                        let sources = summaries(
+                        let mut sources = summaries(
                             &sessions,
                             &sources
                                 .into_iter()
@@ -514,6 +514,7 @@ impl KernelRuntimeState {
                                 })
                                 .collect::<Vec<_>>(),
                         );
+                        self.enrich_source_summaries(owner, &mut sources);
                         Ok(RelayPeerResponse::WorkflowNotificationSources {
                             protocol_version: VERSION,
                             sources,
@@ -762,9 +763,16 @@ pub fn accepted_source_list(
     mut sources: Vec<WorkflowNotificationSourceSummary>,
 ) -> Option<Vec<WorkflowNotificationSourceSummary>> {
     if store::cap_user_sources(&mut sources, |s| s.kind)
-        || sources
-            .iter()
-            .any(|s| s.kernel_id != kernel || s.name.len() > 512 || s.display_name.len() > 520)
+        || sources.iter().any(|s| {
+            s.kernel_id != kernel
+                || s.name.len() > 512
+                || s.display_name.len() > 520
+                || s.machine_name.as_ref().is_some_and(|n| n.len() > 256)
+                || s.room_title.as_ref().is_some_and(|t| t.len() > 256)
+                || s.icon
+                    .as_ref()
+                    .is_some_and(|i| i.len() > 65_536 || !i.starts_with("data:"))
+        })
     {
         return None;
     }

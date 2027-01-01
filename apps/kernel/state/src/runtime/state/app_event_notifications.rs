@@ -123,8 +123,14 @@ impl KernelRuntimeOwnedState {
                     use sha2::Digest;
                     let route_id =
                         crate::durable_state::workflow_notifications::app_event::OUTGOING_ROUTE_ID;
+                    let app_label = inst
+                        .data_release()
+                        .and_then(|data| data.release.display_name.as_deref())
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&inst.app_id);
                     let (name, display_name) =
-                        naming::app_event_names(&event_name, Some(&inst.app_id));
+                        naming::app_event_names(&event_name, Some(app_label));
                     let source = WorkflowNotificationSource {
                         kind: NotificationSourceKind::AppEvent,
                         source_id: format!(

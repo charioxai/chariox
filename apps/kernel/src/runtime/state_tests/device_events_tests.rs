@@ -51,10 +51,11 @@ impl Rig {
     /// The machine's device source as the agent's own source list shows it.
     async fn device_source(&self) -> Option<serde_json::Value> {
         let sources = self.tool("chariox.notification_sources", json!({})).await;
-        sources["workflows"]
+        sources["machines"]
             .as_array()
             .unwrap()
             .iter()
+            .flat_map(|machine| machine["sources"].as_array().into_iter().flatten())
             .find(|source| source["display_name"] == "Device events")
             .cloned()
     }

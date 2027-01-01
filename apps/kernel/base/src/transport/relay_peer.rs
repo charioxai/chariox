@@ -304,7 +304,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 495;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2699,7 +2699,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
+            "ed38240c1201e90c60e0565517abe51d7ac8a4d57d68af03fbe53ed40788df41",
         );
     }
 
@@ -3385,6 +3385,9 @@ mod workflow_notification_shapes {
                     display_name: "Reviewer-2".into(),
                     available: true,
                     options: Vec::new(),
+                    machine_name: None,
+                    room_title: None,
+                    icon: None,
                 }],
             },
             RelayPeerResponse::WorkflowNotificationSubscribed { subscription: sub },
