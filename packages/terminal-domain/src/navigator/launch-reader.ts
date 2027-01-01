@@ -286,7 +286,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     flights.add(part)
     syncRefreshing()
     void readers[part]().then(() => { confirmed.set(part, deps.now()); forgive(part) }, error => {
-      if (withheldByDeviceLock(error)) return
+      if (withheldByDeviceLock(error) || (again.has(part) && deps.live() && ready())) return
       failedRead(part)
       if (part === "catalog" && deps.live()) deps.update({ catalogProblem: error instanceof Error ? error.message : String(error) })
     }).finally(() => {
@@ -311,6 +311,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       forgive("catalog")
       forgive("worktrees")
       clearCatalogProblem()
+      if (flights.has("catalog")) again.add("catalog")
     }
     if (workspaceId) workspaces.add(workspaceId)
     if (scope) readScope(scope)
@@ -341,7 +342,15 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   }
   return {
     warm,
-    linkReturned() { lastCatalogRevision = null; forgive(); clearCatalogProblem(); warm() },
+    linkReturned() {
+      lastCatalogRevision = null
+      forgive()
+      clearCatalogProblem()
+      for (const part of flights) again.add(part)
+      for (const key of scopeFlights) scopeAgain.add(key)
+      for (const workspace of workspaceFlights) workspaceAgain.add(workspace)
+      warm()
+    },
     hear(event) {
       // Unlocking the device screen only retries reads that failed, were withheld, or are still in flight (about to fail with device_locked); already-confirmed catalog and defaults stay quiet.
       if (announcesUnlock(event)) {

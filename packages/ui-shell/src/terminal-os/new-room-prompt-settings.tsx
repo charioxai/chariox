@@ -50,6 +50,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   const { kernel, launch, form, supportsServiceTier } = footer
   const [open, setOpen] = useState<{ readonly key: NewRoomPromptField; readonly anchor: HTMLElement } | null>(null)
   const [phoneSheetOpen, setPhoneSheetOpen] = useState(false)
+  const [retrySeq, setRetrySeq] = useState(0)
   const phoneTrigger = useRef<HTMLButtonElement>(null)
   const onPhoneSheetChangeRef = useRef(onPhoneSheetChange)
   onPhoneSheetChangeRef.current = onPhoneSheetChange
@@ -66,6 +67,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
     if (!kernel) return
     navigator.reconnectKernel(kernel)
     navigator.warmLaunch(kernel, undefined, workspace, { force: true })
+    setRetrySeq(count => count + 1)
   }
   // A control that waits longer than the patience settles into its own name, and fills in when the kernel answers.
   // Only a real connected/listed kernel waits for launch data; no-machine, loading-directory, and offline kernels never say Loading…
@@ -76,7 +78,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       : ["workspace", "worktree", "model", "account", "variant"]
   const anyVisiblePending = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display === null)
   const anyVisibleKnown = visibleValueKeys.some(key => form.rows.find(row => row.key === key)?.display !== null)
-  const loading = useStillLoading(!catalogFailed && directoryReady && kernel !== null && anyVisiblePending, kernel ?? "")
+  const loading = useStillLoading(!catalogFailed && directoryReady && kernel !== null && anyVisiblePending, `${kernel ?? ""}:${retrySeq}`)
   const settledKernelRef = useRef<KernelId | null>(null)
   if (kernel === null) settledKernelRef.current = null
   else if (!anyVisiblePending) settledKernelRef.current = kernel
@@ -259,7 +261,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
         : key === "variant" ? (speedLabel ? (row.value ? `${row.value} · ${speedLabel}` : speedLabel) : baseVariant)
         : row.display
       const disabled = key === "workspace" ? false
-        : key === "model" ? !provider && !launch.catalog?.catalog.connected.length
+        : key === "model" ? (launch.catalog === null ? kernel === null : !provider && !launch.catalog.catalog.connected.length)
         : key === "variant" ? variantOptions.length === 0 && !activeServiceTier && !modelRow.value
         : !row.options.length
       const pending = row.display === null && loading

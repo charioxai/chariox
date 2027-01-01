@@ -634,3 +634,113 @@ test("row 3194: ModelChooser and PhoneModelSheet settle after patience with Try 
   assert.equal(roomReconnected, 1)
   assert.equal(roomForcedWarms, 1)
 })
+
+test("row 3194: break during first load -> reconnect with defaults/projects ahead of catalog stays Loading… (never No model/No accounts), and stalled Try again restarts Loading…", async t => {
+  const previousPatience = loadingPatience.ms
+  loadingPatience.ms = 25
+  t.after(() => { loadingPatience.ms = previousPatience })
+
+  const previousRegistry = registeredProviders()
+  setProviderRegistry(testRegistry)
+  t.after(() => {
+    if (previousRegistry.length > 0) setProviderRegistry(previousRegistry)
+    else clearProviderRegistry()
+  })
+
+  const k1Entry = { id: "k1" as KernelId, name: "studio", link: { state: "ready" as const, protocol: 1041 }, availability: { listed: true }, connectivity: { state: "connected" as const } }
+  const launchListeners = new Set<() => void>()
+  let currentLaunch: KernelLaunch = {
+    target: { workspace_id: "/w1", worktree_id: "/w1", directory: "/w1", repository_state: "ready" },
+    defaults: { provider: null, model: null, effort: null },
+    catalog: null,
+    projects: [{ id: "p1", name: "Main", kind: "default", workspace_id: "/w1", status: "active" }],
+    worktrees: { workspaceId: "/w1", list: [{ path: "/w1", branch: "main", label: null, current: true }], empty: false },
+    refreshing: false,
+    catalogProblem: "connection closed",
+  }
+  const emitLaunch = (next: KernelLaunch) => {
+    currentLaunch = next
+    for (const listener of launchListeners) listener()
+  }
+  let forcedWarms = 0
+  const fakeNav = {
+    kernels: { get: () => ({ byId: { k1: k1Entry }, order: ["k1" as KernelId] }), subscribe: () => () => {} },
+    launch: {
+      get: () => ({ byKernel: { k1: currentLaunch } }),
+      subscribe: (listener: () => void) => { launchListeners.add(listener); return () => launchListeners.delete(listener) },
+    },
+    directoryPhase: { get: () => ({ state: "ready" as const }), subscribe: () => () => {} },
+    warmLaunch: (_k: KernelId, _s?: unknown, _w?: unknown, opts?: { readonly force?: boolean }) => {
+      if (opts?.force) {
+        forcedWarms += 1
+        emitLaunch({ ...currentLaunch, catalogProblem: null, refreshing: true })
+      }
+    },
+    reconnectKernel: () => {},
+  } as unknown as Parameters<typeof NewRoomPromptSettings>[0]["navigator"]
+
+  for (const phone of [false, true]) {
+    currentLaunch = {
+      target: { workspace_id: "/w1", worktree_id: "/w1", directory: "/w1", repository_state: "ready" },
+      defaults: { provider: null, model: null, effort: null },
+      catalog: null,
+      projects: [{ id: "p1", name: "Main", kind: "default", workspace_id: "/w1", status: "active" }],
+      worktrees: { workspaceId: "/w1", list: [{ path: "/w1", branch: "main", label: null, current: true }], empty: false },
+      refreshing: false,
+      catalogProblem: "connection closed",
+    }
+    const host = document.createElement("div")
+    host.className = "terminal-os shell"
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    await act(async () => {
+      root.render(
+        <NewRoomPromptSettings
+          phone={phone}
+          navigator={fakeNav}
+          preferred={"k1" as KernelId}
+          selection={{ kernel: "k1" as KernelId, picks: {} }}
+          change={() => {}}
+          picked={() => {}}
+          openNewRoom={() => {}}
+        />,
+      )
+    })
+    assert.ok(host.querySelector('[data-launch-catalog-failed="true"]'), `failed state shows Try again (phone=${phone})`)
+
+    // Reconnect clears catalogProblem while defaults/projects are already present and catalog is still in flight.
+    await act(async () => {
+      emitLaunch({ ...currentLaunch, catalogProblem: null, refreshing: true })
+    })
+    const reconnectedText = host.textContent ?? ""
+    assert.match(reconnectedText, /Loading…/, `reconnect with catalog still missing returns to Loading… (phone=${phone})`)
+    assert.doesNotMatch(reconnectedText, /No model|No accounts|No provider/, `never shows No model/No accounts while catalog is still in flight (phone=${phone})`)
+
+    // Wait past patience so prompt bar settles to "Model", then open picker and press Try again -> restarts Loading…!
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    assert.doesNotMatch(host.textContent ?? "", /Loading…|No model|No accounts/, `after patience expires, settles to calm field label (phone=${phone})`)
+
+    if (!phone) {
+      const modelBtn = host.querySelector<HTMLButtonElement>('[data-new-room-config-field="model"]')!
+      await act(async () => {
+        modelBtn.click()
+        await new Promise(resolve => setTimeout(resolve, 60))
+      })
+      const retryBtn = host.querySelector<HTMLButtonElement>('.model-chooser-menu [data-new-room-retry]')
+      assert.ok(retryBtn, "stalled ModelChooser offers Try again")
+      await act(async () => { retryBtn!.click() })
+      assert.match(host.textContent ?? "", /Loading…/, "pressing Try again after patience expired restarts Loading… in NewRoomPromptSettings")
+    }
+
+    // Finally catalog arrives -> real model appears.
+    await act(async () => {
+      emitLaunch({ ...makeLaunch(), catalogProblem: null, refreshing: false })
+    })
+    assert.match(host.textContent ?? "", /Haiku 5\.5/, `model fills in once catalog arrives (phone=${phone})`)
+    assert.doesNotMatch(host.textContent ?? "", /No model|No accounts/)
+
+    await act(async () => root.unmount())
+    host.remove()
+  }
+  assert.ok(forcedWarms >= 1)
+})
