@@ -491,7 +491,7 @@ test("row 2992: mounted folded Room bar yields account (word then sign), branch,
   }
 })
 
-test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter size and left margins, and shrinks only names that do not fit", async t => {
+test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter size and left margins, shrinks only to phone caption size (12px), and wraps long names to 2 lines inside 44px", async t => {
   const browser = await chrome(t)
   if (!browser) return
   const { build } = await import("esbuild")
@@ -627,6 +627,10 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
           const bcs = getComputedStyle(box)
           const ccs = getComputedStyle(comp)
           const ncs = getComputedStyle(name)
+          const range = document.createRange()
+          range.selectNodeContents(name)
+          const lineTops = [...range.getClientRects()].filter(rect => rect.width > 0.5 && rect.height > 0.5).map(rect => Math.round(rect.top))
+          const nameLines = new Set(lineTops).size
           const row = [...document.querySelectorAll<HTMLElement>(".prompt-controls button")]
             .map(el => ({ label: el.getAttribute("aria-label"), l: el.getBoundingClientRect().left, r: el.getBoundingClientRect().right, w: el.getBoundingClientRect().width }))
             .filter(item => item.w > 0).sort((a, b) => a.l - b.l)
@@ -635,11 +639,18 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
             compPL: parseFloat(ccs.paddingLeft),
             plusL: plus.getBoundingClientRect().left,
             slotW: slot.getBoundingClientRect().width,
+            btnTop: br.top,
+            btnBottom: br.bottom,
             btnH: br.height,
             nameFS: parseFloat(ncs.fontSize),
             nameFW: ncs.fontWeight,
+            nameWrap: name.dataset.wrap === "true",
+            nameLines,
             nameClientW: name.clientWidth,
             nameScrollW: name.scrollWidth,
+            nameClientH: name.clientHeight,
+            nameScrollH: name.scrollHeight,
+            nameTop: nr.top,
             iconR: ir.right,
             iconMidY: (ir.top + ir.bottom) / 2,
             btnMidY: (br.top + br.bottom) / 2,
@@ -647,6 +658,7 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
             nameBottom: nr.bottom,
             variL: vr.left,
             variTop: vr.top,
+            variBottom: vr.bottom,
             hasBolt: bolt !== null && bolt.getBoundingClientRect().width > 0,
             boltAfter: bolt ? bolt.getBoundingClientRect().left - vr.right : null,
             row,
@@ -663,16 +675,22 @@ test("row 2992: mounted phone bar at 390 and 360 keeps main order, main letter s
         assert.ok(Math.abs(r.variL - r.nameL) <= 2, `effort aligns under the start of model name, ${ctx}`)
         assert.equal(r.hasBolt, fastOn, `lightning matches fast mode, ${ctx}`)
         if (fastOn) assert.ok(r.boltAfter !== null && r.boltAfter >= -0.5, `lightning stands after effort, ${ctx}`)
-        // 3. Main's letter size when the name fits; shrinks ONLY when it does not fit, and NEVER cuts any letter.
+        // 3. Main's letter size when the name fits; shrinks only down to phone caption size (12px), then wraps to at most 2 lines inside 44px with zero cut.
         assert.equal(r.nameFW, "400", `model name weight matches main (400), ${ctx}`)
+        assert.ok(r.nameFS >= 12 - 0.05, `model name never shrinks below phone caption floor (12px), ${ctx}`)
         if (expectsMainSize) {
           assert.equal(r.nameFS, 16, `short model name keeps main phone text size (16px), ${ctx}`)
+          assert.equal(r.nameLines, 1, `short model name stays on 1 line, ${ctx}`)
+          assert.equal(r.nameWrap, false, `short model name does not wrap, ${ctx}`)
         } else {
-          assert.ok(r.nameFS < 16, `long model name shrinks below 16px only because it did not fit, ${ctx}`)
+          assert.ok(r.nameFS <= 16 && r.nameFS >= 12 - 0.05, `long model name stays between 12px and 16px, ${ctx}`)
+          assert.ok(r.nameLines >= 1 && r.nameLines <= 2, `long model name fits in at most 2 lines at >=12px, ${ctx}`)
         }
-        assert.ok(r.nameScrollW <= r.nameClientW + 1, `model name is never cut (scrollWidth <= clientWidth), ${ctx}`)
-        // 4. Touch targets & zero overlap.
-        assert.ok(r.btnH >= 44 && r.row.every(item => item.w >= 44), `every control keeps 44px touch size, ${ctx}`)
+        assert.ok(r.nameScrollW <= r.nameClientW + 1, `model name is never cut horizontally (scrollWidth <= clientWidth), ${ctx}`)
+        assert.ok(r.nameScrollH <= r.nameClientH + 1, `model name is never cut vertically (scrollHeight <= clientHeight), ${ctx}`)
+        assert.ok(r.nameTop >= r.btnTop - 1 && r.variBottom <= r.btnBottom + 1, `model name and effort/lightning fit vertically inside the 44px button, ${ctx}`)
+        // 4. Touch targets & zero overlap (button height stays 44px).
+        assert.ok(r.btnH >= 44 && r.btnH <= 44.5 && r.row.every(item => item.w >= 44), `every control keeps exact 44px touch size, ${ctx}`)
         r.row.slice(1).forEach((next, i) => assert.ok(r.row[i]!.r <= next.l + 0.5, `no overlap between ${r.row[i]!.label} and ${next.label}, ${ctx}`))
       }
     }

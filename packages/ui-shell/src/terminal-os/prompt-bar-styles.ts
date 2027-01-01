@@ -160,6 +160,12 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .phone-model-trigger:not(:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt))) { display: inline-flex; align-items: center; column-gap: var(--size-4); padding: 0 var(--size-4); min-height: var(--touch-target); }
 .terminal-os .prompt-bar .phone-model-trigger:not(:has(> .phone-model-details :is(.phone-model-variant, .prompt-speed-bolt))) > .phone-model-details { display: none; }
 }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-trigger-name[data-wrap="true"]) > .phone-model-trigger-name[data-wrap="true"] { white-space: normal; overflow-wrap: normal; line-height: 1.04; }
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-trigger-name[data-wrap="true"]) > .phone-model-details { line-height: 1; }
+/* Wrapped long name on a 360px phone: give the two-line name the trigger's side padding so 29-char names stay on 2 lines inside 44px. */
+@container (max-width: 120px) {
+.terminal-os .prompt-bar .phone-model-trigger:has(> .phone-model-trigger-name[data-wrap="true"]) { padding-inline: 0; column-gap: var(--size-2); }
+}
 /* Ultra-narrow screens (320px): keep variant + lightning whole without clipping when fewer than 85px remain between buttons. */
 @container (max-width: 85px) {
 .terminal-os .prompt-bar .prompt-settings-phone { overflow: visible; }
