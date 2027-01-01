@@ -187,61 +187,76 @@ impl KernelRuntimeState {
         } else {
             "agent_trigger_invoked"
         };
-        let (invocation, _) =
-            self.owned
-                .change_trigger(&request.session_id, reason, |sessions| {
-                    let invocation = match result {
-                        Ok(AgentTriggerFiring::Fired {
-                            prompt_id,
+        let settled = self
+            .owned
+            .change_trigger(&request.session_id, reason, |sessions| {
+                let invocation = match result {
+                    Ok(AgentTriggerFiring::Fired {
+                        prompt_id,
+                        outcome,
+                        steer_refusal,
+                    }) => {
+                        sessions.mark_agent_trigger_fired(
+                            &request.session_id,
+                            &request.trigger_id,
+                            now,
                             outcome,
                             steer_refusal,
-                        }) => {
-                            sessions.mark_agent_trigger_fired(
-                                &request.session_id,
-                                &request.trigger_id,
-                                now,
-                                outcome,
-                                steer_refusal,
-                            )?;
-                            Ok(AgentTriggerInvocation::Accepted {
-                                prompt_id,
-                                outcome,
-                                visitor: value,
-                            })
-                        }
-                        Ok(AgentTriggerFiring::Settled { prompt_id }) => {
-                            Ok(AgentTriggerInvocation::Accepted {
-                                prompt_id,
-                                outcome: crate::session::AgentTriggerOutcome::Steered,
-                                visitor: value,
-                            })
-                        }
-                        Ok(
-                            AgentTriggerFiring::Skipped
-                            | AgentTriggerFiring::Coalesced
-                            | AgentTriggerFiring::Deferred
-                            | AgentTriggerFiring::AgentGone,
-                        ) => {
-                            sessions.mark_agent_trigger_failed(
-                                &request.session_id,
-                                &request.trigger_id,
-                                now,
-                                "agent offline or trigger changed".into(),
-                            )?;
-                            Ok(AgentTriggerInvocation::Offline)
-                        }
-                        Err(error) => {
-                            sessions.mark_agent_trigger_failed(
-                                &request.session_id,
-                                &request.trigger_id,
-                                now,
-                                error.to_string(),
-                            )?;
-                            Err(error)
-                        }
-                    };
-                    Ok(invocation)
-                })?;
+                        )?;
+                        Ok(AgentTriggerInvocation::Accepted {
+                            prompt_id,
+                            outcome,
+                            visitor: value,
+                        })
+                    }
+                    Ok(AgentTriggerFiring::Settled { prompt_id }) => {
+                        Ok(AgentTriggerInvocation::Accepted {
+                            prompt_id,
+                            outcome: crate::session::AgentTriggerOutcome::Steered,
+                            visitor: value,
+                        })
+                    }
+                    Ok(
+                        AgentTriggerFiring::Skipped
+                        | AgentTriggerFiring::Coalesced
+                        | AgentTriggerFiring::Deferred
+                        | AgentTriggerFiring::AgentGone,
+                    ) => {
+                        sessions.mark_agent_trigger_failed(
+                            &request.session_id,
+                            &request.trigger_id,
+                            now,
+                            "agent offline or trigger changed".into(),
+                        )?;
+                        Ok(AgentTriggerInvocation::Offline)
+                    }
+                    Err(error) => {
+                        sessions.mark_agent_trigger_failed(
+                            &request.session_id,
+                            &request.trigger_id,
+                            now,
+                            error.to_string(),
+                        )?;
+                        Err(error)
+                    }
+                };
+                Ok(invocation)
+            });
+        let (invocation, _) = match settled {
+            Ok(value) => value,
+            Err(error) => {
+                self.owned
+                    .session_store
+                    .write()
+                    .release_agent_trigger_claim(
+                        &request.session_id,
+                        &request.trigger_id,
+                        dispatch.claim_generation,
+                        now,
+                    );
+                return Err(error);
+            }
+        };
         Ok(response(invocation?))
     }
 }

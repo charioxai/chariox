@@ -29,9 +29,25 @@ impl RuntimeSession {
             workspace_live_sync_mode,
             external_provider_imports,
             metaagent_tasks,
-            queued_metaagent_tasks,
-            trigger_deliveries
+            queued_metaagent_tasks
         );
+        if before.trigger_deliveries != next.trigger_deliveries {
+            let resent: std::collections::BTreeSet<&str> = self
+                .trigger_deliveries
+                .iter()
+                .filter(|delivery| delivery.state() == TriggerDeliveryState::Resent)
+                .map(TriggerDelivery::prompt_id)
+                .collect();
+            let mut merged = next.trigger_deliveries;
+            for delivery in &mut merged {
+                if delivery.state() == TriggerDeliveryState::NotConfirmed
+                    && resent.contains(delivery.prompt_id())
+                {
+                    delivery.set_state(TriggerDeliveryState::Resent);
+                }
+            }
+            self.trigger_deliveries = merged;
+        }
         if next.agent_triggers != before.agent_triggers {
             self.agent_triggers
                 .install_update(&before.agent_triggers, next.agent_triggers);

@@ -853,16 +853,29 @@ impl KernelRuntimeState {
                 outcome,
                 steer_refusal,
             }) => {
-                self.owned
-                    .change_trigger(session_id, "agent_trigger_invoked", |sessions| {
-                        sessions.mark_agent_trigger_fired(
+                if let Err(error) =
+                    self.owned
+                        .change_trigger(session_id, "agent_trigger_invoked", |sessions| {
+                            sessions.mark_agent_trigger_fired(
+                                session_id,
+                                trigger_id,
+                                now,
+                                outcome,
+                                steer_refusal,
+                            )
+                        })
+                {
+                    self.owned
+                        .session_store
+                        .write()
+                        .release_agent_trigger_claim(
                             session_id,
                             trigger_id,
+                            dispatch.claim_generation,
                             now,
-                            outcome,
-                            steer_refusal,
-                        )
-                    })?;
+                        );
+                    return Err(error);
+                }
                 Ok(Some(prompt_id))
             }
             Ok(AgentTriggerFiring::Settled { prompt_id }) => Ok(Some(prompt_id)),
@@ -872,19 +885,48 @@ impl KernelRuntimeState {
                 | AgentTriggerFiring::Deferred
                 | AgentTriggerFiring::AgentGone,
             ) => {
-                self.owned
-                    .session_store
-                    .write()
-                    .defer_agent_trigger(session_id, trigger_id, now)?;
+                if let Err(error) =
+                    self.owned
+                        .change_trigger(session_id, "agent_trigger_deferred", |sessions| {
+                            sessions.defer_agent_trigger(session_id, trigger_id, now)
+                        })
+                {
+                    self.owned
+                        .session_store
+                        .write()
+                        .release_agent_trigger_claim(
+                            session_id,
+                            trigger_id,
+                            dispatch.claim_generation,
+                            now,
+                        );
+                    return Err(error);
+                }
                 Ok(None)
             }
             Err(error) => {
-                self.owned.session_store.write().mark_agent_trigger_failed(
-                    session_id,
-                    trigger_id,
-                    now,
-                    error.to_string(),
-                )?;
+                if self
+                    .owned
+                    .change_trigger(session_id, "agent_trigger_refused", |sessions| {
+                        sessions.mark_agent_trigger_failed(
+                            session_id,
+                            trigger_id,
+                            now,
+                            error.to_string(),
+                        )
+                    })
+                    .is_err()
+                {
+                    self.owned
+                        .session_store
+                        .write()
+                        .release_agent_trigger_claim(
+                            session_id,
+                            trigger_id,
+                            dispatch.claim_generation,
+                            now,
+                        );
+                }
                 Err(error)
             }
         }

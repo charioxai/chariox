@@ -1271,7 +1271,8 @@ impl KernelRuntimeState {
                 agent.id().to_string()
             })
             .collect();
-        let (session, terminated_run_ids) = owned.end_session(session_id)?;
+        let (session, terminated_run_ids, end_cleanup) =
+            owned.end_session_completing_cleanup(session_id)?;
         // Hand up any open cards held by agents of the closed/archived Room so agents still
         // running in other Rooms never wait on an inactive creator.
         for agent_id in &ended_agent_ids {
@@ -1295,12 +1296,16 @@ impl KernelRuntimeState {
             let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
         self.spawn_workflow_prompt_dispatches(owned.workflow_retry_blocked_claims());
-        self.detach_session_slices(&session).await?;
+        let slice_detach = self.detach_session_slices(&session).await;
         owned.terminal_stream.remove_session(session_id);
         owned.session_store.retire_ended_session(session_id);
         // Row 3025: notify cross-kernel followers immediately through the same shared path as
         // `delete_session` instead of waiting for the 30-second periodic lifecycle sweep.
         self.notify_lost_peer_follows();
+        if let Some(error) = end_cleanup {
+            return Err(error);
+        }
+        slice_detach?;
         outside?;
         notification_availability?;
         Ok(session)
@@ -1423,16 +1428,20 @@ impl KernelRuntimeState {
         } else {
             (Vec::new(), None)
         };
-        if let Some(project) = durable_project_delete.as_ref() {
-            self.append_project_durable_event("project.deleted", project)?;
-        }
+        let project_delete = durable_project_delete.as_ref().map_or(Ok(()), |project| {
+            self.append_project_durable_event("project.deleted", project)
+        });
         self.stop_managed_environment_for_session_lifecycle(&session_id)
             .await;
         for agent in owned.agent_store.get_session_agents(&session_id) {
             self.forget_agent_grants(agent.id());
         }
-        let (session, terminated_run_ids, removed_project) =
-            owned.delete_session(session_before_delete)?;
+        let super::session::DeletedSessionCleanup {
+            session,
+            terminated_run_ids,
+            removed_project,
+            cleanup_error: delete_cleanup,
+        } = owned.delete_session_completing_cleanup(session_before_delete)?;
         // Swept only now: the Room is gone, so an open that raced the delete
         // fails its own Room check instead of outliving this sweep.
         self.end_room_terminals(&session_id);
@@ -1501,6 +1510,10 @@ impl KernelRuntimeState {
             Err(_) => tracing::warn!(
                 "MP-08/MP-10/MP-11: Room deleted; observation cleanup remains fenced"
             ),
+        }
+        project_delete?;
+        if let Some(error) = delete_cleanup {
+            return Err(error);
         }
         storage_purge?;
         notification_availability?;

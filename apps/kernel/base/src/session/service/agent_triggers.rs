@@ -494,6 +494,24 @@ impl SessionService {
         Ok(Some(trigger.clone()))
     }
 
+    /// Releases a firing's in-memory claim when its durable settlement save is refused.
+    pub fn release_agent_trigger_claim(
+        &mut self,
+        session_id: &str,
+        trigger_id: &str,
+        claim_generation: u64,
+        now_ms: u64,
+    ) -> bool {
+        let Some(session) = self.store.get_mut(session_id) else {
+            return false;
+        };
+        session
+            .agent_triggers_mut()
+            .iter_mut()
+            .find(|trigger| trigger.id() == trigger_id)
+            .is_some_and(|trigger| trigger.release_dispatch_claim(claim_generation, now_ms))
+    }
+
     pub fn count_agent_trigger_joined_occurrence(
         &mut self,
         session_id: &str,

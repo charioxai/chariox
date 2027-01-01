@@ -550,10 +550,19 @@ impl KernelRuntimeState {
         result: Result<AgentTriggerFiring, DaemonError>,
         now_ms: u64,
     ) {
-        if matches!(
-            result,
-            Ok(AgentTriggerFiring::Skipped | AgentTriggerFiring::Settled { .. })
-        ) {
+        if matches!(result, Ok(AgentTriggerFiring::Skipped)) {
+            self.owned
+                .session_store
+                .write()
+                .release_agent_trigger_claim(
+                    &dispatch.session_id,
+                    &dispatch.trigger_id,
+                    dispatch.claim_generation,
+                    now_ms,
+                );
+            return;
+        }
+        if matches!(result, Ok(AgentTriggerFiring::Settled { .. })) {
             return;
         }
         if matches!(result, Ok(AgentTriggerFiring::AgentGone)) {
@@ -615,6 +624,15 @@ impl KernelRuntimeState {
                     },
                 );
         if let Err(error) = update {
+            self.owned
+                .session_store
+                .write()
+                .release_agent_trigger_claim(
+                    &dispatch.session_id,
+                    &dispatch.trigger_id,
+                    dispatch.claim_generation,
+                    now_ms,
+                );
             crate::logging::warn_with_fields(
                 "daemon.agent_trigger",
                 "agent trigger state update failed",

@@ -541,3 +541,5 @@ async fn refused_agent_write_keeps_the_import_out_of_the_room() {
 
 #[path = "room_writes/lifecycle.rs"]
 mod lifecycle;
+#[path = "room_writes/recovery.rs"]
+mod recovery;
