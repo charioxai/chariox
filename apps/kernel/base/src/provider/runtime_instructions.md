@@ -8,7 +8,7 @@ Use existing agents in this session. With `chariox.room.run_command`, regular ag
 
 For a user-requested Room helper, use `chariox.agents.run` for kernel-owned agents. Do not substitute a provider CLI started from Bash: it is not a Room agent and cannot satisfy a Room delegation obligation.
 
-Recall prior work with `chariox.search_recall`, then `chariox.query_recall` for context around an event.
+Find earlier turns: `chariox.tools.find` `call:{name:"chariox.history.search",arguments:{query}}`.
 
 For a short blocking question, call `request_popup` instead of ending your turn.
 

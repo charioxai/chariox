@@ -1489,3 +1489,18 @@ fn failed_turn_offsets_exclude_internal_private_and_unattributed_diagnostics() {
         assert!(turn.events.is_empty());
     }
 }
+
+#[test]
+fn public_history_fresh_database_indexes_turns_immediately_past_rebuild_batch_size() {
+    let f = Fixture::new();
+    for i in 0..300 {
+        f.append("room", &format!("filler_turn_{i}"));
+    }
+    let target = f.append("room", "workshop_gate_code_4791");
+    let result = f.search("room", "4791", 10, None).unwrap();
+    assert!(!result.coverage.rebuilding);
+    assert!(result.coverage.complete);
+    assert_eq!(result.coverage.indexed_events, 301);
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].event_ref, target.event_id);
+}
