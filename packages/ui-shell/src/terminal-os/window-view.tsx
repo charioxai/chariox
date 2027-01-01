@@ -206,6 +206,59 @@ export const WindowView = memo(function WindowView({ phone, hidden, covered = fa
   else visitedRoomTabs.current = retainedRoomIds
   const mountedTabs = allTabs.filter(tab => tab.id === active.id || (!putAway && isTabPutAway(tab, activeMachineId)) || ((tab.kind === "room" || tab.kind === "app-view") && visitedRoomTabs.current.includes(tab.id)))
   const split = phone ? null : displayedTabArrangement(frame)
+  const prevTabGuards = useRef<{
+    mode: "split" | "single" | null
+    single: Map<string, string>
+    left: Map<string, string>
+    right: Map<string, string>
+    putAway: Map<string, string>
+  }>({ mode: null, single: new Map(), left: new Map(), right: new Map(), putAway: new Map() })
+  const [, bumpTabDrain] = useState(0)
+  const currentMode: "split" | "single" = split ? "split" : "single"
+  const splitColumns = split
+    ? (["left", "right"] as const).map(side => {
+        const placed = arrangementColumn(split, side).flatMap(id => allTabs.filter(tab => tab.id === id))
+        const shownCount = placed.filter(tab => putAway || !isTabPutAway(tab, activeMachineId)).length
+        return { side, placed, shownCount }
+      })
+    : null
+  const splitPlacedIds = splitColumns ? new Set(splitColumns.flatMap(col => col.placed.map(tab => tab.id))) : null
+  const splitPutAwayTabs = splitPlacedIds
+    ? allTabs.filter(tab => !splitPlacedIds.has(tab.id) && !putAway && isTabPutAway(tab, activeMachineId))
+    : []
+  const nextSingle = new Map<string, string>()
+  const nextLeft = new Map<string, string>()
+  const nextRight = new Map<string, string>()
+  const nextPutAway = new Map<string, string>()
+  if (splitColumns) {
+    for (const col of splitColumns) {
+      const target = col.side === "left" ? nextLeft : nextRight
+      for (const tab of col.placed) target.set(tab.id, windowErrorName(tab))
+    }
+    for (const tab of splitPutAwayTabs) nextPutAway.set(tab.id, windowErrorName(tab))
+  } else {
+    for (const tab of mountedTabs) nextSingle.set(tab.id, windowErrorName(tab))
+  }
+  const drainFor = (prev: Map<string, string>, next: Map<string, string>): ReactNode[] => {
+    const out: ReactNode[] = []
+    for (const [id, name] of prev) {
+      if (!next.has(id)) out.push(<WindowTeardownGuard key={id} name={name} />)
+    }
+    return out
+  }
+  const prev = prevTabGuards.current
+  const drainingSingleLayout = prev.mode === "single" && currentMode === "split"
+  const drainingSplitLayout = prev.mode === "split" && currentMode === "single"
+  const singleDrains = currentMode === "single" && prev.mode === "single" ? drainFor(prev.single, nextSingle) : []
+  const leftDrains = currentMode === "split" && prev.mode === "split" ? drainFor(prev.left, nextLeft) : []
+  const rightDrains = currentMode === "split" && prev.mode === "split" ? drainFor(prev.right, nextRight) : []
+  const putAwayDrains = currentMode === "split" && prev.mode === "split" ? drainFor(prev.putAway, nextPutAway) : []
+  const hasTabDraining = drainingSingleLayout || drainingSplitLayout
+    || singleDrains.length > 0 || leftDrains.length > 0 || rightDrains.length > 0 || putAwayDrains.length > 0
+  useEffect(() => {
+    prevTabGuards.current = { mode: currentMode, single: nextSingle, left: nextLeft, right: nextRight, putAway: nextPutAway }
+    if (hasTabDraining) queueMicrotask(() => bumpTabDrain(n => n + 1))
+  })
   const [arranging, setArranging] = useState(false)
   useEffect(() => { if (!deskActive) setArranging(false) }, [deskActive])
   const arrangeSlot = useRef<HTMLSpanElement | null>(null)
@@ -294,41 +347,64 @@ export const WindowView = memo(function WindowView({ phone, hidden, covered = fa
           </>}
         </span>
       </header>}
-      <WindowTeardownGuard name={windowErrorName(active)} fallback>{split ? (() => {
-        const columns = (["left", "right"] as const).map(side => {
-          const placed = arrangementColumn(split, side).flatMap(id => allTabs.filter(tab => tab.id === id))
-          const shownCount = placed.filter(tab => putAway || !isTabPutAway(tab, activeMachineId)).length
-          return { side, placed, shownCount }
-        })
-        const visibleCols = Math.max(1, columns.filter(col => col.shownCount > 0).length)
-        const placedIds = new Set(columns.flatMap(col => col.placed.map(tab => tab.id)))
-        return (
-          <div className="window-body tab-subwindow-layout" data-tab-cols={visibleCols}>
-            {columns.map(({ side, placed, shownCount }) => {
-              const colHidden = shownCount === 0
-              const colPreservesApp = placed.some(tab => tab.kind === "app-view")
-              return (
-                <div key={side} className="tab-subwindow-column" data-app-view-panel={colPreservesApp ? "" : undefined} hidden={colHidden} inert={colHidden} style={{ "--rows": Math.max(1, shownCount), ...(colHidden && !colPreservesApp ? { display: "none" } : {}) } as CSSProperties}>
-                  {placed.map(tab => {
+      {splitColumns ? (
+        <WindowTeardownGuard key="split-layout" name={windowErrorName(active)} resetKey={frame.activeTabId} fallback>
+          {(() => {
+            const visibleCols = Math.max(1, splitColumns.filter(col => col.shownCount > 0).length)
+            return (
+              <div className="window-body tab-subwindow-layout" data-tab-cols={visibleCols}>
+                {splitColumns.map(({ side, placed, shownCount }) => {
+                  const colHidden = shownCount === 0
+                  const colPreservesApp = placed.some(tab => tab.kind === "app-view")
+                  const colNodes: ReactNode[] = placed.map(tab => {
                     const tabHidden = !putAway && isTabPutAway(tab, activeMachineId)
                     const preserveTabLayout = tab.kind === "app-view"
-                    return <section key={tab.id} className="tab-subwindow" data-tab-subwindow={tabHidden ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} data-put-away-tab={tabHidden ? tab.id : undefined} aria-label={String(tab.title ?? tab.id)} hidden={tabHidden} inert={tabHidden} style={tabHidden && !preserveTabLayout ? { display: "none" } : undefined} onPointerDownCapture={() => selectSubwindow(tab)} onFocusCapture={() => selectSubwindow(tab)}><WindowErrorBoundary name={windowErrorName(tab)} resetKey={tab.id} className="tab-subwindow-body" render={() => renderTab(tab, frame.id, !hidden && !tabHidden && focused && tab.id === active.id, !hidden && !tabHidden, covered)} /></section>
-                  })}
-                </div>
-              )
-            })}
-            {allTabs.filter(tab => !placedIds.has(tab.id) && !putAway && isTabPutAway(tab, activeMachineId)).map(tab => {
+                    return (
+                      <WindowTeardownGuard key={tab.id} name={windowErrorName(tab)} resetKey={tab.id} fallback>
+                        <section className="tab-subwindow" data-tab-subwindow={tabHidden ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} data-put-away-tab={tabHidden ? tab.id : undefined} aria-label={String(tab.title ?? tab.id)} hidden={tabHidden} inert={tabHidden} style={tabHidden && !preserveTabLayout ? { display: "none" } : undefined} onPointerDownCapture={() => selectSubwindow(tab)} onFocusCapture={() => selectSubwindow(tab)}><WindowErrorBoundary name={windowErrorName(tab)} resetKey={tab.id} className="tab-subwindow-body" render={() => renderTab(tab, frame.id, !hidden && !tabHidden && focused && tab.id === active.id, !hidden && !tabHidden, covered)} /></section>
+                      </WindowTeardownGuard>
+                    )
+                  })
+                  colNodes.push(...(side === "left" ? leftDrains : rightDrains))
+                  return (
+                    <div key={side} className="tab-subwindow-column" data-app-view-panel={colPreservesApp ? "" : undefined} hidden={colHidden} inert={colHidden} style={{ "--rows": Math.max(1, shownCount), ...(colHidden && !colPreservesApp ? { display: "none" } : {}) } as CSSProperties}>
+                      {colNodes}
+                    </div>
+                  )
+                })}
+                {[
+                  ...splitPutAwayTabs.map(tab => {
+                    const preserveTabLayout = tab.kind === "app-view"
+                    return (
+                      <WindowTeardownGuard key={tab.id} name={windowErrorName(tab)} resetKey={tab.id} fallback>
+                        <WindowErrorBoundary name={windowErrorName(tab)} resetKey={tab.id} hidden inert data-put-away-tab={tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} style={!preserveTabLayout ? { display: "none" } : undefined} render={() => renderTab(tab, frame.id, false, false, false)} />
+                      </WindowTeardownGuard>
+                    )
+                  }),
+                  ...putAwayDrains,
+                ]}
+              </div>
+            )
+          })()}
+        </WindowTeardownGuard>
+      ) : drainingSplitLayout ? <WindowTeardownGuard key="split-layout" name={windowErrorName(active)} /> : null}
+      {!splitColumns ? (
+        <WindowTeardownGuard key="single-layout" name={windowErrorName(active)} resetKey={frame.activeTabId} fallback>
+          {[
+            ...mountedTabs.map(tab => {
+              const isActive = tab.id === active.id
+              const tabPutAway = !putAway && isTabPutAway(tab, activeMachineId)
               const preserveTabLayout = tab.kind === "app-view"
-              return <WindowErrorBoundary key={tab.id} name={windowErrorName(tab)} resetKey={tab.id} hidden inert data-put-away-tab={tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} style={!preserveTabLayout ? { display: "none" } : undefined} render={() => renderTab(tab, frame.id, false, false, false)} />
-            })}
-          </div>
-        )
-      })() : mountedTabs.map(tab => {
-        const isActive = tab.id === active.id
-        const tabPutAway = !putAway && isTabPutAway(tab, activeMachineId)
-        const preserveTabLayout = tab.kind === "app-view"
-        return <WindowErrorBoundary key={tab.id} name={windowErrorName(tab)} resetKey={tab.id} className="window-body" data-tab-panel={tabPutAway ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} role={tabPutAway ? undefined : "region"} aria-label={String(tab.title ?? tab.id)} hidden={!isActive} inert={!isActive} data-put-away-tab={tabPutAway ? tab.id : undefined} style={!isActive && !preserveTabLayout ? { display: "none" } : undefined} render={() => renderTab(tab, frame.id, !hidden && !tabPutAway && focused && isActive, !hidden && isActive && !tabPutAway, covered)} />
-      })}</WindowTeardownGuard>
+              return (
+                <WindowTeardownGuard key={tab.id} name={windowErrorName(tab)} resetKey={tab.id} fallback>
+                  <WindowErrorBoundary name={windowErrorName(tab)} resetKey={tab.id} className="window-body" data-tab-panel={tabPutAway ? undefined : tab.id} data-app-view-panel={preserveTabLayout ? "" : undefined} role={tabPutAway ? undefined : "region"} aria-label={String(tab.title ?? tab.id)} hidden={!isActive} inert={!isActive} data-put-away-tab={tabPutAway ? tab.id : undefined} style={!isActive && !preserveTabLayout ? { display: "none" } : undefined} render={() => renderTab(tab, frame.id, !hidden && !tabPutAway && focused && isActive, !hidden && isActive && !tabPutAway, covered)} />
+                </WindowTeardownGuard>
+              )
+            }),
+            ...singleDrains,
+          ]}
+        </WindowTeardownGuard>
+      ) : drainingSingleLayout ? <WindowTeardownGuard key="single-layout" name={windowErrorName(active)} /> : null}
       {frame.float && !frame.maximized && !phone && !actions.returnWindow ? ["n", "e", "s", "w", "ne", "se", "sw", "nw"].map(edge => <span key={edge} className={`window-resize-handle resize-${edge}`} data-window-resize={edge} aria-hidden="true" onPointerDown={event => beginFloat(event, edge)} />) : null}
     </section>
   )

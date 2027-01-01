@@ -6,7 +6,7 @@ import test from "node:test"
 import { act, useEffect, useState } from "react"
 import { createRoot } from "react-dom/client"
 
-import { addWindowTab, arrangeWindowTabs, closeWindow, initialShellState, openWindow, type Desk, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
+import { addWindowTab, arrangeWindowTabs, closeWindow, initialShellState, openWindow, type Desk, type ShellState, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 
 import { Desktop, type DesktopActions, type DesktopBuiltins } from "./desktop.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
@@ -764,6 +764,150 @@ test("window isolation: event guard contains errors only while a window event is
   } finally {
     btn.removeEventListener("click", onTargetClick)
     stopGuard()
+    host.remove()
+  }
+})
+
+test("window isolation: throwing cleanup on tab close or split toggle never unmounts healthy sibling tabs or loses their unsent text", async t => {
+  const logged = captureConsoleErrors(t)
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host, { onCaughtError: handleCaughtRootError })
+
+  let healthyMounts = 0
+  const HealthyTab = () => {
+    useEffect(() => { healthyMounts += 1 }, [])
+    return <div data-healthy-sibling-tab><input data-sibling-draft defaultValue="Initial" /></div>
+  }
+  const ThrowingUnmountTab = () => {
+    useEffect(() => () => { throw new Error("SECRET_TAB_TEARDOWN_99") }, [])
+    return <div data-throwing-tab>Throwing tab</div>
+  }
+
+  const roomKeep: WindowTab = { id: "tab-keep", kind: "room", title: "Keep Room", room: "room-keep" }
+  const roomClose: WindowTab = { id: "tab-close", kind: "room", title: "Close Room", room: "room-close" }
+  const extraRooms: WindowTab[] = [2, 3, 4].map(n => ({ id: `tab-extra-${n}`, kind: "room", title: `Room ${n}`, room: `room-${n}` }))
+  const makeDesk = (tabs: readonly WindowTab[], activeTabId: string, arrangement?: WindowFrame["arrangement"]): Desk => {
+    const seeded = openWindow(initialShellState(), tabs[0]!).desks[0]!
+    const frame: WindowFrame = {
+      ...seeded.windows[0]!,
+      activeTabId,
+      tabs: [...tabs],
+      ...(arrangement ? { arrangement } : {}),
+    }
+    return {
+      ...seeded,
+      windows: [frame],
+    }
+  }
+
+  const renderDesk = (desk: Desk) => (
+    <div className="terminal-os">
+      <Desktop
+        favorites={emptyFavoriteEntries}
+        favoriteActions={{} as never}
+        apps={[]}
+        openApp={noop}
+        builtins={makeBuiltins()}
+        desk={desk}
+        active
+        compact={false}
+        actions={makeActions()}
+        tabLabel={tab => String(tab.title ?? tab.id)}
+        tabStatus={() => null}
+        renderTab={tab => tab.id === roomClose.id ? <ThrowingUnmountTab /> : tab.id === roomKeep.id ? <HealthyTab /> : <div data-extra-tab={tab.id}>{String(tab.title ?? tab.id)}</div>}
+      />
+    </div>
+  )
+
+  try {
+    // 1. Mount both Room tabs in one frame (visit roomClose then roomKeep so both stay mounted).
+    await act(async () => { root.render(renderDesk(makeDesk([roomKeep, roomClose], roomClose.id))) })
+    await act(async () => { root.render(renderDesk(makeDesk([roomKeep, roomClose], roomKeep.id))) })
+    assert.equal(healthyMounts, 1)
+    const draft = host.querySelector<HTMLInputElement>("[data-sibling-draft]")!
+    draft.value = "Unsent sibling tab text"
+
+    // 2. Close roomClose (its cleanup throws): roomKeep must stay mounted with unsent text intact and no fallback.
+    await act(async () => { root.render(renderDesk(makeDesk([roomKeep], roomKeep.id))) })
+    assert.equal(healthyMounts, 1, "closing a throwing sibling tab must never remount the healthy tab")
+    assert.equal(Boolean(host.querySelector("[data-window-error-view='true']")), false, "frame must not show fallback when a closed tab's cleanup throws")
+    assert.equal(host.querySelector<HTMLInputElement>("[data-sibling-draft]")?.value, "Unsent sibling tab text", "healthy sibling tab's unsent text must survive")
+    assert.ok(logged.some(line => line.includes("window.Room")), "tab teardown throw must be logged")
+    assert.equal(logged.some(line => line.includes("SECRET_TAB_TEARDOWN_99")), false, "tab teardown log must not leak content")
+
+    // 3. LRU-evict roomClose (5th visited Room tab) while its cleanup throws: roomKeep stays mounted with unsent text intact.
+    logged.length = 0
+    const fiveTabs = [roomClose, roomKeep, ...extraRooms]
+    await act(async () => { root.render(renderDesk(makeDesk(fiveTabs, roomClose.id))) })
+    await act(async () => { root.render(renderDesk(makeDesk(fiveTabs, roomKeep.id))) })
+    for (const extra of extraRooms) {
+      await act(async () => { root.render(renderDesk(makeDesk(fiveTabs, extra.id))) })
+    }
+    assert.equal(healthyMounts, 1, "LRU-evicting a throwing Room tab must never remount healthy sibling Room tabs")
+    assert.equal(Boolean(host.querySelector("[data-window-error-view='true']")), false, "LRU eviction teardown throw must not show frame fallback")
+    assert.equal(host.querySelector<HTMLInputElement>("[data-sibling-draft]")?.value, "Unsent sibling tab text", "healthy sibling tab's unsent text must survive LRU eviction")
+
+    // 4. Re-add roomClose in split view, then toggle split -> single-tab while roomClose unmounts and throws.
+    logged.length = 0
+    const splitDesk = makeDesk([roomKeep, roomClose], roomKeep.id, { kind: "columns", slots: [roomKeep.id, roomClose.id] })
+    await act(async () => { root.render(renderDesk(splitDesk)) })
+    await act(async () => { root.render(renderDesk(makeDesk([roomKeep], roomKeep.id))) })
+    assert.equal(Boolean(host.querySelector("[data-window-error-view='true']")), false, "toggling split -> single while a tab's cleanup throws must not trap the frame on fallback")
+    assert.ok(host.querySelector("[data-healthy-sibling-tab]"), "healthy tab must remain shown after split -> single teardown throw")
+    assert.equal(logged.some(line => line.includes("SECRET_TAB_TEARDOWN_99")), false)
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})
+
+test("window isolation: WindowView header throw shows recovery fallback instead of vanishing silently", async t => {
+  const logged = captureConsoleErrors(t)
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host, { onCaughtError: handleCaughtRootError })
+
+  let headerShouldThrow = true
+  const brokenTab: WindowTab = { id: "tab-hdr-broken", kind: "room", title: "Broken Room", room: "room-hdr-broken" }
+  const { desk, healthyId } = makeTwoWindowDesk(brokenTab, makeTab("settings", "tab-hdr-healthy"))
+  const renderDesk = () => (
+    <div className="terminal-os">
+      <Desktop
+        favorites={emptyFavoriteEntries}
+        favoriteActions={{} as never}
+        apps={[]}
+        openApp={noop}
+        builtins={makeBuiltins()}
+        desk={desk}
+        active
+        compact={false}
+        actions={makeActions()}
+        tabLabel={tab => {
+          if (tab.room === "room-hdr-broken" && headerShouldThrow) throw new Error("SECRET_HEADER_ERR_42")
+          return String(tab.title ?? tab.id)
+        }}
+        tabStatus={() => null}
+        renderTab={tab => tab.id === healthyId ? <div data-healthy-win>Settings alive</div> : <div data-recovered-win>Room alive</div>}
+      />
+    </div>
+  )
+
+  try {
+    await act(async () => { root.render(renderDesk()) })
+    const fallback = host.querySelector<HTMLElement>("[data-window-error-view='true']")
+    assert.ok(fallback, "WindowView throw outside tab boundary must show fallback instead of rendering null")
+    assert.equal(fallback.querySelector("[data-window-error]")?.textContent, "Room could not be shown.")
+    assert.ok(host.querySelector("[data-healthy-win]"), "sibling window must stay alive")
+    assert.ok(logged.some(line => line.includes("window.Room")))
+    assert.equal(logged.some(line => line.includes("SECRET_HEADER_ERR_42")), false)
+
+    headerShouldThrow = false
+    await act(async () => { fallback.querySelector<HTMLButtonElement>("[data-action='reopen-failed-window']")!.click() })
+    assert.equal(Boolean(host.querySelector("[data-window-error-view='true']")), false)
+    assert.ok(host.querySelector("[data-recovered-win]"), "Open again must recover the window frame")
+  } finally {
+    await act(async () => { root.unmount() })
     host.remove()
   }
 })

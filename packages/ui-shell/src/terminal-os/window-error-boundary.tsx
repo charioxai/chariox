@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Smallest catcher in the first bundle: retries once on draw error, falls back quietly even if the lazy guard cannot load.
-import { Component, useEffect, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react"
+import { Component, useEffect, type CSSProperties, type ComponentPropsWithoutRef, type ReactNode, type RefObject } from "react"
 
 import type { WindowTab } from "@chariox/terminal-os-model"
 
@@ -95,7 +95,7 @@ export class WindowErrorBoundary extends Component<Props, State> {
 }
 
 /** Catches unmount-cleanup throws (window close/split move) and optional popup/aside throws without blanking sibling windows. */
-export class WindowTeardownGuard extends Component<{ readonly name: string; readonly fallback?: boolean; readonly resetKey?: unknown; readonly children?: ReactNode }, { readonly broken: boolean }> {
+export class WindowTeardownGuard extends Component<{ readonly name: string; readonly fallback?: boolean; readonly fallbackClassName?: string; readonly fallbackStyle?: CSSProperties; readonly resetKey?: unknown; readonly children?: ReactNode }, { readonly broken: boolean }> {
   override state = { broken: false }
   static getDerivedStateFromError(): { readonly broken: boolean } {
     return { broken: true }
@@ -115,7 +115,7 @@ export class WindowTeardownGuard extends Component<{ readonly name: string; read
     if (!this.props.children) return null
     if (!this.state.broken) return this.props.children
     if (!this.props.fallback) return null
-    return <div className="window-body" data-window-name={this.props.name}><FallbackView name={this.props.name} onReopen={this.reopen} /></div>
+    return <div className={this.props.fallbackClassName ?? "window-body"} style={this.props.fallbackStyle} data-window-name={this.props.name}><FallbackView name={this.props.name} onReopen={this.reopen} /></div>
   }
 }
 

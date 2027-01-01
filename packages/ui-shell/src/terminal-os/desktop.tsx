@@ -264,12 +264,22 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
     if (!hidden && retain) visited.current.add(frame.id)
     if (hidden && (!retain || !visited.current.has(frame.id) || isPoppedOutFrame(frame))) continue
     const name = windowErrorName(activeTabForFrame(frame))
+    const placed = stablePlaced(frame.id, entry)
+    const fallbackStyle = hidden && !phone
+      ? { display: "none" }
+      : {
+          left: `calc(${placed.rect.x * 100}% + var(--desktop-tile-gap, 4px))`,
+          top: `calc(${placed.rect.y * 100}% + var(--desktop-tile-gap, 4px))`,
+          width: `calc(${placed.rect.w * 100}% - var(--desktop-tile-gap, 4px) * 2)`,
+          height: `calc(${placed.rect.h * 100}% - var(--desktop-tile-gap, 4px) * 2)`,
+          zIndex: hidden && phone ? -1 : placed.z,
+        }
     mountedNow.set(frame.id, name)
     // Keep the frame at the same DOM position. Reparenting an iframe reloads even a verified App document,
     // and keeping put-away machine windows mounted preserves running terminals, browser pages, Files, and Vault.
     windowNodes.push(
-      <WindowTeardownGuard key={frame.id} name={name}>
-        <WindowView phone={phone} hidden={hidden} covered={covered} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={stablePlaced(frame.id, entry)} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={tabDragHandle} />
+      <WindowTeardownGuard key={frame.id} name={name} fallback fallbackClassName="window-frame tiled-window" fallbackStyle={fallbackStyle} resetKey={frame.activeTabId}>
+        <WindowView phone={phone} hidden={hidden} covered={covered} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={placed} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={tabDragHandle} />
       </WindowTeardownGuard>,
     )
   }
