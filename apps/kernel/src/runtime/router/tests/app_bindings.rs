@@ -1173,8 +1173,6 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         "app.ts",
         "bundle/schemas/tools.json",
         "window.chariox.call",
-        "type=\"button\"",
-        "click",
         "bundle/ui/view.js",
         "bundle/ui/view.css",
         "phone",

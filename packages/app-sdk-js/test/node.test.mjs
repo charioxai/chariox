@@ -242,7 +242,7 @@ test('the private App guide uses the SDK and the actual starter contract', async
     assert.ok(styles.includes('var(' + token + ')') && refs.delete(token), token);
   }
   assert.ok(view.includes('window.chariox.call(') && refs.delete('window.chariox.call'));
-  assert.ok(view.includes("type = 'button'") && refs.delete('type="button"'));
+  assert.doesNotMatch(guide, /type="button"|handle Enter separately|host blocks form submission/i);
   for (const { name, description } of tools) {
     assert.ok(description.trim() && refs.delete("'" + name + "'"), name);
     assert.equal(manifest.agentActions.filter(g => g.actions.includes(name)).length, 1);
