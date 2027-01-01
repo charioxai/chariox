@@ -773,3 +773,27 @@ test("Row 2572: ReloadNotice portals into .system-bar-notice-slot on desktop and
   assert.ok(parseFloat(phoneNotice.style.getPropertyValue("--reload-notice-left")) >= 44, "phone notice left offset must clear the left menu button")
   assert.ok(parseFloat(phoneNotice.style.getPropertyValue("--reload-notice-right")) >= 36, "phone notice right offset must clear the right ... button")
 })
+
+test("Row 2572: phone reload notice styles keep the full action sentence readable in both phone-bar and phone-controls at 390px", async () => {
+  const { phoneShellStyles } = await import("../phone-shell-styles.js")
+  assert.match(
+    phoneShellStyles,
+    /\.shell\s+:is\(\.phone-controls,\s*\.phone-bar\)\s*>\s*\.reload-notice\s*\{[^}]*font-size:\s*var\(--ui-text-small\)\s*!important/,
+    "phone reload notice in both phone-controls and phone-bar must override .shell inherit !important with --ui-text-small so the full sentence fits at 390px",
+  )
+  assert.match(
+    phoneShellStyles,
+    /\.shell\s+:is\(\.phone-controls,\s*\.phone-bar\)\s*>\s*\.reload-notice\s*>\s*\.reload-notice-message:not\(\.reload-notice-split\)\s*\{[^}]*white-space:\s*normal/,
+    "plain phone reload notices must wrap cleanly inside the 44px bar instead of truncating in narrow open-window headers",
+  )
+  assert.match(
+    phoneShellStyles,
+    /:is\(\.phone-controls,\s*\.phone-bar\)\s*>\s*\.reload-notice\s+\.reload-notice-tail\s*\{\s*flex:\s*0 0 auto;\s*\}/,
+    "both phone-controls and phone-bar must keep .reload-notice-tail non-shrinking so 'needs an update' is never truncated",
+  )
+  assert.match(
+    phoneShellStyles,
+    /:is\(\.phone-controls,\s*\.phone-bar\)\s*>\s*\.reload-notice\s+\.window-tab-action\[aria-label="Dismiss notification"\]/,
+    "both phone-controls and phone-bar must use the compact dismiss button width",
+  )
+})
