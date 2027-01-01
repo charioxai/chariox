@@ -422,7 +422,7 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .prompt-workspace-slot > .prompt-setting-workspace[aria-hidden] { visibility: hidden; }
 .terminal-os .prompt-setting-workspace.editing { position: absolute; z-index: var(--z-overlay); top: 0; left: 0; min-width: 100%; height: 100%; background: var(--surface-hover); color: var(--ink); }
 .terminal-os .prompt-setting-workspace.editing input { min-width: 0; max-width: calc(var(--px) * 320); height: 100%; padding: 0; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; }
-.terminal-os .prompt-settings-collapsed .prompt-workspace-slot { flex: 0 1e6 auto; }
+.terminal-os .prompt-settings-collapsed .prompt-workspace-slot { flex: 0 1e12 auto; }
 .terminal-os .prompt-options-menu { position: fixed; z-index: var(--z-menu); top: auto; right: auto; bottom: auto; left: 0; width: max-content; min-width: calc(var(--px) * 224); max-width: calc(100vw - (var(--density-gap) * 2)); }
 .terminal-os .prompt-options-editor { padding: 0 var(--density-pad-inline) var(--density-pad-inline); }
 .terminal-os .prompt-setting-form { display: flex; gap: var(--size-4); }

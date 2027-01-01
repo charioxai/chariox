@@ -226,13 +226,13 @@ test("row 2992: no fixed width cuts a machine, folder, worktree or model name wh
     || /\.prompt-settings-new-room \.prompt-setting-model/.test(rule)
   ))
   assert.deepEqual(capped, [])
-  // Names give way one after another: machine first (it also stands in the top bar), then account, branch, folder, and model last.
+  // Names give way one after another: account (word, then sign), branch, folder, machine, and model last.
   const weight = (selector: RegExp) => {
     const rule = rules.find(rule => selector.test(rule) && /flex:\s*0 [\d.e+]+ /.test(rule))
     assert.ok(rule, `a shrink weight for ${selector}`)
     return Number(/flex:\s*0 ([\d.e+]+) /.exec(rule)![1])
   }
-  const order = [/\.prompt-settings-collapsed \.prompt-setting-kernel/, /\.prompt-settings-collapsed \.prompt-setting-account/, /\.prompt-settings-collapsed \.prompt-setting-worktree/, /\.prompt-settings-collapsed \.prompt-workspace-slot \{/, /\.prompt-settings-collapsed > \.prompt-compact-slot/].map(weight)
+  const order = [/\.prompt-settings-collapsed \.prompt-setting-account/, /\.prompt-settings-collapsed \.prompt-setting-worktree/, /\.prompt-settings-collapsed \.prompt-workspace-slot \{/, /\.prompt-settings-collapsed \.prompt-setting-kernel/, /\.prompt-settings-collapsed > \.prompt-compact-slot/].map(weight)
   assert.deepEqual([...order].sort((left, right) => right - left), order)
   assert.ok(rules.some(rule => /\.prompt-settings-collapsed \.prompt-settings-compact \{[^}]*flex: 0 1 auto/.test(rule)), "the model's button shrinks inside its slot, so the model name gives way last")
   order.slice(1).forEach((next, index) => assert.ok(order[index]! / next >= 1000, `weights far enough apart to act in turn: ${order.join(", ")}`))

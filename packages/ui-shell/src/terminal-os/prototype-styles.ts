@@ -716,10 +716,11 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
 .terminal-os .agent-option-row > .agent-option-after-turn { grid-column: 1 / 3; grid-row: 2; justify-self: end; color: var(--muted); line-height: 1.2; white-space: nowrap; }
 .terminal-os .prompt-settings-collapsed { display: none; width: 100%; min-width: 0; align-items: center; gap: var(--size-1); }
 .terminal-os .prompt-settings.collapsed .prompt-settings-collapsed { display: flex; }
-/* Names give way only in a full row, one after another: machine first (it also stands in the top bar), then account, branch, folder, and model last. */
-.terminal-os .prompt-settings-collapsed .prompt-setting-kernel { flex: 0 1e24 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
-.terminal-os .prompt-settings-collapsed .prompt-setting-account { flex: 0 1e18 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); overflow: hidden; }
-.terminal-os .prompt-settings-collapsed .prompt-setting-worktree { flex: 0 1e12 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
+/* Names give way only in a full row, one after another: account (word, then sign), branch, folder, machine, and model last. */
+.terminal-os .prompt-settings-collapsed .prompt-setting-account { flex: 0 1e24 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); overflow: hidden; }
+.terminal-os .prompt-settings-collapsed .prompt-setting-account[data-chip-hidden="true"] { display: none; }
+.terminal-os .prompt-settings-collapsed .prompt-setting-worktree { flex: 0 1e18 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
+.terminal-os .prompt-settings-collapsed .prompt-setting-kernel { flex: 0 1e6 auto; min-width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) * 2); }
 .terminal-os .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split:not([data-suffix-only="true"])) { min-width: calc(var(--nav-compact-icon-size) + var(--density-gap) + var(--density-pad-inline) * 2 + 3.6em); }
 .terminal-os .prompt-settings-collapsed .prompt-setting-kernel:has(.machine-name-split[data-suffix-only="true"]) { flex: 0 0 auto; min-width: max-content; }
 .terminal-os .prompt-settings-collapsed .prompt-settings-compact { display: grid; flex: 0 1 auto; grid-auto-flow: column; grid-template-columns: auto minmax(0, max-content); }
