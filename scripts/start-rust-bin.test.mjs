@@ -111,6 +111,20 @@ exit 0
 `,
     )
     chmodSync(join(dir, "bin/cargo"), 0o755)
+    // Stub systemd-run so the test does not depend on a host systemd bus in containers.
+    writeFileSync(
+      join(dir, "bin/systemd-run"),
+      `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --user|--scope|--quiet) shift ;;
+    -p) shift 2 ;;
+    *) exec "$@" ;;
+  esac
+done
+`,
+    )
+    chmodSync(join(dir, "bin/systemd-run"), 0o755)
     writeFileSync(hookBin, "unchanged-hook")
     chmodSync(hookBin, 0o755)
     const stale = new Date(1_000)
