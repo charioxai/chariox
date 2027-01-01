@@ -58,9 +58,9 @@ async function phonePage(t: test.TestContext, model: string) {
 test("row 2992: from 320 to 375 px the phone button names the model above its variant, the icon only where both fit", async t => {
   const browser = await chrome(t)
   if (!browser) return
-  for (const model of ["o3", "Opus 5.5", "Opus 5.5 with 1M context (extended preview)"]) {
+  for (const model of ["o3", "Opus 5.5", "Sonnet 5.5 Extended", "Opus 5.5 with 1M context (extended preview)"]) {
     const html = await phonePage(t, model)
-    for (const width of [320, 350, 360, 375]) {
+    for (const width of [320, 350, 360, 375, 390]) {
       const tab = await browser.newPage({ viewport: { width, height: 700 }, isMobile: true, hasTouch: true })
       await tab.setContent(html)
       const seen = await tab.evaluate(() => {
@@ -93,6 +93,7 @@ test("row 2992: from 320 to 375 px the phone button names the model above its va
       assert.ok(seen.variant >= seen.variantNeeds - 1 && seen.below, `the variant is whole, under the name, ${where}`)
       assert.ok(seen.bolt > 0 && seen.boltAfter >= -0.5, `the lightning stands after the variant, not on it, ${where}`)
       if (model === "Opus 5.5") assert.ok(seen.name >= seen.natural - 1, `"Opus 5.5" is whole, ${where}`)
+      if (model === "Sonnet 5.5 Extended" && width >= 390) assert.ok(seen.name >= seen.natural - 1, `"Sonnet 5.5 Extended" is whole at ${width}px, ${where}`)
       if (seen.icon) assert.ok(seen.iconBeside && seen.name >= seen.natural - 1, `the icon stands only beside a whole name, ${where}`)
       if (model === "o3") assert.ok(seen.icon, `the icon stands where both fit, ${where}`)
       assert.ok(seen.height >= 44 && seen.targets.every(size => size >= 44), `every button keeps its touch size, ${where}`)
@@ -164,4 +165,50 @@ test("row 2992: at every width a name has room for about four letters or is not 
     assert.ok(dropped > 0, "the narrow widths drop names")
     await tab.close()
   }
+})
+
+test("row 2992: choosing Speed = Fast in the New Room popup immediately shows the lightning in the prompt bar below", async t => {
+  const shell = await mount(t, {
+    entries: [{ kernelId: "k1" as KernelId, displayName: "ws1234567 (AB12)", issuer: "cloud", presence: "online" }],
+    beforeStart: ({ kernel }) => fastModel(kernel, "Opus 5.5"),
+  })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1026 }) })
+  const folderButton = await appears(
+    () => shell.doc.querySelector<HTMLButtonElement>('[data-new-room-config-field="workspace"]'),
+    "New Room prompt bar is shown",
+  )
+  await appears(
+    () => shell.doc.querySelector<HTMLButtonElement>('[data-new-room-config-field="variant"]'),
+    "New Room variant chip is shown",
+  )
+  assert.equal(shell.doc.querySelector('.prompt-settings-new-room .prompt-speed-bolt'), null, "no lightning before Speed = Fast")
+
+  await act(async () => { folderButton.click() })
+  const speedRow = await appears(
+    () => shell.doc.querySelector<HTMLButtonElement>('[data-new-room] [data-row="serviceTier"]'),
+    "New Room popup shows Speed row",
+  )
+  await act(async () => { speedRow.click() })
+  const fastChoice = await appears(
+    () => shell.doc.querySelector<HTMLButtonElement>('[data-new-room-choices] [data-value="priority"]'),
+    "Speed menu offers Fast",
+  )
+  await act(async () => { fastChoice.click() })
+  await appears(
+    () => shell.doc.querySelector('.prompt-settings-new-room [data-new-room-config-field="variant"] .prompt-speed-bolt'),
+    "New Room prompt bar immediately shows lightning when Speed = Fast is chosen in New Room popup",
+  )
+  assert.equal(shell.doc.querySelector('.prompt-settings-new-room .prompt-speed-word')?.textContent, "Fast")
+
+  // Switching back to Standard removes the lightning from the prompt bar below.
+  await act(async () => { speedRow.click() })
+  const standardChoice = await appears(
+    () => shell.doc.querySelector<HTMLButtonElement>('[data-new-room-choices] [data-value="standard"]'),
+    "Speed menu offers Standard",
+  )
+  await act(async () => { standardChoice.click() })
+  await appears(
+    () => shell.doc.querySelector('.prompt-settings-new-room .prompt-speed-bolt') === null ? {} : null,
+    "switching Speed to Standard clears the lightning from the New Room prompt bar",
+  )
 })
