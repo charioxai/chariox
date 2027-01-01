@@ -655,6 +655,23 @@ mod tests {
         assert_eq!(session_command_lane_id(&query, "session-1"), "session-1");
     }
 
+    #[test]
+    fn overlapping_deletions_stay_in_order_while_a_preview_can_go_ahead() {
+        let lane =
+            |request| session_command_lane_id(&serde_json::from_value(request).unwrap(), "room");
+        let child = lane(serde_json::json!({"DestroyAgent": {
+            "session_id": "room", "agent_id": "child"
+        }}));
+        let cleanup = |dry_run: bool| {
+            lane(serde_json::json!({"DeleteFinishedAgents": {
+                "session_id": "room", "agent_id": "parent", "dry_run": dry_run
+            }}))
+        };
+        assert_ne!(child, "room");
+        assert_eq!(cleanup(false), child);
+        assert_eq!(cleanup(true), "room");
+    }
+
     /// Row 2774.
     #[test]
     fn a_borrow_has_a_lane_per_machine_and_a_local_agent_keeps_the_rooms() {
