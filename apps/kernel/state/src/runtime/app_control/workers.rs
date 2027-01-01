@@ -496,19 +496,20 @@ impl AppControlService {
     /// initialization when the file already exists on disk), and invalidates cached
     /// capabilities.
     pub fn enroll_owner(&self, old: &str, new: &str) -> Result<(), crate::error::DaemonError> {
-        self.folder_grants.enroll_owner(old, new).map_err(|error| {
-            crate::error::DaemonError::LocalTransport {
+        let mut first_error = None;
+        if let Err(error) = self.folder_grants.enroll_owner(old, new) {
+            first_error = Some(crate::error::DaemonError::LocalTransport {
                 operation: "app.folder_grants.enroll",
                 message: format!("{error:?}"),
-            }
-        })?;
-        if self.scheduled_events.get().is_some() || self.scheduled_events_path().exists() {
-            self.scheduled_events()
-                .and_then(|store| store.enroll_owner(old, new))
-                .map_err(|error| crate::error::DaemonError::LocalTransport {
+            });
+        }
+        if let Err(error) = self.enroll_scheduled_events_or_defer(old, new) {
+            first_error = first_error.or_else(|| {
+                Some(crate::error::DaemonError::LocalTransport {
                     operation: "app.scheduled_events.enroll",
                     message: error.to_string(),
-                })?;
+                })
+            });
         }
         self.schedule_capabilities_cache.invalidate_owner(old);
         self.schedule_capabilities_cache.invalidate_owner(new);
@@ -527,7 +528,7 @@ impl AppControlService {
             self.store.active_app_event_catalog(new, installation).ok()
         });
         self.lifecycle.release_owner(old);
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// The blocking lifecycle owner publishes only after the exact process's

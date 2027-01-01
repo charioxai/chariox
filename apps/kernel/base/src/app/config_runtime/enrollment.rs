@@ -18,8 +18,13 @@ impl DaemonApp {
         let _pause_folder_revocation = self.app_control.pause_folder_grant_revocation();
         let run_error = self.change_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner, None)?;
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        self.app_control
-            .enroll_owner(DEFAULT_LOCAL_USER_ID, owner)?;
+        if let Err(error) = self.app_control.enroll_owner(DEFAULT_LOCAL_USER_ID, owner) {
+            crate::logging::warn_with_fields(
+                "kernel",
+                "app sidecar state follows its owner once readable",
+                serde_json::json!({"error": error.to_string()}),
+            );
+        }
         drop(_pause_folder_revocation);
         if let Err(error) = self.history_follows_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner)
         {

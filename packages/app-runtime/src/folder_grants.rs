@@ -17,6 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,8 @@ pub enum FolderGrantError {
     InvalidGrant(String),
     #[error("DATABASE_ERROR: {0}")]
     Database(#[from] rusqlite::Error),
+    #[error("LOCK_BUSY: folder grants lock is held by another process")]
+    LockBusy,
     #[error("IO_ERROR: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -87,6 +90,7 @@ impl FolderGrantError {
             Self::PublishedSyncUncertain(_) => "PUBLISHED_SYNC_UNCERTAIN",
             Self::InvalidGrant(_) => "INVALID_GRANT",
             Self::Database(_) => "DATABASE_ERROR",
+            Self::LockBusy => "LOCK_BUSY",
             Self::Io(_) => "IO_ERROR",
         }
     }
@@ -175,6 +179,13 @@ impl SharedDbFence {
             .map(|p| FlockGuard::acquire(p, libc::LOCK_EX))
             .transpose()
     }
+
+    fn lock_file_exclusive_bounded(&self, max_wait: Duration) -> Result<Option<FlockGuard>> {
+        self.flock_path
+            .as_deref()
+            .map(|p| FlockGuard::try_acquire_bounded(p, libc::LOCK_EX, max_wait))
+            .transpose()
+    }
 }
 
 struct FlockGuard {
@@ -182,7 +193,7 @@ struct FlockGuard {
 }
 
 impl FlockGuard {
-    fn acquire(path: &Path, op: libc::c_int) -> Result<Self> {
+    fn open_lock_fd(path: &Path) -> Result<OwnedFd> {
         let cpath = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| FolderGrantError::InvalidPath("lock path contains NUL".to_string()))?;
         let raw = unsafe {
@@ -195,13 +206,40 @@ impl FlockGuard {
         if raw < 0 {
             return Err(FolderGrantError::Io(std::io::Error::last_os_error()));
         }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
+    fn acquire(path: &Path, op: libc::c_int) -> Result<Self> {
+        let fd = Self::open_lock_fd(path)?;
         loop {
             if unsafe { libc::flock(fd.as_raw_fd(), op) } == 0 {
                 return Ok(Self { fd });
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(FolderGrantError::Io(err));
+        }
+    }
+
+    fn try_acquire_bounded(path: &Path, op: libc::c_int, max_wait: Duration) -> Result<Self> {
+        let fd = Self::open_lock_fd(path)?;
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if unsafe { libc::flock(fd.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
+                return Ok(Self { fd });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(FolderGrantError::LockBusy);
+                }
+                std::thread::sleep(Duration::from_millis(10).min(deadline - now));
                 continue;
             }
             return Err(FolderGrantError::Io(err));
@@ -376,7 +414,29 @@ impl FolderGrantStore {
     /// Atomically re-owns every folder grant of `old_owner` to `new_owner`
     /// (used when a machine links to a Cloud account or joins accounts).
     /// Idempotent: a second pass finds nothing owned by `old_owner`.
+    /// Skips touching `.pub.lock` when `old_owner` has no grants to move.
     pub fn enroll_owner(&self, old_owner: &str, new_owner: &str) -> Result<usize> {
+        self.enroll_owner_with_wait(old_owner, new_owner, None)
+    }
+
+    /// Bounded-wait variant of [`Self::enroll_owner`] for startup/background retry paths:
+    /// skips `.pub.lock` when `old_owner` has no rows, and returns [`FolderGrantError::LockBusy`]
+    /// if another process holds `.pub.lock` past `max_wait`.
+    pub fn enroll_owner_bounded(
+        &self,
+        old_owner: &str,
+        new_owner: &str,
+        max_wait: Duration,
+    ) -> Result<usize> {
+        self.enroll_owner_with_wait(old_owner, new_owner, Some(max_wait))
+    }
+
+    fn enroll_owner_with_wait(
+        &self,
+        old_owner: &str,
+        new_owner: &str,
+        max_wait: Option<Duration>,
+    ) -> Result<usize> {
         validate_id(old_owner, "old_owner")?;
         validate_id(new_owner, "new_owner")?;
         if old_owner == new_owner {
@@ -387,7 +447,17 @@ impl FolderGrantStore {
             .installation_revoke_lock
             .write()
             .expect("installation revoke lock poisoned");
-        let _flock_guard = self.fence.lock_file_exclusive()?;
+        let has_rows = {
+            let conn = self.conn.lock().expect("folder grant mutex poisoned");
+            store::has_owner_grants(&conn, old_owner)?
+        };
+        if !has_rows {
+            return Ok(0);
+        }
+        let _flock_guard = match max_wait {
+            Some(wait) => self.fence.lock_file_exclusive_bounded(wait)?,
+            None => self.fence.lock_file_exclusive()?,
+        };
         let mut conn = self.conn.lock().expect("folder grant mutex poisoned");
         store::enroll_owner(&mut conn, old_owner, new_owner)
     }
@@ -1447,6 +1517,77 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enroll_owner_bounded_skips_pub_lock_when_no_rows_and_bounds_wait_when_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "chariox-r2905-pub-lock-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = dir.join("grants.sqlite");
+        let store = FolderGrantStore::open(&db).unwrap();
+
+        let canonical_db = std::fs::canonicalize(&db).unwrap();
+        let mut lock_os = canonical_db.into_os_string();
+        lock_os.push(".pub.lock");
+        let lock_path = PathBuf::from(lock_os);
+
+        // 1. With zero rows for "local", even an inaccessible directory at .pub.lock is untouched.
+        std::fs::create_dir_all(&lock_path).unwrap();
+        assert_eq!(
+            store
+                .enroll_owner_bounded("local", "enrolled-person", Duration::from_millis(50))
+                .unwrap(),
+            0
+        );
+        assert!(
+            lock_path.is_dir(),
+            ".pub.lock directory must remain untouched"
+        );
+        std::fs::remove_dir(&lock_path).unwrap();
+
+        // 2. With a real grant for "local", a held LOCK_EX fails bounded with LockBusy,
+        //    and succeeds immediately once released.
+        store
+            .create_grant(CreateFolderGrant {
+                owner_id: "local".into(),
+                installation_id: "app-1".into(),
+                label: "Docs".into(),
+                root_path: root.clone(),
+                access_mode: FolderAccessMode::ReadOnly,
+            })
+            .unwrap();
+        let held = FlockGuard::acquire(&lock_path, libc::LOCK_EX).unwrap();
+        let started = Instant::now();
+        let err = store
+            .enroll_owner_bounded("local", "enrolled-person", Duration::from_millis(80))
+            .unwrap_err();
+        assert!(matches!(err, FolderGrantError::LockBusy), "got {err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bounded wait took too long: {:?}",
+            started.elapsed()
+        );
+        drop(held);
+
+        let moved = store
+            .enroll_owner_bounded("local", "enrolled-person", Duration::from_millis(80))
+            .unwrap();
+        assert_eq!(moved, 1);
+        assert!(store.list_records_for_owner("local").unwrap().is_empty());
+        assert_eq!(
+            store
+                .list_records_for_owner("enrolled-person")
+                .unwrap()
+                .len(),
+            1
         );
 
         let _ = std::fs::remove_dir_all(&dir);

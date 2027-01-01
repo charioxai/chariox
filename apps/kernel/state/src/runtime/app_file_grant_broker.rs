@@ -743,9 +743,14 @@ fn folder_grant_error(err: FolderGrantError) -> RemoteError {
         FolderGrantError::PublishedRecoveryPreserved { .. }
         | FolderGrantError::UnsupportedAtomicCas(_)
         | FolderGrantError::PublishedSyncUncertain(_) => "Folder publication failed",
-        FolderGrantError::Database(_) | FolderGrantError::Io(_) => "Folder storage unavailable",
+        FolderGrantError::Database(_) | FolderGrantError::LockBusy | FolderGrantError::Io(_) => {
+            "Folder storage unavailable"
+        }
     };
-    let retryable = matches!(err, FolderGrantError::Database(_) | FolderGrantError::Io(_));
+    let retryable = matches!(
+        err,
+        FolderGrantError::Database(_) | FolderGrantError::LockBusy | FolderGrantError::Io(_)
+    );
     RemoteError {
         code: err.code().into(),
         message: message.into(),

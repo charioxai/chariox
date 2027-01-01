@@ -255,12 +255,17 @@ impl DaemonApp {
     fn follow_joined_accounts(&self, order: &JoinOrder) -> Result<(), DaemonError> {
         // Move App folder grants, schedules, and workers before searchable history so a
         // retryable history error cannot leave grants stranded for the periodic reconciler.
+        let mut first_error = None;
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         for account in &order.accounts {
-            self.app_control.enroll_owner(account, &order.target)?;
+            if let Err(error) = self.app_control.enroll_owner(account, &order.target) {
+                first_error = first_error.or(Some(error));
+            }
         }
-        self.history_follows_owners(&order.accounts, &order.target)?;
-        Ok(())
+        if let Err(error) = self.history_follows_owners(&order.accounts, &order.target) {
+            first_error = first_error.or(Some(error));
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Two of these accounts in one Room are two people, or were used as two.
