@@ -103,10 +103,20 @@ test('MP-08/MP-10 relaunch after an unclean stop shows no crash-restore bubble',
 
 // Chromium 137+ gives WebGL no software fallback on a host without a usable GPU
 // unless SwiftShader is opted in; without it getContext("webgl") returns null.
-test('kernel browser renders WebGL in software on hosts without a GPU',async()=>{
- const {launchArguments}=await import('./kernel-browser-process.mjs');
- for(const [headless,display] of [[false,false],[false,true],[true,false]])
-  assert(launchArguments('/private',headless,display).includes('--enable-unsafe-swiftshader'));
+test('kernel browser renders WebGL in software on hosts without a GPU and uses GPU rasterization on a verified chip screen',async()=>{
+ const {launchArguments,launchFlagVisibility}=await import('./kernel-browser-process.mjs');
+ for(const [headless,display] of [[false,false],[false,true],[true,false]]){
+  const args=launchArguments('/private',headless,display);
+  assert(args.includes('--enable-unsafe-swiftshader'));
+  assert(!args.includes('--enable-gpu-rasterization'));
+ }
+ const chipArgs=launchArguments('/private',false,true,1,[],[],true,[],null,true);
+ assert(chipArgs.includes('--enable-gpu-rasterization'),'verified chip screen enables GPU rasterization');
+ assert(!chipArgs.includes('--enable-unsafe-swiftshader'),'verified chip screen omits SwiftShader');
+ assert(Object.hasOwn(launchFlagVisibility,'--enable-gpu-rasterization'),'--enable-gpu-rasterization is documented in launchFlagVisibility');
+ const headlessChipArgs=launchArguments('/private',true,true,1,[],[],false,[],null,true);
+ assert(headlessChipArgs.includes('--enable-unsafe-swiftshader'),'headless still keeps SwiftShader');
+ assert(!headlessChipArgs.includes('--enable-gpu-rasterization'));
 });
 
 // MP-08/MP-10: LCD stripes are tied to a physical panel, whereas these
@@ -235,8 +245,8 @@ test('MP-08/10/11 every launch flag states what a page can observe of it',async(
  const {headlessIdentityArguments}=await import('./kernel-browser-identity.mjs');
  const macos=await import('./kernel-browser-macos.mjs');
  const used=new Set();
- for(const headless of [false,true])for(const display of [false,true])for(const extraDisable of [[],macos.disableFeatures()])
-  for(const arg of launchArguments('/p',headless,display,2,['--enable-features=AcceleratedVideoDecodeLinuxGL'],headlessIdentityArguments('linux',155),!headless,extraDisable))used.add(arg.split('=')[0]);
+ for(const headless of [false,true])for(const display of [false,true])for(const extraDisable of [[],macos.disableFeatures()])for(const chipScreen of [false,true])
+  for(const arg of launchArguments('/p',headless,display,2,['--enable-features=AcceleratedVideoDecodeLinuxGL'],headlessIdentityArguments('linux',155),!headless,extraDisable,null,chipScreen))used.add(arg.split('=')[0]);
  used.delete('about:blank');
  const unlisted=[...used].filter(flag=>!(flag in launchFlagVisibility));
  assert.deepEqual(unlisted,[],'a new launch flag must say what pages can observe of it (launchFlagVisibility) and be covered by the signal test');

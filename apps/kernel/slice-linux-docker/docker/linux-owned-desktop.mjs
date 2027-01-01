@@ -1,7 +1,7 @@
 // MP-08 / MP-11: one lazy owned desktop per kernel user, never the login session.
 import { spawn } from 'node:child_process';
 import { lstatSync } from 'node:fs';
-import { access, mkdtemp, mkdir, rm, open } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, rm, open, writeFile } from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,14 @@ import { rootBrowserUser } from './linux-browser-user.mjs';
 import { desktopApplication } from './desktop-applications.mjs';
 import { namespaceLauncher } from './kernel-browser-linux.mjs';
 import { processIdentity, settleOwned, descendants, observedDescendants } from './linux-owned-process.mjs';
+import {
+  screenOffer,
+  screenLogLine,
+  compositorSettings,
+  compositorEnvironment,
+  waitForWaylandSocket,
+  offersDri3,
+} from './linux-owned-screen.mjs';
 const readyDesktops = new WeakSet();
 export const ownsDesktopDisplay = desktop => readyDesktops.has(desktop) && Boolean(desktop.binding()) &&
   Number.isSafeInteger(desktop.child?.pid) && desktop.child.pid > 1 && desktop.child.exitCode === null && desktop.child.signalCode === null;
@@ -118,10 +126,16 @@ async function firstLine(stream, child) {
   });
 }
 export class LinuxOwnedDesktop {
-  constructor(root, { environment = process.env, commands = {}, size = {width:1280,height:800} } = {}) {
+  constructor(root, { environment = process.env, commands = {}, size = {width:1280,height:800}, screen = {} } = {}) {
     if(!size||![size.width,size.height].every(n=>Number.isSafeInteger(n)&&n>0&&n<=4096))throw new Error('MP-08: invalid owned desktop dimensions');
     this.size=Object.freeze({width:size.width,height:size.height});
     this.root = root; this.source = environment; this.uid = process.getuid?.(); this.commands = commands;
+    this.screen = {
+      offer: screen.offer ?? screenOffer,
+      offersDri3: screen.offersDri3 ?? offersDri3,
+      log: screen.log ?? (line => process.stderr.write(`${line}\n`)),
+    };
+    this.refused = null;
     this.children = []; this.known = new Map(); this.browserKnown = new Map(); this.current = null; this.starting = null;
     this.lifecycle = Promise.resolve();
   }
@@ -130,7 +144,7 @@ export class LinuxOwnedDesktop {
   get child() { return this.children.find(item => item.name === 'bwrap')?.child ?? null; }
   get environment() { return this.current?.environment; }
   async launch(name, args, env, stdio = ['ignore', 'ignore', 'ignore'], { supervisor = false } = {}) {
-    const core = ['Xvfb', 'bwrap', 'openbox', 'dbus-daemon'].includes(name);
+    const core = ['Xvfb', 'bwrap', 'phoc', 'openbox', 'dbus-daemon'].includes(name);
     const target = this.browserUser && !supervisor ? this.browserUser.command(this.commands[name] ?? name, args) : {binary:this.commands[name] ?? name,args};
     const command = core ? desktopCommand(target.binary, target.args) : target;
     const child = spawn(command.binary, command.args, { env, stdio });
@@ -261,29 +275,88 @@ export class LinuxOwnedDesktop {
       if(this.browserUser)env.CHARIOX_OWNED_DESKTOP_UID=String(this.browserUser.uid);
       const cookie = randomBytes(16);
       let display;
+      let offer = this.refused
+        ? { kind: 'software', reason: this.refused }
+        : this.screen.offer(this.source, { otherUser: Boolean(this.browserUser), commands: this.commands });
       const authority=await open(env.XAUTHORITY,'wx',0o600);
+      const writeWildcardCookie = async () => {
+        await authority.truncate(0);
+        const wild = authorityCookie(cookie);
+        await authority.write(wild, 0, wild.length, 0);
+      };
+      const writeReadyCookie = async disp => {
+        await authority.truncate(0);
+        const ready = authorityCookie(cookie, disp);
+        await authority.write(ready, 0, ready.length, 0);
+      };
       try {
-      await authority.writeFile(authorityCookie(cookie));
+      await writeWildcardCookie();
       if(this.browserUser)await authority.chown(this.browserUser.uid,this.browserUser.gid);
-      // MP-08 / MP-11: Xvfb hardcodes /tmp for sockets and compiled keymaps,
-      // ignoring TMPDIR. Bind only its owned runtime there; no global temp
-      // permissions are required. Keep the network/IPC namespaces shared so
-      // ordinary clients use the cookie-authenticated abstract X11 socket.
-      // Its exclusive bind also keeps displayfd allocation safe across kernels.
-      const x = await this.launch('bwrap', [
-        '--dev-bind', '/', '/', '--bind', this.runtime, '/tmp', '--die-with-parent', '--',
-        this.commands.Xvfb ?? 'Xvfb', '-displayfd', '3', '-screen', '0', `${this.size.width}x${this.size.height}x24`,
-        '-auth', '/tmp/Xauthority', '-nolisten', 'tcp', '-noreset',
-      ], { ...env, TMPDIR: '/tmp', XAUTHORITY: '/tmp/Xauthority' }, ['ignore', 'ignore', 'ignore', 'pipe']);
-      display = await firstLine(x.stdio[3], x);
-      x.stdio[3].destroy();
-      if (!/^\d{1,5}$/.test(display)) throw new Error('MP-11: invalid owned display');
-      await authority.truncate(0);
-      const readyCookie=authorityCookie(cookie,display);
-      await authority.write(readyCookie,0,readyCookie.length,0);
+      if (offer.kind === 'chip') {
+        const beforeCount = this.children.length;
+        const wlDir = path.join(this.runtime, 'wl');
+        const phocConfig = path.join(wlDir, 'phoc.ini');
+        let reason = null;
+        try {
+          await mkdir(wlDir, { mode: 0o700 });
+          await writeFile(phocConfig, compositorSettings(this.size), { mode: 0o600 });
+          const compositor = await this.launch('phoc', ['-C', phocConfig], compositorEnvironment(env, offer.node, wlDir));
+          const waylandSocket = await waitForWaylandSocket(wlDir, compositor);
+          const x = await this.launch('bwrap', [
+            '--dev-bind', '/', '/', '--bind', this.runtime, '/tmp', '--die-with-parent', '--',
+            this.commands.Xwayland ?? 'Xwayland', '-displayfd', '3', '-geometry', `${this.size.width}x${this.size.height}`,
+            '-auth', '/tmp/Xauthority', '-nolisten', 'tcp', '-noreset',
+          ], {
+            ...env,
+            TMPDIR: '/tmp',
+            XAUTHORITY: '/tmp/Xauthority',
+            XDG_RUNTIME_DIR: '/tmp/wl',
+            WAYLAND_DISPLAY: waylandSocket,
+          }, ['ignore', 'ignore', 'ignore', 'pipe']);
+          const chipDisplay = await firstLine(x.stdio[3], x);
+          x.stdio[3].destroy();
+          if (!/^\d{1,5}$/.test(chipDisplay)) throw new Error('MP-11: invalid owned display');
+          await writeReadyCookie(chipDisplay);
+          // Start check: confirm Xwayland actually offers DRI3 on the GPU before binding Chromium.
+          if (!await this.screen.offersDri3({ DISPLAY: `:${chipDisplay}`, XAUTHORITY: env.XAUTHORITY })) {
+            const crashed = this.children.slice(beforeCount).some(({ name, child }) =>
+              (name === 'bwrap' || name === 'phoc') && (child.exitCode !== null || child.signalCode !== null));
+            if (crashed) reason = 'start_failed';
+            else this.refused = reason = 'no_dri3';
+          } else {
+            display = chipDisplay;
+          }
+        } catch {
+          reason = 'start_failed';
+        }
+        if (reason) {
+          const added = this.children.splice(beforeCount);
+          await settleOwned(added.filter(({ child, identity }) => child.pid && identity)).catch(() => {});
+          await rm(wlDir, { recursive: true, force: true }).catch(() => {});
+          await writeWildcardCookie();
+          offer = { kind: 'software', reason };
+        }
+      }
+      if (display === undefined) {
+        // MP-08 / MP-11: Xvfb hardcodes /tmp for sockets and compiled keymaps,
+        // ignoring TMPDIR. Bind only its owned runtime there; no global temp
+        // permissions are required. Keep the network/IPC namespaces shared so
+        // ordinary clients use the cookie-authenticated abstract X11 socket.
+        // Its exclusive bind also keeps displayfd allocation safe across kernels.
+        const x = await this.launch('bwrap', [
+          '--dev-bind', '/', '/', '--bind', this.runtime, '/tmp', '--die-with-parent', '--',
+          this.commands.Xvfb ?? 'Xvfb', '-displayfd', '3', '-screen', '0', `${this.size.width}x${this.size.height}x24`,
+          '-auth', '/tmp/Xauthority', '-nolisten', 'tcp', '-noreset',
+        ], { ...env, TMPDIR: '/tmp', XAUTHORITY: '/tmp/Xauthority' }, ['ignore', 'ignore', 'ignore', 'pipe']);
+        display = await firstLine(x.stdio[3], x);
+        x.stdio[3].destroy();
+        if (!/^\d{1,5}$/.test(display)) throw new Error('MP-11: invalid owned display');
+        await writeReadyCookie(display);
+      }
       } finally {await authority.close();}
       cookie.fill(0);
       env.DISPLAY = `:${display}`;
+      this.screen.log(screenLogLine(offer));
       // Filesystem socket paths fail for long kernel state roots; AT-SPI's
       // fallback listener also hardcodes /tmp. Own both EXTERNAL-authenticated
       // buses explicitly, with short unique abstract addresses.
@@ -327,13 +400,16 @@ export class LinuxOwnedDesktop {
       await delay(100);
       const failed=this.children.find(({child,core}) => core && (child.exitCode !== null || child.signalCode !== null));
       if(failed)throw new Error(`MP-08: desktop failed to become ready (${failed.name}, exit ${failed.child.exitCode ?? 'signal'})`);
-      this.current = Object.freeze({ surface_id: `desktop-${randomUUID()}`, generation: randomUUID(), ownedProcesses: () => this.ownedProcesses(), browserProcesses: () => this.browserProcesses(), renderProcesses: () => this.renderProcesses(), browser: () => this.browser?.() ?? null, ...this.size, environment: Object.freeze(env) });
+      this.current = Object.freeze({ surface_id: `desktop-${randomUUID()}`, generation: randomUUID(), screen: offer.kind, ownedProcesses: () => this.ownedProcesses(), browserProcesses: () => this.browserProcesses(), renderProcesses: () => this.renderProcesses(), browser: () => this.browser?.() ?? null, ...this.size, environment: Object.freeze(env) });
       readyDesktops.add(this);
       return this.current;
     } catch (error) { await this.stopNow(); throw error; }
   }
   stop() { return this.serial(() => this.stopNow()); }
   async stopNow() {
+    if (this.current?.screen === 'chip' && this.children.some(({ name, child }) => (name === 'phoc' || name === 'bwrap') && (child.exitCode !== null || child.signalCode !== null))) {
+      this.refused = 'chip_screen_ended';
+    }
     readyDesktops.delete(this);
     this.current = null;
     // This stop owns what exists now: the fields are emptied before the first await.

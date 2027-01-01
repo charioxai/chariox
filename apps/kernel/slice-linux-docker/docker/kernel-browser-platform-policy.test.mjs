@@ -74,3 +74,25 @@ test("kernel-browser-macos guards NaN minAgeMs, Infinity deadlineMs, and travers
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("row 2899: hardwareVideoDecode matches DRM render-node driver and rejects unrelated mesa-va-drivers on Qualcomm msm", () => {
+  const makeFs = (driver, files) => ({
+    readdirSync(dir) {
+      if (dir === "/dev/dri") return ["renderD128"];
+      if (dir === "/usr/lib/aarch64-linux-gnu/dri") return files;
+      return [];
+    },
+    accessSync() {},
+    readFileSync(file) {
+      if (file === "/sys/class/drm/renderD128/device/uevent") return `DRIVER=${driver}\n`;
+      const err = new Error("ENOENT"); err.code = "ENOENT"; throw err;
+    },
+  });
+  const unrelatedMesa = ["radeonsi_drv_video.so", "nouveau_drv_video.so", "r600_drv_video.so", "virtio_gpu_drv_video.so"];
+  assert.equal(hardwareVideoDecode({}, makeFs("msm", unrelatedMesa)), false, "Qualcomm msm must not match radeonsi/nouveau/virtio VA-API drivers");
+  assert.equal(hardwareVideoDecode({}, makeFs("msm_dpu", unrelatedMesa)), false, "Qualcomm msm_dpu must not match unrelated VA-API drivers");
+  assert.equal(hardwareVideoDecode({}, makeFs("amdgpu", unrelatedMesa)), true, "amdgpu matches radeonsi_drv_video.so");
+  assert.equal(hardwareVideoDecode({}, makeFs("virtio_gpu", unrelatedMesa)), true, "virtio_gpu matches virtio_gpu_drv_video.so");
+  assert.equal(hardwareVideoDecode({ LIBVA_DRIVER_NAME: "radeonsi" }, makeFs("msm", unrelatedMesa)), true, "explicit LIBVA_DRIVER_NAME is honored when its .so exists");
+  assert.equal(hardwareVideoDecode({ LIBVA_DRIVER_NAME: "missing" }, makeFs("amdgpu", unrelatedMesa)), false, "explicit LIBVA_DRIVER_NAME fails when its .so is absent");
+});
