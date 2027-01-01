@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A notice can be readable without being a reason to start a turn. Make the
+//! choice at admission, when the assignment and the sending turn are known.
+use super::*;
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Notify {
+    #[default]
+    Results,
+    EveryTurn,
+    InboxOnly,
+}
+
+impl InboxEvent {
+    pub fn quiet_notice(&self) -> bool {
+        self.kind == MESSAGE_DELIVERED
+            || (matches!(self.kind.as_str(), "child_finished" | "peer_event")
+                && self.payload["quiet"] == true)
+    }
+}
+
+/// A retry of an occurrence must match the original evidence. Its delivery
+/// decision is local to the inbox and must survive later changes of task.
+pub(super) fn retain_decision(previous: &InboxEvent, incoming: &mut InboxEvent) {
+    if previous.kind != incoming.kind
+        || !matches!(
+            previous.kind.as_str(),
+            "child_finished" | "child_blocked" | "peer_event" | MESSAGE_DELIVERED
+        )
+    {
+        return;
+    }
+    if let Some(fields) = incoming.payload.as_object_mut() {
+        for key in ["quiet", "wake_summary"] {
+            if let Some(value) = previous.payload.get(key) {
+                fields.insert(key.into(), value.clone());
+            } else {
+                fields.remove(key);
+            }
+        }
+    }
+}
+
+fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+    let Some(task) = e.payload["child_task_id"].as_str() else {
+        return Ok(false);
+    };
+    // A task can span many turns. A message on a previous turn does not
+    // replace this turn's result. The recipient can be in a different Room.
+    tx.query_row(
+        "SELECT EXISTS (
+        SELECT 1 FROM agent_delegation_messages sent
+        JOIN agent_tasks t ON t.task_id=sent.task_id AND t.prompt_id=sent.prompt_id
+        JOIN agent_inbox i ON i.sequence=sent.sequence
+        WHERE sent.task_id=?1 AND i.room_id=?2 AND i.agent_id=?3 AND i.source_id=?4
+        AND json_extract(i.payload,'$.kind')='message'
+        AND json_extract(i.payload,'$.state') NOT IN ('failed','expired'))",
+        params![task, e.room_id, e.agent_id, e.source_id],
+        |row| row.get(0),
+    )
+    .map_err(sql)
+}
+
+/// The first prompt identifies the task even after a later wake has
+/// continued it. A message merely delivered to a different task is unrelated.
+fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, DaemonError> {
+    let p = &e.payload;
+    let mode = |v: &Value| serde_json::from_value::<Notify>(v.clone()).unwrap_or_default();
+    if e.kind == "peer_event" || p["assigned_by"].as_str() == Some(e.agent_id.as_str()) {
+        return Ok(Some(mode(&p["notify"])));
+    }
+    let Some(task) = p["child_task_id"].as_str() else {
+        return Ok(None);
+    };
+    let room = p["child_room_id"].as_str().unwrap_or(&e.room_id);
+    let brief: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM agent_inbox
+         WHERE room_id=?1 AND agent_id=?2
+           AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.prompt_id') END=?3
+           AND source_id=?4 AND json_extract(payload,'$.kind')='message'
+           AND coalesce(json_extract(payload,'$.payload.sender_room_id'),room_id)=?5
+           AND json_extract(payload,'$.state') NOT IN ('failed','expired')
+         ORDER BY sequence LIMIT 1",
+            params![room, e.source_id, task, e.agent_id, e.room_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if let Some(brief) = brief {
+        let brief: InboxEvent = decode(&brief)?;
+        return Ok(Some(mode(&brief.payload["notify"])));
+    }
+    // A delegate may have started directly at spawn without an inbox message.
+    let bound:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_tasks parent,
+            json_each(CASE WHEN json_valid(parent.payload) THEN parent.payload END,'$.obligations') ob
+            WHERE parent.room_id=?1 AND parent.agent_id=?2 AND parent.obligated=1
+              AND json_extract(ob.value,'$.kind')='delegate'
+              AND json_extract(ob.value,'$.resource_id')=?3
+              AND json_extract(ob.value,'$.completion_task_id')=?4)",
+        params![e.room_id,e.agent_id,e.source_id,task],|r|r.get(0)).map_err(sql)?;
+    Ok(bound.then_some(Notify::Results))
+}
+
+fn outcome_label(p: &Value) -> &'static str {
+    if p["deadline_reached"] == true {
+        return "time limit reached";
+    }
+    match p["outcome"]["kind"].as_str() {
+        Some("model_refused") => "refused by its provider",
+        Some("usage_limit") => "usage limit reached",
+        Some("stream_ended" | "interrupted_by_restart" | "cancelled") => "turn interrupted",
+        Some("provider_crashed") => "provider stopped",
+        _ => "failed",
+    }
+}
+
+pub(super) fn record(tx: &Transaction<'_>, e: &mut InboxEvent) -> Result<(), DaemonError> {
+    if !matches!(
+        e.kind.as_str(),
+        "child_finished" | "child_blocked" | "peer_event" | MESSAGE_DELIVERED
+    ) || !e.payload.is_object()
+    {
+        return Ok(());
+    }
+    if e.kind == "child_finished" && e.payload["child_task_id"].as_str().is_none() {
+        return Ok(());
+    }
+    let p = &e.payload;
+    let (quiet, label) = match e.kind.as_str() {
+        MESSAGE_DELIVERED => (true, "message delivered"),
+        "child_blocked" => (false, "task still open, nothing running or scheduled"),
+        _ if p["continues_in_task"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()) =>
+        {
+            (true, "waiting in a newer task")
+        }
+        _ if p["success"] == false || p["deadline_reached"] == true => (false, outcome_label(p)),
+        _ if p["worked_since"] == true => (true, "earlier turn ended"),
+        _ if already_sent(tx, e)? => (true, "result sent by message"),
+        _ => {
+            let assignment = assignment(tx, e)?;
+            let assigned = assignment.is_some();
+            let mode = assignment.unwrap_or_default();
+            let running = p["background_work_still_running"]
+                .as_array()
+                .is_some_and(|work| !work.is_empty())
+                || p["waiting"] == true;
+            let quiet = match mode {
+                Notify::Results => !assigned || running,
+                Notify::EveryTurn => false,
+                Notify::InboxOnly => true,
+            };
+            (
+                quiet,
+                if running {
+                    "work continues"
+                } else if assigned {
+                    "result"
+                } else {
+                    "turn ended"
+                },
+            )
+        }
+    };
+    let alias = p["child_alias"]
+        .as_str()
+        .or_else(|| p["child_agent_id"].as_str())
+        .or_else(|| p["turn"]["agent_id"].as_str())
+        .unwrap_or(&e.source_id);
+    let name: String = alias
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(80)
+        .collect();
+    e.payload["wake_summary"] = format!("{name}: {label}").into();
+    if quiet {
+        e.payload["quiet"] = true.into()
+    } else if let Some(fields) = e.payload.as_object_mut() {
+        fields.remove("quiet");
+    }
+    Ok(())
+}

@@ -1218,6 +1218,7 @@ fn prompt_events(
 pub fn batch_member(event: &InboxEvent, steer: bool, work: Option<&str>) -> bool {
     event.state == "pending"
         && !matches!(event.kind.as_str(), "work_cancelled" | "access_ended")
+        && !event.quiet_notice()
         && !(steer && (!event.urgent || event.attempted_at_ms.is_some()))
         && work.is_none_or(|work| super::work_correlated(event, work))
 }

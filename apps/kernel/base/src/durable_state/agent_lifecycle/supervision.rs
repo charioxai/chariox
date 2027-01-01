@@ -824,7 +824,8 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             for mut e in events {
                 if e.state == "pending"
-                    && matches!(e.kind.as_str(), "work_cancelled" | "access_ended")
+                    && (matches!(e.kind.as_str(), "work_cancelled" | "access_ended")
+                        || e.quiet_notice())
                 {
                     continue;
                 }

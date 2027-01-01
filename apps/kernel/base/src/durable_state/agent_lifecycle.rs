@@ -28,6 +28,7 @@ mod delivery;
 mod delivery_failure;
 #[cfg(test)]
 mod delivery_failure_tests;
+pub mod finish_notice;
 mod leased_processes;
 #[cfg(test)]
 mod live_wait_tests;
@@ -3057,6 +3058,7 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     let previous:Option<String>=tx.query_row("SELECT payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id=?4",params![room,agent,e.source_id,e.occurrence_id],|r|r.get(0)).optional().map_err(sql)?;
     if let Some(previous) = previous {
         let mut p: InboxEvent = decode(&previous)?;
+        finish_notice::retain_decision(&p, &mut e);
         if matches!(
             e.kind.as_str(),
             "source_completed" | "source_lost" | "peer_event"
@@ -3160,6 +3162,7 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     // A child's end is told once, by its `child_finished`, and a run's end once to an agent that
     // follows the run, by its notification's prompt (row 599): a receipt of the same end arrives
     // handled.
+    finish_notice::record(tx, &mut e)?;
     if receipt_folded(tx, &e)? || run_end_told(tx, &e)? {
         e.state = "handled".into();
     }
@@ -3343,7 +3346,9 @@ fn get_event(
 /// Owner cancellations and ended access are passive. Both wait for the next
 /// ordinary turn and must never start one or hold up an unrelated wake.
 const WAKE_KIND: &str =
-    "COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('work_cancelled','access_ended')";
+    "(COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('work_cancelled','access_ended','message_delivered')
+      AND (COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('child_finished','peer_event')
+           OR COALESCE(json_extract(payload,'$.payload.quiet'),0)=0))";
 
 /// SQL predicate: a message that waits for its recipient's next turn. It never starts a turn
 /// and never stands in front of the wakes behind it.
