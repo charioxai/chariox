@@ -61,12 +61,17 @@ export const overviewStyles = `
 .terminal-os .shortcut-sheet [role="alert"] { color: var(--danger); }
 @media (max-width: 700px) {
   .terminal-os .shortcut-sheet .command-search input { min-height: var(--touch-target); }
-  .terminal-os .shortcut-sheet .key-binding { height: auto; min-height: var(--touch-target); }
+  .terminal-os .shortcut-sheet .shortcut-row { padding-block: calc(var(--density-pad-block) * 1.5); gap: var(--density-gap); }
+  .terminal-os .shortcut-sheet .shortcut-row > span { min-width: 0; }
+  .terminal-os .shortcut-sheet .key-binding { flex: 0 0 auto; height: auto; min-height: var(--touch-target); white-space: nowrap; }
   .terminal-os .shortcut-sheet[data-phone-sheet] .shortcut-help { padding-bottom: calc(var(--touch-target) + var(--density-gap) * 3 + env(safe-area-inset-bottom)); }
   .terminal-os .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .window-card-title { flex-wrap: wrap; row-gap: calc(var(--density-pad-block) / 2); }
   .terminal-os .window-card-title strong { flex: 1 1 100%; }
   .terminal-os .window-status { margin-left: 0; }
   .terminal-os .desk-delete-button { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .desk-delete-confirmation { flex-direction: column; align-items: stretch; gap: var(--density-gap); }
+  .terminal-os .desk-delete-confirmation .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--density-pad-block); }
+  .terminal-os .desk-delete-confirmation .dialog-actions > button { height: auto; min-height: var(--touch-target); min-width: 0; padding-inline: var(--density-pad-block); }
 }
 `

@@ -77,6 +77,21 @@ export const subAgentStyles = `
 /* Reduced 7-item footer on the Sub-agents sub-view. */
 .terminal-os .room-window-footer[data-sub-agents-footer] { justify-content: flex-start; }
 .terminal-os .room-window-footer[data-sub-agents-footer] .room-agent-summary { margin-left: auto; }
+@media (max-width: 700px) {
+  .terminal-os .sub-agents-popup { box-sizing: border-box; max-width: calc(100vw - var(--density-gap) * 2); overflow-x: hidden; }
+  .terminal-os [data-sub-agents-card] .project-tree-item + .project-tree-item { margin-top: calc(var(--density-gap) * 1.5); padding-top: calc(var(--density-gap) * 1.5); border-top: var(--rule); }
+  .terminal-os [data-sub-agents-card] .project-tree-row { padding-inline-end: var(--size-7); }
+  .terminal-os [data-sub-agents-card] .project-tree-actions { margin-left: auto; }
+  .terminal-os [data-sub-agents-card] .project-session-count { order: 2; }
+  .terminal-os [data-sub-agents-card] [data-action="move-sub-agent"] > .icon { visibility: visible; opacity: 1; }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer { padding: 0 var(--size-7) var(--size-4); }
+  .terminal-os [data-sub-agents-card] .sub-agent-config-line { white-space: normal; }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer :is(.prompt-settings, .prompt-settings-full) { flex-wrap: wrap; width: 100%; max-width: 100%; row-gap: var(--size-2); }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting,
+  .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting:disabled { max-width: 100%; min-width: 0; }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer .prompt-setting span { overflow: hidden; text-overflow: ellipsis; }
+  .terminal-os [data-sub-agents-card] .sub-agent-footer::after { display: none; }
+}
 `
 
 const installedDocs = new WeakSet<Document>()
