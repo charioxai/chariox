@@ -225,6 +225,9 @@ export class BrowserResponseBodies {
     }
     return false;
   }
+  hasLoaded(world, address) {
+    return this.has(world, address);
+  }
   pendingUntil(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
     const list = this.candidates(world);
     if (!list.length) return 0;
@@ -243,6 +246,13 @@ export class BrowserResponseBodies {
   }
   isPending(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
     return this.pendingUntil(world, address, now, maxWaitMs) > 0;
+  }
+  has(world, address) {
+    const candidates = this.candidates(world);
+    for (const candidate of candidates) {
+      if (this.loaded.has(key(world.sessionId, candidate.frameId, candidate.loaderId, address))) return true;
+    }
+    return false;
   }
   async read(world, address, maxBytes = MAX_RESPONSE_BODY_BYTES) {
     const candidates = this.candidates(world);
