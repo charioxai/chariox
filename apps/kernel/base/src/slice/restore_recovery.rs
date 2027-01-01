@@ -20,6 +20,20 @@ pub fn roll_back_pending_backup_restore(
     options: &LocalDockerSliceOptions,
     transaction: &SliceBackupRestoreTransactionRecord,
 ) -> Result<Option<String>, DaemonError> {
+    let Some(_in_flight) = slices.try_begin_backup_restore_rollback(&transaction.source_slice_id)
+    else {
+        return Ok(Some(
+            "This slice is still finishing an earlier restore rollback. Try again in a moment."
+                .to_string(),
+        ));
+    };
+    if !slices
+        .list_pending_backup_restores()
+        .iter()
+        .any(|pending| pending.id == transaction.id)
+    {
+        return Ok(None);
+    }
     let slice = slices.resolve(&transaction.source_slice_id)?;
     let recovery = recover_local_docker_snapshot_pause(&slice, options).and_then(|()| {
         recover_pending_local_docker_slice_backup_restore(&slice, options, transaction)

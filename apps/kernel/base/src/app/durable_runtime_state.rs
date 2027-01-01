@@ -187,6 +187,38 @@ impl RestoredExternalProviderAttachmentState {
     }
 }
 
+fn reconcile_slice_backup_restore_acknowledgements_with(
+    slices: &crate::slice::SliceStore,
+    durable_state: &crate::durable_state::DurableKernelStateStore,
+) -> Result<(), DaemonError> {
+    crate::slice::reconcile_local_docker_restore_acknowledgements(
+        slices,
+        None,
+        crate::slice::acknowledge_protected_home_restore,
+        |acknowledgement| {
+            durable_state.with_projection_transition_lock(|| {
+                slices.acknowledge_backup_restore_transactionally(
+                    &acknowledgement.transaction_id,
+                    |acknowledgement| {
+                        durable_state
+                            .append_event(
+                                "slice.backup.restore.acknowledged",
+                                Some(acknowledgement.transaction_id.clone()),
+                                serde_json::json!({
+                                    "transaction_id": &acknowledgement.transaction_id,
+                                    "slice_id": &acknowledgement.source_slice_id,
+                                }),
+                            )
+                            .map(|_| ())
+                    },
+                )
+            })
+        },
+        crate::slice::remove_local_docker_slice_backup_best_effort,
+    )
+    .map(|_| ())
+}
+
 impl DaemonApp {
     pub fn restore_durable_state(&mut self) -> Result<(), DaemonError> {
         let restore_started = Instant::now();
@@ -280,51 +312,101 @@ impl DaemonApp {
     }
 
     fn recover_pending_slice_backup_restores(&self) -> Result<(), DaemonError> {
+        const STARTUP_SLICE_RESTORE_WAIT: std::time::Duration =
+            std::time::Duration::from_millis(1_000);
+
         let transactions = self.slices.list_pending_backup_restores();
         if transactions.is_empty() {
             return Ok(());
         }
+        let slices = self.slices.clone();
+        let durable_state = self.durable_state.clone();
         let options = crate::slice::LocalDockerSliceOptions::from_config(&self.config);
-        for transaction in transactions {
-            crate::slice::roll_back_pending_backup_restore(
-                &self.slices,
-                &self.durable_state,
-                &options,
-                &transaction,
-            )?;
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("chariox-slice-restore-recovery".to_string())
+            .spawn(move || {
+                let mut fatal_error = None;
+                for transaction in transactions {
+                    if let Err(error) = crate::slice::roll_back_pending_backup_restore(
+                        &slices,
+                        &durable_state,
+                        &options,
+                        &transaction,
+                    ) {
+                        tracing::warn!(
+                            transaction_id = %transaction.id,
+                            slice_id = %transaction.source_slice_id,
+                            %error,
+                            "pending slice restore rollback failed with a durable-state error"
+                        );
+                        if fatal_error.is_none() {
+                            fatal_error = Some(error);
+                        }
+                    }
+                }
+                if fatal_error.is_none() {
+                    if let Err(error) = reconcile_slice_backup_restore_acknowledgements_with(
+                        &slices,
+                        &durable_state,
+                    ) {
+                        tracing::warn!(%error, "deferred slice restore acknowledgement failed");
+                    }
+                }
+                let _ = done_tx.send(fatal_error);
+            });
+        match spawned {
+            Ok(_) => match done_rx.recv_timeout(STARTUP_SLICE_RESTORE_WAIT) {
+                Ok(Some(error)) => Err(error),
+                Ok(None) => Ok(()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    crate::logging::warn_with_fields(
+                        "slice.backup.restore",
+                        "pending slice restore rollback continues off the startup path",
+                        serde_json::json!({
+                            "startup_wait_ms": STARTUP_SLICE_RESTORE_WAIT.as_millis(),
+                        }),
+                    );
+                    Ok(())
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+            },
+            Err(error) => {
+                tracing::warn!(%error, "could not spawn slice restore recovery thread; slice stays gated until next retry");
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Retries broker acknowledgements owed by restores the kernel already
     /// resolved, including before a crash. Failures stay durably pending.
     fn reconcile_slice_backup_restore_acknowledgements(&self) -> Result<(), DaemonError> {
-        crate::slice::reconcile_local_docker_restore_acknowledgements(
-            &self.slices,
-            None,
-            crate::slice::acknowledge_protected_home_restore,
-            |acknowledgement| {
-                self.durable_state.with_projection_transition_lock(|| {
-                    self.slices.acknowledge_backup_restore_transactionally(
-                        &acknowledgement.transaction_id,
-                        |acknowledgement| {
-                            self.durable_state
-                                .append_event(
-                                    "slice.backup.restore.acknowledged",
-                                    Some(acknowledgement.transaction_id.clone()),
-                                    serde_json::json!({
-                                        "transaction_id": &acknowledgement.transaction_id,
-                                        "slice_id": &acknowledgement.source_slice_id,
-                                    }),
-                                )
-                                .map(|_| ())
-                        },
-                    )
-                })
-            },
-            crate::slice::remove_local_docker_slice_backup_best_effort,
-        )
-        .map(|_| ())
+        const STARTUP_SLICE_ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+        if self
+            .slices
+            .list_pending_restore_acknowledgements()
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let slices = self.slices.clone();
+        let durable_state = self.durable_state.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("chariox-slice-restore-ack".to_string())
+            .spawn(move || {
+                let result =
+                    reconcile_slice_backup_restore_acknowledgements_with(&slices, &durable_state);
+                let _ = done_tx.send(result);
+            })
+            .is_ok()
+        {
+            if let Ok(Err(error)) = done_rx.recv_timeout(STARTUP_SLICE_ACK_WAIT) {
+                tracing::warn!(%error, "slice restore acknowledgement failed at startup; remains durably pending");
+            }
+        }
+        Ok(())
     }
 
     fn restore_normalized_workflow_runtime_state(&mut self) -> Result<(), DaemonError> {

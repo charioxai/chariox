@@ -1664,11 +1664,21 @@ async fn slice_pending_backup_restore_interruption_rolls_back_on_restart() {
     if let Some(root) = std::env::var_os(CHILD_ROOT_ENV) {
         let root = PathBuf::from(root);
         let config = restore_interruption_config(&root);
-        let result = DaemonApp::bootstrap(config);
-        panic!(
-            "pending-restore child survived its injected recovery SIGKILL: {:?}",
-            result.err()
-        );
+        let app = match DaemonApp::bootstrap(config) {
+            Ok(app) => app,
+            Err(err) => {
+                panic!("pending-restore child failed before its injected recovery SIGKILL: {err:?}")
+            }
+        };
+        // Startup defers slow rollbacks off the blocking path; stay alive like a real
+        // kernel process while the background rollback thread hits the injected SIGKILL.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !app.slices().list_pending_backup_restores().is_empty()
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("pending-restore child survived its injected recovery SIGKILL: None");
     }
 
     let _environment = crate::env_lock::lock();
@@ -3063,6 +3073,223 @@ async fn stalled_tcp_websocket_handshake_closes_socket_after_timeout() {
     assert!(
         matches!(eof, Ok(Ok(0))),
         "client did not observe EOF after stalled TCP handshake timeout: {eof:?}"
+    );
+}
+
+#[test]
+fn row2913_slow_dripping_client_does_not_hold_boot_listener_handoff() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let boot_listener =
+        KernelBootListener::bind("127.0.0.1", 0).expect("boot listener should bind");
+    let addr = boot_listener.local_addr().unwrap();
+
+    let stop_drip = Arc::new(AtomicBool::new(false));
+    let stop_drip_clone = Arc::clone(&stop_drip);
+    let (connected_tx, connected_rx) = std::sync::mpsc::channel();
+    let dripper = std::thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect to boot listener");
+        let _ = connected_tx.send(());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stop_drip_clone.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+            if stream.write_all(b"X").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+    connected_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("dripper should connect");
+    // Give the boot worker a moment to accept and enter consume_boot_request.
+    std::thread::sleep(Duration::from_millis(80));
+
+    let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let handoff = std::thread::spawn(move || {
+        let _ = handoff_tx.send(boot_listener.into_ready_parts());
+    });
+    let outcome = handoff_rx.recv_timeout(Duration::from_secs(1));
+    let elapsed = started.elapsed();
+    stop_drip.store(true, Ordering::Relaxed);
+    let _ = dripper.join();
+    let _ = handoff.join();
+    let parts = outcome.unwrap_or_else(|_| {
+        panic!("row 2913: slow dripping client held boot listener handoff past 1s ({elapsed:?})")
+    });
+    assert!(parts.is_ok(), "boot listener handoff must succeed cleanly");
+
+    // Also verify a flood of 20 simultaneous slow dripping clients stays bounded under 1s.
+    let boot_listener_flood =
+        KernelBootListener::bind("127.0.0.1", 0).expect("boot listener should bind for flood");
+    let flood_addr = boot_listener_flood.local_addr().unwrap();
+    let stop_flood = Arc::new(AtomicBool::new(false));
+    let mut flood_threads = Vec::new();
+    for _ in 0..20 {
+        let stop = Arc::clone(&stop_flood);
+        flood_threads.push(std::thread::spawn(move || {
+            if let Ok(mut stream) = std::net::TcpStream::connect(flood_addr) {
+                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                    if stream.write_all(b"Y").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
+        }));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    let (flood_tx, flood_rx) = std::sync::mpsc::channel();
+    let flood_started = std::time::Instant::now();
+    let flood_handoff = std::thread::spawn(move || {
+        let _ = flood_tx.send(boot_listener_flood.into_ready_parts());
+    });
+    let flood_outcome = flood_rx.recv_timeout(Duration::from_secs(1));
+    let flood_elapsed = flood_started.elapsed();
+    stop_flood.store(true, Ordering::Relaxed);
+    for t in flood_threads {
+        let _ = t.join();
+    }
+    let _ = flood_handoff.join();
+    let flood_parts = flood_outcome.unwrap_or_else(|_| {
+        panic!("row 2913: 20 slow dripping clients held boot handoff past 1s ({flood_elapsed:?})")
+    });
+    assert!(
+        flood_parts.is_ok(),
+        "boot listener handoff must succeed cleanly under slow client flood"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn row2914_stuck_slice_restore_provisioner_does_not_block_kernel_startup() {
+    crate::test_support::isolated_env_test!();
+    use std::os::unix::fs::PermissionsExt;
+
+    let _environment = crate::env_lock::lock();
+    let root = RuntimeTransportTempDir::new("row2914-stuck-slice-restore");
+    let bin = root.path().join("bin");
+    let provisioner = root.path().join("restore-provisioner");
+    let original_provisioner = root.path().join("restore-provisioner-real");
+    let release_marker = root.path().join("release-stuck-provisioner");
+    let (config, slice) = seed_pending_backup_restore(root.path()).await;
+    std::fs::write(root.path().join("interruption-triggered"), b"").unwrap();
+
+    std::fs::rename(&provisioner, &original_provisioner).unwrap();
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         i=0\n\
+         while [ ! -f \"{}\" ] && [ \"$i\" -lt 150 ]; do\n\
+             sleep 0.1\n\
+             i=$((i + 1))\n\
+         done\n\
+         exec \"{}\" \"$@\"\n",
+        release_marker.display(),
+        original_provisioner.display()
+    );
+    std::fs::write(&provisioner, wrapper).unwrap();
+    let mut perms = std::fs::metadata(&provisioner).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&provisioner, perms).unwrap();
+
+    let _path_guard = RuntimeTransportPathGuard::prepend(bin);
+    let _root_guard =
+        RuntimeTransportEnvGuard::set("CHARIOX_RESTORE_INTERRUPTION_ROOT", root.path().as_os_str());
+    let _provisioner_guard =
+        RuntimeTransportEnvGuard::set("CHARIOX_SLICE_DOCKER_PROVISIONER", provisioner.as_os_str());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = config.clone();
+    let started = std::time::Instant::now();
+    let boot = std::thread::spawn(move || {
+        let _ = tx.send(DaemonApp::bootstrap(cfg));
+    });
+    let outcome = rx.recv_timeout(Duration::from_secs(3));
+    let elapsed = started.elapsed();
+
+    let mut app = match outcome {
+        Ok(Ok(app)) => {
+            let _ = boot.join();
+            app
+        }
+        Ok(Err(err)) => {
+            let _ = std::fs::write(&release_marker, b"go");
+            let _ = boot.join();
+            panic!("row 2914: stuck slice restore must not fail startup: {err}");
+        }
+        Err(_) => {
+            let _ = std::fs::write(&release_marker, b"go");
+            let _ = boot.join();
+            panic!(
+                "row 2914: DaemonApp::bootstrap hung past 3s ({elapsed:?}) waiting on stuck slice restore"
+            );
+        }
+    };
+
+    // While the provisioner is still stuck: unrelated Rooms work, and the slice stays closed.
+    let (unrelated, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            "unrelated-workspace",
+            "unrelated-workspace",
+        ))
+        .expect("unrelated Rooms must open while slice restore runs off startup");
+    assert!(app.sessions().get_session(unrelated.id()).is_ok());
+    let pending_tx = app.slices().list_pending_backup_restores();
+    assert_eq!(
+        pending_tx.len(),
+        1,
+        "pending restore transaction must stay durably recorded while in flight"
+    );
+    assert!(
+        app.slices()
+            .try_begin_operation(&slice.id, "slice.start")
+            .is_err(),
+        "slice must remain closed while restore rollback is still pending"
+    );
+    let options = crate::slice::LocalDockerSliceOptions::from_config(app.config());
+    let concurrent = crate::slice::roll_back_pending_backup_restore(
+        &app.slices(),
+        &app.durable_state_store(),
+        &options,
+        &pending_tx[0],
+    )
+    .expect("concurrent rollback attempt must not error fatally");
+    assert!(
+        concurrent
+            .as_deref()
+            .is_some_and(|msg| msg.contains("still finishing")),
+        "concurrent rollback must wait on the in-flight guard: {concurrent:?}"
+    );
+
+    // Release the stuck provisioner and confirm background rollback completes cleanly.
+    std::fs::write(&release_marker, b"go").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if app.slices().list_pending_backup_restores().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        app.slices().list_pending_backup_restores().is_empty(),
+        "background rollback must finish automatically once the provisioner unblocks"
+    );
+    // A late concurrent caller holding the stale transaction must observe it already resolved.
+    let prov_log_before = std::fs::read_to_string(root.path().join("provisioner.log")).unwrap();
+    let late = crate::slice::roll_back_pending_backup_restore(
+        &app.slices(),
+        &app.durable_state_store(),
+        &options,
+        &pending_tx[0],
+    )
+    .expect("late rollback call on resolved transaction must succeed as a no-op");
+    assert_eq!(late, None);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("provisioner.log")).unwrap(),
+        prov_log_before,
+        "late rollback call must not invoke the provisioner a second time"
     );
 }
 
