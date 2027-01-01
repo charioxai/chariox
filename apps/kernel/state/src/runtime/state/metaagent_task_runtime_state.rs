@@ -164,6 +164,7 @@ impl KernelRuntimeState {
                 selections: vec![],
                 user_syntax: false,
                 by_a_guest: false,
+                task_notify: None,
             },
         )
     }

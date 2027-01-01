@@ -631,6 +631,7 @@ fn skill_meta_queue_commits_private_user_intent_and_restores_from_the_durable_ev
                 selections: vec![selection.clone()],
                 user_syntax: true,
                 by_a_guest: true,
+                task_notify: None,
             },
         )
         .unwrap();

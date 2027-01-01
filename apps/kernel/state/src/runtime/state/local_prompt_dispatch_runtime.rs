@@ -2021,6 +2021,7 @@ impl KernelRuntimeState {
             crate::session::PromptStatus::Queued,
         )
         .with_hidden_system_context(Self::meta_mode_entered_hidden_context()?)
+        .with_task_notify(task.task_notify())
         .with_attachments(task.attachments().to_vec());
         if task.for_a_guest() {
             let guest = crate::session::PromptWriter::Guest;
