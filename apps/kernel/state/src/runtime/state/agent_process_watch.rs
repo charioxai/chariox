@@ -69,6 +69,29 @@ pub struct OwnedChild {
     pub run: Option<crate::runtime::process_resources::Run>,
     /// True when Vault credentials were injected into this watched process.
     pub vault_masked: bool,
+    /// Shared output buffer so shutdown/handover can read any drained tail.
+    pub output: Option<Arc<Output>>,
+    /// Filled by `supervise` once pipes finish draining after a confirmed exit:
+    /// `(exit_code, timed_out, output_tail)`.
+    pub settled_exit: Option<(i32, bool, String)>,
+}
+
+/// Outcome of one watched process when the kernel shuts down or hands over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShutdownWatchedProcess {
+    pub wake_id: String,
+    /// `Some((code, timed_out))` when the command exited on its own before shutdown stopped it.
+    pub exited_before_stop: Option<(i32, bool)>,
+    /// True when the process is confirmed stopped (either exited before stop or stopped by shutdown).
+    pub confirmed_stopped: bool,
+    pub output_tail: String,
+}
+
+pub(crate) fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(-1)
 }
 
 impl OwnedChild {
@@ -118,6 +141,8 @@ impl OwnedChild {
             handed_over: None,
             run: None,
             vault_masked: false,
+            output: None,
+            settled_exit: None,
         }
     }
     pub fn fail_settlement(&mut self) {
@@ -218,34 +243,87 @@ impl WatchedProcesses {
         self.stopping.store(false, Ordering::Release);
     }
     pub fn shutdown(&self) {
+        let _ = self.shutdown_and_collect();
+    }
+
+    /// Stops every live watched process for a clean kernel shutdown, distinguishing processes
+    /// that had already exited before shutdown from those killed by the kernel stop.
+    pub fn shutdown_and_collect(&self) -> Vec<ShutdownWatchedProcess> {
         self.stopping.store(true, Ordering::Release);
-        let owned: Vec<_> = match self.live.lock() {
-            Ok(live) => live.keys().cloned().collect(),
-            Err(_) => return,
+        let owned: Vec<(String, Owned)> = match self.live.lock() {
+            Ok(live) => live.iter().map(|(id, c)| (id.clone(), c.clone())).collect(),
+            Err(_) => return Vec::new(),
         };
-        for id in &owned {
-            self.terminate(id);
+        let mut already_exited: HashMap<String, i32> = HashMap::new();
+        for (id, child) in &owned {
+            let exited = child.lock().ok().and_then(|mut c| match c.poll() {
+                Ok(Some(status)) => Some(exit_code_of(&status)),
+                _ => None,
+            });
+            if let Some(code) = exited {
+                already_exited.insert(id.clone(), code);
+            } else {
+                self.terminate(id);
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline
-            && self
-                .live
-                .lock()
-                .is_ok_and(|live| live.values().any(|child| !settled_now(child)))
+            && owned.iter().any(|(id, child)| {
+                if already_exited.contains_key(id) {
+                    false
+                } else {
+                    !settled_now(child)
+                }
+            })
         {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if let Ok(live) = self.live.lock() {
-            for child in live.values() {
-                if let Ok(mut child) = child.lock() {
-                    if child.status.is_some() || child.lost {
-                        if let Some(root) = child.origin.disposable_home_root.take() {
-                            disposable::cleanup_dir(&root);
-                        }
+        if !already_exited.is_empty() {
+            let drain_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+            while Instant::now() < drain_deadline
+                && owned.iter().any(|(id, child)| {
+                    already_exited.contains_key(id)
+                        && child
+                            .lock()
+                            .is_ok_and(|c| c.settled_exit.is_none() && !c.lost)
+                })
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let mut results = Vec::with_capacity(owned.len());
+        for (id, child) in &owned {
+            if let Ok(mut child) = child.lock() {
+                if child.status.is_some() || child.lost {
+                    if let Some(root) = child.origin.disposable_home_root.take() {
+                        disposable::cleanup_dir(&root);
                     }
+                }
+                if let Some(&code) = already_exited.get(id) {
+                    let (final_code, timed_out, tail) =
+                        if let Some((c, timed_out, tail)) = child.settled_exit.clone() {
+                            (c, timed_out, tail)
+                        } else {
+                            let tail = child.output.as_ref().map(|o| o.text()).unwrap_or_default();
+                            (code, false, tail)
+                        };
+                    results.push(ShutdownWatchedProcess {
+                        wake_id: child.wake.clone(),
+                        exited_before_stop: Some((final_code, timed_out)),
+                        confirmed_stopped: true,
+                        output_tail: tail,
+                    });
+                } else {
+                    results.push(ShutdownWatchedProcess {
+                        wake_id: child.wake.clone(),
+                        exited_before_stop: None,
+                        confirmed_stopped: child.status.is_some() && !child.lost,
+                        output_tail: String::new(),
+                    });
                 }
             }
         }
+        results
     }
 }
 
@@ -627,13 +705,17 @@ pub fn supervise(
         } else if let Some(signal) = signalled {
             output.push(crate::runtime::process_resources::signal_notice(signal));
         }
+        let tail = output.text();
+        if let Some(child) = resources.as_mut() {
+            child.settled_exit = code.map(|c| (c, timeout.triggered(), tail.clone()));
+        }
         drop(resources);
         if let Some(root) = disposable_root {
             disposable::cleanup_dir(&root);
         }
         let _ = sender.send(match code {
-                Some(code) if timeout.triggered() => Signal::TimedOut(code, output.text()),
-                Some(code) => Signal::Exited(code, output.text()),
+                Some(code) if timeout.triggered() => Signal::TimedOut(code, tail),
+                Some(code) => Signal::Exited(code, tail),
                 None => Signal::Lost("process_lost: physical settlement could not be confirmed after bounded retries; survivors may still be running and require operator cleanup".into()),
             });
     });
@@ -1219,6 +1301,7 @@ impl KernelRuntimeState {
                     child.pipes = kept;
                     child.resources = watch_resources(resources, pid, &wake.id, &origin);
                     child.vault_masked = vault_masked;
+                    child.output = Some(output.clone());
                     child
                 }
                 Err(_) => {
@@ -1415,6 +1498,84 @@ impl KernelRuntimeState {
             state.wake_notice(&wake,format!("Wake alert: watched process '{}' could not be launched or supervised; it is not relaunched",wake.label));
             state.schedule_wake_delivery(&wake);
         });
+    }
+
+    /// Stops all live watched processes for a clean kernel shutdown and commits each confirmed
+    /// outcome once (either its real exit code if it had already exited, or a plain notice that
+    /// it died because the kernel stopped).
+    pub async fn shutdown_watched_processes(&self) {
+        let wakes = self.owned.agent_wakes.clone();
+        let stopped = tokio::task::spawn_blocking(move || wakes.processes.shutdown_and_collect())
+            .await
+            .unwrap_or_default();
+        self.settle_shutdown_watched_processes(stopped, crate::session::unix_epoch_ms());
+    }
+
+    /// Commits outcomes collected during a clean shutdown or hot-reload handover.
+    /// Does not schedule immediate delivery because the kernel is shutting down or exec'ing;
+    /// the next boot delivers the single pending inbox event once.
+    pub fn settle_shutdown_watched_processes(
+        &self,
+        stopped: Vec<ShutdownWatchedProcess>,
+        now: u64,
+    ) {
+        for entry in stopped {
+            let Ok(Some(wake)) = self.supervised_wake(&entry.wake_id) else {
+                continue;
+            };
+            let (op, notice) = match entry.exited_before_stop {
+                Some((code, true)) => (
+                    Operation::ProcessTimedOut {
+                        id: wake.id.clone(),
+                        exit_code: Some(code),
+                        tail: entry.output_tail,
+                        now,
+                    },
+                    format!("Watched process '{}' exited with code {code}", wake.label),
+                ),
+                Some((code, false)) => (
+                    Operation::ProcessExited {
+                        id: wake.id.clone(),
+                        exit_code: Some(code),
+                        tail: entry.output_tail,
+                        now,
+                    },
+                    format!("Watched process '{}' exited with code {code}", wake.label),
+                ),
+                None if entry.confirmed_stopped => {
+                    let message = format!(
+                        "'{}' died because the kernel stopped; it is not relaunched; {}",
+                        wake.label,
+                        super::agent_wake_scheduler::LOST_NEXT_STEP
+                    );
+                    (
+                        Operation::ProcessExited {
+                            id: wake.id.clone(),
+                            exit_code: None,
+                            tail: format!("process_lost: {message}"),
+                            now,
+                        },
+                        format!("Wake alert: {message}"),
+                    )
+                }
+                None => continue,
+            };
+            match self.apply_agent_process_receipt(op) {
+                Ok(crate::durable_state::agent_lifecycle::Outcome::Wakes(wakes)) => {
+                    for wake in wakes {
+                        self.wake_notice(&wake, notice.clone());
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        wake_id = %wake.id,
+                        "could not commit watched process shutdown outcome; next boot will reconcile"
+                    );
+                }
+            }
+        }
     }
 
     pub async fn retain_process_outcome(

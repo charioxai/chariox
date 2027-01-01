@@ -633,16 +633,12 @@ impl KernelRuntimeState {
                 })
             });
         crate::shutdown::stage("watched processes");
-        let wakes = self.owned.agent_wakes.clone();
         // A hot reload keeps them: the next program supervises them again.
         if crate::hot_reload::handing_over() {
-            if let Ok(watched) =
-                tokio::task::spawn_blocking(move || wakes.processes.hand_over()).await
-            {
-                crate::hot_reload::hand_over_watched(watched);
-            }
+            let watched = self.hand_over_watched_processes().await;
+            crate::hot_reload::hand_over_watched(watched);
         } else {
-            let _ = tokio::task::spawn_blocking(move || wakes.processes.shutdown()).await;
+            self.shutdown_watched_processes().await;
         }
         crate::shutdown::stage("session interactions");
         self.close_provider_decisions_for_shutdown()?;

@@ -3,7 +3,9 @@
 #[cfg(target_os = "linux")]
 use crate::provider::process_owner::{boot_id, home_identity, OWNER_ENV};
 #[cfg(target_os = "linux")]
-use crate::runtime::owned_process_signals::{linux_ancestors, linux_start, FrozenLinuxProcess};
+use crate::runtime::owned_process_signals::{
+    linux_ancestors, linux_parent_and_start, linux_start, FrozenLinuxProcess,
+};
 
 #[cfg(target_os = "linux")]
 fn owner<'a>(environ: &'a [u8], boot: &str, namespace: &str, home: &str) -> Option<(u32, &'a str)> {
@@ -31,8 +33,65 @@ struct Candidate {
     owner_pid: u32,
 }
 
+/// Returns the live `(pid, start)` set of every verified `preserved_roots` entry and its
+/// own descendant subtree (never parents, siblings, or reused PIDs).
+#[cfg(target_os = "linux")]
+fn preserved_tree(
+    preserved_roots: &[(u32, u64)],
+    live: &std::collections::HashMap<u32, (u32, String, u64)>,
+) -> std::collections::BTreeSet<(u32, String)> {
+    let root_pids: std::collections::BTreeMap<u32, u64> = preserved_roots
+        .iter()
+        .copied()
+        .filter(|(pid, start)| live.get(pid).is_some_and(|(_, _, s)| s == start))
+        .collect();
+    if root_pids.is_empty() {
+        return std::collections::BTreeSet::new();
+    }
+    let mut protected = std::collections::BTreeSet::new();
+    for &root_pid in root_pids.keys() {
+        if let Some((_, start_str, _)) = live.get(&root_pid) {
+            protected.insert((root_pid, start_str.clone()));
+        }
+    }
+    for (&pid, (_, start_str, start_ticks)) in live {
+        if root_pids.contains_key(&pid) {
+            continue;
+        }
+        let mut cur_pid = pid;
+        let mut cur_start = *start_ticks;
+        for _ in 0..64 {
+            let Some(&(parent, _, _)) = live.get(&cur_pid) else {
+                break;
+            };
+            if parent <= 1 || parent == cur_pid {
+                break;
+            }
+            let Some(&(_, _, parent_start)) = live.get(&parent) else {
+                break;
+            };
+            // A genuine descendant cannot have started before its parent.
+            if cur_start < parent_start {
+                break;
+            }
+            if root_pids.get(&parent) == Some(&parent_start) {
+                protected.insert((pid, start_str.clone()));
+                break;
+            }
+            cur_pid = parent;
+            cur_start = parent_start;
+        }
+    }
+    protected
+}
+
 #[cfg(target_os = "linux")]
 pub fn stop() -> usize {
+    stop_preserving(&[])
+}
+
+#[cfg(target_os = "linux")]
+pub fn stop_preserving(preserved_roots: &[(u32, u64)]) -> usize {
     use std::os::unix::fs::MetadataExt as _;
     let (Ok(namespace), Ok(me), Some(boot), Some(home), Ok(ancestors)) = (
         std::fs::read_link("/proc/self/ns/pid"),
@@ -47,23 +106,50 @@ pub fn stop() -> usize {
         return 0;
     };
     let result = reap(&namespace, || {
-        let candidates = std::fs::read_dir("/proc")?
-            .flatten()
-            .filter_map(|entry| {
-                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-                if pid <= 1
-                    || ancestors.contains(&pid)
-                    || !entry.metadata().is_ok_and(|m| m.uid() == me.uid())
-                {
+        let mut live = std::collections::HashMap::new();
+        let mut scanned = Vec::new();
+        for entry in std::fs::read_dir("/proc")?.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid <= 1
+                || ancestors.contains(&pid)
+                || !entry.metadata().is_ok_and(|m| m.uid() == me.uid())
+            {
+                continue;
+            }
+            let path = entry.path();
+            // The launch PID has meaning only in the owner's PID namespace.
+            // A restarted systemd service may have a new mount namespace.
+            if std::fs::read_link(path.join("ns/pid")).ok().as_deref() != Some(namespace.as_path())
+            {
+                continue;
+            }
+            let Ok(Some((parent, start))) = linux_parent_and_start(pid) else {
+                continue;
+            };
+            if !preserved_roots.is_empty() {
+                if let Ok(start_ticks) = start.parse::<u64>() {
+                    live.insert(pid, (parent, start.clone(), start_ticks));
+                }
+            }
+            scanned.push((pid, path, start));
+        }
+        let protected = if preserved_roots.is_empty() {
+            std::collections::BTreeSet::new()
+        } else {
+            preserved_tree(preserved_roots, &live)
+        };
+        let candidates = scanned
+            .into_iter()
+            .filter_map(|(pid, path, start)| {
+                if protected.contains(&(pid, start.clone())) {
                     return None;
                 }
-                let path = entry.path();
-                // The launch PID has meaning only in the owner's PID namespace.
-                // A restarted systemd service may have a new mount namespace.
-                if std::fs::read_link(path.join("ns/pid")).ok()? != namespace {
-                    return None;
-                }
-                let start = linux_start(pid).ok()??;
                 let environ = std::fs::read(path.join("environ")).ok()?;
                 let (owner_pid, owner_start) = owner(&environ, boot, namespace_name, &home)?;
                 if linux_start(owner_pid).ok()?.as_deref() == Some(owner_start) {
@@ -164,6 +250,11 @@ fn reap(
 
 #[cfg(not(target_os = "linux"))]
 pub fn stop() -> usize {
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn stop_preserving(_preserved_roots: &[(u32, u64)]) -> usize {
     0
 }
 
@@ -298,5 +389,34 @@ mod tests {
         assert!(!fixture.child.bounded_wait().unwrap().success());
         assert!(!root.path().join("MARKER").exists());
         assert!(!root.path().join("FORK").exists());
+    }
+
+    #[test]
+    fn preserved_tree_spares_only_exact_root_and_its_descendants() {
+        let mut live = std::collections::HashMap::new();
+        // Parent of the root (must NOT be spared)
+        live.insert(10, (1, "100".to_string(), 100));
+        // Verified root (pid 20, start 200)
+        live.insert(20, (10, "200".to_string(), 200));
+        // Child and grandchild of verified root (MUST be spared)
+        live.insert(21, (20, "210".to_string(), 210));
+        live.insert(22, (21, "220".to_string(), 220));
+        // Sibling of verified root under same parent 10 (must NOT be spared)
+        live.insert(30, (10, "205".to_string(), 205));
+        // Reused PID root whose start_ticks does NOT match saved 999 (must NOT be spared)
+        live.insert(40, (1, "500".to_string(), 500));
+        live.insert(41, (40, "510".to_string(), 510));
+        // Process claiming parent 20 but older than root 20 (impossible / reused parent; must NOT be spared)
+        live.insert(50, (20, "150".to_string(), 150));
+
+        let spared = preserved_tree(&[(20, 200), (40, 999)], &live);
+        assert!(spared.contains(&(20, "200".into())));
+        assert!(spared.contains(&(21, "210".into())));
+        assert!(spared.contains(&(22, "220".into())));
+        assert!(!spared.contains(&(10, "100".into())));
+        assert!(!spared.contains(&(30, "205".into())));
+        assert!(!spared.contains(&(40, "500".into())));
+        assert!(!spared.contains(&(41, "510".into())));
+        assert!(!spared.contains(&(50, "150".into())));
     }
 }

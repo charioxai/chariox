@@ -965,6 +965,17 @@ pub fn linux_start(pid: u32) -> io::Result<Option<String>> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn linux_parent_and_start(pid: u32) -> io::Result<Option<(u32, String)>> {
+    let Some(row) = witnessed_row(pid)? else {
+        return Ok(None);
+    };
+    if row.start.is_empty() {
+        return Err(io::Error::other("process start identity unavailable"));
+    }
+    Ok((!row.exited).then_some((row.parent, row.start)))
+}
+
+#[cfg(target_os = "linux")]
 pub fn linux_ancestors() -> io::Result<std::collections::BTreeSet<u32>> {
     let mut ancestors = std::collections::BTreeSet::new();
     let mut pid = std::process::id();

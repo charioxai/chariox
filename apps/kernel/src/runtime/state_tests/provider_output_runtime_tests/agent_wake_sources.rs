@@ -28,6 +28,8 @@ mod peer_task_follow;
 mod recurring_after_turn;
 mod row1035_earlier_wakes;
 mod row1892_taken_over;
+#[cfg(target_os = "linux")]
+mod row2846_restart_watched_command;
 mod row3045_detached_timer_wait_rows;
 mod row777_late_finish;
 mod row868_waits;

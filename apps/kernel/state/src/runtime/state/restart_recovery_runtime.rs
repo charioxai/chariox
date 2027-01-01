@@ -493,8 +493,14 @@ impl KernelRuntimeState {
         retry_delay: std::time::Duration,
     ) -> DurableRestartRecoverySummary {
         // The interrupted turns' commands may still be running: end them before any provider
-        // resumes, or the resumed turn runs the same command beside them.
-        match tokio::task::spawn_blocking(crate::app::stop_processes_left_by_dead_kernels).await {
+        // resumes, or the resumed turn runs the same command beside them. Live adopted commands
+        // an agent still waits on are spared by exact PID and start time.
+        let store = self.owned.durable_state_store.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::app::stop_processes_left_by_dead_kernels_for_store(&store)
+        })
+        .await
+        {
             Ok(stopped) if stopped > 0 => crate::logging::warn_with_fields(
                 "durable_state.recovery",
                 "ended processes a dead kernel left behind",
