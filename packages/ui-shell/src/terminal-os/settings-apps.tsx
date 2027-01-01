@@ -180,6 +180,11 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
       ) : null}
     </span> : null}
   </>)
+  const contractNewRights = appUpdate.state.kind === "update-available" && appUpdate.state.newRights?.length
+    ? appUpdate.state.newRights
+    : inFlightInstall && waitsForOwner(inFlightInstall)
+      ? inFlightInstall.newRights
+      : []
   return (<>
     <div
       className={`status-row settings-kernel settings-kernel-management-row settings-app-row${hasUpdateNote ? " settings-app-row-with-failure" : ""}`}
@@ -225,7 +230,7 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
         </>
       ) : mainContent}
     </div>
-    {canUpdate && inFlightInstall && waitsForOwner(inFlightInstall) && !updating ? <p className="settings-accounts-note" data-new-rights={app.installationId}>{newRightsSentence(inFlightInstall.newRights)}</p> : null}
+    {canUpdate && contractNewRights.length > 0 && !updating ? <p className="settings-accounts-note" data-new-rights={app.installationId}>{newRightsSentence(contractNewRights)}</p> : null}
     {needsUpdate && updateError ? <p className="settings-accounts-note" data-settings-app-update-error={app.installationId}>{updateError}</p> : null}
     {app.hasActiveRelease ? <AppAgentPermissions navigator={navigator} kernel={kernel} installationId={app.installationId} name={name} /> : null}
     {rulesOpen && navigator && hasRules ? <AppAgentRulesPopup navigator={navigator} kernelId={kernel.id} app={app} name={name} onClose={() => setRulesOpen(false)} /> : null}

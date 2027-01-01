@@ -6,6 +6,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
 import { KernelRefusal, type KernelId, type KernelLink, type KernelRequest, type Navigator } from "@chariox/terminal-domain"
+import { isKernelBegunUpdate } from "@chariox/terminal-domain/app-store"
 
 import { AppViewWindow } from "./app-view-window.js"
 
@@ -437,4 +438,252 @@ test("row 3229: after Not now the App's place still names the new rights beside 
   await settle(60)
   assert.equal(container.querySelector("[data-new-rights]")?.textContent, "New rights: Write to your clipboard.")
   assert.ok(container.querySelector('button[data-action="update-app-contract"]'))
+})
+
+test("row 3229: App update asks when its request list changed and completes on confirmation", async t => {
+  let openAttempts = 0
+  let installed = false
+  let question: { request_id: string; step: "awaiting_approval" | "installed"; new_rights: string[] } | null = null
+  const installRequests: string[] = []
+
+  const { container } = await mountWindow(t, async request => {
+    if ("OpenUserAppView" in request) {
+      openAttempts += 1
+      if (installed) return { UserAppViewOpened: { view: { view_id: "v1" } } }
+      throw appUpdateRefusal()
+    }
+    if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+    if ("Store" in request) {
+      const store = request.Store as { action?: string; request_id?: string }
+      if (store.action === "progress") {
+        return {
+          Store: {
+            result: {
+              kind: "progress",
+              installs: question
+                ? [{ app_id: "com.chariox.documents", version: "0.2.0", request_id: question.request_id, step: question.step, received_bytes: 1024, total_bytes: 1024, new_rights: question.new_rights }]
+                : [],
+            },
+          },
+        }
+      }
+      if (store.action === "get") return { Store: { result: { kind: "app", store_url: "https://store.example", app: makeAppDetail() } } }
+      if (store.action === "install") {
+        const reqId = String(store.request_id ?? "")
+        installRequests.push(reqId)
+        if (isKernelBegunUpdate(reqId)) {
+          question = { request_id: reqId, step: "awaiting_approval", new_rights: ["Write to your clipboard"] }
+          return { Store: { result: { kind: "install_started", operation: { request_id: reqId, phase: "awaiting_approval", installation_id: "inst-docs", generation: "2", interaction_id: "int-update-1", failure: null } } } }
+        }
+        installed = true
+        if (question) question = { ...question, step: "installed" }
+        return { Store: { result: { kind: "install_started", operation: { request_id: question?.request_id ?? reqId, phase: "committed", installation_id: "inst-docs", generation: "2", interaction_id: null, failure: null } } } }
+      }
+    }
+    return {}
+  })
+  await settle(60)
+  const place = container.querySelector("[data-app-view-failed]")!
+  assert.equal(place.querySelector("[data-new-rights]"), null)
+
+  await act(async () => { place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')!.click() })
+  await settle(500)
+  assert.equal(installed, false)
+  assert.equal(installRequests.length, 1)
+  assert.equal(isKernelBegunUpdate(installRequests[0]!), true)
+  assert.equal(place.querySelector("[data-new-rights]")?.textContent, "New rights: Write to your clipboard.")
+  const approveButton = place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')
+  assert.ok(approveButton && !approveButton.disabled)
+
+  const opensBeforeApprove = openAttempts
+  await act(async () => { approveButton.click() })
+  await settle(60)
+  assert.equal(installed, true)
+  assert.equal(isKernelBegunUpdate(installRequests[1]!), false)
+  assert.ok(openAttempts > opensBeforeApprove)
+})
+
+test("row 3229: App update asks after Try again when the Store responds and the request list changed", async t => {
+  let storeReachable = false
+  let installed = false
+  let question: { request_id: string; step: "awaiting_approval" | "installed"; new_rights: string[] } | null = null
+  const installRequests: string[] = []
+
+  const { container } = await mountWindow(t, async request => {
+    if ("OpenUserAppView" in request) {
+      if (installed) return { UserAppViewOpened: { view: { view_id: "v1" } } }
+      throw appUpdateRefusal()
+    }
+    if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+    if ("Store" in request) {
+      const store = request.Store as { action?: string; request_id?: string }
+      if (store.action === "progress") {
+        return {
+          Store: {
+            result: {
+              kind: "progress",
+              installs: question
+                ? [{ app_id: "com.chariox.documents", version: "0.2.0", request_id: question.request_id, step: question.step, received_bytes: 1024, total_bytes: 1024, new_rights: question.new_rights }]
+                : [],
+            },
+          },
+        }
+      }
+      if (store.action === "get") {
+        if (!storeReachable) throw Object.assign(new KernelRefusal("Store unreachable"), { code: "store_unavailable" })
+        return { Store: { result: { kind: "app", store_url: "https://store.example", app: makeAppDetail() } } }
+      }
+      if (store.action === "install") {
+        const reqId = String(store.request_id ?? "")
+        installRequests.push(reqId)
+        if (isKernelBegunUpdate(reqId)) {
+          question = { request_id: reqId, step: "awaiting_approval", new_rights: ["Use this machine's camera"] }
+          return { Store: { result: { kind: "install_started", operation: { request_id: reqId, phase: "awaiting_approval", installation_id: "inst-docs", generation: "2", interaction_id: "int-store-1", failure: null } } } }
+        }
+        installed = true
+        if (question) question = { ...question, step: "installed" }
+        return { Store: { result: { kind: "install_started", operation: { request_id: question?.request_id ?? reqId, phase: "committed", installation_id: "inst-docs", generation: "2", interaction_id: null, failure: null } } } }
+      }
+    }
+    return {}
+  })
+  await settle(60)
+  const place = container.querySelector("[data-app-view-failed]")!
+  const retryStore = place.querySelector<HTMLButtonElement>('button[data-action="check-app-update"]')
+  assert.ok(retryStore && retryStore.textContent?.trim() === "Try again")
+
+  storeReachable = true
+  await act(async () => { retryStore.click() })
+  await settle(60)
+  assert.equal(place.querySelector("[data-new-rights]"), null)
+  const update = place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')!
+  await act(async () => { update.click() })
+  await settle(500)
+
+  assert.equal(installed, false)
+  assert.equal(isKernelBegunUpdate(installRequests[0]!), true)
+  assert.equal(place.querySelector("[data-new-rights]")?.textContent, "New rights: Use this machine's camera.")
+
+  await act(async () => { place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')!.click() })
+  await settle(60)
+  assert.equal(installed, true)
+  assert.equal(isKernelBegunUpdate(installRequests[1]!), false)
+})
+
+test("row 3229: App update asks after a retry when the request list changed", async t => {
+  let attempt = 0
+  let installed = false
+  let question: { request_id: string; step: "awaiting_approval" | "installed"; new_rights: string[] } | null = null
+  const installRequests: string[] = []
+
+  const { container } = await mountWindow(t, async request => {
+    if ("OpenUserAppView" in request) {
+      if (installed) return { UserAppViewOpened: { view: { view_id: "v1" } } }
+      throw appUpdateRefusal()
+    }
+    if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+    if ("Store" in request) {
+      const store = request.Store as { action?: string; request_id?: string }
+      if (store.action === "progress") {
+        return {
+          Store: {
+            result: {
+              kind: "progress",
+              installs: question
+                ? [{ app_id: "com.chariox.documents", version: "0.2.0", request_id: question.request_id, step: question.step, received_bytes: 1024, total_bytes: 1024, new_rights: question.new_rights }]
+                : [],
+            },
+          },
+        }
+      }
+      if (store.action === "get") return { Store: { result: { kind: "app", store_url: "https://store.example", app: makeAppDetail() } } }
+      if (store.action === "install") {
+        attempt += 1
+        const reqId = String(store.request_id ?? "")
+        installRequests.push(reqId)
+        if (attempt === 1) {
+          return { Store: { result: { kind: "install_started", operation: { request_id: reqId, phase: "failed", installation_id: "inst-docs", generation: "1", interaction_id: null, failure: "store_unavailable" } } } }
+        }
+        if (isKernelBegunUpdate(reqId)) {
+          question = { request_id: reqId, step: "awaiting_approval", new_rights: ["Read your contacts"] }
+          return { Store: { result: { kind: "install_started", operation: { request_id: reqId, phase: "awaiting_approval", installation_id: "inst-docs", generation: "2", interaction_id: "int-retry-1", failure: null } } } }
+        }
+        installed = true
+        if (question) question = { ...question, step: "installed" }
+        return { Store: { result: { kind: "install_started", operation: { request_id: question?.request_id ?? reqId, phase: "committed", installation_id: "inst-docs", generation: "2", interaction_id: null, failure: null } } } }
+      }
+    }
+    return {}
+  })
+  await settle(60)
+  const place = container.querySelector("[data-app-view-failed]")!
+
+  await act(async () => { place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')!.click() })
+  await settle(60)
+  assert.equal(installed, false)
+  assert.equal(place.querySelector("[data-new-rights]"), null)
+
+  await act(async () => { place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')!.click() })
+  await settle(500)
+  assert.equal(installed, false)
+  assert.equal(isKernelBegunUpdate(installRequests[1]!), true)
+  assert.equal(place.querySelector("[data-new-rights]")?.textContent, "New rights: Read your contacts.")
+
+  await act(async () => { place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')!.click() })
+  await settle(60)
+  assert.equal(installed, true)
+  assert.equal(isKernelBegunUpdate(installRequests[2]!), false)
+})
+
+test("row 3229: App update installs directly when its request list did not grow", async t => {
+  let openAttempts = 0
+  let installed = false
+  let step: "starting" | "installed" = "starting"
+  const installRequests: string[] = []
+
+  const { container } = await mountWindow(t, async request => {
+    if ("OpenUserAppView" in request) {
+      openAttempts += 1
+      if (installed) return { UserAppViewOpened: { view: { view_id: "v1" } } }
+      throw appUpdateRefusal()
+    }
+    if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+    if ("Store" in request) {
+      const store = request.Store as { action?: string; request_id?: string }
+      if (store.action === "progress") {
+        return {
+          Store: {
+            result: {
+              kind: "progress",
+              installs: installRequests.length > 0
+                ? [{ app_id: "com.chariox.documents", version: "0.2.0", request_id: installRequests[0], step, received_bytes: 1024, total_bytes: 1024, new_rights: [] }]
+                : [],
+            },
+          },
+        }
+      }
+      if (store.action === "get") return { Store: { result: { kind: "app", store_url: "https://store.example", app: makeAppDetail() } } }
+      if (store.action === "install") {
+        const reqId = String(store.request_id ?? "")
+        installRequests.push(reqId)
+        return { Store: { result: { kind: "install_started", operation: { request_id: reqId, phase: "starting", installation_id: "inst-docs", generation: "2", interaction_id: null, failure: null } } } }
+      }
+    }
+    return {}
+  })
+  await settle(60)
+  const place = container.querySelector("[data-app-view-failed]")!
+  const opensBefore = openAttempts
+
+  await act(async () => { place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')!.click() })
+  await settle(60)
+  assert.equal(installRequests.length, 1)
+  assert.equal(isKernelBegunUpdate(installRequests[0]!), true)
+  assert.equal(place.querySelector("[data-new-rights]"), null)
+
+  installed = true
+  step = "installed"
+  await settle(500)
+  assert.equal(installRequests.length, 1)
+  assert.ok(openAttempts > opensBefore)
 })

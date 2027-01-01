@@ -423,7 +423,14 @@ export function useAppContractUpdate({
     const offer = state.kind === "update-available" || state.kind === "failed" ? state : null
     const targetAppId = offer?.appId ?? (windowOpen ? undefined : appId)
     if (!targetAppId) return
-    const targetVersion = offer?.version ?? null
+    const openQuestion = !windowOpen && knownInFlight && knownInFlight.appId === targetAppId && waitsForOwner(knownInFlight)
+      ? knownInFlight
+      : null
+    const targetVersion = offer?.version ?? openQuestion?.version ?? null
+    // When this version's new rights are already listed beside the button, Update answers for
+    // that version; otherwise let the kernel check whether the request list changed.
+    const rightsShown = Boolean(targetVersion)
+      && ((state.kind === "update-available" && Boolean(state.newRights?.length)) || Boolean(openQuestion))
     clearPoll()
     const epoch = ++runEpochRef.current
     setState({ kind: "updating", message: "Starting update…", step: "starting" })
@@ -437,6 +444,18 @@ export function useAppContractUpdate({
     try {
       const running = await readStoreInstalls(req => navigator.requestKernel(kernelId, req))
       if (runEpochRef.current !== epoch) return
+      if (!rightsShown) {
+        const question = running.find(entry => entry.appId === targetAppId && waitsForOwner(entry))
+        if (question) {
+          setState({ kind: "update-available", message: formatAppUpdateRequiredMessage(title), version: question.version, appId: targetAppId, newRights: question.newRights })
+          return
+        }
+        const declinedRights = newRightsOf(running, targetAppId, targetVersion)
+        if (declinedRights.length > 0) {
+          setState({ kind: "update-available", message: formatAppUpdateRequiredMessage(title), version: targetVersion, appId: targetAppId, newRights: declinedRights })
+          return
+        }
+      }
       const activeInstall = running.find(entry => entry.appId === targetAppId && !hasEnded(entry) && !waitsForOwner(entry))
       if (activeInstall) {
         followUpdate(epoch, targetAppId, activeInstall.requestId, targetVersion, activeInstall.step)
@@ -446,7 +465,8 @@ export function useAppContractUpdate({
       // Proceed to start the install.
     }
 
-    const requestId = `app-update-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
+    const suffix = `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
+    const requestId = rightsShown ? `app-update-${suffix}` : `store-contract-update-${suffix}`
     try {
       const started = await installStoreApp(req => navigator.requestKernel(kernelId, req), {
         appId: targetAppId,
@@ -484,16 +504,17 @@ export function useAppContractUpdate({
           : started.phase === "starting"
             ? "starting"
             : "preparing"
-      followUpdate(epoch, targetAppId, started.requestId || requestId, targetVersion, initialStep, true)
+      followUpdate(epoch, targetAppId, started.requestId || requestId, targetVersion, initialStep, rightsShown)
     } catch (err) {
       if (runEpochRef.current !== epoch) return
       // A lost response is not a failed update if the kernel is already running it.
+      let runningAfterError: readonly StoreInstallProgress[] = []
       try {
-        const running = await readStoreInstalls(req => navigator.requestKernel(kernelId, req))
+        runningAfterError = await readStoreInstalls(req => navigator.requestKernel(kernelId, req))
         if (runEpochRef.current !== epoch) return
-        const activeInstall = running.find(entry => entry.requestId === requestId && !hasEnded(entry))
+        const activeInstall = runningAfterError.find(entry => entry.requestId === requestId && !hasEnded(entry))
         if (activeInstall) {
-          followUpdate(epoch, targetAppId, activeInstall.requestId, targetVersion, activeInstall.step, true)
+          followUpdate(epoch, targetAppId, activeInstall.requestId, targetVersion, activeInstall.step, rightsShown)
           return
         }
       } catch {
@@ -504,6 +525,19 @@ export function useAppContractUpdate({
         return
       }
       const raw = (isRecord(err) && optStr(err.code)) || (err instanceof Error ? err.message : String(err ?? ""))
+      if (!rightsShown && raw === "store_update_declined") {
+        const declined = runningAfterError.filter(entry => entry.appId === targetAppId && entry.version && entry.newRights.length > 0).at(-1)
+        if (declined?.version) {
+          setState({
+            kind: "update-available",
+            message: formatAppUpdateRequiredMessage(title),
+            version: declined.version,
+            appId: targetAppId,
+            newRights: declined.newRights,
+          })
+          return
+        }
+      }
       const contract = raw.match(/\bapp_install_package_incompatible_contract(?:_app_older|_app_newer)?\b/)?.[0]
       if (contract && isIncompatibleFailure(contract)) {
         setState({ kind: "no-fitting-version", message: noCompatibleStoreVersionMessage(title) })
