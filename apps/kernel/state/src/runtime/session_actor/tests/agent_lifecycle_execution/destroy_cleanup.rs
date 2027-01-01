@@ -322,6 +322,10 @@ async fn late_deletion(remove: bool) {
         rooms.remove_then(room.id(), || agents.remove_session(room.id()));
     } else {
         app.lock().await.focus_agent(room.id(), other.id()).unwrap();
+        state
+            .destroy_agent(lead.id(), room.owner_user_id())
+            .await
+            .unwrap();
         rooms.update(state.session_snapshot(room.id()).await.unwrap());
         focus.update(room.id(), Some(other.id())).await;
     }
@@ -331,6 +335,10 @@ async fn late_deletion(remove: bool) {
         assert!(agents.get(lead.id()).is_none());
         assert!(focus.focused_agent_id(room.id()).await.is_none());
     } else {
+        assert!(
+            agents.get(lead.id()).is_none(),
+            "late publication restored a deleted agent"
+        );
         assert_eq!(
             rooms.get(room.id()).unwrap().focused_agent_id(),
             Some(other.id())
