@@ -5517,3 +5517,257 @@ async fn step6b_recorder_that_does_not_close_aborts_streaming_worker_on_drop_or_
         "queued streaming owner checks must never start after capture is abandoned"
     );
 }
+
+/// Row 3205 (`short3` + no-pause short utterances): after Stop, ManualStop must NEVER run more
+/// owner-voice checks than AutoEnd (`main`) for any sentence length (with or without `< 0.6 s`
+/// breath pauses), while still dropping stranger speech and accepting a real owner address.
+#[tokio::test(start_paused = true)]
+async fn step6b_short_sentence_never_exceeds_main_post_stop_owner_checks() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    /// Models `LocalModel::worker`: `owner` and `owner_filter` share one serialized worker mutex
+    /// and take phone-speed time (`~0.45x` audio duration) per check, recording how many checks
+    /// complete before vs after Stop.
+    struct SerializedPhoneVoiceCheck {
+        worker: tokio::sync::Mutex<()>,
+        stopped: AtomicBool,
+        before_stop: AtomicUsize,
+        after_stop: AtomicUsize,
+        total_started: AtomicUsize,
+    }
+
+    impl SerializedPhoneVoiceCheck {
+        fn new() -> Self {
+            Self {
+                worker: tokio::sync::Mutex::new(()),
+                stopped: AtomicBool::new(false),
+                before_stop: AtomicUsize::new(0),
+                after_stop: AtomicUsize::new(0),
+                total_started: AtomicUsize::new(0),
+            }
+        }
+
+        fn mark_stopped(&self) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.before_stop.load(Ordering::SeqCst),
+                self.after_stop.load(Ordering::SeqCst),
+                self.total_started.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    struct SharedCheck(Arc<SerializedPhoneVoiceCheck>);
+
+    impl CallerVoiceCheck for SharedCheck {
+        fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let inner = Arc::clone(&self.0);
+            Box::pin(async move {
+                inner.total_started.fetch_add(1, Ordering::SeqCst);
+                let _guard = inner.worker.lock().await;
+                let audio_ms = (speech.len() as u64 * 1000) / (16_000 * 2);
+                let work_ms = (audio_ms * 45 / 100).max(250);
+                tokio::time::sleep(Duration::from_millis(work_ms)).await;
+                if inner.stopped.load(Ordering::SeqCst) {
+                    inner.after_stop.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    inner.before_stop.fetch_add(1, Ordering::SeqCst);
+                }
+                let hz = step6b_zero_crossing_hz(&speech);
+                if hz > 600.0 {
+                    Ok(VoiceMatch::AnotherVoice)
+                } else {
+                    Ok(VoiceMatch::Fits)
+                }
+            })
+        }
+    }
+
+    // Helper: run ManualStop (Power stop at end of `manual_pcm`) and AutoEnd (same speech + 1.5 s
+    // auto-end silence) and return `(manual_counts, auto_counts, man_end_to_finish, auto_end_to_finish, manual_result)`.
+    async fn run_pair(
+        speech_pcm: &[u8],
+    ) -> (
+        (usize, usize, usize),
+        (usize, usize, usize),
+        Duration,
+        Duration,
+        LockTalk,
+    ) {
+        let speech_end_offset =
+            Duration::from_millis((15 * 20) + ((speech_pcm.len() as u64 * 1000) / (16_000 * 2)));
+
+        let mut manual_pcm = Vec::new();
+        manual_pcm.extend_from_slice(&step6b_tone_frames(15, -68.0, 100.0));
+        manual_pcm.extend_from_slice(speech_pcm);
+        // 200 ms after speech ends, person presses Power stop (exact short3 shape).
+        manual_pcm.extend_from_slice(&step6b_tone_frames(10, -68.0, 100.0));
+
+        let mut auto_pcm = Vec::new();
+        auto_pcm.extend_from_slice(&step6b_tone_frames(15, -68.0, 100.0));
+        auto_pcm.extend_from_slice(speech_pcm);
+        auto_pcm.extend_from_slice(&step6b_tone_frames(80, -68.0, 100.0));
+
+        // 1. AutoEnd baseline (main's batch filter_pcm_for_owner after AutoEnd).
+        let auto_started = tokio::time::Instant::now();
+        let auto_state = Arc::new(SerializedPhoneVoiceCheck::new());
+        let auto_owner: Arc<dyn CallerVoiceCheck> = Arc::new(SharedCheck(Arc::clone(&auto_state)));
+        let auto_filter: Arc<dyn CallerVoiceCheck> = Arc::new(SharedCheck(Arc::clone(&auto_state)));
+        let cap_auto = capture_auto_end(
+            step6b_paced_reader(auto_pcm, false),
+            Arc::new(Step6bFreqLabelStt),
+            Some(auto_owner),
+            Some(auto_filter),
+            None,
+            None,
+            |_| {},
+        )
+        .await;
+        auto_state.mark_stopped();
+        let res_auto = finish_auto_end(cap_auto, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+        let auto_end_to_finish = auto_started.elapsed().saturating_sub(speech_end_offset);
+        assert_eq!(res_auto.state, LockTalkState::Heard, "{res_auto:?}");
+        let auto_counts = auto_state.counts();
+
+        // 2. ManualStop (Power stop).
+        let man_started = tokio::time::Instant::now();
+        let man_state = Arc::new(SerializedPhoneVoiceCheck::new());
+        let man_owner: Arc<dyn CallerVoiceCheck> = Arc::new(SharedCheck(Arc::clone(&man_state)));
+        let man_filter: Arc<dyn CallerVoiceCheck> = Arc::new(SharedCheck(Arc::clone(&man_state)));
+        let ext = Arc::new(Mutex::new(Some(ListenEndReason::Power)));
+        let cap_man = capture_manual_stop(
+            step6b_paced_reader(manual_pcm, true),
+            Arc::new(Step6bFreqLabelStt),
+            Some(man_owner),
+            Some(man_filter),
+            Some(ext),
+            |_| {},
+        )
+        .await;
+        man_state.mark_stopped();
+        let res_man = finish_manual_stop(cap_man, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+        let man_end_to_finish = man_started.elapsed().saturating_sub(speech_end_offset);
+        let man_counts = man_state.counts();
+
+        (
+            man_counts,
+            auto_counts,
+            man_end_to_finish,
+            auto_end_to_finish,
+            res_man,
+        )
+    }
+
+    // Case 1: `short3` shape (4.4 s speech with 0.4 s and 0.5 s gaps, both < 0.6 s pause split).
+    let mut short3 = Vec::new();
+    short3.extend_from_slice(&step6b_tone_frames(65, -24.0, 220.0)); // 1.3 s
+    short3.extend_from_slice(&step6b_tone_frames(20, -68.0, 100.0)); // 0.4 s (< 0.6 s)
+    short3.extend_from_slice(&step6b_tone_frames(55, -24.0, 220.0)); // 1.1 s
+    short3.extend_from_slice(&step6b_tone_frames(25, -68.0, 100.0)); // 0.5 s (< 0.6 s)
+    short3.extend_from_slice(&step6b_tone_frames(55, -24.0, 220.0)); // 1.1 s (total 4.4 s)
+    let (man_short3, auto_short3, man_ms, auto_ms, res_short3) = run_pair(&short3).await;
+    assert_eq!(res_short3.state, LockTalkState::Heard, "{res_short3:?}");
+    assert!(
+        !res_short3.words.contains("stranger") && res_short3.words.contains("owner words"),
+        "expected owner words without stranger, got {:?}",
+        res_short3.words
+    );
+    assert!(
+        man_short3.1 <= auto_short3.1,
+        "short3 ManualStop post-Stop owner checks ({}) must not exceed AutoEnd ({}) (manual={man_short3:?}, auto={auto_short3:?})",
+        man_short3.1,
+        auto_short3.1,
+    );
+    assert!(
+        man_short3.2 <= auto_short3.2,
+        "short3 ManualStop total owner checks ({}) must not exceed AutoEnd ({}) (manual={man_short3:?}, auto={auto_short3:?})",
+        man_short3.2,
+        auto_short3.2,
+    );
+    assert!(
+        man_ms <= auto_ms,
+        "short3 ManualStop end_of_speech->finish ({man_ms:?}) must not exceed AutoEnd ({auto_ms:?})"
+    );
+
+    // Case 2: Continuous sentences with NO pause at all across short and medium lengths
+    // (3.0 s, 4.4 s, and 5.4 s crossing NO_BREATH = 5.0 s).
+    for (label, frames) in [
+        ("3.0s_no_pause", 150),
+        ("4.4s_no_pause", 220),
+        ("5.4s_no_pause", 270),
+    ] {
+        let continuous = step6b_tone_frames(frames, -24.0, 220.0);
+        let (man_c, auto_c, man_c_ms, auto_c_ms, res_c) = run_pair(&continuous).await;
+        assert_eq!(res_c.state, LockTalkState::Heard, "{label}: {res_c:?}");
+        assert!(
+            !res_c.words.contains("stranger") && res_c.words.contains("owner words"),
+            "{label}: expected owner words without stranger, got {:?}",
+            res_c.words
+        );
+        assert!(
+            man_c.2 <= auto_c.2,
+            "{label} ManualStop total owner checks ({}) must not exceed AutoEnd ({}) (manual={man_c:?}, auto={auto_c:?})",
+            man_c.2,
+            auto_c.2,
+        );
+        assert!(
+            man_c_ms <= auto_c_ms + Duration::from_millis(20),
+            "{label} ManualStop end_of_speech->finish ({man_c_ms:?}) must not exceed AutoEnd ({auto_c_ms:?}) by more than 1 frame (manual={man_c:?}, auto={auto_c:?})",
+        );
+    }
+
+    // Case 3: Stranger-only short sentence is still rejected as AnotherVoice.
+    let mut stranger_only = Vec::new();
+    stranger_only.extend_from_slice(&step6b_tone_frames(15, -68.0, 100.0));
+    stranger_only.extend_from_slice(&step6b_tone_frames(175, -24.0, 900.0));
+    stranger_only.extend_from_slice(&step6b_tone_frames(10, -68.0, 100.0));
+    let s_state = Arc::new(SerializedPhoneVoiceCheck::new());
+    let cap_stranger = capture_manual_stop(
+        step6b_paced_reader(stranger_only, true),
+        Arc::new(Step6bFreqLabelStt),
+        Some(Arc::new(SharedCheck(Arc::clone(&s_state)))),
+        Some(Arc::new(SharedCheck(Arc::clone(&s_state)))),
+        Some(Arc::new(Mutex::new(Some(ListenEndReason::Power)))),
+        |_| {},
+    )
+    .await;
+    s_state.mark_stopped();
+    let res_stranger = finish_manual_stop(cap_stranger, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    assert_eq!(
+        res_stranger.state,
+        LockTalkState::AnotherVoice,
+        "{res_stranger:?}"
+    );
+    assert!(res_stranger.words.is_empty());
+
+    // Case 4: Mixed owner + stranger with >= 0.6 s pause drops stranger and keeps owner words.
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(&step6b_tone_frames(15, -68.0, 100.0));
+    mixed.extend_from_slice(&step6b_tone_frames(125, -24.0, 220.0)); // 2.5 s owner
+    mixed.extend_from_slice(&step6b_tone_frames(35, -68.0, 100.0)); // 0.7 s pause
+    mixed.extend_from_slice(&step6b_tone_frames(80, -24.0, 900.0)); // 1.6 s stranger
+    mixed.extend_from_slice(&step6b_tone_frames(35, -68.0, 100.0)); // 0.7 s pause
+    mixed.extend_from_slice(&step6b_tone_frames(80, -24.0, 220.0)); // 1.6 s owner
+    mixed.extend_from_slice(&step6b_tone_frames(10, -68.0, 100.0));
+    let m_state = Arc::new(SerializedPhoneVoiceCheck::new());
+    let cap_mixed = capture_manual_stop(
+        step6b_paced_reader(mixed, true),
+        Arc::new(Step6bFreqLabelStt),
+        Some(Arc::new(SharedCheck(Arc::clone(&m_state)))),
+        Some(Arc::new(SharedCheck(Arc::clone(&m_state)))),
+        Some(Arc::new(Mutex::new(Some(ListenEndReason::Power)))),
+        |_| {},
+    )
+    .await;
+    m_state.mark_stopped();
+    let res_mixed = finish_manual_stop(cap_mixed, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    assert_eq!(res_mixed.state, LockTalkState::Heard, "{res_mixed:?}");
+    assert!(
+        !res_mixed.words.contains("stranger") && res_mixed.words.contains("owner words"),
+        "stranger must be dropped, got {:?}",
+        res_mixed.words
+    );
+}

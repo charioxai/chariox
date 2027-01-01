@@ -74,6 +74,54 @@ pub struct FilteredSpeech {
     pub foreground_trimmed: bool,
 }
 
+/// Whole-recording owner-filter output together with the exact dropped frame spans and per-frame
+/// keep mask when at least one stranger segment was dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilteredRecording {
+    pub speech: FilteredSpeech,
+    pub dropped_frame_spans: Vec<(usize, usize)>,
+    pub keep_mask: Vec<bool>,
+}
+
+impl FilteredRecording {
+    /// Returns `true` when any positively identified stranger segment overlaps `[start_byte, end_byte)`.
+    pub fn range_has_dropped_segment(&self, start_byte: usize, end_byte: usize) -> bool {
+        if self.speech.segments_dropped == 0 || start_byte >= end_byte {
+            return false;
+        }
+        let start_frame = start_byte / VAD_FRAME_BYTES;
+        let end_frame = end_byte.div_ceil(VAD_FRAME_BYTES);
+        self.dropped_frame_spans
+            .iter()
+            .any(|&(s, e)| s < end_frame && e > start_frame)
+    }
+
+    /// Slices the kept 20 ms frames from `heard[start_byte..end_byte]` using the recording-wide
+    /// keep mask. Returns an empty `Vec` when no kept frames remain in the range.
+    pub fn slice_kept_pcm(&self, heard: &[u8], start_byte: usize, end_byte: usize) -> Vec<u8> {
+        let start_frame = start_byte / VAD_FRAME_BYTES;
+        let end_frame = (end_byte / VAD_FRAME_BYTES).min(self.keep_mask.len());
+        if start_frame >= end_frame {
+            return Vec::new();
+        }
+        let kept_frames = self.keep_mask[start_frame..end_frame]
+            .iter()
+            .filter(|&&k| k)
+            .count();
+        if kept_frames == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(kept_frames * VAD_FRAME_BYTES);
+        for frame in start_frame..end_frame {
+            if self.keep_mask[frame] {
+                let byte_start = frame * VAD_FRAME_BYTES;
+                out.extend_from_slice(&heard[byte_start..byte_start + VAD_FRAME_BYTES]);
+            }
+        }
+        out
+    }
+}
+
 fn frame_dbfs_list(pcm: &[u8]) -> Vec<f32> {
     let (frames, _) = pcm.as_chunks::<VAD_FRAME_BYTES>();
     frames.iter().map(|frame| pcm16_rms_dbfs(frame)).collect()
@@ -269,7 +317,7 @@ async fn score_check_pcm(owner_check: &dyn CallerVoiceCheck, check_pcm: Vec<u8>)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn assemble_filtered_speech(
+fn assemble_filtered_recording(
     pcm: Vec<u8>,
     n_frames: usize,
     segments: &[(usize, usize)],
@@ -278,16 +326,20 @@ fn assemble_filtered_speech(
     segments_dropped: usize,
     any_fits: bool,
     mode: OwnerFilterMode,
-) -> FilteredSpeech {
+) -> FilteredRecording {
     // Open-phone rule: a guest holding the open phone who taps the mic button is deliberate.
     // Drop other voices ONLY when the owner (`Fits`) is somewhere in the same recording;
     // otherwise keep the whole recording as on `main`.
     if mode == OwnerFilterMode::KeepUnlessOwnerFits && !any_fits {
-        return FilteredSpeech {
-            pcm,
-            segments_checked,
-            segments_dropped: 0,
-            foreground_trimmed: false,
+        return FilteredRecording {
+            speech: FilteredSpeech {
+                pcm,
+                segments_checked,
+                segments_dropped: 0,
+                foreground_trimmed: false,
+            },
+            dropped_frame_spans: Vec::new(),
+            keep_mask: Vec::new(),
         };
     }
 
@@ -295,6 +347,7 @@ fn assemble_filtered_speech(
     //    of an unscored `Short` segment from another segment so short owner replies ("Yes")
     //    after rejected speech are always preserved.
     let mut keep_mask = vec![false; n_frames];
+    let mut dropped_frame_spans = Vec::new();
     for (&(s, e), &verdict) in segments.iter().zip(verdicts.iter()) {
         let keep = matches!(verdict, SegmentVerdict::Keep | SegmentVerdict::Short);
         if keep {
@@ -303,16 +356,26 @@ fn assemble_filtered_speech(
             for slot in &mut keep_mask[pad_start..pad_end] {
                 *slot = true;
             }
+        } else {
+            dropped_frame_spans.push((s, e));
         }
     }
 
     let kept_frames = keep_mask.iter().filter(|&&k| k).count();
     if kept_frames == 0 {
-        return FilteredSpeech {
-            pcm: Vec::new(),
-            segments_checked,
-            segments_dropped,
-            foreground_trimmed: false,
+        return FilteredRecording {
+            speech: FilteredSpeech {
+                pcm: Vec::new(),
+                segments_checked,
+                segments_dropped,
+                foreground_trimmed: false,
+            },
+            dropped_frame_spans,
+            keep_mask: if segments_dropped > 0 {
+                keep_mask
+            } else {
+                Vec::new()
+            },
         };
     }
 
@@ -325,12 +388,44 @@ fn assemble_filtered_speech(
     }
 
     let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&filtered);
-    FilteredSpeech {
-        pcm: trimmed,
+    FilteredRecording {
+        speech: FilteredSpeech {
+            pcm: trimmed,
+            segments_checked,
+            segments_dropped,
+            foreground_trimmed,
+        },
+        dropped_frame_spans,
+        keep_mask: if segments_dropped > 0 {
+            keep_mask
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_filtered_speech(
+    pcm: Vec<u8>,
+    n_frames: usize,
+    segments: &[(usize, usize)],
+    verdicts: &[SegmentVerdict],
+    segments_checked: usize,
+    segments_dropped: usize,
+    any_fits: bool,
+    mode: OwnerFilterMode,
+) -> FilteredSpeech {
+    assemble_filtered_recording(
+        pcm,
+        n_frames,
+        segments,
+        verdicts,
         segments_checked,
         segments_dropped,
-        foreground_trimmed,
-    }
+        any_fits,
+        mode,
+    )
+    .speech
 }
 
 struct WorkerShared {
@@ -609,6 +704,15 @@ impl StreamingOwnerSegmentFilter {
         self.finish_with_stats().await.0
     }
 
+    /// Completes filtering and returns the whole-recording [`FilteredRecording`] including
+    /// dropped frame spans and per-frame keep mask for piece-level slicing.
+    pub async fn finish_recording(mut self) -> FilteredRecording {
+        let pcm = std::mem::take(&mut self.pcm);
+        let dbs = std::mem::take(&mut self.dbs);
+        let sorted_dbs = std::mem::take(&mut self.sorted_dbs);
+        self.finish_inner_recording(pcm, dbs, sorted_dbs).await.0
+    }
+
     /// Completes filtering for a finalized PCM buffer (for example after a mid-speech cut trims
     /// trailing bytes or appends cut silence), reusing every cached live-scored verdict whose
     /// `(start, end, sha256(check_pcm))` matches byte-for-byte. Output is bit-for-bit identical
@@ -622,7 +726,8 @@ impl StreamingOwnerSegmentFilter {
         let pcm = std::mem::take(&mut self.pcm);
         let dbs = std::mem::take(&mut self.dbs);
         let sorted_dbs = std::mem::take(&mut self.sorted_dbs);
-        self.finish_inner(pcm, dbs, sorted_dbs).await
+        let (rec, stats) = self.finish_inner_recording(pcm, dbs, sorted_dbs).await;
+        (rec.speech, stats)
     }
 
     /// Like [`Self::finish_with_stats`], but evaluates against `final_pcm` while still reusing
@@ -634,7 +739,10 @@ impl StreamingOwnerSegmentFilter {
         if final_pcm == self.pcm {
             let dbs = std::mem::take(&mut self.dbs);
             let sorted_dbs = std::mem::take(&mut self.sorted_dbs);
-            return self.finish_inner(final_pcm, dbs, sorted_dbs).await;
+            let (rec, stats) = self
+                .finish_inner_recording(final_pcm, dbs, sorted_dbs)
+                .await;
+            return (rec.speech, stats);
         }
         let n_frames = final_pcm.len() / VAD_FRAME_BYTES;
         let dbs: Vec<f32> = (0..n_frames)
@@ -642,15 +750,18 @@ impl StreamingOwnerSegmentFilter {
             .collect();
         let mut sorted_dbs = dbs.clone();
         sorted_dbs.sort_by(f32::total_cmp);
-        self.finish_inner(final_pcm, dbs, sorted_dbs).await
+        let (rec, stats) = self
+            .finish_inner_recording(final_pcm, dbs, sorted_dbs)
+            .await;
+        (rec.speech, stats)
     }
 
-    async fn finish_inner(
+    async fn finish_inner_recording(
         mut self,
         pcm: Vec<u8>,
         dbs: Vec<f32>,
         sorted_dbs: Vec<f32>,
-    ) -> (FilteredSpeech, StreamingFilterStats) {
+    ) -> (FilteredRecording, StreamingFilterStats) {
         let mut stats = StreamingFilterStats {
             segments_dispatched_live: self.segments_dispatched_live,
             segments_reused_from_cache: 0,
@@ -659,11 +770,15 @@ impl StreamingOwnerSegmentFilter {
         let Some(owner_check) = self.owner_check.take() else {
             let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&pcm);
             return (
-                FilteredSpeech {
-                    pcm: trimmed,
-                    segments_checked: 0,
-                    segments_dropped: 0,
-                    foreground_trimmed,
+                FilteredRecording {
+                    speech: FilteredSpeech {
+                        pcm: trimmed,
+                        segments_checked: 0,
+                        segments_dropped: 0,
+                        foreground_trimmed,
+                    },
+                    dropped_frame_spans: Vec::new(),
+                    keep_mask: Vec::new(),
                 },
                 stats,
             );
@@ -674,11 +789,15 @@ impl StreamingOwnerSegmentFilter {
             drop(self.tx.take());
             drop(self.worker.take());
             return (
-                FilteredSpeech {
-                    pcm,
-                    segments_checked: 0,
-                    segments_dropped: 0,
-                    foreground_trimmed: false,
+                FilteredRecording {
+                    speech: FilteredSpeech {
+                        pcm,
+                        segments_checked: 0,
+                        segments_dropped: 0,
+                        foreground_trimmed: false,
+                    },
+                    dropped_frame_spans: Vec::new(),
+                    keep_mask: Vec::new(),
                 },
                 stats,
             );
@@ -691,11 +810,15 @@ impl StreamingOwnerSegmentFilter {
             drop(self.tx.take());
             drop(self.worker.take());
             return (
-                FilteredSpeech {
-                    pcm,
-                    segments_checked: 0,
-                    segments_dropped: 0,
-                    foreground_trimmed: false,
+                FilteredRecording {
+                    speech: FilteredSpeech {
+                        pcm,
+                        segments_checked: 0,
+                        segments_dropped: 0,
+                        foreground_trimmed: false,
+                    },
+                    dropped_frame_spans: Vec::new(),
+                    keep_mask: Vec::new(),
                 },
                 stats,
             );
@@ -758,7 +881,7 @@ impl StreamingOwnerSegmentFilter {
             verdicts.push(scored.verdict);
         }
 
-        let filtered = assemble_filtered_speech(
+        let filtered = assemble_filtered_recording(
             pcm,
             n_frames,
             &segments,
