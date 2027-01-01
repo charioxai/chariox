@@ -50,6 +50,9 @@ export const FilesToolbar = memo(function FilesToolbar(props: ToolbarProps) {
     {props.phoneMenu ?? props.picker}
     {!props.phoneMenu && <FilesLayouts {...props} />}
     <span className="files-toolbar-spacer" />
+    {props.hasTransfers ? <ActionControl action="files.transfers"><ActionButton ref={props.transfersRef} kind="secondary" className="files-toolbar-action" data-files-transfers-toggle aria-haspopup="dialog" aria-expanded={props.transfersOpen} onClick={event => props.toggleTransfers(event.currentTarget)} aria-label="Transfers" data-tooltip="Transfers" data-files-transfers-running={props.progress ? "" : undefined}>
+      {props.progress ? <><span className="files-transfer-spinner" aria-hidden="true" />{props.progress.percent !== null ? <span className="files-transfers-percent" data-files-transfers-percent>{props.progress.percent}%</span> : null}</> : <Icon name="transfers" />}
+    </ActionButton></ActionControl> : null}
     <ActionControl action="files.entry"><ActionButton kind="secondary" className="files-toolbar-action" data-labeled={props.phoneMenu ? "true" : undefined} data-files-copy disabled={!props.canCopy} onClick={props.copy} aria-label="Copy" data-tooltip="Copy"><Icon name="copy" />{props.phoneMenu && <small>Copy</small>}</ActionButton></ActionControl>
     <ActionControl action="files.entry"><ActionButton kind="secondary" className="files-toolbar-action" data-labeled={props.phoneMenu ? "true" : undefined} data-files-cut disabled={!props.canCopy} onClick={props.cut} aria-label="Cut" data-tooltip="Cut"><Icon name="cut" />{props.phoneMenu && <small>Cut</small>}</ActionButton></ActionControl>
     <ActionControl action="files.entry"><ActionButton ref={props.pasteRef} kind="secondary" className="files-toolbar-action" data-labeled={props.phoneMenu ? "true" : undefined} data-files-paste disabled={!props.canPaste} onClick={props.paste} aria-label="Paste" data-tooltip="Paste"><Icon name="paste" />{props.phoneMenu && <small>Paste</small>}</ActionButton></ActionControl>
@@ -61,9 +64,6 @@ export const FilesToolbar = memo(function FilesToolbar(props: ToolbarProps) {
         <span className="files-sync-pill-label">{syncPillLabel(props.activeSync)}</span>
       </> : <><Icon name="transfers" /><span className="files-sync-pill-label">Sync</span></>}
     </button> : null}
-    {props.hasTransfers ? <ActionControl action="files.transfers"><ActionButton ref={props.transfersRef} kind="secondary" className="files-toolbar-action" data-files-transfers-toggle aria-haspopup="dialog" aria-expanded={props.transfersOpen} onClick={event => props.toggleTransfers(event.currentTarget)} aria-label="Transfers" data-tooltip="Transfers" data-files-transfers-running={props.progress ? "" : undefined}>
-      {props.progress ? <><span className="files-transfer-spinner" aria-hidden="true" />{props.progress.percent !== null ? <span className="files-transfers-percent" data-files-transfers-percent>{props.progress.percent}%</span> : null}</> : <Icon name="transfers" />}
-    </ActionButton></ActionControl> : null}
   </div>
 })
 
