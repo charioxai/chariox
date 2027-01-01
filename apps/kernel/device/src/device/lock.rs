@@ -154,6 +154,8 @@ struct LockInner {
     talk: Mutex<Option<crate::local::LockTalk>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     last_talk_ended_at: Mutex<Option<std::time::Instant>>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    lock_after_dark_talk_stop: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -205,6 +207,8 @@ impl LockController {
             talk: Mutex::new(None),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             last_talk_ended_at: Mutex::new(None),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            lock_after_dark_talk_stop: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -306,41 +310,49 @@ impl LockController {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn talk_in_progress(&self) -> bool {
-        self.talk().is_some_and(|talk| {
-            matches!(
-                talk.state,
-                crate::local::LockTalkState::Listening
-                    | crate::local::LockTalkState::Understanding
-                    | crate::local::LockTalkState::Heard
-                    | crate::local::LockTalkState::Thinking
-                    | crate::local::LockTalkState::Answering
-            )
-        })
-    }
-
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn set_talk_press(&self, pressed_ms: Option<u64>) {
         self.update_talk_press(pressed_ms, false);
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(in crate::device) fn take_lock_after_dark_talk_stop(&self) -> bool {
+        self.0
+            .lock_after_dark_talk_stop
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn update_talk_press(&self, pressed_ms: Option<u64>, went_dark: bool) {
-        let mut cleared_press = false;
+        if went_dark {
+            let had_press = self.0.talk_press.borrow().is_some();
+            if had_press || self.talk().is_some() {
+                if !self.is_locked() {
+                    self.0
+                        .lock_after_dark_talk_stop
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                self.clear_talk_press_and_stop(TalkStopSource::DarkScreen);
+            } else {
+                // Dark screen after Talk already finished: never re-write a stale press and
+                // never emit a spurious DarkScreen stop that could affect the next Talk.
+                self.0.talk_press.send_if_modified(|known| {
+                    if known.is_some() {
+                        *known = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            return;
+        }
+        // Row 3370: clearing talk_pressed_ms without went_dark and without talk_stop_ms is not
+        // a Power press (Power arrives via stop_talk_from_power, Stop button via LockCommand::Talk).
         self.0.talk_press.send_if_modified(|known| {
             let changed = *known != pressed_ms;
-            if known.is_some() && pressed_ms.is_none() {
-                cleared_press = true;
-            }
             *known = pressed_ms;
             changed
         });
-        // Row 3370: only screen blanking (went_dark) stops talk here. Clearing talk_pressed_ms
-        // without talk_stop_ms is not a Power press (Power arrives via stop_talk_from_power,
-        // and the Stop button arrives via LockCommand::Talk { on: false }).
-        if went_dark && pressed_ms.is_none() && (cleared_press || self.talk_in_progress()) {
-            self.record_talk_stop(TalkStopSource::DarkScreen);
-        }
     }
 
     /// Clears a handled or cancelled press without incrementing `talk_stop` and without
@@ -559,13 +571,19 @@ impl LockController {
                 changed = true;
             }
         }
+        let mut went_dark = false;
         if let Some(blanked) = screen_blanked {
             if guard.screen_blanked != blanked {
+                went_dark = blanked && !guard.screen_blanked;
                 guard.screen_blanked = blanked;
                 changed = true;
             }
         }
         drop(guard);
+        #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+        if went_dark {
+            self.update_talk_press(None, true);
+        }
         #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
         if changed && !self.is_locked() {
             self.set_talk(None);
@@ -2136,6 +2154,15 @@ pub mod linux {
                         );
                         tell.changed();
                     }
+                    if controller.take_lock_after_dark_talk_stop()
+                        && controller.lock_from_power_or_sleep().await
+                    {
+                        log_info(
+                            "device locked after dark screen ended talk",
+                            serde_json::json!({}),
+                        );
+                        tell.changed();
+                    }
                     let screen_use = crate::device_interface::KioskScreenFile::read_use(
                         environment.runtime_dir.as_deref(),
                     );
@@ -2422,5 +2449,88 @@ mod row_1409_talk_stop_tests {
             lock.update_talk_press(None, true);
             assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
         }
+    }
+
+    #[tokio::test]
+    async fn row_3370_dark_screen_stops_active_or_terminal_talk_even_with_stale_press_and_locks() {
+        let dir = TestTempDir::new("chariox-row3370-dark-stale-lock");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        lock.set_own_screen(Some(true)).await;
+        let mut stop_event = lock.subscribe_talk_stop_event();
+        let presses = lock.subscribe_talk_press();
+        let _ = *stop_event.borrow_and_update();
+
+        // Case (b): stale talk_pressed_ms still present when screen goes dark during Listening or Answered.
+        for state in [
+            LockTalkState::Listening,
+            LockTalkState::Thinking,
+            LockTalkState::Answered,
+            LockTalkState::NothingHeard,
+        ] {
+            lock.set_talk_press(Some(500));
+            lock.set_talk(Some(LockTalk::new(state)));
+            let _ = *stop_event.borrow_and_update();
+
+            // Even if kiosk still reported Some(500) alongside went_dark=true, DarkScreen must fire
+            // and clear talk_press so talk_active_or_just_ended does not block Power lock.
+            lock.update_talk_press(Some(500), true);
+            assert!(
+                stop_event.has_changed().unwrap(),
+                "went_dark=true must emit DarkScreen for {state:?} even with stale pressed_ms"
+            );
+            assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
+            assert_eq!(*presses.borrow(), None, "went_dark must clear talk_press");
+            assert!(
+                lock.take_lock_after_dark_talk_stop(),
+                "went_dark stopping unlocked Talk must request immediate lock"
+            );
+        }
+
+        // Case (c): automatic dark screen via set_shell_observation(None, Some(true)) stops Talk and requests lock.
+        lock.set_talk_press(Some(600));
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
+        let _ = *stop_event.borrow_and_update();
+        assert!(lock.set_shell_observation(None, Some(true)));
+        assert!(
+            stop_event.has_changed().unwrap(),
+            "automatic screen_blanked=true must emit DarkScreen while Talk is active"
+        );
+        assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
+        assert_eq!(*presses.borrow(), None);
+        assert!(lock.take_lock_after_dark_talk_stop());
+        assert!(lock.lock_from_power_or_sleep().await);
+        assert!(lock.is_locked());
+    }
+
+    #[tokio::test]
+    async fn row_3370_dark_screen_after_normal_answer_does_not_cancel_next_talk() {
+        let dir = TestTempDir::new("chariox-row3370-dark-after-answer");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        let mut stop_event = lock.subscribe_talk_stop_event();
+        let presses = lock.subscribe_talk_press();
+        let _ = *stop_event.borrow_and_update();
+
+        // Talk 1 answers and ends normally.
+        lock.set_talk_press(Some(700));
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Answered)));
+        lock.set_talk(None);
+        assert!(lock.clear_talk_press_if(700));
+        let _ = *stop_event.borrow_and_update();
+
+        // Later dark screen arrives (even if a stale press value appeared alongside went_dark=true):
+        // must NOT fire DarkScreen, must NOT leave a stale press, and must NOT interfere with Talk 2.
+        lock.update_talk_press(Some(700), true);
+        assert!(
+            !stop_event.has_changed().unwrap(),
+            "dark screen after Talk 1 ended must not emit a spurious DarkScreen stop"
+        );
+        assert_eq!(*presses.borrow(), None);
+        assert!(!lock.take_lock_after_dark_talk_stop());
+
+        // Talk 2 starts cleanly and is not stopped or cancelled.
+        lock.update_talk_press(Some(800), false);
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        assert_eq!(*presses.borrow(), Some(800));
+        assert!(!stop_event.has_changed().unwrap());
     }
 }

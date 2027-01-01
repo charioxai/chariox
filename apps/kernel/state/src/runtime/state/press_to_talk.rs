@@ -95,6 +95,32 @@ const FRESH_MS: u64 = 2_000;
 /// before clearing itself.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const PRESS_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const UNLOCKED_ANSWERED_TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const UNLOCKED_NOTICE_TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_secs(6);
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn unlocked_talk_terminal_grace(state: LockTalkState) -> std::time::Duration {
+    match state {
+        LockTalkState::Answered => UNLOCKED_ANSWERED_TERMINAL_GRACE,
+        _ => UNLOCKED_NOTICE_TERMINAL_GRACE,
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn wait_for_unlocked_talk_terminal_dismiss<F: std::future::Future<Output = ()>>(
+    locked: F,
+    talk_stops: &mut tokio::sync::watch::Receiver<(u64, TalkStopSource)>,
+    timeout: std::time::Duration,
+) {
+    tokio::select! {
+        biased;
+        () = locked => {}
+        _ = talk_stops.changed() => {}
+        () = tokio::time::sleep(timeout) => {}
+    }
+}
 
 /// Spoken turns on the locked phone use the kernel's PIN wait for restricted actions; the agent
 /// calls the tool directly and never tells the person "I can't, unlock first".
@@ -740,11 +766,12 @@ impl KernelRuntimeState {
         let agent = self.talk_focus(&owner);
         if matches!(agent, TalkFocus::None) && self.talk_sessions.is_none() {
             device.show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
-            tokio::select! {
-                biased;
-                () = &mut locked_in_between => {}
-                _ = talk_stops.changed() => {}
-            }
+            wait_for_unlocked_talk_terminal_dismiss(
+                &mut locked_in_between,
+                &mut talk_stops,
+                unlocked_talk_terminal_grace(LockTalkState::NoAgent),
+            )
+            .await;
             device.show_talk(None);
             return;
         }
@@ -808,6 +835,7 @@ impl KernelRuntimeState {
             device.show_talk(None);
             return;
         }
+        let heard_state = heard.state;
         let answered = async {
             if heard.state == LockTalkState::Heard {
                 self.answer_spoken(&owner, &agent, heard.words.clone(), false)
@@ -836,12 +864,15 @@ impl KernelRuntimeState {
             device.show_talk(None);
             return;
         }
-        // Keep the answer visible until the person ends it via Stop/Power/new press or the phone locks.
-        tokio::select! {
-            biased;
-            () = &mut locked_in_between => {}
-            _ = talk_stops.changed() => {}
-        }
+        // Keep the answer/notice visible until the person ends it via Stop/Power/new press,
+        // the phone locks, or a bounded grace elapses (so a missing/crashed page never strands Talk).
+        let final_state = device.talk().map_or(heard_state, |talk| talk.state);
+        wait_for_unlocked_talk_terminal_dismiss(
+            &mut locked_in_between,
+            &mut talk_stops,
+            unlocked_talk_terminal_grace(final_state),
+        )
+        .await;
         device.show_talk(None);
     }
 
@@ -1574,5 +1605,42 @@ mod row_2557_finishable_audio_tests {
             .expect("FinishableAudio must not block after finish signal")
             .unwrap();
         assert_eq!(eof, 0);
+    }
+
+    #[tokio::test]
+    async fn row_3370_unlocked_talk_terminal_wait_exits_after_short_grace_when_page_is_gone() {
+        use crate::device::TalkStopSource;
+        use crate::local::LockTalkState;
+
+        assert_eq!(
+            super::unlocked_talk_terminal_grace(LockTalkState::Answered),
+            super::UNLOCKED_ANSWERED_TERMINAL_GRACE
+        );
+        for notice in [
+            LockTalkState::NothingHeard,
+            LockTalkState::NoAgent,
+            LockTalkState::Failed,
+            LockTalkState::NoMicrophone,
+            LockTalkState::NoSpeechModel,
+        ] {
+            assert_eq!(
+                super::unlocked_talk_terminal_grace(notice),
+                super::UNLOCKED_NOTICE_TERMINAL_GRACE,
+                "terminal state {notice:?} must use bounded notice grace"
+            );
+        }
+
+        // Neither lock nor talk_stops fires (simulating a crashed/closed page or another App in front):
+        // terminal wait must exit on its own once the bounded grace elapses.
+        let (_tx, mut talk_stops) = tokio::sync::watch::channel((0u64, TalkStopSource::Button));
+        let _ = *talk_stops.borrow_and_update();
+        let wait = super::wait_for_unlocked_talk_terminal_dismiss(
+            std::future::pending::<()>(),
+            &mut talk_stops,
+            std::time::Duration::from_millis(40),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .expect("unlocked talk terminal wait must not hang when the page is gone");
     }
 }
