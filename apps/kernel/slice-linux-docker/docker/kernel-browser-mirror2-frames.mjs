@@ -450,7 +450,7 @@ export class MirrorFrames {
         let raw = await this.mirror.evaluate(entry.child, drainExpr, false, undefined, true);
         if (raw.closed_candidates && await this.mirror.markClosedHosts(entry.child, raw)) { raw = this.mirror.merge(raw, await this.mirror.evaluate(entry.child, drainExpr, false, undefined, true)); }
         if (raw.resync) throw new Error('resync');
-        delete raw.closed_candidates; delete raw.full_pending; delete raw.turn; // Controller-private discovery signal never enters the strict rebased delta schema.
+        delete raw.closed_candidates; delete raw.full_pending; delete raw.turn; delete raw.scroll_ack; // Controller-private discovery signal never enters the strict rebased delta schema.
         // Row 486: a child frame's media playing joins the page's header (a player in a cross-origin frame plays for its Tab).
         entry.playing = raw.media_playing === true; delete raw.media_playing;
         if (Number.isInteger(raw.opaque_count)) {

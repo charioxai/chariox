@@ -11256,3 +11256,79 @@ test('Row 3138: observer mirrors selected <picture><source> width/height onto <i
     obs.dispose();
   }
 });
+
+test('row 3049: mirror2 observer scroll_ack advances monotonically on root scrollTo and propagates through merge()', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      hasAttribute: n => map.has(n),
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      scrollLeft: 0, scrollTop: 0, scrollWidth: 1280, scrollHeight: 4000, clientWidth: 1280, clientHeight: 800,
+      scrollTo(opts) { if (opts && typeof opts.top === 'number') this.scrollTop = opts.top; },
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 1280, height: 4000, top: 0, left: 0, right: 1280, bottom: 4000 }),
+    };
+  };
+  const html = mkEl('html'), body = mkEl('body'), box = mkEl('div');
+  html.childNodes.push(body); body.parentNode = html;
+  body.childNodes.push(box); box.parentNode = body;
+  const doc = {
+    nodeType: 9, documentElement: html, scrollingElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => [html, body, box],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; for (const n of [html, body, box]) n.ownerDocument = doc;
+  const win = {
+    document: doc,
+    MutationObserver: class { observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    scrollTo(opts) {
+      if (opts && typeof opts.left === 'number') win.scrollX = opts.left;
+      if (opts && typeof opts.top === 'number') win.scrollY = opts.top;
+    },
+    performance: { now: () => 1000 },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  try {
+    const snap = obs.snapshot([]);
+    assert.equal(snap.scroll_ack, 0, 'initial snapshot starts at scroll_ack 0');
+    const preDrain = obs.drain();
+    assert.equal(preDrain.scroll_ack, 0, 'drain before root scrollTo keeps scroll_ack 0');
+
+    // Non-root element scrollTo must NOT bump root scroll_ack.
+    const boxRec = snap.nodes.find(n => n.tag === 'div');
+    obs.scrollTo({ node_id: boxRec.id, x: 0, y: 100 });
+    assert.equal(obs.drain().scroll_ack, 0, 'element scrollTo must not bump root scroll_ack');
+
+    // Root scrollTo bumps root scroll_ack synchronously in the same main-thread turn as window.scrollTo.
+    obs.scrollTo({ node_id: null, x: 0, y: 4548 });
+    const postDrain = obs.drain();
+    assert.equal(postDrain.scroll_ack, 1, 'root scrollTo must advance scroll_ack to 1');
+    assert.deepEqual([...postDrain.scroll], [0, 4548]);
+
+    // Subsequent snapshot on the same document preserves monotonic scroll_ack.
+    const snap2 = obs.snapshot([]);
+    assert.equal(snap2.scroll_ack, 1, 'same-document resnapshot keeps monotonic scroll_ack');
+
+    // Mirror2.merge() keeps the maximum scroll_ack across merged deltas.
+    const mirror = new Mirror2({ host: {} });
+    const merged = mirror.merge({ ops: [], scroll_ack: 2 }, { ops: [], scroll_ack: 1 });
+    assert.equal(merged.scroll_ack, 2, 'merge must keep monotonic max scroll_ack');
+  } finally {
+    obs.dispose();
+  }
+});

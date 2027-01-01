@@ -680,7 +680,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const urlKeys = new Map(), usedKeys = new Set(), cssKeys = new Set(); let snapshotted = false;
     let selectedDoc = null; // the document whose selection changed last
     const tileDeferredSince = new Map();
-    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, scrollCheckTimer = 0, gutterTimer = 0, guttersDue = false, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
+    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, scrollCheckTimer = 0, gutterTimer = 0, guttersDue = false, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY], rootScrollAck = 0;
     let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, observerBornAt = performance.now(), pressedAt = -Infinity, clickedAt = -Infinity, lastInputAt = -Infinity;
     // Decision G (Row 1319): a pointer press holds focus/selection briefly (12 ms) while the button is down,
     // and a completed click holds a focus-only packet for one frame + timer margin (50 ms max) so an overlay
@@ -3130,7 +3130,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         return count;
       };
-      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying, ...(videoReadyGen ? { video_ready_gen: videoReadyGen } : {}) };
+      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, scroll_ack: rootScrollAck, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying, ...(videoReadyGen ? { video_ready_gen: videoReadyGen } : {}) };
     };
     // The next pruned sheet's full text, while its node still has that text (a changed sheet already sent its own).
     const fullSheet = () => { for (const [id, text] of fullSheets) { fullSheets.delete(id); if (styleNodes.get(id)?.text === text) return { id, css: text }; } return null; };
@@ -4657,6 +4657,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!request.node_id) {
         window.scrollTo(at(request.x, request.y));
         pos = (cachedScroll = [scrollX, scrollY]);
+        rootScrollAck += 1;
         const se = document.scrollingElement || document.documentElement;
         const maxX = se ? Math.max(0, se.scrollWidth - window.innerWidth) : 0;
         const maxY = se ? Math.max(0, se.scrollHeight - window.innerHeight) : 0;

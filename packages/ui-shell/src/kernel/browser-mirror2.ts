@@ -403,7 +403,7 @@ export class BrowserMirror2Renderer {
   }
   private arrestWheelOnThumb = (event: Event): void => {
     const target = event.target as Element | null
-    if (!this.disposed && target?.classList?.contains?.('kernel-browser-scroll-thumb') && this.container.parentElement?.contains?.(target)) this.wheel.cancel()
+    if (!this.disposed && target?.classList?.contains?.('kernel-browser-scroll-thumb') && this.container.parentElement?.contains?.(target)) { this.cancelKernelScrollGlide(false); this.wheel.cancel() }
   }
   private pointerFocus: string | null = null // a focus taken by a pointer press: its click focuses in the kernel
   // After the kernel acknowledged a viewer focus, packets already in flight (one per credit) may have been drained
@@ -461,6 +461,8 @@ export class BrowserMirror2Renderer {
   private focusBoundary: FocusBoundary | undefined // the newest edit queued when the latest of them was refused
   private enqueued = 0
   private inputReplies = new Set<Promise<void>>() // at most two written, unacknowledged inputs
+  // Periodic local scroll_to syncs keep their own slot (1 while idle, 2 when handoff input follows) so they never block forwarded wheel/click/key inputs.
+  private scrollToReplies = new Set<Promise<void>>()
   // B3: hover moves are not inputs a click, a key or the kernel's focus waits for: one unanswered move at a time, its own set.
   private moveReplies = new Set<Promise<void>>()
   private queueWake: (() => void) | undefined
@@ -671,7 +673,7 @@ export class BrowserMirror2Renderer {
   private localScrollByTarget = new WeakMap<Node, number>()
   private scrollAnsweredByTarget = new WeakMap<Node, number>()
   private kernelOwnsByTarget = new WeakMap<Node, boolean>()
-  private rootScrollReplies = new Set<{epoch:{document_id:string}}>()
+  private rootScrollReplies = new Set<{ epoch: { document_id: string }; resetSerial: number; serial: number }>()
   private scrollReplies = new Set<{epoch:{document_id:string}; action: Mirror2Input}>() // scroll_to inputs sent and not yet answered: the kernel's reports may predate them
   private scrollAnsweredAt = -Infinity
   private kernelOwnsScroll = true
@@ -680,10 +682,18 @@ export class BrowserMirror2Renderer {
   private deferred = new Map<Node, [number, number]>() // latest kernel position per scroller that arrived while that scroller scrolled
   private deferredRoot: [number, number] | null = null
   private lastKernelRootScroll: [number, number] | null = null
-  // The kernel records a packet when a credit asks for it. One asked for before the answer to the viewer's newest page scroll
-  // may show where the page stood before that scroll: its position is outdated, however late it is applied.
+  // The kernel records a packet when a credit asks for it. Prefer the observer's exact scroll_ack count when present;
+  // fall back to send-time rootScrollIncluded for older kernels or while a pre-reset root scroll_to is still in flight.
   private rootScrollExpected = 0 // the newest page scroll queued or sent (its queue serial); 0: none, or the kernel refused it
   rootScrollIncluded = 0 // the newest one answered: a packet asked for from now on includes it
+  private kernelScrollAck: number | null = null
+  private rootScrollAckExpected = 0
+  private resetScrollAckUncertain = false
+  private resetScrollAckSerial = 0
+  private forwardedWheelAt = -Infinity
+  private forwardedWheelDir: [number, number] = [0, 0]
+  private lastKernelWheelScrollAt = -Infinity
+  private kernelScrollGlide: { x: number; y: number; tx: number; ty: number; tau: number; last: number; frame: number } | null = null
   private outdatedRoot = false // the last packet's position was outdated and differs from the copy's
   private positionAskedFor = 0
   onPositionDue: (() => void) | undefined // the kernel's position after the viewer's newest scroll is still unknown: ask for it
@@ -1182,7 +1192,9 @@ export class BrowserMirror2Renderer {
       for (let i = this.queue.length - 1; i >= 0; i--) {
         const entry = this.queue[i]!
         if (entry.action.kind === 'scroll_to' && entry.action.node_id === action.node_id) {
-          entry.action = action; entry.epoch = epoch; entry.resetSerial = this.resetSerial; return
+          entry.action = action; entry.epoch = epoch; entry.resetSerial = this.resetSerial
+          if (action.node_id === null) this.rootScrollExpected = Math.max(this.rootScrollExpected, entry.serial)
+          return
         }
         if (entry.action.kind !== 'scroll_to' && !pointerOnly(entry.action)) break
       }
@@ -1425,13 +1437,23 @@ export class BrowserMirror2Renderer {
     try {
       while (this.queue.length && !this.disposed) {
         const move = this.queue[0] !== undefined && pointerOnly(this.queue[0].action)
+        const isScrollTo = this.queue[0]?.action.kind === 'scroll_to'
         // B3: a move waits for the previous move's reply only while nothing follows it; an input queued behind it sends it at once.
         if (move && this.moveReplies.size && this.queue.length === 1) { await Promise.race([...this.moveReplies, new Promise<void>(resolve => { this.queueWake = resolve })]); this.queueWake = undefined; continue }
-        if (!move && this.inputReplies.size >= 2) await Promise.race(this.inputReplies)
+        // Periodic local scroll_to syncs keep at most 1 in flight so a handoff scroll_to + wheel/click/key behind it dispatches immediately.
+        if (isScrollTo) {
+          const urgent = this.queue.some(entry => entry.action.kind !== 'scroll_to' && !pointerOnly(entry.action))
+          if (!urgent && this.scrollToReplies.size >= 1) { await Promise.race([...this.scrollToReplies, new Promise<void>(resolve => { this.queueWake = resolve })]); this.queueWake = undefined; continue }
+          if (urgent && this.scrollToReplies.size >= 2) { await Promise.race(this.scrollToReplies); continue }
+        }
+        if (!move && !isScrollTo && this.inputReplies.size >= 2) { await Promise.race(this.inputReplies); continue }
         const head = this.queue[0]
         // An edit without a target goes to whatever the kernel has focused, so it waits for the outcome of the click, focus
         // or range written before it (the queue may change meanwhile: look again).
         if (head && unaddressed(head.action) && this.focusOutcomes.size) { await Promise.all(this.focusOutcomes.keys()); continue }
+        // A drag uses direct viewport coordinates (`op: 'input'`), outside `mirror_input` ordering: wait for any
+        // in-flight `scroll_to` to finish on the kernel so the dragged widget stands at the expected viewport point.
+        if (head?.action.kind === 'drag' && this.scrollToReplies.size) { await Promise.all(this.scrollToReplies); continue }
         const next = this.queue.shift(); if (!next || this.disposed) break
         // A scroll has no dependents: it leaves behind the writes before it (a position the viewer settled is not taken back
         // by a step it preceded) and does not wait for its reply; its refusal is the region's own failure.
@@ -1443,7 +1465,17 @@ export class BrowserMirror2Renderer {
         }
         const before = this.kernelFocus
         const boundary: FocusBoundary | undefined = FOCUS_STEPS.includes(next.action.kind) ? this.focusBoundary = { refusedThrough: 0 } : undefined
-        if (next.action.kind === 'scroll_to') { this.scrollReplies.add(next); if (next.action.node_id === null) this.rootScrollReplies.add(next) }
+        let countedRootScrollAck = false
+        if (next.action.kind === 'scroll_to') {
+          this.scrollReplies.add(next)
+          if (next.action.node_id === null) {
+            this.rootScrollReplies.add(next)
+            if (next.resetSerial === this.resetSerial && this.kernelScrollAck !== null) {
+              this.rootScrollAckExpected = Math.max(this.rootScrollAckExpected, this.kernelScrollAck) + 1
+              countedRootScrollAck = true
+            }
+          }
+        }
         let written = () => {}
         const sent = new Promise<void>(resolve => { written = resolve })
         // preserve actual write order, including asynchronous
@@ -1503,7 +1535,7 @@ export class BrowserMirror2Renderer {
               if (echoFailed) this.refusePickedHold(next.action.node_id)
               else this.settlePickedHold(next.action.node_id)
             }
-            this.inputReplies.delete(replied); this.moveReplies.delete(replied); this.focusOutcomes.delete(replied); this.rootScrollReplies.delete(next)
+            this.inputReplies.delete(replied); this.scrollToReplies.delete(replied); this.moveReplies.delete(replied); this.focusOutcomes.delete(replied); this.rootScrollReplies.delete(next)
             const scrollDone = this.scrollReplies.delete(next)
             if (next.action.kind === 'scroll_to') {
               const target = next.action.node_id === null ? this.doc : this.dom.get(next.action.node_id)
@@ -1511,7 +1543,16 @@ export class BrowserMirror2Renderer {
             }
             if (next.action.kind === 'scroll_to' && next.action.node_id === null) {
               if (!echoFailed) this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
-              else if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
+              else {
+                if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
+                if (next.serial === this.resetScrollAckSerial) {
+                  let remaining = this.rootScrollIncluded
+                  for (const q of this.rootScrollReplies) if (q.resetSerial !== this.resetSerial) remaining = Math.max(remaining, q.serial)
+                  for (const q of this.queue) if (q.action.kind === 'scroll_to' && q.action.node_id === null && q.resetSerial !== this.resetSerial) remaining = Math.max(remaining, q.serial)
+                  this.resetScrollAckSerial = remaining
+                }
+                if (countedRootScrollAck && next.resetSerial === this.resetSerial) this.rootScrollAckExpected = Math.max(this.kernelScrollAck ?? 0, this.rootScrollAckExpected - 1)
+              }
             }
             if (scrollDone && next.epoch.document_id === this.documentId && this.scrollCooldownSuppressed) {
               if (!this.scrollPendingForDoc()) { this.clearScrollOwnership(); this.flushDeferredScrolls() }
@@ -1527,7 +1568,7 @@ export class BrowserMirror2Renderer {
             if (!move) this.pendingInputs = Math.max(0, this.pendingInputs - 1)
             written(); this.settleFocus(); this.progressed(); if (scrollDone && !this.scrollSyncPending()) this.regionSlots?.scrollSynced?.()
           })
-        ;(move ? this.moveReplies : this.inputReplies).add(replied); this.progressed()
+        ;(move ? this.moveReplies : next.action.kind === 'scroll_to' ? this.scrollToReplies : this.inputReplies).add(replied); this.progressed()
         if (boundary) this.focusOutcomes.set(replied, boundary)
         await (next.action.kind === 'drag' ? replied : sent)
       }
@@ -1609,7 +1650,7 @@ export class BrowserMirror2Renderer {
     // selectionchange is asynchronous: Notes can be clicked before the final
     // release endpoint has emitted its event. Sample it before awaiting receipts.
     this.syncSelection(this.selectionDoc ?? this.doc)
-    while (this.pendingInputs && !this.disposed) await (this.inputReplies.size ? Promise.all([...this.inputReplies]) : new Promise<void>(resolve => this.progressWaiters.push(resolve)))
+    while (this.pendingInputs && !this.disposed) await (this.inputReplies.size || this.scrollToReplies.size ? Promise.all([...this.inputReplies, ...this.scrollToReplies]) : new Promise<void>(resolve => this.progressWaiters.push(resolve)))
     if (this.disposed) throw Error('mirror closed')
     if(this.documentId!==documentId)throw Error('mirror document changed')
     if (!this.selectedText(this.selectionDoc ?? this.doc)) this.selectionFailure = false
@@ -2345,7 +2386,120 @@ export class BrowserMirror2Renderer {
       this.flushDeferredScrolls()
     }, Math.max(16, Math.ceil(minWait) + 10))
   }
-  private positionDue(): boolean { return this.outdatedRoot && this.rootScrollIncluded >= this.rootScrollExpected && this.positionAskedFor !== this.rootScrollExpected }
+  private cancelKernelScrollGlide(snap = false): void {
+    const glide = this.kernelScrollGlide
+    if (!glide) return
+    this.kernelScrollGlide = null
+    if (glide.frame) cancelAnimationFrame(glide.frame)
+    if (snap && !this.disposed && this.doc?.defaultView) {
+      const view = this.doc.defaultView
+      const prev = this.applying
+      this.applying = true
+      try {
+        scrollInstantly(view, glide.tx, glide.ty)
+        this.applied.set(this.doc, [view.scrollX, view.scrollY])
+      } finally { this.applying = prev }
+    }
+  }
+  // Stop a forwarded-wheel glide right where the viewer sees the page (no jump away from the pointer)
+  // and align the kernel's root scroll to that visible position ahead of the pointer gesture.
+  private arrestKernelScrollGlide(): void {
+    const glide = this.kernelScrollGlide
+    if (!glide) return
+    this.cancelKernelScrollGlide(false)
+    this.forwardedWheelAt = -Infinity
+    this.deferredRoot = null
+    if (this.disposed || !this.doc?.defaultView) return
+    const view = this.doc.defaultView
+    if (view.scrollX === glide.tx && view.scrollY === glide.ty) return
+    this.applied.set(this.doc, [view.scrollX, view.scrollY])
+    this.sendScrollPosition(this.doc)
+    if (this.scrollPendingForDoc()) {
+      this.kernelOwnsByTarget.set(this.doc, false)
+      this.scrollCooldownSuppressed = true
+    }
+  }
+  private stepKernelScrollGlide(now: number): void {
+    const glide = this.kernelScrollGlide
+    if (!glide) return
+    glide.frame = 0
+    if (this.disposed || !this.doc?.defaultView || this.targetScrolling(this.doc)) {
+      this.kernelScrollGlide = null
+      return
+    }
+    const view = this.doc.defaultView
+    if (Math.abs(view.scrollX - glide.x) >= 1 || Math.abs(view.scrollY - glide.y) >= 1) {
+      this.kernelScrollGlide = null
+      return
+    }
+    const dt = Math.min(48, Math.max(1, now - glide.last))
+    glide.last = now
+    const prevX = glide.x, prevY = glide.y
+    const rx = glide.tx - prevX, ry = glide.ty - prevY
+    const alpha = 1 - Math.exp(-dt / glide.tau)
+    const done = Math.hypot(rx * (1 - alpha), ry * (1 - alpha)) < 0.75
+    const stepAxis = (prev: number, rem: number, target: number): number => {
+      if (done || Math.abs(rem) <= 1) return target
+      const step = rem * alpha
+      return prev + (Math.abs(step) < 1 ? Math.sign(rem) : step)
+    }
+    const nextX = stepAxis(prevX, rx, glide.tx)
+    const nextY = stepAxis(prevY, ry, glide.ty)
+    const prev = this.applying
+    this.applying = true
+    try {
+      scrollInstantly(view, nextX, nextY)
+      glide.x = view.scrollX; glide.y = view.scrollY
+      this.applied.set(this.doc, [glide.x, glide.y])
+    } finally { this.applying = prev }
+    const stuck = glide.x === prevX && glide.y === prevY
+    if (done || stuck || (Math.abs(glide.tx - glide.x) < 0.75 && Math.abs(glide.ty - glide.y) < 0.75)) {
+      if (!stuck && (glide.x !== glide.tx || glide.y !== glide.ty)) {
+        const p2 = this.applying
+        this.applying = true
+        try {
+          scrollInstantly(view, glide.tx, glide.ty)
+          this.applied.set(this.doc, [view.scrollX, view.scrollY])
+        } finally { this.applying = p2 }
+      }
+      this.kernelScrollGlide = null
+      return
+    }
+    glide.frame = requestAnimationFrame(() => this.stepKernelScrollGlide(performance.now()))
+  }
+  private startOrUpdateKernelScrollGlide(view: Window, tx: number, ty: number): boolean {
+    if (typeof requestAnimationFrame !== 'function') return false
+    const now = performance.now()
+    if (now - this.forwardedWheelAt > 300) return false
+    const curX = view.scrollX, curY = view.scrollY
+    const dx = tx - curX, dy = ty - curY
+    if (!dx && !dy) return false
+    if (Math.abs(dx) > 400 || Math.abs(dy) > 400) return false
+    if ((dx !== 0 && Math.sign(dx) !== this.forwardedWheelDir[0]) || (dy !== 0 && Math.sign(dy) !== this.forwardedWheelDir[1])) return false
+    const interval = Math.min(90, Math.max(32, now - this.lastKernelWheelScrollAt))
+    this.lastKernelWheelScrollAt = now
+    const tau = Math.min(55, Math.max(24, interval * 0.55))
+    const existing = this.kernelScrollGlide
+    if (existing) {
+      if (existing.frame) { cancelAnimationFrame(existing.frame); existing.frame = 0 }
+      existing.x = curX; existing.y = curY; existing.tx = tx; existing.ty = ty; existing.tau = tau
+      existing.last = now - 16
+    } else {
+      this.kernelScrollGlide = { x: curX, y: curY, tx, ty, tau, last: now - 16, frame: 0 }
+    }
+    this.stepKernelScrollGlide(now)
+    return true
+  }
+  private positionDue(): boolean {
+    if (!this.outdatedRoot) return false
+    if (this.kernelScrollAck !== null && !this.resetScrollAckUncertain) {
+      return this.rootScrollReplies.size === 0
+        && !this.queue.some(q => q.resetSerial === this.resetSerial && q.action.kind === 'scroll_to' && q.action.node_id === null)
+        && this.positionAskedFor !== this.rootScrollAckExpected
+    }
+    const expected = Math.max(this.rootScrollExpected, this.resetScrollAckSerial)
+    return this.rootScrollIncluded >= expected && this.positionAskedFor !== expected
+  }
   private flushDeferredScrolls(): void {
     if (this.disposed || this.applying || this.navigation.holding || !this.doc) return
     const view = this.frame.contentWindow
@@ -2356,11 +2510,15 @@ export class BrowserMirror2Renderer {
       if (this.deferredRoot && !this.targetScrolling(this.doc)) {
         const [x, y] = this.deferredRoot
         this.deferredRoot = null
+        this.cancelKernelScrollGlide(false)
         view.scrollTo({ left: x, top: y, behavior: 'instant' as ScrollBehavior })
         this.applied.set(this.doc, [view.scrollX, view.scrollY])
         this.scrollSentByTarget.delete(this.doc)
       }
-      if (this.positionDue() && !this.targetScrolling(this.doc)) { this.positionAskedFor = this.rootScrollExpected; this.onPositionDue?.() }
+      if (this.positionDue() && !this.targetScrolling(this.doc)) {
+        this.positionAskedFor = this.kernelScrollAck !== null && !this.resetScrollAckUncertain ? this.rootScrollAckExpected : Math.max(this.rootScrollExpected, this.resetScrollAckSerial)
+        this.onPositionDue?.()
+      }
     } finally { this.applying = false }
     this.scheduleDeferredScrollFlush()
   }
@@ -2473,6 +2631,7 @@ export class BrowserMirror2Renderer {
       setTimeout(() => { dragged = false; if (!mousePress) flushPointerFocus() }, 0)
     }
     on('pointerdown', event => {
+      this.arrestKernelScrollGlide()
       this.clearSelectAllContextMenuSuppression()
       this.pendingSelectAll = null
       const e = event as PointerEvent, pid = e.pointerId ?? 0
@@ -2593,6 +2752,7 @@ export class BrowserMirror2Renderer {
     })
     // B4 / Row 662: forward right-click to the page first; open the Room Browser context menu only if the page did not handle it.
     on('contextmenu', event => {
+      this.arrestKernelScrollGlide()
       event.preventDefault()
       const mouse = event as MouseEvent
       if (this.suppressSelectAllContextMenu && mouse.button !== 2 && (event as PointerEvent).pointerType !== 'touch') {
@@ -2731,6 +2891,7 @@ export class BrowserMirror2Renderer {
     on('input', this.pickedInput)
     on('change', this.committed)
     on('mousedown', event => {
+      this.arrestKernelScrollGlide()
       this.clearSelectAllContextMenuSuppression()
       const button = (event as MouseEvent).button
       if (button === 1) { event.preventDefault(); return }
@@ -2744,6 +2905,7 @@ export class BrowserMirror2Renderer {
     })
     // Row 661: middle-click opens links in a new background tab (suppresses viewer autoscroll and forwards button: 'middle').
     on('auxclick', event => {
+      this.arrestKernelScrollGlide()
       event.preventDefault()
       const mouse = event as MouseEvent
       if (mouse.button !== 1) return
@@ -2771,6 +2933,8 @@ export class BrowserMirror2Renderer {
         if (this.wheelRestTarget !== targetHit.id) { this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = targetHit.id }
         const delta = this.wheelRest.take(wheelX, wheelY, wheel.deltaMode, viewport)
         if (!delta) return
+        this.forwardedWheelAt = performance.now()
+        this.forwardedWheelDir = [Math.sign(delta.delta_x), Math.sign(delta.delta_y)]
         this.settleLocalScroll()
         this.enqueue({ kind: 'scroll', node_id: targetHit.id, ...offset(targetHit.el, wheel), ...delta })
       }
@@ -2788,6 +2952,7 @@ export class BrowserMirror2Renderer {
         return
       }
       if (!forward) {
+        if (doc === this.doc && this.kernelScrollGlide) this.cancelKernelScrollGlide(true)
         const hitTarget = target(event)
         const rootDoc = this.doc, rootView = rootDoc?.defaultView
         const x = view.scrollX, y = view.scrollY
@@ -2831,6 +2996,7 @@ export class BrowserMirror2Renderer {
     let shiftPressed = false, repeated: ReturnType<typeof keyAction> = null
     on('keyup', event => { if ((event as KeyboardEvent).key === 'Shift') shiftPressed = false })
     on('keydown', event => {
+      this.cancelKernelScrollGlide(true)
       const { key, shiftKey, ctrlKey, metaKey, altKey, isComposing, keyCode } = event as KeyboardEvent
       if (key === 'Shift') shiftPressed = true
       if (event.isTrusted && isPhoneKeyboardActive() && !ctrlKey && !metaKey && !altKey && (key.length === 1 || key === 'Backspace' || key === 'Escape')) {
@@ -3128,7 +3294,7 @@ export class BrowserMirror2Renderer {
     this.applied.delete(target)
     // The viewer's own scroll is the last writer of this scroller.
     this.deferred.delete(target); if (target.nodeType === 9) this.deferred.delete((target as Document).documentElement)
-    if (target === this.doc) { this.deferredRoot = null; this.clearAtRestAnchor() }
+    if (target === this.doc) { this.cancelKernelScrollGlide(false); this.deferredRoot = null; this.clearAtRestAnchor() }
     const at = performance.now()
     this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
@@ -4068,7 +4234,7 @@ export class BrowserMirror2Renderer {
     }
     const mode = packet.document_mode ?? 'no-quirks'
     if (packet.reset && (this.documentId && packet.document_id !== this.documentId || mode !== this.navigation.mode)) {
-      this.wheel.cancel(); this.scrollTargets.clear()
+      this.cancelKernelScrollGlide(false); this.wheel.cancel(); this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
       if (packet.document_id !== this.documentId) {
         this.cancelPendingMove()
@@ -4107,7 +4273,7 @@ export class BrowserMirror2Renderer {
     let packetBodyScroll: [number, number] = [0, 0]
     if (packet.reset && packet.document_id !== this.documentId) {
       // Viewer scroll and hover intent belong to the document they came from, including their reply settle window.
-      this.wheel.cancel(); this.scrollTargets.clear()
+      this.cancelKernelScrollGlide(false); this.wheel.cancel(); this.scrollTargets.clear()
       if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
       this.cancelPendingMove()
       if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
@@ -4146,8 +4312,50 @@ export class BrowserMirror2Renderer {
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
       const releasingKept = !packet.reset && (packet.snapshot_complete === true && this.kept.size > 0 || (packet.ops ?? []).some(op => op.op === 'children' && !op.partial && this.kept.has(op.id)))
       const canAnchorAtRest = this.currentSettled && (packet.snapshot_complete !== false && hasDomLayoutOps || releasingKept)
-      if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
-      const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
+      if (packet.reset) {
+        this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
+        this.positionAskedFor = 0
+        let preResetRootSerial = 0
+        if (packet.document_id === this.documentId) {
+          if (this.resetScrollAckUncertain && includedScroll !== undefined && includedScroll < this.resetScrollAckSerial) {
+            preResetRootSerial = this.resetScrollAckSerial
+          }
+          for (const q of this.rootScrollReplies) preResetRootSerial = Math.max(preResetRootSerial, q.serial)
+          for (const q of this.queue) {
+            if (q.action.kind === 'scroll_to' && q.action.node_id === null && q.resetSerial !== this.resetSerial) {
+              preResetRootSerial = Math.max(preResetRootSerial, q.serial)
+            }
+          }
+        }
+        this.resetScrollAckSerial = preResetRootSerial
+        this.resetScrollAckUncertain = preResetRootSerial > 0
+        if (typeof packet.scroll_ack === 'number') {
+          this.kernelScrollAck = packet.scroll_ack
+          this.rootScrollAckExpected = packet.scroll_ack
+        } else {
+          this.kernelScrollAck = null
+          this.rootScrollAckExpected = 0
+        }
+      } else if (typeof packet.scroll_ack === 'number') {
+        this.kernelScrollAck = this.kernelScrollAck === null ? packet.scroll_ack : Math.max(this.kernelScrollAck, packet.scroll_ack)
+        const hasAnyQueuedRootScrollTo = this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null)
+        const requiredIncluded = Math.max(this.rootScrollExpected, this.resetScrollAckSerial)
+        if (
+          this.resetScrollAckUncertain
+          && this.rootScrollReplies.size === 0
+          && !hasAnyQueuedRootScrollTo
+          && (includedScroll === undefined || includedScroll >= requiredIncluded)
+        ) {
+          this.resetScrollAckUncertain = false
+          this.resetScrollAckSerial = 0
+          this.rootScrollAckExpected = this.kernelScrollAck
+        }
+      }
+      const hasQueuedRootScrollTo = this.queue.some(q => q.resetSerial === this.resetSerial && q.action.kind === 'scroll_to' && q.action.node_id === null)
+      const useScrollAck = this.kernelScrollAck !== null && !this.resetScrollAckUncertain
+      const outdatedScroll = useScrollAck
+        ? (hasQueuedRootScrollTo || this.kernelScrollAck! < this.rootScrollAckExpected)
+        : (includedScroll !== undefined && includedScroll < this.rootScrollExpected)
       const mayAnchor = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest)
       const keep = SCROLL_ANCHORING && (mayAnchor || !this.navigation.holding && this.targetScrolling(this.doc))
       // Reading the position lays the page out: a rebuilt page has its stylesheets only with the ops below, and would start its
@@ -4192,7 +4400,7 @@ export class BrowserMirror2Renderer {
       // Release kept boxes and attach fonts before settling gutters and scroll positions so scroll clamping sees the final layout
       // height and initial resets avoid laying out twice.
       if (packet.snapshot_complete === true) this.releaseKept()
-      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.scrollSentByTarget = new WeakMap() }
+      if (packet.reset) { this.cancelKernelScrollGlide(false); this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.scrollSentByTarget = new WeakMap() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
         const target: Node = doc ?? element
@@ -4235,15 +4443,23 @@ export class BrowserMirror2Renderer {
           if (force || rootScroll || kernelRootChanged) this.clearAtRestAnchor()
           const holdBase = this.atRestAnchor?.base
           const holdActive = !!holdBase && !kernelRootChanged && holdBase[0] === packet.scroll[0] && holdBase[1] === packet.scroll[1]
+          const sameGlideTarget = !force && !rootScroll && !held && !!this.kernelScrollGlide && this.kernelScrollGlide.tx === position[0] && this.kernelScrollGlide.ty === position[1]
           if (freshAtOrigin) {
+            this.cancelKernelScrollGlide(false)
             this.applied.set(this.doc, [0, 0]); this.scrollSentByTarget.delete(this.doc)
           } else if (!force && !rootScroll && !kernelRootChanged && applyScrollAnchor(false)) {
+            this.cancelKernelScrollGlide(false)
             this.holdAtRestAnchor([packet.scroll[0]!, packet.scroll[1]!])
-          } else if (holdActive) {
-            // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
-            // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
+          } else if (holdActive || sameGlideTarget) {
+            // Keep the bounded speculative at-rest anchor or active kernel wheel ease across interleaved non-shifting packets
+            // until Blink's deferred scroll reconciliation or the next wheel step arrives.
           } else if (force || rootScroll || held || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
-            scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY]); this.scrollSentByTarget.delete(this.doc)
+            if (!force && !rootScroll && !held && this.startOrUpdateKernelScrollGlide(view, position[0]!, position[1]!)) {
+              this.scrollSentByTarget.delete(this.doc)
+            } else {
+              this.cancelKernelScrollGlide(false)
+              scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY]); this.scrollSentByTarget.delete(this.doc)
+            }
           }
         } else {
           this.clearAtRestAnchor()
@@ -4693,7 +4909,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.pointerReported = false; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.pointerReported = false; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.cancelKernelScrollGlide(false); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)
@@ -4797,7 +5013,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     if (!base) throw Error('mirror lost base')
     const header = (name: 'scroll' | 'focused' | 'focus_visible' | 'page_wheel' | 'media_playing' | 'selection' | 'fragment' | 'snapshot_complete' | 'snapshot_viewport_complete' | 'font_failures') => Object.hasOwn(body, name) ? body[name] : base![name] ?? (name === 'snapshot_complete' || name === 'focus_visible' || name === 'page_wheel' || name === 'media_playing' ? false : name === 'font_failures' ? [] : null)
     return decodeMirror2Packet({ ...body, ...media, subscription_id, tab_id: binding.tab_id, generation: binding.generation, document_id: base.document_id, base_sequence: wire.sequence - 1, reset: false,
-      css_width: layoutDelta && Object.hasOwn(body, 'css_width') ? body.css_width : base.css_width, css_height: layoutDelta && Object.hasOwn(body, 'css_height') ? body.css_height : base.css_height, device_scale_factor: base.device_scale_factor, scroll: header('scroll'), focused: header('focused'), focus_visible: header('focus_visible'), page_wheel: header('page_wheel'), media_playing: header('media_playing'), selection: header('selection'), fragment: header('fragment'), snapshot_complete: header('snapshot_complete'), ...(base.snapshot_viewport_complete !== undefined || Object.hasOwn(body, 'snapshot_viewport_complete') ? { snapshot_viewport_complete: header('snapshot_viewport_complete') } : {}), font_failures: header('font_failures') } as Mirror2Packet)
+      css_width: layoutDelta && Object.hasOwn(body, 'css_width') ? body.css_width : base.css_width, css_height: layoutDelta && Object.hasOwn(body, 'css_height') ? body.css_height : base.css_height, device_scale_factor: base.device_scale_factor, scroll: header('scroll'), ...(base.scroll_ack !== undefined || Object.hasOwn(body, 'scroll_ack') ? { scroll_ack: Object.hasOwn(body, 'scroll_ack') ? body.scroll_ack : base.scroll_ack } : {}), focused: header('focused'), focus_visible: header('focus_visible'), page_wheel: header('page_wheel'), media_playing: header('media_playing'), selection: header('selection'), fragment: header('fragment'), snapshot_complete: header('snapshot_complete'), ...(base.snapshot_viewport_complete !== undefined || Object.hasOwn(body, 'snapshot_viewport_complete') ? { snapshot_viewport_complete: header('snapshot_viewport_complete') } : {}), font_failures: header('font_failures') } as Mirror2Packet)
   }
   // Prepare the sandbox iframe in parallel with mirror_subscribe so first paint does not wait serially for both.
   // undo/redo keep the mirror's frame, focus and epoch admission.
