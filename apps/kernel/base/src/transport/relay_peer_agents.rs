@@ -226,6 +226,7 @@ mod shapes {
                 effort: Some("low".into()),
                 alias: Some("reviewer".into()),
                 prompt: Some("review parser.rs".into()),
+                notify: None,
                 execution_mode: Some(AgentExecutionMode::Plan),
                 permission_level: Some(AgentPermissionLevel::Required),
                 caller_authority: authority,
