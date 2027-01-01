@@ -102,6 +102,8 @@ struct ScriptedSourceMonitor {
     present_sources: Mutex<std::collections::HashSet<String>>,
     opened_targets: Mutex<Vec<String>>,
     recorders: Mutex<VecDeque<Box<dyn AsyncRead + Send + Unpin>>>,
+    default_source_calls: AtomicUsize,
+    source_status_calls: AtomicUsize,
 }
 
 impl ScriptedSourceMonitor {
@@ -111,6 +113,8 @@ impl ScriptedSourceMonitor {
             present_sources: Mutex::new(present.iter().map(|s| (*s).to_owned()).collect()),
             opened_targets: Mutex::new(Vec::new()),
             recorders: Mutex::new(VecDeque::new()),
+            default_source_calls: AtomicUsize::new(0),
+            source_status_calls: AtomicUsize::new(0),
         }
     }
 
@@ -126,17 +130,34 @@ impl ScriptedSourceMonitor {
         *self.default_source.lock().unwrap() = default.map(str::to_owned);
         *self.present_sources.lock().unwrap() = present.iter().map(|s| (*s).to_owned()).collect();
     }
+
+    fn default_source_calls(&self) -> usize {
+        self.default_source_calls.load(Ordering::SeqCst)
+    }
+
+    fn source_status_calls(&self) -> usize {
+        self.source_status_calls.load(Ordering::SeqCst)
+    }
 }
 
 impl WakeSourceMonitor for ScriptedSourceMonitor {
     fn default_source(&self) -> BoxFuture<'_, Option<String>> {
+        self.default_source_calls.fetch_add(1, Ordering::SeqCst);
         let value = self.default_source.lock().unwrap().clone();
         Box::pin(async move { value })
     }
 
-    fn source_present<'a>(&'a self, node_name: &'a str) -> BoxFuture<'a, bool> {
+    fn source_status<'a>(&'a self, node_name: &'a str) -> BoxFuture<'a, WakeSourceStatus> {
+        self.source_status_calls.fetch_add(1, Ordering::SeqCst);
         let present = self.present_sources.lock().unwrap().contains(node_name);
-        Box::pin(async move { present })
+        let is_default =
+            present && self.default_source.lock().unwrap().as_deref() == Some(node_name);
+        Box::pin(async move {
+            WakeSourceStatus {
+                present,
+                is_default,
+            }
+        })
     }
 
     fn open_pinned_recorder(
@@ -2212,7 +2233,18 @@ async fn default_microphone_unchanged_after_source_checks_still_hands_off_withou
     .expect("KWS worker must receive prelude audio");
 
     // Several periodic source checks pass while builtin-mic remains the default.
+    // Each periodic check must query `source_status` once without extra `default_source` calls.
     tokio::time::sleep(check_interval * 4).await;
+    assert_eq!(
+        monitor.default_source_calls(),
+        1,
+        "periodic source checks must not issue extra default_source dumps"
+    );
+    assert!(
+        monitor.source_status_calls() >= 3,
+        "expected multiple periodic single-dump source_status checks, got {}",
+        monitor.source_status_calls()
+    );
 
     handoff_tx.send(()).unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(3), wake_task)

@@ -25,8 +25,8 @@ use crate::voice::press_to_talk::{record_pinned, ListenEndReason};
 use crate::voice::wake_word::{
     failed_listen_spoken_for_language, refused_voice_spoken_for_language,
     wait_for_wake_with_handoff, BoxFuture, KwsModelPaths, PreRollAudio, PrefixedVoiceCheck,
-    ProcessKwsWorkerFactory, WakeOutcome, WakePauseReason, WakeSourceMonitor, WakeTimings,
-    KWS_ZH_EN_3M_TOTAL_BYTES,
+    ProcessKwsWorkerFactory, WakeOutcome, WakePauseReason, WakeSourceMonitor, WakeSourceStatus,
+    WakeTimings, KWS_ZH_EN_3M_TOTAL_BYTES,
 };
 
 /// Re-check interval while paused waiting for voice print / Assistant / wake-word model.
@@ -42,10 +42,21 @@ impl WakeSourceMonitor for DeviceWakeSourceMonitor {
         Box::pin(async move { device.default_input_source_name().await })
     }
 
-    fn source_present<'a>(&'a self, node_name: &'a str) -> BoxFuture<'a, bool> {
+    fn source_status<'a>(&'a self, node_name: &'a str) -> BoxFuture<'a, WakeSourceStatus> {
         let device = Arc::clone(&self.device);
         let node_name = node_name.to_owned();
-        Box::pin(async move { device.input_source_present(&node_name).await == Some(true) })
+        Box::pin(async move {
+            match device.input_source_status(&node_name).await {
+                Some(status) => WakeSourceStatus {
+                    present: status.present,
+                    is_default: status.is_default,
+                },
+                None => WakeSourceStatus {
+                    present: false,
+                    is_default: false,
+                },
+            }
+        })
     }
 
     fn open_pinned_recorder(

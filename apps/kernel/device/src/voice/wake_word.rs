@@ -552,12 +552,20 @@ impl KwsModelPaths {
     }
 }
 
+/// Presence and default status of a pinned PipeWire `Audio/Source` from a single query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeSourceStatus {
+    pub present: bool,
+    pub is_default: bool,
+}
+
 /// PipeWire microphone discovery and strictly-pinned capture boundary.
 pub trait WakeSourceMonitor: Send + Sync {
     /// Current default PipeWire `Audio/Source` `node.name` used ONLY when pinning initially.
     fn default_source(&self) -> BoxFuture<'_, Option<String>>;
-    /// Whether `node_name` is currently present as an `Audio/Source`.
-    fn source_present<'a>(&'a self, node_name: &'a str) -> BoxFuture<'a, bool>;
+    /// Whether `node_name` is currently present as an `Audio/Source` and whether it is the default,
+    /// answered from one PipeWire snapshot.
+    fn source_status<'a>(&'a self, node_name: &'a str) -> BoxFuture<'a, WakeSourceStatus>;
     /// Opens a raw 16 kHz mono s16le capture stream pinned strictly to `target_node_name`.
     fn open_pinned_recorder(
         &self,
@@ -1436,11 +1444,6 @@ pub async fn wait_for_wake(
     .await
 }
 
-/// Like `wait_for_wake`, but when `handoff` resolves while the pinned recorder is already open,
-/// closes only the KWS worker and returns `WakeOutcome::HandedOff` with the live recorder and up
-/// to `PRESS_HANDOFF_PRE_ROLL_BYTES` of trailing PCM so locked double-press captures byte 0 with
-/// zero PipeWire teardown/re-open gap.
-#[allow(clippy::too_many_arguments)]
 fn finish_press_handoff(
     recorder: Box<dyn AsyncRead + Send + Unpin>,
     pre_roll: Vec<u8>,
@@ -1454,6 +1457,11 @@ fn finish_press_handoff(
     }
 }
 
+/// Like `wait_for_wake`, but when `handoff` resolves while the pinned recorder is already open,
+/// closes only the KWS worker and returns `WakeOutcome::HandedOff` with the live recorder and up
+/// to `PRESS_HANDOFF_PRE_ROLL_BYTES` of trailing PCM so locked double-press captures byte 0 with
+/// zero PipeWire teardown/re-open gap.
+#[allow(clippy::too_many_arguments)]
 pub async fn wait_for_wake_with_handoff(
     pinned_source: &mut Option<String>,
     monitor: &dyn WakeSourceMonitor,
@@ -1467,17 +1475,8 @@ pub async fn wait_for_wake_with_handoff(
     tokio::pin!(handoff);
     let mut consecutive_worker_failures: u32 = 0;
     loop {
-        let (target, mut target_is_default) = match pinned_source.as_deref() {
-            Some(existing) => {
-                let target = existing.to_owned();
-                let current_default = tokio::select! {
-                    biased;
-                    () = &mut handoff => return WakeOutcome::Stopped,
-                    source = monitor.default_source() => source,
-                };
-                let is_default = current_default.as_deref() == Some(target.as_str());
-                (target, is_default)
-            }
+        let target = match pinned_source.as_deref() {
+            Some(existing) => existing.to_owned(),
             None => {
                 let source = tokio::select! {
                     biased;
@@ -1487,7 +1486,7 @@ pub async fn wait_for_wake_with_handoff(
                 match source {
                     Some(source) => {
                         *pinned_source = Some(source.clone());
-                        (source, true)
+                        source
                     }
                     None => {
                         on_status(Some(WakePauseReason::NoMicrophone.message().to_owned()));
@@ -1502,12 +1501,12 @@ pub async fn wait_for_wake_with_handoff(
             }
         };
 
-        let present = tokio::select! {
+        let status = tokio::select! {
             biased;
             () = &mut handoff => return WakeOutcome::Stopped,
-            present = monitor.source_present(&target) => present,
+            status = monitor.source_status(&target) => status,
         };
-        if !present {
+        if !status.present {
             on_status(Some(
                 WakePauseReason::PinnedMicrophoneLost.message().to_owned(),
             ));
@@ -1518,6 +1517,7 @@ pub async fn wait_for_wake_with_handoff(
             }
             continue;
         }
+        let mut target_is_default = status.is_default;
 
         let mut recorder = match monitor.open_pinned_recorder(&target) {
             Ok(recorder) => recorder,
@@ -1654,7 +1654,7 @@ pub async fn wait_for_wake_with_handoff(
                     );
                 }
                 Step::CheckSource => {
-                    let still_present = tokio::select! {
+                    let status = tokio::select! {
                         biased;
                         () = &mut handoff => {
                             worker.close_stdin();
@@ -1665,26 +1665,13 @@ pub async fn wait_for_wake_with_handoff(
                                 target_is_default,
                             );
                         }
-                        present = monitor.source_present(&target) => present,
+                        status = monitor.source_status(&target) => status,
                     };
-                    if !still_present {
+                    if !status.present {
                         pinned_lost = true;
                         break;
                     }
-                    let current_default = tokio::select! {
-                        biased;
-                        () = &mut handoff => {
-                            worker.close_stdin();
-                            drop(worker);
-                            return finish_press_handoff(
-                                recorder,
-                                trailing_press_pre_roll(&press_tail, recorder_bytes_read),
-                                target_is_default,
-                            );
-                        }
-                        source = monitor.default_source() => source,
-                    };
-                    target_is_default = current_default.as_deref() == Some(target.as_str());
+                    target_is_default = status.is_default;
                     None
                 }
                 Step::AudioStalled => {
@@ -1818,28 +1805,19 @@ pub async fn wait_for_wake_with_handoff(
                             }
                             outcome = &mut verify => break Some(outcome),
                             _ = source_check.tick() => {
-                                let still_present = tokio::select! {
+                                let status = tokio::select! {
                                     biased;
                                     () = &mut handoff => {
                                         handed_off_during_verify = true;
                                         break None;
                                     }
-                                    present = monitor.source_present(&target) => present,
+                                    status = monitor.source_status(&target) => status,
                                 };
-                                if !still_present {
+                                if !status.present {
                                     mic_lost_during_verify = true;
                                     break None;
                                 }
-                                let current_default = tokio::select! {
-                                    biased;
-                                    () = &mut handoff => {
-                                        handed_off_during_verify = true;
-                                        break None;
-                                    }
-                                    source = monitor.default_source() => source,
-                                };
-                                target_is_default =
-                                    current_default.as_deref() == Some(target.as_str());
+                                target_is_default = status.is_default;
                             }
                         }
                     }

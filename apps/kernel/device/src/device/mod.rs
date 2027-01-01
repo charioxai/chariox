@@ -970,9 +970,9 @@ impl DeviceServices {
         sound.default_input_source_name().await.ok().flatten()
     }
 
-    /// Whether a specific PipeWire `Audio/Source` `node.name` is currently present.
-    /// `None` when PipeWire could not be queried.
-    pub async fn input_source_present(&self, node_name: &str) -> Option<bool> {
+    /// Presence and default status of a specific PipeWire `Audio/Source` `node.name`
+    /// from one `pw-dump`. `None` when PipeWire could not be queried.
+    pub async fn input_source_status(&self, node_name: &str) -> Option<sound::InputSourceStatus> {
         let sound = sound::Sound::find(
             self.environment.runtime_dir.as_deref(),
             self.environment.tool_path.as_deref(),
@@ -980,7 +980,7 @@ impl DeviceServices {
             None,
         )
         .ok()?;
-        sound.input_source_present(node_name).await.ok()
+        sound.input_source_status(node_name).await.ok()
     }
 
     /// The machine warned that its battery is low, or that this is over.
