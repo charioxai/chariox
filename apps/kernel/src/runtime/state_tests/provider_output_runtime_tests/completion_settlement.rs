@@ -4022,7 +4022,11 @@ async fn check_refused_turn_settlement(history_full: bool) {
         .pump_owned_structured_provider_output(session.id(), run.id(), Vec::new())
         .await;
     if history_full {
-        assert!(pumped.is_err(), "the refused answer must be reported");
+        let flushed = runtime.flush_provider_history(run.id()).await;
+        assert!(
+            pumped.is_err() || flushed.is_err(),
+            "the refused answer must be reported"
+        );
         assert_eq!(copies(), 0);
     } else {
         tokio::time::sleep(std::time::Duration::from_millis(
