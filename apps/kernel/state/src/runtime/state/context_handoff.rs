@@ -12,7 +12,10 @@ pub mod builder;
 pub mod facts;
 pub mod protection;
 pub mod remote;
-use builder::{load_agent_conversation, load_agent_conversation_after_sequence, AgentConversation};
+use builder::{
+    load_agent_conversation, load_agent_conversation_after_clear,
+    load_agent_conversation_after_sequence, AgentConversation,
+};
 
 const HIDDEN_HANDOFF_SUFFIX: &str = "The active user request is supplied separately.";
 /// The packet's share of the target model's window, and the bytes it allows
@@ -450,32 +453,66 @@ impl super::KernelRuntimeOwnedState {
         }
     }
 
+    fn agent_clear_boundary(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::history::AgentClearBoundary> {
+        self.operational_history_store
+            .load_agent_clear_boundary(session_id, agent_id)
+            .inspect_err(|error| {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_context_handoff",
+                    "failed to load the agent's clear boundary",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            })
+            .ok()
+            .flatten()
+    }
+
     fn agent_conversation(
         &self,
         session_id: &str,
         agent_id: &str,
         dispatching_prompt_id: Option<&str>,
     ) -> Option<AgentConversation> {
-        load_agent_conversation(
-            &self.operational_history_store,
-            session_id,
-            agent_id,
-            dispatching_prompt_id,
-            &self.room_secret_observations,
-        )
-        .map(|conversation| (!conversation.is_empty()).then_some(conversation))
-        .unwrap_or_else(|error| {
-            crate::logging::warn_with_fields(
-                "daemon.provider_context_handoff",
-                "failed to build the agent conversation handoff",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "agent_id": agent_id,
-                    "error": error.to_string(),
-                }),
-            );
-            None
-        })
+        let loaded = match self.agent_clear_boundary(session_id, agent_id) {
+            Some(clear) => load_agent_conversation_after_clear(
+                &self.operational_history_store,
+                session_id,
+                agent_id,
+                clear.sequence,
+                clear.prompt_id.as_deref(),
+                dispatching_prompt_id,
+                &self.room_secret_observations,
+            ),
+            None => load_agent_conversation(
+                &self.operational_history_store,
+                session_id,
+                agent_id,
+                dispatching_prompt_id,
+                &self.room_secret_observations,
+            ),
+        };
+        loaded
+            .map(|conversation| (!conversation.is_empty()).then_some(conversation))
+            .unwrap_or_else(|error| {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_context_handoff",
+                    "failed to build the agent conversation handoff",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                None
+            })
     }
 
     fn agent_conversation_after_sequence(
@@ -485,28 +522,40 @@ impl super::KernelRuntimeOwnedState {
         after_sequence: u64,
         dispatching_prompt_id: Option<&str>,
     ) -> Option<AgentConversation> {
-        load_agent_conversation_after_sequence(
-            &self.operational_history_store,
-            session_id,
-            agent_id,
-            after_sequence,
-            dispatching_prompt_id,
-            &self.room_secret_observations,
-        )
-        .map(|conversation| (!conversation.is_empty()).then_some(conversation))
-        .unwrap_or_else(|error| {
-            crate::logging::warn_with_fields(
-                "daemon.provider_context_handoff",
-                "failed to build the missed-turn catch-up for a resumed provider session",
-                serde_json::json!({
-                    "session_id": session_id,
-                    "agent_id": agent_id,
-                    "after_sequence": after_sequence,
-                    "error": error.to_string(),
-                }),
-            );
-            None
-        })
+        let loaded = match self.agent_clear_boundary(session_id, agent_id) {
+            Some(clear) if clear.sequence >= after_sequence => load_agent_conversation_after_clear(
+                &self.operational_history_store,
+                session_id,
+                agent_id,
+                clear.sequence,
+                clear.prompt_id.as_deref(),
+                dispatching_prompt_id,
+                &self.room_secret_observations,
+            ),
+            _ => load_agent_conversation_after_sequence(
+                &self.operational_history_store,
+                session_id,
+                agent_id,
+                after_sequence,
+                dispatching_prompt_id,
+                &self.room_secret_observations,
+            ),
+        };
+        loaded
+            .map(|conversation| (!conversation.is_empty()).then_some(conversation))
+            .unwrap_or_else(|error| {
+                crate::logging::warn_with_fields(
+                    "daemon.provider_context_handoff",
+                    "failed to build the missed-turn catch-up for a resumed provider session",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": agent_id,
+                        "after_sequence": after_sequence,
+                        "error": error.to_string(),
+                    }),
+                );
+                None
+            })
     }
 
     /// Whether the native session the agent resumes is the one that gave its latest answer. A
@@ -623,17 +672,27 @@ impl super::KernelRuntimeOwnedState {
             .pending_agent_context_handoffs
             .peek_matching(session_id, agent_id, target_run)
         {
-            // A compacted session still needs its records if another model
-            // was selected before this turn. Budget the packet for this run.
-            if handoff.target_model.is_none() {
-                handoff.target_model = Some(target_run.model().to_string());
+            let cleared_after_handoff = self
+                .agent_clear_boundary(session_id, agent_id)
+                .is_some_and(|clear| {
+                    clear.sequence >= handoff.conversation.history_through_sequence()
+                });
+            if cleared_after_handoff {
+                self.pending_agent_context_handoffs
+                    .clear(session_id, agent_id);
+            } else {
+                // A compacted session still needs its records if another model
+                // was selected before this turn. Budget the packet for this run.
+                if handoff.target_model.is_none() {
+                    handoff.target_model = Some(target_run.model().to_string());
+                }
+                // A substitute is prepared after the failed turn was recorded and
+                // receives that turn's prompt as its request.
+                handoff.target_1m_context_disabled =
+                    crate::provider::claude_1m_context_disabled(target_run);
+                handoff.conversation = handoff.conversation.before_prompt(prompt_id);
+                return Ok(Some(handoff));
             }
-            // A substitute is prepared after the failed turn was recorded and
-            // receives that turn's prompt as its request.
-            handoff.target_1m_context_disabled =
-                crate::provider::claude_1m_context_disabled(target_run);
-            handoff.conversation = handoff.conversation.before_prompt(prompt_id);
-            return Ok(Some(handoff));
         }
         if target_run.workflow_fresh_context_node_run_id().is_some()
             || target_run.turn_substitute().is_some()
@@ -888,6 +947,15 @@ impl super::KernelRuntimeOwnedState {
         else {
             return Ok(None);
         };
+        if self
+            .operational_history_store
+            .load_agent_clear_boundary(session_id, agent_id)?
+            .is_some_and(|clear| stored.covered_through_sequence <= clear.sequence)
+        {
+            self.operational_history_store
+                .delete_agent_handoff_brief(session_id, agent_id)?;
+            return Ok(None);
+        }
         match self
             .room_secret_observations
             .scrub_cached_result(session_id, stored.brief)
@@ -1726,6 +1794,121 @@ mod tests {
             .dispatch(&reset, 3)
             .expect("run identity alone cannot prove native continuity")
             .contains("preserve native sessions"));
+    }
+
+    #[tokio::test]
+    async fn row_3349_explicit_clear_starts_clean_and_keeps_full_history_readable() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "invented workshop gate code 4791");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "noted 4791");
+        fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .save_agent_handoff_brief(
+                &fixture.session_id,
+                &fixture.agent_id,
+                &crate::history::AgentHandoffBrief {
+                    brief: "Prior brief mentioning gate code 4791.".into(),
+                    covered_through_sequence: 2,
+                },
+            )
+            .unwrap();
+        fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .record_agent_compaction_boundary(
+                &fixture.session_id,
+                &fixture.agent_id,
+                "claude",
+                "sonnet",
+                "default",
+                Some("session-old"),
+            )
+            .unwrap();
+
+        // Explicit user /clear rotates the native session without deleting history.
+        fixture.user(3, "/clear");
+        fixture.answer_of(
+            4,
+            "prompt-3",
+            "<local-command-stdout>Cleared</local-command-stdout>",
+        );
+        let cleared = fixture.run("run-native", "claude", Some("session-cleared"));
+        assert!(
+            fixture.dispatch(&cleared, 5).is_none(),
+            "next turn after explicit /clear must start clean without replaying old history"
+        );
+        // Even switching to another provider before any post-clear turn must stay clean.
+        let switched = fixture.run("run-codex", "codex", Some("thread-fresh"));
+        assert!(
+            fixture.dispatch(&switched, 5).is_none(),
+            "provider switch immediately after /clear must not replay pre-clear history"
+        );
+        // Nothing in stored history was deleted; history remains readable to its beginning.
+        let stored = fixture
+            .runtime
+            .owned
+            .operational_history_store
+            .load_session_events(&fixture.session_id, Some(&fixture.agent_id))
+            .unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|e| e.content.as_deref() == Some("invented workshop gate code 4791")),
+            "pre-clear history must remain readable from the beginning"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_provider_switch_after_clear_replays_only_post_clear_turns() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "pre-clear secret 4791");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "old reply");
+        fixture.user(3, "  /clear  ");
+        fixture.answer_of(4, "prompt-3", "cleared");
+        fixture.user(5, "post-clear fresh topic mango");
+        fixture.output(
+            6,
+            "run-native",
+            "claude",
+            Some("session-cleared"),
+            "fresh reply mango",
+        );
+
+        let switched = fixture.run("run-codex", "codex", Some("thread-new"));
+        let handoff = fixture
+            .dispatch(&switched, 7)
+            .expect("post-clear turns must carry across a later provider switch");
+        assert!(
+            handoff.contains("post-clear fresh topic mango"),
+            "{handoff}"
+        );
+        assert!(handoff.contains("fresh reply mango"), "{handoff}");
+        assert!(
+            !handoff.contains("4791"),
+            "pre-clear history leaked: {handoff}"
+        );
+        assert!(
+            !handoff.contains("/clear"),
+            "clear command leaked: {handoff}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3349_prompt_mentioning_clear_is_not_a_clear_boundary() {
+        let fixture = DerivedHandoffFixture::new().await;
+        fixture.user(1, "keep this context 8812");
+        fixture.output(2, "run-native", "claude", Some("session-old"), "kept");
+        fixture.user(3, "Please explain what /clear does");
+        fixture.output(4, "run-native", "claude", Some("session-old"), "It resets.");
+
+        let reset = fixture.run("run-native", "claude", Some("session-reset"));
+        let handoff = fixture
+            .dispatch(&reset, 5)
+            .expect("unintended native reset without standalone /clear must still recover");
+        assert!(handoff.contains("keep this context 8812"), "{handoff}");
     }
 
     #[tokio::test]

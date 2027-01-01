@@ -309,6 +309,18 @@ impl OperationalHistoryStore {
                     error.to_string(),
                 )
             })?;
+        deleted_auxiliary_rows += tx
+            .execute(
+                "DELETE FROM history_agent_clear_boundaries WHERE session_id = ?1",
+                [session_id],
+            )
+            .map_err(|error| {
+                purge_error(
+                    Some(session_id),
+                    "delete clear boundaries by session",
+                    error.to_string(),
+                )
+            })?;
 
         tx.commit().map_err(|error| {
             purge_error(

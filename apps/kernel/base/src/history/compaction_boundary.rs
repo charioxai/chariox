@@ -10,6 +10,13 @@ pub struct AgentCompactionBoundary {
     pub source_model: String,
 }
 
+/// Durable history sequence where the user explicitly ran `/clear` for an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentClearBoundary {
+    pub sequence: u64,
+    pub prompt_id: Option<String>,
+}
+
 pub struct AgentCompactionOrigin<'a> {
     pub provider: &'a str,
     pub model: &'a str,
@@ -76,6 +83,28 @@ impl OperationalHistoryStore {
             .commit()
             .map_err(|e| compaction_error(session_id, "commit observed compaction", e))?;
         Ok(inserted)
+    }
+
+    pub fn load_agent_clear_boundary(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<AgentClearBoundary>, DaemonError> {
+        let connection = self.lock_read_connection(Some(session_id))?;
+        connection
+            .query_row(
+                "SELECT clear_sequence, clear_prompt_id FROM history_agent_clear_boundaries
+                 WHERE session_id = ?1 AND agent_id = ?2",
+                params![session_id, agent_id],
+                |row| {
+                    Ok(AgentClearBoundary {
+                        sequence: row.get::<_, i64>(0)?.max(0) as u64,
+                        prompt_id: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| compaction_error(session_id, "load clear boundary", e))
     }
 
     pub fn load_agent_compaction_boundary(
