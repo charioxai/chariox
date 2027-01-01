@@ -95,22 +95,41 @@ export function hasOverlayOver(video: Element): boolean {
     }
     return false
   }
-  const coverKind = (at: Element, shadow: boolean): boolean => {
-    if (at === video || isOwnPatch(at) || at.contains(video) || video.contains(at)) return false
+  const hasDirectText = (container: { childNodes?: ArrayLike<Node> | Iterable<Node> } | null | undefined): boolean => {
+    const list = container?.childNodes
+    if (!list) return false
+    for (const child of Array.from(list)) if (child?.nodeType === 3 && /\S/.test(child.nodeValue ?? child.textContent ?? '')) return true
+    return false
+  }
+  const hasPaintedText = (at: Element, style: CSSStyleDeclaration, opacity: number): boolean => {
+    if (!hasDirectText(at)) return false
+    if (style.fontSize && parseFloat(style.fontSize) === 0) return false
+    const raw = style.color
+    if (!raw) return opacity > 0.01
+    const plain = COLOUR.exec(raw), wide = plain ? null : WIDE.exec(raw)
+    return (plain || wide ? Number((plain ?? wide)![4] ?? 1) : 1) * opacity > 0.01
+  }
+  const effectiveOpacity = (at: Element): number => {
     const style = styleOf(at)
-    if (style.visibility !== 'visible') return false
+    if (style.visibility !== 'visible') return 0
     let opacity = 1
     for (let up: Element | null = at; up && !up.contains(video); up = up.assignedSlot ?? up.parentElement ?? (up.getRootNode() as ShadowRoot).host) {
       const raw = styleOf(up).opacity
       opacity *= raw === '' || raw === undefined ? 1 : Number(raw)
     }
+    return opacity
+  }
+  const coverKind = (at: Element, shadow: boolean): boolean => {
+    if (at === video || isOwnPatch(at) || at.contains(video) || video.contains(at)) return false
+    const opacity = effectiveOpacity(at)
     if (opacity <= 0.01) return false
+    const style = styleOf(at)
     const isMedia = at.localName === 'img' || at.localName === 'video' || at.localName === 'canvas' || at.localName === 'iframe' || at.localName === 'svg'
     const hasBgImage = Boolean(style.backgroundImage && style.backgroundImage !== 'none')
     const plain = COLOUR.exec(style.backgroundColor), wide = plain ? null : WIDE.exec(style.backgroundColor)
     const alpha = plain || wide ? Number((plain ?? wide)![4] ?? 1) * opacity : 0
     if (opacity >= 0.9 && (isMedia || hasBgImage || alpha >= 0.9)) return true
-    if ((shadow || fixedOrSticky(at)) && (isMedia || hasBgImage || alpha > 0.01 || Boolean(style.backdropFilter && style.backdropFilter !== 'none'))) return true
+    if ((shadow || fixedOrSticky(at)) && (isMedia || hasBgImage || alpha > 0.01 || Boolean(style.backdropFilter && style.backdropFilter !== 'none') || (shadow && hasPaintedText(at, style, opacity)))) return true
     return false
   }
   const checked = new Set<Element>()
@@ -124,12 +143,17 @@ export function hasOverlayOver(video: Element): boolean {
     // bounded inspection of the painted controls over the visible video.
     let count = 0
     const roots = [at.shadowRoot]
-    for (const root of roots) for (const inner of root.querySelectorAll('*')) {
-      if (++count > 64) return true
-      if (inner.shadowRoot) roots.push(inner.shadowRoot)
-      if (!coverKind(inner, true)) continue
-      const r = inner.getBoundingClientRect()
-      if (r.width > 0 && r.height > 0 && r.left < right && r.right > left && r.top < bottom && r.bottom > top) return true
+    for (const root of roots) {
+      const host = root.host ?? at
+      const hostOp = effectiveOpacity(host)
+      if (hostOp > 0.01 && hasDirectText(root) && hasPaintedText({ childNodes: root.childNodes } as unknown as Element, styleOf(host), hostOp)) return true
+      for (const inner of root.querySelectorAll('*')) {
+        if (++count > 64) return true
+        if (inner.shadowRoot) roots.push(inner.shadowRoot)
+        if (!coverKind(inner, true)) continue
+        const r = inner.getBoundingClientRect()
+        if (r.width > 0 && r.height > 0 && r.left < right && r.right > left && r.top < bottom && r.bottom > top) return true
+      }
     }
     return false
   }

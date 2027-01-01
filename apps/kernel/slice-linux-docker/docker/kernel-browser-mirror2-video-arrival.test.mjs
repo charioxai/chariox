@@ -902,6 +902,15 @@ test('a transparent shadow player keeps the still and only its painted controls 
     const mask = obs.videoLayers(id)?.mask;
     assert.equal(mask?.length, 1);
     assert.deepEqual(Array.from(mask[0]), [0, 316, 640, 44]);
+    // Transparent background with painted text (e.g. white time label "0:12") must still be masked out.
+    panel._style.backgroundColor = 'rgba(0, 0, 0, 0)';
+    panel._style.color = 'rgb(255, 255, 255)';
+    panel.childNodes = [{ nodeType: 3, nodeValue: '0:12' }];
+    const textMask = obs.videoLayers(id)?.mask;
+    assert.equal(textMask?.length, 1, 'transparent shadow control with painted text must mask its bounds');
+    assert.deepEqual(Array.from(textMask[0]), [0, 316, 640, 44]);
+    panel._style.color = 'rgba(255, 255, 255, 0)';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(id))), [], 'transparent text color does not mask');
   } finally {
     obs.dispose();
   }

@@ -294,6 +294,16 @@ test('layered video retiring while partially covered by a fixed cookie notice sk
   transparent.close()
   assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, 'transparent shadow controls keep the hold')
 
+  // Transparent background with painted text (e.g. white time label "0:12") must still block retirement hold.
+  video.style.removeProperty('background-image')
+  panel._computed.color = 'rgb(255, 255, 255)'
+  panel.childNodes = [{ nodeType: 3, nodeValue: '0:12' }]
+  const textCovered = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
+  textCovered.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
+  textCovered.close()
+  assert.equal(video.style.getPropertyValue('background-image'), '', 'transparent shadow control with painted text prevents a hold')
+  panel.childNodes = []
+
   doc.elementsFromPoint = () => [video, body, doc.documentElement]
   const surface2 = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
   surface2.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
