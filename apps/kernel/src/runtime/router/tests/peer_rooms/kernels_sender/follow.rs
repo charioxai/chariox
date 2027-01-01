@@ -532,6 +532,7 @@ fn the_same_peer_outcome_delivered_twice_is_one_inbox_row() {
             protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             delivery_id: owed[0].delivery_id.clone(),
             outcome: PeerAgentOutcome::Event {
+                notice: None,
                 subscription_id: follow["registration_id"].as_str().unwrap().into(),
                 source: PeerAgentStamp {
                     kernel_id: b.id.clone(),

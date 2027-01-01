@@ -1064,6 +1064,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::ClaimTaskPublication { .. }
         | Operation::TaskPublished { .. }
         | Operation::SourceOutcome { .. }
+        | Operation::PeerReported { .. }
         | Operation::PeerTurnEnded { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ReleaseSpawn { .. }
@@ -1150,9 +1151,18 @@ pub fn source_end(
     success: bool,
     public_answer: &Option<serde_json::Value>,
     heard_by: EndHeardBy,
+    notice: Option<&super::peer_notice::PeerNotice>,
 ) -> InboxEvent {
     if heard_by != EndHeardBy::Waiter {
         let mut payload = serde_json::json!({"task_id":task.task_id,"source_id":source,"occurrence_id":occurrence_id,"success":success,"event":peer_event_name(occurrence_id, success)});
+        if let Some(notice) = notice {
+            super::peer_notice::attach(
+                notice,
+                heard_by == EndHeardBy::Creator,
+                &task.agent_id,
+                &mut payload,
+            );
+        }
         let answer = if heard_by == EndHeardBy::Creator {
             public_answer.clone()
         } else {
@@ -1233,8 +1243,8 @@ pub fn recover_source(
     // A followed task may end in another room of the owner; its outcome is recorded there.
     let any_room = registration.peer
         && super::peer_follows::followed_task(tx, &registration.source_id)?.is_some();
-    let source: Option<(i64,String,bool,Option<String>)> = tx.query_row("SELECT sequence,occurrence_id,success,public_answer FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 AND (peer_only=0 OR ?5) ORDER BY sequence DESC LIMIT 1",params![task.room_id,registration.source_id,sql_integer(registration.source_cursor)?,any_room,registration.peer],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
-    if let Some((seq, id, success, answer)) = source {
+    let source: Option<(i64,String,bool,Option<String>,Option<String>)> = tx.query_row("SELECT sequence,occurrence_id,success,public_answer,notice FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 AND (peer_only=0 OR ?5) ORDER BY sequence DESC LIMIT 1",params![task.room_id,registration.source_id,sql_integer(registration.source_cursor)?,any_room,registration.peer],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(sql)?;
+    if let Some((seq, id, success, answer, notice)) = source {
         if success && super::delegation::unbound(task, &registration) {
             return Ok(());
         }
@@ -1250,6 +1260,7 @@ pub fn recover_source(
                 success,
                 &public_answer,
                 heard_by(tx, task, &registration)?,
+                notice.map(|raw| decode(&raw)).transpose()?.as_ref(),
             ),
         )?;
         registration.live = super::peer_follows::outlives(tx, &registration, &id)?;

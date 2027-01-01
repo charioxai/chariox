@@ -51,6 +51,7 @@ fn close_outlived(
             success,
             public_answer,
             super::transitions::EndHeardBy::Waiter,
+            None,
         );
         told.payload["after_turn"] = true.into();
         event(tx, told)?;
@@ -183,6 +184,10 @@ fn release_delegates(
 
 pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
     let peer_only = matches!(&op, Operation::PeerTurnEnded { .. });
+    let incoming = match &op {
+        Operation::PeerReported { notice, .. } => notice.clone(),
+        _ => None,
+    };
     match op {
         Operation::Progress {
             task,
@@ -372,6 +377,15 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             success,
             now,
         }
+        | Operation::PeerReported {
+            mut public_answer,
+            room,
+            source,
+            occurrence: id,
+            success,
+            now,
+            ..
+        }
         | Operation::SourceOutcome {
             mut public_answer,
             room,
@@ -399,20 +413,26 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             // The turn can end before the task. Keep one occurrence so that completing the
             // task later reaches its waiters without sending a second turn to followers.
             let encoded_answer = public_answer.as_ref().map(encode).transpose()?;
+            let mut notice = if source.contains('/') {
+                incoming
+            } else {
+                super::peer_notice::facts(tx, &room, &source, &id, None)?
+            };
             let first = tx.execute(
-                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer,peer_only)
-                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                params![room,source,id,success,encoded_answer,peer_only],
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer,peer_only,notice)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                params![room,source,id,success,encoded_answer,peer_only,notice.as_ref().map(encode).transpose()?],
             ).map_err(sql)? != 0;
             if !first {
-                let (prior_success, answer, turn_only): (bool, Option<String>, bool) = tx
+                let (prior_success, answer, turn_only,stored_notice): (bool, Option<String>, bool,Option<String>) = tx
                     .query_row(
-                        "SELECT success,public_answer,peer_only FROM agent_source_occurrences
+                        "SELECT success,public_answer,peer_only,notice FROM agent_source_occurrences
                      WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
                         params![room, source, id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?)),
                     )
                     .map_err(sql)?;
+                notice = stored_notice.map(|s| decode(&s)).transpose()?;
                 if prior_success != success {
                     return Err(error("conflicting terminal source occurrence"));
                 }
@@ -441,7 +461,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             // any of its tasks' follows change below, so all of them write the same receipt. Only
             // an answer tells a creator from a follower.
             let mut creators = std::collections::BTreeSet::new();
-            if public_answer.is_some() {
+            if public_answer.is_some() || notice.is_some() {
                 let recipients: std::collections::BTreeSet<_> =
                     tasks.iter().map(|t| (&t.room_id, &t.agent_id)).collect();
                 for (room, agent) in recipients {
@@ -474,6 +494,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                                 success,
                                 &public_answer,
                                 heard_by,
+                                notice.as_ref(),
                             ),
                         )?;
                     }
@@ -596,6 +617,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         } else {
                             super::transitions::EndHeardBy::Follower
                         },
+                        notice.as_ref(),
                     );
                     // A wake that only names an ended or blocked task is retired; this is still news.
                     if after_turn {

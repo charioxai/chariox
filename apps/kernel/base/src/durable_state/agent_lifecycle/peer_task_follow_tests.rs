@@ -561,3 +561,73 @@ fn a_followed_turn_can_end_before_its_work_does() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].payload["public_answer"]["excerpt"], "Same words");
 }
+
+#[test]
+fn the_followed_turn_keeps_its_notice_through_the_peer_outbox_and_a_retry() {
+    let source = Fixture::new();
+    source.apply(Operation::FollowPeer {
+        kernel: "south".into(),
+        owner: "owner".into(),
+        subscription: "sub".into(),
+        room: "north-room".into(),
+        agent: "child".into(),
+        generation: 1,
+        creator: false,
+    });
+    source.apply(Operation::Begin {
+        owner: "owner".into(),
+        room: "north-room".into(),
+        agent: "child".into(),
+        prompt: "collect".into(),
+        run: None,
+        now: 1,
+    });
+    source.apply(Operation::PeerTurnEnded {
+        room: "north-room".into(),
+        agent: "child".into(),
+        occurrence: "task-terminal-turn-collect".into(),
+        success: true,
+        public_answer: Some(serde_json::json!({"excerpt":"Work report"})),
+        now: 2,
+    });
+    let mut due = source.store.peer_agent_outbox_due(10).unwrap();
+    assert_eq!(due.len(), 1);
+    let row = due.pop().unwrap();
+    assert!(row.notice.as_ref().unwrap().continuing);
+    let sink = Fixture::new();
+    sink.begin("plan");
+    let peer = "north/north-room/child";
+    sink.apply(Operation::Subscribe {
+        task: "plan".into(),
+        prompt: "plan".into(),
+        registration: Registration {
+            id: "sub".into(),
+            task_id: "plan".into(),
+            source_id: peer.into(),
+            obligation_id: None,
+            source_cursor: 0,
+            live: true,
+            peer: true,
+        },
+    });
+    let event = Operation::PeerReported {
+        room: "room".into(),
+        source: peer.into(),
+        occurrence: row.occurrence_id,
+        success: true,
+        public_answer: row.public_answer,
+        notice: row.notice,
+        now: 3,
+    };
+    sink.apply(event.clone());
+    sink.apply(event);
+    let agent = sink.task().agent_id;
+    let inbox = sink.store.agent_inbox("room", &agent, 0).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].payload["public_answer"]["excerpt"], "Work report");
+    assert!(sink
+        .store
+        .agent_delivery_front("room", &agent)
+        .unwrap()
+        .is_none());
+}

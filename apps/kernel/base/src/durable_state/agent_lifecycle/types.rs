@@ -1180,6 +1180,15 @@ pub enum Operation {
         task: String,
         event: Option<InboxEvent>,
     },
+    PeerReported {
+        notice: Option<super::peer_notice::PeerNotice>,
+        public_answer: Option<serde_json::Value>,
+        room: String,
+        source: String,
+        occurrence: String,
+        success: bool,
+        now: u64,
+    },
     SourceOutcome {
         public_answer: Option<serde_json::Value>,
         room: String,

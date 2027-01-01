@@ -73,6 +73,7 @@ pub mod outside;
 mod outside_tests;
 pub mod owner_enrollment;
 pub mod peer_follows;
+pub mod peer_notice;
 #[cfg(test)]
 mod peer_room_reply_tests;
 #[cfg(test)]

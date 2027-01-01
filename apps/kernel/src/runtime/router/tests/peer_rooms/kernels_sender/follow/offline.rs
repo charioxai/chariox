@@ -902,6 +902,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             protocol_version: v,
             delivery_id: "fence-event".into(),
             outcome: PeerAgentOutcome::Event {
+                notice: None,
                 subscription_id: "perm-fence".into(),
                 source: source.clone(),
                 occurrence_id: "perm-fence".into(),

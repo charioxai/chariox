@@ -81,6 +81,8 @@ pub enum PeerEventKind {
 pub enum PeerAgentOutcome {
     Event {
         subscription_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<crate::durable_state::agent_lifecycle::peer_notice::PeerNotice>,
         source: PeerAgentStamp,
         occurrence_id: String,
         event: PeerEventKind,
@@ -249,6 +251,7 @@ mod shapes {
                 protocol_version: v,
                 delivery_id: "delivery-1".into(),
                 outcome: PeerAgentOutcome::Event {
+                    notice: None,
                     subscription_id: "follow-1".into(),
                     source: b.clone(),
                     occurrence_id: "turn-7".into(),

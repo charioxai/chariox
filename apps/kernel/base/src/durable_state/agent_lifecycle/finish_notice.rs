@@ -70,6 +70,9 @@ fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonErro
 fn assignment(tx: &Transaction<'_>, e: &InboxEvent) -> Result<Option<Notify>, DaemonError> {
     let p = &e.payload;
     let mode = |v: &Value| serde_json::from_value::<Notify>(v.clone()).unwrap_or_default();
+    if p["unrelated_turn"] == true {
+        return Ok(None);
+    }
     if e.kind == "peer_event" || p["assigned_by"].as_str() == Some(e.agent_id.as_str()) {
         return Ok(Some(mode(&p["notify"])));
     }
@@ -139,9 +142,10 @@ pub(super) fn record(tx: &Transaction<'_>, e: &mut InboxEvent) -> Result<(), Dae
     let (quiet, label) = match e.kind.as_str() {
         MESSAGE_DELIVERED => (true, "message delivered"),
         "child_blocked" => (false, "task still open, nothing running or scheduled"),
-        _ if p["continues_in_task"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty()) =>
+        _ if p["replaced"] == true
+            || p["continues_in_task"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()) =>
         {
             (true, "waiting in a newer task")
         }
