@@ -1047,15 +1047,16 @@ impl DurableKernelStateStore {
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", rand_suffix());
         let kind = kind.into();
-        let payload_json = if self.startup_set_aside.has_preserved() {
+        let (payload_json, pending_preserved) = if self.startup_set_aside.has_preserved() {
             let mut disk_payload = payload.clone();
-            self.startup_set_aside
-                .restore_preserved_fields_for_durable_event(&kind, &mut disk_payload);
-            serde_json::to_string(&disk_payload)
+            let pending = self
+                .startup_set_aside
+                .prepare_preserved_fields_for_durable_event(&kind, &mut disk_payload);
+            (serde_json::to_string(&disk_payload), pending)
         } else {
-            serde_json::to_string(&payload)
-        }
-        .map_err(|error| DaemonError::LocalTransport {
+            (serde_json::to_string(&payload), Default::default())
+        };
+        let payload_json = payload_json.map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.encode_event",
             message: error.to_string(),
         })?;
@@ -1066,6 +1067,8 @@ impl DurableKernelStateStore {
             timestamp_ms,
             payload_json,
         })?;
+        self.startup_set_aside
+            .commit_preserved_mutations(pending_preserved);
         let event = DurableStateEvent {
             sequence,
             event_id,
@@ -1090,10 +1093,12 @@ impl DurableKernelStateStore {
     ) -> Result<(), DaemonError> {
         let timestamp_ms = unix_epoch_ms();
         let kind = kind.into();
-        if self.startup_set_aside.has_preserved() {
+        let pending_preserved = if self.startup_set_aside.has_preserved() {
             self.startup_set_aside
-                .restore_preserved_fields_for_durable_event(&kind, &mut payload);
-        }
+                .prepare_preserved_fields_for_durable_event(&kind, &mut payload)
+        } else {
+            Default::default()
+        };
         let payload_json =
             serde_json::to_string(&payload).map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.encode_event",
@@ -1111,7 +1116,10 @@ impl DurableKernelStateStore {
                     payload_json,
                 },
                 response,
-            }))
+            }))?;
+        self.startup_set_aside
+            .commit_preserved_mutations(pending_preserved);
+        Ok(())
     }
 
     /// Every event appended through `append_event` from now on, for live subscribers.

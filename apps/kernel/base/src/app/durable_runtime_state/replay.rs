@@ -21,6 +21,49 @@ use std::time::Instant;
 
 const DURABLE_RESTORE_DIAGNOSTIC_SAMPLE_LIMIT: usize = 20;
 
+#[derive(Debug, Clone, Default)]
+enum AgentStartupRestriction {
+    #[default]
+    None,
+    Kinds(BTreeSet<crate::extension::ExtensionKind>),
+    Full,
+}
+
+impl AgentStartupRestriction {
+    fn merge(&mut self, kind: Option<crate::extension::ExtensionKind>) {
+        match (&mut *self, kind) {
+            (_, None) | (Self::Full, _) => *self = Self::Full,
+            (Self::None, Some(k)) => {
+                let mut kinds = BTreeSet::new();
+                kinds.insert(k);
+                *self = Self::Kinds(kinds);
+            }
+            (Self::Kinds(kinds), Some(k)) => {
+                kinds.insert(k);
+            }
+        }
+    }
+
+    fn apply(&self, agent: &mut AgentInstance) {
+        match self {
+            Self::None => {}
+            Self::Kinds(kinds) => {
+                for kind in kinds {
+                    agent.restrict_permissions_for_set_aside_record(Some(kind.clone()));
+                }
+            }
+            Self::Full => agent.restrict_permissions_for_set_aside_record(None),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PostReplayStartupRestrictions {
+    deleted_agents: BTreeSet<String>,
+    restricted_agents: BTreeMap<String, AgentStartupRestriction>,
+    restricted_rooms: BTreeSet<String>,
+}
+
 #[derive(Default)]
 pub struct DurableRestoreDiagnostics {
     // Compaction can leave activity before the first retained session record.
@@ -229,10 +272,15 @@ impl<'a> ReplayState<'a> {
                 ),
             }
         }
+        let mut startup_restrictions = PostReplayStartupRestrictions::default();
         let replay_after_sequence = match snapshot {
             Some(snapshot) => {
                 let restored = if resilient {
-                    self.restore_durable_state_snapshot_resilient(snapshot.payload, durable_state)?
+                    self.restore_durable_state_snapshot_resilient(
+                        snapshot.payload,
+                        durable_state,
+                        &mut startup_restrictions,
+                    )?
                 } else {
                     self.restore_durable_state_snapshot(snapshot.payload)
                         .map_err(|error| ReplayFailure::at_snapshot(snapshot.sequence, error))?
@@ -300,6 +348,7 @@ impl<'a> ReplayState<'a> {
                                 &kind,
                                 subject_id.as_deref(),
                                 None,
+                                &mut startup_restrictions,
                             );
                         }
                         crate::durable_state::ResilientReplayEvent::Valid(event) => {
@@ -332,6 +381,7 @@ impl<'a> ReplayState<'a> {
                                         &event.kind,
                                         event.subject_id.as_deref(),
                                         Some(&event.payload),
+                                        &mut startup_restrictions,
                                     );
                                 }
                             }
@@ -370,6 +420,7 @@ impl<'a> ReplayState<'a> {
                     replayed_event_count += 1;
                 }
             }
+            self.apply_post_replay_startup_restrictions(durable_state, &startup_restrictions);
         }
         if replayed_event_count > 0 || (resilient && durable_state.has_startup_set_aside_records())
         {
@@ -483,6 +534,7 @@ impl<'a> ReplayState<'a> {
         kind: &str,
         subject_id: Option<&str>,
         payload: Option<&serde_json::Value>,
+        restrictions: &mut PostReplayStartupRestrictions,
     ) {
         let mut room_id = crate::durable_state::startup_set_aside::extract_event_room_id(
             kind, subject_id, payload,
@@ -504,20 +556,14 @@ impl<'a> ReplayState<'a> {
             missed_closure,
             missed_access_change,
         );
-        // Row 3248 fail-safe: a damaged deletion or permission/revocation record must never
-        // leave an agent or Room with MORE rights than before. Apply strictly in memory so the
-        // stored database stays untouched on disk.
+        // Row 3248 fail-safe: record every damaged deletion or permission/access change so a
+        // post-replay pass re-applies all restrictions strictly in memory after every later
+        // event (including ordinary renames that preserved pre-restriction fields on disk) has
+        // replayed.
         if kind == "agent.deleted" {
             if let Some(agent_id) = subject_id {
-                if let Ok(agent) = self.agents.get_agent(agent_id) {
-                    let sid = agent.session_id().to_string();
-                    self.external_provider_sessions.detach_agent(&sid, agent_id);
-                    self.attached_provider_transcript_cursors
-                        .detach_agent(&sid, agent_id);
-                    self.prompt_state_owner.remove_agent(&sid, agent_id);
-                    let mut sessions = self.sessions.write();
-                    let _ = self.agents.destroy_agent(agent_id, &mut sessions);
-                }
+                restrictions.deleted_agents.insert(agent_id.to_string());
+                self.remove_agent_in_memory(agent_id);
             }
         } else if kind.starts_with("agent.") && missed_access_change {
             let ext_kind = match kind {
@@ -533,27 +579,84 @@ impl<'a> ReplayState<'a> {
                     | "agent.runtime_profile_updated"
             ) {
                 if let Some(agent_id) = subject_id {
-                    if let Ok(mut agent) = self.agents.get_agent(agent_id) {
-                        durable_state
-                            .startup_set_aside()
-                            .record_preserved_agent_permissions(&agent);
-                        agent.restrict_permissions_for_set_aside_record(ext_kind);
-                        self.agents.restore_agent(agent);
-                    }
+                    restrictions
+                        .restricted_agents
+                        .entry(agent_id.to_string())
+                        .or_default()
+                        .merge(ext_kind);
                 }
             }
         }
         if missed_access_change || missed_closure {
-            if let Some(sid) = room_id.as_deref() {
-                if self.sessions.has_session(sid) {
-                    if let Ok(mut session) = self.sessions.get_session(sid) {
-                        durable_state
-                            .startup_set_aside()
-                            .record_preserved_room_access(&session);
-                        session.close_extra_access_for_set_aside_record();
-                        self.sessions.restore_session(session);
-                    }
-                }
+            if let Some(sid) = room_id {
+                restrictions.restricted_rooms.insert(sid);
+            }
+        }
+    }
+
+    fn remove_agent_in_memory(&self, agent_id: &str) {
+        if let Ok(agent) = self.agents.get_agent(agent_id) {
+            let sid = agent.session_id().to_string();
+            self.external_provider_sessions.detach_agent(&sid, agent_id);
+            self.attached_provider_transcript_cursors
+                .detach_agent(&sid, agent_id);
+            self.prompt_state_owner.remove_agent(&sid, agent_id);
+            let mut sessions = self.sessions.write();
+            let _ = self.agents.destroy_agent(agent_id, &mut sessions);
+        }
+    }
+
+    /// Re-applies all startup fail-closed agent and Room restrictions AFTER the full event log
+    /// has replayed. A later ordinary update (such as a rename) written during an earlier
+    /// degraded start carries preserved grants/members on disk so repair restores them, so
+    /// without this final pass a second start before repair would reopen those rights.
+    fn apply_post_replay_startup_restrictions(
+        &self,
+        durable_state: &DurableKernelStateStore,
+        restrictions: &PostReplayStartupRestrictions,
+    ) {
+        if !durable_state.has_startup_set_aside_records()
+            && restrictions.deleted_agents.is_empty()
+            && restrictions.restricted_agents.is_empty()
+            && restrictions.restricted_rooms.is_empty()
+        {
+            return;
+        }
+        for agent_id in &restrictions.deleted_agents {
+            self.remove_agent_in_memory(agent_id);
+        }
+        let mut rooms_to_close = restrictions.restricted_rooms.clone();
+        let snapshot = durable_state.startup_set_aside().snapshot();
+        for (room_id, info) in &snapshot.affected_rooms {
+            if info.missed_access_change || info.missed_closure {
+                rooms_to_close.insert(room_id.clone());
+            }
+        }
+        for (agent_id, restriction) in &restrictions.restricted_agents {
+            if restrictions.deleted_agents.contains(agent_id) {
+                continue;
+            }
+            if let Ok(before) = self.agents.get_agent(agent_id) {
+                rooms_to_close.insert(before.session_id().to_string());
+                let mut after = before.clone();
+                restriction.apply(&mut after);
+                durable_state
+                    .startup_set_aside()
+                    .record_preserved_agent_permissions_diff(&before, &after);
+                self.agents.restore_agent(after);
+            }
+        }
+        for room_id in rooms_to_close {
+            if !self.sessions.has_session(&room_id) {
+                continue;
+            }
+            if let Ok(before) = self.sessions.get_session(&room_id) {
+                let mut after = before.clone();
+                after.close_extra_access_for_set_aside_record();
+                durable_state
+                    .startup_set_aside()
+                    .record_preserved_room_access_diff(&before, &after);
+                self.sessions.restore_session(after);
             }
         }
     }
@@ -562,6 +665,7 @@ impl<'a> ReplayState<'a> {
         &self,
         payload: serde_json::Value,
         durable_state: &DurableKernelStateStore,
+        restrictions: &mut PostReplayStartupRestrictions,
     ) -> Result<bool, DaemonError> {
         if durable_snapshot_belongs_to_other_kernel(&payload, self.daemon_id) {
             return Ok(false);
@@ -579,41 +683,52 @@ impl<'a> ReplayState<'a> {
             }
         }
         let snapshot = DurableKernelSnapshotPayload {
-            projects: decode_snapshot_vec_resilient(object, "projects", set_aside),
-            sessions: decode_snapshot_vec_resilient(object, "sessions", set_aside),
+            projects: decode_snapshot_vec_resilient(object, "projects", set_aside, None),
+            sessions: decode_snapshot_vec_resilient(object, "sessions", set_aside, None),
             prompt_private_states: decode_snapshot_vec_resilient(
                 object,
                 "prompt_private_states",
                 set_aside,
+                None,
             ),
-            ended_turns: decode_snapshot_vec_resilient(object, "ended_turns", set_aside),
-            agents: decode_snapshot_vec_resilient(object, "agents", set_aside),
-            slices: decode_snapshot_vec_resilient(object, "slices", set_aside),
+            ended_turns: decode_snapshot_vec_resilient(object, "ended_turns", set_aside, None),
+            agents: decode_snapshot_vec_resilient(
+                object,
+                "agents",
+                set_aside,
+                Some(&mut restrictions.restricted_agents),
+            ),
+            slices: decode_snapshot_vec_resilient(object, "slices", set_aside, None),
             slice_saved_states: decode_snapshot_vec_resilient(
                 object,
                 "slice_saved_states",
                 set_aside,
+                None,
             ),
-            slice_backups: decode_snapshot_vec_resilient(object, "slice_backups", set_aside),
+            slice_backups: decode_snapshot_vec_resilient(object, "slice_backups", set_aside, None),
             pending_slice_backup_restores: decode_snapshot_vec_resilient(
                 object,
                 "pending_slice_backup_restores",
                 set_aside,
+                None,
             ),
             pending_slice_backup_restore_acknowledgements: decode_snapshot_vec_resilient(
                 object,
                 "pending_slice_backup_restore_acknowledgements",
                 set_aside,
+                None,
             ),
             metaagent_event_records: decode_snapshot_vec_resilient(
                 object,
                 "metaagent_event_records",
                 set_aside,
+                None,
             ),
             metaagent_event_subscriptions: decode_snapshot_vec_resilient(
                 object,
                 "metaagent_event_subscriptions",
                 set_aside,
+                None,
             ),
         };
         self.apply_restored_snapshot_payload(snapshot)
@@ -1415,6 +1530,7 @@ fn decode_snapshot_vec_resilient<T: serde::de::DeserializeOwned>(
     object: &serde_json::Map<String, serde_json::Value>,
     key: &str,
     set_aside: &crate::durable_state::StartupSetAsideStore,
+    mut restricted_agents: Option<&mut BTreeMap<String, AgentStartupRestriction>>,
 ) -> Vec<T> {
     let Some(value) = object.get(key) else {
         return Vec::new();
@@ -1437,6 +1553,15 @@ fn decode_snapshot_vec_resilient<T: serde::de::DeserializeOwned>(
         match T::deserialize(item) {
             Ok(parsed) => decoded.push(parsed),
             Err(_) => {
+                if let Some(agents) = restricted_agents.as_deref_mut() {
+                    if let Some(agent_id) = item
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                    {
+                        agents.entry(agent_id.to_string()).or_default().merge(None);
+                    }
+                }
                 let room_id =
                     crate::durable_state::startup_set_aside::extract_checkpoint_entity_room_id(
                         key,

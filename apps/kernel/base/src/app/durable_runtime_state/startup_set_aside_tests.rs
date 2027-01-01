@@ -1294,3 +1294,482 @@ fn ordinary_update_on_access_closed_room_preserves_members_invites_and_permissio
         "ordinary update on a restricted agent must not wipe stored permission override on disk"
     );
 }
+
+#[test]
+fn second_start_without_repair_after_rename_keeps_agent_and_room_restricted() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id, revoke_seq, revoke_orig, share_seq, share_orig) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, mut agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "re-restrict-room",
+                "re-restrict-room",
+            ))
+            .unwrap();
+        let mut shared = app.sessions().get_session(room.id()).unwrap();
+        shared.add_member(
+            "guest-user",
+            Some(shared.owner_user_id().to_string()),
+            CollaborationLevel::Full,
+        );
+        shared.add_invite(SessionInvite::new(
+            "invite-1",
+            room.id(),
+            shared.owner_user_id(),
+            100,
+            None,
+            None,
+            CollaborationLevel::Full,
+        ));
+        store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": shared, "reason": "share_room" }),
+            )
+            .unwrap();
+
+        agent.grant_mcp("calendar-mcp");
+        agent.grant_extension(crate::extension::ExtensionGrant::app("helper-app"));
+        agent.set_permission_level_override(Some(AgentPermissionLevel::Yolo));
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "source": "grant_initial" }),
+            )
+            .unwrap();
+
+        let revoke = store
+            .append_event(
+                "agent.mcp_revoked",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "capability_name": "unrelated-mcp" }),
+            )
+            .unwrap();
+        let share = store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": shared, "reason": "later_touch" }),
+            )
+            .unwrap();
+        let revoke_orig = raw_event_payload(&config.durable_state_path(), revoke.sequence).unwrap();
+        let share_orig = raw_event_payload(&config.durable_state_path(), share.sequence).unwrap();
+        (
+            room.id().to_string(),
+            agent.id().to_string(),
+            revoke.sequence,
+            revoke_orig,
+            share.sequence,
+            share_orig,
+        )
+    };
+    corrupt_event_payload(&config.durable_state_path(), revoke_seq, "{bad-revoke");
+    corrupt_event_payload(&config.durable_state_path(), share_seq, "{bad-share");
+
+    // Degraded Start 1: rename both the Room and the agent, writing ordinary updates after the
+    // damaged records (these carry preserved grants/members on disk so repair restores them).
+    {
+        let app = DaemonApp::bootstrap(config.clone()).expect("degraded start 1 succeeds");
+        let mut room = app.sessions().get_session(&room_id).unwrap();
+        let mut agent = app.agents.get_agent(&agent_id).unwrap();
+        assert!(!room.has_member("guest-user"));
+        assert!(room.invites().is_empty());
+        assert!(agent.mcp_grants().is_empty());
+
+        room.set_alias(Some("room-renamed".into()));
+        app.durable_state_store()
+            .append_event(
+                "session.updated",
+                Some(room_id.clone()),
+                json!({ "session": room, "reason": "rename_room" }),
+            )
+            .unwrap();
+
+        agent.set_alias(Some("agent-renamed".into()));
+        app.durable_state_store()
+            .append_event(
+                "agent.updated",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "source": "alias_agent" }),
+            )
+            .unwrap();
+    }
+
+    // Degraded Start 2 WITHOUT repairing the damaged records: the later rename record at M > N
+    // must NOT reopen the revoked MCP grant or closed Room access.
+    {
+        let second = DaemonApp::bootstrap(config.clone()).expect("degraded start 2 succeeds");
+        assert!(second.durable_state_store().has_startup_set_aside_records());
+        let room = second.sessions().get_session(&room_id).unwrap();
+        assert_eq!(room.alias(), Some("room-renamed"));
+        assert!(
+            !room.has_member("guest-user"),
+            "second start without repair must keep Room extra access closed after later rename"
+        );
+        assert!(room.invites().is_empty());
+
+        let agent = second.agents.get_agent(&agent_id).unwrap();
+        assert_eq!(agent.alias(), Some("agent-renamed"));
+        assert!(
+            agent.mcp_grants().is_empty(),
+            "second start without repair must keep damaged agent.mcp_revoked grant revoked after later rename: {:?}",
+            agent.mcp_grants()
+        );
+        assert!(
+            agent.extension_grants().iter().any(|g| {
+                g.kind == crate::extension::ExtensionKind::App && g.name == "helper-app"
+            }),
+            "non-MCP grants untouched by damaged agent.mcp_revoked stay present"
+        );
+    }
+
+    // Repair and restart: stored access and MCP grant come back along with both renames.
+    corrupt_event_payload(&config.durable_state_path(), revoke_seq, &revoke_orig);
+    corrupt_event_payload(&config.durable_state_path(), share_seq, &share_orig);
+
+    let repaired = DaemonApp::bootstrap(config).expect("repaired start succeeds");
+    assert!(!repaired
+        .durable_state_store()
+        .has_startup_set_aside_records());
+    let room = repaired.sessions().get_session(&room_id).unwrap();
+    assert_eq!(room.alias(), Some("room-renamed"));
+    assert!(room.has_member("guest-user"));
+    assert_eq!(room.invites().len(), 1);
+    let agent = repaired.agents.get_agent(&agent_id).unwrap();
+    assert_eq!(agent.alias(), Some("agent-renamed"));
+    assert!(agent.mcp_grants().iter().any(|g| g == "calendar-mcp"));
+}
+
+#[test]
+fn explicit_revocations_grants_permission_and_member_changes_during_degraded_run_survive_repair() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, agent_id, revoke_seq, revoke_orig, share_seq, share_orig) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, mut agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "explicit-edits-room",
+                "explicit-edits-room",
+            ))
+            .unwrap();
+        let mut shared = app.sessions().get_session(room.id()).unwrap();
+        shared.add_member(
+            "guest-keep",
+            Some(shared.owner_user_id().to_string()),
+            CollaborationLevel::Full,
+        );
+        shared.add_member(
+            "guest-remove",
+            Some(shared.owner_user_id().to_string()),
+            CollaborationLevel::Full,
+        );
+        store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": shared, "reason": "share_room" }),
+            )
+            .unwrap();
+
+        agent.grant_mcp("calendar-mcp");
+        agent.grant_mcp("slack-mcp");
+        agent.grant_extension(crate::extension::ExtensionGrant::app("helper-app"));
+        agent.set_permission_level_override(Some(AgentPermissionLevel::Yolo));
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "source": "grant_initial" }),
+            )
+            .unwrap();
+
+        let revoke = store
+            .append_event(
+                "agent.mcp_revoked",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "capability_name": "unrelated-mcp" }),
+            )
+            .unwrap();
+        let share = store
+            .append_event(
+                "session.updated",
+                Some(room.id().to_string()),
+                json!({ "session": shared, "reason": "later_touch" }),
+            )
+            .unwrap();
+        let revoke_orig = raw_event_payload(&config.durable_state_path(), revoke.sequence).unwrap();
+        let share_orig = raw_event_payload(&config.durable_state_path(), share.sequence).unwrap();
+        (
+            room.id().to_string(),
+            agent.id().to_string(),
+            revoke.sequence,
+            revoke_orig,
+            share.sequence,
+            share_orig,
+        )
+    };
+    corrupt_event_payload(&config.durable_state_path(), revoke_seq, "{bad-revoke");
+    corrupt_event_payload(&config.durable_state_path(), share_seq, "{bad-share");
+
+    // Degraded Start 1: person revokes an untouched App grant, revokes a startup-hidden MCP grant,
+    // adds a new App grant, changes permission level, adds a new member, removes a member, and
+    // then performs ordinary renames on both the Room and the agent.
+    {
+        let app = DaemonApp::bootstrap(config.clone()).expect("degraded start succeeds");
+        let store = app.durable_state_store();
+
+        let mut agent = app.agents.get_agent(&agent_id).unwrap();
+        assert!(agent.mcp_grants().is_empty());
+        assert!(agent
+            .extension_grants()
+            .iter()
+            .any(|g| g.kind == crate::extension::ExtensionKind::App && g.name == "helper-app"));
+
+        // 1. Revoke untouched App grant ("helper-app").
+        agent.revoke_extension(crate::extension::ExtensionKind::App, "helper-app");
+        store
+            .append_event(
+                "agent.extension_revoked",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "capability_name": "app:helper-app" }),
+            )
+            .unwrap();
+
+        // 2. Explicitly revoke a startup-hidden MCP grant ("slack-mcp").
+        agent.revoke_mcp("slack-mcp");
+        store
+            .append_event(
+                "agent.mcp_revoked",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "capability_name": "slack-mcp" }),
+            )
+            .unwrap();
+
+        // 3. Grant a new App ("new-app").
+        agent.grant_extension(crate::extension::ExtensionGrant::app("new-app"));
+        store
+            .append_event(
+                "agent.extension_granted",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "capability_name": "app:new-app" }),
+            )
+            .unwrap();
+
+        // 4. Change permission level override from Yolo to Required.
+        agent.set_permission_level_override(Some(AgentPermissionLevel::Required));
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "source": "update_agent_config" }),
+            )
+            .unwrap();
+
+        // 5. Ordinary rename afterward must NOT undo any of the explicit changes above.
+        agent.set_alias(Some("agent-after-edits".into()));
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "source": "alias_agent" }),
+            )
+            .unwrap();
+
+        // 6. Add new member ("new-guest"), explicitly remove ("guest-remove"), then rename Room.
+        let mut room = app.sessions().get_session(&room_id).unwrap();
+        room.add_member(
+            "new-guest",
+            Some(room.owner_user_id().to_string()),
+            CollaborationLevel::Full,
+        );
+        store
+            .append_event(
+                "session.updated",
+                Some(room_id.clone()),
+                json!({ "session": room, "reason": "invite_joined" }),
+            )
+            .unwrap();
+
+        store
+            .append_event(
+                "session.updated",
+                Some(room_id.clone()),
+                json!({
+                    "session": room,
+                    "reason": "member_removed",
+                    "user_id": "guest-remove"
+                }),
+            )
+            .unwrap();
+
+        room.set_alias(Some("room-after-edits".into()));
+        store
+            .append_event(
+                "session.updated",
+                Some(room_id.clone()),
+                json!({ "session": room, "reason": "rename_room" }),
+            )
+            .unwrap();
+    }
+
+    // Repair and restart: explicit revocations, member removal, new grant, new member, and new
+    // permission level MUST all hold, while untouched startup-hidden items (calendar-mcp and
+    // guest-keep) return.
+    corrupt_event_payload(&config.durable_state_path(), revoke_seq, &revoke_orig);
+    corrupt_event_payload(&config.durable_state_path(), share_seq, &share_orig);
+
+    let repaired = DaemonApp::bootstrap(config).expect("repaired start succeeds");
+    assert!(!repaired
+        .durable_state_store()
+        .has_startup_set_aside_records());
+
+    let agent = repaired.agents.get_agent(&agent_id).unwrap();
+    assert_eq!(agent.alias(), Some("agent-after-edits"));
+    assert!(
+        !agent
+            .extension_grants()
+            .iter()
+            .any(|g| g.kind == crate::extension::ExtensionKind::App && g.name == "helper-app"),
+        "explicitly revoked App grant must stay gone after repair: {:?}",
+        agent.extension_grants()
+    );
+    assert!(
+        !agent.mcp_grants().iter().any(|g| g == "slack-mcp"),
+        "explicitly revoked MCP grant must stay gone after repair: {:?}",
+        agent.mcp_grants()
+    );
+    assert!(
+        agent.mcp_grants().iter().any(|g| g == "calendar-mcp"),
+        "unrevoked startup-hidden MCP grant must return after repair: {:?}",
+        agent.mcp_grants()
+    );
+    assert!(
+        agent
+            .extension_grants()
+            .iter()
+            .any(|g| g.kind == crate::extension::ExtensionKind::App && g.name == "new-app"),
+        "newly granted App must survive repair: {:?}",
+        agent.extension_grants()
+    );
+    assert_eq!(
+        agent.permission_level_override(),
+        Some(AgentPermissionLevel::Required),
+        "explicit permission level change must survive repair"
+    );
+
+    let room = repaired.sessions().get_session(&room_id).unwrap();
+    assert_eq!(room.alias(), Some("room-after-edits"));
+    assert!(
+        !room.has_member("guest-remove"),
+        "explicitly removed member must stay gone after repair"
+    );
+    assert!(
+        room.has_member("guest-keep"),
+        "unremoved startup-hidden member must return after repair"
+    );
+    assert!(
+        room.has_member("new-guest"),
+        "newly added member must survive repair"
+    );
+}
+
+#[test]
+fn full_agent_restriction_preserves_override_on_rename_but_respects_explicit_level_change() {
+    let config = DaemonConfig::for_tests();
+    let (agent_id, bad_seq, bad_orig) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (_room, mut agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "full-restrict-room",
+                "full-restrict-room",
+            ))
+            .unwrap();
+        agent.set_permission_level_override(Some(AgentPermissionLevel::Yolo));
+        agent.set_parent_limit_waived(true);
+        store
+            .append_event(
+                "agent.updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "source": "initial_elevated" }),
+            )
+            .unwrap();
+        let bad = store
+            .append_event(
+                "agent.updated",
+                Some(agent.id().to_string()),
+                json!({ "agent": agent, "source": "later_touch" }),
+            )
+            .unwrap();
+        let bad_orig = raw_event_payload(&config.durable_state_path(), bad.sequence).unwrap();
+        (agent.id().to_string(), bad.sequence, bad_orig)
+    };
+    corrupt_event_payload(&config.durable_state_path(), bad_seq, "{bad-agent-update");
+
+    // Degraded Start 1: full restriction forces Required + parent_limit_waived=false in memory.
+    // An ordinary rename preserves Yolo on disk, then Start 2 without repair re-restricts it.
+    {
+        let app = DaemonApp::bootstrap(config.clone()).expect("degraded start 1 succeeds");
+        let mut agent = app.agents.get_agent(&agent_id).unwrap();
+        assert_eq!(
+            agent.permission_level_override(),
+            Some(AgentPermissionLevel::Required)
+        );
+        assert!(!agent.parent_limit_waived());
+        agent.set_alias(Some("renamed-full".into()));
+        app.durable_state_store()
+            .append_event(
+                "agent.updated",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "source": "alias_agent" }),
+            )
+            .unwrap();
+    }
+
+    // Degraded Start 2 without repair: still Required + parent_limit_waived=false; now person
+    // explicitly lowers permission_level_override to Required (same as guard value) via
+    // note_explicit_agent_permission_level_change + agent.updated.
+    {
+        let app = DaemonApp::bootstrap(config.clone()).expect("degraded start 2 succeeds");
+        let agent = app.agents.get_agent(&agent_id).unwrap();
+        assert_eq!(agent.alias(), Some("renamed-full"));
+        assert_eq!(
+            agent.permission_level_override(),
+            Some(AgentPermissionLevel::Required),
+            "second start without repair must keep full agent restriction active after rename"
+        );
+        assert!(!agent.parent_limit_waived());
+
+        app.durable_state_store()
+            .startup_set_aside()
+            .note_explicit_agent_permission_level_change(&agent_id);
+        app.durable_state_store()
+            .append_event(
+                "agent.updated",
+                Some(agent_id.clone()),
+                json!({ "agent": agent, "source": "alias_after_explicit_required" }),
+            )
+            .unwrap();
+    }
+
+    // Repair and restart: explicit Required stays Required (not reverted to Yolo), while
+    // untouched parent_limit_waived=true was preserved on disk.
+    corrupt_event_payload(&config.durable_state_path(), bad_seq, &bad_orig);
+    let repaired = DaemonApp::bootstrap(config).expect("repaired start succeeds");
+    let agent = repaired.agents.get_agent(&agent_id).unwrap();
+    assert_eq!(
+        agent.permission_level_override(),
+        Some(AgentPermissionLevel::Required),
+        "explicit Required choice must survive repair even though it matched the startup guard value"
+    );
+    assert!(
+        agent.parent_limit_waived(),
+        "untouched parent_limit_waived must be preserved on disk until repaired"
+    );
+}

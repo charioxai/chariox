@@ -70,18 +70,92 @@ impl StartupSetAsideSnapshot {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Exact Room access items stripped in memory by the startup fail-closed guard.
+/// Storing only what the guard itself removed lets ordinary Room updates keep stored data intact
+/// on disk without overwriting explicit member, invite, or publication changes made during the
+/// session.
+#[derive(Debug, Clone, Default)]
 pub struct PreservedRoomAccess {
-    pub members_json: serde_json::Value,
-    pub invites_json: serde_json::Value,
-    pub workflow_publications_json: serde_json::Value,
+    pub owner_user_id: String,
+    pub removed_members: Vec<serde_json::Value>,
+    pub removed_invites: Vec<serde_json::Value>,
+    pub removed_workflow_publications: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Clone)]
+impl PreservedRoomAccess {
+    fn is_empty(&self) -> bool {
+        self.removed_members.is_empty()
+            && self.removed_invites.is_empty()
+            && self.removed_workflow_publications.is_empty()
+    }
+}
+
+/// Exact agent permissions stripped or overridden in memory by the startup fail-closed guard.
+/// Storing only what the guard itself changed lets ordinary agent updates preserve stored rights
+/// on disk without overwriting explicit grants, revocations, or permission-level changes.
+#[derive(Debug, Clone, Default)]
 pub struct PreservedAgentPermissions {
-    pub extension_grants_json: serde_json::Value,
-    pub permission_level_override_json: Option<serde_json::Value>,
-    pub parent_limit_waived: bool,
+    pub removed_extension_grants: Vec<serde_json::Value>,
+    /// `Some((original_value, guard_value))` only when the startup guard actually changed
+    /// `permission_level_override`.
+    pub permission_level_override: Option<(Option<serde_json::Value>, serde_json::Value)>,
+    /// `true` only when the startup guard actually cleared `parent_limit_waived` from `true` to
+    /// `false`.
+    pub cleared_parent_limit_waived: bool,
+}
+
+impl PreservedAgentPermissions {
+    fn is_empty(&self) -> bool {
+        self.removed_extension_grants.is_empty()
+            && self.permission_level_override.is_none()
+            && !self.cleared_parent_limit_waived
+    }
+}
+
+/// Commutative mutations to apply to preserved startup state only after a durable event commits
+/// to SQLite (so a failed write never drops preserved entries).
+#[derive(Debug, Default)]
+pub struct PendingPreservedMutations {
+    mutations: Vec<PreservedMutation>,
+}
+
+impl PendingPreservedMutations {
+    pub fn is_empty(&self) -> bool {
+        self.mutations.is_empty()
+    }
+}
+
+#[derive(Debug)]
+enum PreservedMutation {
+    RemoveRoomMember {
+        session_id: String,
+        user_id: String,
+    },
+    ClearRoomRemovedMembers {
+        session_id: String,
+    },
+    RemoveRoomInvite {
+        session_id: String,
+        invite_id: String,
+    },
+    RemoveRoomWorkflowPublication {
+        session_id: String,
+        publication_id: String,
+    },
+    ClearRoomRemovedWorkflowPublications {
+        session_id: String,
+    },
+    RemoveAgentGrant {
+        agent_id: String,
+        kind: String,
+        name: String,
+    },
+    ClearAgentPermissionLevelOverride {
+        agent_id: String,
+    },
+    ClearAgentParentLimitWaived {
+        agent_id: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -133,80 +207,160 @@ impl StartupSetAsideStore {
         guard.preserved_agent_permissions.clear();
     }
 
-    /// Snapshots a Room's pre-restriction members, invites, and workflow publications before
-    /// closing extra access in memory, so ordinary Room updates keep the stored fields untouched
-    /// on disk until repaired.
-    pub fn record_preserved_room_access(&self, session: &crate::session::RuntimeSession) {
-        let Ok(value) = serde_json::to_value(session) else {
+    /// Records only the Room members, invites, and workflow publications that the startup guard
+    /// actually removed when transitioning `before -> after`.
+    pub fn record_preserved_room_access_diff(
+        &self,
+        before: &crate::session::RuntimeSession,
+        after: &crate::session::RuntimeSession,
+    ) {
+        let (Ok(before_val), Ok(after_val)) =
+            (serde_json::to_value(before), serde_json::to_value(after))
+        else {
             return;
         };
-        let members_json = value
-            .get("members")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-        let invites_json = value
-            .get("invites")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-        let workflow_publications_json = value
-            .get("workflow_publications")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let removed_members = diff_json_array_by_key(
+            before_val.get("members"),
+            after_val.get("members"),
+            member_key,
+        );
+        let removed_invites = diff_json_array_by_key(
+            before_val.get("invites"),
+            after_val.get("invites"),
+            invite_key,
+        );
+        let removed_workflow_publications = diff_json_array_by_key(
+            before_val.get("workflow_publications"),
+            after_val.get("workflow_publications"),
+            publication_key,
+        );
+        let preserved = PreservedRoomAccess {
+            owner_user_id: before.owner_user_id().to_string(),
+            removed_members,
+            removed_invites,
+            removed_workflow_publications,
+        };
+        if preserved.is_empty() {
+            return;
+        }
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .preserved_room_access
-            .entry(session.id().to_string())
-            .or_insert(PreservedRoomAccess {
-                members_json,
-                invites_json,
-                workflow_publications_json,
-            });
+            .insert(before.id().to_string(), preserved);
         self.preserved.store(true, Ordering::Release);
     }
 
-    /// Snapshots an agent's pre-restriction grants and permission overrides before restricting
-    /// them in memory, so ordinary agent updates keep the stored fields untouched on disk.
-    pub fn record_preserved_agent_permissions(&self, agent: &crate::agent::AgentInstance) {
-        let Ok(value) = serde_json::to_value(agent) else {
+    /// Records only the agent extension grants and permission overrides that the startup guard
+    /// actually removed or changed when transitioning `before -> after`.
+    pub fn record_preserved_agent_permissions_diff(
+        &self,
+        before: &crate::agent::AgentInstance,
+        after: &crate::agent::AgentInstance,
+    ) {
+        let (Ok(before_val), Ok(after_val)) =
+            (serde_json::to_value(before), serde_json::to_value(after))
+        else {
             return;
         };
-        let extension_grants_json = value
-            .get("extension_grants")
-            .cloned()
-            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
-        let permission_level_override_json = value.get("permission_level_override").cloned();
-        let parent_limit_waived = value
+        let removed_extension_grants = diff_json_array_by_key(
+            before_val.get("extension_grants"),
+            after_val.get("extension_grants"),
+            grant_key,
+        );
+        let before_level = before_val
+            .get("permission_level_override")
+            .filter(|value| !value.is_null())
+            .cloned();
+        let after_level = after_val
+            .get("permission_level_override")
+            .filter(|value| !value.is_null())
+            .cloned();
+        let permission_level_override = if before_level != after_level {
+            after_level.map(|guard_value| (before_level, guard_value))
+        } else {
+            None
+        };
+        let before_waived = before_val
             .get("parent_limit_waived")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let after_waived = after_val
+            .get("parent_limit_waived")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let cleared_parent_limit_waived = before_waived && !after_waived;
+
+        let preserved = PreservedAgentPermissions {
+            removed_extension_grants,
+            permission_level_override,
+            cleared_parent_limit_waived,
+        };
+        if preserved.is_empty() {
+            return;
+        }
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .preserved_agent_permissions
-            .entry(agent.id().to_string())
-            .or_insert(PreservedAgentPermissions {
-                extension_grants_json,
-                permission_level_override_json,
-                parent_limit_waived,
-            });
+            .insert(before.id().to_string(), preserved);
         self.preserved.store(true, Ordering::Release);
     }
 
-    /// Restores pre-restriction access/permission fields into the serialized disk payload of an
-    /// ordinary Room or agent update so in-memory fail-closed guards never strip stored data on
-    /// disk. No-op with a single atomic load on healthy startups.
-    pub fn restore_preserved_fields_for_durable_event(
+    /// Clears preserved `permission_level_override` for an agent after an explicit setting change
+    /// (including when the person explicitly chooses the same level the startup guard forced).
+    pub fn note_explicit_agent_permission_level_change(&self, agent_id: &str) {
+        if !self.has_preserved() {
+            return;
+        }
+        self.commit_preserved_mutations(PendingPreservedMutations {
+            mutations: vec![PreservedMutation::ClearAgentPermissionLevelOverride {
+                agent_id: agent_id.to_string(),
+            }],
+        });
+    }
+
+    /// Clears preserved `parent_limit_waived` for an agent after an explicit parent-limit change.
+    pub fn note_explicit_agent_parent_limit_waived_change(&self, agent_id: &str) {
+        if !self.has_preserved() {
+            return;
+        }
+        self.commit_preserved_mutations(PendingPreservedMutations {
+            mutations: vec![PreservedMutation::ClearAgentParentLimitWaived {
+                agent_id: agent_id.to_string(),
+            }],
+        });
+    }
+
+    /// Removes a member from a Room's startup-preserved set after an explicit member removal.
+    pub fn note_explicit_room_member_removed(&self, session_id: &str, user_id: &str) {
+        if !self.has_preserved() {
+            return;
+        }
+        self.commit_preserved_mutations(PendingPreservedMutations {
+            mutations: vec![PreservedMutation::RemoveRoomMember {
+                session_id: session_id.to_string(),
+                user_id: user_id.to_string(),
+            }],
+        });
+    }
+
+    /// Merges only startup-removed access/permission fields into the serialized disk payload of a
+    /// Room or agent event while respecting explicit grants, revocations, permission-level changes,
+    /// and member/invite/publication changes. Returns mutations to commit once SQLite accepts the
+    /// write. No-op with a single atomic load on healthy startups.
+    pub fn prepare_preserved_fields_for_durable_event(
         &self,
         kind: &str,
         payload: &mut serde_json::Value,
-    ) {
+    ) -> PendingPreservedMutations {
+        let mut pending = PendingPreservedMutations::default();
         if !self.has_preserved() {
-            return;
+            return pending;
         }
         let guard = self
             .inner
@@ -214,23 +368,65 @@ impl StartupSetAsideStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match kind {
             "session.updated" => {
+                let reason = payload
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let removed_user_id = payload
+                    .get("removed_member_user_id")
+                    .or_else(|| payload.get("member_user_id"))
+                    .or_else(|| {
+                        reason
+                            .as_deref()
+                            .is_some_and(is_member_removal_reason)
+                            .then(|| payload.get("user_id"))
+                            .flatten()
+                    })
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let revoked_invite_id = payload
+                    .get("invite_id")
+                    .or_else(|| payload.get("invite_ref"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let removed_publication_id = payload
+                    .get("publication_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
                 if let Some(session_obj) = payload
                     .get_mut("session")
                     .and_then(serde_json::Value::as_object_mut)
                 {
-                    restore_preserved_session_object(session_obj, &guard.preserved_room_access);
+                    merge_preserved_session_object(
+                        session_obj,
+                        &guard.preserved_room_access,
+                        reason.as_deref(),
+                        removed_user_id.as_deref(),
+                        revoked_invite_id.as_deref(),
+                        removed_publication_id.as_deref(),
+                        &mut pending.mutations,
+                    );
                 }
             }
             "sessions.updated" => {
+                let reason = payload
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
                 if let Some(sessions) = payload
                     .get_mut("sessions")
                     .and_then(serde_json::Value::as_array_mut)
                 {
                     for item in sessions {
                         if let Some(session_obj) = item.as_object_mut() {
-                            restore_preserved_session_object(
+                            merge_preserved_session_object(
                                 session_obj,
                                 &guard.preserved_room_access,
+                                reason.as_deref(),
+                                None,
+                                None,
+                                None,
+                                &mut pending.mutations,
                             );
                         }
                     }
@@ -244,14 +440,131 @@ impl StartupSetAsideStore {
             | "agent.skill_revoked"
             | "agent.extension_granted"
             | "agent.extension_revoked" => {
+                let revoked_grant = extract_revoked_grant_target(kind, payload);
+                let explicit_permission_change = payload
+                    .get("source")
+                    .or_else(|| payload.get("reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(is_explicit_permission_level_reason);
                 if let Some(agent_obj) = payload
                     .get_mut("agent")
                     .and_then(serde_json::Value::as_object_mut)
                 {
-                    restore_preserved_agent_object(agent_obj, &guard.preserved_agent_permissions);
+                    merge_preserved_agent_object(
+                        agent_obj,
+                        &guard.preserved_agent_permissions,
+                        revoked_grant.as_ref(),
+                        explicit_permission_change,
+                        &mut pending.mutations,
+                    );
                 }
             }
             _ => {}
+        }
+        pending
+    }
+
+    /// Commits mutations returned by `prepare_preserved_fields_for_durable_event` after the
+    /// durable write succeeds.
+    pub fn commit_preserved_mutations(&self, pending: PendingPreservedMutations) {
+        if pending.mutations.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for mutation in pending.mutations {
+            match mutation {
+                PreservedMutation::RemoveRoomMember {
+                    session_id,
+                    user_id,
+                } => {
+                    if let Some(access) = guard.preserved_room_access.get_mut(&session_id) {
+                        access
+                            .removed_members
+                            .retain(|item| member_key(item).as_deref() != Some(user_id.as_str()));
+                        if access.is_empty() {
+                            guard.preserved_room_access.remove(&session_id);
+                        }
+                    }
+                }
+                PreservedMutation::ClearRoomRemovedMembers { session_id } => {
+                    if let Some(access) = guard.preserved_room_access.get_mut(&session_id) {
+                        access.removed_members.clear();
+                        if access.is_empty() {
+                            guard.preserved_room_access.remove(&session_id);
+                        }
+                    }
+                }
+                PreservedMutation::RemoveRoomInvite {
+                    session_id,
+                    invite_id,
+                } => {
+                    if let Some(access) = guard.preserved_room_access.get_mut(&session_id) {
+                        access
+                            .removed_invites
+                            .retain(|item| invite_key(item).as_deref() != Some(invite_id.as_str()));
+                        if access.is_empty() {
+                            guard.preserved_room_access.remove(&session_id);
+                        }
+                    }
+                }
+                PreservedMutation::RemoveRoomWorkflowPublication {
+                    session_id,
+                    publication_id,
+                } => {
+                    if let Some(access) = guard.preserved_room_access.get_mut(&session_id) {
+                        access.removed_workflow_publications.retain(|item| {
+                            publication_key(item).as_deref() != Some(publication_id.as_str())
+                        });
+                        if access.is_empty() {
+                            guard.preserved_room_access.remove(&session_id);
+                        }
+                    }
+                }
+                PreservedMutation::ClearRoomRemovedWorkflowPublications { session_id } => {
+                    if let Some(access) = guard.preserved_room_access.get_mut(&session_id) {
+                        access.removed_workflow_publications.clear();
+                        if access.is_empty() {
+                            guard.preserved_room_access.remove(&session_id);
+                        }
+                    }
+                }
+                PreservedMutation::RemoveAgentGrant {
+                    agent_id,
+                    kind,
+                    name,
+                } => {
+                    if let Some(perms) = guard.preserved_agent_permissions.get_mut(&agent_id) {
+                        perms
+                            .removed_extension_grants
+                            .retain(|item| grant_key(item) != Some((kind.clone(), name.clone())));
+                        if perms.is_empty() {
+                            guard.preserved_agent_permissions.remove(&agent_id);
+                        }
+                    }
+                }
+                PreservedMutation::ClearAgentPermissionLevelOverride { agent_id } => {
+                    if let Some(perms) = guard.preserved_agent_permissions.get_mut(&agent_id) {
+                        perms.permission_level_override = None;
+                        if perms.is_empty() {
+                            guard.preserved_agent_permissions.remove(&agent_id);
+                        }
+                    }
+                }
+                PreservedMutation::ClearAgentParentLimitWaived { agent_id } => {
+                    if let Some(perms) = guard.preserved_agent_permissions.get_mut(&agent_id) {
+                        perms.cleared_parent_limit_waived = false;
+                        if perms.is_empty() {
+                            guard.preserved_agent_permissions.remove(&agent_id);
+                        }
+                    }
+                }
+            }
+        }
+        if guard.preserved_room_access.is_empty() && guard.preserved_agent_permissions.is_empty() {
+            self.preserved.store(false, Ordering::Release);
         }
     }
 
@@ -374,9 +687,166 @@ impl StartupSetAsideStore {
     }
 }
 
-fn restore_preserved_session_object(
+fn member_key(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("user_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn invite_key(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("invite_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn publication_key(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn grant_key(value: &serde_json::Value) -> Option<(String, String)> {
+    let kind = value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)?
+        .to_ascii_lowercase();
+    let name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)?
+        .to_string();
+    Some((kind, name))
+}
+
+fn diff_json_array_by_key<K, F>(
+    before: Option<&serde_json::Value>,
+    after: Option<&serde_json::Value>,
+    key_fn: F,
+) -> Vec<serde_json::Value>
+where
+    K: Ord,
+    F: Fn(&serde_json::Value) -> Option<K>,
+{
+    let Some(before_items) = before.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let after_keys: std::collections::BTreeSet<K> = after
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(&key_fn)
+        .collect();
+    before_items
+        .iter()
+        .filter(|item| match key_fn(item) {
+            Some(key) => !after_keys.contains(&key),
+            None => true,
+        })
+        .cloned()
+        .collect()
+}
+
+fn is_member_removal_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "member_removed" | "remove_member" | "members_updated" | "room_member_removed"
+    )
+}
+
+fn is_publication_removal_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "workflow_publication_removed"
+            | "workflow_publication_deleted"
+            | "workflow_publication_disabled"
+    )
+}
+
+fn is_explicit_permission_level_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "update_agent_config"
+            | "permission_level_changed"
+            | "permission_level_updated"
+            | "settings_changed"
+            | "parent_limit_waived_changed"
+    )
+}
+
+fn extract_revoked_grant_target(
+    kind: &str,
+    payload: &serde_json::Value,
+) -> Option<(String, String)> {
+    let default_kind = match kind {
+        "agent.mcp_revoked" => Some("mcp"),
+        "agent.skill_revoked" => Some("skill"),
+        "agent.extension_revoked" => None,
+        _ => return None,
+    };
+    if let Some(cap) = payload
+        .get("capability_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|cap| !cap.is_empty())
+    {
+        if let Some((prefix, name)) = cap.split_once(':') {
+            let prefix = prefix.trim().to_ascii_lowercase();
+            let name = name.trim();
+            if !prefix.is_empty() && !name.is_empty() {
+                return Some((prefix, name.to_string()));
+            }
+        }
+        if let Some(ext_kind) = default_kind {
+            return Some((ext_kind.to_string(), cap.to_string()));
+        }
+    }
+    if let Some(mcp) = payload
+        .get("mcp")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return Some(("mcp".to_string(), mcp.to_string()));
+    }
+    if let Some(skill) = payload
+        .get("skill")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return Some(("skill".to_string(), skill.to_string()));
+    }
+    if let Some(ext) = payload.get("extension") {
+        if let Some(pair) = grant_key(ext) {
+            return Some(pair);
+        }
+    }
+    if let Some(pair) = grant_key(payload) {
+        return Some(pair);
+    }
+    if let (Some(ext_kind), Some(name)) = (
+        default_kind,
+        payload
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty()),
+    ) {
+        return Some((ext_kind.to_string(), name.to_string()));
+    }
+    None
+}
+
+fn merge_preserved_session_object(
     session_obj: &mut serde_json::Map<String, serde_json::Value>,
     preserved: &BTreeMap<String, PreservedRoomAccess>,
+    reason: Option<&str>,
+    removed_user_id: Option<&str>,
+    revoked_invite_id: Option<&str>,
+    removed_publication_id: Option<&str>,
+    mutations: &mut Vec<PreservedMutation>,
 ) {
     let Some(id) = session_obj
         .get("id")
@@ -388,29 +858,161 @@ fn restore_preserved_session_object(
     let Some(access) = preserved.get(&id) else {
         return;
     };
-    session_obj.insert("members".to_string(), access.members_json.clone());
-    if access
-        .invites_json
-        .as_array()
-        .is_some_and(|items| !items.is_empty())
-    {
-        session_obj.insert("invites".to_string(), access.invites_json.clone());
+
+    // Members: merge only members removed by the startup guard; never clobber new members or
+    // explicit removals.
+    if !access.removed_members.is_empty() {
+        let incoming_owner = session_obj
+            .get("owner_user_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if reason.is_some_and(is_member_removal_reason) && removed_user_id.is_none() {
+            mutations.push(PreservedMutation::ClearRoomRemovedMembers {
+                session_id: id.clone(),
+            });
+        } else {
+            if let Some(uid) = removed_user_id {
+                mutations.push(PreservedMutation::RemoveRoomMember {
+                    session_id: id.clone(),
+                    user_id: uid.to_string(),
+                });
+            }
+            if let Some(new_owner) = incoming_owner
+                .as_deref()
+                .filter(|owner| *owner != access.owner_user_id)
+            {
+                mutations.push(PreservedMutation::RemoveRoomMember {
+                    session_id: id.clone(),
+                    user_id: new_owner.to_string(),
+                });
+            }
+            let incoming_members = session_obj
+                .entry("members".to_string())
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if let Some(items) = incoming_members.as_array_mut() {
+                let incoming_keys: std::collections::BTreeSet<String> =
+                    items.iter().filter_map(member_key).collect();
+                for removed in &access.removed_members {
+                    let Some(uid) = member_key(removed) else {
+                        continue;
+                    };
+                    if removed_user_id == Some(uid.as_str())
+                        || incoming_owner.as_deref() == Some(uid.as_str())
+                    {
+                        continue;
+                    }
+                    if incoming_keys.contains(&uid) {
+                        mutations.push(PreservedMutation::RemoveRoomMember {
+                            session_id: id.clone(),
+                            user_id: uid,
+                        });
+                        continue;
+                    }
+                    items.push(removed.clone());
+                }
+            }
+        }
     }
-    if access
-        .workflow_publications_json
-        .as_array()
-        .is_some_and(|items| !items.is_empty())
-    {
-        session_obj.insert(
-            "workflow_publications".to_string(),
-            access.workflow_publications_json.clone(),
-        );
+
+    // Invites: merge only startup-removed invites; incoming invites with the same invite_id
+    // (e.g. revoked or incremented) always win.
+    if !access.removed_invites.is_empty() {
+        if let Some(iid) = revoked_invite_id {
+            mutations.push(PreservedMutation::RemoveRoomInvite {
+                session_id: id.clone(),
+                invite_id: iid.to_string(),
+            });
+        }
+        let existing_keys: std::collections::BTreeSet<String> = session_obj
+            .get("invites")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(invite_key)
+            .collect();
+        let mut to_append = Vec::new();
+        for removed in &access.removed_invites {
+            let Some(iid) = invite_key(removed) else {
+                continue;
+            };
+            if revoked_invite_id == Some(iid.as_str()) {
+                continue;
+            }
+            if existing_keys.contains(&iid) {
+                mutations.push(PreservedMutation::RemoveRoomInvite {
+                    session_id: id.clone(),
+                    invite_id: iid,
+                });
+                continue;
+            }
+            to_append.push(removed.clone());
+        }
+        if !to_append.is_empty() {
+            let incoming_invites = session_obj
+                .entry("invites".to_string())
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if let Some(items) = incoming_invites.as_array_mut() {
+                items.extend(to_append);
+            }
+        }
+    }
+
+    // Workflow publications: merge only startup-removed publications; incoming publications with
+    // the same id (e.g. disabled or updated) always win.
+    if !access.removed_workflow_publications.is_empty() {
+        if reason.is_some_and(is_publication_removal_reason) && removed_publication_id.is_none() {
+            mutations.push(PreservedMutation::ClearRoomRemovedWorkflowPublications {
+                session_id: id.clone(),
+            });
+        } else {
+            if let Some(pid) = removed_publication_id {
+                mutations.push(PreservedMutation::RemoveRoomWorkflowPublication {
+                    session_id: id.clone(),
+                    publication_id: pid.to_string(),
+                });
+            }
+            let existing_keys: std::collections::BTreeSet<String> = session_obj
+                .get("workflow_publications")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(publication_key)
+                .collect();
+            let mut to_append = Vec::new();
+            for removed in &access.removed_workflow_publications {
+                let Some(pid) = publication_key(removed) else {
+                    continue;
+                };
+                if removed_publication_id == Some(pid.as_str()) {
+                    continue;
+                }
+                if existing_keys.contains(&pid) {
+                    mutations.push(PreservedMutation::RemoveRoomWorkflowPublication {
+                        session_id: id.clone(),
+                        publication_id: pid,
+                    });
+                    continue;
+                }
+                to_append.push(removed.clone());
+            }
+            if !to_append.is_empty() {
+                let incoming_pubs = session_obj
+                    .entry("workflow_publications".to_string())
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                if let Some(items) = incoming_pubs.as_array_mut() {
+                    items.extend(to_append);
+                }
+            }
+        }
     }
 }
 
-fn restore_preserved_agent_object(
+fn merge_preserved_agent_object(
     agent_obj: &mut serde_json::Map<String, serde_json::Value>,
     preserved: &BTreeMap<String, PreservedAgentPermissions>,
+    revoked_grant: Option<&(String, String)>,
+    explicit_permission_change: bool,
+    mutations: &mut Vec<PreservedMutation>,
 ) {
     let Some(id) = agent_obj
         .get("id")
@@ -422,31 +1024,98 @@ fn restore_preserved_agent_object(
     let Some(perms) = preserved.get(&id) else {
         return;
     };
-    if perms
-        .extension_grants_json
-        .as_array()
-        .is_some_and(|items| !items.is_empty())
-    {
-        agent_obj.insert(
-            "extension_grants".to_string(),
-            perms.extension_grants_json.clone(),
-        );
-    }
-    match &perms.permission_level_override_json {
-        Some(value) => {
-            agent_obj.insert("permission_level_override".to_string(), value.clone());
+
+    // Extension grants: merge ONLY grants removed by the startup guard. Untouched grants revoked
+    // during the session stay absent, newly added grants stay present, and an explicit revoke of a
+    // startup-hidden grant drops it from the preserved set too.
+    if !perms.removed_extension_grants.is_empty() {
+        if let Some((r_kind, r_name)) = revoked_grant {
+            if perms
+                .removed_extension_grants
+                .iter()
+                .any(|item| grant_key(item).as_ref() == Some(&(r_kind.clone(), r_name.clone())))
+            {
+                mutations.push(PreservedMutation::RemoveAgentGrant {
+                    agent_id: id.clone(),
+                    kind: r_kind.clone(),
+                    name: r_name.clone(),
+                });
+            }
         }
-        None => {
-            agent_obj.remove("permission_level_override");
+        let existing_keys: std::collections::BTreeSet<(String, String)> = agent_obj
+            .get("extension_grants")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(grant_key)
+            .collect();
+        let mut to_append = Vec::new();
+        for removed in &perms.removed_extension_grants {
+            let Some((kind, name)) = grant_key(removed) else {
+                continue;
+            };
+            if revoked_grant == Some(&(kind.clone(), name.clone())) {
+                continue;
+            }
+            if existing_keys.contains(&(kind.clone(), name.clone())) {
+                mutations.push(PreservedMutation::RemoveAgentGrant {
+                    agent_id: id.clone(),
+                    kind,
+                    name,
+                });
+                continue;
+            }
+            to_append.push(removed.clone());
+        }
+        if !to_append.is_empty() {
+            let incoming_grants = agent_obj
+                .entry("extension_grants".to_string())
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if let Some(items) = incoming_grants.as_array_mut() {
+                items.extend(to_append);
+            }
         }
     }
-    if perms.parent_limit_waived {
-        agent_obj.insert(
-            "parent_limit_waived".to_string(),
-            serde_json::Value::Bool(true),
-        );
-    } else {
-        agent_obj.remove("parent_limit_waived");
+
+    // Permission level override: restore ONLY if the startup guard actually changed it and the
+    // person has not changed it during the session.
+    if let Some((orig_val, guard_val)) = &perms.permission_level_override {
+        let incoming_val = agent_obj
+            .get("permission_level_override")
+            .filter(|value| !value.is_null());
+        if explicit_permission_change || incoming_val != Some(guard_val) {
+            mutations.push(PreservedMutation::ClearAgentPermissionLevelOverride {
+                agent_id: id.clone(),
+            });
+        } else {
+            match orig_val {
+                Some(value) => {
+                    agent_obj.insert("permission_level_override".to_string(), value.clone());
+                }
+                None => {
+                    agent_obj.remove("permission_level_override");
+                }
+            }
+        }
+    }
+
+    // Parent limit waiver: restore ONLY if the startup guard cleared it from true to false and
+    // the person has not explicitly updated it during the session.
+    if perms.cleared_parent_limit_waived {
+        let incoming_waived = agent_obj
+            .get("parent_limit_waived")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if explicit_permission_change || incoming_waived {
+            mutations.push(PreservedMutation::ClearAgentParentLimitWaived {
+                agent_id: id.clone(),
+            });
+        } else {
+            agent_obj.insert(
+                "parent_limit_waived".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
     }
 }
 

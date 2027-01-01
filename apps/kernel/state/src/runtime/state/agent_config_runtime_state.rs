@@ -1243,6 +1243,18 @@ impl KernelRuntimeState {
             let moved = self.owned.recheck_subtree_decisions(agent_id)?;
             self.finish_moved_decisions(&moved).await?;
         }
+        if permission_level_override.is_some() {
+            self.owned
+                .durable_state_store
+                .startup_set_aside()
+                .note_explicit_agent_permission_level_change(agent_id);
+        }
+        if waive_parent_limit.is_some() {
+            self.owned
+                .durable_state_store
+                .startup_set_aside()
+                .note_explicit_agent_parent_limit_waived_change(agent_id);
+        }
         self.append_agent_durable_event("agent.updated", &agent, None)
             .await?;
         self.invalidate_workflow_copies_after_source_agent_change(session_id, agent_id)?;

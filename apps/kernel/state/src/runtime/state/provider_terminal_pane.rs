@@ -103,6 +103,12 @@ impl KernelRuntimeState {
             self.finish_moved_decisions(&moved).await?;
         }
         // The agent as it now is, every reported field applied, survives a restart.
+        if permission_level.is_some() {
+            owned
+                .durable_state_store
+                .startup_set_aside()
+                .note_explicit_agent_permission_level_change(&agent_id);
+        }
         let agent = owned.agent_store.get_agent(&agent_id)?;
         self.append_agent_durable_event("agent.updated", &agent, None)
             .await?;
