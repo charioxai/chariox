@@ -4143,16 +4143,64 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
       const layers = found.map(layer).filter(Boolean);
+      const pushCoverRect = (list, rx, ry, rw, rh) => {
+        if (!(rw > 0 && rh > 0)) return false;
+        const pad = 4;
+        const cx = Math.max(left, rx - pad), cy = Math.max(top, ry - pad);
+        const cx2 = Math.min(right, rx + rw + pad), cy2 = Math.min(bottom, ry + rh + pad);
+        if (cx2 > cx && cy2 > cy) {
+          list.push([cx - nbox[0], cy - nbox[1], cx2 - cx, cy2 - cy]);
+          return true;
+        }
+        return false;
+      };
+      const collectCoverRects = (list, at) => {
+        let added = false;
+        const [bx, by, bw, bh] = box(at);
+        if (pushCoverRect(list, bx, by, bw, bh)) added = true;
+        if (closedHosts.has(at)) {
+          const cb = closedInk(at, topBox(at)) ?? topBox(at);
+          if (pushCoverRect(list, cb[0], cb[1], cb[2], cb[3])) added = true;
+        }
+        if (at.shadowRoot && typeof at.shadowRoot.querySelectorAll === 'function') {
+          let count = 0;
+          for (const inner of at.shadowRoot.querySelectorAll('*')) {
+            if (++count > 64) break;
+            if (!inner || inner.nodeType !== 1) continue;
+            const istyle = styleAt(inner);
+            if (istyle.visibility !== 'visible' || Number(istyle.opacity) <= 0.01) continue;
+            const [ix, iy, iw, ih] = box(inner);
+            if (iw > 0 && ih > 0 && ix < right && ix + iw > left && iy < bottom && iy + ih > top) {
+              if (pushCoverRect(list, ix, iy, iw, ih)) added = true;
+            }
+          }
+        }
+        return added;
+      };
       if (!layers.length) {
-        if (opaqueCount > 0) return null;
-        if (over.some(hits => hits.some(at => at && !at.contains(node) && !node.contains(at) && (at.shadowRoot != null || closedHosts.has(at) || (fixedOrSticky(at) && visibleCover(at)))))) return null;
+        const covers = new Set();
+        for (const list of opaquePerPoint) for (const at of list) covers.add(at);
+        for (const hits of over) {
+          for (const at of hits) {
+            if (at && !at.contains(node) && !node.contains(at) && (at.shadowRoot != null || closedHosts.has(at) || (fixedOrSticky(at) && visibleCover(at)))) {
+              covers.add(at);
+            }
+          }
+        }
         for (const otherId of opaque) {
           const other = nodes.get(otherId);
           if (!other || other === node || !other.isConnected || !closedHosts.has(other) || other.contains(node) || node.contains(other) || invisible(other)) continue;
           const ob = closedInk(other, topBox(other)) ?? topBox(other);
-          if (ob[2] > 0 && ob[3] > 0 && ob[0] < right && ob[0] + ob[2] > left && ob[1] < bottom && ob[1] + ob[3] > top) return null;
+          if (ob[2] > 0 && ob[3] > 0 && ob[0] < right && ob[0] + ob[2] > left && ob[1] < bottom && ob[1] + ob[3] > top) covers.add(other);
         }
-        return [];
+        if (!covers.size) return [];
+        const mask = [];
+        for (const at of covers) {
+          if (!collectCoverRects(mask, at)) return null;
+        }
+        const totalArea = (right - left) * (bottom - top);
+        if (!mask.length || mask.some(([, , mw, mh]) => mw * mh >= totalArea * 0.95)) return null;
+        return { layers: [], exclude: [], mask };
       }
       if (opaqueCount >= 3 || [...allOpaque].some(coversArea)) {
         const exclude = [];

@@ -245,11 +245,12 @@ test('layered video retiring while partially covered by a fixed cookie notice sk
     return stack
   }
 
+  const clearCalls: Array<[number, number, number, number]> = []
   const makeCanvas = () => {
     const c: any = {
       width: 500, height: 500, dataset: {} as Record<string, string>, style: makeStyleBag(), ownerDocument: owner,
-      getContext: () => ({ clearRect() {}, drawImage() {} }),
-      toDataURL: () => 'data:image/jpeg;base64,FAKE_COOKIE_FRAME',
+      getContext: () => ({ clearRect(x: number, y: number, w: number, h: number) { clearCalls.push([x, y, w, h]) }, drawImage() {} }),
+      toDataURL: (type = 'image/png') => `data:${type};base64,FAKE_FRAME`,
       captureStream: () => ({ getVideoTracks: () => [{ requestFrame() {}, stop() {} }], getTracks: () => [{ stop() {} }] }),
     }
     return c
@@ -259,18 +260,21 @@ test('layered video retiring while partially covered by a fixed cookie notice sk
     defaultView: { devicePixelRatio: 1 },
     createElement: (tag: string) => (tag === 'canvas' ? makeCanvas() : makeEl(tag, null, rect(0, 0, 0, 0))),
   }
+  // Pre-seed the kernel's clean overlay-masked blob tile on the video before retiring under the cookie notice:
+  // close() must skip overwriting it with a lagging screen-cutout JPEG hold so the clean blob tile stays visible at 0 ms.
+  video.style.setProperty('background-image', 'url("blob:clean-kernel-tile")')
   const surface = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
   const src = makeCanvas()
   surface.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
   surface.close()
-  assert.equal(video.style.getPropertyValue('background-image'), '', 'layered video obstructed by fixed cookie notice must not freeze a retirement still')
+  assert.equal(video.style.getPropertyValue('background-image'), 'url("blob:clean-kernel-tile")', 'partially covered layered video must preserve clean kernel blob tile instead of freezing a lagging screen-cutout hold')
 
-  // Once unobstructed (cookie notice gone / scrolled clear), layered video still captures its in-place hold cleanly.
+  // Once unobstructed (cookie notice gone / scrolled clear), layered video still captures its JPEG in-place hold cleanly.
   cookieNotice.remove()
   const surface2 = await openMirror2RegionSurface(video, [500, 500], owner, () => () => {})
   surface2.present(src, { x: 0, y: 0, width: 500, height: 500, scale: 1, layered: true }, { snapshot: () => true } as any)
   surface2.close()
-  assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, 'unobstructed video keeps in-place retirement hold')
+  assert.match(video.style.getPropertyValue('background-image'), /^url\("data:image\/jpeg/, 'unobstructed video keeps JPEG in-place retirement hold')
 })
 
 test('Row 3087: fading backdrop whose final layered frame arrives inside the 120 ms throttle window clears on trailing recheck', async t => {

@@ -3443,6 +3443,7 @@ export class Mirror2 {
     if (reset || !stream.opaqueStills) stream.opaqueStills = new Set();
     // Regions whose viewer still is a real picture (not CLEAR_STILL): a clear readback replaces one only when proven (own.flat).
     if (reset || !stream.realStills) stream.realStills = new Set();
+    if (reset || !stream.maskedVideoStills) stream.maskedVideoStills = new Set();
     // Closed-root hosts whose viewer currently draws an external ink still (`b.ink`) and hosts cleared once their modal closed.
     if (reset || !stream.inkStills) stream.inkStills = new Set();
     if (reset || !stream.dormantInkStills) stream.dormantInkStills = new Set();
@@ -3495,6 +3496,7 @@ export class Mirror2 {
       stream.videoStills.delete(id);
       stream.tileHashes.delete(id);
       stream.realStills.delete(id);
+      stream.maskedVideoStills.delete(id);
       stream.opaqueStills.delete(id);
       stream.unreadableStills.delete(id);
     };
@@ -3520,6 +3522,7 @@ export class Mirror2 {
           stream.videoStills.delete(victim);
           stream.tileHashes.delete(victim);
           stream.realStills.delete(victim);
+          stream.maskedVideoStills.delete(victim);
           stream.opaqueStills.delete(victim);
           stream.unreadableStills.delete(victim);
           offscreenCount--;
@@ -3532,6 +3535,7 @@ export class Mirror2 {
         stream.videoStills.delete(victim);
         stream.tileHashes.delete(victim);
         stream.realStills.delete(victim);
+        stream.maskedVideoStills.delete(victim);
         stream.opaqueStills.delete(victim);
         stream.unreadableStills.delete(victim);
         out.push({ node_id: victim, x: 0, y: 0, width: 1, height: 1, data_base64: CLEAR_STILL });
@@ -3554,7 +3558,7 @@ export class Mirror2 {
       budget -= tile.data_base64.length;
       out.push({ node_id: id, ...tile });
       if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id);
-      if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else { stream.realStills.add(id); stream.unreadableStills.delete(id); }
+      if (tile.data_base64 === CLEAR_STILL) { stream.realStills.delete(id); stream.maskedVideoStills.delete(id); } else { stream.realStills.add(id); stream.unreadableStills.delete(id); }
       return true;
     };
     if (missingInk.length) {
@@ -3620,7 +3624,7 @@ export class Mirror2 {
       // YM-C1: a transformed, faded or stacked canvas whose own pixels read clear shows the page through it: a transparent
       // still replaces the viewer's placeholder (its screenshot would hold its compositing, applied again by the mirror).
       if (own?.clear) { if (b.distorted && b.distorted !== 'canvas') { if (own.flat || !stream.realStills.has(b.id)) send(b.id, { x: 0, y: 0, width: b.box[2], height: b.box[3], data_base64: CLEAR_STILL }); } else if (!b.startOnly) shots.push(b); if (b.startOnly) markUnreadable(b); }
-      else if (own && typeof own.data_base64 === 'string') { if (send(b.id, own) && b.video) trackVideoStill(b.id); }
+      else if (own && typeof own.data_base64 === 'string') { if (send(b.id, own) && b.video) { stream.maskedVideoStills.delete(b.id); trackVideoStill(b.id); } }
       // A distorted region's screenshot already holds its compositing: as the element's background the mirrored DOM
       // would apply the transform/opacity again, so such a region carries no still (its video lease shows it).
       // The canvas marker only selects video placement; its untransformed PNG fallback remains valid.
@@ -3648,34 +3652,48 @@ export class Mirror2 {
     boxes = shots;
     const readVideoLayers = async b => {
       const slot = slotOf(b.id), owner = slot ? stream.frameSlots?.get(slot)?.child : world;
-      if (!owner) return { layers: [], exclude: [] };
+      if (!owner) return { layers: [], exclude: [], mask: [] };
       const raw = await this.evaluate(owner, `${owner.ref}.videoLayers(${JSON.stringify(slot ? localId(b.id) : b.id)})`).catch(() => []);
       if (raw === null) return null;
-      if (Array.isArray(raw)) return { layers: raw, exclude: [] };
-      return { layers: Array.isArray(raw?.layers) ? raw.layers : [], exclude: Array.isArray(raw?.exclude) ? raw.exclude : [] };
+      if (Array.isArray(raw)) return { layers: raw, exclude: [], mask: [] };
+      return {
+        layers: Array.isArray(raw?.layers) ? raw.layers : [],
+        exclude: Array.isArray(raw?.exclude) ? raw.exclude : [],
+        mask: Array.isArray(raw?.mask) ? raw.mask : [],
+      };
     };
-    const sameQuads = (a, b) => {
+    const sameQuads = (a, b, tol = 0) => {
       const la = a ?? [], lb = b ?? [];
       if (la.length !== lb.length) return false;
       for (let i = 0; i < la.length; i++) {
-        for (let j = 0; j < 4; j++) if (la[i]?.[j] !== lb[i]?.[j]) return false;
+        for (let j = 0; j < 4; j++) {
+          const va = la[i]?.[j], vb = lb[i]?.[j];
+          if (tol > 0 && Number.isFinite(va) && Number.isFinite(vb)) {
+            if (Math.abs(va - vb) > tol) return false;
+          } else if (va !== vb) {
+            return false;
+          }
+        }
       }
       return true;
     };
-    const sameLayerState = (a, b) => sameQuads(a?.layers, b?.layers) && sameQuads(a?.exclude, b?.exclude);
+    const sameLayerState = (a, b) => sameQuads(a?.layers, b?.layers) && sameQuads(a?.exclude, b?.exclude) && sameQuads(a?.mask, b?.mask, 4);
     const videoLayers = new Map();
     const occludedVideos = new Set();
+    const keepCleanVideos = new Set();
     for (const b of boxes) {
-      if (b.layers?.length) { videoLayers.set(b.id, { layers: b.layers, exclude: [] }); continue; }
+      if (b.layers?.length) { videoLayers.set(b.id, { layers: b.layers, exclude: [], mask: [] }); continue; }
       if (!b.video || b.foreign) continue;
       const state = await readVideoLayers(b);
       if (state === null) { occludedVideos.add(b.id); continue; }
-      if (state.layers.length) videoLayers.set(b.id, state);
+      // Keep a previously captured unmasked clean still when an overlay later slides over the video.
+      if (state.mask.length && stream.realStills.has(b.id) && !stream.maskedVideoStills.has(b.id)) { keepCleanVideos.add(b.id); continue; }
+      if (state.layers.length || state.mask.length) videoLayers.set(b.id, state);
     }
     // Never bake an opaque cover (e.g. a cookie modal) into a video's fallback still; retry at the next refresh or input.
-    if (occludedVideos.size) {
-      stream.tilesPending = true;
-      boxes = boxes.filter(b => !occludedVideos.has(b.id));
+    if (occludedVideos.size || keepCleanVideos.size) {
+      if (occludedVideos.size) stream.tilesPending = true;
+      boxes = boxes.filter(b => !occludedVideos.has(b.id) && !keepCleanVideos.has(b.id));
       if (!boxes.length) return out;
     }
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
@@ -3693,10 +3711,10 @@ export class Mirror2 {
     const captured = await this.host.screenshot(tab, clip);
     const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
     const scrollAfter = scrollBefore ? await readScroll() : null;
-    const scrolledMidCapture = stream.movedAt !== scrollMark || Boolean(scrollBefore && scrollAfter && (Math.abs(scrollAfter[0] - scrollBefore[0]) > 1 || Math.abs(scrollAfter[1] - scrollBefore[1]) > 1));
+    const scrolledMidCapture = stream.movedAt !== scrollMark || Boolean(scrollBefore && scrollAfter && (Math.abs(scrollAfter[0] - scrollBefore[0]) > 4 || Math.abs(scrollAfter[1] - scrollBefore[1]) > 4));
     if (scrolledMidCapture) {
       stream.tilesPending = true;
-      stream.tilesAt = Math.min(stream.tilesAt, Date.now() - TILE_REFRESH_MS + 150);
+      stream.tilesAt = 0;
       return out;
     }
     // Re-read videoLayers after the screenshot so a backdrop or modal that appeared or vanished mid-capture is discarded
@@ -3730,18 +3748,46 @@ export class Mirror2 {
       if (w <= 0 || h <= 0) continue;
       let still = regionPixels(frame, x, y, w, h), data;
       const entry = videoLayers.get(id);
+      const ox = x / scale + x0 - box[0], oy = y / scale + y0 - box[1];
       if (entry?.layers?.length) {
-        const ox = x / scale + x0 - box[0], oy = y / scale + y0 - box[1];
         const excludePx = entry.exclude.map(([rx, ry, rw, rh]) => {
           const ex = Math.floor((rx - ox) * scale), ey = Math.floor((ry - oy) * scale);
           return [ex, ey, Math.ceil((rx + rw - ox) * scale) - ex, Math.ceil((ry + rh - oy) * scale) - ey];
         });
         still = withoutLayers(still, entry.layers, excludePx);
       }
+      const hasMask = Boolean(entry?.mask?.length);
+      if (hasMask) {
+        const pixels = Buffer.from(still.pixels);
+        const sw = still.width, sh = still.height;
+        let maskedPx = 0;
+        const cleared = new Uint8Array(sw * sh);
+        for (const [rx, ry, rw, rh] of entry.mask) {
+          const mx0 = Math.max(0, Math.floor((rx - ox) * scale));
+          const my0 = Math.max(0, Math.floor((ry - oy) * scale));
+          const mx1 = Math.min(sw, Math.ceil((rx + rw - ox) * scale));
+          const my1 = Math.min(sh, Math.ceil((ry + rh - oy) * scale));
+          for (let py = my0; py < my1; py++) {
+            const row = py * sw;
+            for (let px = mx0; px < mx1; px++) {
+              const idx = row + px;
+              if (!cleared[idx]) { cleared[idx] = 1; maskedPx++; }
+              const off = idx * 4;
+              pixels[off] = 0; pixels[off + 1] = 0; pixels[off + 2] = 0; pixels[off + 3] = 0;
+            }
+          }
+        }
+        if (maskedPx >= sw * sh * 0.95) { stream.tilesPending = true; continue; }
+        still = { width: sw, height: sh, pixels };
+      }
       while ((data = encodePng(still.width, still.height, still.pixels)).length > shotBudget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
       if (data.length <= budget) {
-        const sent = send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
-        if (sent && b.video) trackVideoStill(id);
+        const sent = send(id, { x: ox, y: oy, width: w / scale, height: h / scale, data_base64: data });
+        if (sent && b.video) {
+          if (hasMask) { stream.maskedVideoStills.add(id); stream.tilesPending = true; }
+          else stream.maskedVideoStills.delete(id);
+          trackVideoStill(id);
+        }
         if (b.ink) { if (sent || stream.realStills.has(id)) { stream.inkStills.add(id); stream.dormantInkStills.delete(id); } }
         else if (sent) stream.inkStills.delete(id);
       }

@@ -930,7 +930,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     // Screen-cutout (layered or composited overlay) frames already contain any fixed notice, sticky header, or modal
-    // sitting over the video; freezing such a frame into a retirement hold would duplicate the notice once the video scrolls.
+    // sitting over the video, and lag scroll by 1-2 frames so DOM-aligned clearRect cannot reliably erase a moving notice;
+    // skip retirement holds when an overlay sits over the video so the kernel's clean overlay-masked tile shows at 0 ms instead.
     const layeredObstructed = Boolean((shownAt?.layered || overlay) && hasOverlayOver(element))
     if (layeredObstructed && originalVideo) releaseInPlaceHold(originalVideo)
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected && !layeredObstructed)

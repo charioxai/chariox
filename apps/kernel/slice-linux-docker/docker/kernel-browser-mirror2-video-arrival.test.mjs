@@ -12,7 +12,7 @@ import vm from 'node:vm';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 import * as mirrorMod from './kernel-browser-mirror2.mjs';
 import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
-import { encodePng } from './kernel-browser-pixels.mjs';
+import { decodePng, encodePng } from './kernel-browser-pixels.mjs';
 const { Mirror2, MAX_NEAR_VIDEO_STILLS } = mirrorMod;
 
 async function loadValidateMirror2Packet() {
@@ -924,30 +924,43 @@ test('partial fixed cookie notice or sticky header over a video (with or without
 
   const idOf = domId => snap.nodes.find(n => n.attrs?.id === domId)?.id;
   try {
-    // 1. Fixed opaque cookie notice partially covering bottom-left of drop-shadow video -> occluded (null)
+    // 1. Fixed opaque cookie notice partially covering bottom-left of drop-shadow video -> returns mask rect (NOT null!)
     activeVid = shadowVid;
     activeBanner = cookieNotice;
-    assert.equal(obs.videoLayers(idOf('vid-shadow')), null, 'partial fixed cookie notice over drop-shadow video must block viewport-crop still');
+    const mShadow = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-shadow'))));
+    assert.ok(mShadow && Array.isArray(mShadow.mask) && mShadow.mask.length >= 1, 'partial fixed cookie notice over drop-shadow video must return overlay mask rects');
+    assert.equal(mShadow.mask[0][0], 0);
+    assert.ok(mShadow.mask[0][1] <= 280 && mShadow.mask[0][2] >= 320 && mShadow.mask[0][3] >= 70, 'mask rect covers overlapped cookie region');
 
-    // 2. Same partial fixed cookie notice over plain non-shadow video (main fault) -> occluded (null)
+    // 2. Same partial fixed cookie notice over plain non-shadow video -> returns mask rect
     activeVid = plainVid;
-    assert.equal(obs.videoLayers(idOf('vid-plain')), null, 'partial fixed cookie notice over non-shadow video must also block viewport-crop still');
+    const mPlain = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-plain'))));
+    assert.ok(mPlain && Array.isArray(mPlain.mask) && mPlain.mask.length >= 1, 'partial fixed cookie notice over plain video must return overlay mask rects');
 
-    // 3. Narrow bottom-center frosted fixed notice (misses corners, hits bottom-center midpoint) -> occluded (null)
+    // 3. Narrow bottom-center frosted fixed notice (misses corners, hits bottom-center midpoint) -> returns mask rect
     activeVid = shadowVid;
     activeBanner = centerNotice;
-    assert.equal(obs.videoLayers(idOf('vid-shadow')), null, 'narrow bottom-center fixed frosted notice must block viewport-crop still');
+    const mCenter = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-shadow'))));
+    assert.ok(mCenter && Array.isArray(mCenter.mask) && mCenter.mask.length >= 1, 'narrow bottom-center fixed frosted notice must return overlay mask rects');
 
-    // 4. Open Shadow DOM cookie banner host (position:static, transparent host) over plain or drop-shadow video -> occluded (null)
+    // 4. Open Shadow DOM cookie banner host (position:static, transparent host) over plain or drop-shadow video -> returns mask rect
     activeVid = plainVid;
     activeBanner = openShadowBanner;
-    assert.equal(obs.videoLayers(idOf('vid-plain')), null, 'open shadow-host cookie banner over video must block viewport-crop still');
+    const mOpen = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-plain'))));
+    assert.ok(mOpen && Array.isArray(mOpen.mask) && mOpen.mask.length >= 1, 'open shadow-host cookie banner over video must return overlay mask rects');
 
-    // 5. Closed Shadow DOM cookie banner host (shadowRoot===null, transparent host) over plain or drop-shadow video -> occluded (null)
+    // 5. Closed Shadow DOM cookie banner host (shadowRoot===null, transparent host) over plain or drop-shadow video -> returns mask rect
     activeBanner = closedShadowBanner;
-    assert.equal(obs.videoLayers(idOf('vid-plain')), null, 'closed shadow-host cookie banner over video must block viewport-crop still');
+    const mClosed = JSON.parse(JSON.stringify(obs.videoLayers(idOf('vid-plain'))));
+    assert.ok(mClosed && Array.isArray(mClosed.mask) && mClosed.mask.length >= 1, 'closed shadow-host cookie banner over video must return overlay mask rects');
 
-    // 6. After page scrolls so video moves clear above the fixed notice (y=80..430, notice at y=500..720) -> unobstructed ([])
+    // 6. Full-video modal covering >=95% of video -> null (cannot extract free pixels)
+    const fullModal = makeNode('div', body, { x: 180, y: 200, width: 700, height: 400 }, {});
+    Object.assign(fullModal._style, { position: 'fixed', backgroundColor: 'rgb(255, 255, 255)' });
+    activeBanner = fullModal;
+    assert.equal(obs.videoLayers(idOf('vid-plain')), null, 'full-video opaque cover must return null');
+
+    // 7. After page scrolls so video moves clear above the fixed notice (y=80..430, notice at y=500..720) -> unobstructed ([])
     shadowRect.y = 80;
     plainRect.y = 80;
     activeBanner = cookieNotice;
@@ -1060,4 +1073,43 @@ test('Mirror2.tiles() falls back to viewport screenshot crop for cross-origin dr
   assert.equal(outRaced.length, 0, 'screenshot raced across a scroll must be discarded');
   assert.equal(stream.tilesPending, true, 'raced scroll must keep tilesPending=true for clean retry');
   assert.equal(stream.realStills.has('n2'), false, 'raced scroll must not mark video as having a real still');
+
+  // Partial overlay mask erases covered pixels to transparent RGBA(0,0,0,0) while keeping free video pixels,
+  // upgrades to a full clean still once scrolled clear, and never downgrades an already-clean still.
+  let layerReply = { layers: [], exclude: [], mask: [[0, 60, 200, 60]] };
+  mirror.evaluate = async (_world, expr) => {
+    if (expr.includes('.opaqueBoxes(')) return evaluatedBoxes;
+    if (expr.includes('.elementPixels(')) return null;
+    if (expr.includes('.coveredBy(')) return {};
+    if (expr.includes('.videoLayers(')) return layerReply;
+    if (expr.includes('window.scrollX')) return [0, 1200];
+    return null;
+  };
+  host.screenshot = async (_tab, clip) => {
+    screenshotCalls += 1;
+    return { data_base64: pngBytes(clip.width, clip.height, 24, 96, 180) };
+  };
+  const outMasked = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outMasked.length, 1, 'partial overlay mask emits a still of the free video region');
+  assert.equal(stream.maskedVideoStills.has('n2'), true, 'masked video still is tracked for clean upgrade');
+  assert.equal(stream.tilesPending, true, 'masked video still schedules retry to upgrade once unobstructed');
+  const decMasked = decodePng(outMasked[0].data_base64, 1);
+  // Top free pixel (10, 10) keeps original video pixel alpha=255; bottom covered pixel (10, 90) is transparent alpha=0!
+  assert.equal(decMasked.pixels[(10 * decMasked.width + 10) * 4 + 3], 255, 'free video pixel remains opaque');
+  assert.equal(decMasked.pixels[(90 * decMasked.width + 10) * 4 + 3], 0, 'covered overlay pixel is erased to transparent alpha=0');
+
+  // Once scrolled clear (mask=[]), upgrades cleanly and clears maskedVideoStills.
+  layerReply = [];
+  const outClean = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outClean.length, 1, 'unobstructed video upgrades masked still to full clean still');
+  assert.equal(stream.maskedVideoStills.has('n2'), false, 'full clean still clears maskedVideoStills');
+  const decClean = decodePng(outClean[0].data_base64, 1);
+  assert.equal(decClean.pixels[(90 * decClean.width + 10) * 4 + 3], 255, 'upgraded clean still restores bottom pixels');
+
+  // If an overlay later slides over n2, Mirror2.tiles() keeps the existing clean full still (0 screenshots!).
+  const shotsBefore = screenshotCalls;
+  layerReply = { layers: [], exclude: [], mask: [[0, 60, 200, 60]] };
+  const outKept = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outKept.length, 0, 'already-clean video keeps its unmasked still when overlay later covers part of it');
+  assert.equal(screenshotCalls, shotsBefore, 'keeping existing clean still avoids taking a degraded screenshot');
 });
