@@ -1308,11 +1308,47 @@ test('Mirror2.tiles() yields viewport-crop screenshots to queued region operatio
   assert.equal(stream.tilesPending, true, 'masked-still upgrade stays pending until grace expires');
   assert.equal(mirror.tilesDue(stream), false, 'tilesDue must stay false until grace window expires for masked still');
 
-  // An unbacked tile (!realStills.has && !maskedVideoStills.has) MUST NOT wait for the grace window so first picture is never delayed.
+  // An unbacked video (!realStills.has && !maskedVideoStills.has) gets a short 300ms post-scroll head-start
+  // on headed H.264 hosts so the viewer's SCROLL_SETTLE_MS (120ms) + display_subscribe arrives before
+  // Page.captureScreenshot() can hold stream.chain/compositor, then captures immediately once the window passes.
   stream.maskedVideoStills.delete('n2');
   stream.movedAt = Date.now() - 160;
   stream.tilesAt = 0;
+  const outUnbackedGrace = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outUnbackedGrace.length, 0, 'unbacked video defers screenshot during short 300ms post-scroll video head-start');
+  assert.equal(screenshotCalls, 1, 'must not call screenshot() during 300ms unbacked video head-start');
+  assert.equal(stream.tilesPending, true, 'head-start-deferred unbacked video stays pending');
+  assert.equal(mirror.tilesDue(stream), false, 'tilesDue stays false until 300ms head-start expires');
+
+  // Once the 300ms head-start passes (no live lease starting), the unbacked video captures its fallback still immediately.
+  stream.movedAt = Date.now() - 320;
+  stream.tilesAt = 0;
   const outUnbacked = await mirror.tiles(world, tab, stream, false, true, false, true);
-  assert.equal(outUnbacked.length, 1, 'unbacked tile must capture first still immediately without grace delay');
+  assert.equal(outUnbacked.length, 1, 'unbacked video captures first still immediately after 300ms head-start');
   assert.equal(screenshotCalls, 2);
+
+  // 7. A pre-attach live lease (hasLiveLease && !hasActiveDisplay && !hasPresentedDisplay — i.e., inside
+  //    openRegionSource / NativeWindowRegionCapture.start before attachDisplay) must ALSO count as starting so
+  //    Page.captureScreenshot() never collides with live video startup; if regionWaiting rises during async
+  //    readVideoLayers() right before screenshot(), tiles() must still yield stream.chain.
+  stream.realStills.delete('n2');
+  stream.tileHashes.clear();
+  stream.deferredVideoShots.clear();
+  stream.movedAt = Date.now() - 500;
+  stream.tilesAt = 0;
+  const liveLease = new Set(['n2']);
+  mirror.regions.hasLiveLease = (_s, id) => liveLease.has(id);
+  const outPreAttach = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outPreAttach.length, 0, 'pre-attach live lease must defer screenshot crop');
+  assert.equal(screenshotCalls, 2, 'must not call screenshot() while pre-attach live lease is starting');
+  assert.equal(stream.deferredVideoShots?.has('n2'), true, 'tracks pre-attach deferred video for backup/fallback');
+
+  // When a lease fails before presenting (failedVideoLeaseAt >= movedAt), the 300ms head-start is bypassed immediately.
+  liveLease.clear();
+  stream.movedAt = Date.now() - 160;
+  stream.failedVideoLeaseAt = new Map([['n2', Date.now()]]);
+  stream.tilesAt = 0;
+  const outAfterFail = await mirror.tiles(world, tab, stream, false, true, false, true);
+  assert.equal(outAfterFail.length, 1, 'failed live lease bypasses 300ms head-start for immediate fallback still');
+  assert.equal(screenshotCalls, 3);
 });

@@ -206,7 +206,7 @@ async function pageWheelTargets(world) {
 }
 const MOVED = Symbol('document moved');
 // An idle viewer parks one credit this long: the answer to a quiet page is one heartbeat per wait.
-const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24, POST_SCROLL_SHOT_GRACE_MS = TILE_REFRESH_MS;
+const MAX_WAIT_MS = 10_000, RESOURCE_PACKET_BYTES = 256 * 1024, RESOURCE_BYTES = 4 * 1024 * 1024, TILE_REFRESH_MS = 1000, INPUT_TILE_SETTLE_MS = 24, POST_SCROLL_SHOT_GRACE_MS = TILE_REFRESH_MS, UNBACKED_VIDEO_SHOT_GRACE_MS = 300;
 // Reject a masked video still whose unmasked pixels are just a flat background margin (e.g. a cookie notice covering
 // the video's content and leaving only an empty white top strip): marking such a blank panel as a real still would
 // hold back a clean unmasked capture once the video scrolls clear.
@@ -2834,7 +2834,7 @@ export class Mirror2 {
     return Boolean(this.regions?.hasActiveDisplay?.(stream, id));
   }
   hasStartingRegion(stream, id) {
-    return Boolean(this.regions?.hasActiveDisplay?.(stream, id)) && !this.hasPresentedRegion(stream, id);
+    return Boolean(this.regions?.hasLiveLease?.(stream, id) || this.regions?.hasActiveDisplay?.(stream, id)) && !this.hasPresentedRegion(stream, id);
   }
   scrollingTiles(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt < SETTLE_MS; }
   scrollTilesDue(stream) { return stream.scrollTilesPending === true && Date.now() - stream.movedAt >= SETTLE_MS; }
@@ -3491,6 +3491,7 @@ export class Mirror2 {
     if (reset || !stream.realStills) stream.realStills = new Set();
     if (reset || !stream.maskedVideoStills) stream.maskedVideoStills = new Set();
     if (reset || !stream.deferredVideoShots) stream.deferredVideoShots = new Set();
+    if (reset || !stream.failedVideoLeaseAt) stream.failedVideoLeaseAt = new Map();
     // Closed-root hosts whose viewer currently draws an external ink still (`b.ink`) and hosts cleared once their modal closed.
     if (reset || !stream.inkStills) stream.inkStills = new Set();
     if (reset || !stream.dormantInkStills) stream.dormantInkStills = new Set();
@@ -3546,6 +3547,7 @@ export class Mirror2 {
       stream.realStills.delete(id);
       stream.maskedVideoStills.delete(id);
       stream.deferredVideoShots.delete(id);
+      stream.failedVideoLeaseAt.delete(id);
       stream.opaqueStills.delete(id);
       stream.unreadableStills.delete(id);
     };
@@ -3704,14 +3706,29 @@ export class Mirror2 {
     // on headed H.264 hosts before refreshing an ALREADY-BACKED tile via slow viewport screenshot crop, so live
     // video startup is never queued behind a still upgrade while unbacked tiles still get their first still at once.
     if (this.host.h264 !== false && this.host.chromium?.display && stream.movedAt > 0) {
+      const nowMs = Date.now();
       const graceUntil = stream.movedAt + POST_SCROLL_SHOT_GRACE_MS;
-      if (Date.now() < graceUntil) {
+      if (nowMs < graceUntil) {
         const backedShots = shots.filter(b => stream.realStills.has(b.id) || stream.maskedVideoStills.has(b.id));
         if (backedShots.length) {
           stream.tilesAt = Math.min(stream.tilesAt, graceUntil - TILE_REFRESH_MS);
           stream.tilesPending = true;
           const backedIds = new Set(backedShots.map(b => b.id));
           shots.splice(0, shots.length, ...shots.filter(b => !backedIds.has(b.id)));
+          if (!shots.length) return out;
+        }
+      }
+      // Give an unbacked <video> a short post-scroll head-start so the viewer's SCROLL_SETTLE_MS (120 ms) +
+      // display_subscribe reaches Mirror2Regions.resolve() before a slow Page.captureScreenshot() can hold
+      // stream.chain/compositor; bypassed at once if a live video lease already failed for this scroll.
+      const videoGraceUntil = stream.movedAt + UNBACKED_VIDEO_SHOT_GRACE_MS;
+      if (nowMs < videoGraceUntil) {
+        const freshVideos = shots.filter(b => b.video && !stream.realStills.has(b.id) && !stream.maskedVideoStills.has(b.id) && (stream.failedVideoLeaseAt.get(b.id) ?? 0) < stream.movedAt);
+        if (freshVideos.length) {
+          stream.tilesAt = Math.min(stream.tilesAt, videoGraceUntil - TILE_REFRESH_MS);
+          stream.tilesPending = true;
+          const freshIds = new Set(freshVideos.map(b => b.id));
+          shots.splice(0, shots.length, ...shots.filter(b => !freshIds.has(b.id)));
           if (!shots.length) return out;
         }
       }
@@ -3790,6 +3807,21 @@ export class Mirror2 {
     };
     const scrollBefore = boxes.find(b => Array.isArray(b.scroll) && b.scroll.length === 2)?.scroll ?? await readScroll();
     if (stream.movedAt !== scrollMark) { stream.tilesPending = true; return out; }
+    if ((stream.regionWaiting ?? 0) > 0) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    if (this.host.h264 !== false && this.host.chromium?.display) {
+      const lateStarting = boxes.filter(b => this.hasStartingRegion(stream, b.id));
+      if (lateStarting.length) {
+        for (const b of lateStarting) {
+          if (b.video && !stream.realStills.has(b.id)) {
+            stream.deferredVideoShots.add(b.id);
+            stream.tilesPending = true;
+          }
+        }
+        const lateIds = new Set(lateStarting.map(b => b.id));
+        boxes = boxes.filter(b => !lateIds.has(b.id));
+        if (!boxes.length) return out;
+      }
+    }
     const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: 1 };
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
