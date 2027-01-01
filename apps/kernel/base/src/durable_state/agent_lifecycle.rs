@@ -3175,7 +3175,11 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     e.arrived_at_ms = Some(crate::session::unix_epoch_ms());
     save_event(tx, &e)?;
     // An explicit wait still needs its own wake when the finish was only filed.
-    if let Some(task) = e.occurrence_id.strip_prefix("child-finished-").filter(|_| !e.quiet_notice()) {
+    if let Some(task) = e
+        .occurrence_id
+        .strip_prefix("child-finished-")
+        .filter(|_| !e.quiet_notice())
+    {
         tx.execute("UPDATE agent_inbox SET payload=json_set(payload,'$.state','handled') WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind') IN ('source_completed','source_lost') AND json_extract(payload,'$.state')='pending'", params![room, agent, format!("task-terminal-{task}")]).map_err(sql)?;
     }
     Ok(e)

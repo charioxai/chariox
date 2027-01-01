@@ -359,19 +359,27 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 "SELECT terminal_outcome_recorded FROM agent_tasks WHERE task_id=?1 AND room_id=?2",
                 params![task,room], |row| row.get(0)
             ).optional().map_err(sql)?;
-            let Some(settled) = settled else { return Ok(Outcome::Saved) };
+            let Some(settled) = settled else {
+                return Ok(Outcome::Saved);
+            };
             // Only a quiet progress report for an assigned result leaves a
             // second telling due. Record that fact atomically with the event.
             let mut progress = false;
             if let Some(mut e) = event {
-                if e.payload["success"] == true && e.payload["deadline_reached"] != true
+                if e.payload["success"] == true
+                    && e.payload["deadline_reached"] != true
                     && e.payload["continues_in_task"].is_null()
-                    && e.payload["background_work_still_running"].as_array().is_some_and(|v| !v.is_empty())
+                    && e.payload["background_work_still_running"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty())
                     && finish_notice::assignment(tx, &e)? == Some(finish_notice::Notify::Results)
                 {
                     if settled {
                         // The terminal claim won the race with this delivery.
-                        e.payload.as_object_mut().unwrap().remove("background_work_still_running");
+                        e.payload
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("background_work_still_running");
                     } else {
                         progress = true;
                         e.occurrence_id = format!("child-progress-{task}");
@@ -382,7 +390,11 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             tx.execute(
                 "UPDATE agent_source_occurrences SET success=1,public_answer=?3
                  WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published'",
-                params![room, publication_source(&task), progress.then_some(r#"{"progress":true}"#)],
+                params![
+                    room,
+                    publication_source(&task),
+                    progress.then_some(r#"{"progress":true}"#)
+                ],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)

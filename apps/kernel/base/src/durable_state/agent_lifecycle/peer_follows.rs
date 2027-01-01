@@ -79,7 +79,12 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     )
 }
 
-pub(super) fn add_column(db: &Connection, table: &str, column: &str, kind: &str) -> Result<(), DaemonError> {
+pub(super) fn add_column(
+    db: &Connection,
+    table: &str,
+    column: &str,
+    kind: &str,
+) -> Result<(), DaemonError> {
     let has: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",

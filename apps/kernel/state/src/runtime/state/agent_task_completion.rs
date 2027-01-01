@@ -289,7 +289,9 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         // The successful turn that left work running is progress. Its id
         // must not consume the task's eventual result on either kernel.
-        let occurrence = if !progress && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
+        let occurrence = if !progress
+            && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
+        {
             format!("task-terminal-{}", task.task_id)
         } else {
             format!("task-terminal-turn-{}", task.prompt_id)

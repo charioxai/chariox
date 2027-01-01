@@ -721,15 +721,31 @@ fn the_creators_brief_can_be_second_in_a_peer_batch() {
 fn the_same_peer_turn_with_background_work_has_one_wake_per_choice() {
     for mode in ["results", "every_turn", "inbox_only"] {
         let f = tests::Fixture::new();
-        for (id, waiting) in [("task-terminal-turn-pick",true),("task-terminal-pick",false)] {
-            let event = record(&f.store, occurrence(
-                ROOM,LEAD,"south/orchard/elm",id,"peer_event",
-                json!({"turn":{"agent_id":"elm","turn_ref":"pick"},"success":true,"waiting":waiting,"notify":mode}),
-            ));
-            let wakes = if waiting {mode=="every_turn"} else {mode=="results"};
+        for (id, waiting) in [
+            ("task-terminal-turn-pick", true),
+            ("task-terminal-pick", false),
+        ] {
+            let event = record(
+                &f.store,
+                occurrence(
+                    ROOM,
+                    LEAD,
+                    "south/orchard/elm",
+                    id,
+                    "peer_event",
+                    json!({"turn":{"agent_id":"elm","turn_ref":"pick"},"success":true,"waiting":waiting,"notify":mode}),
+                ),
+            );
+            let wakes = if waiting {
+                mode == "every_turn"
+            } else {
+                mode == "results"
+            };
             assert_eq!(front(&f.store).is_some(), wakes, "{mode}: {id}");
-            if wakes {handled(&f.store, &event);}
+            if wakes {
+                handled(&f.store, &event);
+            }
         }
-        assert_eq!(f.store.agent_inbox(ROOM,LEAD,0).unwrap().len(),2);
+        assert_eq!(f.store.agent_inbox(ROOM, LEAD, 0).unwrap().len(), 2);
     }
 }

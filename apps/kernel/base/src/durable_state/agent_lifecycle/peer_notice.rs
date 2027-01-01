@@ -56,7 +56,7 @@ pub(super) fn facts(
         )
         .map_err(sql)?;
     let mut requesters = BTreeMap::new();
-    for brief in finish_notice::briefs(tx,room,agent,&task.task_id,kernel)? {
+    for brief in finish_notice::briefs(tx, room, agent, &task.task_id, kernel)? {
         if let Some(sender) = brief.payload["sender_agent_id"].as_str() {
             let mode = serde_json::from_value(brief.payload["notify"].clone()).unwrap_or_default();
             requesters.entry(sender.to_owned()).or_insert(mode);
@@ -90,7 +90,8 @@ pub(super) fn attach(
         EndHeardBy::Creator | EndHeardBy::CreatorAndFollower
     );
     if let Some(mode) = notice.requesters.get(agent).copied().or_else(|| {
-        (creator && (notice.started_by_creator || notice.notify.is_some())).then(|| notice.notify.unwrap_or_default())
+        (creator && (notice.started_by_creator || notice.notify.is_some()))
+            .then(|| notice.notify.unwrap_or_default())
     }) {
         payload["notify"] = serde_json::json!(mode);
     } else if heard_by == EndHeardBy::Creator {
@@ -113,7 +114,11 @@ pub(super) fn waiting_child(
     id: &str,
     facts: &PeerNotice,
 ) -> Result<(), DaemonError> {
-    let mode = facts.requesters.get(&parent.agent).copied().or(facts.notify);
+    let mode = facts
+        .requesters
+        .get(&parent.agent)
+        .copied()
+        .or(facts.notify);
     if mode.is_none() && !facts.started_by_creator {
         return Ok(());
     }
