@@ -63,15 +63,44 @@ export function syncRetryServiceTierPicks(params: {
   })
 }
 
+export interface KnownCreatingProject {
+  readonly name: string
+  readonly kind?: string | null
+  readonly status?: string | null
+  readonly workspace_id?: string | null
+  readonly workspace_ids?: readonly string[]
+}
+
+const normalizeWorkspacePath = (value: string | null | undefined): string => {
+  const trimmed = value?.trim() ?? ""
+  if (!trimmed) return ""
+  const stripped = trimmed.replace(/[\\/]+$/, "")
+  return stripped || (trimmed.startsWith("\\") ? "\\" : "/")
+}
+
+const projectOwnsWorkspace = (project: KnownCreatingProject, workspace: string): boolean => {
+  if (normalizeWorkspacePath(project.workspace_id) === workspace) return true
+  return (project.workspace_ids ?? []).some(entry => normalizeWorkspacePath(entry) === workspace)
+}
+
 export function creatingProjectName(
   projectName: string | null,
   options: Pick<NewRoomOptions, "project" | "workspaceId" | "workspaceDirectory">,
+  knownProjects: readonly KnownCreatingProject[] | null,
 ): string | null {
   if (projectName !== null) return projectName
   if (options.project.kind !== "default") return null
-  const workspace = (options.workspaceDirectory ?? options.workspaceId)?.trim().replace(/[\\/]+$/, "")
-  if (!workspace) return null
-  return workspace.split(/[\\/]/).filter(Boolean).at(-1) ?? null
+  if (knownProjects === null) return null
+  const workspace = normalizeWorkspacePath(options.workspaceDirectory ?? options.workspaceId)
+  if (!workspace || workspace === "/" || workspace === "\\") return null
+  const defaultForFolder = knownProjects.find(project => project.kind === "default" && projectOwnsWorkspace(project, workspace))
+  if (defaultForFolder) return defaultForFolder.name
+  if (knownProjects.some(project => projectOwnsWorkspace(project, workspace))) return null
+  const base = workspace.split(/[\\/]/).filter(Boolean).at(-1) ?? ""
+  if (!base || base === "." || base === ".." || /^[a-zA-Z]:$/.test(base)) return null
+  const baseKey = base.trim().toLowerCase()
+  if (knownProjects.some(project => project.name.trim().toLowerCase() === baseKey)) return null
+  return base
 }
 
 export function beginNewRoomCreation(params: {
@@ -128,7 +157,8 @@ export function beginNewRoomCreation(params: {
   const chosen = preparation && scope(preparation.requested) === scope(options)
     ? { ...options, workspaceId: preparation.ready.workspaceId, workspaceDirectory: undefined, worktree: preparation.ready.worktree, slice: preparation.ready.slice }
     : options
-  const creating: CreatingRoom = { id: `c${crypto.randomUUID()}`, provider: options.provider, model: options.model, effort: options.effort, mode: options.mode, permission: options.permission, project: creatingProjectName(projectName, chosen) }
+  const knownProjects = launchOf(navigator.launch.get(), kernelId).projects
+  const creating: CreatingRoom = { id: `c${crypto.randomUUID()}`, provider: options.provider, model: options.model, effort: options.effort, mode: options.mode, permission: options.permission, project: creatingProjectName(projectName, chosen, knownProjects) }
   const draftId = JSON.stringify([null, "creatingRoom", creating.id])
   const remembered = rememberCreationDraft(storage, principal, draftId)
   if (!remembered.saved) reportUiError("prompt-bar.draft-index", remembered.reason)

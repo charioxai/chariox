@@ -118,22 +118,85 @@ test("prototypeStyles and paneStripStyles keep .room-agent-secondary height stea
   )
 })
 
-test("creatingProjectName derives the kernel default project name from the workspace folder when Auto creates a new project", () => {
-  const fn = (promptNewRoomActions as { creatingProjectName?: (projectName: string | null, options: { project: { kind: "default" | "new" | "existing" }; workspaceId: string; workspaceDirectory?: string }) => string | null }).creatingProjectName
+test("creatingProjectName checks known kernel projects first and refuses ambiguous or unusable folder names", () => {
+  type Known = { name: string; kind?: string | null; workspace_id?: string | null; workspace_ids?: readonly string[] }
+  const fn = (promptNewRoomActions as {
+    creatingProjectName?: (
+      projectName: string | null,
+      options: { project: { kind: "default" | "new" | "existing" }; workspaceId: string; workspaceDirectory?: string },
+      knownProjects: readonly Known[] | null,
+    ) => string | null
+  }).creatingProjectName
   assert.equal(typeof fn, "function", "prompt-new-room-actions exports creatingProjectName")
+
+  // Fresh folder with loaded empty project list derives the kernel default basename.
   assert.equal(
-    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user/" }),
+    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user/" }, []),
     "user",
-    "Auto default project previews the folder basename the kernel creates instead of null / Project name",
+    "Auto default project previews the folder basename when no known project owns the folder or name",
   )
   assert.equal(
-    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user", workspaceDirectory: "/work/chariox" }),
+    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user", workspaceDirectory: "/work/chariox" }, []),
     "chariox",
     "typed workspaceDirectory takes precedence over workspaceId",
   )
   assert.equal(
-    fn!("Release", { project: { kind: "new" }, workspaceId: "/home/user" }),
+    fn!("Release", { project: { kind: "new" }, workspaceId: "/home/user" }, []),
     "Release",
     "explicit projectName is preserved unchanged",
   )
+
+  // Case 1: folder whose default project was renamed uses the known renamed project name, never the folder basename.
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/home/user/" },
+      [{ name: "Studio", kind: "default", workspace_id: "/home/user" }],
+    ),
+    "Studio",
+    "renamed default project for the same folder returns the known renamed name",
+  )
+
+  // Case 2: folder already belonging to another project (or colliding with an existing project's name) falls back to null.
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/work/repo" },
+      [{ name: "Core", kind: "named", workspace_id: "/work/repo" }],
+    ),
+    null,
+    "folder owned by a named project with another name returns null instead of guessing",
+  )
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/work/repo" },
+      [{ name: "Core", kind: "named", workspace_id: "/work/other", workspace_ids: ["/work/other", "/work/repo/"] }],
+    ),
+    null,
+    "folder listed in another project's workspace_ids returns null instead of guessing",
+  )
+  assert.equal(
+    fn!(
+      null,
+      { project: { kind: "default" }, workspaceId: "/work/b/repo" },
+      [{ name: "Repo", kind: "default", workspace_id: "/work/a/repo" }],
+    ),
+    null,
+    "folder whose basename collides case-insensitively with another project returns null so kernel disambiguation never flashes wrong name",
+  )
+  assert.equal(
+    fn!(null, { project: { kind: "default" }, workspaceId: "/home/user" }, null),
+    null,
+    "unloaded project list (null) returns null rather than guessing blindly",
+  )
+
+  // Case 3: top-level root or unusable folder names return null instead of wrong guesses.
+  for (const badPath of ["/", "///", "\\", "C:\\", "C:", "", "   ", ".", "..", "/home/.", "/home/.."]) {
+    assert.equal(
+      fn!(null, { project: { kind: "default" }, workspaceId: badPath }, []),
+      null,
+      `unusable workspace path ${JSON.stringify(badPath)} must return null`,
+    )
+  }
 })
