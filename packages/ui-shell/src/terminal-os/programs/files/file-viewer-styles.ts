@@ -45,4 +45,11 @@ export const fileViewerStyles = `
 .terminal-os [data-files-viewer] .files-vcard-bar { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) * 2); border-bottom: var(--rule); background: var(--panel); color: var(--ink); }
 .terminal-os [data-files-viewer] .files-vcard-bar .button-inverted { height: var(--density-row-compact); min-height: var(--density-row-compact); border-radius: var(--density-radius); }
 .terminal-os [data-files-viewer] :is(.files-viewer-text, .files-viewer-rendered, .files-viewer-image) { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 55%, transparent) transparent; }
+@media (max-width: 700px) {
+  .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab { height: auto; min-height: var(--touch-target); }
+  .terminal-os [data-files-viewer] .files-viewer-status > .window-action { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os [data-files-viewer] .files-viewer-status > [data-files-goto-line],
+  .terminal-os [data-files-viewer] .files-viewer-card .button-inverted,
+  .terminal-os [data-files-viewer] .files-vcard-bar .button-inverted { height: auto; min-height: var(--touch-target); }
+}
 `
