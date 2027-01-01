@@ -378,6 +378,13 @@ export function startRoomSession(deps: {
   }
   const current = (epoch: number) => !closed && generation === epoch
   const labelOf = (response: unknown): number | null => { const label = record(record(response)?.SessionState)?.agent_activity_revision; return typeof label === "number" ? label : null }
+  const releasedWaits = new Set<string>()
+  let cancelReleaseRead: (() => void) | undefined
+  const clearReleaseRead = () => {
+    cancelReleaseRead?.()
+    cancelReleaseRead = undefined
+    releasedWaits.clear()
+  }
   // A state older than the one held (a reply that crossed an event) is dropped; one with the same label is as new.
   const take = (response: unknown, interactionsAtRead = interactionRevision, readOrder?: number): boolean => {
     const label = labelOf(response)
@@ -398,6 +405,20 @@ export function startRoomSession(deps: {
     }
     if (readOrder !== undefined) acceptedStateReadOrder = readOrder
     memberAgentIds = new Set(snapshot.memberAgentIds)
+    // The writer releases its wait before the turn and any queued reply
+    // have finished settling. Their first outline can still say "open".
+    for (const agent of state.get().agents) {
+      const wait = agent.liveness?.waitingOn
+      if (wait?.kind === "provider" && wait.resource === "disk"
+        && snapshot.agents.find(next => next.id === agent.id)?.liveness?.waitingOn?.resource !== "disk") {
+        releasedWaits.add(agent.id)
+        cancelReleaseRead ??= schedule(() => {
+          const stillOpen = [...releasedWaits].some(id => state.get().transcripts[id]?.turns.at(-1)?.lifecycle === "open")
+          clearReleaseRead()
+          if (stillOpen) eventRefresh()
+        }, finishLatestMessagesMs)
+      }
+    }
     set({ ...snapshot, agents: accessSnapshot ? roomSudoBanners(snapshot.agents, accessSnapshot, deps.roomId) : snapshot.agents, taskRevision })
     ensureTranscripts()
     return true
@@ -563,6 +584,7 @@ export function startRoomSession(deps: {
   }
   const interruptReads = () => {
     generation++
+    clearReleaseRead()
     latestOutlineBases.clear()
     clearFollowedReads()
     accessFeed = false
@@ -1525,6 +1547,7 @@ export function startRoomSession(deps: {
     loadBlob,
     presentOutput,
     async close() {
+      clearReleaseRead()
       cancelPausedRead?.(); cancelPausedRead = null
       if (closed) return
       follows.clear(); followed = new Set(); listedAgents = new Set(); clearFollowedReads()
