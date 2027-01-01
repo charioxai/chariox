@@ -1266,3 +1266,122 @@ fn visitor_rights_reject_dotdot_symlinks_outside_readonly_shared_and_owners_own(
 
     remove_room(ROOM);
 }
+
+#[test]
+fn claude_hook_helper_starts_when_binary_lies_on_another_file_system() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let kernel = DummyKernelHome::new();
+    let ada = visitors_agent("ada");
+    let req = request(&kernel, &ada);
+    let place = VisitorPlace::of(ROOM, "ada");
+    place.create().unwrap();
+    let project_dir = place.ensure_claude_project_dir().unwrap();
+
+    // Place a helper binary in a separate directory and point a symlink inside the hook dir at it,
+    // matching the symlink created when the hook dir and binary lie on different file systems.
+    let other_fs_dir = kernel.home.join("other-fs-bin");
+    std::fs::create_dir_all(&other_fs_dir).unwrap();
+    let helper_bin = other_fs_dir.join("chariox-kernel-helper");
+    std::fs::write(&helper_bin, "#!/bin/sh\necho HELPER_STARTED_OK\n").unwrap();
+    std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hook_files =
+        super::super::claude::prepare_claude_native_tui_files(&req).expect("prepare hook files");
+    let hook_dir = hook_files.settings_file.parent().unwrap().to_path_buf();
+    let settings_text = std::fs::read_to_string(&hook_files.settings_file).unwrap();
+    assert!(
+        settings_text.contains(RUNTIME_HOOK_BINARY_MOUNT),
+        "settings.json should reference {RUNTIME_HOOK_BINARY_MOUNT}: {settings_text}"
+    );
+    let link_in_hook_dir = hook_dir.join(super::super::claude::CLAUDE_NATIVE_HOOK_BINARY_NAME);
+    assert!(
+        std::fs::symlink_metadata(&link_in_hook_dir).is_err(),
+        "prepare_claude_native_tui_files should not place a symlink in hook_dir"
+    );
+
+    // Even when a symlink exists in hook_dir, visible() mounts the helper at RUNTIME_HOOK_BINARY_MOUNT
+    // rather than at its original path.
+    std::os::unix::fs::symlink(&helper_bin, &link_in_hook_dir).unwrap();
+    let canonical_helper = helper_bin.canonicalize().unwrap();
+
+    let program_dir = kernel.home.join("custom-bin");
+    std::fs::create_dir_all(&program_dir).unwrap();
+    let stand_in_program = program_dir.join("claude-stand-in");
+    std::fs::write(
+        &stand_in_program,
+        format!("#!/bin/sh\n{RUNTIME_HOOK_BINARY_MOUNT}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stand_in_program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut pty_env = req.provider_account_env.clone();
+    pty_env.insert(
+        "CHARIOX_CLAUDE_SETTINGS_FILE".to_string(),
+        hook_files.settings_file.display().to_string(),
+    );
+    let (view, _) = visible(
+        &stand_in_program,
+        &kernel.workspace,
+        false,
+        &place,
+        &project_dir,
+        &pty_env,
+        VisitorHookMounts {
+            real_node: None,
+            real_hook_binary: None,
+            hook_dir: Some(&hook_dir),
+        },
+    );
+    assert!(
+        view.mounts.iter().any(|mount| matches!(
+            mount,
+            Mount::ReadOnly(src, dst)
+                if src == &canonical_helper && dst == Path::new(RUNTIME_HOOK_BINARY_MOUNT)
+        )),
+        "expected helper mounted at {RUNTIME_HOOK_BINARY_MOUNT}, got: {:?}",
+        view.mounts
+    );
+    assert!(
+        !view.mounts.iter().any(|mount| matches!(
+            mount,
+            Mount::ReadOnly(_, dst) | Mount::Writable(_, dst)
+                if dst == &helper_bin || dst == &canonical_helper
+        )),
+        "helper should not be mounted at its original path: {:?}",
+        view.mounts
+    );
+
+    if sandboxed() {
+        let launch = ProviderLaunchResult {
+            pty_env,
+            working_directory: req.working_directory.clone(),
+            ..launch_of(
+                &stand_in_program.display().to_string(),
+                vec![
+                    "--settings".to_string(),
+                    hook_files.settings_file.display().to_string(),
+                ],
+            )
+        };
+        let confined =
+            crate::provider::managed_isolation::apply_managed_provider_isolation(launch, &req)
+                .expect("launch should confine");
+        let output = crate::provider::command_from_provider_launch(confined)
+            .unwrap()
+            .output()
+            .unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && combined.contains("HELPER_STARTED_OK"),
+            "helper should start cleanly via {RUNTIME_HOOK_BINARY_MOUNT}: status={} out=\n{combined}",
+            output.status
+        );
+    }
+
+    remove_room(ROOM);
+}

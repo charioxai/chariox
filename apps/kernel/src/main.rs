@@ -20,6 +20,12 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // Tokio is the M1 async runtime baseline for the daemon because upcoming PTY,
 // process, and signal-handling work all need a shared async execution model.
 fn main() -> Result<(), chariox_kernel::DaemonError> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == chariox_kernel::CLAUDE_NATIVE_HOOK_ARG)
+    {
+        std::process::exit(chariox_kernel::run_claude_native_hook_from_process());
+    }
     allocator::configure();
     if std::env::args_os()
         .nth(1)

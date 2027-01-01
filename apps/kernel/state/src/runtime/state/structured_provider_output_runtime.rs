@@ -1170,6 +1170,49 @@ impl KernelRuntimeState {
                 );
             }
         }
+        let now_ms = crate::session::unix_epoch_ms();
+        if let Some(helpers_done_at_ms) = poll_result
+            .hook_context_delivered_at_ms
+            .or_else(|| poll_result.hook_context_delivered.then_some(now_ms))
+        {
+            owned
+                .active_turns
+                .mark_helpers_done(provider_run_id, helpers_done_at_ms);
+        }
+        let context_breakdown = poll_result.context_tokens_breakdown.or_else(|| {
+            let usage = poll_result.resolved_usage?;
+            let accounting = if adapter_key == "codex" {
+                usage.turn_accounting?
+            } else {
+                usage.turn_accounting.or(usage.accounting)?
+            };
+            crate::provider::ProviderContextTokens::from_accounting(accounting)
+        });
+        if let Some(breakdown) = context_breakdown {
+            owned
+                .active_turns
+                .note_context_usage(provider_run_id, breakdown.kept, breakdown.new);
+        }
+        let saw_reasoning_chunk = poll_result
+            .chunks
+            .iter()
+            .any(|chunk| chunk.kind == crate::terminal::TerminalOutputKind::ProviderReasoning);
+        if saw_runtime_activity
+            || poll_result.thinking_tokens.is_some()
+            || poll_result.resolved_usage.is_some()
+            || poll_result.provider_activity
+        {
+            owned
+                .active_turns
+                .mark_first_model_signal(provider_run_id, now_ms);
+        }
+        if saw_reasoning_chunk || poll_result.thinking_tokens.is_some() {
+            owned.active_turns.mark_first_thought(
+                provider_run_id,
+                now_ms,
+                poll_result.thinking_tokens,
+            );
+        }
         if saw_response_content {
             owned.note_prompt_response_content(provider_run_id);
         } else if saw_runtime_activity {
@@ -1280,6 +1323,22 @@ impl KernelRuntimeState {
             recipient_attachment_ids.clone(),
             terminal_outputs,
         );
+        for record in &records {
+            if record.kind == crate::terminal::TerminalOutputKind::ProviderOutput {
+                owned.active_turns.observe_output_for_first_sentence(
+                    provider_run_id,
+                    record.merge_key.as_deref(),
+                    &record.bytes,
+                    record.replaces,
+                    now_ms,
+                );
+            }
+        }
+        if (!completions.is_empty() || prompt_completed) && terminal_failure.is_none() {
+            owned
+                .active_turns
+                .flush_first_sentence_on_completion(provider_run_id, now_ms);
+        }
         let mut history_flush_failed = false;
         if !completions.is_empty()
             || prompt_completed

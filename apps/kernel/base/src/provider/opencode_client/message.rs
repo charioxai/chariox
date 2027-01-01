@@ -129,18 +129,56 @@ impl OpenCodeMessageInfo {
             },
         })
     }
+
+    pub fn context_tokens_breakdown(&self) -> Option<crate::provider::ProviderContextTokens> {
+        if self.role != "assistant" {
+            return None;
+        }
+        let kept = self.tokens.cache.reported_read;
+        let new = match (self.tokens.reported_input, self.tokens.cache.reported_write) {
+            (Some(base), Some(write)) => base.checked_add(write),
+            (Some(base), None) if kept.is_some() => Some(base),
+            _ => None,
+        };
+        let breakdown = crate::provider::ProviderContextTokens { kept, new };
+        breakdown.has_any().then_some(breakdown)
+    }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenCodeMessageTokens {
-    #[serde(default)]
     pub input: u64,
-    #[serde(default)]
     pub output: u64,
-    #[serde(default)]
     pub reasoning: u64,
-    #[serde(default)]
     pub cache: OpenCodeMessageCacheTokens,
+    pub reported_input: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for OpenCodeMessageTokens {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawTokens {
+            #[serde(default)]
+            input: Option<u64>,
+            #[serde(default)]
+            output: u64,
+            #[serde(default)]
+            reasoning: u64,
+            #[serde(default)]
+            cache: OpenCodeMessageCacheTokens,
+        }
+        let raw = RawTokens::deserialize(deserializer)?;
+        Ok(Self {
+            input: raw.input.unwrap_or_default(),
+            output: raw.output,
+            reasoning: raw.reasoning,
+            cache: raw.cache,
+            reported_input: raw.input,
+        })
+    }
 }
 
 impl OpenCodeMessageTokens {
@@ -149,12 +187,34 @@ impl OpenCodeMessageTokens {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenCodeMessageCacheTokens {
-    #[serde(default)]
     pub read: u64,
-    #[serde(default)]
     pub write: u64,
+    pub reported_read: Option<u64>,
+    pub reported_write: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for OpenCodeMessageCacheTokens {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawCache {
+            #[serde(default)]
+            read: Option<u64>,
+            #[serde(default)]
+            write: Option<u64>,
+        }
+        let raw = RawCache::deserialize(deserializer)?;
+        Ok(Self {
+            read: raw.read.unwrap_or_default(),
+            write: raw.write.unwrap_or_default(),
+            reported_read: raw.read,
+            reported_write: raw.write,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -235,4 +295,37 @@ pub struct OpenCodeToolTime {
 pub struct OpenCodePartTime {
     #[serde(default)]
     pub end: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OpenCodeMessageInfo;
+    use crate::provider::ProviderContextTokens;
+
+    #[test]
+    fn opencode_context_breakdown_distinguishes_reported_zero_from_missing_cache() {
+        let reported: OpenCodeMessageInfo = serde_json::from_value(serde_json::json!({
+            "id": "msg-1",
+            "sessionID": "ses-1",
+            "role": "assistant",
+            "tokens": { "input": 25, "output": 10, "cache": { "read": 0, "write": 100 } }
+        }))
+        .unwrap();
+        assert_eq!(
+            reported.context_tokens_breakdown(),
+            Some(ProviderContextTokens {
+                kept: Some(0),
+                new: Some(125),
+            })
+        );
+
+        let omitted: OpenCodeMessageInfo = serde_json::from_value(serde_json::json!({
+            "id": "msg-2",
+            "sessionID": "ses-1",
+            "role": "assistant",
+            "tokens": { "input": 25, "output": 10 }
+        }))
+        .unwrap();
+        assert_eq!(omitted.context_tokens_breakdown(), None);
+    }
 }

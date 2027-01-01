@@ -550,6 +550,7 @@ pub fn drain_opencode_events(
                     resolved_model_source,
                     resolved_variant,
                     resolved_usage_tokens_total,
+                    context_tokens_breakdown: state.active_prompt_context_tokens_breakdown,
                     model_usage: state.take_changed_prompt_model_usage(prompt_completed),
                 });
             }
@@ -711,6 +712,7 @@ pub fn drain_opencode_events(
         resolved_model_source,
         resolved_variant,
         resolved_usage_tokens_total,
+        context_tokens_breakdown: state.active_prompt_context_tokens_breakdown,
         model_usage: state.take_changed_prompt_model_usage(prompt_completed),
     })
 }

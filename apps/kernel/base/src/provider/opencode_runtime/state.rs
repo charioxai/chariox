@@ -25,6 +25,7 @@ pub struct OpenCodeEventDrainResult {
     pub resolved_model_source: Option<&'static str>,
     pub resolved_variant: Option<String>,
     pub resolved_usage_tokens_total: Option<u64>,
+    pub context_tokens_breakdown: Option<crate::provider::ProviderContextTokens>,
     pub model_usage: Vec<crate::provider::ModelTurnUsage>,
 }
 
@@ -65,6 +66,7 @@ pub struct OpenCodeRuntimeState {
     unmatched_session_error: Option<String>,
     unmatched_session_error_idle_since: Option<Instant>,
     pub active_prompt_message_usage: BTreeMap<String, crate::provider::ModelTurnUsage>,
+    pub active_prompt_context_tokens_breakdown: Option<crate::provider::ProviderContextTokens>,
     pub active_prompt_usage_dirty: bool,
     adopted_turn: bool,
     adopted_reconcile_pending: bool,
@@ -107,6 +109,7 @@ impl OpenCodeRuntimeState {
             unmatched_session_error_idle_since: None,
             native_approval_origin: None,
             active_prompt_message_usage: BTreeMap::new(),
+            active_prompt_context_tokens_breakdown: None,
             active_prompt_usage_dirty: false,
             adopted_turn: false,
             adopted_reconcile_pending: false,
@@ -143,6 +146,7 @@ impl OpenCodeRuntimeState {
         self.unmatched_session_error = None;
         self.unmatched_session_error_idle_since = None;
         self.active_prompt_message_usage.clear();
+        self.active_prompt_context_tokens_breakdown = None;
         self.active_prompt_usage_dirty = false;
     }
 
@@ -266,6 +270,7 @@ impl OpenCodeRuntimeState {
         self.unmatched_session_error = None;
         self.unmatched_session_error_idle_since = None;
         self.active_prompt_message_usage.clear();
+        self.active_prompt_context_tokens_breakdown = None;
         self.active_prompt_usage_dirty = false;
         self.last_status = Some("idle".into());
         self.baseline_existing_messages(messages);
@@ -299,6 +304,10 @@ impl OpenCodeRuntimeState {
             }
         } else {
             return;
+        }
+        if let Some(breakdown) = info.context_tokens_breakdown() {
+            self.active_prompt_context_tokens_breakdown
+                .get_or_insert(breakdown);
         }
         if let Some(usage) = info.model_turn_usage() {
             if self.active_prompt_message_usage.get(&info.id) != Some(&usage) {

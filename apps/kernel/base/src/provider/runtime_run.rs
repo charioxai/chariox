@@ -1058,6 +1058,7 @@ impl RuntimeProviderRun {
     /// of the handed-over one reaches them too.
     #[cfg(unix)]
     pub fn adopt_handed_over_hook_files(&mut self, root: &Path) {
+        crate::provider::claude::refresh_claude_hook_binary_on_adopt(root);
         let Some(planned) = self
             .pty_env
             .get(CLAUDE_HOOK_CONTEXT_FILE_ENV)
