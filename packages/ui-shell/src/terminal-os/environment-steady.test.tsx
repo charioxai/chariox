@@ -39,4 +39,9 @@ test("EnvironmentEmpty styles keep the status line and Draft/Stop button width s
     /\.terminal-os \.env-empty \.button-secondary\s*\{\s*min-width:\s*18ch;\s*justify-content:\s*center;\s*\}/,
     "Environment empty action button must reserve a steady 18ch width so 'Draft with agent' -> 'Stop' never shrinks or shifts horizontally",
   )
+  assert.match(
+    environmentStyles,
+    /@media \(max-width: 700px\)\s*\{\s*\.terminal-os \.env-empty \.button-secondary\s*\{\s*height:\s*auto;\s*min-height:\s*var\(--touch-target\);\s*\}\s*\}/,
+    "Environment empty action button must use the 44px phone touch target height at <= 700px",
+  )
 })

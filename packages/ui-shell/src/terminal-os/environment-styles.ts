@@ -53,4 +53,7 @@ export const environmentStyles = `
   .terminal-os .env-cell-remove { grid-column: 2; grid-row: 1 / 3; }
   .terminal-os .env-cell-status input { flex: 1; min-width: 0; }
 }
+@media (max-width: 700px) {
+  .terminal-os .env-empty .button-secondary { height: auto; min-height: var(--touch-target); }
+}
 `
