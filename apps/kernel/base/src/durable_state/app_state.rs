@@ -527,6 +527,13 @@ pub fn fixture_tool_catalog(store: &DurableKernelStateStore) -> Arc<EventCatalog
 }
 
 #[cfg(any(test, feature = "test-support"))]
+pub fn fixture_nutrition_installation(store: &DurableKernelStateStore) {
+    let package = test_fixtures::nutrition_package();
+    test_fixtures::install_package(store, "alice", "meals-copy", package.clone());
+    stage_fixture_release(store, &package.0, package.1);
+}
+
+#[cfg(any(test, feature = "test-support"))]
 pub fn fixture_tool_package() -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
     test_fixtures::tool_package()
 }

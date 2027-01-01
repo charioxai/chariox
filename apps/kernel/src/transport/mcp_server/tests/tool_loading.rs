@@ -2239,6 +2239,50 @@ mod row2468_immediate_app_tools {
     }
 
     #[tokio::test]
+    async fn row2940_find_installed_app_by_display_name() {
+        let token = "row2940-personal-app";
+        let (_dir, router, _, _) = app_router_in_turn(
+            "opencode",
+            OPENCODE,
+            token,
+            true,
+            crate::provider::AgentPermissionLevel::Required,
+        );
+        set_user_config(&router, "agents.assistant_tool_loading", "on_demand")
+            .await
+            .unwrap();
+        let search = || async {
+            let raw = call_text(
+                &router,
+                token,
+                "chariox.tools.find",
+                serde_json::json!({"query":"nutrition"}),
+            )
+            .await;
+            parse_tool_result(&raw)["result"]["structuredContent"]["loaded"]
+                .as_array()
+                .expect("search results")
+                .clone()
+        };
+        assert!(search().await.is_empty());
+        crate::durable_state::app_state::fixture_nutrition_installation(
+            router.runtime_state().durable_state_store(),
+        );
+        let raw = call_text(&router, token, "chariox.tools.find", serde_json::json!({
+            "call":{"name":"chariox.request_extension","arguments":{"kind":"app","name":"meals-copy"}}
+        })).await;
+        let grant = &parse_tool_result(&raw)["result"]["structuredContent"];
+        assert_eq!(grant["granted"], true, "{grant}");
+        assert_eq!(grant["tools_available"], true, "{grant}");
+        let name = &grant["tools"][0]["name"];
+        assert!(name.as_str().unwrap().starts_with("app_add_"));
+        let hits = search().await;
+        assert_eq!(hits.len(), 1, "find the installed App by its name");
+        assert_eq!(hits[0]["name"], *name);
+        assert_eq!(hits[0]["description"], "Nutrition / Meals. Log a meal.");
+    }
+
+    #[tokio::test]
     async fn row2468_assistant_first_app_bind_is_immediate_without_reload_in_upfront_and_on_demand()
     {
         for (provider, model, wire_underscores) in [
