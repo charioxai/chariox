@@ -248,7 +248,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, AHEAD_PX = 1600, AHEAD_PACKET_BYTES = 48 * 1024, AHEAD_SCROLL_WINDOW_MS = 4000, AHEAD_PAGE_BUDGET_BYTES = 2 * 1024 * 1024, SETTLE_MS = 150, SLOW_PREVIEW_SETTLE_MS = 700, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, SLOW_PREVIEW_MIN_BASE64 = 32 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, AHEAD_PX = 1600, AHEAD_PACKET_BYTES = 48 * 1024, FAST_AHEAD_PACKET_BYTES = 160 * 1024, AHEAD_SCROLL_WINDOW_MS = 4000, AHEAD_PAGE_BUDGET_BYTES = 2 * 1024 * 1024, FAST_AHEAD_PAGE_BUDGET_BYTES = 8 * 1024 * 1024, SETTLE_MS = 150, SLOW_PREVIEW_SETTLE_MS = 700, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, SLOW_PREVIEW_MIN_BASE64 = 32 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -2976,9 +2976,11 @@ export class Mirror2 {
       const dirY = stream.scrollDirY ?? 0;
       moving = (stream.movedAt ?? 0) > 0 && now - stream.movedAt < previewWindowMs;
       const scrollActive = dirY !== 0 && (stream.movedAt ?? 0) > 0 && (now - stream.movedAt) < AHEAD_SCROLL_WINDOW_MS;
-      const pipeIdle = this.inflightBulkBytes(stream) === 0;
-      const pageAheadRem = Math.max(0, AHEAD_PAGE_BUDGET_BYTES - this.aheadPageBytes(stream));
-      const allowAhead = !viewportOnly && !recent && scrollActive && pipeIdle && pageAheadRem > 0;
+      const aheadInflightCap = slowLink ? 0 : Math.floor(this.resourcePipelineBytes(stream) / 2);
+      const aheadPipeOk = this.inflightBulkBytes(stream) <= aheadInflightCap;
+      const aheadPageBudget = slowLink ? AHEAD_PAGE_BUDGET_BYTES : FAST_AHEAD_PAGE_BUDGET_BYTES;
+      const pageAheadRem = Math.max(0, aheadPageBudget - this.aheadPageBytes(stream));
+      const allowAhead = !viewportOnly && !recent && scrollActive && aheadPipeOk && pageAheadRem > 0;
       const aheadBelow = allowAhead && dirY > 0 ? AHEAD_PX : 0;
       const aheadAbove = allowAhead && dirY < 0 ? AHEAD_PX : 0;
       const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && now >= entry.pendingUntil);
@@ -3032,9 +3034,12 @@ export class Mirror2 {
       const isAhead = aheadSet.has(entry.key);
       let limit = budget;
       if (isAhead) {
-        if ((bytes > 0 && !aheadStarted) || (stream && this.inflightBulkBytes(stream) > 0)) break;
-        const pageRem = Math.max(0, AHEAD_PAGE_BUDGET_BYTES - this.aheadPageBytes(stream));
-        limit = Math.min(budget, AHEAD_PACKET_BYTES, bytes + pageRem);
+        const aheadInflightCap = slowLink ? 0 : Math.floor(this.resourcePipelineBytes(stream) / 2);
+        const aheadPacketBytes = slowLink ? AHEAD_PACKET_BYTES : FAST_AHEAD_PACKET_BYTES;
+        const aheadPageBudget = slowLink ? AHEAD_PAGE_BUDGET_BYTES : FAST_AHEAD_PAGE_BUDGET_BYTES;
+        if ((slowLink && bytes > 0 && !aheadStarted) || (stream && this.inflightBulkBytes(stream) > aheadInflightCap)) break;
+        const pageRem = Math.max(0, aheadPageBudget - this.aheadPageBytes(stream));
+        limit = Math.min(budget, aheadPacketBytes, bytes + pageRem);
         if (bytes >= limit) break;
         aheadStarted = true;
       } else if (bytes >= budget) {

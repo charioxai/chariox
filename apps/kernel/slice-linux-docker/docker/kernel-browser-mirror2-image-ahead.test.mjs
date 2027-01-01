@@ -194,11 +194,16 @@ test('materializeWorld prioritizes near > CSS > hidden > idle-only directional a
   assert.deepEqual(outRecent.map(r => r.key), [], 'recentInput must not spend budget on scroll-ahead images');
   assert.equal(nearCalls().at(-1), 'm.nearImages(800)');
 
-  // 3. Active scroll + bulk bytes still in flight on the line suppresses ahead.
+  // 3. Active scroll + saturated inflight bytes (> pipeline/2 on fast link, or > 0 on slow link) suppresses ahead.
   stream.inputAt = 0;
-  stream.inflightBulk.set(2, { bytes: 64 * 1024, sentAt: Date.now() });
+  stream.inflightBulk.set(2, { bytes: 180 * 1024, sentAt: Date.now() });
   const outBusy = await mirror.materializeWorld(world, [...stream.resources.values()].filter(e => !e.sent), 0, 256 * 1024, stream);
-  assert.deepEqual(outBusy.map(r => r.key), [], 'inflight bulk bytes must suppress scroll-ahead');
+  assert.deepEqual(outBusy.map(r => r.key), [], 'saturated inflight bulk bytes must suppress scroll-ahead on fast links');
+  stream.inflightBulk.set(2, { bytes: 64 * 1024, sentAt: Date.now() });
+  stream.ackRttMs = 400; // slow link still requires idle pipe (0 inflight)
+  const outSlowBusy = await mirror.materializeWorld(world, [...stream.resources.values()].filter(e => !e.sent), 0, 256 * 1024, stream);
+  assert.deepEqual(outSlowBusy.map(r => r.key), [], 'any inflight bulk bytes must suppress scroll-ahead on slow links');
+  stream.ackRttMs = 0;
   stream.inflightBulk.clear();
 
   // 4. Stale scroll (scrolled > 4s ago) suppresses ahead.
@@ -221,11 +226,11 @@ test('materializeWorld prioritizes near > CSS > hidden > idle-only directional a
   assert.equal(nearCalls().at(-1), 'm.nearImages(800,0,1600)');
 });
 
-test('ahead images yield whenever a visible near image is waiting, ship in <=48KB pieces, and share one fixed page byte cap across viewers', async () => {
-  // Build a ~90KB PNG payload (base64 ~120KB > 48KB AHEAD_PACKET_BYTES)
+test('ahead images yield whenever a visible near image is waiting, respect fast/slow piece caps, and share one fixed page byte cap across viewers', async () => {
+  // Build a ~150KB PNG payload (base64 ~200KB > 160KB FAST_AHEAD_PACKET_BYTES > 48KB AHEAD_PACKET_BYTES)
   const bigPng = Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'),
-    Buffer.alloc(90 * 1024, 0x41),
+    Buffer.alloc(150 * 1024, 0x41),
   ]);
   const world = { frame: { loaderId: 'D1' }, ref: 'm' };
   const makeStream = (id) => ({
@@ -238,40 +243,50 @@ test('ahead images yield whenever a visible near image is waiting, ship in <=48K
     ]),
     frameSlots: new Map(),
   });
-  const s1 = makeStream('s1'), s2 = makeStream('s2');
+  const s1 = makeStream('s1'), s2 = makeStream('s2'), sSlow = makeStream('sSlow');
+  sSlow.ackRttMs = 400;
   const host = {
     tabs: new Map([['t', { tab_id: 't', target_id: 'T', document_id: 'D1' }]]),
     browser: { documentIdsByTarget: new Map([['T', 'D1']]) },
   };
-  const mirror = new Mirror2({ host, require: () => s1, assertWebTab: () => {}, streams: new Map([['s1', s1], ['s2', s2]]) });
+  const mirror = new Mirror2({ host, require: () => s1, assertWebTab: () => {}, streams: new Map([['s1', s1], ['s2', s2], ['sSlow', sSlow]]) });
   mirror.readSource = async () => ({ body: bigPng, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
-  mirror.evaluate = async () => ({
-    near: [['rNearWait', 400, 300, 120000]],
-    hidden: [],
-    ahead: [['rAheadBig', 400, 300, 0]],
-    all: ['rNearWait', 'rAheadBig'],
-  });
+  mirror.evaluate = async (_w, expr) => expr.includes('nearImages')
+    ? { near: [['rNearWait', 400, 300, 120000]], hidden: [], ahead: [['rAheadBig', 400, 300, 0]], all: ['rNearWait', 'rAheadBig'] }
+    : '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"/>';
 
   // 1. Even when rNearWait is not in `due` (triedAt === loadedCount), it is still waiting in view -> ZERO ahead!
   const outBlocked = await mirror.materializeWorld(world, [s1.resources.get('rAheadBig')], 0, 256 * 1024, s1);
   assert.deepEqual(outBlocked, [], 'waiting visible image must block speculative ahead bytes');
 
-  // 2. Once visible image is sent, ahead ships in a small <= 48 KB piece (not a 256 KB packet!).
+  // 2a. Slow links keep small <= 48 KB ahead pieces and 2 MB cap.
+  sSlow.resources.get('rNearWait').state = 'ok';
+  sSlow.resources.get('rNearWait').sent = true;
+  sSlow.loadedCount = 2;
+  const outSlowPiece = await mirror.materializeWorld(world, [sSlow.resources.get('rAheadBig')], 0, 128 * 1024, sSlow);
+  assert.equal(outSlowPiece.length, 1);
+  assert.ok(outSlowPiece[0].data_base64.length <= 48 * 1024, `expected slow <=48KB piece, got ${outSlowPiece[0].data_base64.length}`);
+
+  // 2b. Fast links slice large ahead images to <= 160 KB (fitting 1-2 photos per RTT, not full 256 KB packet).
   s1.resources.get('rNearWait').state = 'ok';
   s1.resources.get('rNearWait').sent = true;
   s1.loadedCount = 2;
   const outPiece = await mirror.materializeWorld(world, [s1.resources.get('rAheadBig')], 0, 256 * 1024, s1);
   assert.equal(outPiece.length, 1);
   assert.equal(outPiece[0].key, 'rAheadBig');
-  assert.ok(outPiece[0].data_base64.length <= 48 * 1024, `expected small <=48KB piece, got ${outPiece[0].data_base64.length}`);
+  assert.ok(outPiece[0].data_base64.length <= 160 * 1024, `expected fast <=160KB piece, got ${outPiece[0].data_base64.length}`);
   assert.equal(s1.resources.get('rAheadBig').sent, false, 'large ahead image must slice rather than fill 256KB packet');
 
-  // 3. Shared per-page cap across viewers: once page budget reaches 2MB, second viewer s2 gets zero ahead!
+  // 3. Shared per-page cap across viewers: once page budget reaches 2MB slow link stops, and at 8MB fast link stops!
   mirror.recordAheadBytes(s1, 2 * 1024 * 1024);
+  sSlow.loadedCount = 3;
+  const outSlowCapped = await mirror.materializeWorld(world, [sSlow.resources.get('rAheadBig')], 0, 128 * 1024, sSlow);
+  assert.deepEqual(outSlowCapped, [], 'slow link respects 2MB shared per-page ahead cap');
+  mirror.recordAheadBytes(s1, 6 * 1024 * 1024);
   s2.resources.get('rNearWait').state = 'ok';
   s2.resources.get('rNearWait').sent = true;
   const outViewer2 = await mirror.materializeWorld(world, [s2.resources.get('rAheadBig')], 0, 256 * 1024, s2);
-  assert.deepEqual(outViewer2, [], 'second viewer on same tab/document must respect shared per-page ahead byte cap');
+  assert.deepEqual(outViewer2, [], 'second viewer on same tab/document must respect shared 8MB fast per-page ahead byte cap');
 });
 
 test('slow links preview >32KB images during scroll up to 700ms, refine exact bytes when settled, and ship ahead images as previews only', async () => {
