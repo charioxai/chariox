@@ -295,7 +295,7 @@ pub(crate) async fn refuse_for_a_guest(
     for agent in &agents {
         if state.agent_sends_for_a_guest(agent) {
             return Err(refusal(
-                "A guest asked for this. It is done as soon as the owner asks for it in this Room.",
+                "A guest asked for this. Only the owner can have it done.",
                 false,
             ));
         }

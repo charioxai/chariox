@@ -64,8 +64,7 @@ pub(super) fn is_under_sudo(agent: &ForwardedAgent) -> bool {
     matches!(agent, ForwardedAgent::InChariox { grant_id, .. } if !grant_id.starts_with(REACH_PREFIX))
 }
 
-pub(crate) const A_GUEST_ASKED: &str =
-    "A guest asked for this. It is done as soon as the owner asks for it.";
+pub(crate) const A_GUEST_ASKED: &str = "A guest asked for this. Only the owner can have it done.";
 
 impl KernelRuntimeState {
     /// `Err` is the sentence for whoever asked: why it is not done, and what to do.

@@ -2196,7 +2196,7 @@ async fn turn_rights_follow_turn_starter_not_inbox_reads_including_after_restart
         .expect_err("guest turn must refuse owner-only contacts");
     assert!(
         err.to_string()
-            .contains("A guest asked for this. It is done as soon as the owner asks for it."),
+            .contains("A guest asked for this. Only the owner can have it done."),
         "unexpected error: {err}"
     );
 

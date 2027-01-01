@@ -10,8 +10,7 @@ use crate::durable_state::app_agent_rules::{AgentException, AgentRuleCommand};
 use crate::runtime::state::tool_dispatch::app::view_agent::backend::test_backend;
 use crate::transport::relay_client::forwarded_answer_to;
 
-const THE_OWNER_HAS_TO_ASK: &str =
-    "A guest asked for this. It is done as soon as the owner asks for it.";
+const THE_OWNER_HAS_TO_ASK: &str = "A guest asked for this. Only the owner can have it done.";
 /// How the Assistant on the owner's laptop is called in the owner's exceptions.
 const ASSISTANT_THERE: &str = "assistant@laptop:reach:run-there";
 

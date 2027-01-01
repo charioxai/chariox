@@ -578,7 +578,7 @@ impl Refusal {
             Self::LocalOnly => "This only works on the kernel that holds its authority: run it on the owner's enrolled kernel directly, not through another kernel.",
             Self::AgentUnavailable => "This process is outside a dedicated agent run of the kernel owner. Run `chariox access request --no-wait` from that agent’s shell.",
             Self::HolderUnavailable => "The kernel cannot tell which program should hold access: this program has no long-lived parent to hold it (for example, only a short-lived wrapper like timeout), or it runs in a sandbox with no installed provider harness. Start it from a shell or agent that keeps running, or pass --holder-pid with the host pid of the program that should hold access.",
-            Self::GuestAsked => "A guest asked for this. It is done as soon as the owner asks for it.",
+            Self::GuestAsked => "A guest asked for this. Only the owner can have it done.",
         }
     }
 

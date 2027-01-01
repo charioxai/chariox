@@ -461,16 +461,11 @@ impl KernelRuntimeState {
                 Some((id.to_owned(), room))
             })
         else {
-            if command
-                .caller
-                .caller_id
-                .starts_with(super::reach::REACH_PREFIX)
-                || command.caller.background_work.is_some()
-            {
+            if command.caller.background_work.is_some() {
                 return Err(guest_turn_refusal());
             }
-            // Synthetic stranger caller with no local agent/reach record: let the normal
-            // owner-only gate refuse it as a stranger (`OWNER_ONLY`) rather than as a guest turn.
+            // Ended `reach:` (run no longer live) or synthetic stranger caller: let `policy.rs`
+            // return its own "reach ended" / `OWNER_ONLY` refusal rather than a guest refusal.
             return Ok(());
         };
         if command.caller.background_work.is_none() {

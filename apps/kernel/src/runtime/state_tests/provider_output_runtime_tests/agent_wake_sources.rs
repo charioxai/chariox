@@ -6463,18 +6463,18 @@ async fn urgent_events_pending_at_the_provider_lane_share_one_steer() {
     }
 }
 
-/// Turn origin is fixed by whose words started the turn: reading or receiving an inbox message
-/// during an already-running turn started by the person is information and never changes that turn.
+/// Urgent guest messages wait for their own turn behind a running owner turn, while opening a
+/// guest's message by sequence during an owner turn takes the words of calls from that turn.
 #[tokio::test]
 async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_turn_it_comes_into()
 {
     for (way, urgent) in [("sent-into-it", true), ("read-in-it", false)] {
-        for who in [
-            "own",
-            "own-deleted",
-            "guest",
-            "guest-deleted",
-            "other-machine",
+        for (who, words) in [
+            ("own", true),
+            ("own-deleted", true),
+            ("guest", false),
+            ("guest-deleted", false),
+            ("other-machine", false),
         ] {
             let f = fixture(&format!("agent-{way}-{who}"), true).await;
             let mut sender = crate::agent::CreateAgentRequest::new(&f.room, "dev-stub");
@@ -6507,7 +6507,11 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
                 message,
             );
             event.urgent = urgent;
-            f.store().agent_lifecycle(Operation::Occur(event)).unwrap();
+            let Outcome::Event(stored) =
+                f.store().agent_lifecycle(Operation::Occur(event)).unwrap()
+            else {
+                unreachable!()
+            };
             if who.ends_with("-deleted") {
                 let mut sessions = f.runtime.owned.session_store.write();
                 agents.destroy_agent(sender.id(), &mut sessions).unwrap();
@@ -6533,16 +6537,196 @@ async fn row_1936_a_message_of_a_guests_agent_takes_the_words_of_calls_from_the_
                     );
                     assert_eq!(events[0].state, "pending", "{way}, {who}: {:?}", events[0]);
                 }
+                assert!(asked(), "{way}, {who}: owner turn keeps its origin");
             } else {
                 let read = f
                     .runtime
-                    .read_agent_inbox(&f.room, &f.agent, None, &serde_json::json!({}))
+                    .read_agent_inbox(
+                        &f.room,
+                        &f.agent,
+                        None,
+                        &serde_json::json!({ "sequence": stored.sequence }),
+                    )
                     .unwrap();
                 assert!(read.to_string().contains("what Mia said"), "{read}");
+                assert_eq!(asked(), words, "{way}, {who}: afterwards");
             }
-            assert!(asked(), "{way}, {who}: owner turn keeps its origin");
         }
     }
+}
+
+#[tokio::test]
+async fn owner_turn_inbox_page_omits_guest_messages_and_ack_keeps_them_open_for_guest_turn() {
+    let f = fixture("owner-inbox-guest-separation", true).await;
+    let owned = f.runtime.owned.clone();
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+    let active = || {
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session(), &f.agent)
+    };
+
+    f.begin(&f.prompt_id);
+    let own_sender = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub"),
+            &session(),
+        )
+        .unwrap();
+    let guest_sender = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_owner_user_id("guest"),
+            &session(),
+        )
+        .unwrap();
+
+    // 1. Mixed inbox: one owner-agent message and one guest-agent message.
+    let Outcome::Event(own_ev) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(
+            crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                own_sender.id(),
+                "own-msg-1",
+                "message",
+                serde_json::json!({ "message": "Owner note", "sender_agent_id": own_sender.id() }),
+            ),
+        ))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let Outcome::Event(guest_ev) = f
+        .store()
+        .agent_lifecycle(Operation::Occur(
+            crate::durable_state::agent_lifecycle::occurrence(
+                &f.room,
+                &f.agent,
+                guest_sender.id(),
+                "guest-msg-1",
+                "message",
+                serde_json::json!({
+                    "message": "Guest note",
+                    "sender_agent_id": guest_sender.id(),
+                    "for_a_guest": true,
+                }),
+            ),
+        ))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+
+    // Page read returns only the owner message and reports 1 waiting guest message.
+    let page = f
+        .runtime
+        .read_agent_inbox(&f.room, &f.agent, None, &serde_json::json!({}))
+        .unwrap();
+    let events = page["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 1, "{page}");
+    assert_eq!(events[0]["sequence"], own_ev.sequence);
+    assert_eq!(page["guest_messages_waiting"], 1, "{page}");
+    assert!(f.runtime.person_asked_at(&session(), &f.agent).is_some());
+
+    // Acking through guest_ev.sequence ticks off own_ev but skips guest_ev.
+    let ack_through = f
+        .runtime
+        .ack_agent_inbox(
+            &f.room,
+            &f.agent,
+            None,
+            &serde_json::json!({ "through": guest_ev.sequence, "handled": true }),
+            crate::session::unix_epoch_ms(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ack_through["acknowledged"],
+        serde_json::json!([own_ev.sequence])
+    );
+    assert!(
+        ack_through["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sequence"] == guest_ev.sequence && s["reason"] == "guest_turn_required"),
+        "{ack_through}"
+    );
+
+    // Acking guest_ev by exact sequence during the owner turn also keeps it open.
+    let ack_single = f
+        .runtime
+        .ack_agent_inbox(
+            &f.room,
+            &f.agent,
+            None,
+            &serde_json::json!({ "sequence": guest_ev.sequence, "handled": true }),
+            crate::session::unix_epoch_ms(),
+        )
+        .await
+        .unwrap();
+    assert!(ack_single["acknowledged"].is_null(), "{ack_single}");
+    let (still_open, _) = f
+        .store()
+        .agent_inbox_event(guest_ev.sequence)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_open.state, "pending");
+
+    // 2. Guest-only inbox page: returns empty events, reports count, ticks nothing off.
+    let guest_only_page = f
+        .runtime
+        .read_agent_inbox(&f.room, &f.agent, None, &serde_json::json!({}))
+        .unwrap();
+    assert_eq!(
+        guest_only_page["events"].as_array().unwrap().len(),
+        0,
+        "{guest_only_page}"
+    );
+    assert_eq!(
+        guest_only_page["guest_messages_waiting"], 1,
+        "{guest_only_page}"
+    );
+    let (still_open_2, _) = f
+        .store()
+        .agent_inbox_event(guest_ev.sequence)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_open_2.state, "pending");
+
+    // 3. Reopen durable state (restart simulation): guest event is still pending and delivery front.
+    let reopened =
+        crate::durable_state::DurableKernelStateStore::open(f.store().path().to_path_buf())
+            .unwrap();
+    let front = reopened
+        .agent_work_delivery_front(&f.room, &f.agent, None)
+        .unwrap()
+        .expect("guest event remains pending after restart");
+    assert_eq!(front.sequence, guest_ev.sequence);
+    assert_eq!(front.state, "pending");
+
+    // 4. Ending the owner turn lets the kept guest message start its own guest turn.
+    owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while active().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("kept guest message must start its own turn after owner turn finishes");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::Guest
+    );
 }
 
 /// Decision 221: a message of a guest's agent that starts a turn of the person's agent makes it a turn of the guest, also

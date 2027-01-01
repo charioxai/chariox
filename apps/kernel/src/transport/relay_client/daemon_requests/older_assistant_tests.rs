@@ -216,7 +216,7 @@ async fn the_owners_agent_on_another_machine_acts_on_a_timer_too_and_never_for_a
     let refused = target.passed_on(&says(), &sign_out).await.unwrap_err();
     assert_eq!(
         refused.1,
-        "A guest asked for this. It is done as soon as the owner asks for it."
+        "A guest asked for this. Only the owner can have it done."
     );
     assert!(target.is_signed_in_to_cloud());
 }
@@ -251,7 +251,7 @@ async fn the_owners_agent_on_another_machine_changes_the_vault_on_a_timer_too_an
     let refused = target.passed_on(&says(), &delete_secret).await.unwrap_err();
     assert_eq!(
         refused.1,
-        "A guest asked for this. It is done as soon as the owner asks for it."
+        "A guest asked for this. Only the owner can have it done."
     );
 }
 

@@ -1859,3 +1859,44 @@ async fn room_turn_scope_workflow_registry_withholds_user_scope_on_guest_turn() 
         "user-scoped GetWorkflowRegistryEntry must not resolve on guest turn"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ended_reach_in_room_without_guest_returns_reach_ended_not_guest_sentence() {
+    crate::test_support::isolated_env_test!();
+    let f = two_room_fixture("ended_reach_msg").await;
+    let mut cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "cmd-ended-reach",
+        crate::runtime::command::KernelCommandSource::LocalSocket,
+        &serde_json::from_value(json!({"ListSessions": null})).unwrap(),
+    );
+    cmd.caller.connection_class = Some(crate::local::KernelConnectionClass::KernelAgent);
+    cmd.caller.caller_id = "reach:ended-run-in-owner-room".into();
+
+    let state = f.router.runtime_state();
+    // Guest-turn gate must NOT intercept an ended reach with the guest refusal sentence;
+    // policy returns main's own "reach ended" message.
+    let gate_res = state.authorize_guest_turn_command(
+        &cmd,
+        &serde_json::from_value(json!({"ListSessions": null})).unwrap(),
+    );
+    assert!(
+        gate_res.is_ok(),
+        "ended reach must fall through to reach policy: {gate_res:?}"
+    );
+    let policy_err = state
+        .authorize_reach_request(
+            &cmd.caller.caller_id,
+            None,
+            &serde_json::from_value(json!({"ListSessions": null})).unwrap(),
+        )
+        .expect_err("ended reach must be refused by policy");
+    let msg = policy_err.to_string();
+    assert!(
+        msg.contains("reach ended"),
+        "ended reach must report reach ended, not guest refusal: {msg}"
+    );
+    assert!(
+        !msg.contains("A guest asked for this"),
+        "ended reach must not blame a guest: {msg}"
+    );
+}

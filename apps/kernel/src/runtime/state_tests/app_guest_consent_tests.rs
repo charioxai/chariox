@@ -15,8 +15,7 @@ use chariox_app_runtime::{
 };
 use serde_json::{json, Value};
 
-const REFUSAL: &str =
-    "A guest asked for this. It is done as soon as the owner asks for it in this Room.";
+const REFUSAL: &str = "A guest asked for this. Only the owner can have it done.";
 
 /// An App that may write to the clipboard and save files, signed by the fixture publisher.
 fn package() -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
