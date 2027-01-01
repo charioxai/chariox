@@ -196,6 +196,9 @@ impl KernelRuntimeOwnedState {
         yield_if_not_yielded: bool,
     ) -> Result<bool, DaemonError> {
         let handed_over = crate::provider::antigravity_runtime::take_handed_over_timers(run);
+        if handed_over.is_empty() && !yield_if_not_yielded {
+            return Ok(false);
+        }
         let store = &self.durable_state_store;
         let Some(task) = store.agent_turn_task(room, agent, prompt)? else {
             return Ok(false);
@@ -204,7 +207,34 @@ impl KernelRuntimeOwnedState {
             return Ok(false);
         }
         let now = crate::session::unix_epoch_ms();
-        let is_workflow_task = store.agent_task_workflow(&task.task_id)?.is_some();
+        let workflow_binding = store.agent_task_workflow(&task.task_id)?;
+        let is_workflow_task = workflow_binding.is_some();
+        // When a workflow step has already delivered its valid completion output, arm nothing,
+        // yield on nothing, and silently cancel any still-scheduled `provider_schedule` wakes
+        // owned by this task so `Operation::Settle` transitions the task to `Done` and workflow
+        // completion marks the node `Completed` without firing again.
+        if let Some((wf_run_id, wf_node_run_id)) = workflow_binding.as_ref() {
+            if self.workflow_prompt_has_completion_output(room, wf_run_id, wf_node_run_id, run) {
+                for wake in store.agent_live_wakes_for_agent(room, agent)? {
+                    if wake.task_id == task.task_id
+                        && wake.detail["kernel_origin"] == "provider_schedule"
+                    {
+                        if let Err(error) = store.agent_lifecycle(Operation::SettleSupersededWake {
+                            id: wake.id.clone(),
+                        }) {
+                            tracing::warn!(
+                                %error,
+                                room_id = %room,
+                                agent_id = %agent,
+                                wake_id = %wake.id,
+                                "row 3051: could not cancel workflow provider_schedule wake after completion output"
+                            );
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+        }
         if handed_over.is_empty() {
             // A workflow step woken by an earlier firing of a handed-over repeating cron wake
             // may finish its check-in turn before emitting final output; re-yield onto its

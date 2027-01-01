@@ -2734,3 +2734,558 @@ async fn row3051_review_point5_handed_over_schedule_trigger_table_cleans_up_on_d
         );
     }
 }
+
+/// Review finding (round 3, Row 3051): a workflow step with a handed-over repeating cron timer
+/// must finish cleanly (node Completed, task Done, cron wake cancelled, no further firing) when
+/// its turn after a firing delivers real final workflow output through `settle_owned_provider_prompt`.
+#[tokio::test]
+async fn row3051_review_r3_workflow_repeating_cron_finishes_when_output_delivered_after_firing() {
+    let worktree = crate::test_support::TestWorktree::new("row3051-review-r3-wf-after-fire");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+    let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let room_id = session.id().to_string();
+    let agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(
+            crate::agent::CreateAgentRequest::new(&room_id, "dev-stub")
+                .with_alias("wf-r3-after-fire")
+                .with_model("test-model"),
+        )
+        .unwrap();
+    let agent_id = agent.id().to_string();
+    let run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                &room_id,
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "test-model",
+            )
+            .with_agent_id(&agent_id),
+        )
+        .unwrap();
+    app.update_provider_run_projection(run);
+
+    let workflow = app
+        .sessions_mut()
+        .create_workflow(&room_id, Some("wf-r3-after-fire".into()))
+        .unwrap();
+    let node = app
+        .sessions_mut()
+        .add_workflow_node(&room_id, workflow.id(), &agent_id)
+        .unwrap();
+    let _endpoint = app
+        .sessions_mut()
+        .create_workflow_endpoint(&room_id, workflow.id(), node.id(), Some("entry".into()))
+        .unwrap();
+    let (workflow_run, _, _) = app
+        .invoke_workflow_endpoint_and_schedule(
+            &room_id,
+            workflow.id(),
+            "entry",
+            Some("run workflow step".into()),
+        )
+        .unwrap();
+    let workflow_run_id = workflow_run.id().to_string();
+    let active_prompt = app
+        .sessions()
+        .get_session(&room_id)
+        .unwrap()
+        .active_prompt_for_agent(&agent_id)
+        .expect("workflow active prompt")
+        .clone();
+    let workflow_node_run_id = active_prompt
+        .workflow_node_run_id()
+        .expect("workflow node run id")
+        .to_string();
+    let run_id = app
+        .providers()
+        .get_run_for_agent(&room_id, &agent_id)
+        .expect("workflow active provider run")
+        .id()
+        .to_string();
+    app.mark_active_prompt_delivery(
+        &room_id,
+        &agent_id,
+        active_prompt.id(),
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run_id.clone()),
+        None,
+    )
+    .unwrap();
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    runtime.owned.note_prompt_started(&run_id);
+
+    // Turn 1: schedule a repeating cron and pause without workflow output.
+    let mut agy = start_mock_antigravity(
+        &run_id,
+        &room_id,
+        "review-r3-after-fire",
+        r#"        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "call_sched_r3", "name": "schedule", "status": "in_progress", "args": {"CronExpression": "*/5 * * * *", "Prompt": "check workflow build"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_r3", "status": "completed", "rawOutput": {"taskId": "sched-r3-1"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "WF_R3_PARKED"}}}})
+        time.sleep(30.0)"#,
+    );
+    drain_until_text(&runtime, &room_id, &run_id, &mut agy, "WF_R3_PARKED").await;
+    let _ = run_steer_hook(&agy.hook_root, non_final_stop_payload());
+    let _ = run_steer_hook(&agy.hook_root, non_final_stop_payload());
+    let settle_batch =
+        drain_antigravity_events(&agy.run, &mut agy.binding.state, None).expect("drain settle");
+    assert!(settle_batch.prompt_completed);
+    runtime
+        .apply_owned_structured_output_batch(&room_id, &run_id, Vec::new(), settle_batch)
+        .await
+        .unwrap();
+    let quiet_window = std::time::Duration::from_millis(
+        crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 50,
+    );
+    let quiet_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !runtime
+        .owned
+        .prompt_output_quiet_after_response(&run_id, quiet_window)
+    {
+        assert!(std::time::Instant::now() < quiet_deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    runtime
+        .settle_owned_provider_prompt(&room_id, &run_id, true, false, false)
+        .await
+        .unwrap();
+    drop(agy);
+
+    let timer_wake = runtime
+        .owned
+        .durable_state_store
+        .agent_wakes(Some(&room_id), Some(&agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|w| w.kind == "timer" && w.state == "scheduled")
+        .expect("turn 1 must arm recurring workflow cron wake");
+    let due1 = timer_wake.next_due_ms.expect("due1");
+
+    // Fire #1 wakes the workflow step while keeping the cron scheduled for due2.
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::FireWakes { now: due1 })
+        .unwrap();
+    let wake_after_1 = runtime
+        .owned
+        .durable_state_store
+        .agent_wakes(Some(&room_id), Some(&agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == timer_wake.id)
+        .unwrap();
+    assert_eq!(wake_after_1.state, "scheduled");
+    let due2 = wake_after_1.next_due_ms.expect("due2");
+    let fire1_event = runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&room_id, &agent_id, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.source_id == timer_wake.id && e.kind == "timer_fired")
+        .expect("fire #1 event");
+
+    // Turn 2: wake turn delivers real final workflow output and settles via settle_owned_provider_prompt.
+    let turn2_prompt_id = "wf-r3-turn2-output".to_string();
+    let wf_task = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&room_id), Some(&agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task_id == timer_wake.task_id)
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Attempt {
+            room: room_id.clone(),
+            agent: agent_id.clone(),
+            sequence: fire1_event.sequence,
+            prompt: turn2_prompt_id.clone(),
+            target: None,
+            run: Some(run_id.clone()),
+            now: due1 + 1_000,
+            work: None,
+            through: fire1_event.sequence,
+        })
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: wf_task.owner_user_id.clone(),
+            room: room_id.clone(),
+            agent: agent_id.clone(),
+            prompt: turn2_prompt_id.clone(),
+            run: Some(run_id.clone()),
+            now: due1 + 1_500,
+        })
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::BindSubmission {
+            room: room_id.clone(),
+            agent: agent_id.clone(),
+            sequence: fire1_event.sequence,
+            prompt: turn2_prompt_id.clone(),
+            target: None,
+            run: run_id.clone(),
+            submit_epoch: 1,
+            now: due1 + 1_600,
+            before_send: true,
+        })
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Receipt {
+            room: room_id.clone(),
+            agent: agent_id.clone(),
+            sequence: fire1_event.sequence,
+            state: "accepted".into(),
+            now: due1 + 1_650,
+        })
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Ack {
+            room: room_id.clone(),
+            agent: agent_id.clone(),
+            sequence: fire1_event.sequence,
+            handled: true,
+            now: due1 + 1_700,
+            reader: None,
+        })
+        .unwrap();
+
+    let turn2_prompt = crate::session::PromptQueueItem::new(
+        turn2_prompt_id.clone(),
+        active_prompt.source_attachment_id(),
+        &agent_id,
+        "timer wake turn delivering final workflow output",
+        crate::session::PromptStatus::Running,
+    )
+    .with_workflow_context(&workflow_run_id, &workflow_node_run_id);
+    {
+        let mut locked = app.lock().await;
+        let _ = locked
+            .prompt_owner_submit_prepared_prompt(&room_id, turn2_prompt.clone(), false)
+            .unwrap();
+        locked
+            .mark_active_prompt_delivery(
+                &room_id,
+                &agent_id,
+                &turn2_prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(run_id.clone()),
+                None,
+            )
+            .unwrap();
+    }
+    runtime
+        .owned
+        .record_started_user_prompt(&room_id, turn2_prompt.source_attachment_id(), &turn2_prompt)
+        .unwrap();
+    runtime.owned.note_prompt_started(&run_id);
+    runtime
+        .apply_owned_structured_output_batch(
+            &room_id,
+            &run_id,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("wf-r3-final-output".to_string()),
+                    bytes: b"```json\n{\"summary\":\"done\",\"output\":{\"message\":\"final result\"}}\n```"
+                        .to_vec(),
+                }],
+                completions: vec![crate::provider::ProviderAssistantCompletion {
+                    message_id: "wf-r3-final-output".to_string(),
+                    completed_at_ms: unix_epoch_ms(),
+                }],
+                prompt_completed: true,
+                ..crate::provider::ProviderPromptSignalBatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    let quiet_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !runtime
+        .owned
+        .prompt_output_quiet_after_response(&run_id, quiet_window)
+    {
+        assert!(std::time::Instant::now() < quiet_deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    runtime
+        .settle_owned_provider_prompt(&room_id, &run_id, true, false, false)
+        .await
+        .unwrap();
+
+    let final_task = runtime
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(&room_id), Some(&agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|t| t.task_id == wf_task.task_id)
+        .unwrap();
+    assert_eq!(
+        final_task.state,
+        ExecutionState::Done,
+        "workflow task must reach Done (not Waiting) after delivering final output: {final_task:?}"
+    );
+    let final_snap = runtime.owned.session_snapshot(&room_id).unwrap();
+    let final_wf = final_snap
+        .workflow_run(&workflow_run_id)
+        .cloned()
+        .or_else(|| {
+            runtime
+                .owned
+                .durable_state_store
+                .resolve_workflow_run(final_snap.host_daemon_id(), &room_id, &workflow_run_id)
+                .unwrap()
+        })
+        .expect("workflow run");
+    assert_eq!(
+        final_wf.node_runs()[0].status(),
+        crate::session::WorkflowNodeRunStatus::Completed,
+        "workflow node must reach Completed after final output: {:?}",
+        final_wf.node_runs()[0]
+    );
+    assert_eq!(
+        final_wf.status(),
+        crate::session::WorkflowRunStatus::Completed,
+        "workflow run must reach Completed after final output"
+    );
+    let wake_after_output = runtime
+        .owned
+        .durable_state_store
+        .agent_wakes(Some(&room_id), Some(&agent_id))
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == timer_wake.id)
+        .unwrap();
+    assert_eq!(
+        wake_after_output.state, "cancelled",
+        "repeating workflow cron wake must be cancelled once final output is delivered"
+    );
+    assert_eq!(wake_after_output.next_due_ms, None);
+
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::FireWakes { now: due2 })
+        .unwrap();
+    let all_wake_events: Vec<_> = runtime
+        .owned
+        .durable_state_store
+        .agent_inbox(&room_id, &agent_id, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.source_id == timer_wake.id)
+        .collect();
+    assert_eq!(
+        all_wake_events
+            .iter()
+            .filter(|e| e.kind == "timer_fired")
+            .count(),
+        1,
+        "no second firing may occur after the step delivered its final output: {all_wake_events:?}"
+    );
+    assert!(
+        all_wake_events.iter().all(|e| e.state != "pending"),
+        "cancelling the workflow cron wake on final output must not leave a pending wake: {all_wake_events:?}"
+    );
+}
+
+/// Review finding (round 3, Row 3051): when a single workflow turn both creates a native schedule
+/// (cron or one-shot) and delivers its real final workflow output, `settle_owned_provider_prompt`
+/// must complete the node and task without arming or yielding on any timer.
+#[tokio::test]
+async fn row3051_review_r3_workflow_schedule_and_output_in_same_turn_completes_cleanly() {
+    for (case_name, schedule_args) in [
+        (
+            "cron",
+            r#"{"CronExpression": "*/5 * * * *", "Prompt": "same-turn cron"}"#,
+        ),
+        (
+            "oneshot",
+            r#"{"DurationSeconds": 120, "Prompt": "same-turn oneshot"}"#,
+        ),
+    ] {
+        let worktree =
+            crate::test_support::TestWorktree::new(&format!("row3051-review-r3-same-{case_name}"));
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let (session, _default_agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let room_id = session.id().to_string();
+        let agent = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&room_id, "dev-stub")
+                    .with_alias("wf-r3-same-turn")
+                    .with_model("test-model"),
+            )
+            .unwrap();
+        let agent_id = agent.id().to_string();
+        let run = app
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    &room_id,
+                    "dev-stub",
+                    "dev-stub",
+                    "default",
+                    "test-model",
+                )
+                .with_agent_id(&agent_id),
+            )
+            .unwrap();
+        app.update_provider_run_projection(run);
+
+        let workflow = app
+            .sessions_mut()
+            .create_workflow(&room_id, Some(format!("wf-r3-same-{case_name}")))
+            .unwrap();
+        let node = app
+            .sessions_mut()
+            .add_workflow_node(&room_id, workflow.id(), &agent_id)
+            .unwrap();
+        let _endpoint = app
+            .sessions_mut()
+            .create_workflow_endpoint(&room_id, workflow.id(), node.id(), Some("entry".into()))
+            .unwrap();
+        let (workflow_run, _, _) = app
+            .invoke_workflow_endpoint_and_schedule(
+                &room_id,
+                workflow.id(),
+                "entry",
+                Some("run workflow step".into()),
+            )
+            .unwrap();
+        let workflow_run_id = workflow_run.id().to_string();
+        let active_prompt = app
+            .sessions()
+            .get_session(&room_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .expect("workflow active prompt")
+            .clone();
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&room_id, &agent_id)
+            .expect("workflow active provider run")
+            .id()
+            .to_string();
+        app.mark_active_prompt_delivery(
+            &room_id,
+            &agent_id,
+            active_prompt.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(run_id.clone()),
+            None,
+        )
+        .unwrap();
+
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        runtime.owned.note_prompt_started(&run_id);
+
+        let mut agy = start_mock_antigravity(
+            &run_id,
+            &room_id,
+            &format!("review-r3-same-{case_name}"),
+            &format!(
+                r#"        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_sched_same", "name": "schedule", "status": "in_progress", "args": {schedule_args}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call_sched_same", "status": "completed", "rawOutput": {{"taskId": "sched-same-1"}}}}}}}})
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "```json\n{{\"summary\":\"done\",\"output\":{{\"message\":\"same-turn output\"}}}}\n```"}}}}}}}})
+        time.sleep(30.0)"#
+            ),
+        );
+        drain_until_text(&runtime, &room_id, &run_id, &mut agy, "same-turn output").await;
+        let _ = run_steer_hook(&agy.hook_root, non_final_stop_payload());
+        let _ = run_steer_hook(&agy.hook_root, non_final_stop_payload());
+        let settle_batch =
+            drain_antigravity_events(&agy.run, &mut agy.binding.state, None).expect("drain settle");
+        assert!(settle_batch.prompt_completed);
+        runtime
+            .apply_owned_structured_output_batch(&room_id, &run_id, Vec::new(), settle_batch)
+            .await
+            .unwrap();
+        let quiet_window = std::time::Duration::from_millis(
+            crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 50,
+        );
+        let quiet_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !runtime
+            .owned
+            .prompt_output_quiet_after_response(&run_id, quiet_window)
+        {
+            assert!(std::time::Instant::now() < quiet_deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        runtime
+            .settle_owned_provider_prompt(&room_id, &run_id, true, false, false)
+            .await
+            .unwrap();
+
+        let tasks = runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&room_id), Some(&agent_id))
+            .unwrap();
+        assert!(
+            tasks.iter().all(|t| t.state == ExecutionState::Done),
+            "case {case_name}: task must reach Done (not Waiting) when schedule and final output occur in the same turn: {tasks:?}"
+        );
+        let snap = runtime.owned.session_snapshot(&room_id).unwrap();
+        let wf = snap
+            .workflow_run(&workflow_run_id)
+            .cloned()
+            .or_else(|| {
+                runtime
+                    .owned
+                    .durable_state_store
+                    .resolve_workflow_run(snap.host_daemon_id(), &room_id, &workflow_run_id)
+                    .unwrap()
+            })
+            .expect("workflow run");
+        assert_eq!(
+            wf.node_runs()[0].status(),
+            crate::session::WorkflowNodeRunStatus::Completed,
+            "case {case_name}: workflow node must reach Completed: {:?}",
+            wf.node_runs()[0]
+        );
+        assert_eq!(
+            wf.status(),
+            crate::session::WorkflowRunStatus::Completed,
+            "case {case_name}: workflow run must reach Completed"
+        );
+        let live_wakes = runtime
+            .owned
+            .durable_state_store
+            .agent_wakes(Some(&room_id), Some(&agent_id))
+            .unwrap();
+        assert!(
+            live_wakes.iter().all(|w| w.state != "scheduled"),
+            "case {case_name}: no scheduled timer wake may remain when final output is already delivered: {live_wakes:?}"
+        );
+        assert!(
+            snap.agent_triggers().is_empty(),
+            "case {case_name}: no standalone AgentTrigger may be created"
+        );
+    }
+}
