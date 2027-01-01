@@ -2623,11 +2623,13 @@ async fn wait_for_safe_point(
     open_admission: &(dyn Fn() + Sync),
     progress: &crate::runtime::stall_watchdog::Watch,
 ) -> Result<(), ReloadRefusal> {
+    let mut history_wait_since = None;
     wait_for_safe_point_with_history(
         busy,
         &|| 0,
         deadline,
         None,
+        &mut history_wait_since,
         hold,
         poll,
         close_admission,
@@ -2645,7 +2647,8 @@ async fn wait_for_safe_point_with_history(
     busy: &(dyn Fn() -> Vec<String> + Sync),
     pending_history: &(dyn Fn() -> usize + Sync),
     deadline: Option<Instant>,
-    history_deadline: Option<Instant>,
+    history_patience: Option<Duration>,
+    history_wait_since: &mut Option<Instant>,
     hold: Option<Hold>,
     poll: Duration,
     close_admission: &(dyn Fn() + Sync),
@@ -2658,9 +2661,16 @@ async fn wait_for_safe_point_with_history(
         }
         let now = Instant::now();
         let mut expired = deadline.is_some_and(|deadline| now >= deadline);
-        let mut history_expired = history_deadline.is_some_and(|deadline| now >= deadline);
         let mut turns = busy();
         let mut unwritten = pending_history();
+        if !turns.is_empty() || unwritten == 0 {
+            *history_wait_since = None;
+        }
+        let mut history_expired = history_patience.is_some_and(|patience| {
+            turns.is_empty()
+                && unwritten > 0
+                && now.saturating_duration_since(*history_wait_since.get_or_insert(now)) >= patience
+        });
         if turns.is_empty() && unwritten == 0 && !expired {
             if hold_ended(hold) {
                 return Err(ReloadRefusal::HoldEnded);
@@ -2687,7 +2697,15 @@ async fn wait_for_safe_point_with_history(
             open_admission();
             let now = Instant::now();
             expired = deadline.is_some_and(|deadline| now >= deadline);
-            history_expired = history_deadline.is_some_and(|deadline| now >= deadline);
+            if !turns.is_empty() || unwritten == 0 {
+                *history_wait_since = None;
+            }
+            history_expired = history_patience.is_some_and(|patience| {
+                turns.is_empty()
+                    && unwritten > 0
+                    && now.saturating_duration_since(*history_wait_since.get_or_insert(now))
+                        >= patience
+            });
         }
         if unwritten > 0 && (expired || history_expired) {
             if hold_ended(hold) {
@@ -2934,7 +2952,7 @@ async fn prepare(
         return Err(ReloadRefusal::HoldEnded);
     }
     verified?;
-    let history_deadline = Instant::now() + HISTORY_FLUSH_RELOAD_PATIENCE;
+    let mut history_wait_since: Option<Instant> = None;
     loop {
         if hold_ended(hold) {
             return Err(ReloadRefusal::HoldEnded);
@@ -2949,7 +2967,8 @@ async fn prepare(
             busy_probe,
             &pending_history_count,
             deadline,
-            Some(history_deadline),
+            Some(HISTORY_FLUSH_RELOAD_PATIENCE),
+            &mut history_wait_since,
             hold,
             SAFE_POINT_POLL,
             &|| set_admission_closed(true),
@@ -3013,8 +3032,15 @@ async fn prepare(
         if hold_ended(hold) {
             return Err(ReloadRefusal::HoldEnded);
         }
+        let turns_empty = busy_probe().is_empty();
         let unwritten = pending_history_count();
-        if unwritten > 0 && Instant::now() >= history_deadline {
+        if !turns_empty || unwritten == 0 {
+            history_wait_since = None;
+        } else if history_wait_since
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            >= HISTORY_FLUSH_RELOAD_PATIENCE
+        {
             return Err(format!(
                 "the history file is busy with {unwritten} unwritten record(s) in memory; hot reload refused so nothing is lost and the kernel keeps running"
             )
@@ -3730,12 +3756,13 @@ mod tests {
 
         // 1. wait_for_safe_point_with_history refuses with the unwritten count and leaves admission open.
         let closed = AtomicBool::new(false);
-        let history_deadline = Instant::now() + Duration::from_millis(120);
+        let mut history_wait_since = None;
         let err = wait_for_safe_point_with_history(
             &|| Vec::new(),
             &|| store.pending_write_counts().0,
             None,
-            Some(history_deadline),
+            Some(Duration::from_millis(120)),
+            &mut history_wait_since,
             None,
             Duration::from_millis(20),
             &|| closed.store(true, Ordering::SeqCst),
@@ -3792,11 +3819,13 @@ mod tests {
         let texts: Vec<_> = events.iter().filter_map(|e| e.content.as_deref()).collect();
         assert_eq!(texts, ["kept-1", "kept-2"]);
 
+        let mut history_wait_since = None;
         wait_for_safe_point_with_history(
             &|| Vec::new(),
             &|| store.pending_write_counts().0,
             None,
-            Some(Instant::now() + Duration::from_secs(1)),
+            Some(Duration::from_secs(1)),
+            &mut history_wait_since,
             None,
             Duration::from_millis(20),
             &|| closed.store(true, Ordering::SeqCst),
@@ -3805,6 +3834,48 @@ mod tests {
         )
         .await
         .expect("safe point succeeds once pending history is flushed");
+    }
+
+    #[tokio::test]
+    async fn hot_reload_starts_history_flush_patience_after_turns_finish() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let started = Instant::now();
+        let closed = AtomicBool::new(false);
+        let patience = Duration::from_millis(80);
+        // Simulate a planned reload (deadline: None) while a turn runs longer than
+        // the history flush patience (140 ms > 80 ms), then ends and leaves 1 normal
+        // settlement write in flight for 30 ms (< 80 ms) before draining to 0.
+        let busy_probe = || {
+            if started.elapsed() < Duration::from_millis(140) {
+                vec!["agent-long-turn".to_string()]
+            } else {
+                Vec::new()
+            }
+        };
+        let pending_probe = || {
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_millis(140) && elapsed < Duration::from_millis(170) {
+                1
+            } else {
+                0
+            }
+        };
+        let mut history_wait_since = None;
+        wait_for_safe_point_with_history(
+            &busy_probe,
+            &pending_probe,
+            None,
+            Some(patience),
+            &mut history_wait_since,
+            None,
+            Duration::from_millis(10),
+            &|| closed.store(true, Ordering::SeqCst),
+            &|| closed.store(false, Ordering::SeqCst),
+            &test_progress(),
+        )
+        .await
+        .expect("normal history flush after a long running turn must not be refused");
+        assert!(closed.load(Ordering::SeqCst));
     }
 
     #[test]

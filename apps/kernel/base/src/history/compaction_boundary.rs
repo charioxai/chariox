@@ -81,6 +81,23 @@ impl OperationalHistoryStore {
         let native_session = origin.native_session.unwrap_or("");
         let family =
             crate::provider::canonical_provider_family(origin.provider).unwrap_or(origin.provider);
+        let obs_key = (
+            session_id.to_string(),
+            agent_id.to_string(),
+            family.to_string(),
+            origin.account.to_string(),
+            native_session.to_string(),
+            provider_turn_id.to_string(),
+        );
+        {
+            let guard = self
+                .pending_compaction_observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.contains(&obs_key) {
+                return Ok(false);
+            }
+        }
         {
             let connection = self.lock_read_connection(Some(session_id))?;
             let already_observed: bool = connection
@@ -108,8 +125,29 @@ impl OperationalHistoryStore {
                 return Ok(false);
             }
         }
+        {
+            let mut guard = self
+                .pending_compaction_observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.insert(obs_key.clone()) {
+                return Ok(false);
+            }
+        }
+        let reserved = match self.reserve_compaction_revision(session_id, agent_id) {
+            Ok(revision) => revision,
+            Err(error) => {
+                self.pending_compaction_observations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&obs_key);
+                return Err(error);
+            }
+        };
         let inserted_flag = Arc::new(AtomicBool::new(true));
         let inserted_for_worker = Arc::clone(&inserted_flag);
+        let pending_obs = Arc::clone(&self.pending_compaction_observations);
+        let obs_key_for_worker = obs_key.clone();
         let session_owned = session_id.to_string();
         let agent_owned = agent_id.to_string();
         let family_owned = family.to_string();
@@ -126,7 +164,7 @@ impl OperationalHistoryStore {
             .saturating_add(account_owned.len())
             .saturating_add(native_owned.len())
             .saturating_add(turn_owned.len());
-        self.enqueue_direct_sqlite_write(
+        let enqueue_result = self.enqueue_direct_sqlite_write(
             Some(session_id),
             "record observed compaction",
             bytes,
@@ -148,7 +186,7 @@ impl OperationalHistoryStore {
                 )? > 0;
                 if inserted {
                     let native_opt = (!native_owned.is_empty()).then_some(native_owned.as_str());
-                    record_boundary(
+                    record_boundary_with_min_revision(
                         &transaction,
                         &session_owned,
                         &agent_owned,
@@ -158,13 +196,25 @@ impl OperationalHistoryStore {
                             account: &account_owned,
                             native_session: native_opt,
                         },
+                        reserved,
                     )?;
                 }
                 transaction.commit()?;
+                pending_obs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&obs_key_for_worker);
                 inserted_for_worker.store(inserted, Ordering::Release);
                 Ok(())
             },
-        )?;
+        );
+        if let Err(error) = enqueue_result {
+            self.pending_compaction_observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&obs_key);
+            return Err(error);
+        }
         Ok(inserted_flag.load(Ordering::Acquire))
     }
 
@@ -344,36 +394,6 @@ fn record_boundary_with_min_revision(
             |row| row.get::<_, i64>(0),
         )
         .map(|value| value.max(0) as u64)
-}
-
-fn record_boundary(
-    connection: &rusqlite::Connection,
-    session_id: &str,
-    agent_id: &str,
-    origin: &AgentCompactionOrigin<'_>,
-) -> rusqlite::Result<u64> {
-    let family =
-        crate::provider::canonical_provider_family(origin.provider).unwrap_or(origin.provider);
-    let native_session = origin.native_session.unwrap_or("");
-    // Revisions count per agent, so an acknowledgement names one native session's recovery.
-    connection.execute(
-        "INSERT INTO history_agent_compaction_boundaries
-             (session_id, agent_id, provider_family, account_profile, provider_session_id, revision, delivered_revision, source_provider, source_model)
-         VALUES (?1, ?2, ?3, ?4, ?5,
-             (SELECT COALESCE(MAX(revision), 0) + 1 FROM history_agent_compaction_boundaries WHERE session_id = ?1 AND agent_id = ?2),
-             0, ?6, ?7)
-         ON CONFLICT (session_id, agent_id, provider_family, account_profile, provider_session_id) DO UPDATE SET
-             revision = excluded.revision, source_provider = excluded.source_provider, source_model = excluded.source_model",
-        params![session_id, agent_id, family, origin.account, native_session, origin.provider, origin.model],
-    )?;
-    connection
-        .query_row(
-            "SELECT revision FROM history_agent_compaction_boundaries
-             WHERE session_id = ?1 AND agent_id = ?2 AND provider_family = ?3 AND account_profile = ?4 AND provider_session_id = ?5",
-            params![session_id, agent_id, family, origin.account, native_session],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|revision| revision.max(0) as u64)
 }
 
 const BOUNDARIES_TABLE: &str = "CREATE TABLE IF NOT EXISTS history_agent_compaction_boundaries (
@@ -670,6 +690,97 @@ mod tests {
         assert_eq!(
             load("claude", "account", Some("native")).unwrap().revision,
             third
+        );
+    }
+
+    #[test]
+    fn observed_compaction_under_busy_dedups_replays_and_advances_reserved_revision() {
+        let root = crate::test_support::TestTempDir::new("compaction-obs-busy");
+        let store = OperationalHistoryStore::open(root.path().join("history.db")).unwrap();
+        store.set_writer_caller_wait_for_test(std::time::Duration::from_millis(80));
+
+        let mut other = rusqlite::Connection::open(store.path()).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let tx = other
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS _compaction_lock_probe (id INTEGER PRIMARY KEY)",
+                [],
+            )
+            .unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            tx.commit().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let origin = AgentCompactionOrigin {
+            provider: "claude",
+            model: "sonnet",
+            account: "account",
+            native_session: Some("native-1"),
+        };
+        let first_obs = store
+            .record_observed_agent_compaction_boundary("s", "a", origin, "turn-1")
+            .expect("first observed compaction kept pending");
+        assert!(first_obs, "first observation must report inserted=true");
+
+        let replay_obs = store
+            .record_observed_agent_compaction_boundary(
+                "s",
+                "a",
+                AgentCompactionOrigin {
+                    provider: "claude",
+                    model: "sonnet",
+                    account: "account",
+                    native_session: Some("native-1"),
+                },
+                "turn-1",
+            )
+            .expect("replayed observed compaction while busy");
+        assert!(
+            !replay_obs,
+            "duplicate provider_turn_id replay while busy must dedup to false"
+        );
+
+        let rev = store
+            .record_agent_compaction_boundary(
+                "s",
+                "a",
+                "claude",
+                "sonnet",
+                "account",
+                Some("native-1"),
+            )
+            .expect("explicit boundary after pending observation");
+        assert_eq!(
+            rev, 2,
+            "explicit boundary after pending observation must reserve revision 2, got {rev}"
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        store
+            .flush_pending_writes(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let loaded = store
+            .load_agent_compaction_boundary("s", "a", "claude", "account", Some("native-1"))
+            .unwrap()
+            .expect("boundary must exist");
+        assert_eq!(loaded.revision, rev);
+        store
+            .deliver_agent_compaction_boundary("s", "a", rev)
+            .unwrap();
+        assert!(
+            store
+                .load_agent_compaction_boundary("s", "a", "claude", "account", Some("native-1"))
+                .unwrap()
+                .is_none(),
+            "acknowledging returned revision must clear the boundary"
         );
     }
 }

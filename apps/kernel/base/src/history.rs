@@ -728,6 +728,8 @@ pub struct OperationalHistoryStore {
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
     pending_compaction_revisions: Arc<Mutex<std::collections::HashMap<(String, String), u64>>>,
+    pending_compaction_observations:
+        Arc<Mutex<std::collections::HashSet<(String, String, String, String, String, String)>>>,
     pending_model_usage: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
     flushed_model_usage_alerts: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -865,6 +867,7 @@ impl OperationalHistoryStore {
             agent_history_loads: Arc::default(),
             capture_enabled: Arc::new(AtomicBool::new(true)),
             pending_compaction_revisions: Arc::default(),
+            pending_compaction_observations: Arc::default(),
             pending_model_usage: Arc::default(),
             flushed_model_usage_alerts: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -1051,11 +1054,13 @@ impl OperationalHistoryStore {
         merge_key: &str,
         newest: bool,
     ) -> Result<Option<(String, u64)>, DaemonError> {
-        if let Some(pending) = self
-            .writer
-            .pending_upsert_identity(session_id, agent_id, merge_key)
-        {
-            return Ok(Some(pending));
+        if newest {
+            if let Some(pending) = self
+                .writer
+                .pending_upsert_identity(session_id, agent_id, merge_key, true)
+            {
+                return Ok(Some(pending));
+            }
         }
         let connection = self.lock_read_connection(Some(session_id))?;
         let sql = if newest {
@@ -1081,7 +1086,18 @@ impl OperationalHistoryStore {
                 operation: "resolve existing transcript identity",
                 message: error.to_string(),
             })?;
-        Ok(row.map(|(event_id, seq)| (event_id, seq.max(0) as u64)))
+        if let Some((event_id, seq)) = row {
+            return Ok(Some((event_id, seq.max(0) as u64)));
+        }
+        if !newest {
+            if let Some(pending) = self
+                .writer
+                .pending_upsert_identity(session_id, agent_id, merge_key, false)
+            {
+                return Ok(Some(pending));
+            }
+        }
+        Ok(None)
     }
 
     #[expect(
@@ -1502,7 +1518,6 @@ impl OperationalHistoryStore {
         if events.is_empty() || !self.capture_enabled() {
             return Ok(HistoryWriteOutcome::Skipped);
         }
-        let _public_guard = self.lock_public_history()?;
         let mut encoded_events = Vec::with_capacity(events.len());
         let mut estimated_append_bytes = 0_u64;
         for event in events {
@@ -1512,6 +1527,7 @@ impl OperationalHistoryStore {
             );
             encoded_events.push(record);
         }
+        let _public_guard = self.lock_public_history()?;
         let (slot, wait) = self.writer.enqueue_append(encoded_events)?;
         // Enqueue while provenance is fenced, then release before the writer ACK
         // so concurrent producers retain the existing grouped-write behavior.

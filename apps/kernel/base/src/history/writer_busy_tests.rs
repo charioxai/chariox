@@ -817,6 +817,132 @@ fn handoff_brief_and_compaction_boundary_do_not_stall_caller_when_file_is_busy()
 }
 
 #[test]
+fn pending_append_merge_key_is_visible_to_upsert_replace_and_evicted_on_hard_error() {
+    let root = TestTempDir::new("history-writer-append-merge-key");
+    let store = reopened_store(&root);
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+    let (release, holder) = hold_write_lock(store.path());
+
+    let ctx = HistoryEventTurnContext {
+        session_id: Some("session-mk".into()),
+        agent_id: Some("agent-mk".into()),
+        prompt_id: Some("prompt-mk".into()),
+        ..Default::default()
+    };
+    let initial_entry = SessionHistoryEntry::provider_output(
+        "session-mk",
+        "run-mk",
+        Some("agent-mk"),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("steering-prompt:p-mk".into()),
+        "initial steering text",
+    );
+    let initial_event =
+        HistoryEvent::transcript(store.reserve_sequence(), &initial_entry, ctx.clone());
+    assert_eq!(
+        store.append_outcome(&initial_event).unwrap(),
+        HistoryWriteOutcome::KeptPending
+    );
+
+    // 1. Upsert while the initial Append is still KeptPending must reuse the pending
+    // Append's (event_id, sequence), not mint a phantom identity.
+    let mut updated_entry = initial_entry.clone();
+    updated_entry.text = "updated steering text".into();
+    let upserted = store
+        .upsert_transcript_by_merge_key(
+            "session-mk",
+            Some("agent-mk"),
+            "steering-prompt:p-mk",
+            &updated_entry,
+            ctx.clone(),
+            true,
+        )
+        .unwrap()
+        .expect("upsert returns resolved event when kept pending");
+    assert_eq!(
+        upserted.event_id, initial_event.event_id,
+        "upsert must reuse pending append's event_id"
+    );
+    assert_eq!(
+        upserted.sequence, initial_event.sequence,
+        "upsert must reuse pending append's sequence"
+    );
+
+    // 2. Replace while the initial Append is still KeptPending must also return the
+    // resolved event instead of Ok(None).
+    updated_entry.text = "replaced steering text".into();
+    let replaced = store
+        .replace_transcript_by_merge_key(
+            "session-mk",
+            Some("agent-mk"),
+            "steering-prompt:p-mk",
+            &updated_entry,
+            ctx.clone(),
+        )
+        .unwrap()
+        .expect("replace must return resolved event for pending append");
+    assert_eq!(replaced.event_id, initial_event.event_id);
+    assert_eq!(replaced.sequence, initial_event.sequence);
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+
+    let rows = store
+        .load_session_events("session-mk", Some("agent-mk"))
+        .expect("load session events");
+    assert_eq!(rows.len(), 1, "must commit as one merged row, got {rows:?}");
+    assert_eq!(rows[0].event_id, initial_event.event_id);
+    assert_eq!(rows[0].content.as_deref(), Some("replaced steering text"));
+
+    // 3. Hard-errored append removed from a mixed batch must be evicted from pending
+    // merge-key tracking immediately even when an earlier KeptPending record stays queued.
+    let store = std::sync::Arc::new(store);
+    let (release2, holder2) = hold_write_lock(store.path());
+    store.set_writer_caller_wait_for_test(Duration::from_millis(80));
+    let kept = make_notice_event(&store, "kept-ahead");
+    assert_eq!(
+        store.append_outcome(&kept).unwrap(),
+        HistoryWriteOutcome::KeptPending
+    );
+    store.set_writer_caller_wait_for_test(Duration::from_secs(2));
+    let mut bad_entry = initial_entry.clone();
+    bad_entry.merge_key = Some("evict-me:1".into());
+    bad_entry.text = "should fail".into();
+    let bad_event = HistoryEvent::transcript(store.reserve_sequence(), &bad_entry, ctx.clone());
+    let store_ref = std::sync::Arc::clone(&store);
+    let bad_thread = thread::spawn(move || store_ref.append_outcome(&bad_event));
+    // Wait until bad_event is queued behind kept-ahead.
+    let wait_start = Instant::now();
+    while store.pending_write_counts().0 < 2 && wait_start.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(store.pending_write_counts().0, 2);
+    // Inject hard error while the external lock is still held so `kept-ahead` cannot
+    // commit before the hard error fires; on the next retry the writer pops both
+    // `kept-ahead` (already timed out -> retained) and `bad_event` (still waiting -> failed).
+    store.set_writer_hard_error_for_test(Some("simulated disk full".into()));
+    let bad_res = bad_thread.join().unwrap();
+    assert!(bad_res.is_err(), "hard error must reject waiting append");
+    assert_eq!(
+        store.pending_write_counts().0,
+        1,
+        "kept-ahead must remain queued while rejected bad_event is removed"
+    );
+    assert!(
+        store
+            .writer
+            .pending_upsert_identity("session-mk", Some("agent-mk"), "evict-me:1", true)
+            .is_none(),
+        "rejected append must be evicted from pending merge-key tracking even while queue is non-empty"
+    );
+    store.set_writer_hard_error_for_test(None);
+    release2.send(()).unwrap();
+    holder2.join().unwrap();
+    store.flush_pending_writes(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
 fn closing_the_store_does_not_wait_longer_than_one_attempt() {
     let root = TestTempDir::new("history-writer-close");
     let store = reopened_store(&root);
