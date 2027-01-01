@@ -596,3 +596,45 @@ fn an_explicit_wait_survives_a_quiet_finish_in_either_order() {
         assert_eq!(receipt.kind, "source_completed");
     }
 }
+
+#[test]
+fn the_creators_brief_can_be_second_in_a_peer_batch() {
+    for urgent in [false, true] {
+        let f = tests::Fixture::new();
+        let send = |sender: &str, urgent| {
+            let mut message = occurrence(
+                "orchard", "elm", &format!("peer:south:{sender}"), sender, "message",
+                json!({"message":"Pick apples","sender_kernel_id":"south","sender_room_id":ROOM,"sender_agent_id":sender}),
+            );
+            message.urgent = urgent;
+            record(&f.store, message)
+        };
+        let first = send("other", true);
+        let last = send(LEAD, urgent);
+        let prompt = first.transport_prompt_id(false);
+        f.apply(Operation::Attempt {
+            room: "orchard".into(), agent: "elm".into(), sequence: first.sequence,
+            prompt: prompt.clone(), target: None, run: Some("picking".into()), now: 2,
+            work: None, through: last.sequence,
+        });
+        assert_eq!(f.store.agent_inbox_event(last.sequence).unwrap().unwrap().prompt_id, Some(prompt.clone()));
+        f.apply(Operation::Receipt {
+            room: "orchard".into(), agent: "elm".into(), sequence: first.sequence,
+            state: "accepted".into(), now: 3,
+        });
+        f.apply(Operation::Begin {
+            room: "orchard".into(), agent: "elm".into(), owner: "owner".into(),
+            prompt: prompt.clone(), run: Some("picking".into()), now: 4,
+        });
+        let id = format!("task-terminal-{prompt}");
+        let facts = {
+            let mut db = f.store.lock_connection("test.peer_batch").unwrap();
+            let tx = db.transaction().unwrap();
+            peer_notice::facts(&tx, "orchard", "elm", &id, Some("south")).unwrap().unwrap()
+        };
+        let mut payload = json!({"success":true});
+        peer_notice::attach(&facts, transitions::EndHeardBy::Creator, LEAD, &mut payload);
+        let finish = record(&f.store, occurrence(ROOM, LEAD, "north/orchard/elm", &id, "peer_event", payload));
+        assert_eq!(front(&f.store), Some(finish), "urgent={urgent}");
+    }
+}
