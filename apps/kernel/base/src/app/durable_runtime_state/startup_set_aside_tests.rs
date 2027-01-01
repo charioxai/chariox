@@ -2641,15 +2641,41 @@ fn table_only_workflow_publication_survives_workflow_write_and_repair() {
     .unwrap();
     drop(conn);
 
-    // Start 2 (after repair): the table-only publication must still be present and restored.
-    let repaired = DaemonApp::bootstrap(config).expect("repaired start succeeds");
-    let room = repaired.sessions().get_session(&room_id).unwrap();
+    // Start 2 (after repair): BOTH the table-only publication AND its snapshot must return,
+    // survive restore_session + a workflow write, and still be present on Start 3.
+    {
+        let repaired = DaemonApp::bootstrap(config.clone()).expect("repaired start succeeds");
+        let room = repaired.sessions().get_session(&room_id).unwrap();
+        assert!(
+            room.workflow_publications()
+                .iter()
+                .any(|p| p.id() == pub_id),
+            "table-only workflow publication must survive degraded workflow write and return after repair: {:?}",
+            room.workflow_publications()
+        );
+        assert!(
+            room.workflow_publication_snapshot(&pub_id).is_some(),
+            "table-only workflow publication snapshot must also survive degraded workflow write and return after repair"
+        );
+        let restored = repaired.sessions().restore_session(room);
+        repaired
+            .durable_state_store()
+            .persist_workflow_runtime_transition(&restored, "post_repair_workflow_write")
+            .unwrap();
+    }
+
+    let restarted =
+        DaemonApp::bootstrap(config).expect("third start after post-repair write succeeds");
+    let room = restarted.sessions().get_session(&room_id).unwrap();
     assert!(
         room.workflow_publications()
             .iter()
             .any(|p| p.id() == pub_id),
-        "table-only workflow publication must survive degraded workflow write and return after repair: {:?}",
-        room.workflow_publications()
+        "publication must still be present after post-repair restore_session + workflow write"
+    );
+    assert!(
+        room.workflow_publication_snapshot(&pub_id).is_some(),
+        "publication snapshot must still be present after post-repair restore_session + workflow write"
     );
 }
 
@@ -2768,4 +2794,135 @@ fn damaged_checkpoint_agent_without_session_id_closes_table_workflow_publication
             .any(|(kind, id)| kind == "publication" && id == &pub_id),
         "closed table publication must be recorded as preserved hot entity"
     );
+    assert!(
+        app.durable_state_store()
+            .startup_set_aside()
+            .preserved_workflow_hot_entities(&room_id)
+            .iter()
+            .any(|(kind, id)| kind == "publication_snapshot" && id == &pub_id),
+        "closed table publication snapshot must be recorded as preserved hot entity"
+    );
+}
+
+#[test]
+fn damaged_publication_snapshot_row_preserves_both_hot_rows_across_workflow_write() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, pub_id) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "damaged-pub-snap-room",
+                "damaged-pub-snap-room",
+            ))
+            .unwrap();
+        let room_id = room.id().to_string();
+        let agent_id = agent.id().to_string();
+
+        let wf = app
+            .sessions_mut()
+            .create_workflow(&room_id, Some("pub-snap-wf".into()))
+            .unwrap();
+        let node = app
+            .sessions_mut()
+            .add_workflow_node(&room_id, wf.id(), &agent_id)
+            .unwrap();
+        let mut session = app.sessions().get_session(&room_id).unwrap();
+        session
+            .workflow_mut(wf.id())
+            .unwrap()
+            .node_mut(node.id())
+            .unwrap()
+            .set_can_complete_workflow_run(true);
+        app.sessions().restore_session(session);
+        let endpoint = app
+            .sessions_mut()
+            .create_workflow_endpoint(&room_id, wf.id(), node.id(), Some("main".into()))
+            .unwrap();
+        let publication = app
+            .sessions_mut()
+            .create_workflow_publication_idempotent(
+                &room_id,
+                wf.id(),
+                endpoint.id(),
+                None,
+                None,
+                Some("default".into()),
+                Some("damaged-snap-pub".into()),
+                Some("event_based".into()),
+                None,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![agent.clone()],
+                "local".into(),
+            )
+            .unwrap();
+        let session = app.sessions().get_session(&room_id).unwrap();
+        store
+            .persist_workflow_runtime_transition(&session, "create_pub_with_snapshot")
+            .unwrap();
+        (room_id, publication.id().to_string())
+    };
+
+    // Corrupt ONLY the publication_snapshot row; the paired publication row remains readable.
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE durable_workflow_hot_entities
+             SET payload_json = '{corrupt-pub-snap'
+             WHERE owner_id = ?1 AND session_id = ?2
+               AND entity_kind = 'publication_snapshot' AND entity_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &pub_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+
+    // Start (degraded): restore_session purges the publication lacking its snapshot,
+    // then a sibling workflow write runs. Both rows must remain on disk untouched.
+    let app = DaemonApp::bootstrap(config.clone()).expect("startup succeeds with damaged pub snap");
+    let room = app.sessions().get_session(&room_id).unwrap();
+    let restored = app.sessions().restore_session(room);
+    assert!(
+        restored.workflow_publications().is_empty(),
+        "publication with damaged snapshot is purged from live memory on restore_session"
+    );
+
+    app.sessions_mut()
+        .create_workflow(&room_id, Some("sibling-after-damaged-snap".into()))
+        .unwrap();
+    let updated = app.sessions().get_session(&room_id).unwrap();
+    app.durable_state_store()
+        .persist_workflow_runtime_transition(&updated, "sibling_write_after_damaged_snap")
+        .expect("sibling workflow write must succeed while preserving both publication rows");
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let pub_row: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2
+               AND entity_kind = 'publication' AND entity_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &pub_id],
+            |r| r.get(0),
+        )
+        .expect("paired publication row must not be deleted by workflow write");
+    assert!(pub_row.contains(&pub_id));
+
+    let snap_row: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2
+               AND entity_kind = 'publication_snapshot' AND entity_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &pub_id],
+            |r| r.get(0),
+        )
+        .expect("damaged publication_snapshot row must remain untouched on disk");
+    assert_eq!(snap_row, "{corrupt-pub-snap");
 }

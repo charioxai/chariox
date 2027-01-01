@@ -282,11 +282,6 @@ impl DaemonApp {
                 continue;
             }
             if let Ok(before) = self.sessions.get_session(&room_id) {
-                for publication in before.workflow_publications() {
-                    self.durable_state
-                        .startup_set_aside()
-                        .record_workflow_hot_entity(&room_id, "publication", publication.id());
-                }
                 let mut after = before.clone();
                 after.close_extra_access_for_set_aside_record();
                 self.durable_state
@@ -424,6 +419,71 @@ impl DaemonApp {
             .load_workflow_hot_states_resilient(&self.config.daemon_id)?
             .into_iter()
             .collect::<BTreeMap<_, _>>();
+
+        if self.durable_state.has_startup_set_aside_records() {
+            let set_aside = self.durable_state.startup_set_aside();
+            let snapshot = set_aside.snapshot();
+            let mut rooms_to_close: BTreeSet<String> =
+                set_aside.closed_access_rooms().into_iter().collect();
+            for (room_id, info) in &snapshot.affected_rooms {
+                if info.missed_access_change || info.missed_closure {
+                    rooms_to_close.insert(room_id.clone());
+                }
+            }
+            for (session_id, hot_state) in &hot_state_by_session {
+                if rooms_to_close.contains(session_id) {
+                    for publication in &hot_state.workflow_publications {
+                        set_aside.record_workflow_hot_entity(
+                            session_id,
+                            "publication",
+                            publication.id(),
+                        );
+                    }
+                    for publication_id in hot_state.workflow_publication_snapshots.keys() {
+                        set_aside.record_workflow_hot_entity(
+                            session_id,
+                            "publication_snapshot",
+                            publication_id,
+                        );
+                    }
+                } else {
+                    let preserved = set_aside.preserved_workflow_hot_entities(session_id);
+                    if !preserved.is_empty() {
+                        for publication in &hot_state.workflow_publications {
+                            if !hot_state
+                                .workflow_publication_snapshots
+                                .contains_key(publication.id())
+                                && preserved.iter().any(|(kind, id)| {
+                                    kind == "publication_snapshot" && id == publication.id()
+                                })
+                            {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "publication",
+                                    publication.id(),
+                                );
+                            }
+                        }
+                        for publication_id in hot_state.workflow_publication_snapshots.keys() {
+                            if !hot_state
+                                .workflow_publications
+                                .iter()
+                                .any(|p| p.id() == publication_id)
+                                && preserved
+                                    .iter()
+                                    .any(|(kind, id)| kind == "publication" && id == publication_id)
+                            {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "publication_snapshot",
+                                    publication_id,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let mut active_runs_by_session = BTreeMap::<String, Vec<_>>::new();
         for (session_id, workflow_run) in self
