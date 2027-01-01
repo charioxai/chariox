@@ -25,7 +25,7 @@ pub(super) const BUILD: &str = "app_build";
 pub(super) fn specs() -> [RuntimeToolSpec; 2] {
     [RuntimeToolSpec {
         name: NAME.into(),
-        description: "When the person asks to build a Chariox App, start its private project here instead of serving a web page. Pass the original request verbatim and choose a short name. Edit the returned SDK source in place, then call app_build. Repeating this call for the same request preserves your work.".into(),
+        description: "When the person asks to build a Chariox App, start its private project here instead of serving a web page. Pass the original request verbatim and choose a short name. Edit app.ts and the screen in bundle/ui/view.js and view.css in place, then call app_build. Repeating this call for the same request preserves your work.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
@@ -110,7 +110,10 @@ impl KernelRuntimeState {
         )?;
         Ok(RuntimeToolResult {
             ok: true,
-            payload: json!({"directory":directory, "app_id":id}),
+            payload: json!({
+                "directory":directory, "app_id":id,
+                "screen":"Replace the starter in bundle/ui/view.js and bundle/ui/view.css. Render into #app using plain JavaScript with click handlers. Use window.chariox.call(method, input) for app.ts tools declared in bundle/schemas/tools.json. The builder creates ui/index.html. Do not write HTML files or start a server."
+            }),
         })
     }
 
@@ -259,7 +262,8 @@ fn create_source(root: &Path, directory: &Path, id: &str, name: String) -> Resul
                 "bundle/schemas/tools.json",
                 template!("bundle/schemas/tools.json"),
             ),
-            ("bundle/ui/index.html", template!("bundle/ui/index.html")),
+            ("bundle/ui/view.js", template!("view.js")),
+            ("bundle/ui/view.css", template!("view.css")),
             ("bundle/ui/icon.svg", template!("bundle/ui/icon.svg")),
         ] {
             fs::write(path.join(file), contents).map_err(app_error)?;

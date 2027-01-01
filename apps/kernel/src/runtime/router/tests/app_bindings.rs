@@ -1162,6 +1162,17 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         first.payload["app_id"].as_str()
     );
     assert!(!manifest.app_id.is_empty());
+    let view = source.join("bundle/ui/view.js");
+    assert!(std::fs::read_to_string(&view)
+        .unwrap()
+        .contains("window.chariox.call"));
+    assert!(source.join("bundle/ui/view.css").is_file());
+    assert!(!source.join("bundle/ui/index.html").exists());
+    std::fs::write(
+        &view,
+        "document.getElementById('app').textContent = 'Meals';",
+    )
+    .unwrap();
     let entry = source.join("app.ts");
     assert!(entry.is_file());
     if let Some(mut child) = editor {
@@ -1180,6 +1191,7 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     assert_eq!(retry.payload["app_id"], first.payload["app_id"]);
     assert_eq!(retry.payload["directory"], first.payload["directory"]);
     assert_eq!(std::fs::read_to_string(entry).unwrap(), "// in progress");
+    assert!(std::fs::read_to_string(view).unwrap().contains("Meals"));
     assert!(!state.app_dev_push_available(&agent).unwrap());
 
     // A personal build reaches the normal compiler without enabling arbitrary
