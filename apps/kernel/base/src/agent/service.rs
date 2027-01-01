@@ -88,13 +88,18 @@ impl AgentService {
         binding: RemoteAgentBinding,
         sessions: &mut SessionService,
     ) -> Result<AgentInstance, DaemonError> {
+        let take_focus = request
+            .focus_generation_at_request
+            .is_none_or(|generation| {
+                generation == sessions.active_focus_generation(&request.session_id)
+            });
         let mut agent = self
             .admit_agents(vec![request], sessions, "create agent")?
             .remove(0);
         agent.take_identity(draft);
         agent.set_remote_execution(Some(binding));
         Ok(self
-            .insert_admitted_agents(vec![agent], sessions)?
+            .insert_admitted_agents(vec![agent], take_focus, sessions)?
             .remove(0))
     }
 
@@ -105,7 +110,7 @@ impl AgentService {
         operation: &'static str,
     ) -> Result<Vec<AgentInstance>, DaemonError> {
         let agents = self.admit_agents(requests, sessions, operation)?;
-        self.insert_admitted_agents(agents, sessions)
+        self.insert_admitted_agents(agents, true, sessions)
     }
 
     fn admit_agents(
@@ -228,14 +233,16 @@ impl AgentService {
     fn insert_admitted_agents(
         &mut self,
         created_agents: Vec<AgentInstance>,
+        take_focus: bool,
         sessions: &mut SessionService,
     ) -> Result<Vec<AgentInstance>, DaemonError> {
         let Some(first) = created_agents.first() else {
             return Ok(created_agents);
         };
         let session = sessions.get_session(first.session_id())?;
-        let new_focus_target =
-            new_agent_focus_target(&created_agents).map(|agent| agent.id().to_string());
+        let new_focus_target = new_agent_focus_target(&created_agents)
+            .filter(|_| take_focus)
+            .map(|agent| agent.id().to_string());
         let focused_agent_id = new_focus_target
             .clone()
             .or_else(|| session.focused_agent_id().map(str::to_string));

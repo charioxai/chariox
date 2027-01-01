@@ -342,7 +342,18 @@ impl KernelRuntimeState {
         if let Err(error) = crate::runtime::agent_actor::prompt_attachment_materialization::validate_inline_prompt_attachments(&args.attachments) {
             return Ok(agent_message_failure(error));
         }
-        if self.owned.config_projection.snapshot().room_agent_tools {
+        let durable = self.owned.config_projection.snapshot().room_agent_tools;
+        if let (None, Some(name)) = (&args.kernel, &args.agent) {
+            let room = if durable {
+                self.require_message_authority(session, sender)?;
+                self.resolve_message_scope_room(session, sender, args.room.as_deref())?
+            } else {
+                session.id().to_owned()
+            };
+            // Both paths check the sender's active turn again after the wait.
+            self.wait_for_placement(&room, name).await;
+        }
+        if durable {
             return self.send_durable_agent_message(session, sender, args).await;
         }
         if args

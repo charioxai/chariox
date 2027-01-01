@@ -196,6 +196,7 @@ export async function handleAgentSpawnCommand(
       throw new Error("creating separate metaagents is deprecated; send /meta <task> to a regular agent to enter meta mode")
     }
     const remoteRef = parsed.kernelRef ?? parsed.machineRef
+    if (remoteRef || (parsed.sliceRef && parsed.sliceRef !== "off")) deps.flashFooter("Connecting to the machine…", "info")
     const worktreePlacement = gitWorktreePlacementFromParse(parsed)
     if (parsed.machineRef) {
       await validateRemoteMachineSpawnTarget(deps, parsed.machineRef, effectiveProvider)

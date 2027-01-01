@@ -61,6 +61,7 @@ impl AgentRuntime {
         session_id: &str,
         alias: &str,
     ) -> Result<String, DaemonError> {
+        self.store.state.wait_for_placement(session_id, alias).await;
         let session = match self.session_projection.get(session_id) {
             Some(session) => session,
             None => self.store.session_snapshot(session_id).await?,

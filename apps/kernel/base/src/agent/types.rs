@@ -1347,6 +1347,9 @@ pub struct CreateAgentRequest {
     /// A kernel recovery and a visitor's agent have a parent but no turn of it that created them.
     #[serde(skip)]
     pub stall_recovery: bool,
+    /// A delayed placement must respect a later choice in the Room.
+    #[serde(skip)]
+    pub focus_generation_at_request: Option<u64>,
     #[serde(default)]
     pub role: AgentRole,
     pub alias: Option<String>,
@@ -1378,6 +1381,7 @@ impl CreateAgentRequest {
             peer_spawn_limit: None,
             works_for_a_guest: false,
             stall_recovery: false,
+            focus_generation_at_request: None,
             answers_visitor: false,
             role: AgentRole::Standard,
             alias: None,

@@ -26,6 +26,7 @@ use super::store::SessionRuntimeStore;
 
 const ROOM_INTERRUPT_LANE_SUFFIX: &str = "::room-interrupt";
 const INTERACTION_LANE_SUFFIX: &str = "::interaction";
+const PLACEMENT_LANE: &str = "::agent-placement:";
 
 #[derive(Debug)]
 struct SessionCommandEnvelope {
@@ -35,6 +36,8 @@ struct SessionCommandEnvelope {
     caller_user_id: String,
     answerer: crate::runtime::command::KernelCaller,
     forwarded_assistant_origin: Option<String>,
+    origin: Option<super::placements::BorrowOrigin>,
+    _placement: Option<super::placements::Placement>,
     caller_metaagent_id: Option<String>,
     provider_run_id: Option<String>,
     terminal_caller: bool,
@@ -50,6 +53,8 @@ struct SessionCommandEnvelope {
     result_tx: oneshot::Sender<Result<LocalDaemonResponse, DaemonError>>,
 }
 
+type SessionLanes = Mutex<HashMap<String, mpsc::Sender<Box<SessionCommandEnvelope>>>>;
+
 #[derive(Clone)]
 pub struct SessionRuntime {
     store: SessionRuntimeStore,
@@ -58,7 +63,7 @@ pub struct SessionRuntime {
     session_projection: SessionStateProjectionStore,
     agent_runtime_projection: AgentRuntimeProjectionStore,
     terminal_stream: TerminalStreamStore,
-    lanes: Arc<Mutex<HashMap<String, mpsc::Sender<Box<SessionCommandEnvelope>>>>>,
+    lanes: Arc<SessionLanes>,
 }
 
 impl SessionRuntime {
@@ -107,7 +112,7 @@ impl SessionRuntime {
         let sudo_binding = self.store.sudo_binding(&command, &request);
         let session_id = self.resolve_session_lane_key(&request).await?;
         let lane_id = session_command_lane_id(&request, &session_id);
-        let lane = self.session_lane(&lane_id, &session_id).await;
+
         let (result_tx, result_rx) = oneshot::channel();
         let start_gate = crate::runtime::start_gate::current();
         if start_gate.as_ref().is_some_and(|gate| gate.is_cancelled()) {
@@ -118,10 +123,30 @@ impl SessionRuntime {
             crate::runtime::command_latency::CommandTrace::from_command(&command),
             crate::runtime::command_latency::now_ms(),
         );
-        let queue_depth_before = self.queue_limit.saturating_sub(lane.capacity());
         let caller_metaagent_id = self
             .verified_metaagent_caller_id(&command, &request, &session_id, &caller_user_id)
             .await?;
+        let caller = lane_id
+            .strip_prefix(&session_id)
+            .filter(|suffix| suffix.starts_with(PLACEMENT_LANE))
+            .map(|_| Arc::new(()));
+        let origin = caller
+            .as_ref()
+            .map(|caller| {
+                self.store
+                    .borrow_origin(&session_id, caller_metaagent_id.as_deref(), caller)
+            })
+            .transpose()?;
+        let placement = origin
+            .as_ref()
+            .map(|_| {
+                self.store
+                    .placements()
+                    .begin(&session_id, &request, self.queue_limit)
+            })
+            .transpose()?;
+        let lane = self.session_lane(&lane_id, &session_id).await;
+        let queue_depth_before = self.queue_limit.saturating_sub(lane.capacity());
         let terminal_caller = command.is_terminal_caller() && caller_metaagent_id.is_none();
         let connection_class = command.caller.connection_class;
         let external_grant_id = command.external_grant_id();
@@ -136,6 +161,8 @@ impl SessionRuntime {
             caller_user_id,
             answerer: command.caller.clone(),
             forwarded_assistant_origin: command.forwarded_assistant_origin,
+            origin,
+            _placement: placement,
             caller_metaagent_id,
             provider_run_id,
             terminal_caller,
@@ -174,6 +201,7 @@ impl SessionRuntime {
                 });
             }
         }
+        drop(lane);
         let response = result_rx
             .await
             .map_err(|error| DaemonError::LocalTransport {
@@ -219,6 +247,8 @@ impl SessionRuntime {
             self.terminal_stream.clone(),
             lane_id.to_string(),
             session_id.to_string(),
+            Arc::downgrade(&self.lanes),
+            tx.downgrade(),
             rx,
         ));
         tx
@@ -284,6 +314,8 @@ impl SessionRuntime {
             caller_user_id: DEFAULT_LOCAL_USER_ID.to_string(),
             answerer: crate::runtime::command::KernelCaller::default(),
             forwarded_assistant_origin: None,
+            origin: None,
+            _placement: None,
             caller_metaagent_id: None,
             provider_run_id: None,
             terminal_caller: false,
@@ -315,6 +347,8 @@ async fn run_session_command_lane(
     terminal_stream: TerminalStreamStore,
     lane_id: String,
     session_id: String,
+    lanes: std::sync::Weak<SessionLanes>,
+    queue: mpsc::WeakSender<Box<SessionCommandEnvelope>>,
     mut rx: mpsc::Receiver<Box<SessionCommandEnvelope>>,
 ) {
     let executor = SessionRuntimeCommandExecutor::new(
@@ -325,7 +359,29 @@ async fn run_session_command_lane(
         terminal_stream,
         session_id.clone(),
     );
-    while let Some(envelope) = rx.recv().await {
+    let placement = lane_id
+        .strip_prefix(&session_id)
+        .is_some_and(|suffix| suffix.starts_with(PLACEMENT_LANE));
+    loop {
+        // Machine names come from requests. Retire a placement queue once nobody is
+        // using it. Looking up the sender and retiring it share the same lock.
+        if placement && rx.is_empty() {
+            if let Some(lanes) = lanes.upgrade() {
+                let mut lanes = lanes.lock().await;
+                if rx.sender_strong_count() == 1
+                    && rx.is_empty()
+                    && lanes
+                        .get(&lane_id)
+                        .is_some_and(|sender| queue.same_channel_as_sender(sender))
+                {
+                    lanes.remove(&lane_id);
+                    return;
+                }
+            }
+        }
+        let Some(envelope) = rx.recv().await else {
+            return;
+        };
         let envelope = *envelope;
         if envelope
             .start_gate
@@ -391,6 +447,7 @@ async fn run_session_command_lane(
                             &envelope.answerer,
                             envelope.forwarded_assistant_origin,
                         )
+                        .with_borrow_origin(envelope.origin)
                         .execute(
                             envelope.request,
                             envelope.caller_user_id,
@@ -449,6 +506,10 @@ fn session_command_lane_id(request: &LocalDaemonRequest, session_id: &str) -> St
         // waits, without blocking notices, input or interaction responses.
         return format!("{session_id}::agent-config:{agent_id}");
     }
+    if let Some(machines) = borrowed_machines(request) {
+        // Keep repeat requests in order without holding ordinary Room commands behind Cloud.
+        return format!("{session_id}{PLACEMENT_LANE}{machines}");
+    }
     if matches!(request, LocalDaemonRequest::RespondToInteraction(_)) {
         // Keep interaction answers off the serial session mutation lane so a slow
         // spawn, teardown or room-environment action cannot stall card replies.
@@ -463,6 +524,28 @@ fn session_command_lane_id(request: &LocalDaemonRequest, session_id: &str) -> St
     } else {
         session_id.to_string()
     }
+}
+
+/// The machines a request puts new agents on, as it names them; none when all stay here.
+fn borrowed_machines(request: &LocalDaemonRequest) -> Option<String> {
+    let named = |kernel: &Option<String>, slice: &Option<String>| {
+        kernel
+            .as_deref()
+            .or(slice.as_deref())
+            .map(|name| name.trim().to_owned())
+    };
+    let machines: std::collections::BTreeSet<String> = match request {
+        LocalDaemonRequest::SpawnAgent(agent) => named(&agent.kernel_ref, &agent.slice_ref)
+            .into_iter()
+            .collect(),
+        LocalDaemonRequest::SpawnAgents(batch) => batch
+            .agents
+            .iter()
+            .filter_map(|agent| named(&agent.kernel_ref, &agent.slice_ref))
+            .collect(),
+        _ => return None,
+    };
+    (!machines.is_empty()).then(|| machines.into_iter().collect::<Vec<_>>().join(","))
 }
 
 fn command_session_actor_user_id(command: &KernelCommand) -> String {
@@ -568,6 +651,50 @@ mod tests {
             "session-1::room-interrupt"
         );
         assert_eq!(session_command_lane_id(&query, "session-1"), "session-1");
+    }
+
+    /// Row 2774.
+    #[test]
+    fn a_borrow_has_a_lane_per_machine_and_a_local_agent_keeps_the_rooms() {
+        let agent = |kernel: Option<&str>, slice: Option<&str>| {
+            let mut agent = serde_json::json!({"session_id": "session-1"});
+            agent["kernel_ref"] = kernel.into();
+            agent["slice_ref"] = slice.into();
+            agent
+        };
+        let lane = |kind: &str, body: serde_json::Value| {
+            let request = serde_json::from_value(serde_json::json!({ kind: body })).unwrap();
+            session_command_lane_id(&request, "session-1")
+        };
+        for (request, expected) in [
+            (agent(None, None), "session-1"),
+            (
+                agent(Some(" studio "), None),
+                "session-1::agent-placement:studio",
+            ),
+            (
+                agent(None, Some("linux")),
+                "session-1::agent-placement:linux",
+            ),
+        ] {
+            assert_eq!(lane("SpawnAgent", request), expected);
+        }
+        let batch = |agents: Vec<serde_json::Value>| serde_json::json!({"session_id": "session-1", "agents": agents});
+        assert_eq!(
+            lane("SpawnAgents", batch(vec![agent(None, None)])),
+            "session-1"
+        );
+        assert_eq!(
+            lane(
+                "SpawnAgents",
+                batch(vec![
+                    agent(Some("studio"), None),
+                    agent(None, None),
+                    agent(None, Some("linux")),
+                ])
+            ),
+            "session-1::agent-placement:linux,studio"
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@ impl KernelRuntimeState {
             request.works_for_a_guest |= for_a_guest;
             request.kernel_ref = self.settle_kernel_ref(request.kernel_ref.take()).await?;
         }
+        self.authorize_placement()?;
         // Checkouts made for agents that are then refused are removed with the refusal.
         let mut checkouts = Vec::new();
         if requests.iter().all(|request| request.kernel_ref.is_none()) {
@@ -84,8 +85,20 @@ impl KernelRuntimeState {
                     message: "batch spawn returned incomplete results".to_string(),
                 })?;
             // Worker-backed batches follow the same rule as local ones: a
-            // metaagent's new agents never take the focus.
-            if let Some(target) = crate::agent::new_agent_focus_target(&agents) {
+            // metaagent's new agents never take the focus, and none takes it from an agent the
+            // person chose while the workers were found.
+            let target = crate::agent::new_agent_focus_target(&agents).filter(|agent| {
+                self.owned.agent_store.get_agent(agent.id()).is_ok()
+                    && self.borrow_origin.as_ref().is_none_or(|origin| {
+                        origin.focus_generation
+                            == self
+                                .owned
+                                .session_store
+                                .read()
+                                .active_focus_generation(agent.session_id())
+                    })
+            });
+            if let Some(target) = target {
                 self.authorize_current_external_command()?;
                 self.owned
                     .focus_agent(target.session_id(), target.id(), caller_user_id)?;
@@ -119,7 +132,25 @@ impl KernelRuntimeState {
         for (agent, slice_ref) in agents.into_iter().zip(slice_refs).rev() {
             let Some(agent) = agent else { continue };
             if let Err(error) = self.destroy_agent(agent.id(), caller_user_id).await {
+                // The Room went on during the batch: somebody deleted the agent, or the Room.
+                let gone = self.owned.agent_store.get_agent(agent.id()).is_err();
+                let deleted_before = matches!(
+                    error,
+                    DaemonError::AgentNotFound { .. } | DaemonError::SessionNotFound { .. }
+                );
+                if gone && deleted_before {
+                    crate::logging::info_with_fields(
+                        "daemon.agents",
+                        "an agent of a failed batch was already deleted",
+                        serde_json::json!({ "agent_id": agent.id(), "error": error.to_string() }),
+                    );
+                    continue;
+                }
                 failures.push(format!("{}: {error}", agent.id()));
+                // A deletion that failed after the agent was gone is told, but the agent is not put back on its slice.
+                if gone {
+                    continue;
+                }
                 if let Some(slice_ref) = slice_ref {
                     retained_attachments.push(crate::slice::SliceAgentAttachment {
                         slice_ref: slice_ref.clone(),

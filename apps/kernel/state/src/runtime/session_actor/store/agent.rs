@@ -654,11 +654,12 @@ impl SessionRuntimeStore {
                 let session_id = agent.session_id().to_string();
                 if let Some(slice_ref) = slice_ref_for_agent {
                     let agent_id = agent.id().to_string();
-                    if let Err(error) = self
+                    let attached = self
                         .state
                         .attach_slice_agent(&slice_ref, &session_id, &agent_id)
                         .await
-                    {
+                        .and_then(|slice| slice.ok_or(DaemonError::AgentNotFound { agent_id }));
+                    if let Err(error) = attached {
                         return self.with_session_projection_action_result(Err(error)).await;
                     }
                 }
@@ -1034,6 +1035,9 @@ impl SessionRuntimeStore {
         };
         let spawned_by = settings_context(caller_metaagent_id.as_deref(), connection_class, None);
         for (agent, instructions) in agents.iter().zip(instructions_for_agents) {
+            if self.state.owned.agent_store.get_agent(agent.id()).is_err() {
+                continue;
+            }
             if let Err(error) =
                 self.state
                     .start_agent_with_instructions(agent, instructions, &spawned_by)
