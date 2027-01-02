@@ -304,6 +304,7 @@ const STORE_CSS = `
 .store-card-sub {
   display: block;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .store-verified-check {
   display: inline-flex;
@@ -386,6 +387,7 @@ const STORE_CSS = `
   flex-wrap: wrap;
   align-items: center;
   gap: calc(var(--px) * 2) var(--density-pad-block);
+  font-variant-numeric: tabular-nums;
 }
 .store-detail-publisher > span {
   white-space: nowrap;
