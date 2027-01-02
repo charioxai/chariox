@@ -605,6 +605,7 @@ pub(crate) fn purge_session_rows_in(
             "agent_inbox_ordinals",
             "agent_inbox_work_ordinals",
             "agent_inbox_plain_acked_timers",
+            "agent_steer_hook_dirs",
         ] {
             removed += exec_if_table(
                 tx,

@@ -97,6 +97,7 @@ impl KernelRuntimeState {
         };
         self.retract_stale_task_owner_interactions(&request.session_id)
             .await;
+        self.reconcile_taken_antigravity_steers_for_agent(&cancelled.room_id, &cancelled.agent_id);
         Box::pin(self.cancel_agent_task_resources(&cancelled)).await?;
         self.notify_undelivered_urgent_messages(
             &cancelled.room_id,

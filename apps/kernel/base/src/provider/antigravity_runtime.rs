@@ -21,7 +21,8 @@ pub use lifecycle::{
 pub use state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};
 pub use steer_hooks::{
     attach_antigravity_steer_hooks, cleanup_antigravity_steer_hook_dir,
-    read_taken_steer_prompt_ids, strip_antigravity_steer_hook_args, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    read_taken_steer_prompt_ids, remove_taken_steer_receipts, strip_antigravity_steer_hook_args,
+    ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
 #[cfg(test)]
@@ -4225,6 +4226,31 @@ for line in sys.stdin:
                 ],
                 "cold restart scan must read all positive taken/ receipts from disk"
             );
+            // clear_pending() must preserve taken/ receipts until remove_taken_steer_receipts
+            // runs after MarkShown commits.
+            adopted.clear_pending();
+            assert_eq!(
+                super::read_taken_steer_prompt_ids(&hook_root),
+                vec![
+                    "steer-prompt-while-waiting".to_string(),
+                    "steer-prompt-across-adopt".to_string(),
+                ],
+                "clear_pending must never delete taken/ receipts before MarkShown"
+            );
+            super::remove_taken_steer_receipts(
+                &hook_root,
+                &["steer-prompt-while-waiting".to_string()],
+            );
+            assert_eq!(
+                super::read_taken_steer_prompt_ids(&hook_root),
+                vec!["steer-prompt-across-adopt".to_string()],
+                "remove_taken_steer_receipts must remove only committed prompt IDs"
+            );
+            super::remove_taken_steer_receipts(
+                &hook_root,
+                &["steer-prompt-across-adopt".to_string()],
+            );
+            assert!(super::read_taken_steer_prompt_ids(&hook_root).is_empty());
         }
 
         // Once the background command finishes, the turn completes cleanly on the same child.

@@ -1042,6 +1042,13 @@ pub enum Operation {
         reason: UndeliveredMessageReason,
         now: u64,
     },
+    /// Persists or clears the Antigravity steer hook directory for `(room, agent)` so cold
+    /// restart recovery can reconcile `taken/` and `continuation/` receipts without a live run.
+    SetSteerHookDir {
+        room: String,
+        agent: String,
+        dir: Option<String>,
+    },
     /// The person sends a queued message now: it becomes urgent, so it starts its recipient's
     /// turn or steers the running one.
     ReleaseQueuedMessage {

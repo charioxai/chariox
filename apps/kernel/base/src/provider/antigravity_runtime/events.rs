@@ -263,6 +263,9 @@ fn apply_prompt_response(
     if has_error || provider_cancelled || was_cancelling {
         state.pending_hidden_base = None;
         state.pending_continuation_steer_prompt_ids.clear();
+        if let Some(channel) = state.steer_channel.as_ref() {
+            channel.clear_continuation_steers();
+        }
     } else if message.get("result").is_some() {
         if let Some(delivered) = state.pending_hidden_base.take() {
             state.delivered_hidden_base = Some(delivered);
@@ -276,6 +279,9 @@ fn apply_prompt_response(
 
     if was_cancelling {
         if let Some(channel) = state.steer_channel.as_ref() {
+            batch
+                .claimed_steer_prompt_ids
+                .extend(channel.drain_claimed_steer_prompt_ids());
             channel.clear_pending();
         }
     } else {
@@ -316,6 +322,11 @@ fn apply_prompt_response(
                                     .iter()
                                     .filter_map(|steer| steer.prompt_id.clone())
                                     .collect();
+                                if let Some(channel) = state.steer_channel.as_ref() {
+                                    channel.record_continuation_steers(
+                                        &state.pending_continuation_steer_prompt_ids,
+                                    );
+                                }
                                 state.active_prompt_request_id = Some(next_request_id);
                                 state.active_tool_ids.clear();
                                 state.last_background_tool_id = None;

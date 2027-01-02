@@ -207,30 +207,21 @@ impl KernelRuntimeState {
         shown: &mut Vec<u64>,
     ) -> Result<(), DaemonError> {
         let mut by_sender = std::collections::BTreeMap::<String, (String, Vec<u64>)>::new();
-        let mut after = 0;
-        let upto = i64::MAX as u64;
-        while after < upto {
-            let page = self
-                .owned
-                .durable_state_store
-                .agent_unread_inbox(room, agent, after, upto, None)?;
-            let full = page.len() == ledger::INBOX_PAGE;
-            for row in page {
-                after = row.sequence;
-                if !row.quiet_notice() || shown.contains(&row.sequence) {
-                    continue;
-                }
-                let (latest, sequences) = by_sender.entry(row.source_id.clone()).or_default();
-                *latest = row.payload["wake_summary"]
-                    .as_str()
-                    .or_else(|| row.payload["summary"].as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{}: message waiting", row.source_id));
-                sequences.push(row.sequence);
+        for row in self
+            .owned
+            .durable_state_store
+            .agent_unread_quiet_notices(room, agent)?
+        {
+            if shown.contains(&row.sequence) {
+                continue;
             }
-            if !full {
-                break;
-            }
+            let (latest, sequences) = by_sender.entry(row.source_id.clone()).or_default();
+            *latest = row.payload["wake_summary"]
+                .as_str()
+                .or_else(|| row.payload["summary"].as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}: message waiting", row.source_id));
+            sequences.push(row.sequence);
         }
         if by_sender.is_empty() {
             return Ok(());

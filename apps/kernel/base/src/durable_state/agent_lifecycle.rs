@@ -221,6 +221,9 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_inbox_open ON agent_inbox(room_id,agent_id,sequence) WHERE NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed');
     CREATE INDEX IF NOT EXISTS agent_inbox_delivered_messages ON agent_inbox(room_id,agent_id,sequence) WHERE json_valid(payload) AND json_extract(payload,'$.kind')='message' AND json_extract(payload,'$.state') IN ('accepted','acknowledged');
     CREATE INDEX IF NOT EXISTS agent_inbox_reply_requested ON agent_inbox(room_id,agent_id,sequence) WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.reply_requested')=1;
+    CREATE INDEX IF NOT EXISTS agent_inbox_delivery_notice ON agent_inbox(room_id,agent_id,sequence) WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.kind')='message' AND COALESCE(json_extract(payload,'$.urgent'),0)=1 AND COALESCE(json_extract(payload,'$.payload.notify_sender_on_delivery'),0)=1 AND json_extract(payload,'$.payload.sender_kernel_id') IS NULL AND json_extract(payload,'$.state') IN ('pending','submitting','uncertain','failed','accepted');
+    CREATE INDEX IF NOT EXISTS agent_inbox_quiet_notices ON agent_inbox(room_id,agent_id,sequence) WHERE room_id>'' AND json_valid(payload) AND json_extract(payload,'$.kind')='message_waiting' AND json_extract(payload,'$.state')='pending';
+    CREATE TABLE IF NOT EXISTS agent_steer_hook_dirs(room_id TEXT NOT NULL,agent_id TEXT NOT NULL,dir TEXT NOT NULL,PRIMARY KEY(room_id,agent_id)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_inbox_ordinals(room_id TEXT NOT NULL,agent_id TEXT NOT NULL,sequence INTEGER NOT NULL,ordinal INTEGER NOT NULL,PRIMARY KEY(room_id,agent_id,sequence)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_inbox_work_ordinals(room_id TEXT NOT NULL,agent_id TEXT NOT NULL,work_id TEXT NOT NULL,sequence INTEGER NOT NULL,ordinal INTEGER NOT NULL,PRIMARY KEY(room_id,agent_id,work_id,sequence)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_inbox_plain_acked_timers(room_id TEXT NOT NULL,agent_id TEXT NOT NULL,sequence INTEGER NOT NULL,PRIMARY KEY(room_id,agent_id,sequence)) WITHOUT ROWID;
@@ -494,7 +497,10 @@ fn backfill_inbox_indexes(db: &mut Connection) -> Result<(), DaemonError> {
 }
 impl DurableKernelStateStore {
     pub fn agent_lifecycle(&self, operation: Operation) -> Result<Outcome, DaemonError> {
-        let wakes_scheduler = !matches!(operation, Operation::Outside(_));
+        let wakes_scheduler = !matches!(
+            operation,
+            Operation::Outside(_) | Operation::SetSteerHookDir { .. }
+        );
         let step = transition_log::followed_step(&operation);
         let outcome = self.enqueue_agent_lifecycle(operation)?.wait()?;
         if let Some(step) = step {
@@ -521,7 +527,10 @@ impl DurableKernelStateStore {
             atomic::{AtomicU8, Ordering},
             Arc,
         };
-        let wakes_scheduler = !matches!(operation, Operation::Outside(_));
+        let wakes_scheduler = !matches!(
+            operation,
+            Operation::Outside(_) | Operation::SetSteerHookDir { .. }
+        );
         let step = transition_log::followed_step(&operation);
         let gate = Arc::new(AtomicU8::new(REQUEST_GATE_WAITING));
         let (response, receive) = mpsc::channel();
@@ -1516,21 +1525,22 @@ impl DurableKernelStateStore {
     }
     /// Recipients with unread local delayed urgent messages that still owe their sender a notice
     /// if the recipient is stopped, archived, deleted, or its Room is deleted before delivery.
+    /// Uses the `agent_inbox_delivery_notice` partial index so sweeps never scan the full inbox.
     pub fn agent_pending_delivery_notice_recipients(
         &self,
     ) -> Result<Vec<(String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.delivery_notice_recipients")?;
         let mut q = db
-            .prepare(
+            .prepare_cached(
                 "SELECT DISTINCT i.room_id,i.agent_id FROM agent_inbox i \
                  WHERE i.room_id>'' AND json_valid(i.payload) \
                  AND json_extract(i.payload,'$.kind')='message' \
                  AND COALESCE(json_extract(i.payload,'$.urgent'),0)=1 \
                  AND COALESCE(json_extract(i.payload,'$.payload.notify_sender_on_delivery'),0)=1 \
                  AND json_extract(i.payload,'$.payload.sender_kernel_id') IS NULL \
-                 AND (json_extract(i.payload,'$.state') IN ('pending','submitting','uncertain','failed') \
-                      OR (json_extract(i.payload,'$.state')='accepted' \
-                          AND json_extract(i.payload,'$.target_prompt_id') IS NOT NULL \
+                 AND json_extract(i.payload,'$.state') IN ('pending','submitting','uncertain','failed','accepted') \
+                 AND (json_extract(i.payload,'$.state')!='accepted' \
+                      OR (json_extract(i.payload,'$.target_prompt_id') IS NOT NULL \
                           AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=i.sequence))) \
                  AND NOT EXISTS(SELECT 1 FROM agent_inbox n \
                       WHERE n.room_id=COALESCE(json_extract(i.payload,'$.payload.sender_room_id'),i.room_id) \
@@ -1543,6 +1553,83 @@ impl DurableKernelStateStore {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(sql)?;
         rows.collect::<Result<_, _>>().map_err(sql)
+    }
+
+    /// Pending passive quiet notices (`message_waiting`) for `(room, agent)` not yet marked shown.
+    /// Backed by the `agent_inbox_quiet_notices` partial index so wakes never page the full inbox.
+    pub fn agent_unread_quiet_notices(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.unread_quiet_notices")?;
+        let mut q = db
+            .prepare_cached(
+                "SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox \
+                 WHERE room_id=?1 AND agent_id=?2 AND room_id>'' AND json_valid(payload) \
+                 AND json_extract(payload,'$.kind')='message_waiting' \
+                 AND json_extract(payload,'$.state')='pending' \
+                 AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) \
+                 ORDER BY sequence",
+            )
+            .map_err(sql)?;
+        let rows = q
+            .query_map(params![room, agent], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql)?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, source, occ, payload) = row.map_err(sql)?;
+            events.push(decode_inbox(seq, room, agent, &source, &occ, &payload)?);
+        }
+        Ok(events)
+    }
+
+    /// Persists the Antigravity steer hook directory for `(room, agent)` so cold restart recovery
+    /// can reconcile `taken/*.json` and `continuation/*.json` receipts even when `provider_store`
+    /// has no live run in memory.
+    pub fn set_agent_steer_hook_dir(
+        &self,
+        room: &str,
+        agent: &str,
+        dir: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::SetSteerHookDir {
+            room: room.into(),
+            agent: agent.into(),
+            dir: Some(dir.into()),
+        })?;
+        Ok(())
+    }
+
+    pub fn agent_steer_hook_dir(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.get_steer_hook_dir")?;
+        db.query_row(
+            "SELECT dir FROM agent_steer_hook_dirs WHERE room_id=?1 AND agent_id=?2",
+            params![room, agent],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)
+    }
+
+    pub fn clear_agent_steer_hook_dir(&self, room: &str, agent: &str) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::SetSteerHookDir {
+            room: room.into(),
+            agent: agent.into(),
+            dir: None,
+        })?;
+        Ok(())
     }
     /// What failed starts of this delivery left: the attempt, the error and the next try.
     pub fn agent_start_failure(

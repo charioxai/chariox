@@ -478,6 +478,11 @@ pub fn drain_antigravity_events(
                 state.stdout_closed = true;
                 let was_cancelling = state.cancel_requested_at.take().is_some();
                 if state.active_prompt_request_id.is_some() {
+                    if let Some(channel) = state.steer_channel.as_ref() {
+                        batch
+                            .claimed_steer_prompt_ids
+                            .extend(channel.drain_claimed_steer_prompt_ids());
+                    }
                     clear_active_antigravity_turn(state);
                     state.result_number = state.result_number.saturating_add(1);
                     preserve_antigravity_resume_state(state, &mut batch);
@@ -1156,6 +1161,11 @@ fn settle_idle_stopped_antigravity_turn(
     batch: &mut ProviderPromptSignalBatch,
     idle_age: Duration,
 ) {
+    if let Some(channel) = state.steer_channel.as_ref() {
+        batch
+            .claimed_steer_prompt_ids
+            .extend(channel.drain_claimed_steer_prompt_ids());
+    }
     let unclaimed = state
         .steer_channel
         .as_ref()

@@ -1090,6 +1090,23 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::PeerSourceLost { .. }
         | Operation::PeerOutboxDelivered { .. }
         | Operation::PeerOutboxRetry { .. }) => super::peer_follows::apply(tx, op),
+        Operation::SetSteerHookDir { room, agent, dir } => {
+            if let Some(dir) = dir {
+                tx.execute(
+                    "INSERT INTO agent_steer_hook_dirs(room_id,agent_id,dir) VALUES(?1,?2,?3) \
+                     ON CONFLICT(room_id,agent_id) DO UPDATE SET dir=excluded.dir",
+                    params![room, agent, dir],
+                )
+                .map_err(sql)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM agent_steer_hook_dirs WHERE room_id=?1 AND agent_id=?2",
+                    params![room, agent],
+                )
+                .map_err(sql)?;
+            }
+            Ok(Outcome::Saved)
+        }
         Operation::RememberPeerRequest {
             kernel,
             request_id,

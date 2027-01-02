@@ -3014,36 +3014,6 @@ impl KernelRuntimeState {
                 },
             );
         }
-        if task.state == ExecutionState::Working && task.wait.is_some() {
-            let (room_id, agent_id) = (task.room_id.clone(), task.agent_id.clone());
-            self.spawn_child_task_work(
-                format!("yield-settle:{}", task.task_id),
-                move |state| async move {
-                    let tasks = state
-                        .owned
-                        .durable_state_store
-                        .agent_tasks(Some(&room_id), Some(&agent_id))?;
-                    if !state.agent_has_deliverable_inbox_work(&room_id, &agent_id, &tasks)? {
-                        return Ok(());
-                    }
-                    if matches!(
-                        state
-                            .settle_open_yielded_turn_with_grace(
-                                &room_id,
-                                &agent_id,
-                                now,
-                                super::agent_inbox_delivery::yield_turn_sweep_grace_ms(),
-                            )
-                            .await?,
-                        super::agent_inbox_delivery::YieldedTurnSettle::Settled
-                    ) {
-                        let _ = Box::pin(state.deliver_agent_inbox(&room_id, &agent_id)).await;
-                        let _ = state.owned.session_snapshot(&room_id);
-                    }
-                    Ok(())
-                },
-            );
-        }
         if task.state != ExecutionState::Working {
             // Stop's own cleanup may not have read the held run yet: the stop the worker
             // is owed is stored before the record that names the run goes.
