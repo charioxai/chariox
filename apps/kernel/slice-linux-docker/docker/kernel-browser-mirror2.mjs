@@ -2892,7 +2892,7 @@ export class Mirror2 {
     const settled = this.host.browser?.responseBodies?.settled ?? 0;
     const now = Date.now();
     const isProvisionalDue = entry => entry.provisional === true && entry.provisionalSettled !== settled;
-    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil)) || isProvisionalDue(entry);
+    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.reading?.hasBody === true || entry.state === 'waiting' && (entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil)) || isProvisionalDue(entry);
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -2943,9 +2943,11 @@ export class Mirror2 {
       || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq))
     );
     // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
-    for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
+    const activePasses = shownOnly ? passes.slice(0, 2) : passes;
+    for (let pi = 0; pi < activePasses.length; pi++) {
+      const pass = activePasses[pi];
       if (budgetState.yielded || sliceExpired()) {
-        if (!budgetState.yielded && [...worlds.keys()].some(slot => dueFor(slot, pass).some(entry => entry.state !== 'waiting'))) budgetState.freshYield = true;
+        if (activePasses.slice(pi).some(remPass => [...worlds.keys()].some(slot => dueFor(slot, remPass).some(entry => entry.state !== 'waiting' || entry.reading?.hasBody === true)))) budgetState.freshYield = true;
         budgetState.yielded = true;
         break;
       }
@@ -2957,9 +2959,13 @@ export class Mirror2 {
         // What the screen shows, the main document's own images then the child frames', precedes everything off screen.
         steps = [{ slot: 0, viewportOnly: true }, ...(shownOnly ? visible : [...visible, 0, ...children.filter(slot => !areas.has(slot))]).map(slot => ({ slot, viewportOnly: false }))];
       }
-      for (const { slot, viewportOnly } of steps) {
+      for (let si = 0; si < steps.length; si++) {
+        const { slot, viewportOnly } = steps[si];
         if (budgetState.yielded || sliceExpired()) {
-          if (!budgetState.yielded && dueFor(slot, pass).some(entry => entry.state !== 'waiting')) budgetState.freshYield = true;
+          if (
+            steps.slice(si).some(({ slot: remSlot }) => dueFor(remSlot, pass).some(entry => entry.state !== 'waiting' || entry.reading?.hasBody === true))
+            || activePasses.slice(pi + 1).some(remPass => [...worlds.keys()].some(remSlot => dueFor(remSlot, remPass).some(entry => entry.state !== 'waiting' || entry.reading?.hasBody === true)))
+          ) budgetState.freshYield = true;
           budgetState.yielded = true;
           break;
         }
@@ -2968,7 +2974,10 @@ export class Mirror2 {
         const due = dueFor(slot, pass);
         if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font', sliceDeadline, startedMovedAt, startedScrollEpoch, startedScrollInputSeq, budgetState }));
       }
-      if (budgetState.yielded) break;
+      if (budgetState.yielded) {
+        if (!budgetState.freshYield && activePasses.slice(pi + 1).some(remPass => [...worlds.keys()].some(remSlot => dueFor(remSlot, remPass).some(entry => entry.state !== 'waiting' || entry.reading?.hasBody === true)))) budgetState.freshYield = true;
+        break;
+      }
     }
     if (stream) stream.materializeYielded = budgetState.yielded && budgetState.freshYield;
     return out;
@@ -3012,7 +3021,7 @@ export class Mirror2 {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
-    const stateRank = entry => entry.state === 'ok' ? (entry.previewed ? 2 : 0) : entry.reading?.done ? 0 : entry.reading ? 2 : entry.state === 'waiting' ? 3 : 1;
+    const stateRank = entry => entry.state === 'ok' ? (entry.previewed ? 2 : 0) : entry.reading?.hasBody ? 0 : (entry.reading && !entry.reading.done) ? 2 : entry.state === 'waiting' ? 3 : 1;
     due = [...due].sort((a, b) => fontRank(b) - fontRank(a) || stateRank(a) - stateRank(b));
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
@@ -3067,13 +3076,12 @@ export class Mirror2 {
         waitDeadline = Math.min(sliceDeadline, Date.now() + 40);
       }
       const entryDeadline = entry.state === 'waiting' ? waitDeadline : sliceDeadline;
-      if ((budgetState ? budgetState.attempted > 0 : at > 0) && (
-        Date.now() >= entryDeadline
-        || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq))
-      )) {
-        if (budgetState) {
+      const movedOrSliceExpired = () => Date.now() >= sliceDeadline
+        || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq));
+      if ((budgetState ? budgetState.attempted > 0 : at > 0) && (Date.now() >= entryDeadline || movedOrSliceExpired())) {
+        if (budgetState && (movedOrSliceExpired() || entry.state !== 'waiting')) {
           budgetState.yielded = true;
-          if (due.slice(at).some(item => item.state !== 'waiting')) budgetState.freshYield = true;
+          if (due.slice(at).some(item => item.state !== 'waiting' || item.reading?.hasBody === true)) budgetState.freshYield = true;
         }
         break;
       }
@@ -3087,6 +3095,7 @@ export class Mirror2 {
         const liveChild = this.host.browser?.documentIdsByTarget?.get?.(oopifTarget);
         if (liveChild && liveChild !== expectedOopifDoc) { stale = true; break; }
       }
+      const priorTriedAt = entry.triedAt;
       entry.triedAt = stream?.loadedCount;
       const settledNow = this.host.browser?.responseBodies?.settled ?? 0;
       const provisionalRefresh = entry.state === 'ok' && (
@@ -3110,10 +3119,11 @@ export class Mirror2 {
           } finally { clearTimeout(sliceTimer); }
           if (read === SLICE_TIMEOUT) {
             readPromise.catch(() => {});
+            entry.triedAt = priorTriedAt;
             if (pendingReading) entry.reading = pendingReading;
-            if (budgetState) {
+            if (budgetState && (movedOrSliceExpired() || entry.state !== 'waiting')) {
               budgetState.yielded = true;
-              if (due.slice(at).some(item => item.state !== 'waiting')) budgetState.freshYield = true;
+              if (due.slice(at).some(item => item.state !== 'waiting' || item.reading?.hasBody === true)) budgetState.freshYield = true;
             }
             break;
           }
@@ -3243,10 +3253,11 @@ export class Mirror2 {
   startReading(page, entry) {
     const settledNow = this.host.browser?.responseBodies?.settled ?? 0;
     const provisionalRefresh = entry.state === 'ok' && entry.provisional === true && entry.provisionalSettled !== settledNow;
-    if ((entry.state === 'ok' && !provisionalRefresh) || (entry.reading?.page.world === page.world && (!provisionalRefresh || entry.reading.settled === settledNow))) return;
+    const existingUsable = entry.reading?.page.world === page.world && (!entry.reading.done || entry.reading.hasBody) && (!provisionalRefresh || entry.reading.settled === settledNow);
+    if ((entry.state === 'ok' && !provisionalRefresh) || existingUsable) return;
     const result = this.sourceBody(page, entry);
-    const reading = { page, result, provisionalRefresh, settled: settledNow, done: false };
-    result.then(() => { reading.done = true; }, () => { reading.done = true; });
+    const reading = { page, result, provisionalRefresh, settled: settledNow, done: false, hasBody: false };
+    result.then(res => { reading.done = true; reading.hasBody = Boolean(res?.body && !res?.provisional); }, () => { reading.done = true; });
     entry.reading = reading;
   }
   // The source's bytes plus provisional/pending metadata, or body=undefined while the page has not loaded it.

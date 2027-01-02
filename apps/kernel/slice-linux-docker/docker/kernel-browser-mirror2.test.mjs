@@ -11673,3 +11673,105 @@ test('materializeWorld caps speculative waiting-only retries to 40ms and does no
   assert.ok(dt < 120, `waiting-only retries must yield near 40ms cap, took ${dt}ms`);
   assert.equal(stream.materializeYielded, false, 'waiting-only yield must not arm 16ms materializeYielded busy-loop');
 });
+
+test('materializeWorld does not promote completed miss reading ahead of fresh new entries or livelock on SLICE_TIMEOUT', async () => {
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(16, 4)]);
+  const world = { connection: { send: async () => ({}) }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
+  const mirror = new Mirror2({ host: {} });
+  mirror.materializeSliceMs = 60;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('nearImages')) return { near: [['r1', 100, 100], ['r2', 100, 100]], all: ['r1', 'r2'] };
+    if (expr.includes('loadedCount')) return 2;
+    return [];
+  };
+  const stream = { resources: new Map(), frameSlots: new Map(), movedAt: 0, inputAt: 0, issued: 0 };
+  mirror.register(stream, {
+    resources: [
+      { key: 'r1', url: 'https://x/miss.png', kind: 'image' },
+      { key: 'r2', url: 'https://x/fresh.png', kind: 'image' },
+    ],
+  });
+  const r1 = stream.resources.get('r1');
+  r1.state = 'waiting';
+  r1.triedAt = 1;
+  // Seed a completed miss reading from an earlier packet on the same world.
+  r1.reading = { page: { world }, result: Promise.resolve({ body: undefined, pendingUntil: 0, provisional: false, provisionalSettled: 0 }), done: true, hasBody: false, provisionalRefresh: false, settled: 0 };
+  const order = [];
+  mirror.sourceBody = async (_p, entry) => {
+    order.push(entry.key);
+    if (entry.key === 'r1') {
+      await new Promise(r => setTimeout(r, 80));
+      return { body: undefined, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+    }
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const out = await mirror.materialize(world, stream, null, 2);
+  assert.deepEqual(out.map(r => r.key), ['r2'], 'fresh new entry r2 must run ahead of stale completed miss r1');
+  assert.equal(order[0], 'r2', 'r2 must be read before retrying missed r1');
+});
+
+test('materializeWorld preserves priorTriedAt on SLICE_TIMEOUT so completed waiting resource is collected without new loadedCount', async () => {
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(16, 5)]);
+  const world = { connection: { send: async () => ({}) }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
+  const mirror = new Mirror2({ host: {} });
+  mirror.materializeSliceMs = 200;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('nearImages')) return { near: [['r1', 100, 100]], all: ['r1'] };
+    if (expr.includes('loadedCount')) return 2;
+    return [];
+  };
+  const stream = { resources: new Map(), frameSlots: new Map(), movedAt: 0, inputAt: 0, issued: 0 };
+  mirror.register(stream, { resources: [{ key: 'r1', url: 'https://x/slow-wait.png', kind: 'image' }] });
+  const r1 = stream.resources.get('r1');
+  r1.state = 'waiting';
+  r1.triedAt = 1;
+  let resolveSlow;
+  const slowPromise = new Promise(resolve => { resolveSlow = resolve; });
+  mirror.sourceBody = async () => slowPromise;
+
+  // Slice 1: r1 exceeds 40ms waitDeadline -> yields without stamping triedAt=2.
+  const out1 = await mirror.materialize(world, stream, null, 2);
+  assert.equal(out1.length, 0);
+  assert.equal(r1.triedAt, 1, 'SLICE_TIMEOUT must not advance entry.triedAt');
+  assert.ok(r1.reading, 'in-flight reading preserved');
+
+  // Now background read completes while loadedCount stays at 2 (settled page).
+  resolveSlow({ body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
+  await slowPromise;
+  await new Promise(r => setTimeout(r, 5));
+  stream.issued++;
+  const out2 = await mirror.materialize(world, stream, null, 2);
+  assert.deepEqual(out2.map(r => r.key), ['r1'], 'completed background read must be collected on settled page');
+});
+
+test('40ms waitDeadline in active-font pass does not abort fresh new images in next pass while sliceDeadline has budget', async () => {
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(16, 6)]);
+  const world = { connection: { send: async () => ({}) }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
+  const mirror = new Mirror2({ host: {} });
+  mirror.materializeSliceMs = 250;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('activeFontKeys')) return { active: ['r1'] };
+    if (expr.includes('nearImages')) return { near: [['r2', 100, 100]], all: ['r2'] };
+    if (expr.includes('loadedCount')) return 2;
+    return [];
+  };
+  const stream = { resources: new Map(), frameSlots: new Map(), movedAt: 0, inputAt: 0, issued: 0 };
+  mirror.register(stream, {
+    resources: [
+      { key: 'r1', url: 'https://x/slow-font.woff2', kind: 'font' },
+      { key: 'r2', url: 'https://x/fresh-img.png', kind: 'image' },
+    ],
+  });
+  const r1 = stream.resources.get('r1');
+  r1.state = 'waiting';
+  r1.triedAt = 1;
+  mirror.sourceBody = async (_p, entry) => {
+    if (entry.key === 'r1') {
+      await new Promise(r => setTimeout(r, 120));
+      return { body: undefined, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+    }
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const out = await mirror.materialize(world, stream, null, 2);
+  assert.deepEqual(out.map(r => r.key), ['r2'], 'fresh image r2 in pass=null must still ship after waiting font hits 40ms waitDeadline');
+});
