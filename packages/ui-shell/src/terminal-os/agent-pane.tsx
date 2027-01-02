@@ -446,6 +446,19 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     }
     fill()
   }, [session, agent.id, ready, olderAt, transcript?.error, transcript?.turns.length])
+  // A remembered outline can win the race with its newest reply even after the
+  // Room is ready. Hold only the opening picture, never a later streaming turn.
+  const [opened, setOpened] = useState(false)
+  const latest = transcript?.turns.at(-1)
+  const openingReply = !opened && room.phase !== "offline" && !room.connectionLost && !room.error
+    && latest?.lifecycle === "completed" && !transcript?.error && fullReplyPending(transcript)
+  useEffect(() => {
+    if (opened || !latest) return
+    if (!openingReply) { if (ready && follow.laidOut) setOpened(true); return }
+    // As with the initial session read, a slow or unavailable reply must not hide the history indefinitely.
+    const timer = setTimeout(() => setOpened(true), 1_500)
+    return () => clearTimeout(timer)
+  }, [opened, openingReply, latest?.turn_id, ready, follow.laidOut])
   const showRememberedStripe = subAgentPane && !ready && Boolean(transcript?.turns.length)
   const liveness = subAgent ? subAgent.liveness : agent.liveness
   // Omit cards already rendered in this pane's InteractionCards from WaitReasonLine so one pending card never repeats as stacked "Waiting …" rows.
@@ -553,7 +566,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
       </header>
       {/* Above the conversation, not in it: a question that waits stays in sight wherever the person reads. */}
       <OperationStatusLines statuses={operationStatuses} actions={interactionActions} disabled={!ready} />
-      <div ref={scroll} data-long-answers={hasLongAnswers || undefined} className={`agent-terminal ap ap-column${filling || (restoring && !showRememberedStripe) ? " filling" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
+      <div ref={scroll} data-long-answers={hasLongAnswers || undefined} className={`agent-terminal ap ap-column${filling || openingReply || (restoring && !showRememberedStripe) ? " filling" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
         {agent.id === room.firstAgentId ? <RoomSetupRows steps={room.setup} retry={() => { void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)) }} dismiss={() => { void session.dismissSetup().catch(error => reportUiError("room-setup.dismiss", error)) }} /> : null}
         {room.connectionLost && !kernelRestarted ? <p className="pane-transcript-progress" role="status" data-connection-lost>Connection lost{room.manualRetry ? <> <ActionControl action="room.retry"><button type="button" className="button-secondary button-compact" disabled={retryRoom.busy} onClick={() => { void retryRoom.run() }}>Retry</button></ActionControl></> : null}</p> : null}
         {agent.subscriptionErrors?.map(id => <p key={id} className="pane-transcript-progress" role="alert" data-subscription-error={id}>Subscription stopped</p>)}
