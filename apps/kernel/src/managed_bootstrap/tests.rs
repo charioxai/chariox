@@ -1899,6 +1899,11 @@ impl AttestedReleaseFixture {
             format!("sha256:{:x}", hash.finalize())
         };
         let app_node_worker = b"verified Node App worker";
+        // With the seven files below a full release: 128 files with the longest names.
+        let filler = (0..if builtin_apps_case == "full" { 121 } else { 0 })
+            .map(|index| format!("{index:x<128}"))
+            .collect::<Vec<_>>();
+        let filler_digest = format!("sha256:{:x}", Sha256::digest(b"filler"));
         let mut attestation = serde_json::json!({
             "schemaVersion": 1,
             "sourceCommit": attestation_source_commit,
@@ -1963,6 +1968,12 @@ impl AttestedReleaseFixture {
                     "sha256": digest,
                 }));
         }
+        for name in &filler {
+            attestation["artifacts"]
+                .as_array_mut()
+                .expect("artifact list")
+                .push(serde_json::json!({"name": name, "sha256": filler_digest}));
+        }
         let attestation = serde_json::to_vec(&attestation).expect("encode build attestation");
         let builder_key = SigningKey::from_bytes(&[8_u8; 32]);
         let attestation_signature = builder_key.sign(&attestation);
@@ -1980,6 +1991,11 @@ impl AttestedReleaseFixture {
                     "name": "chariox-managed-bootstrap",
                     "path": "/usr/local/bin/chariox-managed-bootstrap",
                     "sha256": supervisor_digest,
+                },
+                {
+                    "name": "chariox-managed-bootstrap.service",
+                    "path": "/etc/systemd/system/chariox-managed-bootstrap.service",
+                    "sha256": format!("sha256:{:x}", Sha256::digest(b"[Service]")),
                 },
                 {
                     "name": "chariox-build-attestation",
@@ -2088,6 +2104,20 @@ impl AttestedReleaseFixture {
                     }));
             }
         }
+        for name in &filler {
+            manifest["artifacts"]
+                .as_array_mut()
+                .expect("manifest artifact list")
+                .push(serde_json::json!({
+                    "name": name,
+                    "path": format!("/usr/local/share/chariox/fill/{name}"),
+                    "sha256": filler_digest,
+                }));
+        }
+        if builtin_apps_case == "full" {
+            assert_eq!(manifest["artifacts"].as_array().unwrap().len(), 128);
+            assert!(attestation.len() > 16 * 1024);
+        }
         let manifest = serde_json::to_vec(&manifest).expect("encode release manifest");
         let release_digest = format!("sha256:{:x}", Sha256::digest(&manifest));
         let release_name = release_digest
@@ -2134,6 +2164,11 @@ impl AttestedReleaseFixture {
                 )
                 .expect("write misplaced codec artifact");
             }
+        }
+        for name in &filler {
+            let folder = release_root.join("usr/local/share/chariox/fill");
+            fs::create_dir_all(&folder).expect("create filler directory");
+            fs::write(folder.join(name), b"filler").expect("write filler file");
         }
         if builtin_apps_case != "absent" {
             let apps_dir = release_root.join("usr/local/share/chariox/apps");
@@ -2666,16 +2701,19 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
         ("valid", None),
         (
             "incomplete-libs",
-            Some("incomplete display codec artifact set"),
+            Some("\"libavutil.so.59\" is not in the signed release"),
         ),
         (
             "missing-notice",
-            Some("incomplete display codec artifact set"),
+            Some("\"FFMPEG-NOTICE.txt\" is not in the signed release"),
         ),
-        ("wrong-path", Some("libavcodec.so.61 artifact is ambiguous")),
+        (
+            "wrong-path",
+            Some("/usr/local/bin/libavcodec.so.61 is outside the folders of Chariox"),
+        ),
         (
             "wrong-digest",
-            Some("libavcodec.so.61 artifact does not match"),
+            Some("\"libavcodec.so.61\" has another sha256"),
         ),
         (
             "tampered-codec",
@@ -2683,7 +2721,7 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
         ),
         (
             "partial-attestation",
-            Some("source identity or target is invalid"),
+            Some("\"FFMPEG-NOTICE.txt\" is missing in it"),
         ),
     ] {
         let fixture = AttestedReleaseFixture::with_codecs(
@@ -2735,26 +2773,19 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn managed_release_evidence_verifies_builtin_apps_and_refuses_absent_or_tampered() {
+fn managed_release_evidence_takes_the_signed_builtin_apps_and_refuses_unsigned_or_tampered() {
     for (case, expected_error) in [
         ("tree", None),
+        ("full", None),
         ("boot-release", None),
-        ("absent", Some("must list exactly the built-in Apps")),
-        (
-            "boot-without-calendar",
-            Some("must list exactly the built-in Apps"),
-        ),
-        (
-            "boot-without-mail",
-            Some("must list exactly the built-in Apps"),
-        ),
+        // The packagers decide which Apps a release has; the machine takes what is signed.
+        ("absent", None),
+        ("boot-without-calendar", None),
+        ("boot-without-mail", None),
+        ("boot-with-camera", None),
         (
             "boot-without-calendar-pin",
-            Some("must list exactly the built-in Apps"),
-        ),
-        (
-            "boot-with-camera",
-            Some("must list exactly the built-in Apps"),
+            Some("\"com.chariox.calendar.publisher.json\" is not in the signed release"),
         ),
         (
             "boot-tampered-calendar",
@@ -2762,7 +2793,7 @@ fn managed_release_evidence_verifies_builtin_apps_and_refuses_absent_or_tampered
         ),
         (
             "missing-attestation",
-            Some("source identity or target is invalid"),
+            Some("\"chariox-builtin-apps\" is missing in it"),
         ),
         ("wrong-attestation-digest", Some("chariox-builtin-apps")),
         ("wrong-path", Some("chariox-builtin-apps")),

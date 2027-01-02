@@ -38,6 +38,7 @@ import { assertRoomInKernelUpdate } from './release-limits.mjs';
 import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs';
 import { SLICE_DOCKERFILE, SLICE_ROOTS, sliceContextRevision, sliceDockerfileInputs, sliceInputRoot, validateSliceBuildContext } from './slice-build-context.mjs';
 import { DESCRIPTOR, releaseArchive, validateSliceImage } from './slice-image-archive.mjs';
+import { recordedFiles } from '../deploy/runtime-release/release-files.mjs';
 
 export const SCHEMA = 'chariox.release-bundle.v1';
 const MACOS_RECEIPT_SCHEMA = 'chariox.macos-release-signing.v1';
@@ -54,18 +55,12 @@ export const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux
 const SLICE_SUPPORT_ROOTS = ['apps/browser-session-import'];
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+// The programs and libraries of a shared machine, as in the one release list. The bootstrap program belongs to managed machines only.
 // A release kernel opens its App workers only beside itself (WasmRuntime::beside_kernel, NodeRuntime::beside_kernel).
-const rustBinaries = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'];
-const linuxDisplayCodecs = [
-  'chariox/display-codecs/libavcodec.so.61',
-  'chariox/display-codecs/libavutil.so.59',
-  'chariox/display-codecs/libva.so.2',
-  'chariox/display-codecs/libva-drm.so.2',
-  'chariox/display-codecs/libdrm.so.2',
-  'chariox/display-codecs/COPYING.LGPLv2.1',
-  'chariox/display-codecs/COPYING.VAAPI-MIT',
-  'chariox/display-codecs/FFMPEG-NOTICE.txt',
-];
+const released = [...recordedFiles('shared')];
+const rustBinaries = released.filter(([name, path]) => name === 'chariox-relay' || path.startsWith('/usr/local/bin/'))
+  .map(([name]) => name).filter(name => name !== 'chariox' && name !== 'chariox-managed-bootstrap');
+const linuxDisplayCodecs = released.filter(([, path]) => path.startsWith('/usr/local/lib/')).map(([, path]) => path.slice('/usr/local/lib/'.length));
 export const PLATFORMS = {
   'linux-x64': {
     sliceArchitecture: 'amd64',

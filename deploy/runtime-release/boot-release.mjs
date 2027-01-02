@@ -12,45 +12,78 @@ import { execFile } from 'node:child_process'
 
 const run = promisify(execFile)
 const spki = Buffer.from('302a300506032b6570032100', 'hex')
-export const bootArtifacts = new Map([
+// Rule for the signed list: begin. verify-rootfs.mjs carries the same text, because each of the two files runs alone.
+// The signature decides which files a release has. This rule decides only what a file of a release may be.
+const maxReleaseFiles = 128
+const releaseFolders = ['/usr/local/lib/chariox/', '/usr/local/share/chariox/', '/usr/local/share/doc/chariox/', '/usr/lib/chariox/']
+// A machine cannot start without these three.
+const startFiles = new Map([
   ['chariox-kernel', '/usr/local/bin/chariox-kernel'],
   ['chariox-managed-bootstrap', '/usr/local/bin/chariox-managed-bootstrap'],
-  ['chariox-enrollment-observer', '/usr/lib/chariox/enrollment-evidence.mjs'],
   ['chariox-managed-bootstrap.service', '/etc/systemd/system/chariox-managed-bootstrap.service'],
-  // The kernel opens its App workers beside its own executable (WasmRuntime::beside_kernel, NodeRuntime::beside_kernel)
-  // and managed bootstrap verifies the complete three-binary App artifact set.
-  ['chariox-app-package', '/usr/local/bin/chariox-app-package'],
-  ['chariox-app-wasm-worker', '/usr/local/bin/chariox-app-wasm-worker'],
-  ['chariox-app-node-worker', '/usr/local/bin/chariox-app-node-worker'],
-  // The kernel loads its pinned FFmpeg and VAAPI codec libraries from <prefix>/lib/chariox/display-codecs/.
-  ['libavcodec.so.61', '/usr/local/lib/chariox/display-codecs/libavcodec.so.61'],
-  ['libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libavutil.so.59'],
-  ['libva.so.2', '/usr/local/lib/chariox/display-codecs/libva.so.2'],
-  ['libva-drm.so.2', '/usr/local/lib/chariox/display-codecs/libva-drm.so.2'],
-  ['libdrm.so.2', '/usr/local/lib/chariox/display-codecs/libdrm.so.2'],
-  ['COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1'],
-  ['COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT'],
-  ['FFMPEG-NOTICE.txt', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt'],
-  // Self-contained workflow trigger server launched directly by chariox-kernel with Node.js (row 3009).
-  ['workflow-publication-main.mjs', '/usr/local/share/chariox/agent-trigger-gateway/workflow-publication-main.mjs'],
-  // Self-contained HTTP agent trigger server launched directly by chariox-kernel with Node.js (row 3034).
-  ['agent-trigger-main.mjs', '/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs'],
-  // The signed built-in Apps of a machine that Chariox starts for its owner, scanned by
-  // apps/kernel/state/src/runtime/builtin_apps.rs. The list is exact: the packager and the kernel refuse a missing and an
-  // extra App (such a machine has no camera).
-  ['com.chariox.calendar.chariox-app', '/usr/local/share/chariox/apps/com.chariox.calendar.chariox-app'],
-  ['com.chariox.calendar.publisher.json', '/usr/local/share/chariox/apps/com.chariox.calendar.publisher.json'],
-  ['com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app'],
-  ['com.chariox.mail.publisher.json', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json'],
-  // The licence texts of Chariox and of every crate and package compiled into the binaries above.
-  ['LICENSE', '/usr/local/share/doc/chariox/LICENSE'],
-  ['THIRD_PARTY_LICENSES.md', '/usr/local/share/doc/chariox/THIRD_PARTY_LICENSES.md'],
-  ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json'],
-  ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig'],
-  ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key'],
 ])
+// In /usr/lib/chariox/ the installer writes the first five itself, and the picture keeps its browser there.
+const machineFiles = new Set(['release-manifest.json', 'release-manifest.sig', 'release-public-key', 'releases', 'current', 'browser'])
+// A shared machine has more services than a rented one. New ones need no change here; settings of a service do.
+const servicePath = /^\/etc\/systemd\/system\/(chariox(?:-[a-z0-9]+)+\.service)$/
+const serviceSettings = new Set([
+  '/etc/systemd/system/chariox-rootless-docker.service.d/50-chariox-data-volume.conf',
+  '/etc/systemd/system/chariox-slice-disk-quota-allocator.service.d/50-chariox-data-volume.conf',
+])
+const retiredServices = new Set(['chariox-disposable-worker-bootstrap.service', 'chariox-kernel.service', 'chariox-relay.service'])
+const appsName = 'chariox-builtin-apps'
+const appsPath = '/usr/local/share/chariox/apps'
+const shown = value => JSON.stringify(String(value).replace(/[^ -~]/g, '?').slice(0, 80))
+function placeProblem(path, shared) {
+  if (typeof path !== 'string' || path.length > 255 || !/^(\/[A-Za-z0-9_][A-Za-z0-9._+@-]*)+$/.test(path)) return 'its path is not a clean absolute path'
+  if (path.endsWith('.boot-new') || path.includes('.boot-new/') || (path.startsWith('/usr/lib/chariox/') && machineFiles.has(path.split('/')[4]))) return `its path ${path} is kept for the machine itself`
+  if (/^\/usr\/local\/bin\/chariox(-[A-Za-z0-9._+@-]+)?$/.test(path) || releaseFolders.some(folder => path.startsWith(folder)) ||
+      path === startFiles.get('chariox-managed-bootstrap.service')) return
+  const service = shared && servicePath.exec(path)?.[1]
+  if (service && retiredServices.has(service)) return `its path ${path} is a service that Chariox no longer has`
+  if (service || (shared && serviceSettings.has(path))) return
+  return `its path ${path} is outside the folders of Chariox`
+}
+/** One sentence that names the first file which may not be in a release and says why; undefined when the list is good. */
+export function releaseListProblem(artifacts, { shared = false } = {}) {
+  if (!Array.isArray(artifacts)) return 'release list refused: it is not a list'
+  if (artifacts.length > maxReleaseFiles) return `release list refused: it has ${artifacts.length} files, at most ${maxReleaseFiles} are allowed`
+  const names = new Set()
+  const paths = new Map()
+  for (const artifact of artifacts) {
+    const refused = why => `release file ${shown(artifact?.name)} refused: ${why}`
+    if (!artifact || typeof artifact !== 'object' || Object.keys(artifact).sort().join(',') !== 'name,path,sha256') return refused('it must have exactly name, path and sha256')
+    const { name, path, sha256 } = artifact
+    if (typeof name !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9._+@-]{0,127}$/.test(name)) return refused('its name is not a plain file name')
+    if (names.has(name)) return refused('its name is in the list twice')
+    const problem = placeProblem(path, shared)
+    if (problem) return refused(problem)
+    if (startFiles.has(name) && startFiles.get(name) !== path) return refused(`it must be at ${startFiles.get(name)}`)
+    if ((name === appsName) !== (path === appsPath)) return refused(`the built-in Apps are ${appsName} at ${appsPath}`)
+    if (paths.has(path)) return refused('its path is in the list twice')
+    if (typeof sha256 !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(sha256)) return refused('its sha256 is not valid')
+    names.add(name)
+    paths.set(path, name)
+  }
+  for (const [path, name] of paths) {
+    for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
+      const outer = paths.get(path.slice(0, end))
+      if (outer) return `release file ${shown(name)} refused: its path lies inside ${shown(outer)}`
+    }
+  }
+  for (const name of startFiles.keys()) if (!names.has(name)) return `release list refused: ${name} is missing, the machine cannot start without it`
+}
+// Rule for the signed list: end.
 const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
-const fail = message => { throw new Error(message) }
+// Its message is safe to print: it holds only fixed words and what the signed list says, never data of a request.
+class ReleaseRefused extends Error {}
+const fail = message => { throw new ReleaseRefused(message) }
+/** What the machine's log says about a failed install. */
+export const failureLines = error => [
+  ...(error instanceof ReleaseRefused ? [error.message] : []),
+  // Network errors can contain request data; keep the public failure fixed.
+  'authenticated boot install failed; do not enroll; inspect operator diagnostics and delete the failed allocation',
+]
 
 function releaseUrl(value) {
   const url = new URL(value)
@@ -85,14 +118,9 @@ function authenticate(bytes, signature, trusted, digest) {
   const manifest = JSON.parse(bytes)
   if (manifest.schemaVersion !== 2 || !/^[0-9a-f]{40}$/.test(manifest.sourceCommit) || !/^[0-9a-f]{40}$/.test(manifest.sourceTree) ||
       Object.keys(manifest).sort().join(',') !== 'artifacts,schemaVersion,sourceCommit,sourceTree' ||
-      !Array.isArray(manifest.artifacts) || manifest.artifacts.length !== bootArtifacts.size) fail('unsupported boot release manifest')
-  const seen = new Set()
-  for (const artifact of manifest.artifacts) {
-    if (Object.keys(artifact).sort().join(',') !== 'name,path,sha256' || seen.has(artifact.name) ||
-        bootArtifacts.get(artifact.name) !== artifact.path || !/^sha256:[0-9a-f]{64}$/.test(artifact.sha256)) fail('invalid boot release artifact')
-    seen.add(artifact.name)
-  }
-  for (const name of bootArtifacts.keys()) if (!seen.has(name)) fail('required boot artifact missing')
+      !Array.isArray(manifest.artifacts)) fail('unsupported boot release manifest')
+  const problem = releaseListProblem(manifest.artifacts)
+  if (problem) fail(problem)
   return manifest
 }
 async function realDirectories(path) {
@@ -102,19 +130,24 @@ async function realDirectories(path) {
   const stat = await lstat(path)
   if (!stat.isDirectory() || stat.isSymbolicLink()) fail('boot destination has an unsafe ancestor')
 }
-async function downloadArtifact(fetcher, url, path, digest) {
-  const result = await response(fetcher, url)
+async function downloadArtifact(fetcher, url, path, { name, sha256 }) {
+  await realDirectories(dirname(path))
+  const notInstalled = why => fail(`release file ${shown(name)} not installed: ${why}`)
+  const result = await fetcher(url, { redirect: 'error', signal: AbortSignal.timeout(120000) }).catch(() => notInstalled('the download failed'))
+  if (result.status !== 200 || result.redirected || !result.body) notInstalled(`the download failed with status ${Number(result.status)}`)
   const hash = createHash('sha256')
   let bytes = 0
   const check = new Transform({ transform(chunk, encoding, callback) {
     bytes += chunk.length
-    if (bytes > 1024 ** 3) return callback(new Error('release artifact exceeds its limit'))
+    if (bytes > 1024 ** 3) return callback(new ReleaseRefused(`release file ${shown(name)} refused: it is larger than 1 GiB`))
     hash.update(chunk)
     callback(null, chunk)
   } })
-  await realDirectories(dirname(path))
-  await pipeline(result.body, check, createWriteStream(path, { flags: 'wx', mode: 0o600 }))
-  if (`sha256:${hash.digest('hex')}` !== digest) fail('release artifact digest mismatch')
+  await pipeline(result.body, check, createWriteStream(path, { flags: 'wx', mode: 0o600 })).catch(error => {
+    if (error instanceof ReleaseRefused) throw error
+    notInstalled(error.code === 'ENOSPC' ? 'the disk is full' : 'the download failed')
+  })
+  if (`sha256:${hash.digest('hex')}` !== sha256) fail(`release file ${shown(name)} refused: its content does not have the signed sha256`)
 }
 
 export async function installBootRelease({ url, digest, root = '/', fetcher = fetch, activate }) {
@@ -138,17 +171,22 @@ export async function installBootRelease({ url, digest, root = '/', fetcher = fe
     const bytes = await bounded(fetcher, new URL('release-manifest.json', base), 65536)
     const signature = await bounded(fetcher, new URL('release-manifest.sig', base), 1024)
     const manifest = authenticate(bytes, signature, trusted, digest)
+    // The files of the picture are not the release's to replace.
+    for (const { name, path } of manifest.artifacts) {
+      const present = await lstat(join(root, path)).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error })
+      if (present) fail(`release file ${shown(name)} refused: the picture already has ${path}`)
+    }
     const library = join(root, 'usr/lib/chariox')
     await realDirectories(join(library, 'releases'))
     staging = await mkdtemp(join(library, 'releases/.boot-'))
     for (const artifact of manifest.artifacts) {
       const path = join(staging, artifact.path)
-      await downloadArtifact(fetcher, new URL(`artifacts/${artifact.name}`, base), path, artifact.sha256)
+      await downloadArtifact(fetcher, new URL(`artifacts/${artifact.name}`, base), path, artifact)
       // App workers are read-only so WasmRuntime::open / NodeRuntime::open trust them for a root or a service-user kernel.
-      await chmod(path, artifact.name === 'chariox-app-wasm-worker' || artifact.name === 'chariox-app-node-worker' ? 0o555 : artifact.path.startsWith('/usr/local/bin/') ? 0o755 : 0o644)
+      await chmod(path, /^\/usr\/local\/bin\/chariox-app-[a-z0-9-]+-worker$/.test(artifact.path) ? 0o555 : artifact.path.startsWith('/usr/local/bin/') ? 0o755 : 0o644)
     }
     // Pin the built-in Apps directory mode regardless of umask so its canonical tree digest matches build-attestation.json.
-    await chmod(join(staging, 'usr/local/share/chariox/apps'), 0o755)
+    if (manifest.artifacts.some(({ path }) => path.startsWith('/usr/local/share/chariox/apps/'))) await chmod(join(staging, 'usr/local/share/chariox/apps'), 0o755)
     const metadata = join(staging, 'usr/lib/chariox')
     await realDirectories(metadata)
     await writeFile(join(metadata, 'release-manifest.json'), bytes, { mode: 0o644 })
@@ -186,9 +224,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.error('usage (root): boot-release.mjs <immutable-https-release-directory/> <sha256:manifest-digest>')
     process.exitCode = 1
   } else {
-    installBootRelease({ url: process.argv[2], digest: process.argv[3] }).then(result => console.log(JSON.stringify(result))).catch(() => {
-      // Network errors can contain request data; keep the public failure fixed.
-      console.error('authenticated boot install failed; do not enroll; inspect operator diagnostics and delete the failed allocation')
+    installBootRelease({ url: process.argv[2], digest: process.argv[3] }).then(result => console.log(JSON.stringify(result))).catch(error => {
+      for (const line of failureLines(error)) console.error(line)
       process.exitCode = 1
     })
   }

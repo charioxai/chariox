@@ -4,6 +4,7 @@ pub mod grant_redemption;
 pub mod kernel_cgroup;
 pub mod provider_path;
 pub mod release;
+mod release_list;
 pub mod runtime_identity;
 pub mod state;
 

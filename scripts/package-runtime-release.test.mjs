@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, generateKeyPairSync } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs'
@@ -131,6 +131,42 @@ test('a boot release carries exactly Mail and Calendar: a missing, an unpaired a
   await refused('with-camera', camera, () => Promise.all(camera.map(file => writeFile(join(fx.builtinApps, file), 'camera\n'))))
 })
 
+test('nothing is signed while a file of the release list is missing or a file is not in the list', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'boot-release-list-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const fx = await createFixture(root)
+  const listed = JSON.parse(await readFile(new URL('../deploy/runtime-release/release-files.json', import.meta.url), 'utf8'))
+  // The real packager beside another list.
+  const tools = join(root, 'tools')
+  for (const file of ['scripts/package-runtime-release.mjs', 'scripts/lib/linux-elf-portability.mjs', 'deploy/runtime-release/release-files.mjs']) {
+    await mkdir(join(tools, dirname(file)), { recursive: true })
+    await copyFile(new URL(`../${file}`, import.meta.url), join(tools, file))
+  }
+  const pack = async (name, list, mode) => {
+    await writeFile(join(tools, 'deploy/runtime-release/release-files.json'), JSON.stringify(list))
+    const key = mode ? ['--trusted-release-public-key', fx.trustedPublicKeyPath] : ['--signing-key', fx.signingKeyPath]
+    const result = runNode([join(tools, 'scripts/package-runtime-release.mjs'), ...(mode ? [mode] : []), ...fx.sharedFlags, ...key, '--output', join(root, name)])
+    const signed = await stat(join(root, name, mode ? 'signing-request/request.json' : 'release-manifest.sig')).then(() => true, () => false)
+    return { result, signed }
+  }
+  const unchanged = await pack('unchanged', listed)
+  assert.equal(unchanged.result.status, 0, unchanged.result.stderr)
+  assert.equal(unchanged.signed, true)
+  const added = (fields) => [...listed, { name: 'new-file.txt', path: '/usr/local/share/chariox/new-file.txt', signed: [], recorded: [], ...fields }]
+  for (const [name, list, message] of [
+    ['signed', added({ signed: ['rented'] }), /release file missing: new-file\.txt/],
+    ['recorded', added({ recorded: ['rented'] }), /release file missing: new-file\.txt/],
+    ['dropped', listed.filter((file) => file.name !== 'libva.so.2'), /file is not in the release list: libva\.so\.2/],
+  ]) {
+    for (const mode of [undefined, 'prepare']) {
+      const { result, signed } = await pack(`${name}-${mode}`, list, mode)
+      assert.notEqual(result.status, 0, name)
+      assert.match(result.stderr, message)
+      assert.equal(signed, false)
+    }
+  }
+})
+
 test('row993 split boot release prepare -> offline KB sign -> assemble matches inline output byte-for-byte', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'boot-release-split-'))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -239,6 +275,29 @@ test('row993 boot external signer and assemble refuse wrong keys, loose perms, c
     runNode([signer, signingRequestDir, '0'.repeat(64), fx.signingKeyPath, join(root, 's-bad-sum')]).status,
     0,
   )
+
+  // A request that lacks a file of the list, or was made with another list, is refused by name.
+  const rewritten = async (label, change) => {
+    const directory = join(root, label)
+    await mkdir(directory)
+    const parts = Object.fromEntries(await Promise.all(['request.json', 'build-attestation.json', 'release-manifest-template.json']
+      .map(async name => [name, JSON.parse(await readFile(join(signingRequestDir, name), 'utf8'))])))
+    change(parts['request.json'], parts['release-manifest-template.json'])
+    const line = value => Buffer.from(JSON.stringify(value) + '\n')
+    const sum = bytes => createHash('sha256').update(bytes).digest('hex')
+    parts['request.json'].manifestTemplateSha256 = sum(line(parts['release-manifest-template.json']))
+    for (const [name, value] of Object.entries(parts)) await writeFile(join(directory, name), line(value))
+    return runNode([signer, directory, sum(line(parts['request.json'])), fx.signingKeyPath, join(root, `${label}-signed`)])
+  }
+  assert.equal((await rewritten('unchanged', () => {})).status, 0)
+  const incomplete = await rewritten('incomplete', (request, template) => {
+    template.artifacts = template.artifacts.filter(({ name }) => name !== 'agent-trigger-main.mjs')
+  })
+  assert.notEqual(incomplete.status, 0)
+  assert.match(incomplete.stderr, /release file missing: agent-trigger-main\.mjs/)
+  const otherList = await rewritten('other-list', request => { request.releaseFilesSha256 = '0'.repeat(64) })
+  assert.notEqual(otherList.status, 0)
+  assert.match(otherList.stderr, /release-files\.json of this signer is not the one of source commit [0-9a-f]{40}/)
 
   // Wrong Ed25519 signing key rejected.
   const other = generateKeyPairSync('ed25519')

@@ -26,7 +26,14 @@ node /usr/lib/chariox-boot/boot-release.mjs \
 The directory contains `release-manifest.json`, `release-manifest.sig`, and one
 `artifacts/<name>` object for every manifest entry. The exact schema-2 manifest
 bytes are digest-pinned and signed with Ed25519; every artifact has a signed
-SHA-256 digest and an allowlisted installation path. The installer refuses HTTP,
+SHA-256 digest and an installation path. The signed manifest alone decides which
+files a release has, so a new or dropped file needs no new image. The installer
+judges only what a file may be: a plain name and a clean path, each once, inside
+`/usr/local/bin/chariox*`, `/usr/local/lib/chariox/`, `/usr/local/share/chariox/`,
+`/usr/local/share/doc/chariox/` or `/usr/lib/chariox/`, or the one bootstrap unit;
+never a path the image already has or the installer writes itself. Modes follow
+from the path. At most 128 files; the kernel, the supervisor and its unit must be
+there. A refusal names the file and the reason in one line. The installer refuses HTTP,
 credentials, query strings, fragments and redirects. Metadata and artifact bodies
 are bounded, and artifact downloads are streamed. It never executes a downloaded
 verifier, archive extractor, setup script or installer. It verifies all binaries,
@@ -49,12 +56,26 @@ real enrollment input, access readiness, preservation and restore. Without an
 enrollment envelope or receipt the existing supervisor cannot launch a managed
 kernel; starting its systemd unit alone does not establish enrollment acceptance.
 
+## The list of release files
+
+`deploy/runtime-release/release-files.json` is the only list. The packagers and the
+signer read it, name a missing or foreign file and stop, because no machine would
+notice. The signer also refuses a request that was made with another list.
+The installer, `verify-rootfs.mjs` and the kernel do not read it; they share one
+rule, and `release-list-cases.json` holds the cases all of them answer alike.
+
+To drop a file from shared machines, keep its entry, empty `signed` and `recorded`,
+and add `"retired": ["shared"]`. The release then carries the name in the signed file
+`/usr/lib/chariox/retired-files.json`. An update refuses a release that lacks a file
+of the running one without naming it there. Going back to an older release is allowed
+and says what goes away. The entry stays: a machine may skip releases.
+
 ## Release publication and trust
 
 `scripts/package-boot-release.mjs` packages independently built kernel, WASM App
 worker and supervisor binaries, the signed common unit and builder attestation using the
 existing schema-2 runtime manifest. The worker is installed read-only
-beside the kernel, where the kernel opens it; a manifest without it is refused. It accepts a clean source checkout and
+beside the kernel, where the kernel opens it. It accepts a clean source checkout and
 requires explicit binaries and signing key. Run it on the release signer, never
 with a production private key on a lane builder. The production release service
 runs the same packaging/signing step with its established Ed25519 signing setup,

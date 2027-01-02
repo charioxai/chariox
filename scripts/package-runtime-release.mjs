@@ -3,7 +3,7 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'nod
 import { lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
-import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs'
+import { recordedFiles, releaseFilesProblem, signedFiles } from '../deploy/runtime-release/release-files.mjs'
 import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs'
 
 // Inline mode runs on the release signer (or lane drills with an ephemeral TEST key).
@@ -12,8 +12,9 @@ import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs'
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const ATTESTATION_SIG_NAME = 'chariox-build-attestation-signature'
+const releaseFiles = signedFiles('rented')
 // The built-in App files of a boot release: no other file, and none missing.
-const BUILTIN_APP_FILES = [...bootArtifacts].filter(([, path]) => path.startsWith('/usr/local/share/chariox/apps/')).map(([name]) => name).sort()
+const BUILTIN_APP_FILES = [...releaseFiles].filter(([, path]) => path.startsWith('/usr/local/share/chariox/apps/')).map(([name]) => name).sort()
 const SUPPORTED_TARGETS = new Set(['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'])
 const SHARED_OPTIONS = [
   'kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit',
@@ -152,27 +153,6 @@ async function collectArtifacts(options, publicKeyBase64) {
     builtinTreeHash.update(bytes)
   }
   const builtinAppsTreeDigest = `sha256:${builtinTreeHash.digest('hex')}`
-  const attestation = Buffer.from(JSON.stringify({
-    schemaVersion: 1,
-    sourceCommit,
-    sourceTree,
-    target,
-    artifacts: [
-      { name: 'chariox-kernel', sha256: sha(kernel) },
-      { name: 'chariox-managed-bootstrap', sha256: sha(bootstrap) },
-      { name: 'chariox-relay', sha256: sha(relay) },
-      { name: 'chariox-app-package', sha256: sha(appPackage) },
-      { name: 'chariox-app-wasm-worker', sha256: sha(worker) },
-      { name: 'chariox-app-node-worker', sha256: sha(nodeWorker) },
-      { name: 'libavcodec.so.61', sha256: sha(avcodec) }, { name: 'libavutil.so.59', sha256: sha(avutil) },
-      { name: 'libva.so.2', sha256: sha(libva) }, { name: 'libva-drm.so.2', sha256: sha(libvaDrm) }, { name: 'libdrm.so.2', sha256: sha(libdrm) },
-      { name: 'COPYING.LGPLv2.1', sha256: sha(ffmpegLicense) }, { name: 'COPYING.VAAPI-MIT', sha256: sha(vaapiLicense) }, { name: 'FFMPEG-NOTICE.txt', sha256: sha(ffmpegNotice) },
-      { name: 'workflow-publication-main.mjs', sha256: sha(workflowPublicationGateway) },
-      { name: 'agent-trigger-main.mjs', sha256: sha(agentTriggerGateway) },
-      { name: 'chariox-builtin-apps', sha256: builtinAppsTreeDigest },
-    ],
-  }) + '\n')
-
   const contents = new Map([
     ['chariox-kernel', kernel], ['chariox-managed-bootstrap', bootstrap],
     ['chariox-app-package', appPackage], ['chariox-app-wasm-worker', worker], ['chariox-app-node-worker', nodeWorker],
@@ -185,9 +165,24 @@ async function collectArtifacts(options, publicKeyBase64) {
     ['LICENSE', await readFile(join(source, 'LICENSE'))], ['THIRD_PARTY_LICENSES.md', await readFile(join(source, 'THIRD_PARTY_LICENSES.md'))],
     ['chariox-enrollment-observer', await readFile(options['--enrollment-observer'])],
     ['chariox-managed-bootstrap.service', await readFile(options['--bootstrap-unit'])],
-    ['chariox-build-attestation', attestation],
     ['chariox-builder-public-key', Buffer.from(publicKeyBase64 + '\n')],
   ])
+  const sums = new Map([...contents].map(([name, bytes]) => [name, sha(bytes)]))
+  sums.set('chariox-relay', sha(relay)).set('chariox-builtin-apps', builtinAppsTreeDigest)
+  const attestation = Buffer.from(JSON.stringify({
+    schemaVersion: 1,
+    sourceCommit,
+    sourceTree,
+    target,
+    artifacts: [...recordedFiles('rented').keys()].map(name => {
+      if (!sums.has(name)) throw new Error(`release file missing: ${name}`)
+      return { name, sha256: sums.get(name) }
+    }),
+  }) + '\n')
+  contents.set('chariox-build-attestation', attestation)
+  // A file that is forgotten here is not noticed by any machine, so nothing is signed without it.
+  const problem = releaseFilesProblem(releaseFiles, [...contents.keys(), ATTESTATION_SIG_NAME])
+  if (problem) throw new Error(problem)
   return { sourceCommit, sourceTree, attestation, contents }
 }
 
@@ -214,7 +209,7 @@ if (mode === 'inline') {
   const { sourceCommit, sourceTree, attestation, contents } = await collectArtifacts(options, publicKey)
   contents.set(ATTESTATION_SIG_NAME, Buffer.from(sign(null, attestation, key).toString('base64') + '\n'))
   const artifacts = []
-  for (const [name, path] of bootArtifacts) {
+  for (const [name, path] of releaseFiles) {
     const bytes = contents.get(name)
     await writeFile(join(output, 'artifacts', name), bytes, { mode: 0o644 })
     artifacts.push({ name, path, sha256: sha(bytes) })
@@ -234,7 +229,7 @@ if (mode === 'inline') {
 
   const { sourceCommit, sourceTree, attestation, contents } = await collectArtifacts(options, trusted.base64)
   const templateArtifacts = []
-  for (const [name, path] of bootArtifacts) {
+  for (const [name, path] of releaseFiles) {
     if (name === ATTESTATION_SIG_NAME) continue
     const bytes = contents.get(name)
     await writeFile(join(output, 'artifacts', name), bytes, { mode: 0o644 })
@@ -253,6 +248,7 @@ if (mode === 'inline') {
     releasePublicKey: trusted.base64,
     attestationSha256: shaHex(attestation),
     manifestTemplateSha256: shaHex(templateBytes),
+    releaseFilesSha256: shaHex(await readFile(new URL('../deploy/runtime-release/release-files.json', import.meta.url))),
   }) + '\n')
 
   await writeFile(join(signingRequestDir, 'build-attestation.json'), attestation, { flag: 'wx', mode: 0o644 })
@@ -297,7 +293,7 @@ if (mode === 'inline') {
     !/^[a-f0-9]{40}$/.test(manifest.sourceCommit ?? '') ||
     !/^[a-f0-9]{40}$/.test(manifest.sourceTree ?? '') ||
     !Array.isArray(manifest.artifacts) ||
-    manifest.artifacts.length !== bootArtifacts.size
+    manifest.artifacts.length !== releaseFiles.size
   ) {
     throw new Error('signed release manifest schema is invalid')
   }
@@ -316,7 +312,7 @@ if (mode === 'inline') {
     throw new Error('prepared builder public key does not match trusted release public key')
   }
 
-  const expectedOrder = [...bootArtifacts.entries()]
+  const expectedOrder = [...releaseFiles.entries()]
   for (let i = 0; i < expectedOrder.length; i++) {
     const [expectedName, expectedPath] = expectedOrder[i]
     const entry = manifest.artifacts[i]

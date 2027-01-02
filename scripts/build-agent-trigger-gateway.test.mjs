@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bootArtifacts } from '../deploy/runtime-release/boot-release.mjs';
+import { signedFiles } from '../deploy/runtime-release/release-files.mjs';
 import { AGENT_TRIGGER_GATEWAY, AGENT_TRIGGER_GATEWAY_ENTRY, WORKFLOW_PUBLICATION_GATEWAY_ENTRY } from './release-bundle.mjs';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
@@ -44,17 +44,17 @@ test('row 2411, row 3009 & row 3034: build-agent-trigger-gateway ships both self
   assert.ok((await stat(join(output, 'agent-trigger-assets/viewer.js'))).isFile());
   assert.ok((await stat(join(output, 'agent-trigger-assets/math.css'))).isFile());
 
-  // Shipped paths in release-bundle.mjs and rented boot-release.mjs must agree.
+  // Shipped paths in release-bundle.mjs and the release list must agree.
   const bundleRelative = `${AGENT_TRIGGER_GATEWAY}/${WORKFLOW_PUBLICATION_GATEWAY_ENTRY}`;
   assert.equal(
-    bootArtifacts.get(WORKFLOW_PUBLICATION_GATEWAY_ENTRY),
+    signedFiles('rented').get(WORKFLOW_PUBLICATION_GATEWAY_ENTRY),
     `/usr/local/${bundleRelative}`,
-    'boot-release.mjs must install workflow-publication-main.mjs at the same relative path as release-bundle.mjs',
+    'the release list must place workflow-publication-main.mjs at the same relative path as release-bundle.mjs',
   );
   assert.equal(
-    bootArtifacts.get(AGENT_TRIGGER_GATEWAY_ENTRY),
+    signedFiles('rented').get(AGENT_TRIGGER_GATEWAY_ENTRY),
     `/usr/local/${AGENT_TRIGGER_GATEWAY}/${AGENT_TRIGGER_GATEWAY_ENTRY}`,
-    'boot-release.mjs must install agent-trigger-main.mjs at the release bundle path',
+    'the release list must place agent-trigger-main.mjs at the release bundle path',
   );
 
   // Copy only the packed files into an isolated install layout with an empty working directory
