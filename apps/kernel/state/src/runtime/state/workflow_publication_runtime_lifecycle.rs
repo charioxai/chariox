@@ -490,22 +490,49 @@ fn last_gateway_port(publication: &WorkflowPublicationDefinition) -> Option<u16>
     url::Url::parse(url).ok()?.port_or_known_default()
 }
 
+// Two older records can claim one address. Prefer its last listener, then
+// the oldest publication, independently of the order Rooms are restored.
+fn port_claim_order(
+    publication: &WorkflowPublicationDefinition,
+    port: u16,
+) -> (bool, u64, &str, &str) {
+    (
+        last_gateway_port(publication) != Some(port),
+        publication.created_at_ms(),
+        publication.session_id(),
+        publication.id(),
+    )
+}
+
 fn other_publication_ports(
     state: &KernelRuntimeState,
     current: &WorkflowPublicationDefinition,
 ) -> BTreeSet<u16> {
-    // Look across all Rooms, including publications that will never enter
-    // the restart queue. A stopped gateway does not release its address.
-    state
-        .owned
-        .session_store
-        .read()
+    let saved = saved_publication_port(current);
+    let mut reserved = BTreeSet::new();
+    // Stopped gateways still own their addresses. A deployment copy runs
+    // through its source and has no independent claim.
+    let sessions = state.owned.session_store.read();
+    for other in sessions
         .durable_session_refs()
         .flat_map(|session| session.workflow_publications())
-        .filter(|other| other.id() != current.id() || other.session_id() != current.session_id())
-        .flat_map(|other| [saved_publication_port(other), last_gateway_port(other)])
-        .flatten()
-        .collect()
+    {
+        if is_deployment_copy(other)
+            || (other.id() == current.id() && other.session_id() == current.session_id())
+        {
+            continue;
+        }
+        if let Some(port) = saved_publication_port(other).filter(|port| {
+            Some(*port) != saved
+                || port_claim_order(other, *port) < port_claim_order(current, *port)
+        }) {
+            reserved.insert(port);
+        }
+        // Reserve temporary addresses too, without giving a second claim
+        // on the saved port. Binding still checks for a live listener.
+        reserved.extend(last_gateway_port(other).filter(|port| Some(*port) != saved));
+    }
+    reserved
 }
 
 fn check_requested_port(port: u16, reserved: &BTreeSet<u16>) -> Result<(), DaemonError> {
@@ -622,7 +649,9 @@ async fn try_adopt_surviving_publication_runtime(
     let deployment = publication_runtime_deployment_metadata(
         "running",
         host,
-        saved_publication_port(publication).unwrap_or(port),
+        saved_publication_port(publication)
+            .filter(|saved| !other_publication_ports(runtime_state, publication).contains(saved))
+            .unwrap_or(port),
         Some(local_url.as_str()),
         &kernel_url,
         process_id,
@@ -1474,9 +1503,11 @@ pub async fn start_publication_runtime_claimed(
     let mut deployment = publication_runtime_deployment_metadata(
         runtime_status,
         &host,
+        // An external listener only displaces us temporarily. Losing a
+        // duplicate claim gives us a new permanent address instead.
         request
             .port
-            .or(preferred)
+            .or(preferred.filter(|saved| !reserved.contains(saved)))
             .filter(|_| !no_ingress)
             .unwrap_or(port),
         local_url.as_deref(),
