@@ -3,6 +3,8 @@
 // Voice is a single Settings section holding both Dictation and Speech output.
 // Its controls reuse the window's existing ChoiceRow and the Work editor's key field.
 import { memo, useCallback, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { OwnerVoiceSettings, VoiceCallsSettings } from "./lazy-surfaces.js"
 import {
   type ClientStorage,
@@ -291,7 +293,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
       <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-dictation-load-error>
         <span className="settings-kernel-name">Dictation</span>
         <small className="nav-row-count">Could not load dictation settings.</small>
-        <button type="button" className="button-secondary settings-app-action" data-action="retry-dictation" onClick={refresh}>Try again</button>
+        <ActionButton kind="secondary" className="settings-app-action" data-action="retry-dictation" onClick={refresh}>Try again</ActionButton>
       </div>
     )
   }
@@ -323,17 +325,17 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     {activeStatus?.configured && activeStatus.service === "local" ? <>
       {activeStatus.model.state === "ready" ? <div className="status-row" role="status"><Icon name="mic" /><span>Speech model downloaded ({formatSize(activeStatus.modelSizeBytes)})</span></div>
         : activeStatus.model.state === "downloading" ? <div className="status-row" role="status"><Icon name="mic" /><span>Downloading ({formatSize(activeStatus.modelSizeBytes)}) — {Math.min(100, Math.floor(activeStatus.model.receivedBytes * 100 / Math.max(1, activeStatus.model.totalBytes)))}%</span></div>
-          : <ActionControl action="dictation.configure"><button type="button" className="nav-row nav-row-primary" data-action="download-dictation-model" disabled={busy} onClick={() => { void perform(() => dictation.downloadModel(kernelId), "Couldn’t download speech model") }}><Icon name="mic" /><span>Download ({formatSize(activeStatus.modelSizeBytes)})</span></button></ActionControl>}
+          : <ActionControl action="dictation.configure"><NavRowButton className="nav-row-primary" data-action="download-dictation-model" disabled={busy} onClick={() => { void perform(() => dictation.downloadModel(kernelId), "Couldn’t download speech model") }}><Icon name="mic" /><span>Download ({formatSize(activeStatus.modelSizeBytes)})</span></NavRowButton></ActionControl>}
       {activeStatus.better ? <BetterDictationModel better={activeStatus.better} busy={busy}
         download={mobileData => perform(() => dictation.downloadBetterModel(kernelId, mobileData), "Couldn’t download the better speech model", "mobileData")}
         use={on => { void perform(() => dictation.useBetterModel(kernelId, on), "Couldn’t change the speech model") }} /> : null}
     </> : null}
-    {activeStatus?.configured && activeStatus.service !== "local" && !predictedService ? activeStatus.keyState === "locked" ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="unlock-vault" onClick={askUnlock}><Icon name="vault" /><span>Vault locked</span></button></ActionControl>
-      : activeStatus.keyState === "saved" && !replace ? <ActionControl action="dictation.configure"><button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-dictation-key" onClick={() => setReplace(true)}>
+    {activeStatus?.configured && activeStatus.service !== "local" && !predictedService ? activeStatus.keyState === "locked" ? <ActionControl action="dictation.configure"><NavRowButton className="inner-list-row nav-row-primary" data-action="unlock-vault" onClick={askUnlock}><Icon name="vault" /><span>Vault locked</span></NavRowButton></ActionControl>
+      : activeStatus.keyState === "saved" && !replace ? <ActionControl action="dictation.configure"><NavRowButton className="inner-list-row nav-row-primary" data-action="replace-dictation-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
-      </button></ActionControl> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
+      </NavRowButton></ActionControl> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
         <div className="work-editor-field"><label htmlFor={dictationKeyId}>API key</label><SecretKeyInput id={dictationKeyId} name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-dictation-key": "" }} /></div>
-        <div className="dialog-actions"><ActionControl action="dictation.configure"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></ActionControl></div>
+        <div className="dialog-actions"><ActionControl action="dictation.configure"><ActionButton type="submit" kind="inverted" disabled={busy}>Save to Vault</ActionButton></ActionControl></div>
       </form> : null}
     {unlockPopup}
   </>
@@ -408,7 +410,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
       <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-voice-load-error>
         <span className="settings-kernel-name">Speech output</span>
         <small className="nav-row-count">Could not load speech output settings.</small>
-        <button type="button" className="button-secondary settings-app-action" data-action="retry-voice" onClick={refresh}>Try again</button>
+        <ActionButton kind="secondary" className="settings-app-action" data-action="retry-voice" onClick={refresh}>Try again</ActionButton>
       </div>
     </>
   }
@@ -429,14 +431,14 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphon
     {activeStatus?.configured && activeStatus.service === "local" && localSupported ? <>
       {activeStatus.model.state === "ready" ? <div className="status-row" role="status"><Icon name="mic" /><span>Local voice downloaded ({formatSize(activeStatus.modelSizeBytes)})</span></div>
         : activeStatus.model.state === "downloading" ? <div className="status-row" role="status"><Icon name="mic" /><span>Downloading ({formatSize(activeStatus.modelSizeBytes)}) — {Math.min(100, Math.floor(activeStatus.model.receivedBytes * 100 / Math.max(1, activeStatus.model.totalBytes)))}%</span></div>
-          : <button type="button" className="nav-row nav-row-primary" data-action="download-voice-model" disabled={busy} onClick={() => { void perform(() => voice.downloadModel(kernelId), "Couldn’t download local voice model") }}><Icon name="mic" /><span>Download ({formatSize(activeStatus.modelSizeBytes)})</span></button>}
+          : <NavRowButton className="nav-row-primary" data-action="download-voice-model" disabled={busy} onClick={() => { void perform(() => voice.downloadModel(kernelId), "Couldn’t download local voice model") }}><Icon name="mic" /><span>Download ({formatSize(activeStatus.modelSizeBytes)})</span></NavRowButton>}
     </> : null}
-    {activeStatus?.configured && activeStatus.service !== "local" && !predictedService ? activeStatus.keyState === "locked" ? <button type="button" className="inner-list-row nav-row nav-row-primary" data-action="unlock-voice-vault" onClick={askUnlock}><Icon name="vault" /><span>Vault locked</span></button>
-      : activeStatus.keyState === "saved" && !replace ? <button type="button" className="inner-list-row nav-row nav-row-primary" data-action="replace-voice-key" onClick={() => setReplace(true)}>
+    {activeStatus?.configured && activeStatus.service !== "local" && !predictedService ? activeStatus.keyState === "locked" ? <NavRowButton className="inner-list-row nav-row-primary" data-action="unlock-voice-vault" onClick={askUnlock}><Icon name="vault" /><span>Vault locked</span></NavRowButton>
+      : activeStatus.keyState === "saved" && !replace ? <NavRowButton className="inner-list-row nav-row-primary" data-action="replace-voice-key" onClick={() => setReplace(true)}>
         <Icon name="vault" /><span>API key · Key in Vault</span><small>Replace</small>
-      </button> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
+      </NavRowButton> : <form key={`${activeStatus.service}:${activeStatus.vaultKey}`} onSubmit={save}>
         <div className="work-editor-field"><label htmlFor={voiceKeyId}>API key</label><SecretKeyInput id={voiceKeyId} name="apiKey" autoComplete="off" disabled={busy} stripLineBreaks dataAttributes={{ "data-voice-key": "" }} /></div>
-        <div className="dialog-actions"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></div>
+        <div className="dialog-actions"><ActionButton type="submit" kind="inverted" disabled={busy}>Save to Vault</ActionButton></div>
       </form> : null}
     {status?.ownerVoice ? <OwnerVoiceSettings voice={voice} microphone={microphone} kernel={kernel} recordedAtMs={status.ownerVoice.recordedAtMs} pause={pause} refresh={refresh} changed={setStatus} /> : null}
     {unlockPopup}
