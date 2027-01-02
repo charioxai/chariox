@@ -139,6 +139,7 @@ impl AppInstallControl {
                 Some((
                     InstallInput {
                         source,
+                        personal_release: false,
                         expected_upload_digest: (source == chariox_app_runtime::installation::channel::AcquisitionSource::DevPush).then(|| digest.clone()),
                         session_id: session.clone(),
                         upload_handle: upload.clone(),
@@ -261,6 +262,7 @@ impl AppInstallControl {
         let store = self.0.shared.store.clone();
         let input = InstallInput {
             source: Default::default(),
+            personal_release: false,
             expected_upload_digest: None,
             session_id: session_id.into(),
             upload_handle: String::new(),

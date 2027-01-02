@@ -63,6 +63,7 @@ fn budget() -> AppOperationBudget {
 fn input() -> InstallInput {
     InstallInput {
         source: Default::default(),
+        personal_release: false,
         expected_upload_digest: None,
         session_id: "session".into(),
         upload_handle: format!("upload_{}", "a".repeat(64)),
@@ -779,6 +780,7 @@ mod deployment_consent {
                 request,
                 InstallInput {
                     source: Default::default(),
+                    personal_release: false,
                     expected_upload_digest: None,
                     session_id: "session".into(),
                     upload_handle: String::new(),
@@ -974,6 +976,7 @@ mod deployment_consent {
                 request,
                 InstallInput {
                     source: Default::default(),
+                    personal_release: false,
                     expected_upload_digest: None,
                     session_id: "session".into(),
                     upload_handle: String::new(),
@@ -1281,6 +1284,7 @@ fn row_2425_signed_store_install_approves_directly_without_prompt_while_local_an
     let copy_digest = copy_candidate.release_metadata().package_digest.clone();
     let copy_input = InstallInput {
         source: AcquisitionSource::Library,
+        personal_release: false,
         expected_upload_digest: None,
         owner_turn_consent: None,
         session_id: "session".into(),

@@ -58,6 +58,7 @@ impl AppInstallControl {
                         input.session_id == session
                             && (input.source == AcquisitionSource::DevPush
                                 || (personal_release
+                                    && input.personal_release
                                     && input.source == AcquisitionSource::LocalFile
                                     && input.owner_turn_consent.is_some()))
                     }) {
@@ -100,6 +101,7 @@ impl AppInstallControl {
         let budget = AppOperationBudget::from_supervisor(move || stopped.load(Ordering::Acquire));
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let personal_release = private.is_some();
             let (source, target, owner_turn_consent) = match private {
                 Some(project) => (
                     AcquisitionSource::LocalFile,
@@ -114,6 +116,7 @@ impl AppInstallControl {
             };
             let input = InstallInput {
                 source,
+                personal_release,
                 expected_upload_digest: (source == AcquisitionSource::DevPush)
                     .then(|| digest.clone()),
                 session_id: session,

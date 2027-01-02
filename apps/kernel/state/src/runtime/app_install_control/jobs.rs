@@ -189,11 +189,20 @@ pub(super) async fn run(
                         .prepare_release(key.0.clone(), operation.package_digest.clone(), preparing)
                         .await
                 } else {
+                    use crate::runtime::app_package_preparation::PreparationSource;
+                    use chariox_app_runtime::installation::channel::AcquisitionSource;
+                    let source = if input.personal_release {
+                        PreparationSource::Personal
+                    } else if input.source == AcquisitionSource::DevPush {
+                        PreparationSource::Dev {
+                            expected_upload_digest: operation.package_digest.clone(),
+                        }
+                    } else {
+                        PreparationSource::Publisher
+                    };
                     shared
                         .preparation
-                        .prepare_portable(key.0.clone(), upload_handle.clone(), preparing, if input.source == chariox_app_runtime::installation::channel::AcquisitionSource::DevPush {
-                            crate::runtime::app_package_preparation::PreparationSource::Dev {expected_upload_digest: operation.package_digest.clone()}
-                        } else { crate::runtime::app_package_preparation::PreparationSource::Publisher })
+                        .prepare_portable(key.0.clone(), upload_handle.clone(), preparing, source)
                         .await
                 }
                 .map_err(preparation)?;
