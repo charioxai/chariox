@@ -370,6 +370,7 @@ fn local_daemon_protocol_agent_trigger_shape_is_versioned() {
         enabled: Some(false),
         new_key: false,
         visitor_access: None,
+        open_to_everybody: None,
     });
     let delete = LocalDaemonRequest::DeleteAgentTrigger(crate::local::DeleteAgentTriggerRequest {
         session_id: "session-1".into(),
@@ -386,6 +387,7 @@ fn local_daemon_protocol_agent_trigger_shape_is_versioned() {
                 enabled: None,
                 new_key: true,
                 visitor_access: None,
+                open_to_everybody: None,
             }
         ))
         .unwrap(),
@@ -1531,4 +1533,35 @@ fn local_daemon_protocol_http_agent_trigger_shape_is_versioned() {
             serde_json::json!({"AgentVisitorAccessRead":{"refused":refused}})
         );
     }
+    // Local 1175 (row 2091): public HTTP trigger address fields and daily visitor limit status.
+    let open_update = serde_json::json!({
+        "UpdateAgentTrigger": {
+            "session_id": "s1",
+            "trigger_id": "h1",
+            "open_to_everybody": true
+        }
+    });
+    let parsed_open: LocalDaemonRequest = serde_json::from_value(open_update.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed_open).unwrap(), open_update);
+    assert_eq!(
+        serde_json::to_value(LocalDaemonResponse::AgentTriggerInvoked {
+            invocation: crate::local::AgentTriggerInvocation::LimitReached,
+        })
+        .unwrap(),
+        serde_json::json!({"AgentTriggerInvoked":{"invocation":{"status":"limit_reached"}}})
+    );
+    let closed_value = serde_json::to_value(&trigger).unwrap();
+    assert!(closed_value.get("open_to_everybody").is_none());
+    assert!(closed_value.get("public_url").is_none());
+    let mut public_trigger = trigger.clone();
+    public_trigger.set_open_to_everybody(true);
+    public_trigger.set_public_url(Some("https://cloud.example/agent-triggers/desk/".into()));
+    let public_value = serde_json::to_value(&public_trigger).unwrap();
+    assert_eq!(public_value["open_to_everybody"], serde_json::json!(true));
+    assert_eq!(
+        public_value["public_url"],
+        serde_json::json!("https://cloud.example/agent-triggers/desk/")
+    );
+    let round_tripped: crate::session::AgentTrigger = serde_json::from_value(public_value).unwrap();
+    assert_eq!(round_tripped, public_trigger);
 }

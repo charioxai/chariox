@@ -68,6 +68,8 @@ export type TerminalTurnRenderOptions = {
   readonly completedTurnForAgent?: (agentId: string) => TerminalTurnCompletedAction | null
   /** False on pages that cannot undo or fork a turn: the buttons are omitted. */
   readonly turnActions?: boolean
+  /** True on visitor pages: show only a short clock time instead of "sent at … worked for …". */
+  readonly compactMeta?: boolean
   readonly renderEntry: (entry: TerminalOutputEntry) => string
   readonly renderTranscriptHtml: (text: string) => string
   readonly escapeHtml: (value: string) => string
@@ -569,7 +571,7 @@ export function latestAssistantSummaryEntry(entries: TerminalOutputEntry[]): Ter
 export function renderFreeformTurnMeta(
   turn: TerminalTurnState,
   prompt: TerminalOutputEntry | null,
-  options: Pick<TerminalTurnRenderOptions, "completedTurnForAgent" | "escapeHtml" | "formatDateTime" | "turnActions" | "turns">,
+  options: Pick<TerminalTurnRenderOptions, "compactMeta" | "completedTurnForAgent" | "escapeHtml" | "formatDateTime" | "turnActions" | "turns">,
   segmentKey = turn.id,
   expandedOverride?: boolean,
   activitySummary = "",
@@ -577,7 +579,9 @@ export function renderFreeformTurnMeta(
   const externalMarker = externalTurnMarker(turn, prompt)
   const completed = terminalTurnIsCompleted(turn)
   const expanded = expandedOverride ?? terminalTurnExpandedForDisplay(turn)
-  const tooltipText = formatTurnMetaTooltipText(turn, externalMarker, options)
+  const compact = options.compactMeta === true
+  const startText = compact ? formatShortTurnTime(turn.startedAtMs, options) : formatTurnStartMetaText(turn, options)
+  const tooltipText = compact ? formatSystemDateTime(turn.startedAtMs, options) : formatTurnMetaTooltipText(turn, externalMarker, options)
   const tooltip = prompt
     ? `<span class="ds-tooltip freeform-turn-meta-tooltip" role="tooltip">${options.escapeHtml(tooltipText)}</span>`
     : ""
@@ -586,15 +590,15 @@ export function renderFreeformTurnMeta(
       <div class="freeform-turn-meta" data-render-key="turn-meta:${options.escapeHtml(segmentKey)}">
         ${renderTurnClockIcon()}
         <span class="ds-tooltip-host freeform-turn-meta-main" data-tooltip-delay="slow" data-tooltip-trigger="hover">
-          <span class="freeform-turn-meta-text">${options.escapeHtml(formatTurnStartMetaText(turn, options))}</span>
+          <span class="freeform-turn-meta-text">${options.escapeHtml(startText)}</span>
           ${tooltip}
         </span>
         ${externalMarker ? renderExternalTurnMarker(externalMarker, options.escapeHtml) : ""}
-        ${completed ? `<span class="freeform-turn-meta-text">${options.escapeHtml(formatTurnCompletionMetaText(turn))}</span>` : ""}
+        ${!compact && completed ? `<span class="freeform-turn-meta-text">${options.escapeHtml(formatTurnCompletionMetaText(turn))}</span>` : ""}
         ${activitySummary ? `<span class="freeform-turn-meta-text freeform-turn-activity" data-turn-activity>${options.escapeHtml(activitySummary)}</span>` : ""}
         ${completed && options.turnActions !== false ? renderFreeformTurnActions(turn, prompt, options) : ""}
       </div>
-      ${completed ? renderFreeformTurnChevron(true, expanded ? "Collapse turn" : "Expand turn", options.escapeHtml, expanded) : ""}
+      ${completed && (!compact || Boolean(activitySummary)) ? renderFreeformTurnChevron(true, expanded ? "Collapse turn" : "Expand turn", options.escapeHtml, expanded) : ""}
     </div>
   `
 }
@@ -862,6 +866,15 @@ export function formatSystemDateTime(
     // As the rest of Chariox writes an exact time ("12/23/2026, 08:05:07"): some languages drop the zero of the hour otherwise.
     year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
     hourCycle: "h23",
+  }) ?? ""
+}
+
+export function formatShortTurnTime(
+  timestampMs: number,
+  options: Pick<TerminalTurnRenderOptions, "formatDateTime"> = {},
+): string {
+  return options.formatDateTime?.(timestampMs) ?? formatLocalInstant(timestampMs, {
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }) ?? ""
 }
 

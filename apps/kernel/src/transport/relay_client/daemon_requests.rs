@@ -117,11 +117,41 @@ pub(super) async fn handle_prepared_daemon_request(
         client_public_key,
         daemon_private_key,
         caller_identity,
+        visitor,
         encrypted_request,
         request_memory: _request_memory,
         framed,
     } = prepared;
     let (request_kind, command_id, bind_import_response, result) = match message {
+        message
+            if visitor.is_some()
+                || super::trigger_visitor::is_visitor(caller_identity.as_ref()) =>
+        {
+            let answered = match (message, visitor, caller_identity.as_ref()) {
+                (ParsedRelayClientMessage::Request(request), Some(admitted), Some(identity)) => {
+                    let kind = relay_request_kind(&request.request);
+                    super::trigger_visitor::answer(router, identity, admitted, request.request)
+                        .await
+                        .map(|response| (kind, response))
+                }
+                _ => Err(relay_error(
+                    "authorization_denied",
+                    "a visitor of an agent's address cannot do this",
+                    false,
+                )),
+            };
+            match answered {
+                Ok((kind, response)) => {
+                    (kind, None, false, RelayDispatchOutcome::Response(response))
+                }
+                Err(error) => (
+                    "agent_trigger.public_visitor",
+                    None,
+                    false,
+                    RelayDispatchOutcome::RelayError(error),
+                ),
+            }
+        }
         ParsedRelayClientMessage::Request(request) => {
             if let Err(error) = validate_cli_relay_sender_key(&request.request, &client_public_key)
             {
@@ -644,13 +674,14 @@ pub(super) async fn handle_prepared_daemon_request(
 /// A reply is never bigger than this once serialized; one that is would hold the relay (and the
 /// client's link) for the whole answer, so the client is told to ask for it in pages.
 pub(crate) const MAX_REPLY_BYTES: usize = 1024 * 1024;
-/// The answers a caller cannot ask for in pages: a terminal snapshot, a captured image and an
-/// answer of OpenCode's server to its own window have no offset, length or cursor, so refusing
-/// them at the ceiling would leave no way to get them.
+/// The answers a caller cannot ask for in pages: a terminal snapshot, a captured image, a visitor
+/// trigger picture and an answer of OpenCode's server to its own window have no offset, length or
+/// cursor, so refusing them at the ceiling would leave no way to get them.
 /// They travel as bounded chunks like any bulk reply and stay below what one transfer carries.
-const UNPAGED_REPLY_KINDS: [&str; 3] = [
+const UNPAGED_REPLY_KINDS: [&str; 4] = [
     "terminal.room.snapshot",
     "screenshot.capture",
+    "agent_trigger.picture.read",
     "native_provider.server",
 ];
 const MAX_UNPAGED_REPLY_BYTES: usize = 24 * 1024 * 1024;

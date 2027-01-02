@@ -173,7 +173,14 @@ fn check_path(label: &str, path: &str) -> Result<(), String> {
     if let Some(reserved) = path.split('/').nth(1).filter(|first| {
         matches!(
             *first,
-            "assets" | "events" | "health" | "history" | "resend" | "send" | "workspace-image"
+            "assets"
+                | "events"
+                | "health"
+                | "history"
+                | "resend"
+                | "send"
+                | "ticket"
+                | "workspace-image"
         )
     }) {
         return Err(format!(
@@ -322,6 +329,21 @@ mod tests {
             assert!(
                 error.starts_with("input does not match the input schema"),
                 "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_path_is_reserved_for_the_hosted_visitor_ticket_endpoint() {
+        for path in ["/ticket", "/ticket/issue"] {
+            let error = AgentHttpOptions::from_request(AgentHttpOptionsRequest {
+                route: Some(path.into()),
+                ..request()
+            })
+            .expect_err("reserved /ticket route must be refused");
+            assert!(
+                error.contains("cannot start with `/ticket`"),
+                "{path}: {error}"
             );
         }
     }

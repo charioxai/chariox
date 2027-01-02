@@ -6595,6 +6595,19 @@ with the next request an idle agent gets, so one already waiting behind an answe
 The shapes are pinned by
 `local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
 
+Allocated 1175 (relay peer unchanged, row 2091) opens an HTTP agent trigger's hosted address to
+strangers over their own browser-to-kernel encrypted relay connection (`subject_kind = "visitor"`,
+subject `agent-trigger:<session_id>:<trigger_id>`, bound to the browser's key thumbprint; the relay
+carries only encrypted traffic and Cloud sees no conversation). `AgentTrigger` adds
+`open_to_everybody` (default `false`, omitted while off) and `public_url` (optional, stays the same
+across close and reopen). `UpdateAgentTrigger` adds `open_to_everybody?`: only the agent's owner
+(or the owner's own agent) may open or close it; Room collaborators are refused. Opening asks
+Cloud off the Room's main serial lane so a slow Cloud call never stalls other Room commands, and
+closing shuts and persists immediately while invalidating any in-flight open.
+`AgentTriggerInvocation` adds `limit_reached` for the per-address 24-hour visitor request cap.
+`/ticket` is reserved in HTTP trigger paths for the hosted visitor ticket endpoint. The shapes are
+pinned by `local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
+
 Allocated 1006 (relay peer 445) gives agent triggers the Workflows panel's trigger options. A
 `schedule` source is `{"kind": "schedule", "trigger": {"kind": "interval", "every_seconds"} |
 {"kind": "cron", "expression", "timezone"}, "repeat": "once"|"every", "overlap_policy"?:

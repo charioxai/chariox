@@ -18,6 +18,9 @@ pub use account_kernels::{
     list_account_kernels, undo_unlink_account_kernel, unlink_account_kernel,
 };
 
+mod agent_trigger_address;
+pub use agent_trigger_address::set_agent_trigger_address;
+
 pub mod account_client_token;
 pub use account_client_token::issue_cloud_account_client_runtime_token;
 

@@ -1846,7 +1846,7 @@ export const shellUiDeclarations = [
   },
   {
     "name": "agent.trigger",
-    "description": "Enable, disable or delete an agent trigger in a Room, as the trigger row's Turn on/off and Delete buttons do, or change one thing the agents of its address's visitors may use, as the switches under Visitors do.",
+    "description": "Enable, disable or delete an agent trigger in a Room, as the trigger row's Turn on/off and Delete buttons do, change one thing the agents of its address's visitors may use, or open or close its public address to everybody, as the switches under Visitors do.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1873,7 +1873,9 @@ export const shellUiDeclarations = [
             "delete",
             "new_key",
             "allow_visitors",
-            "refuse_visitors"
+            "refuse_visitors",
+            "open_to_everybody",
+            "close_to_everybody"
           ]
         },
         "permission": {

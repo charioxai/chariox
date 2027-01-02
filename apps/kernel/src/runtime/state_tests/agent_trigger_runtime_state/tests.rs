@@ -2590,6 +2590,7 @@ async fn trigger_disabled_while_an_earlier_claim_is_blocked_is_not_admitted() {
                         enabled: Some(enabled),
                         new_key: false,
                         visitor_access: None,
+                        open_to_everybody: None,
                     },
                     owner.owner_user_id(),
                 )
@@ -2636,6 +2637,7 @@ async fn trigger_stale_claim_cannot_queue_after_disable_or_disable_then_enable()
                     enabled: None,
                     new_key: false,
                     visitor_access: None,
+                    open_to_everybody: None,
                 },
                 owner.owner_user_id(),
             )
@@ -2661,6 +2663,7 @@ async fn trigger_stale_claim_cannot_queue_after_disable_or_disable_then_enable()
                         enabled: Some(enabled),
                         new_key: false,
                         visitor_access: None,
+                        open_to_everybody: None,
                     },
                     owner.owner_user_id(),
                 )

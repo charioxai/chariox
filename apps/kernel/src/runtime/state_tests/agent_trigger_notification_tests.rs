@@ -381,6 +381,7 @@ async fn an_agent_notification_trigger_queues_every_occurrence() {
         enabled: None,
         new_key: false,
         visitor_access: None,
+        open_to_everybody: None,
     };
     let LocalDaemonResponse::AgentTriggerUpdated {
         trigger: steering, ..
@@ -2363,6 +2364,7 @@ impl Rig {
                     enabled: Some(enabled),
                     new_key: false,
                     visitor_access: None,
+                    open_to_everybody: None,
                 },
                 "local",
             )
@@ -2938,6 +2940,7 @@ async fn disabled_app_subscriber_does_not_starve_a_live_subscriber() {
                         enabled: Some(false),
                         new_key: false,
                         visitor_access: None,
+                        open_to_everybody: None,
                     },
                     "local",
                 )
@@ -4719,6 +4722,7 @@ async fn a_disabled_trigger_joins_nothing() {
                 enabled: Some(false),
                 new_key: false,
                 visitor_access: None,
+                open_to_everybody: None,
             },
             "local",
         )
