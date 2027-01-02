@@ -6,6 +6,8 @@ export type DeviceLockCommand =
   | { readonly action: "unlock"; readonly pin: string }
   /** Starts or stops listening on this device's own locked screen. */
   | { readonly action: "talk"; readonly on: boolean }
+  /** Cancels active listening on this device's own screen, discarding the recording without sending. */
+  | { readonly action: "cancel_talk" }
   /** Which agent the person sees on this device's own screen: a double press of the power key talks to it. */
   | { readonly action: "talk_to"; readonly agent?: LockTalkAgent }
   | { readonly action: "set_talk_while_locked"; readonly on: boolean }

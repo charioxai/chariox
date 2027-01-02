@@ -31,8 +31,10 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-box, .terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { gap: var(--size-4); padding: var(--size-8) var(--size-10) var(--size-6) var(--size-10); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: var(--lens, color-mix(in srgb, var(--panel) 88%, transparent)); backdrop-filter: var(--frost, none); }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"] { display: none; }
 .terminal-os .prompt-plus-menu .prompt-context-ring { margin: 0; flex: 0 0 auto; }
-.terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"] { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: calc(999 * var(--px)); margin-left: 0; }
-.terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:hover:not(:disabled), .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+.terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"],
+.terminal-os .prompt-bar[data-unlocked-talk="listening"] [data-action="cancel-unlocked-talk"] { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: calc(999 * var(--px)); margin-left: 0; }
+.terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:hover:not(:disabled), .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:active:not(:disabled),
+.terminal-os .prompt-bar[data-unlocked-talk="listening"] [data-action="cancel-unlocked-talk"]:hover:not(:disabled), .terminal-os .prompt-bar[data-unlocked-talk="listening"] [data-action="cancel-unlocked-talk"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
 .terminal-os .prompt-bar .prompt-unlocked-talk-top { display: flex; align-items: center; min-width: 0; min-height: var(--prompt-composer-line-height); padding: var(--size-2) var(--size-4); }
 .terminal-os .prompt-bar .prompt-unlocked-talk-hint { flex: 1 1 auto; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: var(--prompt-composer-line-height); }
 .terminal-os .prompt-bar .prompt-unlocked-talk-spacer { flex: 1 1 auto; min-width: 0; }
@@ -40,7 +42,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls > .prompt-target-open,
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls > .prompt-unlocked-talk-target { flex: 1 1 auto; min-width: 0; max-width: none; padding: 0 var(--size-4) 0 var(--size-2); border-radius: calc(999 * var(--px)); }
 .terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls > .dictation-waveform { flex: 0 1 72px; min-width: 36px; }
-.terminal-os .prompt-bar[data-unlocked-talk] :is(.prompt-composer, .prompt-plus, .prompt-controls-settings, .prompt-files, .skill-chips, .prompt-resize-handle, .prompt-box > .prompt-target-open, .prompt-box > .prompt-target-dot, [data-action="toggle-voice-conversation"], [data-action="toggle-microphone"]) { display: none; }
+.terminal-os .prompt-bar[data-unlocked-talk] :is(.prompt-composer, .prompt-plus:not([data-action="cancel-unlocked-talk"]), .prompt-controls-settings, .prompt-files, .skill-chips, .prompt-resize-handle, .prompt-box > .prompt-target-open, .prompt-box > .prompt-target-dot, [data-action="toggle-voice-conversation"], [data-action="toggle-microphone"]) { display: none; }
 .terminal-os .prompt-bar[data-unlocked-talk="listening"] [data-action="toggle-mute"] { display: none; }
 .terminal-os .prompt-bar[data-unlocked-talk="listening"] .prompt-unlocked-talk-status { display: none; }
 .terminal-os .prompt-bar .prompt-unlocked-talk-status { flex: 0 0 auto; font-weight: 500; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: var(--prompt-composer-line-height); }

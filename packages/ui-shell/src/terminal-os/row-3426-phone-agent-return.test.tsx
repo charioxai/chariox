@@ -104,12 +104,35 @@ test("row 3426: phone prompt bar shows agent-name-only shortcut when hidden, hid
   await desktop.dispose()
 })
 
-test("row 3426: unlocked listening bar on phone has two fixed rows and agent-name-only shortcut", async t => {
+test("row 3426: unlocked listening bar on phone has two fixed rows, left x cancel, and agent-name-only shortcut", async t => {
   const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32" })
+  const lockActions: Array<Record<string, unknown>> = []
+  const promptSends: unknown[] = []
+  const rawSend = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof rawSend>[0]): Promise<T> {
+    const req = request as { Device?: { command?: Record<string, unknown> }; PromptAgent?: unknown }
+    if (req.PromptAgent) promptSends.push(req.PromptAgent)
+    const cmd = req.Device?.command
+    if (cmd?.op === "lock") {
+      lockActions.push(cmd)
+      return { Device: { result: { op: "lock", lock: unlockedBase } } } as T
+    }
+    return rawSend<T>(request)
+  }
   await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1124 }))
   await shell.openRoom()
   await shell.kernel.pushResources()
   await settle()
+
+  // Type a draft before unlocked listening starts; cancelling listening must keep this draft intact.
+  const composerBefore = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")
+  assert.ok(composerBefore)
+  await act(async () => {
+    composerBefore.value = "Keep my draft"
+    composerBefore.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  await settle()
+  assert.equal(composerBefore.value, "Keep my draft")
 
   // Move to Home so the Room is not visible.
   await shell.click(".phone-window-title")
@@ -135,18 +158,21 @@ test("row 3426: unlocked listening bar on phone has two fixed rows and agent-nam
     "Press the power button or tap when done.",
     "top row shows verbatim 3422 sentence before words arrive",
   )
-  // Bottom row (.prompt-controls): agent name shortcut, live sound waves, neutral stop button, NO fake X cancel.
+  // Bottom row (.prompt-controls): left x cancel button (same round button as dictation), agent name shortcut, live sound waves, neutral stop button.
   const controls = shell.doc.querySelector(".prompt-controls")
+  const cancelBtn = controls?.querySelector<HTMLButtonElement>("[data-action='cancel-unlocked-talk']")
+  assert.ok(cancelBtn, "BAR-6: left x cancel button must render while unlocked talk is listening")
+  assert.equal(controls?.firstElementChild, cancelBtn, "BAR-6: cancel x sits at the left of the listening bar where + otherwise stands")
+  assert.ok(cancelBtn.classList.contains("prompt-icon-button") && cancelBtn.classList.contains("prompt-plus"), "BAR-6: cancel x reuses the same round button class and touch size as cancel-dictation")
   const bottomBtn = controls?.querySelector<HTMLButtonElement>("[data-action='open-phone-target']")
   assert.ok(bottomBtn, "bottom row includes the target shortcut button when conversation is not visible")
   assert.equal(bottomBtn.querySelector(".prompt-target-name")?.textContent, "Maya")
   assert.ok(bottomBtn.querySelector(".agent-dot"), "listening bar shortcut shows the normal AgentDot")
-  assert.equal(Boolean(shell.doc.querySelector("[data-action='cancel-unlocked-talk']")), false, "no fake X cancel button wired to TalkStopSource::Button")
   assert.ok(controls?.querySelector(".dictation-waveform"), "BAR-6: live sound waves in bottom row")
   const stopBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='unlocked-talk-stop']")
   assert.ok(stopBtn && stopBtn.classList.contains("prompt-unlocked-talk-stop") && !stopBtn.classList.contains("send-button"), "BAR-6: stop button uses neutral bar styling, not pink send-button")
 
-  // Once spoken words arrive: words replace the sentence in the exact same top row.
+  // Once spoken words arrive: words replace the sentence in the exact same top row; x cancel stays available.
   await act(async () => {
     shell.kernel.emit({
       event: "kernel_resource_changed",
@@ -159,6 +185,43 @@ test("row 3426: unlocked listening bar on phone has two fixed rows and agent-nam
   await settle()
   assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk-hint]")), false, "hint gives way to spoken words")
   assert.equal(shell.doc.querySelector("[data-unlocked-talk-words]")?.textContent, "Check my email", "spoken words render in the top row")
+  assert.ok(shell.doc.querySelector("[data-action='cancel-unlocked-talk']"), "BAR-6: left x cancel stays visible after spoken words arrive")
+
+  // Tapping the left x sends { action: "cancel_talk" } (never { action: "talk", on: false }), sends no prompt, and preserves the draft.
+  lockActions.length = 0
+  promptSends.length = 0
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='cancel-unlocked-talk']")?.click() })
+  await settle()
+  assert.deepEqual(
+    lockActions.filter(a => a.action === "cancel_talk" || a.action === "talk"),
+    [{ op: "lock", action: "cancel_talk" }],
+    "tapping x must send cancel_talk to discard the recording instead of talk(false)",
+  )
+  assert.equal(promptSends.length, 0, "cancelling listening must not send any prompt")
+  await act(async () => {
+    shell.kernel.emit({
+      event: "kernel_resource_changed",
+      resource: "device_area",
+      params: { area: "lock" },
+      revision: "talk-cancelled",
+      body: { snapshot: { data: { result: { op: "lock", lock: unlockedBase } } } },
+    } as never)
+  })
+  await settle()
+  assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")?.value, "Keep my draft", "draft text in the field stays after cancelling listening")
+
+  // Answering state does not show the listening cancel x.
+  await act(async () => {
+    shell.kernel.emit({
+      event: "kernel_resource_changed",
+      resource: "device_area",
+      params: { area: "lock" },
+      revision: "talk-answering",
+      body: { snapshot: { data: { result: { op: "lock", lock: { ...unlockedBase, talk: { state: "answering", agent: "Maya", words: "Check my email", answer: "On it." } } } } } },
+    } as never)
+  })
+  await settle()
+  assert.equal(Boolean(shell.doc.querySelector("[data-action='cancel-unlocked-talk']")), false, "cancel x is only shown while listening")
 
   // Auto-ending listening ("Hey phone"): hint is omitted.
   await act(async () => {
@@ -173,6 +236,7 @@ test("row 3426: unlocked listening bar on phone has two fixed rows and agent-nam
   await settle()
   assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk-hint]")), false, "auto_ends listening omits the manual-stop hint")
   assert.match(promptBarStyles, /\.prompt-bar\[data-dictating="true"\] \.prompt-box, \.terminal-os \.prompt-bar\[data-unlocked-talk\] \.prompt-box\s*\{[^}]*flex-direction:\s*column/, "BAR-6: unlocked talk shares the two-row dictation bar layout")
+  assert.match(promptBarStyles, /\.prompt-bar\[data-unlocked-talk="listening"\] \[data-action="cancel-unlocked-talk"\]/, "BAR-6: unlocked talk cancel x shares the neutral round dictation cancel style")
   assert.match(promptBarStyles, /\.prompt-bar\[data-phone-expanded="false"\]\s+\.prompt-box\s*>\s*\.prompt-target-open\s*\{[^}]*max-width:\s*none/, "long name takes full width up to the icons at rest")
   assert.match(promptBarStyles, /\.prompt-bar\[data-phone-expanded="false"\]\s+\.prompt-box\s*>\s*\.prompt-composer\s*\{[^}]*min-width:\s*24px/, "collapsed composer stays tappable beside a long name without shrinking to 0px")
   assert.match(promptBarStyles, /\.prompt-target-open\s*>\s*\.agent-dot\.idle[\s\S]*background:\s*var\(--status-idle\)/, "idle agent shows its normal green state dot in the prompt bar")

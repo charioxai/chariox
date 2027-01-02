@@ -1029,6 +1029,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const [plusOrigin, setPlusOrigin] = useState<"button" | "slash">("button")
   useEffect(() => { if (panel !== "plus") setPlusOrigin("button") }, [panel])
   const unlockedTalkRunning = Boolean(unlockedTalk && isUnlockedTalkRunning(unlockedTalk.talk.state))
+  const unlockedTalkListening = Boolean(unlockedTalkRunning && unlockedTalk?.talk.state === "listening")
   const [stoppingUnlockedTalk, setStoppingUnlockedTalk] = useState(false)
   const stoppingUnlockedTalkRef = useRef(false)
   const unlockedTalkProblem = unlockedTalk && !(unlockedTalk.talk.state === "nothing_heard" && stoppingUnlockedTalk)
@@ -1357,6 +1358,17 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         stoppingUnlockedTalkRef.current = false
         setStoppingUnlockedTalk(false)
         reportUiError("device.lock.talk", error)
+      })
+  }, [navigator, unlockedTalk])
+  const cancelUnlockedTalk = useCallback(() => {
+    if (!unlockedTalk || stoppingUnlockedTalkRef.current) return
+    stoppingUnlockedTalkRef.current = true
+    setStoppingUnlockedTalk(true)
+    void sendDeviceLockAction(navigator, unlockedTalk.kernelId, { action: "cancel_talk" })
+      .catch(error => {
+        stoppingUnlockedTalkRef.current = false
+        setStoppingUnlockedTalk(false)
+        reportUiError("device.lock.cancel_talk", error)
       })
   }, [navigator, unlockedTalk])
   const selectedSetup = useRef(new Set<KernelId>())
@@ -3179,8 +3191,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           }
         }} />
       <div className="prompt-controls">
-        {dictationLive
-          ? <button type="button" className="prompt-icon-button prompt-plus" data-action="cancel-dictation" data-tooltip="Cancel dictation" aria-label="Cancel dictation" onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={cancelDictationSession}><Icon name="close" /></button>
+        {dictationLive || unlockedTalkListening
+          ? <button type="button" className="prompt-icon-button prompt-plus" data-action={dictationLive ? "cancel-dictation" : "cancel-unlocked-talk"} data-tooltip={dictationLive ? "Cancel dictation" : "Cancel listening"} aria-label={dictationLive ? "Cancel dictation" : "Cancel listening"} disabled={dictationLive ? undefined : stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={dictationLive ? cancelDictationSession : cancelUnlockedTalk}><Icon name="close" /></button>
           : <button type="button" ref={plus} className="prompt-icon-button prompt-plus" data-action="prompt-plus" data-tooltip="Add to the prompt" aria-label="Add to the prompt" aria-haspopup="menu" aria-expanded={panel === "plus"} onClick={() => { setPlusOrigin("button"); setPanel(panel === "plus" ? null : "plus") }}><Icon name="plus" /></button>}
         <div className="prompt-controls-settings">
           {showPhoneTargetButton && phoneExpanded && resolvedPhoneTarget ? (
