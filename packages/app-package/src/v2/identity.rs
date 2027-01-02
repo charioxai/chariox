@@ -117,7 +117,9 @@ pub enum RegistrationRefusal {
     PersonalIdentity,
     /// A different publisher holds the ID. Never overwritten or reassigned;
     /// resolve by dispute or an explicit new-ID/export/import migration.
-    PublisherConflict { bound_publisher_id: String },
+    PublisherConflict {
+        bound_publisher_id: String,
+    },
 }
 
 /// `bound` is the publisher this kernel already bound to the App ID, if any.
