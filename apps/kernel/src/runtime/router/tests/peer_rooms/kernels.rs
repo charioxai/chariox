@@ -380,6 +380,73 @@ fn a_message_from_another_kernel_after_its_cancel_runs_on_the_cancelled_agent() 
     });
 }
 
+#[test]
+fn a_cancel_from_another_kernel_interrupts_the_provider_and_settles_the_turn() {
+    run_peer_test("peer-kernel-cancel-aborts-provider", || async {
+        let rooms = Rooms::new(
+            AgentPermissionLevel::Required,
+            AgentPermissionLevel::Required,
+        );
+        let run_id = rooms
+            .app
+            .lock()
+            .await
+            .providers()
+            .get_run_for_agent(&rooms.peer_room, rooms.peer.id())
+            .expect("peer has a running provider")
+            .id()
+            .to_string();
+        let interrupt_count = || {
+            rooms
+                .router
+                .runtime_state
+                .owned
+                .terminal_stream
+                .input_records()
+                .iter()
+                .filter(|record| {
+                    record.provider_run_id == run_id && record.bytes.as_slice() == b"\x03"
+                })
+                .count()
+        };
+        let interrupts_before = interrupt_count();
+        assert_eq!(
+            interrupts_before, 0,
+            "no Ctrl-C interrupt should exist for the running turn before cancel"
+        );
+        let response = rooms
+            .request_from_kernel_a(cancel(&rooms, AgentExecutionMode::Build))
+            .await;
+        assert!(
+            matches!(response, RelayPeerResponse::PeerAgentAccepted { .. }),
+            "{response:?}"
+        );
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let interrupted = interrupt_count() > interrupts_before;
+                let idle = rooms
+                    .app
+                    .lock()
+                    .await
+                    .sessions()
+                    .get_session(&rooms.peer_room)
+                    .unwrap()
+                    .active_prompt_for_agent(rooms.peer.id())
+                    .is_none();
+                if interrupted && idle {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "a peer cancel from another kernel must send Ctrl-C to the provider and settle the turn without hanging in Cancelling"
+        );
+    });
+}
+
 fn spawn(request_id: &str, room: &str) -> RelayPeerRequest {
     RelayPeerRequest::SpawnRoomPeer {
         protocol_version: PEER_AGENT_PROTOCOL_VERSION,

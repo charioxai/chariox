@@ -251,7 +251,7 @@ fn a_cancel_whose_answer_was_lost_is_retried_without_cancelling_the_next_turn() 
             !b.turn_running(b.agent.id()).await,
             "the first cancel acted"
         );
-        b.end_turn(true).await;
+        b.settle_cancelled_turn().await;
         crate::test_support::admit_room_test_turn(&mut *b.app.lock().await, &b.room, b.agent.id());
         assert!(
             b.turn_running(b.agent.id()).await,
