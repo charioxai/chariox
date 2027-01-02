@@ -485,8 +485,7 @@ impl KernelRuntimeOwnedState {
         &self,
         agent_id: &str,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let agents = self.agent_store.read();
-        let agent = agents.get_agent(agent_id)?;
+        let agent = self.agent_store.get_agent(agent_id)?;
         self.persist_agent_profile_record(&agent)?;
         Ok(agent)
     }

@@ -1279,3 +1279,58 @@ async fn row2841_frozen_sqlite_and_fenced_writer_still_serve_read_only_queries_a
     let _ = release_tx.send(());
     holder.join().expect("release holder");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn row2841_persist_current_local_agent_profile_does_not_hold_agent_store_lock_or_starve_tokio_worker(
+) {
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (_session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("workspace", "worktree"))
+        .expect("session should be created");
+    let agent_id = agent.id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 16);
+
+    // Hold the durable SQLite connection so persist_agent_profile_record blocks on the writer.
+    let store = router.runtime_state().durable_state_store().clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = store
+            .lock_connection("row2841.profile_freeze")
+            .expect("lock connection");
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().expect("sqlite connection locked");
+
+    let owned = router.runtime_state().owned.clone();
+    let persist_agent_id = agent_id.clone();
+    let persist_handle = tokio::task::spawn_blocking(move || {
+        owned.persist_current_local_agent_profile(&persist_agent_id)
+    });
+
+    // Wait briefly so persist_current_local_agent_profile is blocked in persist_agent_profile_record,
+    // then verify agent_store is NOT held across the durable write.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let agent_store = router.runtime_state().owned.agent_store.clone();
+    let lock_acquired = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::task::spawn_blocking(move || {
+            let guard = agent_store.write();
+            drop(guard);
+        }),
+    )
+    .await
+    .expect("agent_store write lock must not block while persist_current_local_agent_profile waits on durable writer");
+    lock_acquired.expect("agent_store write lock task should join");
+
+    let _ = release_tx.send(());
+    holder.join().expect("release holder");
+
+    let persisted = tokio::time::timeout(std::time::Duration::from_secs(3), persist_handle)
+        .await
+        .expect("persist task must finish once durable writer unblocks")
+        .expect("persist task should join")
+        .expect("persist_current_local_agent_profile should succeed");
+    assert_eq!(persisted.id(), agent_id);
+}

@@ -984,12 +984,14 @@ impl KernelRuntimeState {
         if !self.owned.publication_activation.is_active() {
             return summary;
         }
-        match self
-            .with_app_side_effect_blocking(|app| {
-                app.operational_history_store()
-                    .pending_leased_accounting_agents()
-            })
+        let history = self.operational_history_store().clone();
+        match tokio::task::spawn_blocking(move || history.pending_leased_accounting_agents())
             .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "resume settled accounting retries",
+                message: format!("accounting recovery task failed: {error}"),
+            })
+            .and_then(|result| result)
         {
             Ok(targets) => {
                 for (session, agent) in targets {
