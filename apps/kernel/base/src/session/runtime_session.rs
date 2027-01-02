@@ -726,6 +726,18 @@ impl RuntimeSession {
         &self.invites
     }
 
+    /// Row 3248 fail-safe: when a stored record about access or sharing for this Room could not
+    /// be read at startup, close non-owner membership, pending invites, and workflow publications
+    /// in memory without touching stored data on disk.
+    pub fn close_extra_access_for_set_aside_record(&mut self) {
+        self.members
+            .retain(|member| member.user_id() == self.owner_user_id);
+        self.invites.clear();
+        self.workflow_publication_state
+            .workflow_publications
+            .clear();
+    }
+
     pub fn has_member(&self, user_id: &str) -> bool {
         self.members
             .iter()

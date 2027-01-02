@@ -6,7 +6,7 @@ use crate::app::LeaseCallerBinding;
 use crate::error::DaemonError;
 use crate::execution_lease::{LeasedPromptSteerReceipt, LeasedPromptSteerReceiptPhase};
 
-const EVENT_KIND: &str = "remote_lease.queued_prompt_steer_receipt";
+pub(crate) const EVENT_KIND: &str = "remote_lease.queued_prompt_steer_receipt";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerSteerReceiptRecord {

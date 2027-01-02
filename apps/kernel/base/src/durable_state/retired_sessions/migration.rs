@@ -20,7 +20,17 @@ impl DurableKernelStateStore {
         owner: &str,
         snapshot: Option<&DurableStateSnapshot>,
     ) -> Result<(), ReplayFailure> {
+        self.backfill_retired_sessions_with_mode(owner, snapshot, false)
+    }
+
+    pub fn backfill_retired_sessions_with_mode(
+        &self,
+        owner: &str,
+        snapshot: Option<&DurableStateSnapshot>,
+        resilient: bool,
+    ) -> Result<(), ReplayFailure> {
         let mut records = BTreeMap::new();
+        let mut set_aside_during_backfill = false;
         let latest_sequence = self
             .latest_event_sequence()?
             .max(snapshot.map_or(0, |snapshot| snapshot.sequence));
@@ -40,7 +50,22 @@ impl DurableKernelStateStore {
             // the index or receipt. Trust only the prefix we reconciled.
             verified_sequence = match receipt.as_deref() {
                 None | Some("verified") => None,
-                Some(value) => Some(value.parse::<u64>().map_err(error)?),
+                Some(value) => match value.parse::<u64>() {
+                    Ok(seq) => Some(seq),
+                    Err(_) if resilient => {
+                        self.startup_set_aside().record(
+                            "retired_sessions",
+                            "metadata_receipt",
+                            None,
+                            false,
+                            false,
+                            false,
+                        );
+                        set_aside_during_backfill = true;
+                        None
+                    }
+                    Err(parse_error) => return Err(error(parse_error).into()),
+                },
             }
             .filter(|sequence| *sequence <= latest_sequence);
             if verified_sequence == Some(latest_sequence) {
@@ -48,14 +73,32 @@ impl DurableKernelStateStore {
             }
             // Existing indexed records survive newer live-only checkpoints.
             let mut query = connection
-                .prepare("SELECT payload FROM retired_sessions WHERE owner_id=?1")
+                .prepare("SELECT session_id, payload FROM retired_sessions WHERE owner_id=?1")
                 .map_err(error)?;
             let rows = query
-                .query_map([owner], |row| row.get::<_, String>(0))
+                .query_map([owner], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .map_err(error)?;
             for row in rows {
-                let session = decode(row.map_err(error)?)?;
-                records.insert(session.id().to_string(), session);
+                let (session_id, payload) = row.map_err(error)?;
+                match decode(payload) {
+                    Ok(session) => {
+                        records.insert(session.id().to_string(), session);
+                    }
+                    Err(_) if resilient => {
+                        self.startup_set_aside().record(
+                            "retired_sessions",
+                            "retired_session",
+                            Some(&session_id),
+                            false,
+                            true,
+                            false,
+                        );
+                        set_aside_during_backfill = true;
+                    }
+                    Err(decode_error) => return Err(decode_error.into()),
+                }
             }
         }
         let mut cursor = verified_sequence.unwrap_or(0);
@@ -63,55 +106,138 @@ impl DurableKernelStateStore {
             verified_sequence.is_some_and(|sequence| snapshot.sequence <= sequence)
         });
         loop {
-            let events = self.load_replay_events_after_batch(cursor, 512)?;
-            if events.is_empty() {
-                break;
-            }
-            for mut event in events {
-                if !checkpoint_applied
-                    && snapshot.is_some_and(|snapshot| event.sequence > snapshot.sequence)
-                {
-                    let snapshot = snapshot.expect("checkpoint exists");
-                    apply_checkpoint(&mut records, owner, snapshot)
-                        .map_err(|error| ReplayFailure::at_snapshot(snapshot.sequence, error))?;
-                    checkpoint_applied = true;
+            if resilient {
+                let events = self.load_resilient_replay_events_after_batch(cursor, 512)?;
+                if events.is_empty() {
+                    break;
                 }
-                cursor = event.sequence;
-                event.discard_queued_message_projections();
-                let result = if matches!(
-                    event.kind.as_str(),
-                    "session.created" | "session.updated" | "session.ended" | "session.deleted"
-                ) {
-                    if let Some(payload) = event.payload.get("session") {
-                        apply_session(
+                for loaded in events {
+                    let event_sequence = loaded.sequence();
+                    if !checkpoint_applied
+                        && snapshot.is_some_and(|snapshot| event_sequence > snapshot.sequence)
+                    {
+                        let snapshot = snapshot.expect("checkpoint exists");
+                        if apply_checkpoint_resilient(
                             &mut records,
                             owner,
-                            payload,
-                            event.kind == "session.deleted",
-                        )
+                            snapshot,
+                            self.startup_set_aside(),
+                        ) {
+                            set_aside_during_backfill = true;
+                        }
+                        checkpoint_applied = true;
+                    }
+                    cursor = event_sequence;
+                    let mut event = match loaded {
+                        crate::durable_state::ResilientReplayEvent::Valid(event) => event,
+                        crate::durable_state::ResilientReplayEvent::CorruptJson {
+                            kind,
+                            subject_id,
+                            ..
+                        } => {
+                            if matches!(
+                                kind.as_str(),
+                                "session.created"
+                                    | "session.updated"
+                                    | "session.ended"
+                                    | "session.deleted"
+                                    | "sessions.updated"
+                            ) {
+                                let (missed_closure, missed_access) =
+                                    crate::durable_state::startup_set_aside::classify_durable_event_failure(&kind);
+                                self.startup_set_aside().record(
+                                    "retired_sessions_backfill",
+                                    &kind,
+                                    subject_id.as_deref(),
+                                    false,
+                                    missed_closure,
+                                    missed_access,
+                                );
+                                set_aside_during_backfill = true;
+                            }
+                            continue;
+                        }
+                    };
+                    event.discard_queued_message_projections();
+                    if apply_backfill_event_resilient(
+                        &mut records,
+                        owner,
+                        &event,
+                        self.startup_set_aside(),
+                    ) {
+                        set_aside_during_backfill = true;
+                    }
+                }
+            } else {
+                let events = self.load_replay_events_after_batch(cursor, 512)?;
+                if events.is_empty() {
+                    break;
+                }
+                for mut event in events {
+                    if !checkpoint_applied
+                        && snapshot.is_some_and(|snapshot| event.sequence > snapshot.sequence)
+                    {
+                        let snapshot = snapshot.expect("checkpoint exists");
+                        apply_checkpoint(&mut records, owner, snapshot).map_err(|error| {
+                            ReplayFailure::at_snapshot(snapshot.sequence, error)
+                        })?;
+                        checkpoint_applied = true;
+                    }
+                    cursor = event.sequence;
+                    event.discard_queued_message_projections();
+                    let result = if matches!(
+                        event.kind.as_str(),
+                        "session.created" | "session.updated" | "session.ended" | "session.deleted"
+                    ) {
+                        if let Some(payload) = event.payload.get("session") {
+                            apply_session(
+                                &mut records,
+                                owner,
+                                payload,
+                                event.kind == "session.deleted",
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    } else if event.kind == "sessions.updated" {
+                        event
+                            .payload
+                            .get("sessions")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .try_for_each(|payload| {
+                                apply_session(&mut records, owner, payload, false)
+                            })
                     } else {
                         Ok(())
-                    }
-                } else if event.kind == "sessions.updated" {
-                    event
-                        .payload
-                        .get("sessions")
-                        .and_then(serde_json::Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .try_for_each(|payload| apply_session(&mut records, owner, payload, false))
-                } else {
-                    Ok(())
-                };
-                result.map_err(|error| {
-                    ReplayFailure::at_event(event.kind, event.event_id, event.sequence, error)
-                })?;
+                    };
+                    result.map_err(|error| {
+                        ReplayFailure::at_event(event.kind, event.event_id, event.sequence, error)
+                    })?;
+                }
             }
         }
         if !checkpoint_applied {
             let snapshot = snapshot.expect("checkpoint exists");
-            apply_checkpoint(&mut records, owner, snapshot)
-                .map_err(|error| ReplayFailure::at_snapshot(snapshot.sequence, error))?;
+            if resilient {
+                if apply_checkpoint_resilient(
+                    &mut records,
+                    owner,
+                    snapshot,
+                    self.startup_set_aside(),
+                ) {
+                    set_aside_during_backfill = true;
+                }
+            } else {
+                apply_checkpoint(&mut records, owner, snapshot)
+                    .map_err(|error| ReplayFailure::at_snapshot(snapshot.sequence, error))?;
+            }
+        }
+        if resilient && (set_aside_during_backfill || self.has_startup_set_aside_records()) {
+            // Row 3248: never overwrite retired_sessions or advance the backfill receipt
+            // past records that were set aside at startup.
+            return Ok(());
         }
         let records = records
             .into_values()
@@ -134,6 +260,92 @@ impl DurableKernelStateStore {
             })?;
         Ok(())
     }
+}
+
+fn apply_checkpoint_resilient(
+    records: &mut BTreeMap<String, RuntimeSession>,
+    owner: &str,
+    snapshot: &DurableStateSnapshot,
+    set_aside: &crate::durable_state::StartupSetAsideStore,
+) -> bool {
+    let mut skipped = false;
+    for payload in snapshot
+        .payload
+        .get("sessions")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if apply_session(records, owner, payload, false).is_err() {
+            let room_id = payload.get("id").and_then(serde_json::Value::as_str);
+            set_aside.record(
+                "retired_sessions_backfill",
+                "snapshot.session",
+                room_id,
+                false,
+                false,
+                false,
+            );
+            skipped = true;
+        }
+    }
+    skipped
+}
+
+fn apply_backfill_event_resilient(
+    records: &mut BTreeMap<String, RuntimeSession>,
+    owner: &str,
+    event: &crate::durable_state::DurableStateEvent,
+    set_aside: &crate::durable_state::StartupSetAsideStore,
+) -> bool {
+    let mut skipped = false;
+    let (missed_closure, missed_access) =
+        crate::durable_state::startup_set_aside::classify_durable_event_failure(&event.kind);
+    if matches!(
+        event.kind.as_str(),
+        "session.created" | "session.updated" | "session.ended" | "session.deleted"
+    ) {
+        if let Some(payload) = event.payload.get("session") {
+            if apply_session(records, owner, payload, event.kind == "session.deleted").is_err() {
+                let room_id = crate::durable_state::startup_set_aside::extract_event_room_id(
+                    &event.kind,
+                    event.subject_id.as_deref(),
+                    Some(&event.payload),
+                );
+                set_aside.record(
+                    "retired_sessions_backfill",
+                    &event.kind,
+                    room_id.as_deref(),
+                    false,
+                    missed_closure,
+                    missed_access,
+                );
+                skipped = true;
+            }
+        }
+    } else if event.kind == "sessions.updated" {
+        for payload in event
+            .payload
+            .get("sessions")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if apply_session(records, owner, payload, false).is_err() {
+                let room_id = payload.get("id").and_then(serde_json::Value::as_str);
+                set_aside.record(
+                    "retired_sessions_backfill",
+                    &event.kind,
+                    room_id,
+                    false,
+                    missed_closure,
+                    missed_access,
+                );
+                skipped = true;
+            }
+        }
+    }
+    skipped
 }
 
 fn apply_checkpoint(

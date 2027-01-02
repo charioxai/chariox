@@ -5,6 +5,8 @@ mod reopened_room_tests;
 mod replay;
 pub use replay::check_durable_replay;
 #[cfg(test)]
+mod startup_set_aside_tests;
+#[cfg(test)]
 use replay::DurableRestoreDiagnostics;
 use replay::ReplayState;
 
@@ -191,7 +193,7 @@ impl DaemonApp {
     pub fn restore_durable_state(&mut self) -> Result<(), DaemonError> {
         let restore_started = Instant::now();
         let stats = ReplayState::for_startup(self)
-            .replay(&self.durable_state)
+            .replay_resilient(&self.durable_state)
             .map_err(|failure| *failure.error)?;
         let default_named_agents = self.agents.assign_missing_default_aliases();
         if default_named_agents > 0 {
@@ -223,21 +225,27 @@ impl DaemonApp {
             }
         }
         self.reconcile_restored_default_project_workspaces()?;
-        self.remove_restored_projects_without_visible_sessions()?;
-        self.reconcile_restored_duplicate_project_names()?;
+        if !self.durable_state.has_startup_set_aside_records() {
+            self.remove_restored_projects_without_visible_sessions()?;
+            self.reconcile_restored_duplicate_project_names()?;
+        }
         self.restore_local_kernel_external_provider_attachments();
         self.reconcile_restored_slice_agent_attachments()?;
         self.reconcile_restored_runtime_state_after_restart()?;
-        crate::workflow_node_instructions::remove_inactive_runs(
-            &self.config.workflow_instruction_root(),
-            &self.sessions.read().store().list(),
-        );
+        if !self.durable_state.has_startup_set_aside_records() {
+            crate::workflow_node_instructions::remove_inactive_runs(
+                &self.config.workflow_instruction_root(),
+                &self.sessions.read().store().list(),
+            );
+        }
         self.sessions.write().restore_room_environments()?;
-        if default_named_agents > 0 {
+        if default_named_agents > 0 && !self.durable_state.has_startup_set_aside_records() {
             // Later renames are saved per agent, so the names given above must
             // be saved now or a restart would number the unnamed agents again.
             self.save_durable_state_snapshot()?;
         }
+        self.record_startup_set_aside_room_notices();
+        self.durable_state.log_startup_set_aside_summary();
         crate::logging::info_with_fields(
             "durable_state.restore",
             "restored durable kernel state",
@@ -251,6 +259,36 @@ impl DaemonApp {
             }),
         );
         Ok(())
+    }
+
+    fn record_startup_set_aside_room_notices(&mut self) {
+        if !self.durable_state.has_startup_set_aside_records() {
+            return;
+        }
+        let snapshot = self.durable_state.startup_set_aside().snapshot();
+        for (room_id, info) in snapshot.affected_rooms {
+            if !self.sessions.has_session(&room_id) {
+                continue;
+            }
+            let Some(sentence) = info.plain_notice() else {
+                continue;
+            };
+            let already_shown = self
+                .operational_history
+                .load_session_history_entries(&room_id, None)
+                .ok()
+                .is_some_and(|entries| {
+                    entries.iter().rev().any(|entry| {
+                        entry.kind == crate::history::SessionHistoryEntryKind::Notice
+                            && entry.text == sentence
+                    })
+                });
+            if already_shown {
+                continue;
+            }
+            let recipients = self.attachments.list_session_attachment_ids(&room_id);
+            self.record_internal_notice(&room_id, None, recipients, sentence);
+        }
     }
 
     fn reconcile_restored_usage_limit_stops(&mut self) -> Result<(), DaemonError> {
@@ -345,8 +383,10 @@ impl DaemonApp {
                 hot_sessions.push(sessions.get_session(session_id)?);
             }
         }
-        self.durable_state
-            .migrate_legacy_workflow_runtime(&self.config.daemon_id, &hot_sessions)?;
+        if !self.durable_state.has_startup_set_aside_records() {
+            self.durable_state
+                .migrate_legacy_workflow_runtime(&self.config.daemon_id, &hot_sessions)?;
+        }
         drop(hot_sessions);
 
         let mut hot_state_by_session = self
@@ -399,11 +439,13 @@ impl DaemonApp {
                 self.update_session_projection(session);
             }
         }
-        self.durable_state.migrate_legacy_workflow_history_chunk(
-            &self.config.daemon_id,
-            &[],
-            self.legacy_workflow_history.is_empty(),
-        )?;
+        if !self.durable_state.has_startup_set_aside_records() {
+            self.durable_state.migrate_legacy_workflow_history_chunk(
+                &self.config.daemon_id,
+                &[],
+                self.legacy_workflow_history.is_empty(),
+            )?;
+        }
         crate::logging::info_with_fields(
             "durable_state.restore",
             "normalized workflow runtime state",
@@ -425,7 +467,7 @@ impl DaemonApp {
         let mut migrations = Vec::<(RuntimeSession, String)>::new();
         let mut canonical_workspace_by_legacy_id = BTreeMap::<String, Option<String>>::new();
         for session in self.sessions.list_all_sessions() {
-            if session.is_hidden() {
+            if session.is_hidden() || self.durable_state.is_room_set_aside(session.id()) {
                 continue;
             }
             let Some(project) = projects_before.get(session.project_id()) else {
@@ -963,6 +1005,9 @@ impl DaemonApp {
 
     #[allow(dead_code)]
     pub fn save_durable_state_snapshot(&self) -> Result<(), DaemonError> {
+        if self.durable_state.has_startup_set_aside_records() {
+            return Ok(());
+        }
         self.durable_state
             .with_workflow_runtime_transition_lock(|| {
                 let sequence = self.durable_state.latest_event_sequence()?;
@@ -1438,10 +1483,21 @@ mod tests {
                 .expect("stored Room should persist");
         }
 
-        let error = DaemonApp::bootstrap(config)
-            .err()
-            .expect("a stored Room without a Project must stop the restore");
+        let error = check_durable_replay(
+            &config.daemon_id,
+            &DurableKernelStateStore::open(config.durable_state_path()).unwrap(),
+        )
+        .err()
+        .expect("strict state check must still refuse a stored Room without a Project");
         assert!(error.to_string().contains("project_id"), "{error}");
+
+        let app = DaemonApp::bootstrap(config)
+            .expect("Row 3248: startup must continue while setting aside the invalid Room record");
+        assert!(
+            !app.sessions().has_session("room-without-project"),
+            "invalid Room without a Project must never be loaded into live state"
+        );
+        assert!(app.durable_state_store().has_startup_set_aside_records());
     }
 
     #[test]

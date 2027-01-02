@@ -281,6 +281,20 @@ impl DurableSnapshotScheduler {
 
     pub fn tick_once(&self) -> Result<DurableSnapshotTickOutcome, DaemonError> {
         let checkpoint_marker = self.resolve_checkpoint_marker()?;
+        if self.durable_state.has_startup_set_aside_records() {
+            // Row 3248: in-memory state is incomplete when startup set aside any stored record;
+            // never overwrite checkpoints or shorten the event log until repaired.
+            return Ok(DurableSnapshotTickOutcome {
+                latest_event_sequence: self
+                    .durable_state
+                    .committed_event_sequence()
+                    .max(checkpoint_marker.sequence),
+                previous_checkpoint_sequence: checkpoint_marker.sequence,
+                tail_event_count: 0,
+                tail_bytes: 0,
+                wrote_snapshot: false,
+            });
+        }
         if self.durable_state.committed_event_sequence() <= checkpoint_marker.sequence {
             return Ok(DurableSnapshotTickOutcome {
                 latest_event_sequence: checkpoint_marker.sequence,

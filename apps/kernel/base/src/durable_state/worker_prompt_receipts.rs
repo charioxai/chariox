@@ -9,7 +9,7 @@ use crate::app::LeaseCallerBinding;
 use crate::durable_state::ReplayFailure;
 use crate::error::DaemonError;
 
-const EVENT_KIND: &str = "remote_lease.prompt_admission_receipt";
+pub(crate) const EVENT_KIND: &str = "remote_lease.prompt_admission_receipt";
 const REPAIR_METADATA_OWNER: &str = "worker_prompt_receipts";
 const REPAIR_METADATA_KEY: &str = "unreasoned_rejection_repair";
 const REPAIR_METADATA_COMPLETE: &str = "complete";

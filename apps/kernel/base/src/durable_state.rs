@@ -4,9 +4,14 @@
 // cross-cutting API change, so keep these storage-boundary results explicit here.
 #![allow(clippy::result_large_err)]
 
+pub mod known_event_kinds;
 pub mod replay_error;
 pub use replay_error::ReplayFailure;
 pub mod session_purge;
+pub mod startup_set_aside;
+pub use startup_set_aside::{
+    ResilientReplayEvent, RoomSetAsideInfo, StartupSetAsideSnapshot, StartupSetAsideStore,
+};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -191,6 +196,7 @@ pub struct DurableKernelStateStore {
     deleted_agents: Arc<Mutex<agent_subtree_deletion::DeletedAgents>>,
     pub active_release_cache: Arc<app_active_release::ActiveReleaseMetadataCache>,
     text_lock: Arc<text_lock::TextLock>,
+    startup_set_aside: Arc<StartupSetAsideStore>,
 }
 
 /// How long a finished record stays readable before the next write or the next start drops it.
@@ -717,10 +723,12 @@ impl DurableKernelStateStore {
                     "UPDATE durable_state_owner_checkpoint_entities
                      SET payload_json=json_remove(payload_json,'$.queued_agent_messages')
                      WHERE entity_kind='sessions'
+                       AND json_valid(payload_json)
                        AND json_type(payload_json,'$.queued_agent_messages') IS NOT NULL;
                      UPDATE durable_state_checkpoint_entities
                      SET payload_json=json_remove(payload_json,'$.queued_agent_messages')
                      WHERE entity_kind='sessions'
+                       AND json_valid(payload_json)
                        AND json_type(payload_json,'$.queued_agent_messages') IS NOT NULL;
                      UPDATE durable_state_snapshots AS snapshot
                      SET payload_json=json_set(payload_json,'$.sessions',json((
@@ -729,7 +737,8 @@ impl DurableKernelStateStore {
                              ELSE snapshot.payload_json -> room.fullkey END) ORDER BY room.key)
                          FROM json_each(snapshot.payload_json,'$.sessions') AS room
                      )))
-                     WHERE json_type(payload_json,'$.sessions')='array'
+                     WHERE json_valid(payload_json)
+                       AND json_type(payload_json,'$.sessions')='array'
                        AND EXISTS (
                            SELECT 1 FROM json_each(snapshot.payload_json,'$.sessions') AS room
                            WHERE CASE WHEN room.type='object'
@@ -949,7 +958,53 @@ impl DurableKernelStateStore {
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
             text_lock: Arc::new(text_lock),
+            startup_set_aside: Arc::new(StartupSetAsideStore::default()),
         })
+    }
+
+    pub fn startup_set_aside(&self) -> &StartupSetAsideStore {
+        &self.startup_set_aside
+    }
+
+    pub fn has_startup_set_aside_records(&self) -> bool {
+        self.startup_set_aside.has_any()
+    }
+
+    pub fn is_room_set_aside(&self, session_id: &str) -> bool {
+        self.startup_set_aside.is_room_affected(session_id)
+    }
+
+    /// Logs startup set-aside counts together with event-log entry count and size when any
+    /// damaged or unrecognized records were seen at startup.
+    pub fn log_startup_set_aside_summary(&self) {
+        if !self.startup_set_aside.has_any() && !self.startup_set_aside.has_unknown() {
+            return;
+        }
+        let (event_log_entries, event_log_payload_bytes) = self
+            .lock_connection("durable_state.event_log_size_for_set_aside")
+            .ok()
+            .and_then(|connection| {
+                connection
+                    .query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0)
+                         FROM durable_state_events",
+                        [],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?.max(0) as u64,
+                                row.get::<_, i64>(1)?.max(0) as u64,
+                            ))
+                        },
+                    )
+                    .ok()
+            })
+            .unwrap_or((0, 0));
+        let database_file_bytes = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+        self.startup_set_aside.log_summary_with_event_log_stats(
+            event_log_entries,
+            event_log_payload_bytes,
+            database_file_bytes,
+        );
     }
 
     pub fn committed_event_sequence(&self) -> u64 {
@@ -992,11 +1047,19 @@ impl DurableKernelStateStore {
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", rand_suffix());
         let kind = kind.into();
-        let payload_json =
-            serde_json::to_string(&payload).map_err(|error| DaemonError::LocalTransport {
-                operation: "durable_state.encode_event",
-                message: error.to_string(),
-            })?;
+        let (payload_json, pending_preserved) = if self.startup_set_aside.has_preserved() {
+            let mut disk_payload = payload.clone();
+            let pending = self
+                .startup_set_aside
+                .prepare_preserved_fields_for_durable_event(&kind, &mut disk_payload);
+            (serde_json::to_string(&disk_payload), pending)
+        } else {
+            (serde_json::to_string(&payload), Default::default())
+        };
+        let payload_json = payload_json.map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.encode_event",
+            message: error.to_string(),
+        })?;
         let sequence = self.writer.execute(DurableWriteOperation::Event {
             event_id: event_id.clone(),
             kind: kind.clone(),
@@ -1004,6 +1067,8 @@ impl DurableKernelStateStore {
             timestamp_ms,
             payload_json,
         })?;
+        self.startup_set_aside
+            .commit_preserved_mutations(pending_preserved);
         let event = DurableStateEvent {
             sequence,
             event_id,
@@ -1024,9 +1089,16 @@ impl DurableKernelStateStore {
         &self,
         kind: impl Into<String>,
         subject_id: Option<String>,
-        payload: serde_json::Value,
+        mut payload: serde_json::Value,
     ) -> Result<(), DaemonError> {
         let timestamp_ms = unix_epoch_ms();
+        let kind = kind.into();
+        let pending_preserved = if self.startup_set_aside.has_preserved() {
+            self.startup_set_aside
+                .prepare_preserved_fields_for_durable_event(&kind, &mut payload)
+        } else {
+            Default::default()
+        };
         let payload_json =
             serde_json::to_string(&payload).map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.encode_event",
@@ -1038,13 +1110,16 @@ impl DurableKernelStateStore {
                 observation: None,
                 operation: DurableWriteOperation::Event {
                     event_id: format!("state_evt_{timestamp_ms}_{}", rand_suffix()),
-                    kind: kind.into(),
+                    kind,
                     subject_id,
                     timestamp_ms,
                     payload_json,
                 },
                 response,
-            }))
+            }))?;
+        self.startup_set_aside
+            .commit_preserved_mutations(pending_preserved);
+        Ok(())
     }
 
     /// Every event appended through `append_event` from now on, for live subscribers.
@@ -1057,6 +1132,15 @@ impl DurableKernelStateStore {
         kernel_id: &str,
         payload: serde_json::Value,
     ) -> Result<DurableStateEvent, DaemonError> {
+        if self.has_startup_set_aside_records() {
+            // Row 3248: never prune prior durable events while any startup record
+            // is set aside; append without deleting earlier rows.
+            return self.append_event(
+                QUIESCENCE_STATE_SNAPSHOT_KIND,
+                Some(kernel_id.to_string()),
+                payload,
+            );
+        }
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", rand_suffix());
         let payload_json =
@@ -1176,6 +1260,41 @@ impl DurableKernelStateStore {
         Ok(events)
     }
 
+    pub fn load_resilient_replay_events_after_batch(
+        &self,
+        sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ResilientReplayEvent>, DaemonError> {
+        let limit = limit.clamp(1, 4_096);
+        let connection = self.lock_connection("durable_state.load_events_after_batch")?;
+        let mut statement = connection
+            .prepare(
+                "SELECT sequence, event_id, kind, subject_id, timestamp_ms, payload_json
+                 FROM durable_state_events
+                 WHERE sequence > ?1
+                 ORDER BY sequence ASC
+                 LIMIT ?2",
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_events_after_batch",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![sequence as i64, limit as i64])
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_events_after_batch",
+                message: error.to_string(),
+            })?;
+        let mut events = Vec::with_capacity(limit);
+        while let Some(row) = rows.next().map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.load_events_after_batch",
+            message: error.to_string(),
+        })? {
+            events.push(decode_resilient_replay_event(row));
+        }
+        Ok(events)
+    }
+
     pub fn load_restore_events_after_batch(
         &self,
         sequence: u64,
@@ -1248,6 +1367,211 @@ impl DurableKernelStateStore {
                 row,
                 "durable_state.decode_restore_event_batch",
             )?);
+        }
+        Ok(events)
+    }
+
+    pub fn load_resilient_restore_events_after_batch(
+        &self,
+        sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ResilientReplayEvent>, DaemonError> {
+        let limit = limit.clamp(1, 4_096);
+        let connection = self.lock_connection("durable_state.load_restore_events_after_batch")?;
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT event.sequence, event.event_id, event.kind, event.subject_id,
+                        event.timestamp_ms, event.payload_json
+                 FROM durable_state_events event
+                 WHERE event.sequence > ?1
+                   AND event.kind <> 'workflow.runtime.updated'
+                   AND (
+                     event.kind <> 'session.updated'
+                     OR event.subject_id IS NULL
+                     OR event.sequence = (
+                       SELECT MAX(latest.sequence)
+                       FROM durable_state_events latest
+                       WHERE latest.sequence > ?1
+                         AND latest.subject_id = event.subject_id
+                         AND latest.kind = 'session.updated'
+                     )
+                     OR EXISTS (
+                       SELECT 1 FROM durable_state_events closed
+                       WHERE closed.kind = 'session.ended'
+                         AND closed.subject_id = event.subject_id
+                         AND closed.sequence < event.sequence
+                         AND closed.sequence > COALESCE((
+                           SELECT MAX(prior.sequence) FROM durable_state_events prior
+                           WHERE prior.kind = 'session.updated'
+                             AND prior.subject_id = event.subject_id
+                             AND prior.sequence < event.sequence
+                         ), 0)
+                     )
+                   )
+                   AND (
+                     event.kind <> 'agent.runtime_profile_updated'
+                     OR event.subject_id IS NULL
+                     OR event.sequence = (
+                       SELECT MAX(latest.sequence)
+                       FROM durable_state_events latest
+                       WHERE latest.sequence > ?1
+                         AND latest.subject_id = event.subject_id
+                         AND latest.kind = 'agent.runtime_profile_updated'
+                     )
+                   )
+                 ORDER BY event.sequence ASC
+                 LIMIT ?2",
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_restore_events_after_batch",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![sequence as i64, limit as i64])
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_restore_events_after_batch",
+                message: error.to_string(),
+            })?;
+        let mut events = Vec::with_capacity(limit);
+        while let Some(row) = rows.next().map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.load_restore_events_after_batch",
+            message: error.to_string(),
+        })? {
+            events.push(decode_resilient_replay_event(row));
+        }
+        Ok(events)
+    }
+
+    /// Returns only the newest coalesced `session.updated` and `agent.runtime_profile_updated`
+    /// row per `(kind, subject_id)` strictly after `after_sequence`, so resilient startup can
+    /// detect an unreadable newest coalesced row before replay and schedule its latest readable
+    /// predecessor at its original sequence position.
+    pub fn load_latest_coalesced_subject_events(
+        &self,
+        after_sequence: u64,
+    ) -> Result<Vec<ResilientReplayEvent>, DaemonError> {
+        let connection =
+            self.lock_connection("durable_state.load_latest_coalesced_subject_events")?;
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT event.sequence, event.event_id, event.kind, event.subject_id,
+                        event.timestamp_ms, event.payload_json
+                 FROM durable_state_events event
+                 JOIN (
+                   SELECT kind, subject_id, MAX(sequence) AS max_sequence
+                   FROM durable_state_events
+                   WHERE sequence > ?1
+                     AND kind IN ('session.updated', 'agent.runtime_profile_updated')
+                     AND subject_id IS NOT NULL
+                   GROUP BY kind, subject_id
+                 ) latest
+                   ON event.sequence = latest.max_sequence
+                 ORDER BY event.sequence ASC",
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_latest_coalesced_subject_events",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![after_sequence as i64])
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_latest_coalesced_subject_events",
+                message: error.to_string(),
+            })?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.load_latest_coalesced_subject_events",
+            message: error.to_string(),
+        })? {
+            events.push(decode_resilient_replay_event(row));
+        }
+        Ok(events)
+    }
+
+    /// Walks backwards through prior events for one `(kind, subject_id)` strictly between
+    /// `after_sequence` and `before_sequence`, skipping rows with corrupt JSON. Called only
+    /// when a coalesced newest `session.updated` or `agent.runtime_profile_updated` row fails
+    /// to decode or apply, so healthy startups pay zero cost.
+    pub fn load_prior_subject_events_desc(
+        &self,
+        kind: &str,
+        subject_id: &str,
+        after_sequence: u64,
+        before_sequence: u64,
+    ) -> Result<Vec<DurableStateEvent>, DaemonError> {
+        let connection = self.lock_connection("durable_state.load_prior_subject_events_desc")?;
+        // Never walk back past a terminal event for this subject (e.g. `session.ended` /
+        // `session.deleted` / `agent.deleted`), so recovering a prior update can never reopen
+        // an ended Room or resurrect a deleted Room or agent.
+        let latest_terminal_sequence: Option<u64> = match kind {
+            "session.updated" => connection
+                .query_row(
+                    "SELECT MAX(sequence)
+                     FROM durable_state_events
+                     WHERE kind IN ('session.ended', 'session.deleted')
+                       AND subject_id = ?1
+                       AND sequence > ?2
+                       AND sequence < ?3",
+                    params![subject_id, after_sequence as i64, before_sequence as i64],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.load_prior_subject_events_desc",
+                    message: error.to_string(),
+                })?
+                .map(|seq| seq.max(0) as u64),
+            "agent.runtime_profile_updated" => connection
+                .query_row(
+                    "SELECT MAX(sequence)
+                     FROM durable_state_events
+                     WHERE kind = 'agent.deleted'
+                       AND subject_id = ?1
+                       AND sequence > ?2
+                       AND sequence < ?3",
+                    params![subject_id, after_sequence as i64, before_sequence as i64],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.load_prior_subject_events_desc",
+                    message: error.to_string(),
+                })?
+                .map(|seq| seq.max(0) as u64),
+            _ => None,
+        };
+        let effective_after = after_sequence.max(latest_terminal_sequence.unwrap_or(0));
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT sequence, event_id, kind, subject_id, timestamp_ms, payload_json
+                 FROM durable_state_events
+                 WHERE kind = ?1
+                   AND subject_id = ?2
+                   AND sequence > ?3
+                   AND sequence < ?4
+                 ORDER BY sequence DESC",
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_prior_subject_events_desc",
+                message: error.to_string(),
+            })?;
+        let mut rows = statement
+            .query(params![
+                kind,
+                subject_id,
+                effective_after as i64,
+                before_sequence as i64
+            ])
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_prior_subject_events_desc",
+                message: error.to_string(),
+            })?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.load_prior_subject_events_desc",
+            message: error.to_string(),
+        })? {
+            if let ResilientReplayEvent::Valid(event) = decode_resilient_replay_event(row) {
+                events.push(event);
+            }
         }
         Ok(events)
     }
@@ -1520,6 +1844,15 @@ impl DurableKernelStateStore {
         payload: serde_json::Value,
     ) -> Result<DurableStateSnapshot, DaemonError> {
         let timestamp_ms = unix_epoch_ms();
+        if self.has_startup_set_aside_records() {
+            // Row 3248: never write a whole-state snapshot over stored records when
+            // startup set aside any damaged or unrecognized record.
+            return Ok(DurableStateSnapshot {
+                sequence,
+                timestamp_ms,
+                payload,
+            });
+        }
         let payload_json =
             serde_json::to_string(&payload).map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.encode_snapshot",
@@ -1597,6 +1930,17 @@ impl DurableKernelStateStore {
         sequence: u64,
         entities: Vec<DurableCheckpointEntity>,
     ) -> Result<DurableStateSnapshot, DaemonError> {
+        if self.has_startup_set_aside_records() {
+            // Row 3248: never overwrite checkpoints or prune older events while any stored
+            // record was set aside at startup.
+            return Ok(self
+                .latest_entity_checkpoint_with_mode(Some(owner_id), true)?
+                .unwrap_or_else(|| DurableStateSnapshot {
+                    sequence: 0,
+                    timestamp_ms: unix_epoch_ms(),
+                    payload: serde_json::Value::Object(empty_checkpoint_payload()),
+                }));
+        }
         let timestamp_ms = unix_epoch_ms();
         self.writer
             .execute(DurableWriteOperation::EntityCheckpoint {
@@ -1616,13 +1960,28 @@ impl DurableKernelStateStore {
         &self,
         owner_id: &str,
     ) -> Result<Option<DurableStateSnapshot>, DaemonError> {
+        self.latest_snapshot_for_owner_with_mode(owner_id, false)
+    }
+
+    pub fn latest_snapshot_for_owner_resilient(
+        &self,
+        owner_id: &str,
+    ) -> Result<Option<DurableStateSnapshot>, DaemonError> {
+        self.latest_snapshot_for_owner_with_mode(owner_id, true)
+    }
+
+    fn latest_snapshot_for_owner_with_mode(
+        &self,
+        owner_id: &str,
+        resilient: bool,
+    ) -> Result<Option<DurableStateSnapshot>, DaemonError> {
         let legacy_checkpoint = self
-            .latest_unscoped_entity_checkpoint()?
+            .latest_unscoped_entity_checkpoint_with_mode(resilient)?
             .filter(|snapshot| snapshot_payload_has_owner(&snapshot.payload, owner_id));
         Ok([
-            self.latest_entity_checkpoint(Some(owner_id))?,
+            self.latest_entity_checkpoint_with_mode(Some(owner_id), resilient)?,
             legacy_checkpoint,
-            self.latest_legacy_snapshot_for_owner(owner_id)?,
+            self.latest_legacy_snapshot_for_owner_with_mode(owner_id, resilient)?,
         ]
         .into_iter()
         .flatten()
@@ -1631,6 +1990,13 @@ impl DurableKernelStateStore {
 
     fn latest_unscoped_entity_checkpoint(
         &self,
+    ) -> Result<Option<DurableStateSnapshot>, DaemonError> {
+        self.latest_unscoped_entity_checkpoint_with_mode(false)
+    }
+
+    fn latest_unscoped_entity_checkpoint_with_mode(
+        &self,
+        resilient: bool,
     ) -> Result<Option<DurableStateSnapshot>, DaemonError> {
         let connection = self.lock_connection("durable_state.latest_legacy_entity_checkpoint")?;
         let manifest = connection.query_row(
@@ -1651,7 +2017,7 @@ impl DurableKernelStateStore {
         };
         let mut statement = connection
             .prepare(
-                "SELECT entity_kind, payload_json
+                "SELECT entity_kind, payload_json, entity_id
                  FROM durable_state_checkpoint_entities
                  ORDER BY entity_kind ASC, entity_id ASC",
             )
@@ -1670,7 +2036,16 @@ impl DurableKernelStateStore {
             operation: "durable_state.read_legacy_entity_checkpoint",
             message: error.to_string(),
         })? {
-            push_checkpoint_entity(&mut payload, row, "legacy")?;
+            if resilient {
+                push_checkpoint_entity_resilient(
+                    &mut payload,
+                    row,
+                    "legacy_checkpoint_entities",
+                    &self.startup_set_aside,
+                );
+            } else {
+                push_checkpoint_entity(&mut payload, row, "legacy")?;
+            }
         }
         Ok(Some(DurableStateSnapshot {
             sequence: sequence.max(0) as u64,
@@ -1682,6 +2057,14 @@ impl DurableKernelStateStore {
     fn latest_entity_checkpoint(
         &self,
         owner_id: Option<&str>,
+    ) -> Result<Option<DurableStateSnapshot>, DaemonError> {
+        self.latest_entity_checkpoint_with_mode(owner_id, false)
+    }
+
+    fn latest_entity_checkpoint_with_mode(
+        &self,
+        owner_id: Option<&str>,
+        resilient: bool,
     ) -> Result<Option<DurableStateSnapshot>, DaemonError> {
         let connection = self.lock_connection("durable_state.latest_entity_checkpoint")?;
         let manifest = match owner_id {
@@ -1724,7 +2107,7 @@ impl DurableKernelStateStore {
         };
         let mut statement = connection
             .prepare(
-                "SELECT entity_kind, payload_json
+                "SELECT entity_kind, payload_json, entity_id
                  FROM durable_state_owner_checkpoint_entities
                  WHERE owner_id = ?1
                  ORDER BY entity_kind ASC, entity_id ASC",
@@ -1756,29 +2139,39 @@ impl DurableKernelStateStore {
             operation: "durable_state.read_entity_checkpoint",
             message: error.to_string(),
         })? {
-            let kind = row
-                .get::<_, String>(0)
-                .map_err(|error| DaemonError::LocalTransport {
-                    operation: "durable_state.decode_entity_checkpoint_kind",
-                    message: error.to_string(),
+            if resilient {
+                push_checkpoint_entity_resilient(
+                    &mut payload,
+                    row,
+                    "checkpoint_entities",
+                    &self.startup_set_aside,
+                );
+            } else {
+                let kind =
+                    row.get::<_, String>(0)
+                        .map_err(|error| DaemonError::LocalTransport {
+                            operation: "durable_state.decode_entity_checkpoint_kind",
+                            message: error.to_string(),
+                        })?;
+                let encoded =
+                    row.get::<_, String>(1)
+                        .map_err(|error| DaemonError::LocalTransport {
+                            operation: "durable_state.decode_entity_checkpoint_payload",
+                            message: error.to_string(),
+                        })?;
+                let value = serde_json::from_str(&encoded).map_err(|error| {
+                    DaemonError::LocalTransport {
+                        operation: "durable_state.decode_entity_checkpoint_json",
+                        message: error.to_string(),
+                    }
                 })?;
-            let encoded = row
-                .get::<_, String>(1)
-                .map_err(|error| DaemonError::LocalTransport {
-                    operation: "durable_state.decode_entity_checkpoint_payload",
-                    message: error.to_string(),
-                })?;
-            let value =
-                serde_json::from_str(&encoded).map_err(|error| DaemonError::LocalTransport {
-                    operation: "durable_state.decode_entity_checkpoint_json",
-                    message: error.to_string(),
-                })?;
-            payload
-                .entry(kind)
-                .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-                .as_array_mut()
-                .expect("checkpoint entity group should be an array")
-                .push(value);
+                payload
+                    .entry(kind)
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .expect("checkpoint entity group should be an array")
+                    .push(value);
+            }
         }
         Ok(Some(DurableStateSnapshot {
             sequence: sequence.max(0) as u64,
@@ -1787,9 +2180,10 @@ impl DurableKernelStateStore {
         }))
     }
 
-    fn latest_legacy_snapshot_for_owner(
+    fn latest_legacy_snapshot_for_owner_with_mode(
         &self,
         owner_id: &str,
+        resilient: bool,
     ) -> Result<Option<DurableStateSnapshot>, DaemonError> {
         let connection = self.lock_connection("durable_state.legacy_snapshots")?;
         let mut statement = connection
@@ -1812,21 +2206,50 @@ impl DurableKernelStateStore {
             operation: "durable_state.legacy_snapshots",
             message: error.to_string(),
         })? {
-            let payload_json =
-                row.get::<_, String>(2)
-                    .map_err(|error| DaemonError::LocalTransport {
+            let payload_json = match row.get::<_, String>(2) {
+                Ok(json) => json,
+                Err(_) if resilient => {
+                    self.startup_set_aside.record(
+                        "legacy_snapshots",
+                        "snapshot",
+                        None,
+                        false,
+                        false,
+                        false,
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    return Err(DaemonError::LocalTransport {
                         operation: "durable_state.legacy_snapshots",
                         message: error.to_string(),
-                    })?;
+                    });
+                }
+            };
+            let payload = match serde_json::from_str(&payload_json) {
+                Ok(value) => value,
+                Err(_) if resilient => {
+                    self.startup_set_aside.record(
+                        "legacy_snapshots",
+                        "snapshot",
+                        None,
+                        false,
+                        false,
+                        false,
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "durable_state.decode_snapshot",
+                        message: error.to_string(),
+                    });
+                }
+            };
             let snapshot = DurableStateSnapshot {
                 sequence: row.get::<_, i64>(0).unwrap_or_default().max(0) as u64,
                 timestamp_ms: row.get::<_, i64>(1).unwrap_or_default().max(0) as u64,
-                payload: serde_json::from_str(&payload_json).map_err(|error| {
-                    DaemonError::LocalTransport {
-                        operation: "durable_state.decode_snapshot",
-                        message: error.to_string(),
-                    }
-                })?,
+                payload,
             };
             if snapshot_payload_has_owner(&snapshot.payload, owner_id) {
                 return Ok(Some(snapshot));
@@ -2137,6 +2560,34 @@ impl DurableStateWriter {
             committed_records: self.health.committed_records.load(Ordering::Acquire),
             max_batch_records: self.health.max_batch_records.load(Ordering::Acquire),
         }
+    }
+}
+
+fn decode_resilient_replay_event(row: &rusqlite::Row<'_>) -> ResilientReplayEvent {
+    let sequence = row.get::<_, i64>(0).unwrap_or_default().max(0) as u64;
+    let event_id = row.get::<_, String>(1).unwrap_or_default();
+    let kind = row.get::<_, String>(2).unwrap_or_default();
+    let subject_id = row.get::<_, Option<String>>(3).unwrap_or_default();
+    let timestamp_ms = row.get::<_, i64>(4).unwrap_or_default().max(0) as u64;
+    let payload = match row.get_ref(5) {
+        Ok(rusqlite::types::ValueRef::Text(bytes)) => serde_json::from_slice(bytes).ok(),
+        _ => None,
+    };
+    match payload {
+        Some(payload) => ResilientReplayEvent::Valid(DurableStateEvent {
+            sequence,
+            event_id,
+            kind,
+            subject_id,
+            timestamp_ms,
+            payload,
+        }),
+        None => ResilientReplayEvent::CorruptJson {
+            sequence,
+            event_id,
+            kind,
+            subject_id,
+        },
     }
 }
 
@@ -2963,7 +3414,17 @@ fn write_entity_checkpoint(
     }
     transaction.execute(
         "DELETE FROM durable_state_owner_checkpoint_entities
-         WHERE owner_id = ?1 AND NOT EXISTS (
+         WHERE owner_id = ?1
+           AND entity_kind IN (
+             'projects',
+             'sessions',
+             'prompt_private_states',
+             'ended_turns',
+             'agents',
+             'slices',
+             'metaagent_event_subscriptions'
+           )
+           AND NOT EXISTS (
             SELECT 1 FROM durable_checkpoint_current_keys current
             WHERE current.entity_kind = durable_state_owner_checkpoint_entities.entity_kind
               AND current.entity_id = durable_state_owner_checkpoint_entities.entity_id
@@ -3215,6 +3676,50 @@ fn empty_checkpoint_payload() -> serde_json::Map<String, serde_json::Value> {
     .into_iter()
     .map(|kind| (kind.to_string(), serde_json::Value::Array(Vec::new())))
     .collect()
+}
+
+fn push_checkpoint_entity_resilient(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    row: &rusqlite::Row<'_>,
+    store_label: &str,
+    set_aside: &StartupSetAsideStore,
+) {
+    let Ok(kind) = row.get::<_, String>(0) else {
+        set_aside.record(store_label, "unknown", None, false, false, false);
+        return;
+    };
+    let entity_id = row.get::<_, String>(2).ok();
+    if !startup_set_aside::is_known_checkpoint_entity_kind(&kind) {
+        let room_id =
+            startup_set_aside::extract_checkpoint_entity_room_id(&kind, entity_id.as_deref(), None);
+        set_aside.record(store_label, &kind, room_id.as_deref(), true, false, false);
+        return;
+    }
+    let parsed = row
+        .get::<_, String>(1)
+        .ok()
+        .and_then(|encoded| serde_json::from_str::<serde_json::Value>(&encoded).ok());
+    let Some(value) = parsed else {
+        let room_id =
+            startup_set_aside::extract_checkpoint_entity_room_id(&kind, entity_id.as_deref(), None);
+        let (missed_closure, missed_access_change) =
+            startup_set_aside::classify_checkpoint_entity_failure(&kind);
+        set_aside.record(
+            store_label,
+            &kind,
+            room_id.as_deref(),
+            false,
+            missed_closure,
+            missed_access_change,
+        );
+        return;
+    };
+    payload
+        .entry(kind)
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+        .expect("checkpoint entity group should be an array")
+        .push(value);
 }
 
 fn push_checkpoint_entity(

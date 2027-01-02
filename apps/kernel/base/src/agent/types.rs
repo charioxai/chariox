@@ -1153,6 +1153,20 @@ impl AgentInstance {
             .retain(|grant| !(grant.kind == kind && grant.name == name));
     }
 
+    /// Row 3248 fail-safe: when a stored record touching this agent's permissions or revocations
+    /// could not be read at startup, revoke grants of that kind (or all grants plus elevated
+    /// overrides) in memory without writing back to disk.
+    pub fn restrict_permissions_for_set_aside_record(&mut self, kind: Option<ExtensionKind>) {
+        match kind {
+            Some(kind) => self.extension_grants.retain(|grant| grant.kind != kind),
+            None => {
+                self.extension_grants.clear();
+                self.permission_level_override = Some(AgentPermissionLevel::Required);
+                self.parent_limit_waived = false;
+            }
+        }
+    }
+
     pub fn grant_mcp(&mut self, name: impl Into<String>) {
         self.grant_extension(ExtensionGrant::new(ExtensionKind::Mcp, name));
     }
