@@ -5,6 +5,7 @@
 // windows no longer fit the bar they collapse into the prototype's
 // "Open windows" menu.
 import { SteadyTitle } from "../design-system/SteadyTitle.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
@@ -107,7 +108,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
   const openWindows = visibleWindows.map(frame => frame.id).join(" ")
   return (
     <header ref={bar} className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
-      <span className="system-dock-slot"><ActionControl action="dock.hide"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></ActionControl></span>
+      <span className="system-dock-slot"><ActionControl action="dock.hide"><ToolbarButton className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></ToolbarButton></ActionControl></span>
       <div ref={area} className={`system-window-area${collapsed ? " collapsed" : ""}${menuOpen ? " open" : ""}`}>
         <nav ref={strip} className="system-window-strip" aria-label="Open windows">
           {visibleWindows.map(frame => {
@@ -119,19 +120,19 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
             const audio = windowAudio?.(frame.id) ?? null
             return (
               <div key={frame.id} className={`system-window-reference${focused ? " active" : ""}${poppedOut ? " popped-out" : frame.minimized ? " minimized" : ""}${audio?.playing ? " playing-audio" : ""}`} data-has-reveal="true" data-window-audio={audio?.playing ? "playing" : undefined}>
-                <ActionControl action="window.focus"><button type="button" className="system-window-reveal" data-action="reveal-window" data-reveal-window={frame.id} data-tooltip={poppedOut ? `${title}, open in browser tab` : title} data-tooltip-overflow=".system-window-label" data-tooltip-icon-only data-tooltip-placement="bottom"
-                  aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}${audio?.playing ? ", playing audio" : ""}`} aria-current={focused ? "true" : undefined} onClick={() => reveal(frame)}>
+                <ActionControl action="window.focus"><ToolbarButton className="system-window-reveal" data-action="reveal-window" data-reveal-window={frame.id} data-tooltip={poppedOut ? `${title}, open in browser tab` : title} data-tooltip-overflow=".system-window-label" data-tooltip-icon-only data-tooltip-placement="bottom"
+                  label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}${audio?.playing ? ", playing audio" : ""}`} aria-current={focused ? "true" : undefined} onClick={() => reveal(frame)}>
                   <WindowIcon tab={tab} />
                   <SteadyTitle className="system-window-label" title={title} row={openWindows} />
                   {poppedOut ? <Icon name="popout" className="window-reference-popout" /> : null}
-                </button></ActionControl>
-                {audio?.playing ? <button type="button" className="system-window-audio" data-action="mute-system-window-audio" aria-label={`Mute audio in ${title}`} data-tooltip="Mute audio" data-tooltip-placement="bottom" onClick={() => audio.mute()}><Icon name="speaker" /></button> : null}
-                <ActionControl action="window.close"><button type="button" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} data-tooltip={`Close ${title}`} data-tooltip-placement="bottom" onClick={() => close(frame)}><Icon name="close" /></button></ActionControl>
+                </ToolbarButton></ActionControl>
+                {audio?.playing ? <ToolbarButton className="system-window-audio" data-action="mute-system-window-audio" label={`Mute audio in ${title}`} data-tooltip="Mute audio" data-tooltip-placement="bottom" onClick={() => audio.mute()}><Icon name="speaker" /></ToolbarButton> : null}
+                <ActionControl action="window.close"><ToolbarButton className="system-window-close" data-action="close-system-window" data-close-window={frame.id} label={`Close ${title} window`} data-tooltip={`Close ${title}`} data-tooltip-placement="bottom" onClick={() => close(frame)}><Icon name="close" /></ToolbarButton></ActionControl>
               </div>
             )
           })}
         </nav>
-        <ActionControl action="window.focus"><button type="button" ref={menuTrigger} className={`bar-button window-overflow-button${menuOpen ? " active" : ""}`} data-action="window-switcher" aria-label="Open windows" aria-haspopup="menu" aria-expanded={menuOpen} onPointerEnter={() => { void loadSystemBarWindowsMenu() }} onFocus={() => { void loadSystemBarWindowsMenu() }} onClick={() => setMenuOpen(open => !open)}><Icon name="cascade" /></button></ActionControl>
+        <ActionControl action="window.focus"><ToolbarButton ref={menuTrigger} className={`bar-button window-overflow-button${menuOpen ? " active" : ""}`} data-action="window-switcher" label="Open windows" aria-haspopup="menu" aria-expanded={menuOpen} onPointerEnter={() => { void loadSystemBarWindowsMenu() }} onFocus={() => { void loadSystemBarWindowsMenu() }} onClick={() => setMenuOpen(open => !open)}><Icon name="cascade" /></ToolbarButton></ActionControl>
         {menuOpen && desk && menuTrigger.current ? (
           <SystemBarWindowsMenu anchor={menuTrigger.current} desk={desk} visibleWindows={visibleWindows} activities={activities} isPoppedOut={isPoppedOut} onReveal={reveal} onCloseWindow={close} onClose={closeMenu} />
         ) : null}
@@ -139,15 +140,15 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
       <div className="system-bar-notice-slot" data-reload-notice-slot="system-bar">{talkNotice}</div>
       {status}
       <MachineChip navigator={navigator} kernels={outline} desk={desk} {...(updateBadge ? { updateBadge } : {})} />
-      <ActionControl action="desk.overview"><button type="button" className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} aria-label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</button></ActionControl>
+      <ActionControl action="desk.overview"><ToolbarButton className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</ToolbarButton></ActionControl>
       <span className="system-divider provider-divider" aria-hidden="true" />
       <div className="system-accounts">
         <ProviderUsage navigator={navigator} storage={storage} principal={principal} onOpenChange={setProviderMenuOpen} />
         <span className="system-divider" aria-hidden="true" />
-        <ActionControl action="bar.fixed"><button type="button" className={`bar-button topbar-pin${topBarAutoHide ? "" : " active pinned"}`} data-action="toggle-topbar" data-tooltip-shortcut="toggleTopBar" data-tooltip-placement="bottom" data-tooltip={topBarAction} aria-label={topBarAction} aria-pressed={!topBarAutoHide} onClick={onToggleTopBar}><Icon name="pin" /></button></ActionControl>
-        <ActionControl action="headers.show"><button type="button" className={`bar-button${headersHidden ? " active" : ""}`} data-action="toggle-headers" data-tooltip-shortcut="toggleHeaders" data-tooltip-placement="bottom" data-tooltip={headersAction} aria-label={headersAction} aria-pressed={headersHidden} onClick={onToggleHeaders}><Icon name={headersHidden ? "eye" : "eye-closed"} /></button></ActionControl>
-        <ActionControl action="shortcuts.open"><button type="button" className="bar-button" data-action="shortcut-help" data-tooltip-shortcut="shortcutHelp" data-tooltip-placement="bottom" data-tooltip="Shortcuts" aria-label="Shortcuts" onClick={onShortcuts}><Icon name="keyboard" /></button></ActionControl>
-        <ActionControl action="shell.fullscreen"><button type="button" className={`bar-button${fullscreen ? " active" : ""}`} data-action="toggle-fullscreen" data-tooltip-shortcut="toggleFullscreen" data-tooltip-placement="bottom" data-tooltip={fullscreenAction} aria-label={fullscreenAction} aria-pressed={fullscreen} onClick={onToggleFullscreen}><Icon name={fullscreen ? "fullscreen-exit" : "maximize"} /></button></ActionControl>
+        <ActionControl action="bar.fixed"><ToolbarButton className={`bar-button topbar-pin${topBarAutoHide ? "" : " active pinned"}`} data-action="toggle-topbar" data-tooltip-shortcut="toggleTopBar" data-tooltip-placement="bottom" data-tooltip={topBarAction} label={topBarAction} aria-pressed={!topBarAutoHide} onClick={onToggleTopBar}><Icon name="pin" /></ToolbarButton></ActionControl>
+        <ActionControl action="headers.show"><ToolbarButton className={`bar-button${headersHidden ? " active" : ""}`} data-action="toggle-headers" data-tooltip-shortcut="toggleHeaders" data-tooltip-placement="bottom" data-tooltip={headersAction} label={headersAction} aria-pressed={headersHidden} onClick={onToggleHeaders}><Icon name={headersHidden ? "eye" : "eye-closed"} /></ToolbarButton></ActionControl>
+        <ActionControl action="shortcuts.open"><ToolbarButton className="bar-button" data-action="shortcut-help" data-tooltip-shortcut="shortcutHelp" data-tooltip-placement="bottom" data-tooltip="Shortcuts" label="Shortcuts" onClick={onShortcuts}><Icon name="keyboard" /></ToolbarButton></ActionControl>
+        <ActionControl action="shell.fullscreen"><ToolbarButton className={`bar-button${fullscreen ? " active" : ""}`} data-action="toggle-fullscreen" data-tooltip-shortcut="toggleFullscreen" data-tooltip-placement="bottom" data-tooltip={fullscreenAction} label={fullscreenAction} aria-pressed={fullscreen} onClick={onToggleFullscreen}><Icon name={fullscreen ? "fullscreen-exit" : "maximize"} /></ToolbarButton></ActionControl>
         {clock}
         {topBarRight && topBarRight.length > 0 && topBarSlotContext ? (
           <>
