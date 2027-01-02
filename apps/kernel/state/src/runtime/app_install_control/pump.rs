@@ -649,19 +649,28 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
             lines.push(format!("Runs its own agents ({})", names.join(", ")));
         }
     }
-    if caps
-        .get("signIn")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        lines.push("Offers provider sign-in".to_owned());
+    if let Some(sign_ins) = caps.get("signIn").and_then(serde_json::Value::as_array) {
+        for entry in sign_ins {
+            if let Some(provider) = entry["provider"].as_str() {
+                let name = match provider {
+                    "microsoft" => "Microsoft",
+                    "google" => "Google",
+                    other => other,
+                };
+                lines.push(format!("Sign in with {name}"));
+            }
+        }
     }
-    if caps
-        .get("voice")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        lines.push("Use voice".to_owned());
+    if let Some(modes) = caps.get("voice").and_then(serde_json::Value::as_array) {
+        for mode in modes {
+            let access = match mode.as_str() {
+                Some("listen") => "Listen to your voice",
+                Some("speak") => "Speak aloud",
+                Some("duplex") => "Talk and listen at the same time",
+                _ => "Use voice",
+            };
+            lines.push(access.to_owned());
+        }
     }
     lines
 }
@@ -790,9 +799,9 @@ mod tests {
             notice.contains("Talk and listen at the same time"),
             "{notice}"
         );
-        assert!(notice.contains("Sign in with microsoft"), "{notice}");
+        assert!(notice.contains("Sign in with Microsoft"), "{notice}");
         assert!(!notice.contains("Speak aloud"));
-        assert!(!notice.contains("google"));
+        assert!(!notice.to_lowercase().contains("google"));
     }
 
     #[test]
