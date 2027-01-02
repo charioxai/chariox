@@ -528,10 +528,16 @@ impl KernelRuntimeState {
         }
         let (granted_agent, effective, requires_provider_restart) = match kind {
             "mcp" => {
+                let already_granted = agent.mcp_grants().iter().any(|granted| granted == name);
                 let granted_agent = self
                     .grant_agent_mcp(agent.id(), name.to_string(), agent.owner_user_id())
                     .await?;
-                self.remember_registration_mcp_continuation(session.id(), &granted_agent, name);
+                self.remember_registration_mcp_continuation(
+                    session.id(),
+                    &granted_agent,
+                    name,
+                    !already_granted,
+                );
                 (granted_agent, "after_provider_reload", true)
             }
             "script" => {
@@ -597,6 +603,7 @@ impl KernelRuntimeState {
         session_id: &str,
         granted_agent: &crate::agent::AgentInstance,
         mcp_name: &str,
+        brought_new_tools: bool,
     ) {
         let previous_prompt = self
             .owned
@@ -610,11 +617,12 @@ impl KernelRuntimeState {
                     .map(|prompt| prompt.prompt().to_string())
             })
             .unwrap_or_default();
-        self.remember_pending_mcp_continuation(
+        self.remember_pending_mcp_continuation_with_new_tools(
             session_id,
             granted_agent.id(),
             mcp_name,
             &previous_prompt,
+            brought_new_tools,
         );
     }
 }

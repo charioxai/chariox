@@ -627,6 +627,7 @@ mod restored_turn_settlement;
 mod catalog_continuation;
 mod catalog_continuation_nested_loader;
 mod catalog_continuation_restart;
+mod workflow_catalog_continuation;
 
 mod native_context_rejection;
 

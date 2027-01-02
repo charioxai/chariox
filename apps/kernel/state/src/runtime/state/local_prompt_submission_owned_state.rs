@@ -219,14 +219,21 @@ impl KernelRuntimeOwnedState {
             .map(|id| self.ensure_provider_run_in_session(&session_id, id))
             .transpose()?;
         // Never bind a fresh turn to an idle run whose settings went stale (e.g. a deferred
-        // --at-turn-end change applied just as the previous turn ended): let the caller retire it
-        // and launch a run on the agent's new profile instead.
+        // --at-turn-end change applied just as the previous turn ended), or bind a workflow
+        // catalog continuation to an idle ordinary run that lacks workflow tools: let the caller
+        // retire it and launch a run on the agent's new profile instead.
+        let is_workflow_catalog_continuation =
+            crate::scheduler::runtime::is_workflow_prompt_attachment(&attachment_id)
+                && prepared.prompt.id().starts_with("task-catalog:");
         if !queued_while_active
             && (!has_queued || backlog_parked || sudo_bypasses_backlog)
             && expected_provider_run_id.is_none()
             && !prepared.force_queue
             && selected_run.as_ref().is_some_and(|run| {
                 super::agent_settings_change::run_profile_is_stale_for_agent(run, &target_agent)
+                    || (is_workflow_catalog_continuation
+                        && !run.workflow_tools_enabled()
+                        && run.state() != crate::provider::ProviderRunState::Starting)
             })
             && !selected_run
                 .as_ref()

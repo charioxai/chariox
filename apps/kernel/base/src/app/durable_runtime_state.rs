@@ -845,6 +845,31 @@ impl DaemonApp {
                         .extend(ended_turn.prompt.workflow_run_id().map(str::to_string));
                 }
             }
+            // A workflow step whose loader turn ended with a bound or admitted tool-catalog
+            // continuation is not an orphaned run: restart recovery dispatches that continuation
+            // right after bootstrap.
+            for task in self
+                .durable_state
+                .agent_unfinished_tasks(session.id(), None)?
+            {
+                let owes_catalog_continuation = task.state
+                    == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                    && task.wait.is_none()
+                    && (task
+                        .pending_prompt_id
+                        .as_deref()
+                        .and_then(|pending| pending.strip_prefix("task-catalog:"))
+                        == Some(task.prompt_id.as_str())
+                        || (task.pending_prompt_id.is_none()
+                            && task.prompt_id.starts_with("task-catalog:")));
+                if owes_catalog_continuation {
+                    if let Some((run_id, _)) =
+                        self.durable_state.agent_task_workflow(&task.task_id)?
+                    {
+                        admitted_entry_run_ids.insert(run_id);
+                    }
+                }
+            }
             let reconciliation = session
                 .reconcile_after_kernel_restart_with_admitted_entries(&admitted_entry_run_ids);
             if !reconciliation.changed() {

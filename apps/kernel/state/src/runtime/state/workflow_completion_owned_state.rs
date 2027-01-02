@@ -757,6 +757,7 @@ impl KernelRuntimeOwnedState {
         ) {
             dispatches.extend(self.workflow_maybe_start_next_queued_prompt(session_id));
         }
+        self.clear_workflow_catalog_no_new_tool_rounds(&[workflow_node_run_id.to_string()]);
         Ok(dispatches)
     }
 

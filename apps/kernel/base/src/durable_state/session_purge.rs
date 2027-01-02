@@ -470,6 +470,8 @@ pub(crate) fn purge_session_rows_in(
         ("workflow_gate_state", "session_id"),
         ("workflow_gate_entries", "session_id"),
         ("agent_instructions", "session_id"),
+        ("armed_catalog_continuations", "session_id"),
+        ("workflow_catalog_no_new_tool_rounds", "session_id"),
     ] {
         removed += exec_if_table(
             tx,

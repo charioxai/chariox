@@ -2283,6 +2283,24 @@ impl KernelRuntimeState {
                 adapter_key,
                 &turns,
             )? {
+                // If this ended turn had armed a catalog reload continuation before the
+                // kernel went down, bind the durable task and retire the loader turn into
+                // its continuation instead of completing (and failing) a workflow step.
+                if let Ok(Some(task)) = self.owned.bind_owed_catalog_continuation(
+                    session_id,
+                    agent.id(),
+                    prompt.id(),
+                    &run,
+                ) {
+                    self.retire_catalog_loader_after_restart(
+                        session_id,
+                        agent.id(),
+                        &prompt,
+                        &task,
+                    )
+                    .await?;
+                    return Ok(UncertainLocalRecoveryOutcome::AlreadyFinished);
+                }
                 // Only its end was lost. Asked to continue, the agent would do the work again.
                 self.complete_local_prompt_of_run(
                     session_id,

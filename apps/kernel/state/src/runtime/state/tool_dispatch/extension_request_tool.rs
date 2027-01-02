@@ -205,6 +205,7 @@ impl KernelRuntimeState {
                         }),
                     });
                 }
+                let already_granted = agent.mcp_grants().iter().any(|name| name == &args.name);
                 let granted_agent = self
                     .grant_agent_mcp(agent.id(), args.name.clone(), agent.owner_user_id())
                     .await?;
@@ -220,11 +221,12 @@ impl KernelRuntimeState {
                             .map(|prompt| prompt.prompt().to_string())
                     })
                     .unwrap_or_default();
-                self.remember_pending_mcp_continuation(
+                self.remember_pending_mcp_continuation_with_new_tools(
                     session_id,
                     granted_agent.id(),
                     &args.name,
                     &previous_prompt,
+                    !already_granted,
                 );
                 (granted_agent, "after_provider_reload", true)
             }

@@ -280,7 +280,13 @@ impl KernelRuntimeState {
             return Ok(ProviderReloadOutcome::Unaffected);
         }
         let reason = cause.label();
-        let (launch_request, runtime_init_delay_ms, terminated_run_id) = {
+        let (
+            launch_request,
+            runtime_init_delay_ms,
+            terminated_run_id,
+            workflow_tools_enabled,
+            workflow_fresh_context_node_run_id,
+        ) = {
             let owned = &self.owned;
             if owned
                 .prompt_state_owner
@@ -404,18 +410,28 @@ impl KernelRuntimeState {
                     "Reloading provider conversation for agent `{agent_id}` after {reason} changed."
                 ),
             );
+            let workflow_tools_enabled = run.workflow_tools_enabled();
+            let workflow_fresh_context_node_run_id =
+                run.workflow_fresh_context_node_run_id().map(str::to_string);
             (
                 launch_request,
                 config.provider_runtime_init_delay_ms,
                 terminated_run_id,
+                workflow_tools_enabled,
+                workflow_fresh_context_node_run_id,
             )
         };
 
-        self.spawn_provider_relaunch(
+        self.owned
+            .pending_mcp_continuations
+            .clear_relaunch_failure(agent_id);
+        self.spawn_provider_relaunch_with_workflow_scope(
             launch_request,
             runtime_init_delay_ms,
             terminated_run_id,
             12_000,
+            workflow_tools_enabled,
+            workflow_fresh_context_node_run_id,
         );
         Ok(ProviderReloadOutcome::Reloaded)
     }

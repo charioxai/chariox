@@ -10,8 +10,46 @@ impl KernelRuntimeState {
         terminated_run_id: Option<String>,
         launch_delay_ms: u64,
     ) {
+        let (workflow_tools_enabled, workflow_fresh_context_node_run_id) = terminated_run_id
+            .as_deref()
+            .and_then(|run_id| self.owned.provider_store.get_run(run_id).ok())
+            .map(|run| {
+                (
+                    run.workflow_tools_enabled(),
+                    run.workflow_fresh_context_node_run_id().map(str::to_string),
+                )
+            })
+            .unwrap_or((false, None));
+        self.spawn_provider_relaunch_with_workflow_scope(
+            launch_request,
+            runtime_init_delay_ms,
+            terminated_run_id,
+            launch_delay_ms,
+            workflow_tools_enabled,
+            workflow_fresh_context_node_run_id,
+        );
+    }
+
+    pub fn spawn_provider_relaunch_with_workflow_scope(
+        &self,
+        launch_request: crate::provider::LaunchProviderRequest,
+        runtime_init_delay_ms: u64,
+        terminated_run_id: Option<String>,
+        launch_delay_ms: u64,
+        workflow_tools_enabled: bool,
+        workflow_fresh_context_node_run_id: Option<String>,
+    ) {
         let state = self.clone();
+        let agent_id_for_failure = launch_request.agent_id.clone();
         tokio::spawn(async move {
+            let record_failure = |error: &DaemonError| {
+                if let Some(agent_id) = agent_id_for_failure.as_deref() {
+                    state
+                        .owned
+                        .pending_mcp_continuations
+                        .record_relaunch_failure(agent_id, error.to_string());
+                }
+            };
             let terminated_run_id_for_policy = terminated_run_id.clone();
             if let Some(terminated_run_id) = terminated_run_id.as_deref() {
                 let _ = state.retire_provider_run_process(terminated_run_id).await;
@@ -49,12 +87,13 @@ impl KernelRuntimeState {
                     "provider policy relaunch authority invalidated",
                     serde_json::json!({"error":error.to_string()}),
                 );
+                record_failure(&error);
                 state
                     .drop_leased_prompt_without_relaunch(terminated_run_id.as_deref(), &error)
                     .await;
                 return;
             }
-            let started = match state.owned.start_provider_launch(launch_request) {
+            let mut started = match state.owned.start_provider_launch(launch_request) {
                 Ok(started) => started,
                 Err(error) => {
                     crate::logging::warn_with_fields(
@@ -62,12 +101,41 @@ impl KernelRuntimeState {
                         "provider policy relaunch failed",
                         serde_json::json!({ "error": error.to_string() }),
                     );
+                    record_failure(&error);
                     state
                         .drop_leased_prompt_without_relaunch(terminated_run_id.as_deref(), &error)
                         .await;
                     return;
                 }
             };
+            if workflow_tools_enabled {
+                match state
+                    .owned
+                    .provider_store
+                    .enable_workflow_tools(started.run.id())
+                {
+                    Ok(run) => started.run = run,
+                    Err(error) => {
+                        record_failure(&error);
+                        state.fail_provider_launch(&started, &error).await;
+                        return;
+                    }
+                }
+            }
+            if let Some(node_run_id) = workflow_fresh_context_node_run_id.as_deref() {
+                match state
+                    .owned
+                    .provider_store
+                    .mark_workflow_fresh_context(started.run.id(), node_run_id)
+                {
+                    Ok(run) => started.run = run,
+                    Err(error) => {
+                        record_failure(&error);
+                        state.fail_provider_launch(&started, &error).await;
+                        return;
+                    }
+                }
+            }
             if runtime_init_delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(runtime_init_delay_ms)).await;
             }
@@ -98,6 +166,7 @@ impl KernelRuntimeState {
                 return;
             }
             if let Err(error) = spawn_result {
+                record_failure(&error);
                 state.fail_provider_launch_in_lane(&started, &error).await;
                 return;
             }
@@ -107,6 +176,7 @@ impl KernelRuntimeState {
                 .update(started.run.clone());
             drop(permit);
             if let Err(error) = state.authorize_current_external_command() {
+                record_failure(&error);
                 state.fail_provider_launch(&started, &error).await;
                 return;
             }
@@ -124,12 +194,14 @@ impl KernelRuntimeState {
             match binding {
                 Ok(Ok(binding)) => {
                     if let Err(error) = state.authorize_current_external_command() {
+                        record_failure(&error);
                         state.fail_provider_launch(&started, &error).await;
                         return;
                     }
                     state.finish_provider_launch(&started, binding).await;
                 }
                 Ok(Err(error)) | Err(error) => {
+                    record_failure(&error);
                     let _permit = state.provider_runtime_lanes.acquire(started.run.id()).await;
                     if state
                         .owned

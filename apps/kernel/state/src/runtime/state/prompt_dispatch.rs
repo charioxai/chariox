@@ -995,11 +995,19 @@ impl KernelRuntimeState {
                         )
                         .is_some();
                 }
-                let has_run = owned
+                let existing_run = owned
                     .provider_store
-                    .get_run_for_agent(&session_id, &target_agent_id)
-                    .is_some();
-                if has_active || has_run {
+                    .get_run_for_agent(&session_id, &target_agent_id);
+                let has_run = existing_run.is_some();
+                let needs_workflow_run = !has_active
+                    && !prepared.force_queue
+                    && crate::scheduler::runtime::is_workflow_prompt_attachment(&attachment_id)
+                    && prepared.prompt.id().starts_with("task-catalog:")
+                    && existing_run.as_ref().is_some_and(|run| {
+                        !run.workflow_tools_enabled()
+                            && run.state() != crate::provider::ProviderRunState::Starting
+                    });
+                if (has_active || has_run) && !needs_workflow_run {
                     authorize()?;
                     if let Some(mut submission) = owned
                         .submit_local_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
@@ -1968,9 +1976,18 @@ impl KernelRuntimeState {
         let completed = &completion.completion.completed;
         self.observe_git_after_completed_prompt(Some(session_id), provider_run_id, completed)
             .await;
-        self.settle_task_of_completed_prompt(session_id, agent_id, provider_run_id, completed)
+        let bound_catalog_continuation = self
+            .settle_task_of_completed_prompt(session_id, agent_id, provider_run_id, completed)
             .await;
-        if completed.workflow_run_id().is_some() {
+        if bound_catalog_continuation {
+            owned.clear_pending_mcp_continuation(session_id, agent_id, completed.id());
+            Box::pin(self.continue_catalog_task_of_retired_loader(
+                session_id,
+                agent_id,
+                completed.id(),
+            ))
+            .await;
+        } else if completed.workflow_run_id().is_some() {
             let dispatches =
                 owned.workflow_complete_prompt(session_id, completed, provider_run_id)?;
             self.spawn_workflow_prompt_dispatches(dispatches);
@@ -1998,15 +2015,21 @@ impl KernelRuntimeState {
         agent_id: &str,
         provider_run_id: Option<&str>,
         completed: &crate::session::PromptQueueItem,
-    ) {
+    ) -> bool {
         let Some(run) = provider_run_id else {
-            return;
+            return false;
         };
+        let expected_continuation = format!("task-catalog:{}", completed.id());
+        let mut bound_catalog_continuation = false;
         let settled = match self
             .owned
             .settle_agent_task(session_id, agent_id, completed, run, false)
         {
             Ok(settlement) => {
+                bound_catalog_continuation = settlement.as_ref().is_some_and(|(task, _)| {
+                    task.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                        && task.pending_prompt_id.as_deref() == Some(expected_continuation.as_str())
+                });
                 self.finish_agent_task_settlement(settlement, completed)
                     .await
             }
@@ -2019,6 +2042,7 @@ impl KernelRuntimeState {
                 serde_json::json!({"error": crate::secret_redaction::redact_secrets(&error.to_string())}),
             );
         }
+        bound_catalog_continuation
     }
 
     pub async fn complete_agent_prompt_with_external_authority(

@@ -476,6 +476,11 @@ impl KernelRuntimeState {
         drained_agent_ids.sort();
         drained_agent_ids.dedup();
         if !drained_agent_ids.is_empty() {
+            owned.withdraw_workflow_catalog_continuations(
+                session_id,
+                &workflow_run_id,
+                &drained_agent_ids,
+            )?;
             let current_session = owned.session_store.get_session(session_id)?;
             for agent_id in drained_agent_ids {
                 if owned

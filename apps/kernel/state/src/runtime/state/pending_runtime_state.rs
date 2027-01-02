@@ -89,6 +89,7 @@ impl Drop for InFlightMcpContinuationGuard {
 pub struct PendingMcpContinuationStore {
     pub inner: Arc<StdMutex<BTreeMap<String, PendingMcpContinuation>>>,
     pub in_flight: Arc<StdMutex<BTreeMap<String, InFlightMcpContinuation>>>,
+    pub relaunch_failures: Arc<StdMutex<BTreeMap<String, String>>>,
     pub generation: Arc<AtomicU64>,
     pub pollers: PendingPollers,
 }
@@ -105,6 +106,27 @@ impl PendingMcpContinuationStore {
         self.inner
             .lock()
             .expect("pending MCP continuation mutex poisoned")
+    }
+
+    pub fn clear_relaunch_failure(&self, agent_id: &str) {
+        self.relaunch_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
+    }
+
+    pub fn record_relaunch_failure(&self, agent_id: &str, message: String) {
+        self.relaunch_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.to_string(), message);
+    }
+
+    pub fn take_relaunch_failure(&self, agent_id: &str) -> Option<String> {
+        self.relaunch_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id)
     }
 
     pub fn note_changed(&self) {
@@ -129,6 +151,7 @@ impl PendingMcpContinuationStore {
             return None;
         }
         let continuation = pending.remove(agent_id)?;
+        self.clear_relaunch_failure(agent_id);
         self.in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
