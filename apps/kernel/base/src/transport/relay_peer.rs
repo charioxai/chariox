@@ -1492,6 +1492,7 @@ pub enum RelayPeerRequest {
         provider_run_id: String,
         attachment_id: String,
         data_base64: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         for_a_guest: bool,
     },
     ResizeLeasedProviderTerminal {
@@ -3770,28 +3771,64 @@ mod run_agent_command_shapes {
 
     #[test]
     fn send_leased_native_provider_input_pins_for_a_guest_bool() {
-        for flag in [true, false] {
-            let request = serde_json::json!({
-                "kind": "send_leased_native_provider_input",
-                "leased_agent_id": "leased-1",
-                "provider_run_id": "run-1",
-                "attachment_id": "att-1",
-                "data_base64": "b2sK",
-                "for_a_guest": flag,
-            });
-            let typed: RelayPeerRequest = serde_json::from_value(request.clone()).unwrap();
-            assert_eq!(serde_json::to_value(typed).unwrap(), request);
-        }
-        assert!(
-            serde_json::from_value::<RelayPeerRequest>(serde_json::json!({
-                "kind": "send_leased_native_provider_input",
-                "leased_agent_id": "leased-1",
-                "provider_run_id": "run-1",
-                "attachment_id": "att-1",
-                "data_base64": "b2sK",
-            }))
-            .is_err(),
-            "missing for_a_guest must be rejected"
+        use sha2::{Digest, Sha256};
+
+        let main_shape = serde_json::json!({
+            "kind": "send_leased_native_provider_input",
+            "leased_agent_id": "leased-1",
+            "provider_run_id": "run-1",
+            "attachment_id": "att-1",
+            "data_base64": "b2sK",
+        });
+        let decoded_main: RelayPeerRequest = serde_json::from_value(main_shape.clone()).unwrap();
+        assert_eq!(
+            decoded_main,
+            RelayPeerRequest::SendLeasedNativeProviderInput {
+                leased_agent_id: "leased-1".into(),
+                provider_run_id: "run-1".into(),
+                attachment_id: "att-1".into(),
+                data_base64: "b2sK".into(),
+                for_a_guest: false,
+            }
+        );
+        let owner_val = serde_json::to_value(&decoded_main).unwrap();
+        assert_eq!(
+            owner_val, main_shape,
+            "for_a_guest: false must omit the field and equal main's wire shape"
+        );
+
+        let guest_shape = serde_json::json!({
+            "kind": "send_leased_native_provider_input",
+            "leased_agent_id": "leased-1",
+            "provider_run_id": "run-1",
+            "attachment_id": "att-1",
+            "data_base64": "b2sK",
+            "for_a_guest": true,
+        });
+        let decoded_guest: RelayPeerRequest = serde_json::from_value(guest_shape.clone()).unwrap();
+        assert_eq!(
+            decoded_guest,
+            RelayPeerRequest::SendLeasedNativeProviderInput {
+                leased_agent_id: "leased-1".into(),
+                provider_run_id: "run-1".into(),
+                attachment_id: "att-1".into(),
+                data_base64: "b2sK".into(),
+                for_a_guest: true,
+            }
+        );
+        let guest_val = serde_json::to_value(&decoded_guest).unwrap();
+        assert_eq!(guest_val, guest_shape);
+
+        let wire = serde_json::json!({
+            "relay_peer_protocol_version": RELAY_PEER_PROTOCOL_VERSION,
+            "owner": owner_val,
+            "guest": guest_val,
+        });
+        let serialized = serde_json::to_string(&wire).unwrap();
+        let hash = Sha256::digest(serialized.as_bytes());
+        assert_eq!(
+            format!("{hash:x}"),
+            "927f3582d4964de7865ac603e5c5917c8e020b3b52d215bdc31888182c4e1da2",
         );
     }
 }
