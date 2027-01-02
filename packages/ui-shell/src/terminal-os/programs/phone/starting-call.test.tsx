@@ -10,6 +10,7 @@ import { act, cleanup, render } from "@testing-library/react"
 import { DataProvider } from "../../data/data-context.js"
 import { inboxEntries, type InboxEntry } from "../../data/use-person-inbox.js"
 import { startingCallMs, useStartingCalls, type StartingCalls } from "../../data/use-starting-calls.js"
+import { fakeElementTiming } from "../../fake-element-timing.js"
 import { FakeKernel, id, mount, reloadedData } from "../../shell-test-support.js"
 
 test.afterEach(cleanup)
@@ -46,11 +47,13 @@ const lockState = (locked: boolean) => ({
 
 async function startingPage(t: TestContext, ringingCalls: unknown, callScreenDrawn?: (card: string, agoMs: number) => void, startsLocked = false, data?: DataStore) {
   const kernel = new FakeKernel(phone)
+  let paint = () => {}
   const entries: KernelEntry[] = [{ kernelId: phone, displayName: "Phone", machineId: "phone", machineName: "phone", issuer: "kernel", presence: "online" }]
-  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: phone, ringingCalls, ...(startsLocked ? { screenLock: lockState(true) } : {}), ...(callScreenDrawn ? { callScreenDrawn } : {}), ...(data ? { data } : {}) })
+  const shell = await mount(t, { kernels: [kernel], entries, compact: true, localKernelId: phone, ringingCalls, ...(startsLocked ? { screenLock: lockState(true) } : {}), ...(callScreenDrawn ? { callScreenDrawn, beforeStart: ({ doc }) => { paint = fakeElementTiming(t, doc.defaultView!).paint } } : {}), ...(data ? { data } : {}) })
   await settle()
   return {
     kernel, shell,
+    paint: () => act(async () => { paint() }),
     screen: () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c1']"),
     button: (choice: string) => shell.doc.querySelector<HTMLButtonElement>(`[data-incoming-call-fullscreen] [data-choice-id='${choice}']`)!,
     tap: (choice: string) => shell.click(`[data-incoming-call-fullscreen='call-ring-c1'] [data-choice-id='${choice}']`),
@@ -67,9 +70,11 @@ test("a call the first answer names is on screen before the connection, and the 
   const early = await appears(page.screen, "no call screen while the page still connects")
   assert.equal(page.kernel.status().state, "connecting")
   assert.deepEqual([page.button("answer").disabled, page.button("decline").disabled], [false, false])
+  await page.paint()
 
   page.kernel.kernelAccessInteractions = [interaction()]
   await page.connect()
+  await page.paint()
   assert.ok(page.screen() === early, "the same screen, not a new one")
   assert.deepEqual(drawn, ["call-ring-c1"], "told the kernel once")
   assert.deepEqual(page.answers(), [])

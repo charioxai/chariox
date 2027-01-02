@@ -614,7 +614,7 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label),
   font-size: var(--ui-text-small) !important;
   line-height: 1.33;
 }
-.terminal-os .incoming-call-screen-caller { margin: 0; min-width: 0; line-height: 1.2; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.terminal-os .incoming-call-screen-caller { margin: 0; min-width: 0; line-height: 1.2; font-weight: 700; letter-spacing: -0.01em; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 :is(.shell, dialog.call-layer) .incoming-call-screen-caller { font-size: clamp(var(--display-sm), calc(var(--ui-text) * var(--caller-scale)), var(--display-lg)) !important; }
 .shell :is(.agent-pane, .carry-panel, .center-talk) :where(:not(.agent-terminal, .agent-terminal *)) { font-size: var(--ap-small) !important; }
 .shell :is(.agent-pane, .carry-panel, .center-talk) :is(small, time, .agent-config) { font-size: var(--ap-meta) !important; }
