@@ -169,6 +169,9 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 .terminal-os .workflow-run-card small, .terminal-os .workflow-live-card small, .terminal-os .workflow-trigger-row small, .terminal-os .workflow-run-card time {
   color: var(--muted);
 }
+.terminal-os .workflow-run-card time, .terminal-os .workflow-trigger-row small {
+  font-variant-numeric: tabular-nums;
+}
 .terminal-os .workflow-run-card p, .terminal-os .workflow-live-card p {
   margin: var(--density-gap) 0;
   color: var(--muted);
