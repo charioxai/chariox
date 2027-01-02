@@ -704,6 +704,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-color: transparent;
   border-radius: var(--density-radius);
   color: var(--muted);
+  font-weight: 500;
   cursor: var(--cursor-pointer);
 }
 .terminal-os .workflow-command-bar nav button:hover {
@@ -714,7 +715,6 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-color: var(--line);
   background: var(--surface-selected);
   color: var(--ink);
-  font-weight: 600;
 }
 .terminal-os .workflow-run-controls > button {
   display: inline-flex;
@@ -1245,6 +1245,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-color: transparent;
   border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2);
   color: var(--muted);
+  font-weight: 500;
   cursor: var(--cursor-pointer);
 }
 .terminal-os .workflow-settings-tabs button:hover {
@@ -1254,7 +1255,6 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   border-color: var(--line);
   background: var(--panel);
   color: var(--ink);
-  font-weight: 500;
 }
 .terminal-os .workflow-settings-tabs button span {
   overflow: hidden;
