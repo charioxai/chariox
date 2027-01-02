@@ -3,6 +3,7 @@
 // The `$` picker's list (on a phone, its "Choose a skill" button and sheet): drawn once the person types `$`, so its code loads then (or with
 // the idle prefetch) and not with the Prompt bar's first paint (skill-picker.tsx).
 import { NavRowButton } from "../design-system/NavRowButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useState } from "react"
 
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
@@ -27,8 +28,8 @@ function PhoneSkillChoice({ picker }: { picker: SkillPicker }) {
   const [browsing, setBrowsing] = useState(false)
   const close = () => setBrowsing(false)
   return <>
-    <button className="skill-picker" data-action="choose-skill" type="button" aria-haspopup="dialog" aria-expanded={browsing}
-      onClick={event => { event.currentTarget.focus(); setBrowsing(true) }}>Choose a skill</button>
+    <OpenArea className="skill-picker" data-action="choose-skill" aria-haspopup="dialog" aria-expanded={browsing}
+      onClick={event => { event.currentTarget.focus(); setBrowsing(true) }}>Choose a skill</OpenArea>
     {browsing && <LoadedPhoneSkillPicker picker={picker} close={close} />}
   </>
 }

@@ -5,6 +5,7 @@
 // a glass-consistent Dictate mic pill with Listening/Stop/Transcribing, plain errors, and no keyboard popup.
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   insertDictatedWords,
@@ -578,12 +579,11 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
         />
       ) : null}
       {showPill ? (
-        <button
-          type="button"
+        <ToolbarButton
           className="phone-field-dictation-pill"
           data-action="field-dictation-mic"
           data-dictation-phase={dictation.phase}
-          aria-label={showStartingPill ? "Cancel starting microphone" : "Dictate into field"}
+          label={showStartingPill ? "Cancel starting microphone" : "Dictate into field"}
           aria-busy={showStartingPill || undefined}
           onMouseDown={event => event.preventDefault()}
           onPointerDown={event => event.preventDefault()}
@@ -591,7 +591,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
         >
           <Icon name="mic" />
           <span>{showStartingPill ? "Starting microphone…" : "Dictate"}</span>
-        </button>
+        </ToolbarButton>
       ) : null}
     </div>,
     shell,

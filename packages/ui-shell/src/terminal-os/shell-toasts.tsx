@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell-level toast and delete-Undo subscriptions isolated from the root shell component.
 import { memo, useLayoutEffect, useRef } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { agentsOfRoom, createStore, type Navigator } from "@chariox/terminal-domain"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import type { ShellNotice } from "./shell-notice.js"
@@ -104,6 +105,6 @@ function RoomDeleted({ roomId, title, undo }: { readonly roomId: string; readonl
   useMessagePlace(ref, true)
   return <div ref={ref} className="toast" role="status" data-undo-room-delete={roomId}>
     <span>{`${title} deleted`}</span>
-    <ActionControl action="room.undo_delete"><button type="button" className="window-tab-action" data-action="undo-room-delete" onClick={undo}>Undo</button></ActionControl>
+    <ActionControl action="room.undo_delete"><OpenArea className="window-tab-action" data-action="undo-room-delete" onClick={undo}>Undo</OpenArea></ActionControl>
   </div>
 }

@@ -23,7 +23,7 @@ const OperationStatusLine = memo(function OperationStatusLine({ status, actions,
   const custom = status.customChoice
   return <div className="pane-operation-status" role={status.level === "critical" ? "alert" : "status"} data-operation-status={status.id}>
     <span>{status.message}</span>{" "}
-    {status.choices.map(choice => <ActionControl key={choice.id} action="interaction.answer"><button type="button" className={choice.style === "danger" ? "button-danger button-compact" : choice.style === "primary" ? "button-inverted button-compact" : "button-secondary button-compact"} disabled={disabled || sending} onClick={() => void answer(choice.id)}>{choice.label}</button></ActionControl>)}
+    {status.choices.map(choice => <ActionControl key={choice.id} action="interaction.answer"><ActionButton kind={choice.style === "danger" ? "danger" : choice.style === "primary" ? "inverted" : "secondary"} compact disabled={disabled || sending} onClick={() => void answer(choice.id)}>{choice.label}</ActionButton></ActionControl>)}
     {custom && !custom.secret ? <form onSubmit={event => { event.preventDefault(); void answer(custom.id, reply) }}>
       <TextField compact aria-label={custom.label} placeholder={custom.placeholder} value={reply} onChange={event => setReply(event.target.value)} disabled={disabled || sending} minLength={custom.minLength} maxLength={custom.maxLength ?? undefined} />
       <ActionControl action="interaction.answer"><ActionButton kind="inverted" compact type="submit" disabled={disabled || sending}>Send</ActionButton></ActionControl>

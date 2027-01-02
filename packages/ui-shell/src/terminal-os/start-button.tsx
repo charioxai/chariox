@@ -33,9 +33,9 @@ export const StartButton = memo(function StartButton({ totals, open, onClick, va
   if (variant === "overview") {
     return (
       <ActionControl action="panel.open">
-        <button type="button" className="phone-switcher-start" data-dock-start aria-label={label} onClick={onClick}>
+        <OpenArea className="phone-switcher-start" data-dock-start aria-label={label} onClick={onClick}>
           <AgentTotalsMarks totals={totals} className="room-agent-summary-items phone-switcher-totals" />
-        </button>
+        </OpenArea>
       </ActionControl>
     )
   }

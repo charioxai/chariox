@@ -6,6 +6,7 @@
 // and answered there, so the owner can answer a card a sub-agent raised at any depth from its link.
 // Nothing here draws an error: a link that cannot be used, for whatever reason, is the one calm card.
 import { memo, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { ActionButton } from "../design-system/ActionButton.js"
 import { createRoot } from "react-dom/client"
 import { flushSync } from "react-dom"
 
@@ -144,8 +145,8 @@ const SecretPage = memo(function SecretPage({ navigator, kernelId, interactionId
         <div className="work-editor-field"><label htmlFor={secretId}>Secret</label><SecretKeyInput id={secretId} inputRef={input} autoComplete="off" disabled={sending === "sending"} dataAttributes={{ "data-autofocus": "", "data-secret-input": "" }} onChange={event => setOverLimit(exceedsVaultSecretLimit(event.currentTarget.value))} /></div>
         <p role="status" className="passkey-popup-meta">{sending === "sending" ? "Waiting for the machine…" : ""}</p>
         <div className="dialog-actions">
-          <button type="button" className="button-secondary" disabled={sending === "sending" || !confirmed} data-secret-cancel onClick={() => { void answer(prompt.refuseChoiceId) }}>Cancel</button>
-          <button type="submit" className="button-inverted" disabled={sending === "sending" || overLimit || !confirmed} data-secret-send>Send</button>
+          <ActionButton kind="secondary" disabled={sending === "sending" || !confirmed} data-secret-cancel onClick={() => { void answer(prompt.refuseChoiceId) }}>Cancel</ActionButton>
+          <ActionButton kind="inverted" type="submit" disabled={sending === "sending" || overLimit || !confirmed} data-secret-send>Send</ActionButton>
         </div>
       </form>
     </Card>

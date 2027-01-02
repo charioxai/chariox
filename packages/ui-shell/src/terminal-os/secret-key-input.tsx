@@ -4,6 +4,8 @@
 // one-tap Paste from clipboard, Show/Hide toggle (masked by default), and one-tap Clear
 // without resizing its container.
 import { memo, useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type Ref, type RefObject } from "react"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { Icon } from "./icon.js"
 import { setFieldValueSync } from "./phone-keyboard/field-bridge.js"
 import "./press-styles.js"
@@ -146,11 +148,10 @@ export const SecretKeyInput = memo(function SecretKeyInput({
         onKeyDown={onKeyDown}
         {...dataAttributes}
       />
-      <button
-        type="button"
+      <ToolbarButton
         className="window-action secret-key-icon-btn"
         data-action="toggle-secret-visibility"
-        aria-label={visible ? "Hide value" : "Show value"}
+        label={visible ? "Hide value" : "Show value"}
         aria-pressed={visible}
         data-tooltip={visible ? "Hide" : "Show"}
         disabled={disabled}
@@ -158,22 +159,21 @@ export const SecretKeyInput = memo(function SecretKeyInput({
         onClick={() => setVisible(current => !current)}
       >
         <Icon name={visible ? "eye-closed" : "eye"} />
-      </button>
-      <button
-        type="button"
+      </ToolbarButton>
+      <ToolbarButton
         className="window-action secret-key-icon-btn"
         data-action="clear-secret"
-        aria-label="Clear value"
+        label="Clear value"
         data-tooltip="Clear"
         disabled={disabled || !hasValue}
         onPointerDown={event => event.preventDefault()}
         onClick={handleClear}
       >
         <Icon name="close" />
-      </button>
-      <button
-        type="button"
-        className="button-secondary secret-key-paste"
+      </ToolbarButton>
+      <ActionButton
+        kind="secondary"
+        className="secret-key-paste"
         data-action="paste-secret"
         data-paste-state={pasteState !== "idle" ? pasteState : undefined}
         aria-label="Paste from clipboard"
@@ -183,7 +183,7 @@ export const SecretKeyInput = memo(function SecretKeyInput({
       >
         <Icon name={pasteState === "pasted" ? "check" : "paste"} />
         <span>{pasteLabel}</span>
-      </button>
+      </ActionButton>
     </span>
   )
 })

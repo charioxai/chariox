@@ -235,7 +235,7 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
   }
   return <Overlay label="All windows" className="phone-switcher" layer="phone-switcher-layer" deferFocus="after-transition" prewarm={prewarm} onClose={dismiss}>
     <div className="phone-switcher-surface" ref={surface} onClick={onSurfaceClick}>
-      <ActionControl action="app.open"><button type="button" className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</button></ActionControl>
+      <ActionControl action="app.open"><OpenArea className="phone-switch-desk" onClick={onDesk}><Icon name="desktop" />{name}</OpenArea></ActionControl>
       <div className="phone-cards" ref={track} onScroll={onTrackScroll}
         onPointerDown={e => {
           if (e.pointerType === "touch" || !e.isPrimary || e.button !== 0) return

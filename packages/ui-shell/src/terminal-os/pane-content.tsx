@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Checkbox } from "../design-system/Checkbox.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ShellLink, KioskLinkContext } from "./shell-link.js"
 import { createContext, createElement, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react"
@@ -471,7 +472,7 @@ export const PaneCode = memo(function PaneCode({ text, language = "", filename =
       else envelope.detail = { copied: true, index: at }
     }
   })
-  const more = hidden ? <ActionControl action="pane.disclosure"><button type="button" className={`ap-code-more${output ? " top" : ""}`} onClick={event => { disclose(event.currentTarget.closest<HTMLElement>("figure") ?? event.currentTarget); setExpanded(true) }}>Show {hidden} {output ? "earlier" : "more"} lines</button></ActionControl> : null
+  const more = hidden ? <ActionControl action="pane.disclosure"><OpenArea className={`ap-code-more${output ? " top" : ""}`} onClick={event => { disclose(event.currentTarget.closest<HTMLElement>("figure") ?? event.currentTarget); setExpanded(true) }}>Show {hidden} {output ? "earlier" : "more"} lines</OpenArea></ActionControl> : null
   return <figure ref={figure} className={`ap-code${numbered ? " numbered" : ""}${diff ? " diff" : ""}${output ? " term" : ""}${bare ? output ? " bare" : " command" : ""}${hidden ? output ? " clipped-top" : " clipped" : ""}`}>
     {bare ? null : <figcaption className="ap-code-head"><span>{output ? "output" : language || "text"}</span>{filename ? <span className="ap-code-name" data-tooltip={filename} data-tooltip-overflow="">{filename}</span> : null}<span className="ap-code-actions"><ActionControl action="pane.copy"><ToolbarButton className="work-icon-action" label={copy} title={copy} onClick={() => { copyCode() }}><Icon name="copy" /></ToolbarButton></ActionControl></span></figcaption>}
     {output ? more : null}

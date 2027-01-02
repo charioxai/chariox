@@ -3,6 +3,8 @@
 // Shared inline dictation error banner (including one-tap Unmute when muted), lazy-loaded out of the initial bundle.
 // Active listening uses the neutral bottom-row DictationWaveform instead of a top status banner. No font-size declarations (TS1).
 import { memo, useLayoutEffect, useRef } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
 export const dictationBannerStyles = `
@@ -55,9 +57,9 @@ export const DictationBanner = memo(function DictationBanner({
     <div ref={el => { if (el) ownerDocRef.current = el.ownerDocument }} className="dictation-error" role="alert" data-dictation-problem>
       <span className="dictation-error-text">{problem}</span>
       {actionLabel && onAction ? (
-        <button type="button" className="dictation-action" data-action={actionName} disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</button>
+        <OpenArea className="dictation-action" data-action={actionName} disabled={actionBusy} aria-busy={actionBusy || undefined} onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onAction}>{actionBusy ? "Unmuting…" : actionLabel}</OpenArea>
       ) : null}
-      <button type="button" className="dictation-dismiss" data-action="dismiss-dictation-error" aria-label="Dismiss dictation error" onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onDismiss}>×</button>
+      <ToolbarButton className="dictation-dismiss" data-action="dismiss-dictation-error" label="Dismiss dictation error" onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onDismiss}>×</ToolbarButton>
     </div>
   )
 })

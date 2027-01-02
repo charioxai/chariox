@@ -3,6 +3,7 @@
 import "./press-styles.js"
 import { memo, useRef } from "react"
 import { createPortal } from "react-dom"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 
 import { activeTabForFrame, type Desk, type WindowFrame } from "@chariox/terminal-os-model"
 
@@ -38,11 +39,11 @@ export const SystemBarWindowsMenu = memo(function SystemBarWindowsMenu({ anchor,
           const activity = activities[frame.id] ?? null
           return (
             <div key={frame.id} className={`provider-account window-menu-reference${focused ? " active" : ""}`}>
-              <ActionControl action="window.focus"><button type="button" role="menuitem" className="window-menu-reveal" data-reveal-window={frame.id} aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}`} onClick={() => onReveal(frame)}>
+              <ActionControl action="window.focus"><ToolbarButton role="menuitem" className="window-menu-reveal" data-reveal-window={frame.id} label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}`} onClick={() => onReveal(frame)}>
                 <span className="provider-account-copy window-menu-copy"><WindowIcon tab={tab} /><span className="provider-account-name">{title}</span></span>
                 <span className="provider-account-usage">{poppedOut ? "Browser tab" : focused ? "Focused" : frame.minimized ? "Minimized" : "Open"}</span>
-              </button></ActionControl>
-              <ActionControl action="window.close"><button type="button" role="menuitem" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} aria-label={`Close ${title} window`} onClick={() => onCloseWindow(frame)}><Icon name="close" /></button></ActionControl>
+              </ToolbarButton></ActionControl>
+              <ActionControl action="window.close"><ToolbarButton role="menuitem" className="system-window-close" data-action="close-system-window" data-close-window={frame.id} label={`Close ${title} window`} onClick={() => onCloseWindow(frame)}><Icon name="close" /></ToolbarButton></ActionControl>
             </div>
           )
         })}

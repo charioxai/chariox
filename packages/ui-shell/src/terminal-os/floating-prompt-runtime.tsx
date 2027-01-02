@@ -4,6 +4,7 @@
 // outside-click dismissal, Spotlight origin placement, dynamic width measurement, hidden-stop sync, and corner controls.
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type RefObject } from "react"
 import { flushSync } from "react-dom"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import {
@@ -419,13 +420,13 @@ export const DesktopFloatingPromptRuntime = memo(function DesktopFloatingPromptR
   return (
     <div className="prompt-hidden-corner">
       {showHiddenStop ? (
-        <button type="button" className="send-button prompt-hidden-stop" data-action="stop-turn" data-tooltip={stopLabel} aria-label={stopLabel} aria-busy={stopBusy || undefined} disabled={stopDisabled} onClick={onStopTurn}>
+        <ToolbarButton className="send-button prompt-hidden-stop" data-action="stop-turn" data-tooltip={stopLabel} label={stopLabel} aria-busy={stopBusy || undefined} disabled={stopDisabled} onClick={onStopTurn}>
           <Icon name="stop" />
-        </button>
+        </ToolbarButton>
       ) : null}
-      <ActionControl action="prompt.hide"><button type="button" className="prompt-restore-toggle" data-action="show-prompt-bar" data-tooltip="Show prompt area" aria-label="Show prompt area" onClick={() => { close(); onRestorePrompt() }}>
+      <ActionControl action="prompt.hide"><ToolbarButton className="prompt-restore-toggle" data-action="show-prompt-bar" data-tooltip="Show prompt area" label="Show prompt area" onClick={() => { close(); onRestorePrompt() }}>
         <Icon name="chevrons-up" />
-      </button></ActionControl>
+      </ToolbarButton></ActionControl>
     </div>
   )
 })
