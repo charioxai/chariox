@@ -1668,3 +1668,463 @@ fn row3046_cancel_owner_wait_and_wake_return_typed_codes_without_sentence_matchi
         "expected typed wait_has_other_open_work, got: {other_err:?}"
     );
 }
+
+fn sweep_owner_wait(f: &Fixture, now: u64) {
+    f.apply(Operation::Sweep {
+        now,
+        vault_wait_recipients: Vec::new(),
+        busy_recipients: Vec::new(),
+        held_work: Vec::new(),
+    });
+}
+
+fn record_timer_cancel_notice(f: &Fixture, wake: &AgentWake) {
+    f.apply(Operation::Occur(occurrence(
+        &wake.room_id,
+        &wake.agent_id,
+        &wake.id,
+        "owner-cancelled",
+        "work_cancelled",
+        serde_json::json!({
+            "wait_work_id": wake.task_id,
+            "wait": wake.label,
+            "message": format!("The person cancelled your wait on `{}`", wake.label),
+        }),
+    )));
+}
+
+#[test]
+fn row_3029_partial_stop_one_of_two_and_three_survives_sweep_without_recheck() {
+    // A) Stop 1 of 2 timers: periodic sweeps must never emit `wait_recheck`; stopping the 2nd
+    //    closes the wait quietly.
+    {
+        let f = Fixture::new();
+        let t1 = f.create("t1", "timer", Some(600_000), None);
+        let t2 = f.create("t2", "timer", Some(600_000), None);
+        f.wait_on(&["t1", "t2"]);
+
+        let Outcome::OwnerCancelled { wakes, notice } = f.apply(Operation::CancelOwnerWake {
+            id: t1.id.clone(),
+            room: "room".into(),
+            owner: "owner".into(),
+        }) else {
+            panic!("expected OwnerCancelled");
+        };
+        assert!(notice);
+        assert!(!owner_wait_closed(&wakes[0]));
+        record_timer_cancel_notice(&f, &wakes[0]);
+
+        for now in [5_000, 15_000, 60_000] {
+            sweep_owner_wait(&f, now);
+            assert!(
+                !f.inbox().iter().any(|e| e.kind == "wait_recheck"),
+                "partial stop of 1 of 2 must not emit wait_recheck at {now}: {:?}",
+                f.inbox()
+            );
+            assert!(
+                !f.store.agent_has_unread_work("room", "agent").unwrap(),
+                "partial stop of 1 of 2 must not wake the agent at {now}"
+            );
+        }
+        assert_eq!(f.task().state, ExecutionState::Waiting);
+        assert_eq!(
+            f.task().wait.unwrap().registration_ids,
+            vec!["completion-t2".to_string()]
+        );
+        assert_eq!(f.wake("t2").state, "scheduled");
+
+        // Stopping the remaining timer still closes quietly.
+        let Outcome::OwnerCancelled {
+            wakes: last_wakes,
+            notice: last_notice,
+        } = f.apply(Operation::CancelOwnerWake {
+            id: t2.id.clone(),
+            room: "room".into(),
+            owner: "owner".into(),
+        })
+        else {
+            panic!("expected OwnerCancelled");
+        };
+        assert!(last_notice);
+        assert!(owner_wait_closed(&last_wakes[0]));
+        assert_eq!(f.task().state, ExecutionState::Done);
+        assert_eq!(f.task().reason, CANCELLED_WAIT_REASON);
+        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+    }
+
+    // B) Stop 1 of 3 timers, sweep, stop 2nd of 3 timers, sweep: never wakes while a timer stays.
+    {
+        let f = Fixture::new();
+        let t1 = f.create("t1", "timer", Some(600_000), None);
+        let t2 = f.create("t2", "timer", Some(600_000), None);
+        f.create("t3", "timer", Some(600_000), None);
+        f.wait_on(&["t1", "t2", "t3"]);
+
+        let Outcome::OwnerCancelled { wakes, notice } = f.apply(Operation::CancelOwnerWake {
+            id: t1.id.clone(),
+            room: "room".into(),
+            owner: "owner".into(),
+        }) else {
+            panic!("expected OwnerCancelled");
+        };
+        assert!(notice);
+        assert!(!owner_wait_closed(&wakes[0]));
+        record_timer_cancel_notice(&f, &wakes[0]);
+
+        sweep_owner_wait(&f, 5_000);
+        sweep_owner_wait(&f, 15_000);
+        assert!(
+            !f.inbox().iter().any(|e| e.kind == "wait_recheck"),
+            "partial stop of 1 of 3 must not emit wait_recheck: {:?}",
+            f.inbox()
+        );
+        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+        assert_eq!(
+            f.task().wait.unwrap().registration_ids,
+            vec!["completion-t2".to_string(), "completion-t3".to_string()]
+        );
+
+        let Outcome::OwnerCancelled { wakes, notice } = f.apply(Operation::CancelOwnerWake {
+            id: t2.id.clone(),
+            room: "room".into(),
+            owner: "owner".into(),
+        }) else {
+            panic!("expected OwnerCancelled");
+        };
+        assert!(notice);
+        assert!(!owner_wait_closed(&wakes[0]));
+        record_timer_cancel_notice(&f, &wakes[0]);
+
+        sweep_owner_wait(&f, 25_000);
+        assert!(
+            !f.inbox().iter().any(|e| e.kind == "wait_recheck"),
+            "partial stop of 2 of 3 must not emit wait_recheck: {:?}",
+            f.inbox()
+        );
+        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+        assert_eq!(
+            f.task().wait.unwrap().registration_ids,
+            vec!["completion-t3".to_string()]
+        );
+        assert_eq!(f.wake("t3").state, "scheduled");
+    }
+
+    // C) Stop 1 of 3 timers, then "Stop all waits" on the remaining 2: closes quietly.
+    {
+        let f = Fixture::new();
+        let t1 = f.create("t1", "timer", Some(600_000), None);
+        f.create("t2", "timer", Some(600_000), None);
+        f.create("t3", "timer", Some(600_000), None);
+        f.wait_on(&["t1", "t2", "t3"]);
+
+        f.apply(Operation::CancelOwnerWake {
+            id: t1.id.clone(),
+            room: "room".into(),
+            owner: "owner".into(),
+        });
+        sweep_owner_wait(&f, 5_000);
+        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+
+        let stopped = cancel(&f, "owner").unwrap();
+        assert_eq!(stopped.len(), 2);
+        assert_eq!(f.task().state, ExecutionState::Done);
+        assert_eq!(f.task().reason, CANCELLED_WAIT_REASON);
+        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+    }
+}
+
+#[test]
+fn row_3029_partial_stop_real_end_of_other_wait_hands_over_notice_across_restart() {
+    let mut f = Fixture::new();
+    let t1 = f.create("t1", "timer", Some(600_000), None);
+    let t2 = f.create("t2", "timer", Some(650_000), None);
+    f.create("t3", "timer", Some(700_000), None);
+    f.wait_on(&["t1", "t2", "t3"]);
+
+    let Outcome::OwnerCancelled { wakes, notice } = f.apply(Operation::CancelOwnerWake {
+        id: t1.id.clone(),
+        room: "room".into(),
+        owner: "owner".into(),
+    }) else {
+        panic!("expected OwnerCancelled");
+    };
+    assert!(notice);
+    assert!(!owner_wait_closed(&wakes[0]));
+    record_timer_cancel_notice(&f, &wakes[0]);
+    sweep_owner_wait(&f, 5_000);
+    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+
+    // Restart: reopen the durable store and sweep again.
+    let temporary = DurableKernelStateStore::open_owned(f.root.join("temporary-1.sqlite")).unwrap();
+    drop(std::mem::replace(&mut f.store, temporary));
+    f.store = DurableKernelStateStore::open_owned(f.root.join("state.sqlite")).unwrap();
+
+    sweep_owner_wait(&f, 15_000);
+    sweep_owner_wait(&f, 30_000);
+    assert!(
+        !f.inbox().iter().any(|e| e.kind == "wait_recheck"),
+        "restart after partial stop must not emit wait_recheck: {:?}",
+        f.inbox()
+    );
+    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+    assert_eq!(f.task().state, ExecutionState::Waiting);
+    assert_eq!(
+        f.task().wait.unwrap().registration_ids,
+        vec!["completion-t2".to_string(), "completion-t3".to_string()]
+    );
+
+    // Stop a second timer after restart, restart once more, and sweep again.
+    let Outcome::OwnerCancelled { wakes, notice } = f.apply(Operation::CancelOwnerWake {
+        id: t2.id.clone(),
+        room: "room".into(),
+        owner: "owner".into(),
+    }) else {
+        panic!("expected OwnerCancelled");
+    };
+    assert!(notice);
+    assert!(!owner_wait_closed(&wakes[0]));
+    record_timer_cancel_notice(&f, &wakes[0]);
+
+    let temporary = DurableKernelStateStore::open_owned(f.root.join("temporary-2.sqlite")).unwrap();
+    drop(std::mem::replace(&mut f.store, temporary));
+    f.store = DurableKernelStateStore::open_owned(f.root.join("state.sqlite")).unwrap();
+
+    sweep_owner_wait(&f, 45_000);
+    assert!(
+        !f.inbox().iter().any(|e| e.kind == "wait_recheck"),
+        "second restart after partial stop must not emit wait_recheck: {:?}",
+        f.inbox()
+    );
+    assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+    assert_eq!(
+        f.task().wait.unwrap().registration_ids,
+        vec!["completion-t3".to_string()]
+    );
+
+    // Real end of the remaining timer wakes the agent AND hands over both stored notices.
+    f.apply(Operation::FireWakes { now: 700_001 });
+    assert!(f.store.agent_has_unread_work("room", "agent").unwrap());
+    let notices = f
+        .store
+        .agent_task_cancellation_notices("room", "agent")
+        .unwrap();
+    let notice_sources: Vec<&str> = notices.iter().map(|e| e.source_id.as_str()).collect();
+    assert_eq!(
+        notice_sources,
+        vec!["t1", "t2"],
+        "next real turn after restart must receive both stored cancel notices: {notices:?}"
+    );
+
+    let fire = f
+        .inbox()
+        .into_iter()
+        .find(|e| e.source_id == "t3" && e.kind == "source_completed" && e.state == "pending")
+        .expect("t3 fire must be pending");
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "agent".into(),
+        sequence: fire.sequence,
+        prompt: "wake-turn".into(),
+        target: None,
+        run: Some("run2".into()),
+        work: None,
+        now: 700_002,
+        through: fire.sequence,
+    });
+    f.apply(Operation::Receipt {
+        room: "room".into(),
+        agent: "agent".into(),
+        sequence: fire.sequence,
+        state: "accepted".into(),
+        now: 700_003,
+    });
+    f.apply(Operation::Begin {
+        owner: "owner".into(),
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "wake-turn".into(),
+        run: Some("run2".into()),
+        now: 700_003,
+    });
+    for seq in notices
+        .iter()
+        .map(|n| n.sequence)
+        .chain(std::iter::once(fire.sequence))
+    {
+        f.apply(Operation::Ack {
+            room: "room".into(),
+            agent: "agent".into(),
+            sequence: seq,
+            handled: true,
+            now: 700_004,
+            reader: None,
+        });
+    }
+    f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "wake-turn".into(),
+        run: "run2".into(),
+        has_answer: true,
+        cancelled: false,
+        now: 700_005,
+    });
+    assert_eq!(f.task().state, ExecutionState::Done);
+    assert!(f.task().wait.is_none());
+    assert!(f
+        .store
+        .agent_task_cancellation_notices("room", "agent")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn row_3029_partial_stop_process_job_and_follow_survive_sweep_without_recheck() {
+    // A) Watched process + timer: process exits after owner stop -> sweep emits no wait_recheck.
+    {
+        let f = Fixture::new();
+        let proc = f.create("proc", "process", None, None);
+        f.apply(Operation::ProcessStarted {
+            id: proc.id.clone(),
+            pid: 4247,
+            now: 15,
+        });
+        f.create("t1", "timer", Some(600_000), None);
+        f.wait_on(&["proc", "t1"]);
+
+        f.apply(Operation::CancelOwnerWake {
+            id: proc.id.clone(),
+            room: "room".into(),
+            owner: "owner".into(),
+        });
+        f.apply(Operation::ProcessExited {
+            id: proc.id.clone(),
+            exit_code: Some(143),
+            tail: String::new(),
+            now: 50,
+        });
+        sweep_owner_wait(&f, 15_000);
+        assert!(
+            !f.inbox().iter().any(|e| e.kind == "wait_recheck"),
+            "partial process stop must not emit wait_recheck: {:?}",
+            f.inbox()
+        );
+        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+        assert_eq!(
+            f.task().wait.unwrap().registration_ids,
+            vec!["completion-t1".to_string()]
+        );
+    }
+
+    // B) Placed job + timer: job exits after owner stop -> sweep emits no wait_recheck.
+    {
+        let f = Fixture::new();
+        let wake: AgentWake = serde_json::from_value(serde_json::json!({
+            "id": "job-sweep", "task_id": "p", "room_id": "room", "agent_id": "agent",
+            "registration_id": "completion-job-sweep", "kind": "job", "label": "placed build",
+            "state": "running", "created_at_ms": 10, "verified_at_ms": 10,
+            "next_due_ms": null, "interval_ms": null, "command": ["cargo", "test"],
+            "match_text": null, "matched_at_ms": null, "pid": null, "exit_code": null,
+            "fire_count": 0, "missed_fires": 0, "last_fired_at_ms": null,
+            "last_sequence": null, "last_delivery": null, "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null, "alerted_sequence": null
+        }))
+        .unwrap();
+        f.apply(Operation::CreateLeasedWake {
+            task: "p".into(),
+            prompt: "p".into(),
+            wake,
+            binding: LeasedProcessBinding {
+                worker_kernel_id: "worker-k".into(),
+                worker_machine_id: "worker-m".into(),
+                execution_lease_id: "lease-sweep".into(),
+                leased_agent_id: "leased-agent".into(),
+                home_prompt_id: "p".into(),
+                worker_provider_run_id: "worker-run".into(),
+            },
+        });
+        f.create("t1", "timer", Some(600_000), None);
+        f.wait_on(&["job-sweep", "t1"]);
+
+        f.apply(Operation::CancelOwnerWake {
+            id: "job-sweep".into(),
+            room: "room".into(),
+            owner: "owner".into(),
+        });
+        f.apply(Operation::WakeOccurred {
+            id: "job-sweep".into(),
+            occurrence: "job-sweep-end".into(),
+            kind: "job_finished".into(),
+            payload: serde_json::json!({"exit_code": 1}),
+            summary: Some("job ended".into()),
+            end: Some(WakeEnd::Failed),
+            now: 50,
+        });
+        sweep_owner_wait(&f, 15_000);
+        assert!(
+            !f.inbox().iter().any(|e| e.kind == "wait_recheck"),
+            "partial placed-job stop must not emit wait_recheck: {:?}",
+            f.inbox()
+        );
+        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+        assert_eq!(
+            f.task().wait.unwrap().registration_ids,
+            vec!["completion-t1".to_string()]
+        );
+    }
+
+    // C) Peer follows: ending 1 of 2 peer follows -> sweep emits no wait_recheck.
+    {
+        let f = Fixture::new();
+        for (id, source) in [("reg-1", "peer-1"), ("reg-2", "peer-2")] {
+            f.apply(Operation::Subscribe {
+                task: "p".into(),
+                prompt: "p".into(),
+                registration: Registration {
+                    id: id.into(),
+                    task_id: "p".into(),
+                    source_id: source.into(),
+                    obligation_id: None,
+                    source_cursor: 0,
+                    live: true,
+                    peer: true,
+                },
+            });
+        }
+        f.apply(Operation::Yield {
+            task: "p".into(),
+            prompt: "p".into(),
+            registrations: vec!["reg-1".into(), "reg-2".into()],
+            cursor: 0,
+            deadline: Some(5_000_000),
+            reason: "wait on two peers".into(),
+            now: 20,
+        });
+        f.apply(Operation::Settle {
+            room: "room".into(),
+            agent: "agent".into(),
+            prompt: "p".into(),
+            run: "run".into(),
+            has_answer: true,
+            cancelled: false,
+            now: 25,
+        });
+
+        f.apply(Operation::EndOwnerFollow {
+            registration: "reg-1".into(),
+            room: "room".into(),
+            owner: "owner".into(),
+        });
+        sweep_owner_wait(&f, 15_000);
+        assert!(
+            !f.inbox().iter().any(|e| e.kind == "wait_recheck"),
+            "partial peer-follow stop must not emit wait_recheck: {:?}",
+            f.inbox()
+        );
+        assert!(!f.store.agent_has_unread_work("room", "agent").unwrap());
+        assert_eq!(
+            f.task().wait.unwrap().registration_ids,
+            vec!["reg-2".to_string()]
+        );
+    }
+}

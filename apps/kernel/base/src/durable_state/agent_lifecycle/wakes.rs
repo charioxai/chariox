@@ -1229,6 +1229,12 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         t.revision += 1;
                         save(tx, &t)?;
                         mark_owner_wait_closed(&mut wake);
+                    } else if super::settled_waits::prune_owner_cancelled_registration(
+                        &mut t,
+                        &wake.registration_id,
+                    ) {
+                        t.revision += 1;
+                        save(tx, &t)?;
                     }
                     record_owner_cancel_work_notice(tx, &wake)?;
                 } else if t.state != ExecutionState::Waiting
@@ -1332,6 +1338,11 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     notice = true;
                     if super::settled_waits::close_if_last_owner_cancel(tx, &mut task)? {
                         mark_owner_wait_closed(&mut wake);
+                    } else {
+                        super::settled_waits::prune_owner_cancelled_registration(
+                            &mut task,
+                            &wake.registration_id,
+                        );
                     }
                 }
                 task.revision += 1;
@@ -1793,6 +1804,12 @@ fn settle_process_exit(
                 t.revision += 1;
                 save(tx, &t)?;
                 mark_owner_wait_closed(&mut wake);
+            } else if super::settled_waits::prune_owner_cancelled_registration(
+                &mut t,
+                &wake.registration_id,
+            ) {
+                t.revision += 1;
+                save(tx, &t)?;
             }
             record_owner_cancel_work_notice(tx, &wake)?;
         } else if t.state != ExecutionState::Waiting || wake.detail[CANCEL_ASKED_BY_AGENT] == true {

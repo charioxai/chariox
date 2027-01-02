@@ -349,6 +349,26 @@ pub fn close_if_last_owner_cancel(
     Ok(true)
 }
 
+/// Removes `registration_id` from `task.wait.registration_ids` after an owner cancel when at
+/// least one other waited registration remains. Leaving a dead owner-cancelled registration on a
+/// still-open wait causes `Operation::Sweep` to see `dead && !unread` and emit a spurious
+/// `wait_recheck` turn.
+pub fn prune_owner_cancelled_registration(
+    task: &mut AgentTaskExecution,
+    registration_id: &str,
+) -> bool {
+    let Some(wait) = task.wait.as_mut() else {
+        return false;
+    };
+    let had_target = wait.registration_ids.iter().any(|id| id == registration_id);
+    let has_other = wait.registration_ids.iter().any(|id| id != registration_id);
+    if !had_target || !has_other {
+        return false;
+    }
+    wait.registration_ids.retain(|id| id != registration_id);
+    true
+}
+
 /// The turn that ended is corrected once: that correction finishes what the turn handled, so the
 /// waits whose outcomes it handled stay open for it and take its answer.
 pub fn handling_goes_on(
