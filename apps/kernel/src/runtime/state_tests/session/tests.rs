@@ -1950,7 +1950,7 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
         (
             Case::CancelledPausedGoalThenDoneWithWake,
             "cancelled paused goal then done + new wake",
-            WAITING,
+            WORKING,
         ),
         (
             Case::FailedWithQueuedPromptAndDeferredWake,
@@ -2454,7 +2454,30 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
                     ));
                 }
                 Case::WaitingPendingWakeOnIdle => {
-                    append_urgent_message(&state, room.id(), agent.id(), "occ-urgent", true, now);
+                    let wake_ev = InboxEvent {
+                        sequence: 0,
+                        room_id: room.id().to_owned(),
+                        agent_id: agent.id().to_owned(),
+                        source_id: "wake-source".to_owned(),
+                        occurrence_id: "occ-source-wake".to_owned(),
+                        kind: "source_completed".to_owned(),
+                        payload: serde_json::json!({ "source_id": "wake-source" }),
+                        urgent: false,
+                        reply_requested: false,
+                        state: "pending".to_owned(),
+                        prompt_id: None,
+                        target_prompt_id: None,
+                        provider_run_id: None,
+                        arrived_at_ms: Some(now),
+                        attempted_at_ms: None,
+                        submit_epoch: None,
+                        resumed_at_ms: None,
+                    };
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Occur(wake_ev))
+                        .unwrap();
                 }
                 Case::QuietQueuedMessage => {
                     append_urgent_message(&state, room.id(), agent.id(), "occ-quiet", false, now);
@@ -3033,4 +3056,176 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
             }
         }
     }
+}
+
+/// Row 2448 regression: a fresh pending urgent message sent to an idle agent
+/// must project as `Working` immediately (never flashing `Waiting` between `Operation::Send` and
+/// `Operation::TryAttempt`), while a non-message wake stays `Waiting`.
+#[tokio::test]
+async fn row2448_urgent_message_to_idle_agent_is_working_immediately_without_waiting_flash() {
+    use crate::durable_state::agent_lifecycle::InboxEvent;
+    use crate::runtime::room_list_activity::room_list_agent_activity_summary;
+
+    let state = crate::test_support::allocation::runtime_with_rooms(1);
+    let room = state.owned.session_store.list_all_sessions().pop().unwrap();
+    let owner = room.owner_user_id().to_owned();
+    let agent = state
+        .owned
+        .agent_store
+        .get_session_agents(room.id())
+        .pop()
+        .unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let urgent = InboxEvent {
+        sequence: 0,
+        room_id: room.id().to_owned(),
+        agent_id: agent.id().to_owned(),
+        source_id: "peer-sender".to_owned(),
+        occurrence_id: "urgent-cold-wake-1".to_owned(),
+        kind: "message".to_owned(),
+        payload: serde_json::json!({ "message": "start now", "sender_agent_id": "peer-sender" }),
+        urgent: true,
+        reply_requested: false,
+        state: "pending".to_owned(),
+        prompt_id: None,
+        target_prompt_id: None,
+        provider_run_id: None,
+        arrived_at_ms: Some(now),
+        attempted_at_ms: None,
+        submit_epoch: None,
+        resumed_at_ms: None,
+    };
+    state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Occur(urgent))
+        .expect("record fresh urgent message");
+
+    let snap = state.session_snapshot(room.id()).await.expect("snapshot");
+    let current_agent = snap
+        .agents()
+        .iter()
+        .find(|candidate| candidate.id() == agent.id())
+        .expect("agent");
+    let row = room_list_agent_activity_summary(&snap, current_agent, &owner);
+    assert!(
+        row.working && !row.waiting,
+        "fresh pending urgent message to idle agent must project Working without Waiting flash, got working={} waiting={}",
+        row.working,
+        row.waiting
+    );
+}
+
+/// Row 2448 regression: `session_snapshot` must read `agent_inbox` and
+/// `agent_wakes` in ONE single SQLite read step so an atomic `settle_process_exit` (flipping a
+/// detached process wake `running -> exited` and inserting its `pending` inbox event) can never
+/// be torn across two separate reads and briefly drop the agent to `done`/`Inactive`.
+#[tokio::test]
+async fn row2448_detached_process_wake_and_inbox_snapshot_are_atomic() {
+    use crate::durable_state::agent_lifecycle::{AgentWake, Outcome};
+    use crate::runtime::room_list_activity::room_list_agent_activity_summary;
+
+    let state = crate::test_support::allocation::runtime_with_rooms(1);
+    let room = state.owned.session_store.list_all_sessions().pop().unwrap();
+    let owner = room.owner_user_id().to_owned();
+    let agent = state
+        .owned
+        .agent_store
+        .get_session_agents(room.id())
+        .pop()
+        .unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let Outcome::Task(task) = state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Begin {
+            owner: owner.clone(),
+            room: room.id().into(),
+            agent: agent.id().into(),
+            prompt: "p-detached-proc".into(),
+            run: None,
+            now,
+        })
+        .expect("begin task")
+    else {
+        panic!("expected task");
+    };
+    let wake: AgentWake = serde_json::from_value(serde_json::json!({
+        "id": "wake-proc-detached-1",
+        "task_id": task.task_id,
+        "room_id": room.id(),
+        "agent_id": agent.id(),
+        "registration_id": "completion-wake-proc-detached-1",
+        "kind": "process",
+        "label": "detached-worker",
+        "state": "starting",
+        "created_at_ms": now,
+        "verified_at_ms": now,
+        "next_due_ms": null,
+        "interval_ms": null,
+        "command": ["sleep", "30"],
+        "match_text": null,
+        "matched_at_ms": null,
+        "pid": 999999,
+        "exit_code": null,
+        "fire_count": 0,
+        "missed_fires": 0,
+        "last_fired_at_ms": null,
+        "last_sequence": null,
+        "last_delivery": null,
+        "last_delivered_at_ms": null,
+        "last_acknowledged_at_ms": null,
+        "alerted_sequence": null
+    }))
+    .expect("parse AgentWake");
+    state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: "p-detached-proc".into(),
+            wake: Box::new(wake),
+        })
+        .expect("arm detached process wake");
+    state
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Settle {
+            room: room.id().into(),
+            agent: agent.id().into(),
+            prompt: "p-detached-proc".into(),
+            run: "run-detached-proc".into(),
+            has_answer: true,
+            cancelled: false,
+            now: now + 1,
+        })
+        .expect("settle turn leaving detached process wake running");
+
+    let before_atomic = state.owned.durable_state_store.last_read_order();
+    let (_inbox, wakes) = state
+        .owned
+        .room_inbox_and_wakes_snapshot_of(room.id(), now + 2)
+        .expect("atomic inbox+wakes snapshot");
+    let after_atomic = state.owned.durable_state_store.last_read_order();
+    assert_eq!(
+        after_atomic.saturating_sub(before_atomic),
+        1,
+        "room_inbox_and_wakes_snapshot_of must read agent_inbox and agent_wakes in exactly 1 SQLite lock/transaction"
+    );
+    assert!(
+        wakes.iter().any(|w| w.id == "wake-proc-detached-1"),
+        "atomic snapshot must include the armed detached process wake"
+    );
+
+    let snap = state.session_snapshot(room.id()).await.expect("snapshot");
+    let current_agent = snap
+        .agents()
+        .iter()
+        .find(|candidate| candidate.id() == agent.id())
+        .expect("agent");
+    let row = room_list_agent_activity_summary(&snap, current_agent, &owner);
+    assert!(
+        row.waiting && !row.working,
+        "detached running process wake must project Waiting"
+    );
 }

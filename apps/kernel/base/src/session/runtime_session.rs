@@ -1084,19 +1084,6 @@ impl RuntimeSession {
             .rev()
             .find(|task| task.agent_id == agent_id)
             .is_some_and(|task| task.stopped_by_owner());
-        let turn_starting = !failed_or_usage_held
-            && !stopped_by_owner
-            && !usage_limit_auto_resuming
-            && (self.agents_with_submitting_inbox.contains(agent_id)
-                || self.agent_work.iter().any(|task| {
-                    task.agent_id == agent_id
-                        && task.state
-                            == crate::durable_state::agent_lifecycle::ExecutionState::Working
-                        && task.pending_prompt_id.is_some()
-                }));
-        if turn_starting {
-            return AgentLiveStatus::Working;
-        }
         let pending_wake_held = failed_or_usage_held
             || stopped_by_owner
             || self.agent_work.iter().any(|task| {
@@ -1109,6 +1096,18 @@ impl RuntimeSession {
                                 | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
                         ) && task.goal.as_ref().is_some_and(|goal| goal.paused)))
             });
+        let turn_starting = !pending_wake_held
+            && !usage_limit_auto_resuming
+            && (self.agents_with_submitting_inbox.contains(agent_id)
+                || self.agent_work.iter().any(|task| {
+                    task.agent_id == agent_id
+                        && task.state
+                            == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                        && task.pending_prompt_id.is_some()
+                }));
+        if turn_starting {
+            return AgentLiveStatus::Working;
+        }
         if usage_limit_auto_resuming
             || self.agents_waiting_on_children.contains(agent_id)
             || (!pending_wake_held && self.agents_with_pending_wakes.contains(agent_id))

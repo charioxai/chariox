@@ -46,6 +46,31 @@ impl KernelRuntimeOwnedState {
         })
     }
 
+    pub fn room_inbox_and_wakes_snapshot_of(
+        &self,
+        room: &str,
+        now: u64,
+    ) -> Result<(RoomInboxProjection, Vec<ledger::AgentWake>), DaemonError> {
+        let submit_epoch = self.provider_store.structured_submit_epoch();
+        let (raw, wakes) = self
+            .durable_state_store
+            .agent_room_inbox_and_wakes_snapshot(
+                room,
+                submit_epoch,
+                self.kernel_started_at_ms,
+                now,
+            )?;
+        let queued_messages = self.format_queued_agent_messages(&raw.queued_messages);
+        Ok((
+            RoomInboxProjection {
+                queued_messages,
+                pending_wakes: raw.agents_with_pending_wakes,
+                submitting_inbox: raw.agents_with_submitting_inbox,
+            },
+            wakes,
+        ))
+    }
+
     /// The room's queued messages as the person's queue shows them.
     pub fn queued_agent_messages_of(
         &self,
