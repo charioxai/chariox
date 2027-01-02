@@ -1806,6 +1806,9 @@ pub(crate) mod resident_room_scan_tests;
 pub(crate) mod saving_stopped_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]
+pub(crate) mod standing_queue_tests;
+#[cfg(feature = "test-group-state")]
+#[cfg(test)]
 pub(crate) mod vault_leased_run_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]
