@@ -307,7 +307,7 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
         <p className="device-lock-talk-words" data-lock-talk-answer aria-live="polite">{notice ? "" : talk.answer}</p>
       </div>
       <small className="device-lock-talk-hint">
-        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Press the power button or tap when done." : "Tap the microphone when done."}
+        {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening || talk.auto_ends ? null : onPhone ? "Press the power button or tap when done." : "Tap the microphone when done."}
       </small>
     </div>
   )
@@ -1055,7 +1055,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
         <div className="device-lock-talk-strip" role="status" data-lock-talk-strip>
           <ListensMark />
           <IconMicrophone size={16} stroke={1.9} aria-hidden="true" />
-          <span>{onPhone ? "Listening. Press the power button to stop." : "Listening."}</span>
+          <span>{onPhone && !talk.auto_ends ? "Listening. Press the power button to stop." : "Listening."}</span>
         </div>
       ) : null}
       {blanked ? null : stage === "cover" ? (

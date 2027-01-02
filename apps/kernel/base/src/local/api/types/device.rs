@@ -363,6 +363,9 @@ pub enum LockCommand {
     ClearPin { current_pin: DevicePin },
     /// Starts or stops listening on this device's own locked screen, as a double press of its power key does.
     Talk { on: bool },
+    /// Cancels an active spoken turn on this device's own screen: discards the recording, sends
+    /// nothing, speaks nothing, leaves draft text alone, and does not darken or lock the screen.
+    CancelTalk,
     /// Which agent the person sees on this device's own screen, so that a double press of the power key talks to it.
     /// `None`: the default Assistant.
     TalkTo {
@@ -946,6 +949,9 @@ pub struct LockTalkAgent {
     pub kernel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Title of the Room this local agent belongs to on this phone; omitted for an assistant or remote agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_title: Option<String>,
     pub session_id: String,
     pub agent_id: String,
 }
@@ -967,6 +973,10 @@ pub struct LockTalk {
     /// What it has answered so far, as it is said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answer: String,
+    /// True when listening ends on its own after speech stops (e.g. "Hey phone"), so the UI
+    /// does not tell the person a press is needed to finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_ends: bool,
 }
 
 impl LockTalk {
@@ -977,6 +987,7 @@ impl LockTalk {
             levels: Vec::new(),
             agent: String::new(),
             answer: String::new(),
+            auto_ends: false,
         }
     }
 }

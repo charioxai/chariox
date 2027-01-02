@@ -9,7 +9,7 @@ fn folded_answer_receipt_snapshot_and_hash() {
     let bytes = include_bytes!("folded-answer-1013.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d10d9c65f85eb0b284081850fb352910080f407ed6ea5ef91c8ad311b2568448"
+        "87df1cd62c862c6b0bfbecab6a95466692ae7141771f40c6d2c077013451c3b2"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);

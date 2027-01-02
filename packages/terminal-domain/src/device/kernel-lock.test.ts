@@ -168,6 +168,22 @@ test("parseDeviceLockState preserves valid talk_to target and ignores malformed 
     },
   })
   assert.deepEqual(valid?.talk_to, { session_id: "hidden-asst-2", agent_id: "agent-asst-2" })
+  const withRoom = deviceLockResource.sanitize({
+    result: {
+      op: "lock",
+      lock: {
+        ...base,
+        locked: true,
+        talk_to: { session_id: "room-1", agent_id: "agent-1", name: "Chef", room_title: "Kitchen" },
+      },
+    },
+  })
+  assert.deepEqual(withRoom?.talk_to, {
+    session_id: "room-1",
+    agent_id: "agent-1",
+    name: "Chef",
+    room_title: "Kitchen",
+  })
   const malformed = deviceLockResource.sanitize({
     result: {
       op: "lock",
@@ -175,6 +191,36 @@ test("parseDeviceLockState preserves valid talk_to target and ignores malformed 
     },
   })
   assert.equal(malformed?.talk_to, undefined)
+})
+
+test("createDeviceLockClient.cancelTalk sends action cancel_talk and surfaces old-kernel refusal cleanly", async () => {
+  const sent: unknown[] = []
+  const okClient = createDeviceLockClient(async req => {
+    sent.push(req)
+    return {
+      result: {
+        op: "lock",
+        lock: {
+          pin_configured: false,
+          locked: false,
+          chariox_locked: false,
+          shell_locked: false,
+          screen_blanked: false,
+          failed_attempts: 0,
+          enforced_for_client: true,
+        },
+      },
+    }
+  })
+  const state = await okClient.cancelTalk()
+  assert.equal(state.locked, false)
+  assert.deepEqual(sent, [{ Device: { command: { op: "lock", action: "cancel_talk" } } }])
+
+  // New page with old kernel: unknown action error rejects cleanly without throwing synchronously.
+  const oldKernelClient = createDeviceLockClient(async () => {
+    throw new Error("unknown variant `cancel_talk`")
+  })
+  await assert.rejects(() => oldKernelClient.cancelTalk(), /cancel_talk/)
 })
 
 test("parseDeviceLockState parses protocol 1041 do_not_disturb and keeps LockState.cards for the lock screen, which keeps only well-formed cards", () => {

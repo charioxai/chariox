@@ -190,7 +190,8 @@ impl CommandRouter {
                         | crate::local::LockCommand::Unlock { .. }
                         | crate::local::LockCommand::PauseSound
                         | crate::local::LockCommand::ResumeSound
-                        | crate::local::LockCommand::Talk { .. },
+                        | crate::local::LockCommand::Talk { .. }
+                        | crate::local::LockCommand::CancelTalk,
                     )
                     | crate::local::DeviceCommand::Power(crate::local::PowerCommand::Status)
                     | crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::Status)

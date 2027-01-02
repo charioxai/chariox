@@ -33,7 +33,7 @@ pub(super) fn stop_source_to_end_reason(source: TalkStopSource) -> ListenEndReas
     match source {
         TalkStopSource::Power => ListenEndReason::Power,
         TalkStopSource::Button => ListenEndReason::Stop,
-        TalkStopSource::DarkScreen => ListenEndReason::Cancelled,
+        TalkStopSource::Cancel | TalkStopSource::DarkScreen => ListenEndReason::Cancelled,
     }
 }
 
@@ -489,6 +489,7 @@ pub(super) struct FinishJob {
     pub(super) focus: TalkFocus,
     pub(super) agent_name: String,
     pub(super) started_locked: bool,
+    pub(super) started_ms: Option<u64>,
     pub(super) reply_tx: tokio::sync::oneshot::Sender<FinishedTurn>,
     pub(super) _finishing_guard: crate::device::FinishingTalkGuard,
 }
@@ -512,6 +513,7 @@ pub(super) enum FinishedTurn {
         target: crate::local::LockTalkAgent,
         state: LockTalkState,
     },
+    Cancelled,
     NoAgent,
     NoPrompt(LockTalk),
 }
@@ -702,6 +704,7 @@ impl KernelRuntimeState {
                     job.focus,
                     &job.agent_name,
                     job.started_locked,
+                    job.started_ms,
                 )
                 .await;
             let send_res = job.reply_tx.send(outcome);
@@ -775,7 +778,12 @@ impl KernelRuntimeState {
         focus: TalkFocus,
         agent_name: &str,
         started_locked: bool,
+        started_ms: Option<u64>,
     ) -> FinishedTurn {
+        if started_ms.is_some_and(|ms| self.device_services().talk_signal().cancelled_talk(ms)) {
+            log_talk_end("listening", "cancel_talk", "cancel", Duration::ZERO);
+            return FinishedTurn::Cancelled;
+        }
         let mut heard = match source {
             FinishSource::Manual(cap) => {
                 crate::voice::press_to_talk::finish_manual_stop(
@@ -795,6 +803,10 @@ impl KernelRuntimeState {
             }
             FinishSource::Ready(heard) => heard,
         };
+        if started_ms.is_some_and(|ms| self.device_services().talk_signal().cancelled_talk(ms)) {
+            log_talk_end("listening", "cancel_talk", "cancel", Duration::ZERO);
+            return FinishedTurn::Cancelled;
+        }
         if heard.agent.is_empty() {
             heard.agent = agent_name.to_owned();
         }
@@ -998,6 +1010,10 @@ impl KernelRuntimeState {
                 }
                 true
             }
+            FinishedTurn::Cancelled => {
+                device.clear_talk_for(talk_owner);
+                false
+            }
             FinishedTurn::NoAgent => {
                 if may_draw() {
                     device.show_talk_for(talk_owner, Some(LockTalk::new(LockTalkState::NoAgent)));
@@ -1032,6 +1048,7 @@ impl KernelRuntimeState {
             focus,
             agent_name: agent_name.to_owned(),
             started_locked: deliver_locked,
+            started_ms: None,
             reply_tx,
             _finishing_guard: self.device_services().begin_finishing_talk(),
         });
@@ -1069,6 +1086,7 @@ impl KernelRuntimeState {
             focus,
             agent_name: agent_name.to_owned(),
             started_locked: deliver_locked,
+            started_ms: None,
             reply_tx,
             _finishing_guard: device.begin_finishing_talk(),
         };
@@ -1562,6 +1580,13 @@ impl KernelRuntimeState {
         };
         // Microphone is already released; take FIFO finish slot synchronously right now!
         let deliver_locked = device.is_locked() && !unlocked_during_listen;
+        if end_kind == ListenEndKind::Stopped(TalkStopSource::Cancel) {
+            drop(source);
+            drop(read_aloud_pause);
+            device.clear_talk_for(talk_owner);
+            device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
+            return TurnExit::Ended;
+        }
         if end_kind == ListenEndKind::NewPress {
             self.enqueue_background_source(finish_tx, &owner, agent, &name, source, deliver_locked);
             drop(read_aloud_pause);
@@ -1593,6 +1618,7 @@ impl KernelRuntimeState {
             focus: agent,
             agent_name: name,
             started_locked: deliver_locked,
+            started_ms: Some(pressed_ms),
             reply_tx,
             _finishing_guard: device.begin_finishing_talk(),
         };
@@ -2113,6 +2139,13 @@ impl KernelRuntimeState {
         };
         // Microphone is already released; take FIFO finish slot synchronously right now!
         // Per orch21 1014784 #1: talk ended on open phone -> send at once even if phone locks next.
+        if end_kind == ListenEndKind::Stopped(TalkStopSource::Cancel) {
+            drop(source);
+            drop(read_aloud_pause);
+            device.clear_talk_for(talk_owner);
+            device.report_kiosk_talk_state_for(talk_owner, false, Some(pressed_ms));
+            return TurnExit::Ended;
+        }
         if end_kind == ListenEndKind::NewPress {
             self.enqueue_background_source(finish_tx, &owner, agent, &name, source, false);
             drop(read_aloud_pause);
@@ -2143,6 +2176,7 @@ impl KernelRuntimeState {
             focus: agent,
             agent_name: name,
             started_locked: false,
+            started_ms: Some(pressed_ms),
             reply_tx,
             _finishing_guard: device.begin_finishing_talk(),
         };
@@ -2459,6 +2493,72 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Enriches `lock.talk_to` for this device's own screen (PHONE-14) on a strictly read-only
+    /// path (zero attachments or prompt IDs allocated): sets `room_title` for a live, visible
+    /// local Room agent owned by the kernel owner on this phone, leaves it absent for an
+    /// assistant, remote, ended, archived, or hidden target, and optionally fills `name` while
+    /// locked so the lock screen shows both agent and Room after a locked restart without exposing
+    /// any other Room.
+    pub fn enrich_lock_talk_to(
+        &self,
+        mut talk_to: crate::local::LockTalkAgent,
+        fill_name: bool,
+    ) -> crate::local::LockTalkAgent {
+        talk_to.room_title = None;
+        if talk_to.kernel_id.is_some() {
+            return talk_to;
+        }
+        let Ok(session) = self.session_with_agents(&talk_to.session_id) else {
+            return talk_to;
+        };
+        let owner = self.kernel_owner_user_id();
+        if session.status() == crate::session::SessionStatus::Ended
+            || (session.is_hidden() && session.assistant().is_none())
+            || !self.acts_for_room_owner(&session, &owner)
+        {
+            return talk_to;
+        }
+        let Some(agent) = session.agents().iter().find(|agent| {
+            agent.id() == talk_to.agent_id
+                && !agent.archived()
+                && !agent.hidden()
+                && agent.parent_agent_id().is_none()
+        }) else {
+            return talk_to;
+        };
+        let needs_name = fill_name
+            && talk_to
+                .name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
+        if let Some(assistant) = session.assistant() {
+            if needs_name {
+                let trimmed = assistant.name.trim();
+                if !trimmed.is_empty() {
+                    talk_to.name = Some(trimmed.to_owned());
+                }
+            }
+            return talk_to;
+        }
+        let Some(agent_name) = session.agent_display_name(agent.id()) else {
+            return talk_to;
+        };
+        if needs_name {
+            let trimmed = agent_name.trim();
+            if !trimmed.is_empty() {
+                talk_to.name = Some(trimmed.to_owned());
+            }
+        }
+        talk_to.room_title = session
+            .alias()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(ToOwned::to_owned);
+        talk_to
+    }
+
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) fn talk_focus(&self, owner: &str) -> TalkFocus {
         let selected = self.device_services().talk_to();
@@ -2509,6 +2609,7 @@ impl KernelRuntimeState {
         let device = self.device_services();
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
+            auto_ends: true,
             ..talk
         };
         let dictation = self.dictation_service();
@@ -2909,6 +3010,120 @@ mod row_2557_finishable_audio_tests {
             super::stop_source_to_end_reason(TalkStopSource::DarkScreen),
             ListenEndReason::Cancelled
         );
+        assert_eq!(
+            super::stop_source_to_end_reason(TalkStopSource::Cancel),
+            ListenEndReason::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_talk_discards_while_listening_twice_after_last_word_and_preserves_old_stop() {
+        use crate::device::TalkStopSource;
+        use crate::local::{DeviceCommand, LockCommand, LockTalk, LockTalkState};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let f = TalkStateFixture::new("cancel-talk-all-cases");
+        let device = f.state.device_services_arc();
+
+        // 1. Cancel while listening: LockCommand::CancelTalk emits TalkStopSource::Cancel,
+        //    sets cancelled_up_to >= started_ms, does not lock, and aborts FinishJob before send.
+        let started_1 = device.begin_unkeyed_talk_start_ms();
+        device
+            .handle(DeviceCommand::Lock(LockCommand::CancelTalk))
+            .await
+            .expect("cancel_talk while listening");
+        let sig = device.talk_signal();
+        assert_eq!(sig.end_source, TalkStopSource::Cancel);
+        assert!(sig.ended_talk(started_1));
+        assert!(sig.cancelled_talk(started_1));
+        assert!(
+            !device.is_locked(),
+            "cancel_talk must never lock the screen"
+        );
+
+        // 2. Cancel twice (idempotent / harmless when nobody is talking).
+        device
+            .handle(DeviceCommand::Lock(LockCommand::CancelTalk))
+            .await
+            .expect("second cancel_talk while idle must succeed harmlessly");
+        assert!(!device.is_locked());
+
+        // 3. Cancel after the last word (while FinishJob is queued / in ASR before ask_spoken):
+        //    cancelled_up_to aborts execute_finish_job -> FinishedTurn::Cancelled, zero prompts sent.
+        let started_2 = device.begin_unkeyed_talk_start_ms();
+        let (finish_tx, finish_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_state = Arc::clone(&f.state);
+        let worker = tokio::spawn(async move {
+            worker_state.run_finish_worker(finish_rx).await;
+        });
+        let cap = capture_short_speech("throw these words away", Duration::from_secs(4)).await;
+        device
+            .handle(DeviceCommand::Lock(LockCommand::CancelTalk))
+            .await
+            .expect("cancel_talk after last word");
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        finish_tx
+            .send(super::FinishJob {
+                source: super::FinishSource::Manual(Box::new(cap)),
+                owner: f.owner.clone(),
+                focus: f.clone_focus(),
+                agent_name: "Assistant".into(),
+                started_locked: false,
+                started_ms: Some(started_2),
+                reply_tx,
+                _finishing_guard: device.begin_finishing_talk(),
+            })
+            .unwrap();
+        let outcome = reply_rx.await.unwrap();
+        assert!(
+            matches!(outcome, super::FinishedTurn::Cancelled),
+            "cancel_talk after last word must abort FinishJob before sending"
+        );
+
+        // 4. Old page with new kernel: LockCommand::Talk { on: false } still uses Button (sends),
+        //    never advancing cancelled_up_to for a fresh talk started after the earlier cancel.
+        let started_3 = device.begin_unkeyed_talk_start_ms();
+        device
+            .handle(DeviceCommand::Lock(LockCommand::Talk { on: false }))
+            .await
+            .expect("old page Talk { on: false }");
+        let sig_old = device.talk_signal();
+        assert_eq!(sig_old.end_source, TalkStopSource::Button);
+        assert!(sig_old.ended_talk(started_3));
+        assert!(
+            !sig_old.cancelled_talk(started_3),
+            "old page Talk {{ on: false }} must not mark the fresh talk cancelled"
+        );
+        let (reply_tx2, reply_rx2) = tokio::sync::oneshot::channel();
+        finish_tx
+            .send(super::FinishJob {
+                source: super::FinishSource::Ready(LockTalk {
+                    words: "send via old stop button".into(),
+                    agent: "Assistant".into(),
+                    ..LockTalk::new(LockTalkState::Heard)
+                }),
+                owner: f.owner.clone(),
+                focus: f.clone_focus(),
+                agent_name: "Assistant".into(),
+                started_locked: false,
+                started_ms: Some(started_3),
+                reply_tx: reply_tx2,
+                _finishing_guard: device.begin_finishing_talk(),
+            })
+            .unwrap();
+        let sent_outcome = reply_rx2.await.unwrap();
+        assert!(
+            matches!(sent_outcome, super::FinishedTurn::LocalReady { .. }),
+            "old page Talk {{ on: false }} must still deliver spoken words to the agent"
+        );
+        // Cancel after words were already sent is harmless.
+        device
+            .handle(DeviceCommand::Lock(LockCommand::CancelTalk))
+            .await
+            .expect("cancel_talk after already sent is harmless");
+        drop(finish_tx);
+        worker.await.unwrap();
     }
 
     #[tokio::test]
@@ -3194,6 +3409,7 @@ mod row_2557_finishable_audio_tests {
                     focus: f.clone_focus(),
                     agent_name: "Assistant".into(),
                     started_locked: false,
+                    started_ms: None,
                     reply_tx: r1_tx,
                     _finishing_guard: device.begin_finishing_talk(),
                 })
@@ -3236,6 +3452,7 @@ mod row_2557_finishable_audio_tests {
                     focus: f.clone_focus(),
                     agent_name: "Assistant".into(),
                     started_locked: false,
+                    started_ms: None,
                     reply_tx: r2_tx,
                     _finishing_guard: device.begin_finishing_talk(),
                 })
@@ -3325,6 +3542,7 @@ mod row_2557_finishable_audio_tests {
                     focus: f.clone_focus(),
                     agent_name: "Assistant".into(),
                     started_locked: false,
+                    started_ms: None,
                     reply_tx: tx,
                     _finishing_guard: device.begin_finishing_talk(),
                 })
@@ -3370,6 +3588,7 @@ mod row_2557_finishable_audio_tests {
                 focus: f.clone_focus(),
                 agent_name: "Assistant".into(),
                 started_locked: false,
+                started_ms: None,
                 reply_tx,
                 _finishing_guard: device.begin_finishing_talk(),
             })
@@ -3416,6 +3635,7 @@ mod row_2557_finishable_audio_tests {
             session_id: "remote-room".into(),
             agent_id: "remote-agent".into(),
             name: Some("RemoteBox".into()),
+            room_title: None,
             follows_default: Some(false),
         };
         device
@@ -3443,6 +3663,7 @@ mod row_2557_finishable_audio_tests {
                 focus: captured_focus,
                 agent_name: "RemoteBox".into(),
                 started_locked: false,
+                started_ms: None,
                 reply_tx: r1_tx,
                 _finishing_guard: device.begin_finishing_talk(),
             })
@@ -3460,6 +3681,7 @@ mod row_2557_finishable_audio_tests {
                 focus: f.clone_focus(),
                 agent_name: "Assistant".into(),
                 started_locked: false,
+                started_ms: None,
                 reply_tx: r2_tx,
                 _finishing_guard: device.begin_finishing_talk(),
             })
@@ -3517,6 +3739,7 @@ mod row_2557_finishable_audio_tests {
                     focus: f.clone_focus(),
                     agent_name: "Assistant".into(),
                     started_locked: false,
+                    started_ms: None,
                     reply_tx: tx1,
                     _finishing_guard: device.begin_finishing_talk(),
                 })
@@ -3536,6 +3759,7 @@ mod row_2557_finishable_audio_tests {
                     focus: f.clone_focus(),
                     agent_name: "Assistant".into(),
                     started_locked: false,
+                    started_ms: None,
                     reply_tx: tx2,
                     _finishing_guard: device.begin_finishing_talk(),
                 })
@@ -3591,6 +3815,7 @@ mod row_2557_finishable_audio_tests {
                 focus: f.clone_focus(),
                 agent_name: "Assistant".into(),
                 started_locked: false,
+                started_ms: None,
                 reply_tx,
                 _finishing_guard: device.begin_finishing_talk(),
             })
@@ -3865,6 +4090,7 @@ mod row_2557_finishable_audio_tests {
                     session_id: f.agent.session_id.clone(),
                     agent_id: f.agent.agent_id.clone(),
                     name: Some(f.agent.name.clone()),
+                    room_title: None,
                     follows_default: Some(false),
                 }),
             }))
@@ -4146,6 +4372,7 @@ mod row_2557_finishable_audio_tests {
                         session_id: f.agent.session_id.clone(),
                         agent_id: f.agent.agent_id.clone(),
                         name: Some(f.agent.name.clone()),
+                        room_title: None,
                         follows_default: Some(false),
                     }),
                 }))
@@ -4441,6 +4668,7 @@ mod row_2557_finishable_audio_tests {
                     session_id: f.agent.session_id.clone(),
                     agent_id: f.agent.agent_id.clone(),
                     name: Some(f.agent.name.clone()),
+                    room_title: None,
                     follows_default: Some(false),
                 }),
             }))

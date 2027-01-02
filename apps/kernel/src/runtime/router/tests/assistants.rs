@@ -2602,6 +2602,7 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
             follows_default: None,
             kernel_id: None,
             name: None,
+            room_title: None,
             session_id: second.thread.session_id.clone(),
             agent_id: second.thread.agent_id.clone(),
         })
@@ -2633,6 +2634,7 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
             follows_default: None,
             kernel_id: None,
             name: None,
+            room_title: None,
             session_id: second.thread.session_id.clone(),
             agent_id: second.thread.agent_id.clone(),
         }),
@@ -2665,7 +2667,8 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
         "after kernel restart, double press must still go to the chosen second assistant"
     );
 
-    // While locked, LockState.talk_to is omitted from status, yet double press still goes to Studio.
+    // PHONE-14: while locked, the phone's own screen receives lock.talk_to so the lock screen
+    // knows which agent it talks to even after a locked restart; for an assistant, room_title is None.
     device_screen(
         &restarted,
         serde_json::json!({ "Device": { "command": { "op": "lock", "action": "lock" } } }),
@@ -2675,7 +2678,7 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
     .expect("lock device");
     let LocalDaemonResponse::Device {
         result: crate::local::DeviceResult::Lock { lock: locked_state },
-    } = device_screen(&restarted, status_req, true)
+    } = device_screen(&restarted, status_req.clone(), true)
         .await
         .expect("locked status")
     else {
@@ -2683,9 +2686,29 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
     };
     assert!(locked_state.locked);
     assert_eq!(
-        locked_state.talk_to, None,
-        "talk_to is omitted while locked"
+        locked_state.talk_to,
+        Some(crate::local::LockTalkAgent {
+            follows_default: None,
+            kernel_id: None,
+            name: Some("Studio".to_owned()),
+            room_title: None,
+            session_id: second.thread.session_id.clone(),
+            agent_id: second.thread.agent_id.clone(),
+        }),
+        "assistant talk_to on locked screen must carry name and omit room_title"
     );
+    // Remote clients still receive talk_to: None while locked.
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock {
+            lock: remote_locked,
+        },
+    } = device_screen(&restarted, status_req, false)
+        .await
+        .expect("remote locked status")
+    else {
+        panic!("expected DeviceResult::Lock")
+    };
+    assert_eq!(remote_locked.talk_to, None);
     assert_eq!(
         restarted
             .runtime_state
@@ -3129,4 +3152,253 @@ async fn remote_focus_never_becomes_a_matching_local_assistant_on_restart_power_
             .is_err());
         }
     }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_14_locked_restart_exposes_only_focused_room_title_and_none_for_assistant() {
+    let home = crate::test_support::TestWorktree::new("phone14_locked_room_title");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    let folder = home.path().to_string_lossy().into_owned();
+    let status_req = serde_json::json!({
+        "Device": { "command": { "op": "lock", "action": "status" } }
+    });
+
+    let (kitchen_id, chef_id, assistant_session_id, assistant_agent_id) = {
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
+        let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let (assistant, _) = ensured(&router).await;
+
+        let LocalDaemonResponse::SessionCreated {
+            session: kitchen, ..
+        } = owner(
+            &router,
+            serde_json::json!({
+                "CreateSession": {
+                    "workspace_id": folder,
+                    "worktree_id": folder,
+                    "alias": "Kitchen",
+                }
+            }),
+        )
+        .await
+        .expect("create Kitchen room")
+        else {
+            panic!("expected SessionCreated");
+        };
+        let LocalDaemonResponse::SessionCreated { .. } = owner(
+            &router,
+            serde_json::json!({
+                "CreateSession": {
+                    "workspace_id": folder,
+                    "worktree_id": folder,
+                    "alias": "SecretVaultRoom",
+                }
+            }),
+        )
+        .await
+        .expect("create second room") else {
+            panic!("expected SessionCreated");
+        };
+        let LocalDaemonResponse::AgentSpawned { agent, .. } = owner(
+            &router,
+            serde_json::json!({
+                "SpawnAgent": {
+                    "session_id": kitchen.id(),
+                    "provider": "dev-stub",
+                    "alias": "Chef"
+                }
+            }),
+        )
+        .await
+        .expect("spawn Chef agent") else {
+            panic!("expected AgentSpawned");
+        };
+
+        // Focus Kitchen/Chef (even if caller passes a room_title, device-lock.json must strip it),
+        // then lock the phone.
+        device_screen(
+            &router,
+            serde_json::json!({
+                "Device": {
+                    "command": {
+                        "op": "lock",
+                        "action": "talk_to",
+                        "agent": {
+                            "session_id": kitchen.id(),
+                            "agent_id": agent.id(),
+                            "room_title": "Kitchen",
+                        }
+                    }
+                }
+            }),
+            true,
+        )
+        .await
+        .expect("set talk_to to Kitchen/Chef");
+        device_screen(
+            &router,
+            serde_json::json!({ "Device": { "command": { "op": "lock", "action": "lock" } } }),
+            true,
+        )
+        .await
+        .expect("lock phone");
+
+        (
+            kitchen.id().to_owned(),
+            agent.id().to_owned(),
+            assistant.thread.session_id,
+            assistant.thread.agent_id,
+        )
+    };
+
+    // 1. Restart while locked: own screen sees Kitchen/Chef with room_title, never SecretVaultRoom.
+    let restarted_app = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
+    ));
+    let restarted = CommandRouter::with_interactive_capacity(Arc::clone(&restarted_app), 4);
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock: locked_room },
+    } = device_screen(&restarted, status_req.clone(), true)
+        .await
+        .expect("locked status after restart")
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert!(locked_room.locked);
+    assert_eq!(
+        locked_room.talk_to,
+        Some(crate::local::LockTalkAgent {
+            follows_default: None,
+            kernel_id: None,
+            name: Some("Chef".to_owned()),
+            room_title: Some("kitchen".to_owned()),
+            session_id: kitchen_id,
+            agent_id: chef_id,
+        }),
+        "locked restart must expose agent name and Room title for focused Room agent"
+    );
+    let locked_room_json = serde_json::to_string(&locked_room).unwrap().to_lowercase();
+    assert!(
+        !locked_room_json.contains("secretvaultroom"),
+        "no other Room's name may pass the lock: {locked_room_json}"
+    );
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock: remote_lock },
+    } = device_screen(&restarted, status_req.clone(), false)
+        .await
+        .expect("remote locked status")
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert_eq!(remote_lock.talk_to, None);
+    let remote_json = serde_json::to_string(&remote_lock).unwrap().to_lowercase();
+    assert!(!remote_json.contains("kitchen") && !remote_json.contains("secretvaultroom"));
+
+    // 2. Switch focus to Assistant, lock, and restart: room_title must be absent and no Room leaks.
+    device_screen(
+        &restarted,
+        serde_json::json!({ "Device": { "command": { "op": "lock", "action": "unlock", "pin": "" } } }),
+        true,
+    )
+    .await
+    .expect("unlock without PIN");
+    device_screen(
+        &restarted,
+        serde_json::json!({
+            "Device": {
+                "command": {
+                    "op": "lock",
+                    "action": "talk_to",
+                    "agent": {
+                        "session_id": assistant_session_id,
+                        "agent_id": assistant_agent_id,
+                    }
+                }
+            }
+        }),
+        true,
+    )
+    .await
+    .expect("set talk_to to Assistant");
+    device_screen(
+        &restarted,
+        serde_json::json!({ "Device": { "command": { "op": "lock", "action": "lock" } } }),
+        true,
+    )
+    .await
+    .expect("lock phone for assistant");
+    drop(restarted);
+    drop(restarted_app);
+
+    let restarted2_app = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let restarted2 = CommandRouter::with_interactive_capacity(Arc::clone(&restarted2_app), 4);
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock {
+            lock: locked_assistant,
+        },
+    } = device_screen(&restarted2, status_req, true)
+        .await
+        .expect("locked status for assistant after restart")
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert!(locked_assistant.locked);
+    let talk_to = locked_assistant
+        .talk_to
+        .as_ref()
+        .expect("locked restart must expose assistant talk_to");
+    assert_eq!(
+        talk_to.room_title, None,
+        "assistant must have no room_title"
+    );
+    assert_eq!(talk_to.session_id, assistant_session_id);
+    assert_eq!(talk_to.agent_id, assistant_agent_id);
+    let locked_assistant_json = serde_json::to_string(&locked_assistant)
+        .unwrap()
+        .to_lowercase();
+    assert!(
+        !locked_assistant_json.contains("kitchen")
+            && !locked_assistant_json.contains("secretvaultroom"),
+        "no Room name may appear when assistant is focused: {locked_assistant_json}"
+    );
+
+    // CancelTalk via router: allowed on device's own screen (locked or unlocked), refused remotely,
+    // harmless when called twice, and never locks the unlocked screen.
+    let cancel_req =
+        serde_json::json!({ "Device": { "command": { "op": "lock", "action": "cancel_talk" } } });
+    assert!(
+        device_screen(&restarted2, cancel_req.clone(), false)
+            .await
+            .is_err(),
+        "remote client must not cancel talk"
+    );
+    device_screen(&restarted2, cancel_req.clone(), true)
+        .await
+        .expect("cancel_talk on locked own screen");
+    device_screen(
+        &restarted2,
+        serde_json::json!({ "Device": { "command": { "op": "lock", "action": "unlock", "pin": "" } } }),
+        true,
+    )
+    .await
+    .expect("unlock without PIN");
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock: after_cancel },
+    } = device_screen(&restarted2, cancel_req.clone(), true)
+        .await
+        .expect("cancel_talk on unlocked own screen")
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert!(
+        !after_cancel.locked,
+        "cancel_talk must not lock unlocked screen"
+    );
+    device_screen(&restarted2, cancel_req, true)
+        .await
+        .expect("second cancel_talk is harmless");
 }

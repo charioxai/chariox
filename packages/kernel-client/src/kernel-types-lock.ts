@@ -6,6 +6,8 @@ export type DeviceLockCommand =
   | { readonly action: "unlock"; readonly pin: string }
   /** Starts or stops listening on this device's own locked screen. */
   | { readonly action: "talk"; readonly on: boolean }
+  /** Cancels an active spoken turn on this device's own screen without sending or locking. */
+  | { readonly action: "cancel_talk" }
   /** Which agent the person sees on this device's own screen: a double press of the power key talks to it. */
   | { readonly action: "talk_to"; readonly agent?: LockTalkAgent }
   | { readonly action: "set_talk_while_locked"; readonly on: boolean }
@@ -21,6 +23,7 @@ export interface LockTalkAgent {
   readonly follows_default?: boolean
   readonly kernel_id?: string
   readonly name?: string
+  readonly room_title?: string
   readonly session_id: string
   readonly agent_id: string
 }
@@ -116,6 +119,8 @@ export interface LockTalk {
   readonly agent?: string
   /** What it has answered so far. */
   readonly answer?: string
+  /** True when listening ends on its own after speech stops (e.g. "Hey phone"). */
+  readonly auto_ends?: boolean
 }
 
 export interface DeviceLockResponse {

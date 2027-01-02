@@ -9,7 +9,7 @@ fn machines_without_asking_1015_snapshot_and_hash() {
     let bytes = include_bytes!("machines-without-asking-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "373cfa321b8d9387bb6b011408706c521148a53ea8ea4904c1b78117a83af9f5"
+        "354c5620d69e15e47c419a310af47c814daa108a8be9843be227bd18f58128d3"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

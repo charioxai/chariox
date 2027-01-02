@@ -473,6 +473,7 @@ impl KernelRuntimeState {
                 talk_owner,
                 Some(LockTalk {
                     agent: name.to_owned(),
+                    auto_ends: true,
                     ..LockTalk::new(LockTalkState::Listening)
                 }),
             );
@@ -632,6 +633,12 @@ impl KernelRuntimeState {
 
             let deliver_locked =
                 device.is_locked() && !unlocked_during_listen.load(Ordering::SeqCst);
+            if stopped_kind == Some(TalkStopSource::Cancel) {
+                drop(source);
+                device.clear_talk_for(talk_owner);
+                device.report_kiosk_talk_state_for(talk_owner, false, Some(wake_start_ms));
+                continue;
+            }
             let dark_end = stopped_kind == Some(TalkStopSource::DarkScreen);
             let has_newer_press = replaced_by_press
                 || signal
@@ -683,6 +690,7 @@ impl KernelRuntimeState {
                 focus: agent,
                 agent_name: name.clone(),
                 started_locked: deliver_locked,
+                started_ms: Some(wake_start_ms),
                 reply_tx,
                 _finishing_guard: device.begin_finishing_talk(),
             };

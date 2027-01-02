@@ -2940,6 +2940,7 @@ async fn row_2429_unlocked_talk_stays_unlocked_and_locking_in_between_restores_l
                         follows_default: None,
                         kernel_id: None,
                         name: None,
+                        room_title: None,
                         session_id: created_session.id().to_owned(),
                         agent_id: created_agent.id().to_owned(),
                     }),
@@ -3137,15 +3138,18 @@ async fn row_2942_device_focus_and_its_release_survive_restart_without_an_old_ch
         follows_default: None,
         kernel_id: None,
         name: None,
+        room_title: None,
         session_id: "session-assistant-2".into(),
         agent_id: "agent-assistant-2".into(),
     };
 
     let lock = LockController::new(path.clone());
     assert_eq!(lock.talk_to(), None);
+    let mut with_room = second.clone();
+    with_room.room_title = Some("Kitchen".into());
     lock.run_command(
         LockCommand::TalkTo {
-            agent: Some(second.clone()),
+            agent: Some(with_room),
         },
         None,
         async { false },
@@ -3153,6 +3157,11 @@ async fn row_2942_device_focus_and_its_release_survive_restart_without_an_old_ch
     .await
     .unwrap();
     assert_eq!(lock.talk_to(), Some(second.clone()));
+    let persisted_raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !persisted_raw.contains("room_title"),
+        "device-lock.json must never persist room_title (L26 rollback safety): {persisted_raw}"
+    );
 
     lock.run_command(LockCommand::SetTalkWhileLocked { on: true }, None, async {
         false

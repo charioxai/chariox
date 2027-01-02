@@ -12,7 +12,7 @@ fn provider_catalog_aliases_1012_snapshot_and_hash() {
     let bytes = include_bytes!("provider-catalog-aliases-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "d296a4d184209075e25bbc41f2b8c86cfa663195cbe10335dce6ad17c1c5df64"
+        "5bb7cf43ba23f17c7e7f9904c116d8ca6dea0a4f26c05099c087966301beccaf"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

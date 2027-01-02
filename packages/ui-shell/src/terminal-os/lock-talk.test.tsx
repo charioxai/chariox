@@ -1299,3 +1299,51 @@ test("row 2942: an offline default yields to a newly marked local assistant", as
   assert.equal(target, undefined)
   await shell.dispose()
 })
+
+test("Hey phone (auto_ends: true) never claims a press is needed on lock panel or lock talk strip, and tap still stops it", async t => {
+  const { url } = phoneAssistants()
+  const shell = await mount(t, { compact: true, url })
+  const asked: Array<{ op?: string; action?: string; on?: boolean }> = []
+  let lock: Record<string, unknown> = { ...locked, talk_while_locked: true, hey_phone_while_locked: true }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: { op?: string; action?: string; on?: boolean } } }).Device?.command
+    if (command?.op !== "lock") return send<T>(request)
+    asked.push(command)
+    return { Device: { result: { op: "lock", lock } } } as T
+  }
+  const emitLock = async (next: Record<string, unknown>) => {
+    lock = next
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1125 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  await emitLock(lock)
+
+  // Locked double press (auto_ends false/absent) on phone: shows exact power-button sentence.
+  await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35] } })
+  assert.equal(shell.doc.querySelector(".device-lock-talk-hint")?.textContent, "Press the power button or tap when done.")
+
+  // Locked "Hey phone" (auto_ends: true): must NOT claim a press is needed, while tapping mic still stops it.
+  await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35], auto_ends: true } })
+  const lockedHeyHint = shell.doc.querySelector(".device-lock-talk-hint")?.textContent?.trim() ?? ""
+  assert.equal(lockedHeyHint.toLowerCase().includes("press"), false, `Hey phone locked must not claim a press is needed (got: ${lockedHeyHint})`)
+  assert.equal(lockedHeyHint.toLowerCase().includes("when done"), false, `Hey phone locked must not claim tap when done (got: ${lockedHeyHint})`)
+  await shell.click("[data-action='lock-talk-stop']")
+  assert.ok(asked.some(c => c.action === "talk" && c.on === false), "tapping mic still stops Hey phone listening")
+
+  // Lock-screen talk strip (shell-only lock / PIN pad) also gates on !talk.auto_ends.
+  await emitLock({ ...lock, chariox_locked: false, shell_locked: true, talk: { state: "listening", agent: "Sol", words: "", levels: [35] } })
+  assert.equal(shell.doc.querySelector("[data-lock-talk-strip]")?.textContent, "Listening. Press the power button to stop.")
+  await emitLock({ ...lock, chariox_locked: false, shell_locked: true, talk: { state: "listening", agent: "Sol", words: "", levels: [35], auto_ends: true } })
+  assert.equal(shell.doc.querySelector("[data-lock-talk-strip]")?.textContent, "Listening.")
+
+  await shell.dispose()
+})
