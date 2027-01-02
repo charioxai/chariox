@@ -794,9 +794,7 @@ impl KernelRuntimeState {
             }
         }
 
-        let person_answer = if prepared.prompt.writer()
-            == Some(crate::session::PromptWriter::Person)
-        {
+        if self.owned.prompt_is_from_person(&prepared.prompt) {
             let source_key = format!("prompt:{}", prepared.prompt.id());
             if let Ok(Some(open)) = self.ambiguous_open_questions_for_message(
                 &prepared.session_id,
@@ -814,15 +812,7 @@ impl KernelRuntimeState {
                 );
                 prepared.prompt = prepared.prompt.with_hidden_system_context(merged);
             }
-            Some((
-                prepared.session_id.clone(),
-                prepared.prompt.target_agent_id().to_owned(),
-                source_key,
-                prepared.prompt.prompt().to_owned(),
-            ))
-        } else {
-            None
-        };
+        }
 
         {
             let owned = &self.owned;
@@ -1223,10 +1213,17 @@ impl KernelRuntimeState {
             let mut submission = submission;
             if let Ok(ref mut admitted_submission) = submission {
                 self.reconcile_delegated_prompt(delegated_parent, &prepared);
-                if let Some((session_id, target_agent_id, source_key, text)) = person_answer {
+                let admitted_prompt = match &admitted_submission.outcome {
+                    crate::session::PromptSubmissionOutcome::Started { prompt }
+                    | crate::session::PromptSubmissionOutcome::Queued { prompt } => prompt,
+                };
+                if self.owned.prompt_is_from_person(admitted_prompt) {
+                    let source_key = format!("prompt:{}", admitted_prompt.id());
+                    let target_agent_id = admitted_prompt.target_agent_id().to_owned();
+                    let text = admitted_prompt.prompt().to_owned();
                     match self
                         .settle_answered_questions_for_message(
-                            &session_id,
+                            &prepared.session_id,
                             &target_agent_id,
                             super::agent_question_settlement::QuestionAnswerSource::Person {
                                 text: &text,
@@ -1238,13 +1235,14 @@ impl KernelRuntimeState {
                         Ok(
                             super::agent_question_settlement::QuestionSettlementOutcome::Settled(_),
                         ) => {
-                            if let Ok(snapshot) = self.owned.session_snapshot(&session_id) {
+                            if let Ok(snapshot) = self.owned.session_snapshot(&prepared.session_id)
+                            {
                                 admitted_submission.session = snapshot;
                             }
                         }
                         Ok(_) => {}
                         Err(error) => {
-                            tracing::warn!(%error, session_id=%session_id, agent_id=%target_agent_id, "answered question settlement failed after person prompt");
+                            tracing::warn!(%error, session_id=%prepared.session_id, agent_id=%target_agent_id, "answered question settlement failed after person prompt");
                         }
                     }
                 }

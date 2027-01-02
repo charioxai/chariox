@@ -964,8 +964,81 @@ async fn non_person_prompts_never_settle_question_cards_live_or_on_replay() {
         "internal echo prompt must not close question card"
     );
 
-    // Replay with non-person history entries (prompt_author set, or internal echo merge_key)
-    // must also leave the card open.
+    // Live phone-call / scheduled prompt attributed via `agent-schedules:<room>` attachment
+    // without pre-populated `source_attribution` must not close the card.
+    let trigger_att_id = t
+        .runtime
+        .owned
+        .ensure_agent_trigger_attachment(&t.room)
+        .unwrap();
+    let phone_call_prompt = PromptQueueItem::new(
+        "phone-call-1",
+        &trigger_att_id,
+        &t.g,
+        "Spoken call turn",
+        PromptStatus::Queued,
+    );
+    let phone_res = t
+        .runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: t.room.clone(),
+            prompt: phone_call_prompt,
+            force_queue: true,
+            refresh_projection: true,
+        })
+        .await;
+    assert!(
+        phone_res.is_ok(),
+        "phone-call prompt admission failed: {:?}",
+        phone_res.err()
+    );
+    assert!(
+        has_card(&t, &card),
+        "agent-schedules / phone-call prompt must not close question card"
+    );
+
+    // Live metaagent pending-draft prompt attributed via `metaagent:*` attachment without
+    // pre-populated `source_attribution` must not close the card.
+    let meta_att_id = t
+        .runtime
+        .owned
+        .attach(crate::attachment::AttachRequest::new(
+            &t.room,
+            format!("metaagent:{}:task", t.g),
+            crate::attachment::ClientCapabilityLevel::AutomationOnly,
+        ))
+        .unwrap()
+        .id()
+        .to_string();
+    let draft_prompt = PromptQueueItem::new(
+        "pending-draft:task-1",
+        &meta_att_id,
+        &t.g,
+        "Queued metaagent task",
+        PromptStatus::Queued,
+    );
+    let draft_res = t
+        .runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: t.room.clone(),
+            prompt: draft_prompt,
+            force_queue: true,
+            refresh_projection: true,
+        })
+        .await;
+    assert!(
+        draft_res.is_ok(),
+        "metaagent draft prompt admission failed: {:?}",
+        draft_res.err()
+    );
+    assert!(
+        has_card(&t, &card),
+        "metaagent pending-draft prompt must not close question card"
+    );
+
+    // Replay with non-person history entries (prompt_author set, internal echo merge_key,
+    // phone-call / pending-draft merge_keys, and agent-schedules attachment) must also leave the
+    // card open.
     let later = crate::session::unix_epoch_ms() + 10;
     let mut authored_entry = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
         &t.room,
@@ -987,24 +1060,47 @@ async fn non_person_prompts_never_settle_question_cards_live_or_on_replay() {
         )
         .unwrap();
 
-    let mut internal_entry = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
-        &t.room,
-        "person-web-att",
-        &t.g,
-        "Resume after usage limit",
-        &[],
-    );
-    internal_entry.timestamp_ms = later + 1;
-    internal_entry.prompt_origin = Some(crate::session::PromptOrigin::Chariox);
-    internal_entry.merge_key = Some("prompt:usage-resume-history-1".into());
-    t.runtime
-        .owned
-        .operational_history_store
-        .append_transcript(
-            &internal_entry,
-            crate::history::HistoryEventTurnContext::default(),
-        )
-        .unwrap();
+    for (offset, (att, merge_key, text)) in [
+        (
+            "person-web-att",
+            "prompt:usage-resume-history-1",
+            "Resume after usage limit",
+        ),
+        (
+            trigger_att_id.as_str(),
+            "prompt:scheduled-history-1",
+            "Scheduled trigger prompt",
+        ),
+        (
+            "detached-att-after-restart",
+            "prompt:phone-call-history-1",
+            "Phone call after restart",
+        ),
+        (
+            "detached-att-after-restart",
+            "prompt:pending-draft:history-1",
+            "Pending draft after restart",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut entry = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+            &t.room,
+            att,
+            &t.g,
+            text,
+            &[],
+        );
+        entry.timestamp_ms = later + 1 + offset as u64;
+        entry.prompt_origin = Some(crate::session::PromptOrigin::Chariox);
+        entry.merge_key = Some(merge_key.into());
+        t.runtime
+            .owned
+            .operational_history_store
+            .append_transcript(&entry, crate::history::HistoryEventTurnContext::default())
+            .unwrap();
+    }
 
     t.runtime
         .settle_leftover_answered_questions()

@@ -264,6 +264,49 @@ impl KernelRuntimeOwnedState {
         };
         Ok(updated.state != ExecutionState::Blocked)
     }
+    fn attachment_is_not_a_persons(&self, attachment_id: &str) -> bool {
+        crate::scheduler::runtime::is_workflow_prompt_attachment(attachment_id)
+            || attachment_id.starts_with("agent-message-")
+            || crate::session::is_not_a_persons_client(attachment_id)
+            || self
+                .attachment_store
+                .get_attachment(attachment_id)
+                .ok()
+                .is_some_and(|att| crate::session::is_not_a_persons_client(att.client_id()))
+    }
+
+    pub fn prompt_is_from_person(&self, prompt: &crate::session::PromptQueueItem) -> bool {
+        prompt.writer() == Some(crate::session::PromptWriter::Person)
+            && !is_non_person_prompt_id(prompt.id())
+            && !self.attachment_is_not_a_persons(prompt.source_attachment_id())
+    }
+
+    fn is_person_history_prompt(&self, entry: &crate::history::SessionHistoryEntry) -> bool {
+        if entry.kind != crate::history::SessionHistoryEntryKind::UserPrompt {
+            return false;
+        }
+        if entry.prompt_origin != Some(crate::session::PromptOrigin::Chariox) {
+            return false;
+        }
+        if entry.prompt_author.is_some() {
+            return false;
+        }
+        if entry
+            .merge_key
+            .as_deref()
+            .is_some_and(|key| is_non_person_prompt_id(prompt_id_from_history_merge_key(key)))
+        {
+            return false;
+        }
+        if entry
+            .source_attachment_id
+            .as_deref()
+            .is_some_and(|att| self.attachment_is_not_a_persons(att))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 fn prompt_id_from_history_merge_key(key: &str) -> &str {
@@ -273,32 +316,12 @@ fn prompt_id_from_history_merge_key(key: &str) -> &str {
         .unwrap_or(key)
 }
 
-fn is_person_history_prompt(entry: &crate::history::SessionHistoryEntry) -> bool {
-    if entry.kind != crate::history::SessionHistoryEntryKind::UserPrompt {
-        return false;
-    }
-    if entry.prompt_origin != Some(crate::session::PromptOrigin::Chariox) {
-        return false;
-    }
-    if entry.prompt_author.is_some() {
-        return false;
-    }
-    if entry.merge_key.as_deref().is_some_and(|key| {
-        let id = prompt_id_from_history_merge_key(key);
-        id.starts_with("agent-event-")
-            || id.starts_with("task-correction-")
-            || crate::session::is_internal_prompt_echo_id(id)
-    }) {
-        return false;
-    }
-    if entry.source_attachment_id.as_deref().is_some_and(|att| {
-        crate::scheduler::runtime::is_workflow_prompt_attachment(att)
-            || att.starts_with("agent-message-")
-            || att.starts_with("agent-schedules:")
-    }) {
-        return false;
-    }
-    true
+fn is_non_person_prompt_id(id: &str) -> bool {
+    id.starts_with("agent-event-")
+        || id.starts_with("task-correction-")
+        || id.starts_with("phone-call-")
+        || id.starts_with("pending-draft:")
+        || crate::session::is_internal_prompt_echo_id(id)
 }
 
 impl KernelRuntimeState {
@@ -475,7 +498,7 @@ impl KernelRuntimeState {
                     });
                     if entry.timestamp_ms > min_ts
                         && !is_own_prompt
-                        && is_person_history_prompt(&entry)
+                        && self.owned.is_person_history_prompt(&entry)
                     {
                         let key = entry
                             .merge_key
