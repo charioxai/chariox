@@ -1055,7 +1055,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
         <div className="device-lock-talk-strip" role="status" data-lock-talk-strip>
           <ListensMark />
           <IconMicrophone size={16} stroke={1.9} aria-hidden="true" />
-          <span>{onPhone ? "Listening. Press the power button to stop." : "Listening."}</span>
+          <span>{onPhone && !talk.auto_ends ? "Listening. Press the power button to stop." : "Listening."}</span>
         </div>
       ) : null}
       {blanked ? null : stage === "cover" ? (
