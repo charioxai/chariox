@@ -4,6 +4,69 @@ import type {
 } from "./kernel-types.js"
 import { machineApprovalReceipts } from "./machine-approval-receipts.js"
 
+const COMPACT_RECEIPT_TRACKED_FIELDS = [
+  "agents",
+  "queued_prompts",
+  "active_interactions",
+  "machine_approval_receipts",
+  "agent_work",
+  "agent_wakes",
+  "workflows",
+  "workflow_publications",
+  "workflow_runs",
+  "workflow_runtime_instances",
+  "workflow_prompt_queues",
+  "workflow_queued_prompts",
+  "workflow_schedules",
+  "workflow_consoles",
+  "external_provider_imports",
+  "prompt_states",
+  "agent_activity",
+  "agent_activity_revision",
+] as const
+
+const compactedSessionOmittedFields = new WeakMap<object, ReadonlySet<string>>()
+const compactedSessionPatchedAgents = new WeakMap<object, unknown>()
+
+export function isCompactedSessionReceipt(session: unknown): boolean {
+  return Boolean(session && typeof session === "object" && compactedSessionOmittedFields.has(session))
+}
+
+export function compactedSessionOmittedFieldSet(session: unknown): ReadonlySet<string> | null {
+  return session && typeof session === "object" ? (compactedSessionOmittedFields.get(session) ?? null) : null
+}
+
+export function withCompactedReceiptAgent<T extends object, A extends { id: string }>(
+  session: T,
+  agent: A | null | undefined,
+): T {
+  if (agent && session && typeof session === "object") {
+    const hasAgents = Array.isArray((session as { agents?: unknown }).agents)
+    if (compactedSessionOmittedFields.has(session) || !hasAgents) {
+      compactedSessionPatchedAgents.set(session, agent)
+    }
+  }
+  return session
+}
+
+export function compactedReceiptPatchedAgent<A = unknown>(session: unknown): A | null {
+  return session && typeof session === "object"
+    ? ((compactedSessionPatchedAgents.get(session) as A | undefined) ?? null)
+    : null
+}
+
+export function copyCompactedSessionReceiptMeta<T extends object>(source: unknown, target: T): T {
+  const omitted = compactedSessionOmittedFieldSet(source)
+  if (omitted) {
+    compactedSessionOmittedFields.set(target, omitted)
+  }
+  const patchedAgent = compactedReceiptPatchedAgent(source)
+  if (patchedAgent !== null) {
+    compactedSessionPatchedAgents.set(target, patchedAgent)
+  }
+  return target
+}
+
 export function normalizeAgentPromptState(
   state: Partial<AgentPromptState> | null | undefined,
 ): AgentPromptState {
@@ -14,6 +77,16 @@ export function normalizeAgentPromptState(
 }
 
 export function normalizeRuntimeSession(session: RuntimeSession): RuntimeSession {
+  const inheritedOmitted = compactedSessionOmittedFieldSet(session)
+  const isCompactReceipt = inheritedOmitted !== null || !Array.isArray(session.agents)
+  const omittedFields = isCompactReceipt
+    ? new Set<string>(
+      inheritedOmitted
+        ?? COMPACT_RECEIPT_TRACKED_FIELDS.filter(
+          (field) => (session as unknown as Record<string, unknown>)[field] === undefined,
+        ),
+    )
+    : null
   const { workflow_watchdogs: legacyWorkflowWatchdogs, ...sessionWithoutLegacyWorkflowWatchdogs } = session
   const agentIds = runtimeSessionAgentIds(session)
   const promptStates = isPlainObject(session.prompt_states)
@@ -34,6 +107,7 @@ export function normalizeRuntimeSession(session: RuntimeSession): RuntimeSession
 
   const normalized: RuntimeSession = {
     ...sessionWithoutLegacyWorkflowWatchdogs,
+    agents: Array.isArray(session.agents) ? session.agents : [],
     queued_prompts: Array.isArray(session.queued_prompts) ? session.queued_prompts : [],
     active_interactions: Array.isArray(session.active_interactions) ? session.active_interactions : [],
     machine_approval_receipts: machineApprovalReceipts(session.machine_approval_receipts),
@@ -62,6 +136,9 @@ export function normalizeRuntimeSession(session: RuntimeSession): RuntimeSession
     normalized.agent_activity = filterRuntimeSessionAgentRecord(normalized.agent_activity, agentIds)
   } else if (normalized.agent_activity !== undefined) {
     delete normalized.agent_activity
+  }
+  if (omittedFields) {
+    compactedSessionOmittedFields.set(normalized, omittedFields)
   }
   return normalized
 }

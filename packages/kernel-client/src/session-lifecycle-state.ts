@@ -1,3 +1,4 @@
+import { isCompactedSessionReceipt } from "./runtime-session-normalization.js"
 import type { AgentInstance, RuntimeSession } from "./kernel-types.js"
 import { sessionFocusedAgentId } from "./session-runtime-transition.js"
 
@@ -160,7 +161,8 @@ export function sessionListEntryFromSession(
 export function isCompleteSessionSnapshot(
   session: Pick<RuntimeSession, "id"> & Partial<RuntimeSession>,
 ): session is RuntimeSession {
-  return typeof session.workspace_id === "string"
+  return !isCompactedSessionReceipt(session)
+    && typeof session.workspace_id === "string"
     && typeof session.worktree_id === "string"
     && typeof session.created_at_ms === "number"
     && Number.isFinite(session.created_at_ms)

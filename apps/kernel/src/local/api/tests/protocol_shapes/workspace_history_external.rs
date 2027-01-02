@@ -189,7 +189,7 @@ fn local_daemon_protocol_workspace_live_sync_status_shape_is_versioned() {
     let hash = Sha256::digest(serialized.as_bytes());
     assert_eq!(
         format!("{hash:x}"),
-        "0a444d46ff63f4f6be8776ea245eb4db58b62148dcd87cf5b9f3d7fefa30b38d"
+        "254ff23221312c8053ae1e7d0c8a92bcc38ee6aa0096a5890138e268b19eb0a1"
     );
 }
 
@@ -310,6 +310,7 @@ fn local_daemon_protocol_session_history_outline_shape_is_versioned() {
             notices: Vec::new(),
         }],
         notices: Vec::new(),
+        remaining_agent_ids: Vec::new(),
     };
     let blob_response = LocalDaemonResponse::SessionHistoryBlobContent {
         blob_id: "history:11:11".to_string(),
@@ -1255,6 +1256,6 @@ fn local_daemon_protocol_session_process_memory_outcomes_are_versioned() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "4b951a2edca24e2b03ad6b4544e5d5caa5f308639dc7e14dd3bf77849719a1cd"
+        "9a1b945c912ad79f785192d6bd08ca21399cb7cc9b3d8ecd75bbdc315b1a402e"
     );
 }

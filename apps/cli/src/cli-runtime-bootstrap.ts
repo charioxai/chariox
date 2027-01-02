@@ -1,3 +1,4 @@
+import { isCompactedSessionReceipt } from "@chariox/kernel-client/runtime-session-normalization"
 import { getClientCatalogRevisions } from "./client-catalog-api.js"
 import { startPairedRelayRenewal } from "./paired-relay-renewal.js"
 import { issueCloudPairingBootstrapToken } from "./cloud-client.js"
@@ -358,7 +359,7 @@ export function buildDetachedBootstrap(
   }
 }
 
-async function bootstrapAttachedSessionWithRuntimeDeps(
+export async function bootstrapAttachedSessionWithRuntimeDeps(
   client: LocalIpcClient,
   options: CliOptions,
   workspace: string,
@@ -403,6 +404,9 @@ async function bootstrapAttachedSessionWithRuntimeDeps(
     getPromptInputHistory,
     resolveVisibleAgentId: (session, nextPreferences) => {
       const focusedAgentId = sessionFocusedAgentId(session)
+      if (isCompactedSessionReceipt(session) || !Array.isArray(session.agents)) {
+        return focusedAgentId
+      }
       return selectResponsePaneAgents(
         session.agents,
         focusedAgentId,

@@ -20,6 +20,8 @@ export type SessionHistoryOutlineWithBlobs = Omit<SessionHistoryOutline, "agents
   agents: (SessionHistoryOutline["agents"][number] & { loadedBlobs: SessionHistoryBlobContent[] })[]
 }
 
+const CLI_OUTLINE_AGENT_BATCH_SIZE = 24
+
 export async function getSessionHistoryOutline(
   client: LocalIpcClient,
   sessionId: string,
@@ -27,16 +29,37 @@ export async function getSessionHistoryOutline(
   latestPromptCount = 4,
   cursor: SessionHistoryOutlineCursor | null = null,
 ): Promise<SessionHistoryOutlineWithBlobs> {
-  const response = await client.send<Record<string, unknown>>(
-    getSessionHistoryOutlineRequest(sessionId, agentIds, latestPromptCount, cursor, true),
-  )
-  const outline = expectVariant<SessionHistoryOutline>(response, "SessionHistoryOutline")
-  if (!Array.isArray(outline.agents)) {
-    throw new Error("The kernel returned an unexpected session history outline.")
+  const pending = [...agentIds]
+  const allAgents: SessionHistoryOutline["agents"][number][] = []
+  let firstNotices: SessionHistoryOutline["notices"] | undefined
+  let firstCall = true
+  while (firstCall || pending.length > 0) {
+    firstCall = false
+    const batch = pending.splice(0, CLI_OUTLINE_AGENT_BATCH_SIZE)
+    const response = await client.send<Record<string, unknown>>(
+      getSessionHistoryOutlineRequest(sessionId, batch, latestPromptCount, cursor, true),
+    )
+    const outline = expectVariant<SessionHistoryOutline>(response, "SessionHistoryOutline")
+    if (!Array.isArray(outline.agents)) {
+      throw new Error("The kernel returned an unexpected session history outline.")
+    }
+    if (firstNotices === undefined && outline.notices !== undefined) {
+      firstNotices = outline.notices
+    }
+    allAgents.push(...outline.agents)
+    const remaining = Array.isArray(outline.remaining_agent_ids)
+      ? outline.remaining_agent_ids.filter((id): id is string => typeof id === "string")
+      : []
+    if (remaining.length > 0) {
+      if (outline.agents.length === 0 || (batch.length > 0 && remaining.length >= batch.length)) {
+        break
+      }
+      pending.unshift(...remaining)
+    }
   }
   return {
-    ...outline,
-    agents: await Promise.all(outline.agents.map(async (agent) => ({
+    ...(firstNotices !== undefined ? { notices: firstNotices } : {}),
+    agents: await Promise.all(allAgents.map(async (agent) => ({
       ...agent,
       loadedBlobs: agent.prefetched_blobs ?? await getSessionHistoryBlobContents(client, sessionId, agent.agent_id, sessionHistoryOutlinePrefetchBlobIds(agent)),
     }))),

@@ -1,3 +1,4 @@
+import { withCompactedReceiptAgent } from "@chariox/kernel-client/runtime-session-normalization"
 import {
   normalizeRuntimeSession,
   type AgentInstance,
@@ -65,7 +66,7 @@ export async function aliasAgent(
   const payload = expectVariant<{ session: RuntimeSession; agent: AgentInstance }>(response, "AgentAliased")
   return {
     ...payload,
-    session: normalizeRuntimeSession(payload.session),
+    session: withCompactedReceiptAgent(normalizeRuntimeSession(payload.session), payload.agent),
   }
 }
 
@@ -155,7 +156,7 @@ export async function forkAgent(
   const payload = expectVariant<AgentForkPayload>(response, "AgentForked")
   return {
     ...payload,
-    session: normalizeRuntimeSession(payload.session),
+    session: withCompactedReceiptAgent(normalizeRuntimeSession(payload.session), payload.agent),
   }
 }
 
@@ -196,7 +197,7 @@ export async function updateAgentConfig(
   const payload = expectVariant<{ session: RuntimeSession; agent: AgentInstance }>(response, "AgentConfigUpdated")
   return {
     ...payload,
-    session: normalizeRuntimeSession(payload.session),
+    session: withCompactedReceiptAgent(normalizeRuntimeSession(payload.session), payload.agent),
   }
 }
 
@@ -220,7 +221,7 @@ export async function updateAgentProfile(
   const payload = expectVariant<{ session: RuntimeSession; agent: AgentInstance }>(response, "AgentProfileUpdated")
   return {
     ...payload,
-    session: normalizeRuntimeSession(payload.session),
+    session: withCompactedReceiptAgent(normalizeRuntimeSession(payload.session), payload.agent),
   }
 }
 
@@ -240,7 +241,7 @@ export async function updateAgentSubstitutes(
   const payload = expectVariant<{ session: RuntimeSession; agent: AgentInstance }>(response, "AgentConfigUpdated")
   return {
     ...payload,
-    session: normalizeRuntimeSession(payload.session),
+    session: withCompactedReceiptAgent(normalizeRuntimeSession(payload.session), payload.agent),
   }
 }
 

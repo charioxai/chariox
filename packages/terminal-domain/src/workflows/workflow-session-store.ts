@@ -319,12 +319,15 @@ export class WorkflowSessionStore {
       const incoming = tasks.get(observed.work_id)
       if (!incoming || observed.revision > incoming.revision) tasks.set(observed.work_id, observed)
     }
+    const activeInteractions = sessionActiveInteractions(nextSession) ?? sessionActiveInteractions(previous)
     this.sessionsById.set(nextSession.id, {
       ...nextSession,
+      agents: nextSession.agents ?? previous.agents,
+      ...(activeInteractions ? { active_interactions: activeInteractions } : {}),
       workflows: nextSession.workflows ?? previous.workflows,
       workflow_runs: [...incomingRuns, ...retainedRuns],
       agent_work: [...tasks.values()],
-    })
+    } as RuntimeSessionSummary)
   }
 
   private projectPendingDesignOps(session: RuntimeSessionSummary): RuntimeSessionSummary {

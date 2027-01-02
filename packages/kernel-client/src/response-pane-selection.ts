@@ -15,22 +15,23 @@ export type ResponsePaneSelection<T extends ResponsePaneAgent> = {
 }
 
 export function selectResponsePaneAgents<T extends ResponsePaneAgent>(
-  agents: readonly T[],
+  agents: readonly T[] | undefined | null,
   focusedAgentId: string | null | undefined,
   split: boolean,
   maxAgentsPerScreen = 3,
 ): ResponsePaneSelection<T> {
-  const firstAgent = agents[0] ?? null
+  const safeAgents = Array.isArray(agents) ? agents : []
+  const firstAgent = safeAgents[0] ?? null
 
   if (split) {
     const perScreen = Number.isFinite(maxAgentsPerScreen) ? Math.max(1, Math.floor(maxAgentsPerScreen)) : 3
     const focusedIndex = Math.max(
       0,
-      agents.findIndex((agent) => agent.id === focusedAgentId),
+      safeAgents.findIndex((agent) => agent.id === focusedAgentId),
     )
     const screenIndex = Math.floor(focusedIndex / perScreen)
-    const screenCount = Math.max(1, Math.ceil(agents.length / perScreen))
-    const visibleAgents = agents.slice(
+    const screenCount = Math.max(1, Math.ceil(safeAgents.length / perScreen))
+    const visibleAgents = safeAgents.slice(
       screenIndex * perScreen,
       screenIndex * perScreen + perScreen,
     )
@@ -48,7 +49,7 @@ export function selectResponsePaneAgents<T extends ResponsePaneAgent>(
     }
   }
 
-  const focused = agents.find((agent) => agent.id === focusedAgentId) ?? firstAgent
+  const focused = safeAgents.find((agent) => agent.id === focusedAgentId) ?? firstAgent
   return {
     visibleAgents: focused ? [focused] : [],
     primary: focused,

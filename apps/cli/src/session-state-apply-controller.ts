@@ -1,5 +1,10 @@
 import {
+  compactedReceiptPatchedAgent,
+  compactedSessionOmittedFieldSet,
+} from "@chariox/kernel-client/runtime-session-normalization"
+import {
   normalizeRuntimeSession,
+  type AgentInstance,
   type RuntimeSession,
 } from "./cli-types.js"
 import type { MultiAgentResponseLayout } from "./preferences.js"
@@ -60,12 +65,61 @@ export type SessionStateApplyControllerDeps = {
   refreshSplitPaneFocusRepaint: () => void
 }
 
+const COMPACT_RECEIPT_PRESERVED_FIELDS = [
+  "agents",
+  "queued_prompts",
+  "active_interactions",
+  "machine_approval_receipts",
+  "agent_work",
+  "agent_wakes",
+  "workflows",
+  "workflow_publications",
+  "workflow_runs",
+  "workflow_runtime_instances",
+  "workflow_prompt_queues",
+  "workflow_queued_prompts",
+  "workflow_schedules",
+  "workflow_consoles",
+  "external_provider_imports",
+  "prompt_states",
+  "agent_activity",
+  "agent_activity_revision",
+] as const
+
+function mergeCompactedSessionReceipt(
+  currentSession: RuntimeSession,
+  incomingSession: RuntimeSession,
+): RuntimeSession {
+  const omitted = compactedSessionOmittedFieldSet(incomingSession)
+  const isCompact = omitted !== null || !Array.isArray(incomingSession.agents)
+  if (!isCompact || currentSession.id !== incomingSession.id) {
+    return incomingSession
+  }
+  const merged: Record<string, unknown> = { ...incomingSession }
+  const currentRecord = currentSession as unknown as Record<string, unknown>
+  for (const field of COMPACT_RECEIPT_PRESERVED_FIELDS) {
+    const wasOmitted = omitted ? omitted.has(field) : merged[field] === undefined
+    if (wasOmitted && currentRecord[field] !== undefined) {
+      merged[field] = currentRecord[field]
+    }
+  }
+  const patchedAgent = compactedReceiptPatchedAgent<AgentInstance>(incomingSession)
+  if (patchedAgent && Array.isArray(merged.agents)) {
+    const currentAgents = merged.agents as AgentInstance[]
+    const exists = currentAgents.some((entry) => entry.id === patchedAgent.id)
+    merged.agents = exists
+      ? currentAgents.map((entry) => entry.id === patchedAgent.id ? patchedAgent : entry)
+      : [...currentAgents, patchedAgent]
+  }
+  return merged as unknown as RuntimeSession
+}
+
 export function createSessionStateApplyController(
   deps: SessionStateApplyControllerDeps,
 ) {
   const apply = (incomingSession: RuntimeSession) => {
     const currentSession = deps.getSession()
-    const nextSession = normalizeRuntimeSession(incomingSession)
+    const nextSession = normalizeRuntimeSession(mergeCompactedSessionReceipt(currentSession, incomingSession))
     if (incomingSession.room_workflows && Array.isArray(incomingSession.room_workflows.workflows) && currentSession.id === nextSession.id) {
       // Room reads carry workflow membership. Definitions and run details arrive through editor reads and workflow events.
       const ids = new Set(incomingSession.room_workflows.workflows.map(workflow => workflow.workflow_id))

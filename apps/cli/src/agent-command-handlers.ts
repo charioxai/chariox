@@ -1,3 +1,4 @@
+import { withCompactedReceiptAgent } from "@chariox/kernel-client/runtime-session-normalization"
 import type { ParsedSlashCommand } from "./commands.js"
 import { formatAgentWakeLines } from "@chariox/kernel-client/agent-wake-status"
 import {
@@ -246,8 +247,9 @@ export async function handleAgentForkCommand(
   }
 
   const payload = await deps.forkAgent(args[0] ?? null, null)
-  deps.applySessionState(payload.session)
-  await deps.refreshAgentPanes(payload.session)
+  const nextSession = withCompactedReceiptAgent(payload.session, payload.agent)
+  deps.applySessionState(nextSession)
+  await deps.refreshAgentPanes(deps.sessionState?.() ?? nextSession)
   deps.setProviderRunState(payload.provider_run)
   deps.rebuildTranscript()
   deps.appendNotice(`forked ${payload.source_agent_id} as ${deps.formatAgentLabel(payload.agent)}`)

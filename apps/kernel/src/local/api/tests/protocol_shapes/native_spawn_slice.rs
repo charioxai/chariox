@@ -330,7 +330,7 @@ fn local_daemon_protocol_turn_undo_and_agent_fork_shape_is_versioned() {
     let hash = Sha256::digest(serialized.as_bytes());
     assert_eq!(
         format!("{hash:x}"),
-        "dff64733b8c72a77d8d9724a365df180192f3aa96fa57cd81efc13714e2492c3"
+        "6a7a9d9fb443a96809223fb7caae9c58a3278dd41be822140a003940cf5879af"
     );
 }
 

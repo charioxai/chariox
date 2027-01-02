@@ -14,6 +14,7 @@ import type { CharioxPreferences } from "./preferences.js"
 import { DEFAULT_THEME_REGISTRY } from "./theme-registry.js"
 import { createCliRelayIdentityStore } from "./cli-relay-identity-store.js"
 import {
+  bootstrapAttachedSessionWithRuntimeDeps,
   bootstrapCliRuntime,
   buildDetachedBootstrap,
   type CliRuntimeBootstrapDeps,
@@ -675,3 +676,121 @@ test(`Cloud pairing ${source} bootstrap keeps commands and events across repeate
   }
 })
 }
+
+test("bootstrapCliRuntime --session <alias> tolerates compacted SessionResolved receipt without agents", async () => {
+  const fullSession = {
+    id: "session-alias-1",
+    alias: "my-room",
+    workspace_id: "/repo",
+    worktree_id: "/repo",
+    created_at_ms: 1,
+    status: "Active",
+    active_provider_run_id: null,
+    focused_agent_id: "agent-1",
+    agents: [
+      {
+        id: "agent-1",
+        agent_ref: "a1",
+        session_id: "session-alias-1",
+        alias: "worker",
+        provider: "codex",
+        model: "gpt-5",
+        worktree_id: "/repo",
+        state: "Idle",
+        is_processing: false,
+        grid_row: 0,
+        grid_col: 0,
+        grid_row_span: 1,
+        grid_col_span: 1,
+        created_at_ms: 1,
+        last_activity_at_ms: 1,
+      },
+    ],
+    queued_prompts: [],
+  }
+  const fakeClient = {
+    send: async (request: Record<string, unknown>) => {
+      if ("ResolveSession" in request) {
+        return {
+          SessionResolved: {
+            session: {
+              id: "session-alias-1",
+              alias: "my-room",
+              workspace_id: "/repo",
+              worktree_id: "/repo",
+              created_at_ms: 1,
+              status: "Active",
+              active_provider_run_id: null,
+              focused_agent_id: "agent-1",
+            },
+          },
+        }
+      }
+      if ("AttachSessionView" in request) {
+        return {
+          SessionViewAttached: {
+            attachment: { id: "att-1", session_id: "session-alias-1" },
+            state: { SessionState: { session: fullSession, processes: [] } },
+            history: { SessionHistoryOutline: { agents: [], remaining_agent_ids: [] } },
+          },
+        }
+      }
+      if ("AttachToSession" in request) {
+        return { SessionAttached: { attachment: { id: "att-1", session_id: "session-alias-1" } } }
+      }
+      if ("GetSessionState" in request) {
+        return { SessionState: { session: fullSession } }
+      }
+      if ("GetProviderCatalog" in request) {
+        return { ProviderCatalog: { providers: [] } }
+      }
+      if ("GetProviderCommandCatalogs" in request) {
+        return { ProviderCommandCatalogs: { catalogs: [] } }
+      }
+      if ("GetTerminalCommandCatalog" in request) {
+        return { TerminalCommandCatalog: { commands: [] } }
+      }
+      if ("GetSessionHistoryOutline" in request) {
+        return { SessionHistoryOutline: { agents: [], remaining_agent_ids: [] } }
+      }
+      if ("GetPromptInputHistory" in request) {
+        return { PromptInputHistory: { entries: [] } }
+      }
+      if ("GetCredentialVaultStatus" in request) {
+        return { CredentialVaultStatus: { locked: false, configured: false } }
+      }
+      if ("GetUserConfig" in request) {
+        return { UserConfig: { config: {} } }
+      }
+      if ("ListProviderAccountProfiles" in request) {
+        return { ProviderAccountProfilesListed: { profiles: [] } }
+      }
+      if ("GetClientCatalogRevisions" in request) {
+        return { ClientCatalogRevisions: { revisions: {} } }
+      }
+      if ("ListSessions" in request) {
+        return { SessionsListed: { sessions: [] } }
+      }
+      if ("CatchUpAttachedSession" in request) {
+        return { AttachedSessionCaughtUp: { session: fullSession, history: [], cursor: null } }
+      }
+      return {}
+    },
+    close: async () => {},
+    onKernelEvent: () => () => {},
+    subscribeToKernelEvents: async () => {},
+  }
+  const deps = createDeps({
+    parseArgs,
+    createClient: () => fakeClient as never,
+    bootstrapAttachedSession: bootstrapAttachedSessionWithRuntimeDeps,
+  })
+  const result = await bootstrapCliRuntime(
+    { argv: ["--session", "my-room"], cwd: "/repo" },
+    deps,
+  )
+  assert.equal(result.kind, "ready")
+  if (result.kind !== "ready") throw new Error("expected ready")
+  assert.equal(result.bootstrap.binding?.session.id, "session-alias-1")
+  assert.equal(result.bootstrap.binding?.session.agents.length, 1)
+})

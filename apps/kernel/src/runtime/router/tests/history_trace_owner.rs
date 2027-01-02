@@ -74,7 +74,7 @@ async fn a_private_member_cannot_read_another_users_agent_history() {
     assert!(
         matches!(
             &outline,
-            Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices })
+            Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices, .. })
                 if agents.iter().all(|agent| agent.agent_id != owner_agent_id)
                     && notices.len() == 1
                     && notices[0].entry.agent_id.is_none()
@@ -121,7 +121,7 @@ async fn a_private_member_cannot_read_another_users_agent_history() {
     assert!(
         matches!(
             &owner_outline,
-            Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices })
+            Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices, .. })
                 if agents.iter().any(|agent| {
                     agent.agent_id == owner_agent_id
                         && agent
@@ -167,7 +167,10 @@ async fn the_owner_reads_the_history_outline_of_sub_agents_at_any_depth() {
     );
     let command = KernelCommand::from_local_request("sub-agent-history", None, None, &request);
     let outline = router.dispatch(command, request).await;
-    let Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices }) = &outline else {
+    let Ok(LocalDaemonResponse::SessionHistoryOutline {
+        agents, notices, ..
+    }) = &outline
+    else {
         panic!("the owner's outline of their sub-agents failed: {outline:?}");
     };
     assert!(

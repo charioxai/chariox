@@ -1,3 +1,4 @@
+import { withCompactedReceiptAgent } from "@chariox/kernel-client/runtime-session-normalization"
 import type {
   AgentInstance,
   ProviderAccountProfile,
@@ -92,8 +93,8 @@ export async function handleAgentAliasCommand(
   const shouldClearAgentAlias = rawAlias === "clear" || rawAlias === "none" || rawAlias === "-"
   try {
     const payload = await deps.aliasAgent(deps.sessionState().id, resolved.agent.id, shouldClearAgentAlias ? "" : rawAlias)
-    deps.applySessionState(payload.session)
-    await deps.refreshAgentPanes(payload.session)
+    deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
+    await deps.refreshAgentPanes(deps.sessionState())
     deps.flashFooter(`${deps.formatAgentLabel(payload.agent)} alias: ${payload.agent.alias ?? "<none>"}`, "info")
   } catch (error) {
     deps.flashFooter(deps.formatError(error), "error")
@@ -136,9 +137,9 @@ export async function handleAgentModeCommand(
     executionMode: normalizedValue === "inherit" ? null : parseExecutionMode(normalizedValue),
     clearExecutionMode: normalizedValue === "inherit",
   })
-  deps.applySessionState(payload.session)
-  await deps.refreshAgentPanes(payload.session)
-  const effective = effectiveAgentExecutionMode(payload.session, payload.agent)
+  deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
+  await deps.refreshAgentPanes(deps.sessionState())
+  const effective = effectiveAgentExecutionMode(deps.sessionState(), payload.agent)
   deps.flashFooter(
     `${deps.formatAgentLabel(payload.agent)} mode: ${effective}${normalizedValue === "inherit" ? " (session)" : " (agent)"}`,
     "info",
@@ -183,8 +184,8 @@ export async function handleAgentProfileCommand(
     ...(subcommand === "variant" && !shouldClearEffort ? { effort: rawValue } : {}),
     ...(shouldClearEffort ? { clearEffort: true } : {}),
   })
-  deps.applySessionState(payload.session)
-  await deps.refreshAgentPanes(payload.session)
+  deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
+  await deps.refreshAgentPanes(deps.sessionState())
   const value = subcommand === "provider"
     ? payload.agent.provider
     : subcommand === "model"
@@ -256,8 +257,8 @@ async function updateAgentAccountProfile(
       }),
     })
     if (deps.sessionState().id !== roomId) return
-    deps.applySessionState(payload.session)
-    await deps.refreshAgentPanes(payload.session)
+    deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
+    await deps.refreshAgentPanes(deps.sessionState())
     deps.flashFooter(`${deps.formatAgentLabel(payload.agent)} account: ${providerAccountDisplayLabel(profile, payload.agent.model)}`, "info")
   } catch (error) {
     deps.flashFooter(deps.formatError(error), "error")
@@ -300,9 +301,9 @@ export async function handleAgentPermissionsCommand(
     permissionLevel: normalizedValue === "inherit" ? null : parsePermissionLevel(normalizedValue),
     clearPermissionLevel: normalizedValue === "inherit",
   })
-  deps.applySessionState(payload.session)
-  await deps.refreshAgentPanes(payload.session)
-  const effective = effectiveAgentPermissionLevel(payload.session, payload.agent)
+  deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
+  await deps.refreshAgentPanes(deps.sessionState())
+  const effective = effectiveAgentPermissionLevel(deps.sessionState(), payload.agent)
   deps.flashFooter(
     `${deps.formatAgentLabel(payload.agent)} permissions: ${effective}${normalizedValue === "inherit" ? " (session)" : " (agent)"}`,
     "info",

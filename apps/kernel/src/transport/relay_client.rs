@@ -410,6 +410,7 @@ fn relay_envelope_uses_event_lane(envelope: &RelayEnvelope) -> bool {
     // queue ahead of Computer control and small requests.
     // The relay remains opaque; classify size without inspecting the payload.
     if matches!(envelope, RelayEnvelope::DaemonResponse { encrypted_response: Some(payload), .. }
+        | RelayEnvelope::ClientResponse { encrypted_response: Some(payload), .. }
         | RelayEnvelope::DaemonIncomingPeerResponse { encrypted_response: Some(payload), .. }
         | RelayEnvelope::DaemonPeerRequest { encrypted_request: payload, .. }
         if payload.ciphertext.len() > 64 * 1024)

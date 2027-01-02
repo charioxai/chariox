@@ -14,6 +14,7 @@ export type SessionHistoryOutlineDeltaCursor = {
 export type SessionHistoryOutline = {
   readonly agents?: readonly SessionHistoryOutlineAgent[]
   readonly notices?: readonly SessionHistoryPageEntry[]
+  readonly remaining_agent_ids?: readonly string[]
 }
 
 export type SessionHistoryOutlineAgent = {

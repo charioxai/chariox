@@ -1,3 +1,4 @@
+import { isCompactedSessionReceipt } from "@chariox/kernel-client/runtime-session-normalization"
 import { adoptLoadedLiveToolRows } from "@chariox/kernel-client/session-history-transcript"
 import type {
   AgentInstance,
@@ -52,21 +53,29 @@ export function createAgentPaneRefreshController(
   let nextTargetedGeneration = 0
   const agentGeneration = new Map<string, number>()
 
-  const visibleAgentIdForSession = (session: RuntimeSession) =>
-    selectResponsePaneAgents(
-      session.agents,
-      session.focused_agent_id,
+  const withEffectiveAgents = (session: RuntimeSession): RuntimeSession =>
+    !isCompactedSessionReceipt(session) && Array.isArray(session.agents)
+      ? session
+      : { ...session, agents: [...deps.getCurrentAgents()] }
+
+  const visibleAgentIdForSession = (session: RuntimeSession) => {
+    const effective = withEffectiveAgents(session)
+    return selectResponsePaneAgents(
+      effective.agents,
+      effective.focused_agent_id,
       deps.splitAgentResponseMode(),
       deps.maxAgentsPerScreen(),
     ).visibleTranscriptAgentId
+  }
 
   const shouldRefreshForSessionChange = (nextSession: RuntimeSession) => {
+    const effective = withEffectiveAgents(nextSession)
     return shouldRefreshAgentPanesForSessionChange({
       previousAgents: deps.getCurrentAgents(),
-      nextAgents: nextSession.agents,
+      nextAgents: effective.agents,
       splitAgentResponseMode: deps.splitAgentResponseMode(),
       currentFocusedAgentId: deps.getFocusedAgentId(),
-      nextFocusedAgentId: sessionFocusedAgentId(nextSession),
+      nextFocusedAgentId: sessionFocusedAgentId(effective),
     })
   }
 
@@ -112,7 +121,8 @@ export function createAgentPaneRefreshController(
     }
   }
 
-  const refresh = async (session: RuntimeSession) => {
+  const refresh = async (incomingSession: RuntimeSession) => {
+    const session = withEffectiveAgents(incomingSession)
     const generation = ++refreshAllGeneration
     agentGeneration.clear()
     const nextPaneState = await loadPaneState(session, session.agents)
@@ -150,9 +160,10 @@ export function createAgentPaneRefreshController(
   }
 
   const refreshAgentHistories = async (
-    session: RuntimeSession,
+    incomingSession: RuntimeSession,
     agentIds: readonly string[],
   ) => {
+    const session = withEffectiveAgents(incomingSession)
     const requestedAgentIds = new Set(agentIds)
     const requestedAgents = session.agents.filter((agent) => requestedAgentIds.has(agent.id))
     if (requestedAgents.length === 0) {

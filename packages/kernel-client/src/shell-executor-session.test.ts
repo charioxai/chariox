@@ -393,3 +393,69 @@ test("executeShellCommand rejects invalid or non-headed slice display backends",
     })
   }
 })
+
+test("executeShellCommand session status <ref> fetches full SessionState after compacted SessionResolved receipt", async () => {
+  const fullSession = {
+    id: "session-1",
+    alias: "big-room",
+    workspace_id: "/repo",
+    worktree_id: "/repo",
+    created_at_ms: 1,
+    status: "Active",
+    active_provider_run_id: null,
+    focused_agent_id: "agent-1",
+    agents: [
+      {
+        id: "agent-1",
+        agent_ref: "a1",
+        session_id: "session-1",
+        alias: "worker",
+        provider: "codex",
+        model: "gpt-5",
+        worktree_id: "/repo",
+        state: "Idle",
+        is_processing: false,
+        grid_row: 0,
+        grid_col: 0,
+        grid_row_span: 1,
+        grid_col_span: 1,
+        created_at_ms: 1,
+        last_activity_at_ms: 1,
+      },
+    ],
+    queued_prompts: [],
+  }
+  const fake = fakeClient((request) => {
+    if ("ResolveSession" in request) {
+      // Compacted SessionResolved receipt omits agents and runtime collections.
+      return {
+        SessionResolved: {
+          session: {
+            id: "session-1",
+            alias: "big-room",
+            workspace_id: "/repo",
+            worktree_id: "/repo",
+            created_at_ms: 1,
+            status: "Active",
+            active_provider_run_id: null,
+            focused_agent_id: "agent-1",
+          },
+        },
+      }
+    }
+    if ("GetSessionState" in request) {
+      return { SessionState: { session: fullSession } }
+    }
+    throw new Error(`unexpected request: ${JSON.stringify(request)}`)
+  })
+  const context = createDefaultShellContext({ workspace: "/repo", worktree: "/repo" })
+  const result = await executeShellCommand(parseShellCommand("session status big-room"), context, {
+    client: fake.client,
+  })
+
+  assert.equal(result.ok, true)
+  assert.equal(fake.requests.length, 2)
+  assert.ok("ResolveSession" in fake.requests[0]!)
+  assert.deepEqual(fake.requests[1], { GetSessionState: { session_id: "session-1" } })
+  assert.match(result.message ?? "", /worker|agent-1/)
+})

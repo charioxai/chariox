@@ -1,3 +1,4 @@
+import { withCompactedReceiptAgent } from "@chariox/kernel-client/runtime-session-normalization"
 import type {
   AgentInstance,
   ProviderAccountProfile,
@@ -81,8 +82,8 @@ export async function handleAgentSubstituteCommand(
       agent.id,
       action,
     )
-    deps.applySessionState(payload.session)
-    await deps.refreshAgentPanes(payload.session)
+    deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
+    await deps.refreshAgentPanes(deps.sessionState())
     return payload
   }
   if (subcommand === "add") {

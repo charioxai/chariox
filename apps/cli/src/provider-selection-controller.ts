@@ -1,3 +1,4 @@
+import { withCompactedReceiptAgent } from "@chariox/kernel-client/runtime-session-normalization"
 import type {
   AgentInstance,
   ProviderAccountProfile,
@@ -121,7 +122,7 @@ export function createProviderSelectionController(
     if (deps.sessionState().id !== sessionId) {
       return false
     }
-    deps.applySessionState(payload.session)
+    deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
     if (deps.focusedAgentId() === agentId) {
       deps.clearProviderRunState()
     }
@@ -141,7 +142,7 @@ export function createProviderSelectionController(
     if (deps.sessionState().id !== sessionId) {
       return false
     }
-    deps.applySessionState(payload.session)
+    deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
     return true
   }
 
@@ -351,7 +352,7 @@ export function createProviderSelectionController(
         try {
           const payload = await deps.updateAgentProfile(target.sessionId, target.agentId, nextSelection)
           if (deps.sessionState().id !== target.sessionId) return
-          deps.applySessionState(payload.session)
+          deps.applySessionState(withCompactedReceiptAgent(payload.session, payload.agent))
           if (deps.focusedAgentId() === target.agentId) deps.clearProviderRunState()
           deps.flashFooter(`account set to ${profile.label}`, "info")
         } catch (error) { deps.flashFooter(formatError(error), "error") }

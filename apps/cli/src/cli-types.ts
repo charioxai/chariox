@@ -129,6 +129,7 @@ import type {
   WorkspaceLiveSyncTargetStatus as KernelWorkspaceLiveSyncTargetStatus,
 } from "@chariox/kernel-client/kernel-types"
 import {
+  copyCompactedSessionReceiptMeta,
   normalizeAgentPromptState as normalizeKernelAgentPromptState,
   normalizeRuntimeSession as normalizeKernelRuntimeSession,
   normalizeRuntimeSessionWithAgentActivity as normalizeKernelRuntimeSessionWithAgentActivity,
@@ -506,7 +507,10 @@ export function normalizeAgentPromptState(
 
 export function normalizeRuntimeSession(session: RuntimeSession): RuntimeSession {
   const normalized = normalizeKernelRuntimeSession(session as unknown as KernelRuntimeSession) as unknown as RuntimeSession
-  return { ...normalized, agents: normalized.agents.filter(agent => !agent.archived) }
+  return copyCompactedSessionReceiptMeta(normalized, {
+    ...normalized,
+    agents: Array.isArray(normalized.agents) ? normalized.agents.filter(agent => !agent.archived) : [],
+  })
 }
 
 export function normalizeRuntimeSessionWithAgentActivity(payload: {

@@ -50,6 +50,7 @@ use super::workflow_turns::{WorkflowNodeRunStatus, WorkflowRunStatus};
 use super::workspace_links::WorkspaceLinkDefinition;
 
 mod ended_room;
+pub mod mutation_wire;
 mod projection;
 mod workflow_visibility;
 mod workflows;

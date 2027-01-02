@@ -124,14 +124,16 @@ export const DEFAULT_CANCELLATION_REQUESTED_STATUS_LINE = "Cancellation requeste
 
 export function sessionFocusedAgentId<TAgent extends { id: string; visible_in_freeform?: boolean; archived?: boolean }>(
   session: {
-    readonly agents: readonly TAgent[]
+    readonly agents?: readonly TAgent[]
     readonly focused_agent_id?: string | null
   },
 ): string | null {
   const focusedAgentId = session.focused_agent_id?.trim()
   if (focusedAgentId) {
+    if (!Array.isArray(session.agents)) return focusedAgentId
     return session.agents.some((agent) => agent.id === focusedAgentId && agent.archived !== true) ? focusedAgentId : null
   }
+  if (!Array.isArray(session.agents)) return null
   // No focus this client can see. The kernel hides a focus agent the viewer
   // may not see (another member's agent, for a private collaborator), and
   // marks the agents it hides; such a viewer addresses its own first agent.
@@ -177,10 +179,12 @@ function ownProp<T>(record: Record<string, T>, key: string): T | undefined {
 export function sessionRuntimeTransitionState(
   options: SessionRuntimeTransitionOptions,
 ): SessionRuntimeTransitionState {
-  const previousAgentSignature = options.currentSession.agents
+  const currentAgents = Array.isArray(options.currentSession.agents) ? options.currentSession.agents : []
+  const nextAgents = Array.isArray(options.nextSession.agents) ? options.nextSession.agents : []
+  const previousAgentSignature = currentAgents
     .map((agent) => agent.id)
     .join(",")
-  const nextAgentSignature = options.nextSession.agents.map((agent) => agent.id).join(",")
+  const nextAgentSignature = nextAgents.map((agent) => agent.id).join(",")
   const nextFocusedAgentId = sessionFocusedAgentId(options.nextSession)
   const nextHasPromptWork = sessionHasPromptWork(options.nextSession)
   const nextHasTurnWork = sessionHasTurnWork(options.nextSession)
@@ -199,14 +203,14 @@ export function sessionRuntimeTransitionState(
   const nextStreamingAgentId = nextHasAgentActivityProjection
     ? projectedStreamingAgentId
     : resolveSessionStreamingAgentId(
-      options.nextSession.agents,
+      nextAgents,
       projectedStreamingAgentId,
       nextHasPromptWork,
       options.currentWorking,
       options.currentStreamingAgentId,
     )
   const nextAgentActivityLabels: Record<string, string | null> = {}
-  for (const agent of options.nextSession.agents) {
+  for (const agent of nextAgents) {
     nextAgentActivityLabels[agent.id] =
       agent.id === nextStreamingAgentId
         || sessionAgentHasTurnWork(options.nextSession, agent.id)

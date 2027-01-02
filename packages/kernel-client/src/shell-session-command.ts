@@ -96,8 +96,10 @@ export async function executeSessionCommand(
         return { ok: false, message: "usage: session status [session-ref]" }
       }
       if (sessionRef) {
-        const response = await deps.client.send(resolveSessionRequest(sessionRef, context.workspace))
-        const session = expectVariant<{ session: RuntimeSession }>(response, "SessionResolved").session
+        const resolved = await deps.client.send(resolveSessionRequest(sessionRef, context.workspace))
+        const resolvedSession = expectVariant<{ session: RuntimeSession }>(resolved, "SessionResolved").session
+        const stateResponse = await deps.client.send(getSessionStateRequest(resolvedSession.id))
+        const session = expectVariant<{ session: RuntimeSession }>(stateResponse, "SessionState").session
         return sessionStatusResult(session, deps)
       }
       if (!context.sessionId) {
@@ -340,7 +342,7 @@ async function loadSessionStatusSlices(
   session: RuntimeSession,
   deps: ShellSessionCommandDeps,
 ): Promise<{ slices: readonly SliceRecord[]; sliceLookupError: string | null }> {
-  if (!session.agents.some((agent) => agent.remote_execution)) {
+  if (!Array.isArray(session.agents) || !session.agents.some((agent) => agent.remote_execution)) {
     return { slices: [], sliceLookupError: null }
   }
   try {
