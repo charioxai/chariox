@@ -133,6 +133,7 @@ impl KernelRuntimeState {
                             .owned
                             .dictation
                             .snapshot_local_uncommitted_tail(owner, upload_id)
+                            .await
                         {
                             let mode = if self
                                 .owned
@@ -1487,6 +1488,7 @@ mod row_2557_open_phone_mic_tests {
             .owned
             .dictation
             .snapshot_local_uncommitted_tail(owner, "stop-fc")
+            .await
             .expect("tail snapshot");
         assert_eq!(committed, 0);
         let res = state

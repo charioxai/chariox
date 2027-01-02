@@ -791,13 +791,16 @@ impl DictationService {
 
     /// Snapshots only the raw uncommitted tail (from `committed_bytes`) for local `Transcribe`
     /// so device-screen owner-voice filtering runs only on the tail rather than the whole upload.
-    /// Freezes `committed_bytes` via `begin_finalizing` so in-flight partials cannot advance the
-    /// watermark while async owner-voice filtering awaits.
-    pub fn snapshot_local_uncommitted_tail(
+    /// Waits for any running partial (`self.transcribing`) to finish and commit its piece before
+    /// freezing `committed_bytes` via `begin_finalizing`, so Stop never decodes the same sound
+    /// twice while still preventing later partials from advancing the watermark during async
+    /// owner-voice filtering.
+    pub async fn snapshot_local_uncommitted_tail(
         &self,
         owner: &str,
         upload_id: &str,
     ) -> Option<(u64, u64, Vec<u8>)> {
+        let _permit = self.transcribing.acquire().await.ok()?;
         let mut inner = self.lock();
         let (generation, _) = inner.uploads.meta(owner, upload_id)?;
         let committed_start = inner
@@ -1012,6 +1015,15 @@ impl DictationService {
                 false,
             ));
         }
+        // Wait for any running partial to finish and commit its pause piece before taking
+        // `uploads` and `committed_prefix`, so Stop never decodes the same sound twice.
+        let _permit = self.transcribing.acquire().await.map_err(|_| {
+            refuse(
+                "dictation_busy",
+                "Dictation is shutting down. Try again.",
+                true,
+            )
+        })?;
         let (upload_generation, raw_pcm, language, committed_prefix) = {
             let mut inner = self.lock();
             let (generation, pcm) = inner
@@ -1190,13 +1202,6 @@ impl DictationService {
                 language: final_lang,
             });
         }
-        let _permit = self.transcribing.acquire().await.map_err(|_| {
-            refuse(
-                "dictation_busy",
-                "Dictation is shutting down. Try again.",
-                true,
-            )
-        })?;
         let local_attempted = Arc::new(std::sync::atomic::AtomicBool::new(
             provider == DictationProvider::Local,
         ));
@@ -1568,6 +1573,13 @@ impl DictationService {
                 .ok_or_else(|| audio_refusal(AudioError::Unknown))?;
             let language =
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner));
+            if inner.partials.is_finalizing(owner, upload_id, current_gen) {
+                let mut existing = inner.partials.latest(owner, upload_id, current_gen);
+                if existing.language.is_empty() {
+                    existing.language = language.label();
+                }
+                return Ok(existing);
+            }
             let prov_ctx = if provider == DictationProvider::Local {
                 inner
                     .partials

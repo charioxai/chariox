@@ -26,9 +26,9 @@ pub const OVERLAP_CONTEXT_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 *
 /// another local partial Whisper pass.
 pub const MIN_PARTIAL_DELTA_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 / 2;
 
-/// Minimum uncommitted speech duration (`1.0 s` = `32,000` bytes) before running a
+/// Minimum uncommitted speech duration (`0.5 s` = `16,000` bytes) before running a
 /// non-committing open-clause live preview when no `>= 450 ms` pause has occurred yet.
-pub const OPEN_PREVIEW_MIN_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2;
+pub const OPEN_PREVIEW_MIN_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 / 2;
 
 /// Maximum uncommitted audio window (`15 s` = `480,000` bytes) decoded for a non-committing
 /// open-clause live preview so continuous speech stays fast on long clauses.
@@ -857,6 +857,14 @@ impl StreamingPartialTracker {
         );
     }
 
+    /// Returns true once `begin_finalizing` has frozen `(owner, upload_id, generation)` for Stop.
+    pub fn is_finalizing(&mut self, owner: &str, upload_id: &str, generation: u64) -> bool {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .is_some_and(|entry| entry.generation == generation && entry.finalizing)
+    }
+
     /// Freezes `committed_bytes` for `(owner, upload_id, generation)` when Stop begins
     /// final owner-voice filtering, so in-flight partials can never advance `committed_bytes`
     /// while async filtering awaits. Returns the frozen `committed_bytes`.
@@ -939,11 +947,18 @@ impl StreamingPartialTracker {
                 } else {
                     entry.language.clone()
                 };
-                let display =
-                    join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
+                let (text, stable_prefix) = if entry.committed_text.is_empty()
+                    && entry.open_preview_stable.is_empty()
+                {
+                    (entry.open_preview_prev.clone(), String::new())
+                } else {
+                    let display =
+                        join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
+                    (display.clone(), display)
+                };
                 return PartialHypothesis {
-                    text: display.clone(),
-                    stable_prefix: display,
+                    text,
+                    stable_prefix,
                     language: lang,
                     processed_bytes: entry.committed_bytes,
                 };
@@ -1323,14 +1338,21 @@ impl StreamingPartialTracker {
                 if !language.is_empty() {
                     entry.language = language.to_string();
                 }
-                let display =
-                    join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
-                entry.previous_text = display.clone();
-                entry.stable_prefix = display.clone();
+                let (text, stable_prefix) = if entry.committed_text.is_empty()
+                    && entry.open_preview_stable.is_empty()
+                {
+                    (entry.open_preview_prev.clone(), String::new())
+                } else {
+                    let display =
+                        join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
+                    (display.clone(), display)
+                };
+                entry.previous_text = text.clone();
+                entry.stable_prefix = stable_prefix.clone();
                 entry.touched = now;
                 return PartialHypothesis {
-                    text: display.clone(),
-                    stable_prefix: display,
+                    text,
+                    stable_prefix,
                     language: entry.language.clone(),
                     processed_bytes: entry.committed_bytes,
                 };
@@ -1368,12 +1390,12 @@ impl StreamingPartialTracker {
                 provisional_pcm_sliced: false,
                 provisional_raw_text: String::new(),
                 committed_text: String::new(),
-                open_preview_prev: formatted,
+                open_preview_prev: formatted.clone(),
                 open_preview_stable: String::new(),
                 open_preview_window_start: open_window_start,
                 owner_matched: false,
                 finalizing: false,
-                previous_text: String::new(),
+                previous_text: formatted.clone(),
                 stable_prefix: String::new(),
                 language: language.to_string(),
                 slow: false,
@@ -1381,7 +1403,7 @@ impl StreamingPartialTracker {
             },
         );
         PartialHypothesis {
-            text: String::new(),
+            text: formatted,
             stable_prefix: String::new(),
             language: language.to_string(),
             processed_bytes: 0,

@@ -2646,12 +2646,14 @@ async fn part3a_no_pause_decodes_full_recording_on_stop_without_losing_words() {
         .await
         .unwrap();
 
-    // First single-pass open preview without a pause must not flash unstable text or commit bytes.
+    // First single-pass open preview without a pause shows tentative text while keeping
+    // stable_prefix empty and committed bytes at 0 (never commits tentative words).
     let p = service
         .transcribe_partial(OWNER, "p3a-nopause")
         .await
         .unwrap();
-    assert_eq!(p.text, "");
+    assert_eq!(p.text, "continuous utterance with zero pauses");
+    assert_eq!(p.stable_prefix, "");
     assert_eq!(p.processed_bytes, 0);
     assert_eq!(engine.calls().len(), 1);
 
@@ -3378,23 +3380,28 @@ async fn row3142_continuous_speech_without_pause_shows_early_stable_partials_and
     let (_dir, service, engine) = ready_streaming_service(
         "dictation-r3142-early-live",
         &[
-            // 1.0 s preview pass 1 (not shown yet — LocalAgreement-2 prevents single-pass flicker)
-            "Be for",
-            // 1.5 s preview pass 2 -> stabilizes "Before we" if pass 1 agreed, or next pass:
+            // 0.5 s preview pass 1: shown tentatively in `text` while `stable_prefix` stays empty.
+            "Before we",
+            // 1.0 s preview pass 2 -> stabilizes "Before" via LocalAgreement-2; calm rule takes over.
             "Before we finalize",
-            // 2.0 s preview pass 3 -> stabilizes "Before we finalize"
+            // 1.5 s preview pass 3 -> stabilizes "Before we"
             "Before we finalize the quarterly",
-            // 2.5 s preview pass 4 -> grows monotonically
+            // 2.0 s preview pass 4 -> grows monotonically
             "Before we finalize the quarterly workshop checklist",
-            // 3.0 s preview pass 5 -> grows monotonically
+            // 2.5 s preview pass 5 -> grows monotonically
+            "Before we finalize the quarterly workshop checklist for",
+            // 3.0 s preview pass 6 -> grows monotonically
             "Before we finalize the quarterly workshop checklist for the shelves",
             // 3.5 s pause-committed decode (we inject 550 ms pause right after 3.0 s here)
             "Before we finalize the quarterly workshop checklist for the shelves we need 400.",
-            // Clause 2 continuous speech preview pass 1 (+1.0 s)
+            // Clause 2 continuous speech preview pass 1 (+0.5 s): committed_text is non-empty,
+            // so calm rule holds back single-pass clause 2 words until LocalAgreement-2 confirms.
             "25 items",
-            // Clause 2 continuous speech preview pass 2 (+1.5 s) -> appends "25 items" cleanly
+            // Clause 2 continuous speech preview pass 2 (+1.0 s) -> stabilizes "25"
+            "25 items delivered",
+            // Clause 2 continuous speech preview pass 3 (+1.5 s) -> stabilizes "25 items"
             "25 items delivered before",
-            // Clause 2 continuous speech preview pass 3 (+2.0 s) -> grows cleanly
+            // Clause 2 continuous speech preview pass 4 (+2.0 s) -> stabilizes "25 items delivered"
             "25 items delivered before Wednesday",
             // Stop: hears [provisional clause 1 + clause 2 tail] together
             "Before we finalize the quarterly workshop checklist for the shelves we need 400. 25 items delivered before Wednesday afternoon.",
@@ -3403,7 +3410,7 @@ async fn row3142_continuous_speech_without_pause_shows_early_stable_partials_and
 
     let chunk_500ms = sine_pcm_bytes(16_000 / 2, 8_000.0, 440.0);
     let mut offset = 0u64;
-    let mut seen_texts: Vec<(u64, String)> = Vec::new();
+    let mut seen_texts: Vec<(u64, String, String)> = Vec::new();
     for step in 1..=6 {
         service
             .handle(
@@ -3421,39 +3428,36 @@ async fn row3142_continuous_speech_without_pause_shows_early_stable_partials_and
             .transcribe_partial(OWNER, "r3142-early")
             .await
             .unwrap();
-        seen_texts.push((offset, p.text.clone()));
+        seen_texts.push((offset, p.text.clone(), p.stable_prefix.clone()));
         if step == 1 {
             assert_eq!(
-                p.text, "",
-                "0.5 s should not flash a premature partial before 1.0 s"
+                p.text, "Before we",
+                "0.5 s first pass must show tentative text while committed_text and open_preview_stable are empty"
+            );
+            assert_eq!(
+                p.stable_prefix, "",
+                "0.5 s first pass must keep stable_prefix empty"
             );
         }
-        assert!(
-            !p.text.contains("Be for"),
-            "single-pass unstable token must never flicker into live text: {:?}",
-            p.text
-        );
     }
 
-    // First non-empty live partial MUST appear within <= 2.0 s (64,000 B) of continuous speech
-    // without waiting for a 450 ms pause.
-    let first_non_empty = seen_texts.iter().find(|(_, text)| !text.is_empty());
+    // First non-empty live partial MUST appear at 0.5 s (16,000 B) without waiting for a pause.
     assert!(
-        first_non_empty.is_some_and(|(bytes, _)| *bytes <= 64_000),
-        "expected first live partial within <= 2.0 s (64,000 B) without a pause, got {seen_texts:?}"
+        !seen_texts[0].1.is_empty() && seen_texts[0].0 == 16_000,
+        "expected first live partial at 0.5 s (16,000 B), got {seen_texts:?}"
     );
 
-    // Progressive monotonic growth with zero flicker while speaking continuously.
-    let non_empty: Vec<&str> = seen_texts
+    // After the first pass stabilizes, calm LocalAgreement-2 grows monotonically with zero flicker.
+    let stabilized: Vec<&str> = seen_texts[1..]
         .iter()
-        .map(|(_, t)| t.as_str())
+        .map(|(_, t, _)| t.as_str())
         .filter(|t| !t.is_empty())
         .collect();
     assert!(
-        non_empty.len() >= 3,
-        "expected >= 3 progressive non-empty partial steps during 3.0 s continuous speech, got {non_empty:?}"
+        stabilized.len() >= 4,
+        "expected >= 4 progressive stabilized partial steps after first pass, got {stabilized:?}"
     );
-    for pair in non_empty.windows(2) {
+    for pair in stabilized.windows(2) {
         assert_starts_with_ci(pair[1], pair[0]);
     }
 
@@ -3664,7 +3668,8 @@ async fn row3142_open_preview_cold_load_does_not_silence_first_words() {
         .transcribe_partial(OWNER, "r3142-cold-open")
         .await
         .unwrap();
-    assert_eq!(p1.text, "");
+    assert_eq!(p1.text, "before we finalize");
+    assert_eq!(p1.stable_prefix, "");
 
     service
         .handle(
@@ -3884,4 +3889,283 @@ async fn row3142_long_open_preview_faster_than_realtime_does_not_pause_upload() 
         .await
         .expect("6 s open preview faster than real time must not mark_slow the upload");
     assert_eq!(p2.text, "before we finalize the");
+}
+
+#[tokio::test]
+async fn row3142_open_preview_shows_first_pass_at_half_second_with_empty_stable_prefix_and_never_finalizes_tentative(
+) {
+    // (i) OPEN_PREVIEW_MIN_BYTES is 0.5 s (16,000 B). While both committed_text and
+    // open_preview_stable are empty, the first pass is shown in `text` while `stable_prefix`
+    // stays empty; afterwards the calm LocalAgreement-2 rule applies. Tentative words are never
+    // sent as final.
+    assert_eq!(
+        crate::dictation::streaming::OPEN_PREVIEW_MIN_BYTES,
+        16_000,
+        "OPEN_PREVIEW_MIN_BYTES must be 0.5 s (16,000 bytes at 16 kHz s16le)"
+    );
+
+    let (_dir, service, _engine) = ready_streaming_service(
+        "dictation-r3142-first-pass",
+        &[
+            "Hello world",
+            "Hello world today",
+            "Hello world today we",
+            // Stop with silent/empty tail override must NEVER return tentative "Hello world".
+            "",
+        ],
+    );
+
+    let chunk_500ms = sine_pcm_bytes(16_000 / 2, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-half-s".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&chunk_500ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p1 = service
+        .transcribe_partial(OWNER, "r3142-half-s")
+        .await
+        .unwrap();
+    assert_eq!(
+        p1.text, "Hello world",
+        "first pass at 0.5 s must show tentative text while committed_text and open_preview_stable are empty"
+    );
+    assert_eq!(
+        p1.stable_prefix, "",
+        "first pass tentative preview must keep stable_prefix empty"
+    );
+
+    // Second pass (+0.5 s) stabilizes "Hello" via LocalAgreement-2 (common=2, safe=1 -> "Hello");
+    // calm rule now takes over so text == stable_prefix == "Hello".
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-half-s".into(),
+                offset: chunk_500ms.len() as u64,
+                pcm_base64: encode_pcm(&chunk_500ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = service
+        .transcribe_partial(OWNER, "r3142-half-s")
+        .await
+        .unwrap();
+    assert_eq!(p2.text, "Hello");
+    assert_eq!(p2.stable_prefix, "Hello");
+
+    // Third pass (+0.5 s) grows monotonically under the calm rule.
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-half-s".into(),
+                offset: (chunk_500ms.len() * 2) as u64,
+                pcm_base64: encode_pcm(&chunk_500ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p3 = service
+        .transcribe_partial(OWNER, "r3142-half-s")
+        .await
+        .unwrap();
+    assert_eq!(p3.text, "Hello world");
+    assert_eq!(p3.stable_prefix, "Hello world");
+
+    // Stop with an empty filtered tail (no committed pause piece): tentative words MUST NEVER be
+    // sent as final.
+    let DictationResult::Transcript { text, .. } = service
+        .handle_with_provider_hints_and_pcm(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "r3142-half-s".into(),
+                context: None,
+            },
+            None,
+            DictationProvider::Local,
+            false,
+            Vec::new(),
+            Some(crate::dictation::DictationPcmOverride::FinalTail {
+                generation: 1,
+                committed_bytes: 0,
+                pcm: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(
+        text, "",
+        "tentative open-preview words must never be sent as final"
+    );
+}
+
+#[tokio::test]
+async fn row3142_stop_waits_for_running_partial_so_same_sound_is_not_decoded_twice() {
+    // (ii) When a pause-commit partial is already running inside `self.transcribing`, Stop must
+    // wait for it to finish and commit its piece before finalizing, so the same audio is decoded
+    // once instead of twice.
+    struct GateEngine {
+        entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl SpeechEngine for GateEngine {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &crate::dictation::languages::RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            Ok(Transcription {
+                text: "First clause done.".to_string(),
+                language: languages.forced().unwrap_or("en").to_string(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("dictation-r3142-stop-waits");
+    let spec = ModelSpec {
+        id: "test-r3142-stop-waits".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let engine = Arc::new(GateEngine {
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+
+    // Append 1.2 s speech + 550 ms pause (no speech after the pause).
+    let mut pcm = sine_pcm_bytes(19_200, 8_000.0, 440.0);
+    pcm.extend(vec![0u8; 16_000 * 2 * 550 / 1000]);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-wait".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&pcm),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Start the pause-commit partial and wait until it is inside the engine holding `transcribing`.
+    let svc_partial = service.clone();
+    let partial_task =
+        tokio::spawn(async move { svc_partial.transcribe_partial(OWNER, "r3142-wait").await });
+    entered_rx.await.unwrap();
+
+    // Launch Stop while the partial is still running.
+    let svc_stop = service.clone();
+    let stop_task = tokio::spawn(async move {
+        svc_stop
+            .handle(
+                OWNER,
+                DictationCommand::Transcribe {
+                    upload_id: "r3142-wait".into(),
+                    context: None,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Release the running partial.
+    let _ = release_tx.send(());
+    let partial_res = partial_task.await.unwrap().unwrap();
+    assert_eq!(partial_res.text, "First clause done");
+    let DictationResult::Transcript { text, .. } = stop_task.await.unwrap().unwrap() else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(text, "First clause done.");
+    assert_eq!(
+        engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Stop must wait for the running partial to commit so the same sound is decoded once, not twice"
+    );
+
+    // Also verify snapshot_local_uncommitted_tail (the device-screen Stop path) waits for a
+    // running partial before calling begin_finalizing, so tail excludes the committed clause.
+    let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel();
+    let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+    let dir2 = TestTempDir::new("dictation-r3142-snap-waits");
+    let spec2 = ModelSpec {
+        id: "test-r3142-snap-waits".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec2.path(dir2.path()), MODEL_BYTES).unwrap();
+    let engine2 = Arc::new(GateEngine {
+        entered_tx: std::sync::Mutex::new(Some(entered2_tx)),
+        release_rx: std::sync::Mutex::new(Some(release2_rx)),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service2 = DictationService::with_parts(dir2.path().to_path_buf(), spec2, engine2.clone());
+    service2
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-snap".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&pcm),
+            },
+        )
+        .await
+        .unwrap();
+    let svc2_p = service2.clone();
+    let partial2 = tokio::spawn(async move { svc2_p.transcribe_partial(OWNER, "r3142-snap").await });
+    entered2_rx.await.unwrap();
+
+    let svc2_s = service2.clone();
+    let snap_task = tokio::spawn(async move {
+        svc2_s
+            .snapshot_local_uncommitted_tail(OWNER, "r3142-snap")
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !snap_task.is_finished(),
+        "snapshot_local_uncommitted_tail must wait for the running partial before begin_finalizing"
+    );
+    let _ = release2_tx.send(());
+    partial2.await.unwrap().unwrap();
+    let (gen, committed_bytes, tail) = snap_task.await.unwrap().unwrap();
+    assert_eq!(gen, 1);
+    assert!(
+        committed_bytes > 0,
+        "snapshot_local_uncommitted_tail must see the committed watermark from the finished partial"
+    );
+    assert!(
+        tail.len() < pcm.len(),
+        "tail must exclude the already-committed clause"
+    );
 }
