@@ -1118,14 +1118,23 @@ impl SessionHistoryStore {
         let prefix = format!("{session_id}-");
         let exact = format!("{session_id}.jsonl");
         for entry in entries {
-            let Ok(entry) = entry else { continue };
+            let entry = entry.map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read legacy session history directory entry for attachment lookup",
+                message: error.to_string(),
+            })?;
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
             if name_str == exact || (name_str.starts_with(&prefix) && name_str.ends_with(".jsonl"))
             {
-                collect_managed_attachments_from_jsonl_file(&entry.path(), roots, &mut out);
+                collect_managed_attachments_from_jsonl_file(
+                    &entry.path(),
+                    Some(session_id),
+                    roots,
+                    &mut out,
+                )?;
             }
         }
         Ok(out)
@@ -1148,13 +1157,17 @@ impl SessionHistoryStore {
                 message: error.to_string(),
             })?;
         for entry in entries {
-            let Ok(entry) = entry else { continue };
+            let entry = entry.map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "read legacy session history directory entry for remaining attachments",
+                message: error.to_string(),
+            })?;
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
             if name_str.ends_with(".jsonl") {
-                collect_managed_attachments_from_jsonl_file(&entry.path(), roots, &mut out);
+                collect_managed_attachments_from_jsonl_file(&entry.path(), None, roots, &mut out)?;
             }
         }
         Ok(out)
@@ -1163,17 +1176,28 @@ impl SessionHistoryStore {
 
 fn collect_managed_attachments_from_jsonl_file(
     path: &Path,
+    session_id: Option<&str>,
     roots: &crate::prompt_attachment_storage::ManagedAttachmentRoots,
     out: &mut std::collections::BTreeSet<PathBuf>,
-) {
-    let Ok(contents) = fs::read_to_string(path) else {
-        return;
+) -> Result<(), DaemonError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(DaemonError::SessionHistoryFailed {
+                session_id: session_id.map(str::to_string),
+                operation: "read legacy session transcript for attachment lookup",
+                message: format!("{}: {error}", path.display()),
+            });
+        }
     };
+    let contents = String::from_utf8_lossy(&bytes);
     for line in contents.lines() {
         crate::prompt_attachment_storage::collect_managed_attachment_paths_from_json(
             line, roots, out,
         );
     }
+    Ok(())
 }
 
 fn history_file_name(session: &RuntimeSession) -> String {

@@ -2837,3 +2837,216 @@ async fn delete_session_reaper_preserves_pending_file_if_reused_before_reap() {
         "reused file must be removed once Room B is also deleted"
     );
 }
+
+#[tokio::test]
+async fn legacy_transcript_with_invalid_utf8_byte_keeps_referenced_picture_when_other_room_deleted()
+{
+    let home = crate::test_support::TestTempDir::new("row2475-legacy-bad-utf8");
+    let config = test_config_in(&home);
+    let legacy_root = config.session_history_root();
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+    let (session_a, agent_a) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-utf8-a", "wt-utf8-a"))
+        .unwrap();
+    let sid_a = session_a.id().to_string();
+    let aid_a = agent_a.id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+
+    let roots = chariox_kernel_base::prompt_attachment_storage::ManagedAttachmentRoots::new(
+        home.path()
+            .join("state")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        home.path()
+            .join("legacy-tmp")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        None,
+    );
+    router
+        .runtime_state
+        .owned
+        .operational_history_store
+        .set_attachment_roots_for_tests(roots.clone());
+    router
+        .runtime_state
+        .owned
+        .durable_state_store
+        .set_attachment_roots_for_tests(roots.clone());
+
+    let dir_a = roots.state_inline_root.join(&sid_a).join(&aid_a);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let picture = dir_a.join("1-0-picture.png");
+    std::fs::write(&picture, b"png-bytes").unwrap();
+
+    // Room A references `picture` in operational history.
+    let history = router.runtime_state.owned.operational_history_store.clone();
+    let entry_a = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &sid_a,
+        "att-utf8-a",
+        &aid_a,
+        "room a prompt with picture",
+        &[crate::session::PromptAttachment::new(
+            format!("file://{}", picture.display()),
+            "image/png",
+            Some("picture.png".into()),
+        )],
+    );
+    history
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &entry_a,
+            crate::history::HistoryEventTurnContext::default(),
+        ))
+        .unwrap();
+
+    // Another Room's legacy JSONL transcript contains one invalid UTF-8 byte (0xFF) AND names `picture`.
+    std::fs::create_dir_all(&legacy_root).unwrap();
+    let mut legacy_bytes = b"{\"note\":\"corrupt-byte-\xff\"}\n".to_vec();
+    let ref_line = serde_json::json!({
+        "session_id": "room-legacy-kept",
+        "attachments": [{ "url": format!("file://{}", picture.display()) }],
+    })
+    .to_string();
+    legacy_bytes.extend_from_slice(ref_line.as_bytes());
+    legacy_bytes.push(b'\n');
+    std::fs::write(legacy_root.join("room-legacy-kept.jsonl"), &legacy_bytes).unwrap();
+
+    // Delete Room A and drain attachment cleanup.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: sid_a,
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("delete room A should succeed");
+    router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await
+        .expect("drain cleanup should succeed lossily despite bad byte");
+
+    assert!(
+        picture.exists(),
+        "picture referenced by legacy transcript with one invalid UTF-8 byte must stay"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_legacy_transcript_halts_reap_without_deleting_until_readable_again() {
+    let home = crate::test_support::TestTempDir::new("row2475-legacy-unreadable");
+    let config = test_config_in(&home);
+    let legacy_root = config.session_history_root();
+    let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+    let (session_a, agent_a) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("ws-unr-a", "wt-unr-a"))
+        .unwrap();
+    let sid_a = session_a.id().to_string();
+    let aid_a = agent_a.id().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 2);
+
+    let roots = chariox_kernel_base::prompt_attachment_storage::ManagedAttachmentRoots::new(
+        home.path()
+            .join("state")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        home.path()
+            .join("legacy-tmp")
+            .join(chariox_kernel_base::prompt_attachment_storage::INLINE_PROMPT_ATTACHMENT_DIR),
+        None,
+    );
+    router
+        .runtime_state
+        .owned
+        .operational_history_store
+        .set_attachment_roots_for_tests(roots.clone());
+    router
+        .runtime_state
+        .owned
+        .durable_state_store
+        .set_attachment_roots_for_tests(roots.clone());
+
+    let dir_a = roots.state_inline_root.join(&sid_a).join(&aid_a);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let unused_picture = dir_a.join("1-0-unused.png");
+    let kept_picture = dir_a.join("2-0-kept.png");
+    std::fs::write(&unused_picture, b"unused-bytes").unwrap();
+    std::fs::write(&kept_picture, b"kept-bytes").unwrap();
+
+    let history = router.runtime_state.owned.operational_history_store.clone();
+    let entry_a = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &sid_a,
+        "att-unr-a",
+        &aid_a,
+        "room a prompt",
+        &[
+            crate::session::PromptAttachment::new(
+                format!("file://{}", unused_picture.display()),
+                "image/png",
+                Some("unused.png".into()),
+            ),
+            crate::session::PromptAttachment::new(
+                format!("file://{}", kept_picture.display()),
+                "image/png",
+                Some("kept.png".into()),
+            ),
+        ],
+    );
+    history
+        .append(&crate::history::HistoryEvent::transcript(
+            1,
+            &entry_a,
+            crate::history::HistoryEventTurnContext::default(),
+        ))
+        .unwrap();
+
+    // Plant an unopenable `.jsonl` path (directory causes EISDIR even when running as root).
+    let blocked_jsonl = legacy_root.join("room-legacy-other.jsonl");
+    std::fs::create_dir_all(&blocked_jsonl).unwrap();
+
+    // Delete Room A: reap must stop on the read error, delete nothing, and keep pending rows.
+    dispatch_as_owner(
+        &router,
+        LocalDaemonRequest::DeleteSession(DeleteSessionRequest {
+            session_ref: sid_a,
+            workspace_id: None,
+        }),
+    )
+    .await
+    .expect("delete room A should succeed");
+
+    let first_drain = router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await;
+    assert!(
+        first_drain.is_err(),
+        "unreadable legacy transcript must return an error and halt the reap pass"
+    );
+    assert!(
+        unused_picture.exists() && kept_picture.exists(),
+        "neither file may be deleted while a legacy transcript cannot be read"
+    );
+
+    // Once the transcript can be read again (and names only `kept_picture`), the unused file goes.
+    std::fs::remove_dir(&blocked_jsonl).unwrap();
+    let ref_line = serde_json::json!({
+        "session_id": "room-legacy-other",
+        "attachments": [{ "url": format!("file://{}", kept_picture.display()) }],
+    })
+    .to_string();
+    std::fs::write(&blocked_jsonl, format!("{ref_line}\n")).unwrap();
+
+    router
+        .runtime_state
+        .drain_attachment_cleanup_for_tests()
+        .await
+        .expect("drain must succeed once legacy transcript is readable again");
+    assert!(
+        !unused_picture.exists(),
+        "unused file must be removed once legacy transcript is readable again"
+    );
+    assert!(
+        kept_picture.exists(),
+        "picture still referenced by readable legacy transcript must stay"
+    );
+}

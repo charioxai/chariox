@@ -335,6 +335,7 @@ async fn run_attachment_cleanup_worker(
     queued_sources: Arc<Mutex<Vec<PathBuf>>>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let mut last_reap_error: Option<String> = None;
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -525,23 +526,32 @@ async fn run_attachment_cleanup_worker(
             tokio::task::spawn_blocking(move || reap_pending_batch(&d, &h, &legacy)).await;
         match outcome {
             Ok(Ok(batch)) if batch.processed > 0 && !batch.had_retryable_error => {
+                last_reap_error = None;
                 // Immediately check if another batch is queued (after yielding).
                 tokio::task::yield_now().await;
                 continue;
             }
             Ok(Ok(batch)) if batch.had_retryable_error => {
+                last_reap_error = None;
                 tokio::select! {
                     _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
                     _ = wake.notified() => {}
                 }
                 continue;
             }
+            Ok(Ok(_)) => {
+                last_reap_error = None;
+            }
             Ok(Err(error)) => {
-                crate::logging::warn_with_fields(
-                    "kernel.attachment_cleanup",
-                    "background attachment cleanup step failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
+                let message = error.to_string();
+                if last_reap_error.as_deref() != Some(message.as_str()) {
+                    last_reap_error = Some(message.clone());
+                    crate::logging::warn_with_fields(
+                        "kernel.attachment_cleanup",
+                        "background attachment cleanup step failed",
+                        serde_json::json!({ "error": message }),
+                    );
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(UNLINK_RETRY_BACKOFF) => {}
                     _ = wake.notified() => {}
