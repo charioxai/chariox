@@ -38,7 +38,7 @@ export const notificationMenuStyles = `
 .terminal-os .notification-source-sub { min-width: 0; color: var(--muted); white-space: normal; overflow-wrap: anywhere; line-height: 1.25; }
 .terminal-os .notification-source-chevron { width: calc(var(--px) * 14); height: calc(var(--px) * 14); flex: 0 0 auto; color: var(--muted); }
 .terminal-os .notification-source-offline { flex: 0 0 auto; color: var(--muted); font-size: 0.92em; }
-.terminal-os .notification-source-menu .notification-source-row:disabled { opacity: 1; color: var(--muted); cursor: default; }
+.terminal-os .notification-source-menu .notification-source-row:disabled { opacity: 1; color: var(--muted); cursor: var(--cursor-default); }
 .terminal-os .notification-source-menu .notification-source-row:disabled > .notification-source-icon, .terminal-os .notification-source-menu .notification-source-row:disabled .notification-source-leading { color: var(--muted); opacity: 1; }
 .terminal-os .notification-source-location { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); white-space: nowrap; }
 @media (max-width: 700px) {
@@ -46,7 +46,7 @@ export const notificationMenuStyles = `
   .terminal-os .shell .provider-menu.notification-source-menu[data-phone-sheet] { display: flex; flex-direction: column; overflow: hidden; max-height: min(calc(var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px))) * 0.75), var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px)))) !important; }
   .terminal-os .shell .provider-menu.notification-source-menu[data-phone-sheet][data-machine-detail="true"] { height: fit-content; }
   .terminal-os .notification-source-menu .notification-source-search { min-height: var(--touch-target); }
-  .terminal-os .shell .provider-menu.notification-source-menu[data-phone-sheet] button.notification-source-row-stacked { min-height: 56px; padding-block: 6px; }
+  .terminal-os .shell .provider-menu.notification-source-menu[data-phone-sheet] button.notification-source-row-stacked { min-height: calc(var(--px) * 56); padding-block: calc(var(--px) * 6); }
   .terminal-os .shell .provider-menu.notification-source-menu[data-phone-sheet] button.notification-source-machine-row, .terminal-os .shell .provider-menu.notification-source-menu[data-phone-sheet] button.notification-source-row-compact { min-height: var(--touch-target); }
   .terminal-os .notification-source-machine-head { min-height: calc(var(--px) * 38); }
   .terminal-os .agent-trigger-menu :is(input:not([type=checkbox]), select, summary, button),
