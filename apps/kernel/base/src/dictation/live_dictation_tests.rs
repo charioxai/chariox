@@ -2546,3 +2546,141 @@ async fn row3142_review_p2_slow_small_skips_partial_and_transient_pressure_retri
     assert_eq!(small_engine.transcribe_calls.load(Ordering::SeqCst), 0);
     assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn row3142_unwritable_settings_fails_once_without_second_load_until_settings_saved() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingBetter {
+        loaded: AtomicBool,
+        transcribe_calls: AtomicUsize,
+        release_calls: AtomicUsize,
+    }
+    impl SpeechEngine for CountingBetter {
+        fn is_loaded(&self) -> bool {
+            self.loaded.load(Ordering::SeqCst)
+        }
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(Transcription {
+                text: "better".into(),
+                language: languages.label(),
+            })
+        }
+        fn release(&self) {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(false, Ordering::SeqCst);
+        }
+    }
+    struct DummySmall;
+    impl SpeechEngine for DummySmall {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            Ok(Transcription {
+                text: "small".into(),
+                language: languages.label(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("chariox-r3142-unwritable-settings");
+    let small_spec = ModelSpec {
+        id: "small.bin".into(),
+        file_name: "small.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 5,
+    };
+    let better_spec = ModelSpec {
+        id: "better.bin".into(),
+        file_name: "better.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 6,
+    };
+    std::fs::write(small_spec.path(dir.path()), b"small").unwrap();
+    std::fs::write(better_spec.path(dir.path()), b"better").unwrap();
+    // Place a non-empty directory at settings.json so atomic save_settings fails even as root.
+    let settings_dir = dir.path().join("settings.json");
+    std::fs::create_dir_all(&settings_dir).unwrap();
+    std::fs::write(settings_dir.join("blocker"), b"x").unwrap();
+
+    let better_engine = Arc::new(CountingBetter {
+        loaded: AtomicBool::new(false),
+        transcribe_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+    });
+    let service = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec,
+        Arc::new(DummySmall),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec,
+            better_engine.clone(),
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+    // Start on small_model=true (unattributed) so takeover is needed.
+    service.set_memory_allows_preload(Arc::new(|| true));
+    {
+        let mut inner = service.lock();
+        inner.settings.small_model = true;
+    }
+    service
+        .better
+        .as_ref()
+        .unwrap()
+        .unwanted
+        .store(true, Ordering::SeqCst);
+
+    assert!(service.better_needs_takeover());
+    service.let_better_work();
+    assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 1);
+    assert!(better_engine.release_calls.load(Ordering::SeqCst) >= 1);
+    assert!(!service.better_is_chosen());
+    assert!(
+        !service.better_needs_takeover(),
+        "failed save_settings must disable repeated takeover retries"
+    );
+
+    // Subsequent loop rounds must never reload the better model.
+    for _ in 0..5 {
+        if service.better_needs_takeover() {
+            service.let_better_work();
+        }
+    }
+    assert_eq!(
+        better_engine.transcribe_calls.load(Ordering::SeqCst),
+        1,
+        "unwritable settings must never trigger a second load"
+    );
+
+    // Once the settings path becomes writable and settings change cleanly, takeover can retry.
+    std::fs::remove_dir_all(&settings_dir).unwrap();
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Local,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(service.better_needs_takeover());
+    service.let_better_work();
+    assert!(service.better_is_chosen());
+    assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 2);
+}

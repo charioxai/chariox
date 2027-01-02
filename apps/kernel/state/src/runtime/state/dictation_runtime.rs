@@ -497,20 +497,28 @@ impl KernelRuntimeState {
             }
         }
         loop {
-            if !calls.call_open()
-                && device.speech_rest_when_kept(false) == crate::speech_rest::Rest::Kept
-            {
-                if self.owned.dictation.better_needs_takeover() {
-                    let dictation = Arc::clone(&self.owned.dictation);
-                    let _ = tokio::task::spawn_blocking(move || dictation.let_better_work()).await;
-                }
-                if self.owned.dictation.better_is_chosen()
-                    && !self.owned.dictation.better_is_loaded()
-                {
-                    self.owned.dictation.warm_better_in_background();
-                }
-            }
+            self.maintain_better_model_once().await;
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    }
+
+    #[cfg(any(
+        any(test, feature = "test-support"),
+        all(target_os = "linux", not(chariox_device_unsupported))
+    ))]
+    pub(super) async fn maintain_better_model_once(&self) {
+        let device = self.device_services();
+        let calls = &self.owned.calls;
+        if !calls.call_open()
+            && device.speech_rest_when_kept(false) == crate::speech_rest::Rest::Kept
+        {
+            if self.owned.dictation.better_needs_takeover() {
+                let dictation = Arc::clone(&self.owned.dictation);
+                let _ = tokio::task::spawn_blocking(move || dictation.let_better_work()).await;
+            }
+            if self.owned.dictation.better_is_chosen() && !self.owned.dictation.better_is_loaded() {
+                self.owned.dictation.warm_better_in_background();
+            }
         }
     }
 }
@@ -1883,5 +1891,171 @@ mod row_2557_open_phone_mic_tests {
             panic!("expected final transcript");
         };
         assert_eq!(final_text, owner_text);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn row3142_auto_download_better_model_loop_does_not_reload_on_unwritable_settings() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingBetter {
+            loaded: AtomicBool,
+            transcribe_calls: AtomicUsize,
+            release_calls: AtomicUsize,
+        }
+        impl SpeechEngine for CountingBetter {
+            fn is_loaded(&self) -> bool {
+                self.loaded.load(Ordering::SeqCst)
+            }
+            fn transcribe(
+                &self,
+                _model: &Path,
+                _samples: &[f32],
+                languages: &RecognitionLanguages,
+            ) -> Result<Transcription, String> {
+                self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+                self.loaded.store(true, Ordering::SeqCst);
+                Ok(Transcription {
+                    text: "better".into(),
+                    language: languages.label(),
+                })
+            }
+            fn release(&self) {
+                self.release_calls.fetch_add(1, Ordering::SeqCst);
+                self.loaded.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let dir = TestTempDir::new("row3142-better-loop-unwritable");
+        let path = dir.path().to_path_buf();
+        let mut config = DaemonConfig::for_tests().with_session_history_root(path.join("history"));
+        config.user_config.state.path = Some(path.join("kernel.sqlite").display().to_string());
+        config.user_config.history.operational.path =
+            Some(path.join("operational.sqlite").display().to_string());
+        config.user_config.artifacts.operational.root =
+            Some(path.join("artifacts").display().to_string());
+        config.user_config.artifacts.operational.index_path =
+            Some(path.join("artifact-index.sqlite").display().to_string());
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+
+        let model_dir = path.join("dictation");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let small_spec = ModelSpec {
+            id: "small.bin".into(),
+            file_name: "small.bin".into(),
+            url: String::new(),
+            sha256: String::new(),
+            size_bytes: 5,
+        };
+        let better_spec = ModelSpec {
+            id: "better.bin".into(),
+            file_name: "better.bin".into(),
+            url: String::new(),
+            sha256: String::new(),
+            size_bytes: 6,
+        };
+        std::fs::write(small_spec.path(&model_dir), b"small").unwrap();
+        std::fs::write(better_spec.path(&model_dir), b"better").unwrap();
+        // Start with small_model=true, then replace settings.json with a non-empty directory so
+        // save_settings fails deterministically even as root.
+        std::fs::write(
+            model_dir.join("settings.json"),
+            br#"{"service":"local","small_model":true}"#,
+        )
+        .unwrap();
+
+        let better_engine = Arc::new(CountingBetter {
+            loaded: AtomicBool::new(false),
+            transcribe_calls: AtomicUsize::new(0),
+            release_calls: AtomicUsize::new(0),
+        });
+        let dictation = DictationService::with_models(
+            model_dir.clone(),
+            small_spec,
+            Arc::new(RecordingEngine {
+                calls: Arc::new(AtomicUsize::new(0)),
+                seen_samples: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            Some(crate::dictation::models::Better::with_parts(
+                better_spec,
+                better_engine.clone(),
+                model_dir.join("lib"),
+                Vec::new(),
+            )),
+        );
+        dictation.set_memory_allows_preload(Arc::new(|| true));
+        std::fs::remove_file(model_dir.join("settings.json")).unwrap();
+        std::fs::create_dir_all(model_dir.join("settings.json")).unwrap();
+        std::fs::write(model_dir.join("settings.json").join("blocker"), b"x").unwrap();
+        app.dictation = dictation;
+
+        let config_proj = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        let state = KernelRuntimeState::new_with_owned_state(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            config_proj,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        );
+        let loop_state = state.clone();
+        let handle = tokio::spawn(async move {
+            loop_state.auto_download_better_model_loop().await;
+        });
+
+        // Advance across 5 full 30-second rounds of the real loop.
+        for _ in 0..5 {
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+        handle.abort();
+
+        // Only if this host itself isn't thermally/memory-constrained under speech_rest_when_kept:
+        if state.device_services().speech_rest_when_kept(false) == crate::speech_rest::Rest::Kept {
+            assert_eq!(
+                better_engine.transcribe_calls.load(Ordering::SeqCst),
+                1,
+                "auto_download_better_model_loop must not reload better model on subsequent rounds after save_settings fails"
+            );
+            assert!(better_engine.release_calls.load(Ordering::SeqCst) >= 1);
+            assert!(!state.owned.dictation.better_is_chosen());
+            assert!(!state.owned.dictation.better_needs_takeover());
+        }
     }
 }

@@ -192,10 +192,11 @@ pub struct DictationService {
     rest: Arc<crate::speech_rest::ModelRest>,
     /// Deduplicates concurrent background warm-loads of the better model.
     better_warming: Arc<AtomicBool>,
-    /// Set when the better model's one-shot smoke check actually returned an error, so the
-    /// background loop retries transient pressure skips without repeating a broken model.
-    better_smoke_failed: AtomicBool,
-    /// Memory availability gate for pre-loading the better model (>= 1.5 GB left after load).
+    /// Set when the better model's takeover failed (smoke error or settings save error), so the
+    /// background loop retries transient pressure skips without looping on a broken model or
+    /// unwritable settings directory. Cleared on restart or when settings are saved cleanly.
+    better_takeover_failed: AtomicBool,
+    /// Memory availability gate for pre-loading the better model (>= keep_free_bytes left after load).
     memory_allows_preload: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -279,7 +280,7 @@ impl DictationService {
             model_use: Arc::new(AtomicU64::new(0)),
             rest: Arc::default(),
             better_warming: Arc::new(AtomicBool::new(false)),
-            better_smoke_failed: AtomicBool::new(false),
+            better_takeover_failed: AtomicBool::new(false),
             memory_allows_preload: Mutex::new(Arc::new(crate::speech_rest::can_preload_better)),
         })
     }
@@ -596,11 +597,12 @@ impl DictationService {
     /// chosen the small model or an unsupported language meanwhile. Old remote service marks
     /// without an origin (`service_origin.is_none()`) switch to Local once the better model works.
     /// Whether the better model is downloaded on disk, not yet active, not explicitly opted out,
-    /// and has not failed its smoke check (so transient boot/download pressure should retry).
+    /// and has not failed takeover (smoke check or settings save), so transient boot/download
+    /// pressure retries while persistent failures stop until restart or a settings change.
     pub fn better_needs_takeover(&self) -> bool {
         if !self.better_is_ready()
             || self.better_is_chosen()
-            || self.better_smoke_failed.load(Ordering::SeqCst)
+            || self.better_takeover_failed.load(Ordering::SeqCst)
         {
             return false;
         }
@@ -633,11 +635,10 @@ impl DictationService {
                 %error,
                 "the better speech model did not pass its first-write check; keeping the small model"
             );
-            self.better_smoke_failed.store(true, Ordering::SeqCst);
+            self.better_takeover_failed.store(true, Ordering::SeqCst);
             better.model.engine.release();
             return;
         }
-        self.better_smoke_failed.store(false, Ordering::SeqCst);
         let mut inner = self.lock();
         if inner.settings.small_model_explicit || !models::better_knows(&inner.settings.recognition)
         {
@@ -653,10 +654,12 @@ impl DictationService {
         }
         if let Err(error) = self.save_settings(&next) {
             tracing::warn!(%error, "the better speech model could not take over");
+            self.better_takeover_failed.store(true, Ordering::SeqCst);
             drop(inner);
             better.model.engine.release();
             return;
         }
+        self.better_takeover_failed.store(false, Ordering::SeqCst);
         inner.settings = next;
         better.unwanted.store(false, Ordering::SeqCst);
         // Its sentence may still be worked out.
@@ -1308,7 +1311,9 @@ impl DictationService {
         })?;
         std::fs::create_dir_all(&self.dir)
             .and_then(|()| crate::config::write_private_file(&self.dir.join("settings.json"), &bytes))
-            .map_err(|_| refuse("dictation_settings_failed", "Cannot save the dictation settings. Check the kernel's disk space and permissions, then try again.", true))
+            .map_err(|_| refuse("dictation_settings_failed", "Cannot save the dictation settings. Check the kernel's disk space and permissions, then try again.", true))?;
+        self.better_takeover_failed.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1818,6 +1823,9 @@ impl DictationService {
                     "The speech model is not downloaded. Download it, then dictate again.",
                     false,
                 ));
+            }
+            if self.lock().uploads.meta(owner, upload_id).is_none() {
+                return Err(audio_refusal(AudioError::Unknown));
             }
             use_better = self.local_model_for_upload(owner, upload_id);
             if !self
