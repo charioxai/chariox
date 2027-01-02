@@ -153,12 +153,14 @@ impl DurableKernelStateStore {
         let connection = self
             .lock_connection("durable_state.previous_app_install_review")
             .map_err(|_| InstallOperationError::Storage)?;
+        let generation =
+            i64::try_from(token.base_generation).map_err(|_| InstallOperationError::Storage)?;
         let review: Option<String> = connection
             .query_row(
                 "SELECT review_json FROM app_installation_operations
-             WHERE owner_id=?1 AND installation_id=?2 AND generation=?3
-             AND phase='committed' AND review_json IS NOT NULL LIMIT 1",
-                rusqlite::params![owner, token.installation_id, token.base_generation],
+                 WHERE owner_id=?1 AND installation_id=?2 AND generation=?3
+                 AND phase='committed' AND review_json IS NOT NULL LIMIT 1",
+                rusqlite::params![owner, token.installation_id, generation],
                 |row| row.get(0),
             )
             .optional()
