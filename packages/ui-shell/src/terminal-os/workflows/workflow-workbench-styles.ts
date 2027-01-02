@@ -755,6 +755,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   gap: var(--density-pad-block);
   margin-right: var(--density-pad-block);
   color: var(--muted);
+  white-space: nowrap;
 }
 .terminal-os .workflow-run-status > span, .terminal-os .workflow-node-state {
   width: var(--size-6);
