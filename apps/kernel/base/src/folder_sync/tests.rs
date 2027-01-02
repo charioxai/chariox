@@ -1967,3 +1967,121 @@ async fn row2965_local_change_during_pull_does_not_mark_synced_before_rescan() {
     svc_a.shutdown();
     svc_b.shutdown();
 }
+
+#[tokio::test]
+async fn row2965_remove_and_replace_during_refresh_local_slot_never_resurrect_or_clobber() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("note.txt"), b"v1").unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard);
+    let online = Arc::new(AtomicBool::new(false));
+    let svc_a = Arc::new(FolderSyncService::default());
+    let svc_b = Arc::new(FolderSyncService::default());
+
+    let bridge_a = Arc::new(InMemoryPeerBridge {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        peer_service: Arc::clone(&svc_b),
+        peer_machine: machine_b.clone(),
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    let bridge_b = Arc::new(InMemoryPeerBridge {
+        machine_name: "workstation".into(),
+        machine: machine_b,
+        peer_service: Arc::clone(&svc_a),
+        peer_machine: machine_a,
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    svc_a.attach(
+        state_a.clone(),
+        Arc::clone(&bridge_a) as Arc<dyn FolderSyncPeerBridge>,
+    );
+    svc_b.attach(state_b, bridge_b);
+
+    let sync_id = "sync-row2965-persist-race".to_owned();
+    let mk_rec = |name: &str| FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: name.into(),
+        local_path: dir_a.to_string_lossy().into_owned(),
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-b".into(),
+            machine: "workstation".into(),
+            remote_path: dir_b.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        ignore_patterns: Vec::new(),
+        paused: true,
+        last_synced_ms: None,
+        pending_files: 0,
+        entries: BTreeMap::new(),
+        next_clock: 0,
+    };
+
+    // Part 1: remove_sync runs after scan_disk and before persist inside refresh_local_slot;
+    // the exiting slot must never resurrect `<sync_id>.json` on disk.
+    svc_a.register_sync(mk_rec("v1"), false).unwrap();
+    assert_eq!(super::state::load_records(&state_a).len(), 1);
+    fs::write(dir_a.join("note.txt"), b"v2-triggers-persist").unwrap();
+
+    let fired_remove = Arc::new(AtomicBool::new(false));
+    {
+        let svc_hook = Arc::clone(&svc_a);
+        let target_id = sync_id.clone();
+        let fired = Arc::clone(&fired_remove);
+        super::worker::set_refresh_scan_hook_for_test(Some(Arc::new(move |id| {
+            if id == target_id && !fired.swap(true, Ordering::SeqCst) {
+                svc_hook.remove_sync(&target_id).unwrap();
+            }
+        })));
+    }
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    super::worker::set_refresh_scan_hook_for_test(None);
+    assert!(fired_remove.load(Ordering::SeqCst));
+    assert!(
+        super::state::load_records(&state_a).is_empty(),
+        "refresh_local_slot on a removed slot must not resurrect deleted <sync_id>.json"
+    );
+
+    // Part 2: register_sync replaces the slot with `v2` after scan_disk and before persist
+    // inside the old slot's refresh_local_slot; the old slot must not clobber `v2` with `v1`.
+    svc_a.register_sync(mk_rec("v1"), false).unwrap();
+    fs::write(dir_a.join("note.txt"), b"v3-triggers-persist").unwrap();
+
+    let fired_replace = Arc::new(AtomicBool::new(false));
+    {
+        let svc_hook = Arc::clone(&svc_a);
+        let target_id = sync_id.clone();
+        let fired = Arc::clone(&fired_replace);
+        let replacement = mk_rec("v2-replacement");
+        super::worker::set_refresh_scan_hook_for_test(Some(Arc::new(move |id| {
+            if id == target_id && !fired.swap(true, Ordering::SeqCst) {
+                svc_hook.register_sync(replacement.clone(), false).unwrap();
+            }
+        })));
+    }
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    super::worker::set_refresh_scan_hook_for_test(None);
+    assert!(fired_replace.load(Ordering::SeqCst));
+    let records = super::state::load_records(&state_a);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].name, "v2-replacement",
+        "stopped old slot must not overwrite replacement slot's persisted record"
+    );
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
