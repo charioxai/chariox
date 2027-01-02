@@ -30,11 +30,18 @@ test("Notification Center filter menu and pills keep constant width and sibling 
         <button type="button" class="center-filter-pill" data-pill-b>Needs you</button>
       </div></div></div></body></html>`
 
-    const measure = () => page.evaluate(() => ({
-      menuW: Math.round(document.querySelector("[data-menu]")!.getBoundingClientRect().width),
-      pillAW: Math.round(document.querySelector("[data-pill-a]")!.getBoundingClientRect().width),
-      pillBX: Math.round(document.querySelector("[data-pill-b]")!.getBoundingClientRect().x),
-    }))
+    const measure = () => page.evaluate(() => {
+      const menu = document.querySelector("[data-menu]")!
+      const pillA = document.querySelector("[data-pill-a]")!
+      const pillB = document.querySelector("[data-pill-b]")!
+      return {
+        menuW: Math.round(menu.getBoundingClientRect().width),
+        menuWeight: getComputedStyle(menu).fontWeight,
+        pillAW: Math.round(pillA.getBoundingClientRect().width),
+        pillAWeight: getComputedStyle(pillA).fontWeight,
+        pillBX: Math.round(pillB.getBoundingClientRect().x),
+      }
+    })
 
     await page.setContent(html(false))
     const off = await measure()
