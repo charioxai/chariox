@@ -106,6 +106,7 @@ export const filesStyles = `
 .terminal-os .files-transfer .files-refusal { padding: 0; }
 .terminal-os .files-transfers .workflow-settings-button { min-height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0 var(--density-pad-inline); }
 .terminal-os .files-sync-pill { display: inline-flex; align-items: center; gap: var(--density-pad-block); height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border-radius: var(--density-radius); font-weight: 500; white-space: nowrap; flex: 0 0 auto; }
+.terminal-os .files-window .files-sync-pill.files-sync-pill { font-variant-numeric: tabular-nums; }
 .terminal-os .files-sync-pill .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .files-sync-dot { display: inline-block; width: var(--density-pad-inline); height: var(--density-pad-inline); border-radius: 50%; flex: 0 0 auto; background: var(--muted); }
 .terminal-os .files-sync-tone-ok .files-sync-dot { background: var(--status-idle); }
@@ -115,7 +116,7 @@ export const filesStyles = `
 .terminal-os .files-sync-section { display: grid; gap: var(--density-gap); padding-bottom: var(--density-gap); border-bottom: var(--rule); }
 .terminal-os .files-sync-section:last-child { padding-bottom: 0; border-bottom: 0; }
 .terminal-os .files-sync-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-width: 0; }
-.terminal-os .files-sync-badge { display: inline-flex; align-items: center; gap: var(--density-pad-block); padding: calc(var(--density-pad-block) / 2) var(--density-pad-inline); border-radius: var(--density-radius); background: color-mix(in srgb, var(--ink) 7%, transparent); white-space: nowrap; flex: 0 0 auto; }
+.terminal-os .files-sync-badge { display: inline-flex; align-items: center; gap: var(--density-pad-block); padding: calc(var(--density-pad-block) / 2) var(--density-pad-inline); border-radius: var(--density-radius); background: color-mix(in srgb, var(--ink) 7%, transparent); font-variant-numeric: tabular-nums; white-space: nowrap; flex: 0 0 auto; }
 .terminal-os .files-sync-peers { display: grid; gap: var(--density-pad-block); }
 .terminal-os .files-sync-peer { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; align-items: center; gap: var(--density-gap); }
 .terminal-os .files-sync-peer-path { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
