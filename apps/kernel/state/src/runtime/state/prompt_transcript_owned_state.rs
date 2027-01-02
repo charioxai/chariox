@@ -1157,26 +1157,22 @@ impl KernelRuntimeOwnedState {
         let _append_guard = self.transcript_history_append_guard();
         let stored = self
             .operational_history_store
-            .replace_latest_transcript_by_merge_key(
+            .upsert_transcript_by_merge_key(
                 &entry.session_id,
                 entry.agent_id.as_deref(),
                 merge_key,
                 &entry,
-                context.clone(),
-            )
-            .and_then(|replaced| match replaced {
-                Some(event) => Ok(event),
-                None => self
-                    .operational_history_store
-                    .append_transcript(&entry, context),
-            });
+                context,
+                true,
+            );
         match stored {
-            Ok(event) => {
+            Ok(Some(event)) => {
                 if self.history_archive_enabled() && event.sequence > 0 {
                     self.enqueue_history_archive_event(&event);
                 }
                 Some(event)
             }
+            Ok(None) => None,
             Err(error) => {
                 crate::logging::warn_with_fields(
                     "daemon.history",
@@ -1480,13 +1476,7 @@ impl KernelRuntimeOwnedState {
             entry.timestamp_ms = timestamp_ms;
         }
         entry.merge_key = prompt_id.map(user_prompt_history_merge_key);
-        self.append_prompt_boundary_history(
-            entry,
-            prompt_id,
-            workflow_run_id,
-            workflow_node_run_id,
-        );
-        Ok(())
+        self.append_prompt_boundary_history(entry, prompt_id, workflow_run_id, workflow_node_run_id)
     }
 
     /// A provider's own turn resumes `prompt_id`, a prompt held for its background calls: its
@@ -1511,8 +1501,7 @@ impl KernelRuntimeOwnedState {
         .with_prompt_origin(crate::session::PromptOrigin::Notification);
         entry.timestamp_ms = timestamp_ms;
         entry.merge_key = Some(crate::history::resumed_prompt_merge_key(prompt_id));
-        self.append_prompt_boundary_history(entry, Some(prompt_id), None, None);
-        Ok(())
+        self.append_prompt_boundary_history(entry, Some(prompt_id), None, None)
     }
 
     pub fn append_prompt_boundary_history(
@@ -1521,7 +1510,7 @@ impl KernelRuntimeOwnedState {
         prompt_id: Option<&str>,
         workflow_run_id: Option<&str>,
         workflow_node_run_id: Option<&str>,
-    ) {
+    ) -> Result<(), DaemonError> {
         let context = self.operational_history_context(
             &entry,
             prompt_id,
@@ -1531,7 +1520,34 @@ impl KernelRuntimeOwnedState {
         let _append_guard = self.transcript_history_append_guard();
         if let Err(error) = self.append_operational_history_entry_unlocked(&entry, context) {
             warn_operational_history_append_failed(&entry, &error);
+            return Err(error);
         }
+        Ok(())
+    }
+
+    /// Writes a restored active prompt from durable state back into operational history
+    /// if the previous kernel crashed while the prompt was still held in memory waiting
+    /// for a busy history file.
+    pub fn ensure_active_prompt_recorded_in_history(
+        &self,
+        session_id: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<bool, DaemonError> {
+        let merge_key = user_prompt_history_merge_key(prompt.id());
+        if self.operational_history_store.has_event_merge_key(
+            session_id,
+            Some(prompt.target_agent_id()),
+            &merge_key,
+        )? {
+            return Ok(false);
+        }
+        self.append_started_user_prompt_history(
+            session_id,
+            prompt.source_attachment_id(),
+            prompt,
+            prompt.created_at_ms(),
+        )?;
+        Ok(true)
     }
 
     pub fn record_started_user_prompt(
@@ -1544,12 +1560,21 @@ impl KernelRuntimeOwnedState {
         // turn start. Persist the activation time here so history hydration
         // cannot place a promoted prompt inside the preceding active turn.
         let prompt_sent_at_ms = crate::session::unix_epoch_ms();
-        self.append_started_user_prompt_history(
+        if let Err(error) = self.append_started_user_prompt_history(
             session_id,
             source_attachment_id,
             prompt,
             prompt_sent_at_ms,
-        )?;
+        ) {
+            // The prompt was already accepted and promoted to the active turn.
+            // Keep dispatching so the message is never lost or stranded in Working,
+            // and notify the Room that its history boundary could not be written.
+            self.notify_accepted_prompt_history_write_failed(
+                session_id,
+                Some(prompt.target_agent_id()),
+                &error,
+            );
+        }
         self.note_started_prompt_sent_at(session_id, prompt.target_agent_id(), prompt_sent_at_ms)?;
         Ok(prompt_sent_at_ms)
     }

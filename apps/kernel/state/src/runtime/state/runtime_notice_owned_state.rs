@@ -305,4 +305,35 @@ impl KernelRuntimeOwnedState {
         );
         self.notify_metaagent_trace_activity(session_id, agent_id);
     }
+
+    /// Emits a live Room notice when an already-accepted prompt or provider-started
+    /// turn could not be recorded in operational history, without attempting another
+    /// history write or aborting dispatch of the turn.
+    pub fn notify_accepted_prompt_history_write_failed(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        error: &crate::error::DaemonError,
+    ) {
+        let recipient_attachment_ids = self.agent_trace_recipient_attachment_ids(
+            session_id,
+            agent_id,
+            self.attachment_store
+                .list_session_attachment_ids(session_id),
+        );
+        let recipient_attachment_ids =
+            self.with_metaagent_trace_recipient_ids(session_id, agent_id, recipient_attachment_ids);
+        self.terminal_stream.record_notice_with_kind_and_sequence(
+            session_id,
+            None,
+            agent_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Error,
+            None,
+            format!(
+                "Operational history could not record this turn ({error}); the message was still delivered to the agent."
+            ),
+        );
+        self.notify_metaagent_trace_activity(session_id, agent_id);
+    }
 }

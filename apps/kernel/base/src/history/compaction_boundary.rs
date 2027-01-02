@@ -2,6 +2,8 @@
 use super::OperationalHistoryStore;
 use crate::error::DaemonError;
 use rusqlite::{params, OptionalExtension};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct AgentCompactionBoundary {
@@ -27,21 +29,44 @@ impl OperationalHistoryStore {
         account: &str,
         native_session: Option<&str>,
     ) -> Result<u64, DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|e| compaction_error(session_id, "lock compaction boundary", e))?;
-        record_boundary(
-            &connection,
-            session_id,
-            agent_id,
-            &AgentCompactionOrigin {
-                provider,
-                model,
-                account,
-                native_session,
+        let reserved = self.reserve_compaction_revision(session_id, agent_id)?;
+        let committed_revision = Arc::new(AtomicU64::new(reserved));
+        let committed_for_worker = Arc::clone(&committed_revision);
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let provider_owned = provider.to_string();
+        let model_owned = model.to_string();
+        let account_owned = account.to_string();
+        let native_owned = native_session.map(str::to_string);
+        let bytes = session_owned
+            .len()
+            .saturating_add(agent_owned.len())
+            .saturating_add(provider_owned.len())
+            .saturating_add(model_owned.len())
+            .saturating_add(account_owned.len())
+            .saturating_add(native_owned.as_deref().map_or(0, str::len));
+        self.enqueue_direct_sqlite_write(
+            Some(session_id),
+            "record compaction boundary",
+            bytes,
+            move |connection| {
+                let rev = record_boundary_with_min_revision(
+                    connection,
+                    &session_owned,
+                    &agent_owned,
+                    &AgentCompactionOrigin {
+                        provider: &provider_owned,
+                        model: &model_owned,
+                        account: &account_owned,
+                        native_session: native_owned.as_deref(),
+                    },
+                    reserved,
+                )?;
+                committed_for_worker.store(rev, Ordering::Release);
+                Ok(())
             },
-        )
+        )?;
+        Ok(committed_revision.load(Ordering::Acquire))
     }
 
     /// Transcript snapshots are replayed on reconnect and restart. Their stable
@@ -56,26 +81,141 @@ impl OperationalHistoryStore {
         let native_session = origin.native_session.unwrap_or("");
         let family =
             crate::provider::canonical_provider_family(origin.provider).unwrap_or(origin.provider);
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|e| compaction_error(session_id, "lock observed compaction", e))?;
-        let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| compaction_error(session_id, "begin observed compaction", e))?;
-        let inserted = transaction.execute(
-            "INSERT OR IGNORE INTO history_agent_compaction_observations
-             (session_id, agent_id, provider_family, account_profile, provider_session_id, provider_turn_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![session_id, agent_id, family, origin.account, native_session, provider_turn_id],
-        ).map_err(|e| compaction_error(session_id, "record observed compaction", e))? > 0;
-        if inserted {
-            record_boundary(&transaction, session_id, agent_id, &origin)?;
+        let obs_key = (
+            session_id.to_string(),
+            agent_id.to_string(),
+            family.to_string(),
+            origin.account.to_string(),
+            native_session.to_string(),
+            provider_turn_id.to_string(),
+        );
+        {
+            let guard = self
+                .pending_compaction_observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.contains(&obs_key) {
+                return Ok(false);
+            }
         }
-        transaction
-            .commit()
-            .map_err(|e| compaction_error(session_id, "commit observed compaction", e))?;
-        Ok(inserted)
+        {
+            let connection = self.lock_read_connection(Some(session_id))?;
+            let already_observed: bool = connection
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM history_agent_compaction_observations
+                         WHERE session_id = ?1 AND agent_id = ?2 AND provider_family = ?3
+                           AND account_profile = ?4 AND provider_session_id = ?5
+                           AND provider_turn_id = ?6
+                     )",
+                    params![
+                        session_id,
+                        agent_id,
+                        family,
+                        origin.account,
+                        native_session,
+                        provider_turn_id
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(|error| {
+                    compaction_error(session_id, "check observed compaction", error)
+                })?;
+            if already_observed {
+                return Ok(false);
+            }
+        }
+        {
+            let mut guard = self
+                .pending_compaction_observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.insert(obs_key.clone()) {
+                return Ok(false);
+            }
+        }
+        let reserved = match self.reserve_compaction_revision(session_id, agent_id) {
+            Ok(revision) => revision,
+            Err(error) => {
+                self.pending_compaction_observations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&obs_key);
+                return Err(error);
+            }
+        };
+        let inserted_flag = Arc::new(AtomicBool::new(true));
+        let inserted_for_worker = Arc::clone(&inserted_flag);
+        let pending_obs = Arc::clone(&self.pending_compaction_observations);
+        let obs_key_for_worker = obs_key.clone();
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let family_owned = family.to_string();
+        let provider_owned = origin.provider.to_string();
+        let model_owned = origin.model.to_string();
+        let account_owned = origin.account.to_string();
+        let native_owned = native_session.to_string();
+        let turn_owned = provider_turn_id.to_string();
+        let bytes = session_owned
+            .len()
+            .saturating_add(agent_owned.len())
+            .saturating_add(provider_owned.len())
+            .saturating_add(model_owned.len())
+            .saturating_add(account_owned.len())
+            .saturating_add(native_owned.len())
+            .saturating_add(turn_owned.len());
+        let enqueue_result = self.enqueue_direct_sqlite_write(
+            Some(session_id),
+            "record observed compaction",
+            bytes,
+            move |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let inserted = transaction.execute(
+                    "INSERT OR IGNORE INTO history_agent_compaction_observations
+                     (session_id, agent_id, provider_family, account_profile, provider_session_id, provider_turn_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        session_owned,
+                        agent_owned,
+                        family_owned,
+                        account_owned,
+                        native_owned,
+                        turn_owned
+                    ],
+                )? > 0;
+                if inserted {
+                    let native_opt = (!native_owned.is_empty()).then_some(native_owned.as_str());
+                    record_boundary_with_min_revision(
+                        &transaction,
+                        &session_owned,
+                        &agent_owned,
+                        &AgentCompactionOrigin {
+                            provider: &provider_owned,
+                            model: &model_owned,
+                            account: &account_owned,
+                            native_session: native_opt,
+                        },
+                        reserved,
+                    )?;
+                }
+                transaction.commit()?;
+                pending_obs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&obs_key_for_worker);
+                inserted_for_worker.store(inserted, Ordering::Release);
+                Ok(())
+            },
+        );
+        if let Err(error) = enqueue_result {
+            self.pending_compaction_observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&obs_key);
+            return Err(error);
+        }
+        Ok(inserted_flag.load(Ordering::Acquire))
     }
 
     pub fn load_agent_compaction_boundary(
@@ -138,18 +278,36 @@ impl OperationalHistoryStore {
         skill_id: &str,
         digest: &str,
     ) -> Result<(), DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|e| compaction_error(session_id, "lock compaction reload", e))?;
-        connection
-            .execute(
-                "INSERT OR IGNORE INTO history_agent_compaction_reloads
-                 (session_id, agent_id, revision, skill_id, digest) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![session_id, agent_id, revision as i64, skill_id, digest],
-            )
-            .map(|_| ())
-            .map_err(|e| compaction_error(session_id, "record compaction reload", e))
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let skill_owned = skill_id.to_string();
+        let digest_owned = digest.to_string();
+        let bytes = session_owned
+            .len()
+            .saturating_add(agent_owned.len())
+            .saturating_add(skill_owned.len())
+            .saturating_add(digest_owned.len());
+        self.enqueue_direct_sqlite_write(
+            Some(session_id),
+            "record compaction reload",
+            bytes,
+            move |connection| {
+                connection
+                    .execute(
+                        "INSERT OR IGNORE INTO history_agent_compaction_reloads
+                         (session_id, agent_id, revision, skill_id, digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            session_owned,
+                            agent_owned,
+                            revision as i64,
+                            skill_owned,
+                            digest_owned
+                        ],
+                    )
+                    .map(|_| ())
+            },
+        )
+        .map(|_| ())
     }
 
     /// The `(skill ID, digest)` pairs the harness has taken back in one recovery epoch.
@@ -182,53 +340,60 @@ impl OperationalHistoryStore {
         agent_id: &str,
         revision: u64,
     ) -> Result<(), DaemonError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|e| compaction_error(session_id, "lock compaction acknowledgement", e))?;
-        connection
-            .execute(
-                "UPDATE history_agent_compaction_boundaries SET delivered_revision = ?3
-             WHERE session_id = ?1 AND agent_id = ?2 AND revision = ?3",
-                params![session_id, agent_id, revision as i64],
-            )
-            .map_err(|e| compaction_error(session_id, "acknowledge compaction boundary", e))?;
-        connection
-            .execute(
-                "DELETE FROM history_agent_compaction_reloads
+        let session_owned = session_id.to_string();
+        let agent_owned = agent_id.to_string();
+        let bytes = session_owned.len().saturating_add(agent_owned.len());
+        self.enqueue_direct_sqlite_write(
+            Some(session_id),
+            "acknowledge compaction boundary",
+            bytes,
+            move |connection| {
+                connection.execute(
+                    "UPDATE history_agent_compaction_boundaries SET delivered_revision = ?3
                  WHERE session_id = ?1 AND agent_id = ?2 AND revision = ?3",
-                params![session_id, agent_id, revision as i64],
-            )
-            .map(|_| ())
-            .map_err(|e| compaction_error(session_id, "clear compaction reloads", e))
+                    params![session_owned, agent_owned, revision as i64],
+                )?;
+                connection
+                    .execute(
+                        "DELETE FROM history_agent_compaction_reloads
+                         WHERE session_id = ?1 AND agent_id = ?2 AND revision = ?3",
+                        params![session_owned, agent_owned, revision as i64],
+                    )
+                    .map(|_| ())
+            },
+        )
+        .map(|_| ())
     }
 }
 
-fn record_boundary(
+fn record_boundary_with_min_revision(
     connection: &rusqlite::Connection,
     session_id: &str,
     agent_id: &str,
     origin: &AgentCompactionOrigin<'_>,
-) -> Result<u64, DaemonError> {
+    min_revision: u64,
+) -> rusqlite::Result<u64> {
     let family =
         crate::provider::canonical_provider_family(origin.provider).unwrap_or(origin.provider);
     let native_session = origin.native_session.unwrap_or("");
-    // Revisions count per agent, so an acknowledgement names one native session's recovery.
     connection.execute(
         "INSERT INTO history_agent_compaction_boundaries
              (session_id, agent_id, provider_family, account_profile, provider_session_id, revision, delivered_revision, source_provider, source_model)
          VALUES (?1, ?2, ?3, ?4, ?5,
-             (SELECT COALESCE(MAX(revision), 0) + 1 FROM history_agent_compaction_boundaries WHERE session_id = ?1 AND agent_id = ?2),
-             0, ?6, ?7)
+             MAX((SELECT COALESCE(MAX(revision), 0) + 1 FROM history_agent_compaction_boundaries WHERE session_id = ?1 AND agent_id = ?2), ?6),
+             0, ?7, ?8)
          ON CONFLICT (session_id, agent_id, provider_family, account_profile, provider_session_id) DO UPDATE SET
              revision = excluded.revision, source_provider = excluded.source_provider, source_model = excluded.source_model",
-        params![session_id, agent_id, family, origin.account, native_session, origin.provider, origin.model],
-    ).map_err(|e| compaction_error(session_id, "record compaction boundary", e))?;
-    connection.query_row(
-        "SELECT revision FROM history_agent_compaction_boundaries
-         WHERE session_id = ?1 AND agent_id = ?2 AND provider_family = ?3 AND account_profile = ?4 AND provider_session_id = ?5",
-        params![session_id, agent_id, family, origin.account, native_session], |row| row.get::<_, i64>(0))
-        .map(|revision| revision.max(0) as u64).map_err(|e| compaction_error(session_id, "read compaction epoch", e))
+        params![session_id, agent_id, family, origin.account, native_session, min_revision as i64, origin.provider, origin.model],
+    )?;
+    connection
+        .query_row(
+            "SELECT revision FROM history_agent_compaction_boundaries
+             WHERE session_id = ?1 AND agent_id = ?2 AND provider_family = ?3 AND account_profile = ?4 AND provider_session_id = ?5",
+            params![session_id, agent_id, family, origin.account, native_session],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value.max(0) as u64)
 }
 
 const BOUNDARIES_TABLE: &str = "CREATE TABLE IF NOT EXISTS history_agent_compaction_boundaries (
@@ -525,6 +690,97 @@ mod tests {
         assert_eq!(
             load("claude", "account", Some("native")).unwrap().revision,
             third
+        );
+    }
+
+    #[test]
+    fn observed_compaction_under_busy_dedups_replays_and_advances_reserved_revision() {
+        let root = crate::test_support::TestTempDir::new("compaction-obs-busy");
+        let store = OperationalHistoryStore::open(root.path().join("history.db")).unwrap();
+        store.set_writer_caller_wait_for_test(std::time::Duration::from_millis(80));
+
+        let mut other = rusqlite::Connection::open(store.path()).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let tx = other
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS _compaction_lock_probe (id INTEGER PRIMARY KEY)",
+                [],
+            )
+            .unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            tx.commit().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let origin = AgentCompactionOrigin {
+            provider: "claude",
+            model: "sonnet",
+            account: "account",
+            native_session: Some("native-1"),
+        };
+        let first_obs = store
+            .record_observed_agent_compaction_boundary("s", "a", origin, "turn-1")
+            .expect("first observed compaction kept pending");
+        assert!(first_obs, "first observation must report inserted=true");
+
+        let replay_obs = store
+            .record_observed_agent_compaction_boundary(
+                "s",
+                "a",
+                AgentCompactionOrigin {
+                    provider: "claude",
+                    model: "sonnet",
+                    account: "account",
+                    native_session: Some("native-1"),
+                },
+                "turn-1",
+            )
+            .expect("replayed observed compaction while busy");
+        assert!(
+            !replay_obs,
+            "duplicate provider_turn_id replay while busy must dedup to false"
+        );
+
+        let rev = store
+            .record_agent_compaction_boundary(
+                "s",
+                "a",
+                "claude",
+                "sonnet",
+                "account",
+                Some("native-1"),
+            )
+            .expect("explicit boundary after pending observation");
+        assert_eq!(
+            rev, 2,
+            "explicit boundary after pending observation must reserve revision 2, got {rev}"
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        store
+            .flush_pending_writes(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let loaded = store
+            .load_agent_compaction_boundary("s", "a", "claude", "account", Some("native-1"))
+            .unwrap()
+            .expect("boundary must exist");
+        assert_eq!(loaded.revision, rev);
+        store
+            .deliver_agent_compaction_boundary("s", "a", rev)
+            .unwrap();
+        assert!(
+            store
+                .load_agent_compaction_boundary("s", "a", "claude", "account", Some("native-1"))
+                .unwrap()
+                .is_none(),
+            "acknowledging returned revision must clear the boundary"
         );
     }
 }

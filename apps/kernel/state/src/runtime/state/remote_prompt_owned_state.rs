@@ -406,6 +406,8 @@ impl KernelRuntimeOwnedState {
         } else {
             prompt.with_id(self.session_store.reserve_prompt_id())
         };
+        self.operational_history_store
+            .ensure_writable_for_admission()?;
         let sudo_deferred = self.sudo_work_defers(&session, &target_agent_id, prompt.id());
         let _admission = self.begin_managed_activity_admission()?;
         let activity_mutation = self.begin_managed_activity_mutation();
@@ -501,12 +503,28 @@ impl KernelRuntimeOwnedState {
         }
         let remote_dispatch = match &outcome {
             crate::session::PromptSubmissionOutcome::Started { prompt } => {
-                self.append_started_user_prompt_history(
+                if let Err(error) = self.append_started_user_prompt_history(
                     &session_id,
                     prompt.source_attachment_id(),
                     prompt,
                     prompt_sent_at_ms,
-                )?;
+                ) {
+                    if !replayed {
+                        let _ = self.prompt_state_owner.fail_active_prompt_if_matches(
+                            &session,
+                            &outcome_agent_id,
+                            Some(prompt.id()),
+                        );
+                        let _ =
+                            self.mirror_prompt_owner_agent_state(&session_id, &outcome_agent_id);
+                        return Err(error);
+                    }
+                    self.notify_accepted_prompt_history_write_failed(
+                        &session_id,
+                        Some(&outcome_agent_id),
+                        &error,
+                    );
+                }
                 Some(crate::app::KernelRemotePromptDispatch {
                     session_id: session_id.clone(),
                     agent_id: target_agent_id.clone(),

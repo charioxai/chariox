@@ -83,30 +83,28 @@ impl OperationalHistoryStore {
     }
 
     pub fn mark_legacy_fallback_disabled(&self, session_id: &str) -> Result<(), DaemonError> {
-        let connection =
-            self.connection
-                .lock()
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: Some(session_id.to_string()),
-                    operation: "lock legacy history fallback marker",
-                    message: error.to_string(),
-                })?;
-        connection
-            .execute(
-                "INSERT INTO history_session_markers (
-                    session_id,
-                    legacy_fallback_disabled_at_ms
-                 ) VALUES (?1, ?2)
-                 ON CONFLICT(session_id) DO UPDATE SET
-                    legacy_fallback_disabled_at_ms = excluded.legacy_fallback_disabled_at_ms",
-                params![session_id, super::unix_epoch_ms() as i64],
-            )
-            .map(|_| ())
-            .map_err(|error| DaemonError::SessionHistoryFailed {
-                session_id: Some(session_id.to_string()),
-                operation: "mark legacy history fallback disabled",
-                message: error.to_string(),
-            })
+        let now = super::unix_epoch_ms() as i64;
+        let session_owned = session_id.to_string();
+        let bytes = session_owned.len();
+        self.enqueue_direct_sqlite_write(
+            Some(session_id),
+            "mark legacy history fallback disabled",
+            bytes,
+            move |connection| {
+                connection
+                    .execute(
+                        "INSERT INTO history_session_markers (
+                            session_id,
+                            legacy_fallback_disabled_at_ms
+                         ) VALUES (?1, ?2)
+                         ON CONFLICT(session_id) DO UPDATE SET
+                            legacy_fallback_disabled_at_ms = excluded.legacy_fallback_disabled_at_ms",
+                        params![session_owned, now],
+                    )
+                    .map(|_| ())
+            },
+        )
+        .map(|_| ())
     }
 
     pub fn list_session_history_agent_ids(

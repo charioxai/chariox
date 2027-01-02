@@ -492,7 +492,7 @@ impl KernelRuntimeState {
     ) {
         let provider_run_id = format!("voice:{conversation_id}");
         let settled_at_ms = crate::session::unix_epoch_ms();
-        let _ = self
+        if let Err(error) = self
             .owned
             .operational_history_store
             .append_prompt_settlement(
@@ -504,7 +504,27 @@ impl KernelRuntimeState {
                 settled_at_ms,
                 "completed",
                 None,
+            )
+        {
+            crate::logging::warn_with_fields(
+                "daemon.history",
+                "failed to persist voice turn settlement history event",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "prompt_id": turn_prompt_id,
+                    "error": error.to_string(),
+                }),
             );
+            self.owned.record_internal_notice(
+                session_id,
+                Some(&provider_run_id),
+                self.owned
+                    .attachment_store
+                    .list_session_attachment_ids(session_id),
+                "Voice turn finished, but its settlement could not be saved in history.",
+            );
+        }
         let recipients = self
             .owned
             .attachment_store

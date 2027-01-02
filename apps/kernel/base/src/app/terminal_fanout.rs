@@ -315,21 +315,29 @@ impl DaemonApp {
         entry: SessionHistoryEntry,
     ) {
         let context = self.history_event_context(&entry);
-        match self.operational_history.replace_transcript_by_merge_key(
+        match self.operational_history.upsert_transcript_by_merge_key(
             session_id,
             entry.agent_id.as_deref(),
             merge_key,
             &entry,
             context,
+            false,
         ) {
             Ok(Some(event)) => {
+                if is_unread_output_history_entry(&entry) {
+                    if let Some(agent_id) = entry.agent_id.as_deref() {
+                        let _ = self.sessions.note_agent_output_sequence(
+                            entry.session_id.as_str(),
+                            agent_id,
+                            event.sequence,
+                        );
+                    }
+                }
                 if self.history_archive_enabled() {
                     self.enqueue_history_archive_event(&event);
                 }
             }
-            Ok(None) => {
-                self.append_operational_history_entry(&entry);
-            }
+            Ok(None) => {}
             Err(error) => {
                 crate::logging::warn_with_fields(
                     "daemon.history",

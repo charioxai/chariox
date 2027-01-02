@@ -3,6 +3,7 @@
 
 //! Queue policy and worker release; absolute latency belongs to the live drill.
 use super::*;
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Scratch(PathBuf);
@@ -23,94 +24,74 @@ fn scratch(name: &str) -> Scratch {
     fs::create_dir(&path).unwrap();
     Scratch(path)
 }
-fn request(index: usize) -> OperationalHistoryWriteRequest {
-    let entry = SessionHistoryEntry::user_prompt_with_attachments(
-        "session",
-        "attachment",
-        "agent",
-        "test",
-        &[],
-    );
-    let event = HistoryEvent::transcript(index as u64, &entry, Default::default());
-    OperationalHistoryWriteRequest {
-        records: vec![OperationalHistoryWriteRecord {
-            event,
-            event_json: "{}".into(),
-            metadata_text: String::new(),
-            merge_key: None,
-        }],
-        response: mpsc::channel().0,
-    }
+
+#[test]
+fn a_lone_history_write_commits_in_a_single_batch() {
+    let scratch = scratch("single");
+    let store = OperationalHistoryStore::open(scratch.0.join("history.db")).unwrap();
+    store
+        .append_operational_event(
+            HistoryEventKind::Notice,
+            Some(HistoryEventRole::System),
+            Some("lone".into()),
+            Default::default(),
+            HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+    let health = store.writer_health_snapshot();
+    assert_eq!(health.committed_batches, 1);
+    assert_eq!(health.committed_records, 1);
 }
 
 #[test]
-fn a_lone_history_write_commits_without_a_batch_window() {
-    let mut attempts = 0;
-    let batch = collect_ready_history_batch(request(0), || {
-        attempts += 1;
-        assert_eq!(
-            attempts, 1,
-            "an empty queue must end the batch, never poll for company"
+fn ready_writes_batch_within_the_configured_batch_bound() {
+    let scratch = scratch("batch-bound");
+    let store = OperationalHistoryStore::open(scratch.0.join("history.db")).unwrap();
+    let (entered, committing) = mpsc::channel();
+    let (release, stalled) = mpsc::channel();
+    store.writer.stall_next_commit_for_test(entered, stalled);
+    let mut slots = Vec::new();
+    let total = super::writer::OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT + 10;
+    for index in 0..total {
+        let event = HistoryEvent::operational(
+            store.reserve_sequence(),
+            HistoryEventKind::Notice,
+            Some(HistoryEventRole::System),
+            Some(format!("msg-{index}")),
+            Default::default(),
+            HistoryEventTurnContext::default(),
         );
-        None
-    });
-    assert_eq!(batch.len(), 1);
-    assert_eq!(attempts, 1);
-}
-
-#[test]
-fn a_history_batch_collects_only_ready_writes_and_keeps_its_bound() {
-    let mut ready = (1..3)
-        .map(request)
-        .collect::<std::collections::VecDeque<_>>();
-    let batch = collect_ready_history_batch(request(0), || ready.pop_front());
-    assert_eq!(batch.len(), 3);
-    let mut index = 0;
-    let batch = collect_ready_history_batch(request(0), || {
-        index += 1;
-        Some(request(index))
-    });
-    assert_eq!(batch.len(), OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT);
-    assert_eq!(index, OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT - 1);
+        let record = OperationalHistoryWriteRecord::from_event(&event).unwrap();
+        slots.push(store.enqueue_history_records(vec![record]).unwrap());
+    }
+    committing.recv_timeout(Duration::from_secs(5)).unwrap();
+    release.send(()).unwrap();
+    for slot in slots {
+        store.await_history_write(slot).unwrap();
+    }
+    let health = store.writer_health_snapshot();
+    assert_eq!(health.committed_records, total as u64);
+    assert!(
+        health.max_batch_records <= super::writer::OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT as u64,
+        "max_batch_records={} exceeded limit",
+        health.max_batch_records
+    );
 }
 
 fn worker_progress_while_commit_is_held(force_blocked_worker: bool) -> bool {
     let scratch = scratch("worker");
-    let mut store = OperationalHistoryStore::open(scratch.0.join("history.db")).unwrap();
-    let (sender, receiver) = mpsc::sync_channel::<OperationalHistoryWriteRequest>(16);
+    let store = OperationalHistoryStore::open(scratch.0.join("history.db")).unwrap();
+    store.set_writer_caller_wait_for_test(Duration::from_secs(10));
     let (release, stalled) = mpsc::channel::<()>();
     let (entered, committing) = mpsc::channel::<()>();
-    let health = Arc::new(OperationalHistoryWriterHealth::default());
-    let observed = health.clone();
-    let path = store.path.clone();
-    let worker = std::thread::spawn(move || {
-        let mut connection = Connection::open(path).unwrap();
-        let first = receiver.recv().unwrap();
-        entered.send(()).unwrap();
-        stalled.recv().unwrap();
-        let projector = Arc::default();
-        let revision = Arc::default();
-        commit_operational_history_batch(
-            &mut connection,
-            vec![first],
-            &observed,
-            &projector,
-            &revision,
-        );
-        run_operational_history_writer(connection, receiver, observed, projector, revision);
-    });
-    store.writer = Arc::new(OperationalHistoryWriter {
-        sender: Mutex::new(Some(sender)),
-        worker: Mutex::new(Some(worker)),
-        health,
-    });
+    store.writer.stall_next_commit_for_test(entered, stalled);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
     // Negative control: entering a current-thread handle selects the existing
-    // blocking fallback, reproducing a recv() held on the sole executor worker.
+    // blocking fallback, reproducing a wait held on the sole executor worker.
     let blocking_context = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

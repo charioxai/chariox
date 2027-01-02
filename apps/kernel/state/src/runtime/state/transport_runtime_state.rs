@@ -702,6 +702,18 @@ impl KernelRuntimeState {
             .await;
         crate::shutdown::stage("provider history");
         let history_result = self.provider_history_appends.flush_all().await;
+        crate::shutdown::stage("operational history");
+        let operational_history_result = {
+            let store = self.owned.operational_history_store.clone();
+            tokio::task::spawn_blocking(move || store.flush_for_shutdown())
+                .await
+                .map_err(|error| DaemonError::SessionHistoryFailed {
+                    session_id: None,
+                    operation: "flush operational history on shutdown",
+                    message: error.to_string(),
+                })
+                .and_then(|res| res)
+        };
         crate::shutdown::stage("Files transfer records");
         files_shutdown
             .await
@@ -716,7 +728,8 @@ impl KernelRuntimeState {
         browser_result?;
         controller_result?;
         app_result?;
-        history_result
+        history_result?;
+        operational_history_result
     }
 
     #[cfg(any(test, feature = "test-support"))]

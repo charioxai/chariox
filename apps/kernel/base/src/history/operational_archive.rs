@@ -18,15 +18,7 @@ impl OperationalHistoryStore {
         if events.is_empty() {
             return Ok(());
         }
-        let now = unix_epoch_ms();
-        let connection =
-            self.connection
-                .lock()
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: None,
-                    operation: "lock history archive outbox",
-                    message: error.to_string(),
-                })?;
+        let mut items = Vec::with_capacity(events.len());
         for event in events {
             let event_json = serde_json::to_string(event).map_err(|error| {
                 DaemonError::SessionHistoryFailed {
@@ -35,32 +27,27 @@ impl OperationalHistoryStore {
                     message: error.to_string(),
                 }
             })?;
-            connection
-                .execute(
-                    "INSERT INTO history_archive_outbox (
-                        event_id,
-                        event_json,
-                        attempts,
-                        last_error,
-                        archived_at_ms,
-                        created_at_ms,
-                        updated_at_ms
-                    ) VALUES (?1, ?2, 0, NULL, NULL, ?3, ?3)
-                     ON CONFLICT(event_id) DO UPDATE SET
-                         event_json = excluded.event_json,
-                         attempts = 0,
-                         last_error = NULL,
-                         updated_at_ms = excluded.updated_at_ms
-                     WHERE history_archive_outbox.archived_at_ms IS NULL",
-                    params![event.event_id.as_str(), event_json, now as i64],
-                )
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: event.session_id.clone(),
-                    operation: "enqueue history archive outbox event",
-                    message: error.to_string(),
-                })?;
+            items.push((event.event_id.clone(), event_json, event.session_id.clone()));
         }
-        Ok(())
+        let (slot, wait) = self.writer.enqueue_archive(items)?;
+        let reply = super::writer::block_on_wait(|| slot.wait_timeout(wait));
+        match reply {
+            Some(Ok(())) => Ok(()),
+            Some(Err(message)) => Err(super::writer::history_writer_error(message)),
+            None => {
+                let first = &events[0];
+                let (pending_records, pending_bytes) = self.writer.pending_counts();
+                super::writer::log_kept_pending(
+                    first.session_id.as_deref(),
+                    first.agent_id.as_deref(),
+                    "archive_outbox",
+                    events.len(),
+                    pending_records,
+                    pending_bytes,
+                );
+                Ok(())
+            }
+        }
     }
 
     pub fn load_pending_archive_events(
@@ -133,30 +120,28 @@ impl OperationalHistoryStore {
         if event_ids.is_empty() {
             return Ok(());
         }
-        let now = unix_epoch_ms();
-        let connection =
-            self.connection
-                .lock()
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: None,
-                    operation: "lock history archive outbox",
-                    message: error.to_string(),
-                })?;
-        for event_id in event_ids {
-            connection
-                .execute(
-                    "UPDATE history_archive_outbox
-                     SET archived_at_ms = ?2, updated_at_ms = ?2, last_error = NULL
-                     WHERE event_id = ?1",
-                    params![event_id.as_str(), now as i64],
-                )
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: None,
-                    operation: "mark history archive outbox accepted",
-                    message: error.to_string(),
-                })?;
-        }
-        Ok(())
+        let now = unix_epoch_ms() as i64;
+        let ids: Vec<String> = event_ids.to_vec();
+        let bytes: usize = ids.iter().map(String::len).sum();
+        self.enqueue_direct_sqlite_write(
+            None,
+            "mark history archive outbox accepted",
+            bytes,
+            move |connection| {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                for event_id in &ids {
+                    tx.execute(
+                        "UPDATE history_archive_outbox
+                             SET archived_at_ms = ?2, updated_at_ms = ?2, last_error = NULL
+                             WHERE event_id = ?1",
+                        params![event_id.as_str(), now],
+                    )?;
+                }
+                tx.commit()
+            },
+        )
+        .map(|_| ())
     }
 
     pub fn mark_archive_events_failed(
@@ -167,29 +152,32 @@ impl OperationalHistoryStore {
         if event_ids.is_empty() {
             return Ok(());
         }
-        let now = unix_epoch_ms();
-        let connection =
-            self.connection
-                .lock()
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: None,
-                    operation: "lock history archive outbox",
-                    message: error.to_string(),
-                })?;
-        for event_id in event_ids {
-            connection
-                .execute(
-                    "UPDATE history_archive_outbox
-                     SET attempts = attempts + 1, last_error = ?2, updated_at_ms = ?3
-                     WHERE event_id = ?1 AND archived_at_ms IS NULL",
-                    params![event_id.as_str(), message, now as i64],
-                )
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: None,
-                    operation: "mark history archive outbox failed",
-                    message: error.to_string(),
-                })?;
-        }
-        Ok(())
+        let now = unix_epoch_ms() as i64;
+        let ids: Vec<String> = event_ids.to_vec();
+        let msg = message.to_string();
+        let bytes: usize = ids
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(msg.len());
+        self.enqueue_direct_sqlite_write(
+            None,
+            "mark history archive outbox failed",
+            bytes,
+            move |connection| {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                for event_id in &ids {
+                    tx.execute(
+                        "UPDATE history_archive_outbox
+                             SET attempts = attempts + 1, last_error = ?2, updated_at_ms = ?3
+                             WHERE event_id = ?1 AND archived_at_ms IS NULL",
+                        params![event_id.as_str(), msg.as_str(), now],
+                    )?;
+                }
+                tx.commit()
+            },
+        )
+        .map(|_| ())
     }
 }

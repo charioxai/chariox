@@ -133,6 +133,8 @@ async fn run_inner(
     {
         let mailbox = app.providers.read().run_actor_mailbox();
         crate::hot_reload::watch_busy_turns(move || mailbox.busy_runs());
+        let history_store = app.operational_history_store();
+        crate::hot_reload::watch_pending_history(move || history_store.pending_write_counts().0);
     }
     #[cfg(unix)]
     let hot_reload = crate::hot_reload::requested(

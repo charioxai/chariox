@@ -4,11 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -34,6 +32,7 @@ mod range_cache;
 mod remote_lease_context;
 mod session_log;
 pub mod usage_rates;
+mod writer;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
 pub use operational_purge::HistoryPurgeStats;
@@ -51,6 +50,17 @@ pub use session_log::{
     EXTERNAL_PROVIDER_ACTIVE_PROMPT_SETTLED_REASON, EXTERNAL_PROVIDER_ACTIVE_PROMPT_STARTED_REASON,
     EXTERNAL_PROVIDER_HISTORY_UPDATED_STATUS,
 };
+#[cfg(test)]
+use writer::OperationalHistoryWriterHealthSnapshot;
+use writer::{
+    block_on_wait, history_writer_error, log_kept_pending, DirectSqlWork,
+    OperationalHistoryWriteRecord, OperationalHistoryWriter, UpsertTranscriptRequest, WriteSlot,
+    OPERATIONAL_HISTORY_WRITER_BUSY_TIMEOUT,
+};
+pub use writer::{
+    HistoryWriteOutcome, HISTORY_HARD_ERROR_MESSAGE, HISTORY_QUEUE_FULL_MESSAGE,
+    OPERATIONAL_HISTORY_PENDING_BYTES_LIMIT, OPERATIONAL_HISTORY_PENDING_RECORD_LIMIT,
+};
 
 pub const STEERING_PROMPT_MERGE_KEY_PREFIX: &str = "steering-prompt:";
 /// Where a provider's own turn resumes a prompt held for its background calls: the prompt's
@@ -63,13 +73,6 @@ pub const TURN_OUTCOME_METADATA_KEY: &str = "turn_outcome";
 pub const PRE_OUTCOME_FAILURE_METADATA_KEY: &str = "prompt_failure";
 const OPERATIONAL_HISTORY_WAL_CHECK_INTERVAL_BYTES: u64 = 1024 * 1024;
 const OPERATIONAL_HISTORY_READ_CONNECTIONS: usize = 4;
-const OPERATIONAL_HISTORY_WRITE_QUEUE_LIMIT: usize = 4096;
-const OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT: usize = 256;
-/// How long a write that finds the file busy is started again. One attempt waits up to the
-/// connection's 5 s, so its caller waits at most about 15 s.
-const OPERATIONAL_HISTORY_BUSY_RETRY: Duration = Duration::from_secs(10);
-/// Keeps an attempt that fails without waiting from turning into a busy loop.
-const OPERATIONAL_HISTORY_BUSY_PAUSE: Duration = Duration::from_millis(20);
 
 /// The prefix of the row a prompt's own start writes.
 pub const STARTED_PROMPT_MERGE_KEY_PREFIX: &str = "prompt:";
@@ -689,74 +692,6 @@ fn history_event_id(sequence: u64, timestamp_ms: u64) -> String {
     format!("evt_{timestamp_ms}_{sequence}")
 }
 
-#[derive(Debug)]
-struct OperationalHistoryWriteRecord {
-    event: HistoryEvent,
-    event_json: String,
-    metadata_text: String,
-    merge_key: Option<String>,
-}
-
-#[derive(Debug)]
-struct OperationalHistoryWriteRequest {
-    records: Vec<OperationalHistoryWriteRecord>,
-    response: mpsc::Sender<Result<(), String>>,
-}
-
-#[derive(Debug)]
-struct OperationalHistoryWriter {
-    sender: Mutex<Option<SyncSender<OperationalHistoryWriteRequest>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
-    health: Arc<OperationalHistoryWriterHealth>,
-}
-
-#[derive(Debug, Default)]
-struct OperationalHistoryWriterHealth {
-    committed_batches: AtomicU64,
-    committed_records: AtomicU64,
-    max_batch_records: AtomicU64,
-    /// The store closes: a busy file is not tried again.
-    closing: AtomicBool,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OperationalHistoryWriterHealthSnapshot {
-    committed_batches: u64,
-    committed_records: u64,
-    max_batch_records: u64,
-}
-
-impl Drop for OperationalHistoryWriter {
-    fn drop(&mut self) {
-        self.health.closing.store(true, Ordering::Release);
-        self.sender
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(worker) = self
-            .worker
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let _ = worker.join();
-        }
-        let committed_records = self.health.committed_records.load(Ordering::Acquire);
-        if committed_records > 0 {
-            crate::logging::info_with_fields(
-                "daemon.history_writer",
-                "operational history writer stopped",
-                serde_json::json!({
-                    "committed_batches": self.health.committed_batches.load(Ordering::Acquire),
-                    "committed_records": committed_records,
-                    "max_batch_records": self.health.max_batch_records.load(Ordering::Acquire),
-                }),
-            );
-        }
-    }
-}
-
 /// What `OperationalHistoryStore::append_prompt_settlement` did with a settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptSettlementWrite {
@@ -792,6 +727,9 @@ pub struct OperationalHistoryStore {
     agent_history_loads: Arc<AtomicU64>,
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
+    pending_compaction_revisions: Arc<Mutex<std::collections::HashMap<(String, String), u64>>>,
+    pending_compaction_observations:
+        Arc<Mutex<std::collections::HashSet<(String, String, String, String, String, String)>>>,
     pending_model_usage: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
     flushed_model_usage_alerts: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -888,38 +826,24 @@ impl OperationalHistoryStore {
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(|error| operational_history_error("configure writer WAL", error))?;
         writer_connection
-            .busy_timeout(Duration::from_secs(5))
+            .busy_timeout(OPERATIONAL_HISTORY_WRITER_BUSY_TIMEOUT)
             .map_err(|error| operational_history_error("configure writer timeout", error))?;
         writer_connection
             .execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
             .map_err(|error| operational_history_error("protect writer", error))?;
-        let (writer_sender, writer_receiver) =
-            mpsc::sync_channel(OPERATIONAL_HISTORY_WRITE_QUEUE_LIMIT);
-        let writer_health = Arc::new(OperationalHistoryWriterHealth::default());
-        let worker_health = Arc::clone(&writer_health);
         let public_history_projector = Arc::<public_history::ProjectorSlot>::default();
         let worker_projector = Arc::clone(&public_history_projector);
         let committed_revision = Arc::<AtomicU64>::default();
         let worker_revision = Arc::clone(&committed_revision);
+        let range_cache = Arc::<range_cache::RangeCache>::default();
+        let worker_range_cache = Arc::clone(&range_cache);
         let next_sequence = Arc::new(AtomicU64::new(max_sequence + 1));
-        let writer_worker = thread::Builder::new()
-            .name("chariox-history-writer".to_string())
-            // MP-08 / MP-10 / MP-11: joined messages are re-projected here.
-            .stack_size(crate::boundary_constants::KERNEL_RUNTIME_THREAD_STACK_SIZE)
-            .spawn(move || {
-                run_operational_history_writer(
-                    writer_connection,
-                    writer_receiver,
-                    worker_health,
-                    worker_projector,
-                    worker_revision,
-                )
-            })
-            .map_err(|error| DaemonError::SessionHistoryFailed {
-                session_id: None,
-                operation: "start operational history writer",
-                message: error.to_string(),
-            })?;
+        let writer = Arc::new(OperationalHistoryWriter::spawn(
+            writer_connection,
+            worker_projector,
+            worker_revision,
+            worker_range_cache,
+        )?);
         let store = Self {
             path,
             connection: Arc::new(Mutex::new(connection)),
@@ -931,7 +855,7 @@ impl OperationalHistoryStore {
             next_read_connection: Arc::new(AtomicU64::new(0)),
             next_sequence,
             committed_revision,
-            range_cache: Arc::default(),
+            range_cache,
             checkpoint_in_progress: Arc::new(AtomicBool::new(false)),
             appended_bytes_since_wal_check: Arc::new(AtomicU64::new(0)),
             read_delay_ms,
@@ -942,15 +866,13 @@ impl OperationalHistoryStore {
             #[cfg(any(test, feature = "test-support"))]
             agent_history_loads: Arc::default(),
             capture_enabled: Arc::new(AtomicBool::new(true)),
+            pending_compaction_revisions: Arc::default(),
+            pending_compaction_observations: Arc::default(),
             pending_model_usage: Arc::default(),
             flushed_model_usage_alerts: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             fail_next_model_usage_writes: Arc::default(),
-            writer: Arc::new(OperationalHistoryWriter {
-                sender: Mutex::new(Some(writer_sender)),
-                worker: Mutex::new(Some(writer_worker)),
-                health: writer_health,
-            }),
+            writer,
         };
         store.checkpoint_large_wal()?;
         Ok(store)
@@ -1090,7 +1012,9 @@ impl OperationalHistoryStore {
         entry: &SessionHistoryEntry,
         context: HistoryEventTurnContext,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
-        self.replace_transcript_row(session_id, agent_id, merge_key, entry, context, false)
+        self.upsert_transcript_row(
+            session_id, agent_id, merge_key, entry, context, false, false,
+        )
     }
 
     /// Replaces the newest row of `merge_key` in place: the row keeps its
@@ -1104,10 +1028,12 @@ impl OperationalHistoryStore {
         entry: &SessionHistoryEntry,
         context: HistoryEventTurnContext,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
-        self.replace_transcript_row(session_id, agent_id, merge_key, entry, context, true)
+        self.upsert_transcript_row(session_id, agent_id, merge_key, entry, context, true, false)
     }
 
-    fn replace_transcript_row(
+    /// Atomically replaces the matching `merge_key` row or appends `entry` through
+    /// the single history writer, preserving order when the history file is busy.
+    pub fn upsert_transcript_by_merge_key(
         &self,
         session_id: &str,
         agent_id: Option<&str>,
@@ -1116,138 +1042,162 @@ impl OperationalHistoryStore {
         context: HistoryEventTurnContext,
         newest: bool,
     ) -> Result<Option<HistoryEvent>, DaemonError> {
+        self.upsert_transcript_row(
+            session_id, agent_id, merge_key, entry, context, newest, true,
+        )
+    }
+
+    fn resolve_existing_transcript_identity(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        merge_key: &str,
+        newest: bool,
+    ) -> Result<Option<(String, u64)>, DaemonError> {
+        if newest {
+            if let Some(pending) = self
+                .writer
+                .pending_upsert_identity(session_id, agent_id, merge_key, true)
+            {
+                return Ok(Some(pending));
+            }
+        }
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let sql = if newest {
+            "SELECT event_id, sequence
+             FROM history_events
+             WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
+             ORDER BY sequence DESC
+             LIMIT 1"
+        } else {
+            "SELECT event_id, sequence
+             FROM history_events
+             WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
+             ORDER BY sequence ASC
+             LIMIT 1"
+        };
+        let row: Option<(String, i64)> = connection
+            .query_row(sql, params![session_id, agent_id, merge_key], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "resolve existing transcript identity",
+                message: error.to_string(),
+            })?;
+        if let Some((event_id, seq)) = row {
+            return Ok(Some((event_id, seq.max(0) as u64)));
+        }
+        if !newest {
+            if let Some(pending) = self
+                .writer
+                .pending_upsert_identity(session_id, agent_id, merge_key, false)
+            {
+                return Ok(Some(pending));
+            }
+        }
+        Ok(None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserves explicit session, agent, merge_key, and upsert policy arguments."
+    )]
+    fn upsert_transcript_row(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        merge_key: &str,
+        entry: &SessionHistoryEntry,
+        context: HistoryEventTurnContext,
+        newest: bool,
+        append_when_missing: bool,
+    ) -> Result<Option<HistoryEvent>, DaemonError> {
         if !self.capture_enabled() {
             return Ok(None);
         }
         entry.validate_for_history_append("replace operational history transcript")?;
         let _public_guard = self.lock_public_history()?;
-        self.flush_public_history_appends_locked()?;
-        let mut connection =
-            self.connection
-                .lock()
-                .map_err(|error| DaemonError::SessionHistoryFailed {
-                    session_id: Some(session_id.to_string()),
-                    operation: "lock operational history store",
-                    message: error.to_string(),
-                })?;
-        let existing = connection
-            .query_row(
-                if newest {
-                    "SELECT event_json
-                     FROM history_events
-                     WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
-                     ORDER BY sequence DESC
-                     LIMIT 1"
+        let existing_identity =
+            self.resolve_existing_transcript_identity(session_id, agent_id, merge_key, newest)?;
+        let (fallback_record, pending_event) = match existing_identity {
+            Some((existing_event_id, existing_sequence)) => {
+                let mut event = HistoryEvent::transcript(existing_sequence, entry, context.clone());
+                event.event_id = existing_event_id;
+                event.sequence = existing_sequence;
+                let record = if append_when_missing {
+                    Some(OperationalHistoryWriteRecord::from_event(&event)?)
                 } else {
-                    "SELECT event_json
-                     FROM history_events
-                     WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
-                     ORDER BY sequence ASC
-                     LIMIT 1"
-                },
+                    None
+                };
+                (record, Some(event))
+            }
+            None if append_when_missing => {
+                let sequence = self.reserve_sequence();
+                let event = HistoryEvent::transcript(sequence, entry, context.clone());
+                let record = OperationalHistoryWriteRecord::from_event(&event)?;
+                (Some(record), Some(event))
+            }
+            None => (None, None),
+        };
+        let bytes = fallback_record
+            .as_ref()
+            .map_or(entry.text.len().saturating_add(512), |r| r.memory_bytes());
+        let response = WriteSlot::new();
+        let (slot, wait) = self.writer.enqueue_upsert(UpsertTranscriptRequest {
+            session_id: session_id.to_string(),
+            agent_id: agent_id.map(str::to_string),
+            merge_key: merge_key.to_string(),
+            entry: entry.clone(),
+            context,
+            newest,
+            append_if_missing: fallback_record,
+            bytes,
+            response,
+        })?;
+        drop(_public_guard);
+        let reply = block_on_wait(|| slot.wait_timeout(wait));
+        match reply {
+            Some(Ok(event)) => Ok(event),
+            Some(Err(message)) => Err(history_writer_error(message)),
+            None => {
+                let (pending_records, pending_bytes) = self.writer.pending_counts();
+                log_kept_pending(
+                    Some(session_id),
+                    agent_id,
+                    history_event_kind_key(HistoryEventKind::from(entry.kind)),
+                    1,
+                    pending_records,
+                    pending_bytes,
+                );
+                Ok(pending_event)
+            }
+        }
+    }
+
+    pub fn has_event_merge_key(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        merge_key: &str,
+    ) -> Result<bool, DaemonError> {
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM history_events
+                    WHERE session_id = ?1 AND agent_id IS ?2 AND merge_key = ?3
+                )",
                 params![session_id, agent_id, merge_key],
-                |row| row.get::<_, String>(0),
+                |row| row.get(0),
             )
-            .optional()
             .map_err(|error| DaemonError::SessionHistoryFailed {
                 session_id: Some(session_id.to_string()),
-                operation: "query indexed operational history replacement lookup",
-                message: error.to_string(),
-            })?
-            .map(|event_json| {
-                serde_json::from_str::<HistoryEvent>(&event_json).map_err(|error| {
-                    DaemonError::SessionHistoryFailed {
-                        session_id: Some(session_id.to_string()),
-                        operation: "decode operational history replacement event",
-                        message: error.to_string(),
-                    }
-                })
-            })
-            .transpose()?;
-        let Some(existing) = existing else {
-            return Ok(None);
-        };
-        let mut replacement = HistoryEvent::transcript(existing.sequence, entry, context);
-        replacement.event_id = existing.event_id.clone();
-        replacement.sequence = existing.sequence;
-        if newest {
-            replacement.keep_attribution_of(&existing);
-        }
-        let event_json = serde_json::to_string(&replacement).map_err(|error| {
-            DaemonError::SessionHistoryFailed {
-                session_id: replacement.session_id.clone(),
-                operation: "encode operational history replacement",
-                message: error.to_string(),
-            }
-        })?;
-        let metadata_text = searchable_metadata(&replacement);
-        let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| operational_history_error("replace public history", error))?;
-        transaction
-            .execute(
-                "UPDATE history_events
-                 SET timestamp_ms = ?2,
-                     kind = ?3,
-                     session_id = ?4,
-                     agent_id = ?5,
-                     provider = ?6,
-                     model = ?7,
-                     turn_id = ?8,
-                     prompt_id = ?9,
-                     provider_run_id = ?10,
-                     workflow_id = ?11,
-                     workflow_run_id = ?12,
-                     workflow_node_id = ?13,
-                     machine_id = ?14,
-                     repo_root = ?15,
-                     worktree_path = ?16,
-                     content = ?17,
-                     content_ref = ?18,
-                     metadata_text = ?19,
-                     merge_key = ?20,
-                     event_json = ?21
-                 WHERE event_id = ?1",
-                params![
-                    replacement.event_id.as_str(),
-                    replacement.timestamp_ms as i64,
-                    history_event_kind_key(replacement.kind),
-                    replacement.session_id.as_deref(),
-                    replacement.agent_id.as_deref(),
-                    replacement.provider.as_deref(),
-                    replacement.model.as_deref(),
-                    replacement.turn_id.as_deref(),
-                    replacement.prompt_id.as_deref(),
-                    replacement.provider_run_id.as_deref(),
-                    replacement.workflow_id.as_deref(),
-                    replacement.workflow_run_id.as_deref(),
-                    replacement.workflow_node_id.as_deref(),
-                    replacement.machine_id.as_deref(),
-                    replacement.repo_root.as_deref(),
-                    replacement.worktree_path.as_deref(),
-                    replacement.content.as_deref(),
-                    replacement.content_ref.as_deref(),
-                    metadata_text,
-                    history_event_merge_key(&replacement),
-                    event_json,
-                ],
-            )
-            .map_err(|error| DaemonError::SessionHistoryFailed {
-                session_id: replacement.session_id.clone(),
-                operation: "replace operational history event",
+                operation: "check operational history merge key",
                 message: error.to_string(),
             })?;
-        public_history::write_public_document(
-            &transaction,
-            &replacement,
-            &self.public_history_projector,
-        )
-        .map_err(|error| operational_history_error("replace public history", error))?;
-        transaction
-            .commit()
-            .map_err(|error| operational_history_error("replace public history", error))?;
-        self.rows_rewritten();
-        Ok(Some(replacement))
+        Ok(exists)
     }
 
     pub fn reserve_sequence(&self) -> u64 {
@@ -1409,271 +1359,257 @@ impl OperationalHistoryStore {
         Ok(written)
     }
 
+    pub fn ensure_writable_for_admission(&self) -> Result<(), DaemonError> {
+        if !self.capture_enabled() {
+            return Ok(());
+        }
+        self.writer.ensure_writable_for_admission()
+    }
+
+    pub fn flush_for_shutdown(&self) -> Result<(), DaemonError> {
+        self.writer.flush_for_shutdown()
+    }
+
+    pub fn flush_pending_writes(&self, timeout: Duration) -> Result<(), DaemonError> {
+        self.writer.flush_pending_with_timeout(timeout)
+    }
+
+    pub fn pending_write_counts(&self) -> (usize, usize) {
+        self.writer.pending_counts()
+    }
+
+    pub fn wake_writer(&self) {
+        self.writer.wake();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_writer_limits_for_test(&self, record_limit: usize, bytes_limit: usize) {
+        self.writer.set_limits_for_test(record_limit, bytes_limit);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_writer_caller_wait_for_test(&self, wait: Duration) {
+        self.writer.set_caller_wait_for_test(wait);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_writer_shutdown_flush_timeout_for_test(&self, timeout: Duration) {
+        self.writer.set_shutdown_flush_timeout_for_test(timeout);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_writer_hard_error_for_test(&self, message: Option<String>) {
+        self.writer.set_injected_hard_error_for_test(message);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_writer_hard_error_cooldown_for_test(&self, cooldown: Duration) {
+        self.writer.set_hard_error_cooldown_for_test(cooldown);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn writer_hard_error_notice_count_for_test(&self) -> u64 {
+        self.writer.hard_error_notice_count_for_test()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn writer_rejected_record_notice_count_for_test(&self) -> u64 {
+        self.writer.rejected_record_notice_count_for_test()
+    }
+
+    pub(super) fn enqueue_direct_sqlite_write(
+        &self,
+        session_id: Option<&str>,
+        operation: &'static str,
+        bytes: usize,
+        work: impl Fn(&mut Connection) -> rusqlite::Result<()> + Send + Sync + 'static,
+    ) -> Result<HistoryWriteOutcome, DaemonError> {
+        let work: DirectSqlWork = Arc::new(work);
+        let (slot, wait) = self.writer.enqueue_direct_sql(operation, bytes, work)?;
+        match block_on_wait(|| slot.wait_timeout(wait)) {
+            Some(Ok(())) => Ok(HistoryWriteOutcome::Committed),
+            Some(Err(message)) => Err(DaemonError::SessionHistoryFailed {
+                session_id: session_id.map(str::to_string),
+                operation,
+                message,
+            }),
+            None => {
+                let (pending_records, pending_bytes) = self.writer.pending_counts();
+                log_kept_pending(
+                    session_id,
+                    None,
+                    operation,
+                    1,
+                    pending_records,
+                    pending_bytes,
+                );
+                Ok(HistoryWriteOutcome::KeptPending)
+            }
+        }
+    }
+
+    pub(super) fn reserve_compaction_revision(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<u64, DaemonError> {
+        let db_max: u64 = {
+            let connection = self.lock_read_connection(Some(session_id))?;
+            connection
+                .query_row(
+                    "SELECT COALESCE(MAX(revision), 0) FROM history_agent_compaction_boundaries
+                     WHERE session_id = ?1 AND agent_id = ?2",
+                    params![session_id, agent_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|value| value.max(0) as u64)
+                .map_err(|error| DaemonError::SessionHistoryFailed {
+                    session_id: Some(session_id.to_string()),
+                    operation: "reserve compaction boundary revision",
+                    message: error.to_string(),
+                })?
+        };
+        let mut guard = self
+            .pending_compaction_revisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (session_id.to_string(), agent_id.to_string());
+        let next = guard.get(&key).copied().unwrap_or(0).max(db_max) + 1;
+        guard.insert(key, next);
+        Ok(next)
+    }
+
     pub fn append(&self, event: &HistoryEvent) -> Result<(), DaemonError> {
         self.append_many(std::slice::from_ref(event))
+    }
+
+    pub fn append_outcome(&self, event: &HistoryEvent) -> Result<HistoryWriteOutcome, DaemonError> {
+        self.append_many_outcome(std::slice::from_ref(event))
     }
 
     #[cfg(test)]
     fn writer_health_snapshot(&self) -> OperationalHistoryWriterHealthSnapshot {
         OperationalHistoryWriterHealthSnapshot {
-            committed_batches: self.writer.health.committed_batches.load(Ordering::Acquire),
-            committed_records: self.writer.health.committed_records.load(Ordering::Acquire),
-            max_batch_records: self.writer.health.max_batch_records.load(Ordering::Acquire),
+            committed_batches: self
+                .writer
+                .shared
+                .health
+                .committed_batches
+                .load(Ordering::Acquire),
+            committed_records: self
+                .writer
+                .shared
+                .health
+                .committed_records
+                .load(Ordering::Acquire),
+            max_batch_records: self
+                .writer
+                .shared
+                .health
+                .max_batch_records
+                .load(Ordering::Acquire),
         }
     }
 
     pub fn append_many(&self, events: &[HistoryEvent]) -> Result<(), DaemonError> {
+        let _ = self.append_many_outcome(events)?;
+        Ok(())
+    }
+
+    pub fn append_many_outcome(
+        &self,
+        events: &[HistoryEvent],
+    ) -> Result<HistoryWriteOutcome, DaemonError> {
         if events.is_empty() || !self.capture_enabled() {
-            return Ok(());
+            return Ok(HistoryWriteOutcome::Skipped);
         }
-        let _public_guard = self.lock_public_history()?;
         let mut encoded_events = Vec::with_capacity(events.len());
         let mut estimated_append_bytes = 0_u64;
         for event in events {
-            let event_json = serde_json::to_string(event).map_err(|error| {
-                DaemonError::SessionHistoryFailed {
-                    session_id: event.session_id.clone(),
-                    operation: "encode operational history event",
-                    message: error.to_string(),
-                }
-            })?;
-            let metadata_text = searchable_metadata(event);
+            let record = OperationalHistoryWriteRecord::from_event(event)?;
             estimated_append_bytes = estimated_append_bytes.saturating_add(
-                estimate_history_event_storage_bytes(&event_json, &metadata_text),
+                estimate_history_event_storage_bytes(&record.event_json, &record.metadata_text),
             );
-            let merge_key = history_event_merge_key(event).map(str::to_string);
-            encoded_events.push(OperationalHistoryWriteRecord {
-                event: event.clone(),
-                event_json,
-                metadata_text,
-                merge_key,
-            });
+            encoded_events.push(record);
         }
-        let response = self.enqueue_history_records(encoded_events)?;
+        let _public_guard = self.lock_public_history()?;
+        let (slot, wait) = self.writer.enqueue_append(encoded_events)?;
         // Enqueue while provenance is fenced, then release before the writer ACK
         // so concurrent producers retain the existing grouped-write behavior.
         drop(_public_guard);
-        self.await_history_write(response)?;
-        self.checkpoint_after_append(estimated_append_bytes)
+        let reply = block_on_wait(|| slot.wait_timeout(wait));
+        match reply {
+            Some(Ok(())) => {
+                self.checkpoint_after_append(estimated_append_bytes)?;
+                Ok(HistoryWriteOutcome::Committed)
+            }
+            Some(Err(message)) => Err(history_writer_error(message)),
+            None => {
+                let first = &events[0];
+                let (pending_records, pending_bytes) = self.writer.pending_counts();
+                log_kept_pending(
+                    first.session_id.as_deref(),
+                    first.agent_id.as_deref(),
+                    history_event_kind_key(first.kind),
+                    events.len(),
+                    pending_records,
+                    pending_bytes,
+                );
+                Ok(HistoryWriteOutcome::KeptPending)
+            }
+        }
     }
 
+    #[cfg(test)]
+    pub(crate) fn stall_next_hard_error_resolution_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.writer
+            .stall_next_hard_error_resolution(entered, release);
+    }
+
+    #[cfg(test)]
     fn enqueue_history_records(
         &self,
         records: Vec<OperationalHistoryWriteRecord>,
-    ) -> Result<Receiver<Result<(), String>>, DaemonError> {
-        let (response, receiver) = mpsc::channel();
-        self.writer
-            .sender
-            .lock()
-            .map_err(|error| history_writer_error(error.to_string()))?
-            .as_ref()
-            .ok_or_else(|| history_writer_error("operational history writer stopped".into()))?
-            .send(OperationalHistoryWriteRequest { records, response })
-            .map_err(|error| history_writer_error(error.to_string()))?;
-        Ok(receiver)
+    ) -> Result<Arc<WriteSlot<Result<(), String>>>, DaemonError> {
+        if records.is_empty() {
+            self.writer.enqueue_flush().map(|(slot, _)| slot)
+        } else {
+            self.writer.enqueue_append(records).map(|(slot, _)| slot)
+        }
     }
 
+    #[cfg(test)]
     fn await_history_write(
         &self,
-        response: Receiver<Result<(), String>>,
+        slot: Arc<WriteSlot<Result<(), String>>>,
     ) -> Result<(), DaemonError> {
-        let await_commit = || response.recv();
-        let reply = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        }) {
-            tokio::task::block_in_place(await_commit)
-        } else {
-            await_commit()
-        };
-        reply
-            .map_err(|error| history_writer_error(error.to_string()))?
+        block_on_wait(|| slot.wait())
+            .ok_or_else(|| history_writer_error("operational history writer stopped".into()))?
             .map_err(history_writer_error)
     }
 
     // Caller holds the projection mutex. Every previously queued record is
     // projected and committed before invalidation, and no new record can enqueue until
     // the protected mutation releases that mutex. No writer takes this mutex.
+    // Bounded so a busy or unwritable history file never holds the projection mutex
+    // indefinitely and blocks unrelated history writes.
     pub fn flush_public_history_appends_locked(&self) -> Result<(), DaemonError> {
-        self.await_history_write(self.enqueue_history_records(Vec::new())?)
-    }
-}
-
-fn history_writer_error(message: String) -> DaemonError {
-    DaemonError::SessionHistoryFailed {
-        session_id: None,
-        operation: "write operational history",
-        message,
-    }
-}
-
-fn run_operational_history_writer(
-    mut connection: Connection,
-    receiver: Receiver<OperationalHistoryWriteRequest>,
-    health: Arc<OperationalHistoryWriterHealth>,
-    projector: Arc<public_history::ProjectorSlot>,
-    committed_revision: Arc<AtomicU64>,
-) {
-    while let Ok(first) = receiver.recv() {
-        let batch = collect_ready_history_batch(first, || receiver.try_recv().ok());
-        commit_operational_history_batch(
-            &mut connection,
-            batch,
-            &health,
-            &projector,
-            &committed_revision,
-        );
-    }
-}
-
-fn collect_ready_history_batch(
-    first: OperationalHistoryWriteRequest,
-    mut try_next: impl FnMut() -> Option<OperationalHistoryWriteRequest>,
-) -> Vec<OperationalHistoryWriteRequest> {
-    let mut record_count = first.records.len();
-    let mut batch = vec![first];
-    while record_count < OPERATIONAL_HISTORY_WRITE_BATCH_LIMIT {
-        let Some(request) = try_next() else { break };
-        record_count = record_count.saturating_add(request.records.len());
-        batch.push(request);
-    }
-    batch
-}
-
-fn commit_operational_history_batch(
-    connection: &mut Connection,
-    batch: Vec<OperationalHistoryWriteRequest>,
-    health: &OperationalHistoryWriterHealth,
-    projector: &public_history::ProjectorSlot,
-    committed_revision: &AtomicU64,
-) {
-    let result = retry_while_busy(OPERATIONAL_HISTORY_BUSY_RETRY, &health.closing, || {
-        // A flush only waits for the writes before it; it needs no lock of its own.
-        if batch.iter().all(|request| request.records.is_empty()) {
-            return Ok(());
+        let (slot, timeout) = self.writer.enqueue_flush()?;
+        match block_on_wait(|| slot.wait_timeout(timeout)) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(message)) => Err(history_writer_error(message)),
+            None => Err(DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "flush operational history",
+                message:
+                    "The history file stayed busy longer than the flush limit; try again shortly."
+                        .to_string(),
+            }),
         }
-        // Preparing the insert on a new connection opens the text index its triggers write to, and
-        // that reads the file. Without the write lock taken first, the write after such a read fails
-        // at once while another connection writes, whatever the busy timeout.
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut statement = transaction.prepare(OPERATIONAL_HISTORY_INSERT_SQL)?;
-        let mut public_events = Vec::new();
-        let mut answered = transaction.prepare(OPERATIONAL_HISTORY_ANSWERED_SESSION_SQL)?;
-        for record in batch.iter().flat_map(|request| request.records.iter()) {
-            let event = &record.event;
-            if let (
-                HistoryEventKind::ProviderOutput,
-                Some(session_id),
-                Some(agent_id),
-                Some(provider_session_id),
-            ) = (
-                event.kind,
-                event.session_id.as_deref(),
-                event.agent_id.as_deref(),
-                event.provider_session_id.as_deref(),
-            ) {
-                answered.execute(params![session_id, agent_id, provider_session_id])?;
-            }
-            let inserted = statement.execute(params![
-                event.event_id.as_str(),
-                event.sequence as i64,
-                event.timestamp_ms as i64,
-                history_event_kind_key(event.kind),
-                event.session_id.as_deref(),
-                event.agent_id.as_deref(),
-                event.provider.as_deref(),
-                event.model.as_deref(),
-                event.turn_id.as_deref(),
-                event.prompt_id.as_deref(),
-                event.provider_run_id.as_deref(),
-                event.workflow_id.as_deref(),
-                event.workflow_run_id.as_deref(),
-                event.workflow_node_id.as_deref(),
-                event.machine_id.as_deref(),
-                event.repo_root.as_deref(),
-                event.worktree_path.as_deref(),
-                event.content.as_deref(),
-                event.content_ref.as_deref(),
-                record.metadata_text.as_str(),
-                record.merge_key.as_deref(),
-                record.event_json.as_str(),
-            ])?;
-            if inserted > 0 {
-                public_events.push(event);
-            }
-        }
-        drop(statement);
-        public_history::write_public_batch(&transaction, &public_events, projector)?;
-        drop(answered);
-        transaction.commit()
-    });
-    match result {
-        Ok(()) => {
-            let batch_records = batch
-                .iter()
-                .map(|request| request.records.len() as u64)
-                .sum::<u64>();
-            health.committed_batches.fetch_add(1, Ordering::AcqRel);
-            health
-                .committed_records
-                .fetch_add(batch_records, Ordering::AcqRel);
-            health
-                .max_batch_records
-                .fetch_max(batch_records, Ordering::AcqRel);
-            // Before the ACKs: a writer that saw its append committed reads the new revision.
-            if batch_records > 0 {
-                committed_revision.fetch_add(1, Ordering::AcqRel);
-            }
-            for request in batch {
-                let _ = request.response.send(Ok(()));
-            }
-        }
-        Err(error) => {
-            send_operational_history_batch_error(batch, error.to_string());
-        }
-    }
-}
-
-/// Runs `attempt` again while the file is busy, until `limit` is over or the store closes. A
-/// failed attempt left nothing behind (its transaction was rolled back), so nothing is doubled,
-/// and the single writer thread keeps the order.
-fn retry_while_busy(
-    limit: Duration,
-    closing: &AtomicBool,
-    mut attempt: impl FnMut() -> Result<(), rusqlite::Error>,
-) -> Result<(), rusqlite::Error> {
-    let started = Instant::now();
-    let mut told = false;
-    loop {
-        match attempt() {
-            Err(error)
-                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-                    && started.elapsed() < limit
-                    && !closing.load(Ordering::Acquire) =>
-            {
-                if !std::mem::replace(&mut told, true) {
-                    crate::logging::warn_with_fields(
-                        "daemon.history_writer",
-                        "the history file is busy; the write is kept and tried again",
-                        serde_json::json!({
-                            "error": error.to_string(),
-                            "waited_ms": started.elapsed().as_millis() as u64,
-                        }),
-                    );
-                }
-                thread::sleep(OPERATIONAL_HISTORY_BUSY_PAUSE);
-            }
-            result => return result,
-        }
-    }
-}
-
-fn send_operational_history_batch_error(
-    batch: Vec<OperationalHistoryWriteRequest>,
-    message: String,
-) {
-    for request in batch {
-        let _ = request.response.send(Err(message.clone()));
     }
 }
 
