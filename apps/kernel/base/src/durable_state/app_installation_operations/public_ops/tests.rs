@@ -363,6 +363,19 @@ fn an_update_that_changes_capabilities_asks_the_owner_again() {
         .unwrap();
     let challenge = Arc::new(f.arm("network", "yes"));
     assert!(challenge.is_update());
+    // Without a request in the owner's turn, the operation must wait on
+    // this one interaction even when the update comes from a local file.
+    let pending = f
+        .store
+        .first_app_install_status("alice", "network")
+        .unwrap();
+    assert!(pending.input.as_ref().unwrap().owner_turn_consent.is_none());
+    assert_eq!(pending.phase, InstallPhase::AwaitingApproval);
+    assert!(!pending.approved);
+    assert_eq!(
+        pending.interaction_id.as_deref(),
+        Some(challenge.interaction_id())
+    );
     // No early capability use (V1-INT-13): while the owner decides, the
     // running generation keeps its own release and approval.
     let waiting = f.store.get_app_installation("alice", "installed").unwrap();

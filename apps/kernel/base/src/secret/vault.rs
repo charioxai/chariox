@@ -1247,7 +1247,8 @@ pub fn export_transferred_vault_snapshot(
     )
 }
 
-/// Exports a sealed Vault snapshot for a managed-context transfer. When
+/// Exports a sealed Vault snapshot for a managed-context transfer. Personal
+/// App identities always stay on the computer that created them. When
 /// `allowed_claude_credential_ids` is `Some(allowed)`, any Claude provider-account
 /// setup-token secret (`provider-account-claude-*`) whose key is not in `allowed` is
 /// stripped from the transferred Vault plaintext before sealing, so leaving Claude out
@@ -1272,9 +1273,21 @@ pub fn export_transferred_vault_snapshot_filtered(
     validate_vault_file(&vault_file)?;
     let vault_key = unlocked_vault_key(&path)?;
     let mut plaintext = decrypt_vault_payload(&vault_file, vault_key.as_ref())?;
-    if let Some(allowed) = allowed_claude_credential_ids {
+    if allowed_claude_credential_ids.is_some()
+        || plaintext.secrets.contains_key(super::PERSONAL_APP_SERVICE)
+    {
         let mut removed = false;
-        plaintext.secrets.retain(|_, service_secrets| {
+        plaintext.secrets.retain(|service, service_secrets| {
+            if service == super::PERSONAL_APP_SERVICE {
+                for value in service_secrets.values_mut() {
+                    zeroize::Zeroize::zeroize(value);
+                }
+                removed = true;
+                return false;
+            }
+            let Some(allowed) = allowed_claude_credential_ids else {
+                return true;
+            };
             let before = service_secrets.len();
             service_secrets.retain(|key, _| {
                 !key.starts_with("provider-account-claude-") || allowed.contains(key)

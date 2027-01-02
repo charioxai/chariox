@@ -1533,6 +1533,25 @@ export default handlers;
     let request = serde_json::json!({"request":wish,"app_id":manifest.app_id});
     let mut extra = serde_json::to_value(&manifest).unwrap();
     extra["capabilities"] = serde_json::json!({"clipboard":["read"]});
+
+    // A failed compiler never used the Vault. The next attempt can use the same unlock.
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .unwrap();
+    let mut broken = extra.clone();
+    broken["runtime"]["entry"] = serde_json::json!("outside.mjs");
+    std::fs::write(&file, serde_json::to_vec(&broken).unwrap()).unwrap();
+    let failed = build(request.clone()).await.unwrap();
+    assert_eq!(failed.payload["AppDevPushFailed"]["code"], "build_failed");
+    assert!(
+        crate::secret::chariox_vault_single_use_unlocked(&vault).unwrap(),
+        "a build failure must preserve the unused unlock"
+    );
+
     std::fs::write(&file, serde_json::to_vec(&extra).unwrap()).unwrap();
     let review = build(request.clone()).await.unwrap();
     let update_id = review.payload["AppInstallOperationStatus"]["operation"]["request_id"]
@@ -1551,21 +1570,11 @@ export default handlers;
         .authority_ref
         .starts_with("owner_agent_turn:"));
 
-    // A failed compiler never used the Vault. The next attempt can use the same unlock.
-    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
-    crate::secret::unlock_chariox_encrypted_vault(
-        &vault,
-        "personal-install-test",
-        crate::secret::VaultUnlockLease::SingleUse,
-    )
-    .unwrap();
-    extra["runtime"]["entry"] = serde_json::json!("outside.mjs");
-    std::fs::write(&file, serde_json::to_vec(&extra).unwrap()).unwrap();
-    let failed = build(request.clone()).await.unwrap();
-    assert_eq!(failed.payload["AppDevPushFailed"]["code"], "build_failed");
     assert!(
-        crate::secret::chariox_vault_single_use_unlocked(&vault).unwrap(),
-        "a build failure must preserve the unused unlock"
+        !crate::secret::chariox_encrypted_vault_status(&vault)
+            .unwrap()
+            .unlocked,
+        "successful signing must consume the single-use unlock"
     );
     assert!(!state.app_dev_push_available(&agent).unwrap());
     app.lock()

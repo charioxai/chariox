@@ -27,6 +27,14 @@ pub(super) fn build(
     stopped: &AtomicBool,
     private: Option<super::PrivateBuild>,
 ) -> Result<Build, super::Failure> {
+    if let Some(guard) = private
+        .as_ref()
+        .and_then(|project| project.unlock.0.as_ref())
+    {
+        guard
+            .keep_open_for(BUILD_TIMEOUT)
+            .map_err(|_| "Open the Vault and try Release again.")?;
+    }
     build_for_kernel(
         directory,
         scratch_parent,
@@ -571,7 +579,9 @@ mod tests {
                 &root.join("scratch"),
                 &AtomicBool::new(false),
                 Some(super::super::PrivateBuild {
-                    _vault: crate::runtime::state::VaultUnlockGuard::not_required(),
+                    unlock: super::super::PendingUnlock::new(
+                        crate::runtime::state::VaultUnlockGuard::not_required(),
+                    ),
                     update: None,
                     app_id: id.clone(),
                     consent: crate::durable_state::app_installation_operations::OwnerTurnConsent {

@@ -8,7 +8,7 @@ use super::{
     app_error, unavailable, DaemonError, KernelRuntimeState, RuntimeToolResult, RuntimeToolSpec,
 };
 use crate::durable_state::app_installation_operations::UpdateTarget;
-use crate::runtime::app_dev_push::{PrivateBuild, PRIVATE_APP_PREFIX};
+use crate::runtime::app_dev_push::{PendingUnlock, PrivateBuild, PRIVATE_APP_PREFIX};
 use crate::session::{PromptOrigin, PromptStatus};
 use chariox_app_package::{v2::ManifestV2, Limits};
 use serde_json::json;
@@ -165,7 +165,7 @@ impl KernelRuntimeState {
             app_id: id,
             consent,
             update,
-            _vault: vault,
+            unlock: PendingUnlock::new(vault),
         };
         self.push_app_source(run, &agent, directory, None, Some(private))
             .await

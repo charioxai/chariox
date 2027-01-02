@@ -16,9 +16,10 @@ impl AppInstallControl {
         build: &mut crate::runtime::app_dev_push::Build,
     ) -> Result<(), &'static str> {
         use sha2::{Digest, Sha256};
-        let Some(private) = &build.private else {
+        let Some(private) = &mut build.private else {
             return Ok(());
         };
+        let _unlock = private.unlock.take_for_signing()?;
         let generation = private
             .update
             .as_ref()

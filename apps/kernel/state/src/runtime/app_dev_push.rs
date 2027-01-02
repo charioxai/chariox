@@ -6,9 +6,36 @@ pub(super) use build::Build;
 
 pub(super) const PRIVATE_APP_PREFIX: &str = "local.private.a";
 
+// A rejected or failed build has not used the person's one-time unlock.
+// Signing takes the guard and consumes the unlock as usual.
+pub(super) struct PendingUnlock(Option<crate::runtime::state::VaultUnlockGuard>);
+
+impl PendingUnlock {
+    pub(super) fn new(guard: crate::runtime::state::VaultUnlockGuard) -> Self {
+        Self(Some(guard))
+    }
+
+    pub(super) fn take_for_signing(
+        &mut self,
+    ) -> Result<crate::runtime::state::VaultUnlockGuard, &'static str> {
+        self.0
+            .take()
+            .filter(|guard| guard.still_unlocked())
+            .ok_or("Open the Vault and try Release again.")
+    }
+}
+
+impl Drop for PendingUnlock {
+    fn drop(&mut self) {
+        if let Some(guard) = self.0.take() {
+            guard.restore_single_use();
+        }
+    }
+}
+
 pub(super) struct PrivateBuild {
     pub update: Option<crate::durable_state::app_installation_operations::UpdateTarget>,
-    pub _vault: crate::runtime::state::VaultUnlockGuard,
+    pub unlock: PendingUnlock,
     pub app_id: String,
     pub consent: crate::durable_state::app_installation_operations::OwnerTurnConsent,
 }
