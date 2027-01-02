@@ -251,6 +251,22 @@ pub(crate) fn format_copied_account_label(
     stripped.to_string()
 }
 
+fn inferred_copied_label_source(
+    label: &str,
+    provider: &str,
+    identity_summary: Option<&str>,
+) -> ProviderAccountLabelSource {
+    if is_short_automatic_alias(label, provider) || is_legacy_hyphenated_alias(label, provider) {
+        ProviderAccountLabelSource::AutomaticAlias
+    } else if split_email_identity(identity_summary).is_some_and(|(full, local, _)| {
+        label.eq_ignore_ascii_case(local) || label.eq_ignore_ascii_case(full)
+    }) {
+        ProviderAccountLabelSource::AutomaticIdentity
+    } else {
+        ProviderAccountLabelSource::Explicit
+    }
+}
+
 fn unique_automatic_profile_label(
     document: &RegistryDocument,
     owner: &str,
@@ -713,11 +729,23 @@ impl ProviderAccountProfileRegistry {
             &binding.provider,
         );
         let email_derived = identity_label_base(meta_identity.as_deref()).map(str::to_string);
-        let (desired_label, label_source) = if !formatted_source.is_empty() {
+        let (desired_label, label_source) = if meta_label_source
+            == Some(ProviderAccountLabelSource::Explicit)
+            && meta_label.is_some_and(|label| !label.trim().is_empty())
+        {
             (
-                formatted_source,
-                meta_label_source.unwrap_or(ProviderAccountLabelSource::AutomaticIdentity),
+                meta_label.unwrap().trim().to_string(),
+                ProviderAccountLabelSource::Explicit,
             )
+        } else if !formatted_source.is_empty() {
+            let inferred = meta_label_source.unwrap_or_else(|| {
+                inferred_copied_label_source(
+                    &formatted_source,
+                    &binding.provider,
+                    meta_identity.as_deref(),
+                )
+            });
+            (formatted_source, inferred)
         } else if let Some(email_base) = email_derived {
             (email_base, ProviderAccountLabelSource::AutomaticIdentity)
         } else {
@@ -908,8 +936,15 @@ impl ProviderAccountProfileRegistry {
                 changed = true;
             }
             if effective_account.is_some() {
-                document.profiles[index].label_source =
-                    Some(ProviderAccountLabelSource::AutomaticIdentity);
+                let next_source = Some(inferred_copied_label_source(
+                    &document.profiles[index].public.label,
+                    provider,
+                    document.profiles[index].public.identity_summary.as_deref(),
+                ));
+                if document.profiles[index].label_source != next_source {
+                    document.profiles[index].label_source = next_source;
+                    changed = true;
+                }
             }
         }
         if changed {

@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 mod antigravity;
 #[path = "account_copy_codex.rs"]
 mod codex;
+#[path = "account_copy_names.rs"]
+mod names;
 #[path = "account_copy_opencode.rs"]
 mod opencode;
 #[path = "account_copy_test_site.rs"]

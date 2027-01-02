@@ -1054,3 +1054,323 @@ fn row3288_explicit_legacy_copy_name_is_never_overwritten_on_identity_refresh() 
         "Explicit rename to 'Codex copy' must not be overwritten on identity refresh"
     );
 }
+
+#[test]
+fn row1864_copied_account_with_missing_label_source_keeps_custom_name_across_identity_refresh() {
+    crate::test_support::isolated_env_test!();
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = crate::test_support::TestTempDir::new("row1864-missing-label-source");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let fake_claude = root.join("claude");
+    fs::write(
+        &fake_claude,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.2.0; exit 0; fi\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"usage\":{\"output_tokens\":7},\"result\":\"OK\"}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o700)).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+    std::env::set_var("CHARIOX_CLAUDE_BIN", &fake_claude);
+
+    let mut config = crate::config::DaemonConfig::for_tests();
+    let vault = home.join("fixture-vault");
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "fixture-pass",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+
+    let registry = ProviderAccountProfileRegistry::open(home.join("provider-accounts.json"))
+        .expect("open registry");
+
+    let mk_binding =
+        |op: &str, src_profile: &str| crate::provider_account_copy::ProviderAccountCopyBinding {
+            operation_id: op.into(),
+            provider: "claude".into(),
+            source_profile_id: src_profile.into(),
+            source_kernel_id: "kernel-home-1864".into(),
+            source_key_thumbprint: "a".repeat(64),
+            target_kernel_id: "kernel-worker-1864".into(),
+            target_key_thumbprint: "b".repeat(64),
+            replace: false,
+        };
+    let mk_cred = |tag: &str| {
+        crate::provider_account_copy::ProviderAccountCopyCredential::new(format!(
+            "sk-ant-oat01-SYNTHETIC-row1864-{tag}"
+        ))
+    };
+
+    // 1. Metadata carries a custom name and an email identity, but omits label_source (None).
+    // The installed copy must keep "Studio Opus" instead of defaulting to AutomaticIdentity
+    // and immediately overwriting it with "alice".
+    let binding_custom = mk_binding("op-custom-none", "src-custom");
+    let meta_custom = crate::provider_account_copy::ProviderAccountCopyMetadata {
+        label: Some("Studio Opus".into()),
+        label_source: None,
+        label_stamp: None,
+        identity_summary: Some("alice@one.example".into()),
+        provider_account_id: None,
+        lineage_id: Some("lin-row1864-custom".into()),
+    };
+    registry
+        .install_account_copy_with_metadata(
+            &config,
+            "owner-a",
+            &binding_custom,
+            &mk_cred("custom"),
+            None,
+            Some("mach-home-1864"),
+            Some(&meta_custom),
+        )
+        .unwrap();
+    let custom_id = binding_custom.target_profile_id();
+    assert_eq!(
+        registry.get("owner-a", "claude", &custom_id).unwrap().label,
+        "Studio Opus",
+        "copied account with label_source=None must keep custom name instead of overwriting with email local part"
+    );
+    let custom_refreshed = registry
+        .update_observation(
+            "owner-a",
+            "claude",
+            &custom_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("alice@one.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        custom_refreshed.label, "Studio Opus",
+        "subsequent identity refresh must not overwrite inferred explicit copied name"
+    );
+
+    // 2. Older-peer install with only origin labels (no account_metadata) keeps custom name on later refresh.
+    let binding_origin = mk_binding("op-origin-only", "src-origin");
+    registry
+        .install_account_copy_with_origin_labels(
+            &config,
+            "owner-a",
+            &binding_origin,
+            &mk_cred("origin"),
+            Some("Design Bench"),
+            Some("mach-home-1864"),
+        )
+        .unwrap();
+    let origin_id = binding_origin.target_profile_id();
+    assert_eq!(
+        registry.get("owner-a", "claude", &origin_id).unwrap().label,
+        "Design Bench"
+    );
+    let origin_refreshed = registry
+        .update_observation(
+            "owner-a",
+            "claude",
+            &origin_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("bob@one.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        origin_refreshed.label, "Design Bench",
+        "origin-only copied custom name must survive identity observation"
+    );
+
+    // 3. Missing label_source with an automatic alias ("claude1") still upgrades to the email local part.
+    let binding_alias = mk_binding("op-alias-none", "src-alias");
+    let meta_alias = crate::provider_account_copy::ProviderAccountCopyMetadata {
+        label: Some("claude1".into()),
+        label_source: None,
+        label_stamp: None,
+        identity_summary: Some("carol@one.example".into()),
+        provider_account_id: None,
+        lineage_id: Some("lin-row1864-alias".into()),
+    };
+    registry
+        .install_account_copy_with_metadata(
+            &config,
+            "owner-a",
+            &binding_alias,
+            &mk_cred("alias"),
+            None,
+            Some("mach-home-1864"),
+            Some(&meta_alias),
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .get("owner-a", "claude", &binding_alias.target_profile_id())
+            .unwrap()
+            .label,
+        "carol",
+        "automatic alias with label_source=None must still upgrade to email identity"
+    );
+
+    // 4. Missing label_source matching the email local part stays AutomaticIdentity and disambiguates cross-domain.
+    let existing_dana = registry.create_managed("owner-a", "claude", "").unwrap();
+    registry
+        .update_observation(
+            "owner-a",
+            "claude",
+            &existing_dana.profile_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("dana@two.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .get("owner-a", "claude", &existing_dana.profile_id)
+            .unwrap()
+            .label,
+        "dana"
+    );
+    let binding_email = mk_binding("op-email-none", "src-email");
+    let meta_email = crate::provider_account_copy::ProviderAccountCopyMetadata {
+        label: Some("dana".into()),
+        label_source: None,
+        label_stamp: None,
+        identity_summary: Some("dana@one.example".into()),
+        provider_account_id: None,
+        lineage_id: Some("lin-row1864-email".into()),
+    };
+    registry
+        .install_account_copy_with_metadata(
+            &config,
+            "owner-a",
+            &binding_email,
+            &mk_cred("email"),
+            None,
+            Some("mach-home-1864"),
+            Some(&meta_email),
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .get("owner-a", "claude", &binding_email.target_profile_id())
+            .unwrap()
+            .label,
+        "dana@one.example"
+    );
+    assert_eq!(
+        registry
+            .get("owner-a", "claude", &existing_dana.profile_id)
+            .unwrap()
+            .label,
+        "dana@two.example"
+    );
+
+    // 5. apply_copied_account_labels with a custom account name preserves it across identity refresh.
+    let placeholder = registry
+        .create_managed("owner-a", "claude", "placeholder-apply")
+        .unwrap();
+    let copy_id = "copy-556677880011223344556677";
+    {
+        let mut document = registry.write_document().unwrap();
+        let stored = document
+            .profiles
+            .iter_mut()
+            .find(|p| p.public.profile_id == placeholder.profile_id)
+            .unwrap();
+        stored.public.profile_id = copy_id.into();
+        stored.public.label = "Copied account 55667788".into();
+        stored.label_source = Some(ProviderAccountLabelSource::AutomaticAlias);
+        stored.transferred_from = Some(TransferredAccountOrigin {
+            source_kernel_id: "kernel-home-1864".into(),
+            source_profile_id: "src-apply".into(),
+            source_account_label: None,
+            source_machine_label: None,
+        });
+        registry.persist_locked(&document).unwrap();
+    }
+    assert!(registry
+        .apply_copied_account_labels(
+            "owner-a",
+            "claude",
+            copy_id,
+            Some("Ops Claude"),
+            Some("mach-home-1864"),
+        )
+        .unwrap());
+    let applied_refreshed = registry
+        .update_observation(
+            "owner-a",
+            "claude",
+            copy_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("erin@one.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        applied_refreshed.label, "Ops Claude",
+        "apply_copied_account_labels custom name must survive identity observation"
+    );
+
+    // 6. apply_copied_account_labels persists inferred label_source even when label and origin already match.
+    let same_label_placeholder = registry
+        .create_managed("owner-a", "claude", "placeholder-same")
+        .unwrap();
+    let same_copy_id = "copy-667788990011223344556677";
+    {
+        let mut document = registry.write_document().unwrap();
+        let stored = document
+            .profiles
+            .iter_mut()
+            .find(|p| p.public.profile_id == same_label_placeholder.profile_id)
+            .unwrap();
+        stored.public.profile_id = same_copy_id.into();
+        stored.public.label = "Ops Same".into();
+        stored.label_source = None;
+        stored.transferred_from = Some(TransferredAccountOrigin {
+            source_kernel_id: "kernel-home-1864".into(),
+            source_profile_id: "src-same".into(),
+            source_account_label: Some("Ops Same".into()),
+            source_machine_label: Some("mach-home-1864".into()),
+        });
+        registry.persist_locked(&document).unwrap();
+    }
+    assert!(registry
+        .apply_copied_account_labels(
+            "owner-a",
+            "claude",
+            same_copy_id,
+            Some("Ops Same"),
+            Some("mach-home-1864"),
+        )
+        .unwrap());
+    let reopened = ProviderAccountProfileRegistry::open(home.join("provider-accounts.json"))
+        .expect("reopen registry");
+    let same_refreshed = reopened
+        .update_observation(
+            "owner-a",
+            "claude",
+            same_copy_id,
+            ProviderAccountAuthState::Authenticated,
+            Some("frank@one.example".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        same_refreshed.label, "Ops Same",
+        "inferred label_source must persist even when public.label already matched"
+    );
+
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+}
