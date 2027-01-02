@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Notification center's Subscriptions tab (OSS docs/NOTIFICATION_CENTER_PLAN.md section 6): one row per subscription of the person's
 // machines, and the inspector that says why it exists, what it picked and what each recent event did.
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { useEffect, useMemo, useRef, useState, memo } from "react"
 import { type Navigator, type NotificationSubscriptionHealth, type NotificationSubscriptionMode, type NotificationSubscriptionRow, type NotificationTraceLine, type NotificationTraceTurn, type OutlineKernel } from "@chariox/terminal-domain"
 
@@ -69,7 +72,7 @@ const RowMenu = memo(function RowMenu({ entry, row, who, actions, test }: { read
 
 const RowChoices = memo(function RowChoices({ entry, row, actions, test, close }: { readonly entry: SubscriptionEntry; readonly row: NotificationSubscriptionRow; readonly actions: Actions; readonly test: () => void; readonly close: () => void }) {
   const [moving, setMoving] = useState(false)
-  const choice = (action: string, label: string, run: () => void) => <ActionControl key={action} action="notifications.subscription"><button type="button" role="menuitem" className="agent-option-choice" data-action={action} onClick={run}>{label}</button></ActionControl>
+  const choice = (action: string, label: string, run: () => void) => <ActionControl key={action} action="notifications.subscription"><MenuChoice role="menuitem" data-action={action} onClick={run}>{label}</MenuChoice></ActionControl>
   if (moving) {
     const agents = entry.kernel.projects.flatMap(project => project.rooms).find(room => room.room.id === entry.roomId)?.agents ?? []
     const current = row.target.kind === "agent" ? row.target.agentId : null
@@ -210,23 +213,23 @@ const Inspector = memo(function Inspector({ entry, words, now, tested, trace, cl
 }) {
   const row = entry.line.kind === "subscription" ? entry.line.row : null
   return <ServiceInspector className="workflow-inspector workflow-settings-inspector center-inspector" label="Subscription" back={close}>
-    <header className="workflow-inspector-head"><span><small>Subscription</small><strong>{words.who} ← {words.source}</strong></span><ActionControl action="notifications.subscription"><button type="button" className="window-action" aria-label="Close" onClick={close}><Icon name="close" /></button></ActionControl></header>
+    <header className="workflow-inspector-head"><span><small>Subscription</small><strong>{words.who} ← {words.source}</strong></span><ActionControl action="notifications.subscription"><ToolbarButton className="window-action" label="Close" onClick={close}><Icon name="close" /></ToolbarButton></ActionControl></header>
     <div className="workflow-inspector-body"><div className="workflow-settings">
       <section className="workflow-settings-section"><header><span>Why it exists</span></header><p className="center-text">{words.why}</p></section>
       <section className="workflow-settings-section"><header><span>Only when</span></header><p className="center-text">{words.filter}</p></section>
       {row?.mode ? <section className="workflow-settings-section"><header><span>When it arrives</span></header>
         <div className="workflow-settings-actions" role="group" aria-label="When it arrives">
-          {modeChoices.map(choice => <ActionControl key={choice.mode} action="notifications.subscription"><button type="button" className="button-secondary" data-action={`mode:${choice.mode}`} aria-pressed={row.mode === choice.mode} disabled={!setMode} onClick={() => { if (row.mode !== choice.mode) setMode?.(choice.mode) }}>{choice.label}</button></ActionControl>)}
+          {modeChoices.map(choice => <ActionControl key={choice.mode} action="notifications.subscription"><ActionButton kind="secondary" data-action={`mode:${choice.mode}`} aria-pressed={row.mode === choice.mode} disabled={!setMode} onClick={() => { if (row.mode !== choice.mode) setMode?.(choice.mode) }}>{choice.label}</ActionButton></ActionControl>)}
         </div>
         <p className="center-text">{row.mode === "steer" ? "It joins the turn the agent is working on." : "It waits for the agent's turn to end. A waiting notice has a Steer button."}</p></section> : null}
       {row ? <section className="workflow-settings-section"><header><span>Recent events</span></header>
         <ol className="center-trace">
           {tested ? <li><time>Now</time><span><strong>Test</strong><small>{tested}</small></span></li> : null}
           {trace.map(line => <li key={line.occurrenceId}><time>{when(line.atMs, now)}</time><span><strong>{line.title}</strong><small>{outcomeWords(line, words.who)}</small></span>
-            {line.outcome === "delivered" && line.turn ? <ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="open-turn" onClick={() => openTurn(entry, line.turn!)}>Open turn</button></ActionControl> : null}</li>)}
+            {line.outcome === "delivered" && line.turn ? <ActionControl action="notifications.subscription"><ActionButton kind="secondary" data-action="open-turn" onClick={() => openTurn(entry, line.turn!)}>Open turn</ActionButton></ActionControl> : null}</li>)}
         </ol>
       </section> : null}
-      {row && test && pause ? <div className="workflow-settings-actions"><ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="test" onClick={test}>Test</button></ActionControl><ActionControl action="notifications.subscription"><button type="button" className="button-secondary" data-action="pause" onClick={pause}>{row.paused ? "Resume" : "Pause"}</button></ActionControl></div> : null}
+      {row && test && pause ? <div className="workflow-settings-actions"><ActionControl action="notifications.subscription"><ActionButton kind="secondary" data-action="test" onClick={test}>Test</ActionButton></ActionControl><ActionControl action="notifications.subscription"><ActionButton kind="secondary" data-action="pause" onClick={pause}>{row.paused ? "Resume" : "Pause"}</ActionButton></ActionControl></div> : null}
     </div></div>
   </ServiceInspector>
 })
