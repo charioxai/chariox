@@ -600,47 +600,6 @@ impl KernelRuntimeState {
         })
     }
 
-    /// Deletes the peer a spawn created on another kernel for a creator that has ended. The
-    /// kernel finds it by the spawn's request id, whatever its room is called now; a peer that is
-    /// not there any more is the outcome asked for.
-    pub async fn delete_created_peer_on_kernel(
-        &self,
-        created: &CreatedPeer,
-    ) -> Result<(), DaemonError> {
-        let config = self.owned.config_projection.snapshot();
-        let Some(owner) = config
-            .cloud_relay
-            .as_ref()
-            .map(|profile| profile.user_id.clone())
-            .filter(|owner| !owner.is_empty())
-        else {
-            return Err(refusal(
-                "owner_unverified",
-                "this kernel is not signed in to the Cloud account of the creator's owner, so it cannot reach the peer to delete it",
-            ));
-        };
-        let request = RelayPeerRequest::DeleteRoomPeer {
-            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
-            request_id: created.peer.clone(),
-            sender: PeerAgentStamp {
-                kernel_id: config.daemon_id,
-                room_id: created.creator_room.clone(),
-                agent_id: created.creator_agent.clone(),
-            },
-        };
-        match self
-            .peer_agent_link(&owner, &created.kernel, request)
-            .await?
-        {
-            RelayPeerResponse::RoomPeerDeleted { .. } => Ok(()),
-            // A peer in a room this owner cannot address still exists: the link stays.
-            RelayPeerResponse::PeerAgentRefused { refusal, .. } => {
-                Err(refused(&created.kernel, refusal))
-            }
-            _ => Err(kernel_unreachable(&created.kernel)),
-        }
-    }
-
     /// One spawn call is one request id, which the receiving kernel remembers with its answer.
     /// The id is derived from what names the call durably: the command id, or else the
     /// caller's running turn and the spawn's arguments. Nothing random, so nothing to lose.

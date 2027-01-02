@@ -1,6 +1,6 @@
-//! Peers a room agent created in other rooms end with it. This module keeps the link between a
-//! creator and each peer it made, and says whether the creator has ended; the router deletes
-//! the peers (`router/created_peer_release.rs`).
+//! Tracks links between a creator agent and peers it spawned in other rooms. Ending, closing,
+//! archiving, or deleting a creator agent or its room never deletes peers in other rooms; the
+//! link is released once the creator or its room is deleted (`router/created_peer_release.rs`).
 use super::*;
 use crate::durable_state::agent_lifecycle::created_peers::CreatedPeer;
 use crate::durable_state::agent_lifecycle::{Operation, Outcome};
@@ -30,9 +30,9 @@ impl KernelRuntimeState {
             .map(|_| ())
     }
 
-    /// Whether the creator is permanently deleted: its Room was deleted while active, or the
-    /// creator agent itself was deleted. Closing or archiving a Room (or an unreachable kernel)
-    /// does not delete the peers it started in other Rooms.
+    /// Whether the creator agent itself was directly deleted (`agent.deleted`). Closing,
+    /// archiving, or deleting the creator's Room (or an unreachable kernel) never deletes peers
+    /// started in other Rooms.
     pub fn created_peer_creator_ended(&self, link: &CreatedPeer) -> bool {
         self.creator_permanently_deleted(Some(&link.creator_room), &link.creator_agent, None)
     }
