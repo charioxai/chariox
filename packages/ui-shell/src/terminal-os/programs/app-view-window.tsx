@@ -16,6 +16,9 @@ import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { appViewThemeOf } from "../theme-paint.js"
 import { createBuiltInAppThemeDeliverer, loadBuiltInAppFontFaces } from "./app-view-fonts.js"
 import type { AppNavigationRequest } from "../app-deep-links.js"
+import { appNavigationOf } from "../app-view-window-state.js"
+
+const consumedOneTimeNavNonces = new Set<string | number>()
 import { useAction } from "../data/use-action.js"
 import { startStoppedAppWorker } from "../data/app-worker-start.js"
 import { useAppContractUpdate } from "../data/use-app-contract-update.js"
@@ -866,18 +869,19 @@ export const AppViewWindow = memo(function AppViewWindow({
   }, [deskActive])
 
   // Deliver deep-link `navigate({ route, params })` through the active per-mount App chrome bridge once mounted.
+  // A one-time action (such as opening a new calendar entry) runs once; subsequent remounts fall back to its durable view route.
   const activeNavigation = useMemo<AppNavigationRequest | undefined>(() => {
-    if (navigation) return navigation
-    if (!tab || typeof tab.appRoute !== "string" || (typeof tab.appNavNonce !== "string" && typeof tab.appNavNonce !== "number")) return undefined
-    const raw = tab.appParams, params: Record<string, string> = {}
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (typeof v === "string") params[k] = v
+    const nav = navigation ?? (tab ? appNavigationOf(tab) : undefined)
+    if (!nav) return undefined
+    if (nav.oneTime && consumedOneTimeNavNonces.has(nav.nonce)) {
+      return nav.persistRoute ? { route: nav.persistRoute, params: nav.persistParams ?? {}, nonce: nav.nonce } : undefined
     }
-    return { route: tab.appRoute, params, nonce: tab.appNavNonce }
+    return nav
   }, [navigation, tab])
   useEffect(() => {
     if (!activeNavigation || lastNavNonce.current === activeNavigation.nonce || !activeBridgeRef.current) return
     lastNavNonce.current = activeNavigation.nonce
+    if (activeNavigation.oneTime) consumedOneTimeNavNonces.add(activeNavigation.nonce)
     activeBridgeRef.current.bridge.dispatchNavigate({ route: activeNavigation.route, params: activeNavigation.params })
   }, [activeNavigation, phase, kernelId, installationId])
 

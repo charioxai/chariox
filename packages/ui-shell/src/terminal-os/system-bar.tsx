@@ -138,6 +138,7 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
       </div>
       <div className="system-bar-notice-slot" data-reload-notice-slot="system-bar">{talkNotice}</div>
       {status}
+      {clock}
       <MachineChip navigator={navigator} kernels={outline} desk={desk} {...(updateBadge ? { updateBadge } : {})} />
       <ActionControl action="desk.overview"><button type="button" className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} aria-label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</button></ActionControl>
       <span className="system-divider provider-divider" aria-hidden="true" />
@@ -148,7 +149,6 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
         <ActionControl action="headers.show"><button type="button" className={`bar-button${headersHidden ? " active" : ""}`} data-action="toggle-headers" data-tooltip-shortcut="toggleHeaders" data-tooltip-placement="bottom" data-tooltip={headersAction} aria-label={headersAction} aria-pressed={headersHidden} onClick={onToggleHeaders}><Icon name={headersHidden ? "eye" : "eye-closed"} /></button></ActionControl>
         <ActionControl action="shortcuts.open"><button type="button" className="bar-button" data-action="shortcut-help" data-tooltip-shortcut="shortcutHelp" data-tooltip-placement="bottom" data-tooltip="Shortcuts" aria-label="Shortcuts" onClick={onShortcuts}><Icon name="keyboard" /></button></ActionControl>
         <ActionControl action="shell.fullscreen"><button type="button" className={`bar-button${fullscreen ? " active" : ""}`} data-action="toggle-fullscreen" data-tooltip-shortcut="toggleFullscreen" data-tooltip-placement="bottom" data-tooltip={fullscreenAction} aria-label={fullscreenAction} aria-pressed={fullscreen} onClick={onToggleFullscreen}><Icon name={fullscreen ? "fullscreen-exit" : "maximize"} /></button></ActionControl>
-        {clock}
         {topBarRight && topBarRight.length > 0 && topBarSlotContext ? (
           <>
             <span className="system-divider" aria-hidden="true" />

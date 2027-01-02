@@ -36,10 +36,31 @@ function scroller(from) {
 // A mouse drags at once; touch needs a long press first so a plain swipe still scrolls.
 // `clocks[day]` maps that column's rows to times: Week rows are wall-clock hours shared by the days, so a day
 // without that hour (a clock change) has a row that names no time, and positions go through each day's own clock.
-export function dragEvents(hours, { label, commit, clocks }) {
+export function dragEvents(hours, { label, timeLabel, commit, clocks }) {
   const columns = () => [...hours.querySelectorAll(':scope > .slots')];
   const minuteHeight = (slots) =>
     slots.getBoundingClientRect().height / (Number(hours.style.getPropertyValue('--hour-count')) * 60);
+  const dragTime = document.createElement('div');
+  dragTime.className = 'drag-time';
+  dragTime.setAttribute('aria-hidden', 'true');
+  dragTime.hidden = true;
+  const dragTimeBadge = document.createElement('span');
+  dragTime.append(dragTimeBadge);
+  const formatTime = timeLabel ?? ((ms) => label({ startMs: ms, endMs: ms }));
+  const showDragTime = (minutePos, perMinute, ms) => {
+    if (minutePos == null || !Number.isFinite(minutePos)) {
+      dragTime.hidden = true;
+      return;
+    }
+    if (!dragTime.isConnected) hours.append(dragTime);
+    dragTime.style.top = minutePos * perMinute + 'px';
+    dragTimeBadge.textContent = formatTime(ms);
+    dragTime.hidden = false;
+  };
+  const insideGrid = (e) => {
+    const box = hours.getBoundingClientRect();
+    return e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom;
+  };
   let endedAt = -Infinity;
   const swallow = (event) => {
     if (performance.now() - endedAt < 400) {
@@ -62,6 +83,15 @@ export function dragEvents(hours, { label, commit, clocks }) {
 
     function update(e) {
       const { from, view, resize, slots, perMinute } = gesture;
+      if (!insideGrid(e)) {
+        gesture.outside = true;
+        row.classList.add('outside-drop');
+        dragTime.hidden = true;
+        if (detail) detail.textContent = text;
+        return;
+      }
+      gesture.outside = false;
+      row.classList.remove('outside-drop');
       const viewTop = view === document.scrollingElement ? 0 : view.getBoundingClientRect().top;
       if (e.clientY < viewTop + edge) view.scrollTop -= 8;
       else if (e.clientY > viewTop + view.clientHeight - edge) view.scrollTop += 8;
@@ -73,7 +103,9 @@ export function dragEvents(hours, { label, commit, clocks }) {
           startMs: event.startMs,
           endMs: Math.max(event.startMs + quarter * minute, snap(end)),
         };
-        row.style.height = (clocks[dayIndex].endMinuteOf(gesture.times.endMs) - top) * perMinute + 'px';
+        const endMinute = clocks[dayIndex].endMinuteOf(gesture.times.endMs);
+        row.style.height = (endMinute - top) * perMinute + 'px';
+        showDragTime(endMinute, perMinute, gesture.times.endMs);
       } else {
         const all = columns();
         const target = Math.max(
@@ -85,19 +117,23 @@ export function dragEvents(hours, { label, commit, clocks }) {
         const startMs = snap(start);
         gesture.times = { startMs, endMs: startMs + (event.endMs - event.startMs) };
         const dx = all[target].getBoundingClientRect().left - slots.getBoundingClientRect().left;
-        const dy = ((clocks[target].rowMinuteOf(startMs) ?? top + moved) - top) * perMinute;
+        const snappedMinute = clocks[target].rowMinuteOf(startMs) ?? top + moved;
+        const dy = (snappedMinute - top) * perMinute;
         row.style.transform = 'translate(' + dx + 'px, ' + dy + 'px)';
+        showDragTime(snappedMinute, perMinute, startMs);
       }
       if (detail) detail.textContent = label(gesture.times);
     }
     function arm() {
       gesture.armed = true;
       row.classList.add('dragging');
+      showDragTime(gesture.resize ? bottom : top, gesture.perMinute, gesture.resize ? event.endMs : event.startMs);
     }
     function reset() {
-      row.classList.remove('dragging');
+      row.classList.remove('dragging', 'outside-drop');
       row.style.transform = '';
       row.style.height = gesture?.styleHeight ?? row.style.height;
+      dragTime.hidden = true;
       if (detail) detail.textContent = text;
       if (gesture) {
         clearTimeout(gesture.timer);
@@ -122,6 +158,7 @@ export function dragEvents(hours, { label, commit, clocks }) {
         perMinute,
         styleHeight: row.style.height,
         armed: false,
+        outside: false,
         times: null,
       };
       if (gesture.touch) gesture.timer = setTimeout(arm, holdMs);
@@ -142,11 +179,14 @@ export function dragEvents(hours, { label, commit, clocks }) {
     });
     row.addEventListener('pointerup', (e) => {
       if (!gesture || e.pointerId !== gesture.id) return;
-      const { armed, times } = gesture;
+      const { armed, times, outside } = gesture;
       if (armed) endedAt = performance.now();
-      const changed = armed && times && (times.startMs !== event.startMs || times.endMs !== event.endMs);
+      const inBounds = !outside && insideGrid(e);
+      const changed =
+        inBounds && armed && times && (times.startMs !== event.startMs || times.endMs !== event.endMs);
       if (!changed) return reset();
-      row.classList.remove('dragging');
+      row.classList.remove('dragging', 'outside-drop');
+      dragTime.hidden = true;
       clearTimeout(gesture.timer);
       gesture = null;
       Promise.resolve(commit(event, times)).finally(release);

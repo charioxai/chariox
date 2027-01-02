@@ -9,7 +9,7 @@ import type { MachineAppEntry } from "./machine-apps.js"
 import { resolveNotificationAppEntry } from "./notification-center/resolve-notification-app.js"
 import type { OpenAppItem } from "./pane-turn-info.js"
 
-type OpenAppView = (kernelId: KernelId, installationId: string, name: string, windowMode?: AppWindowMode, navigation?: { readonly route: string; readonly params: Record<string, string>; readonly nonce: number }) => void
+type OpenAppView = (kernelId: KernelId, installationId: string, name: string, windowMode?: AppWindowMode, navigation?: { readonly route: string; readonly params: Record<string, string>; readonly nonce: number; readonly oneTime?: boolean }) => void
 
 /** The App's name as the notice shows it, or `null` when the notice only knows an internal id. */
 function shownAppName(appId: string, appName: string | null | undefined): string | null {
@@ -68,7 +68,8 @@ export function useNotificationAppOpener(navigator: Pick<Navigator, "watchKernel
         if (typeof v === "string" && v.length > 0) params[k] = v
       }
     }
-    const navigation = Object.keys(params).length > 0 ? { route: "/item", params, nonce: Date.now() } : undefined
+    const oneTime = params.action === "sign_in"
+    const navigation = Object.keys(params).length > 0 ? { route: "/item", params, nonce: Date.now(), ...(oneTime ? { oneTime: true } : {}) } : undefined
     openAppView(found.kernelId, found.installationId, found.name, found.windowMode, navigation)
     return true
   }, [navigator, machineApps, kernels, openAppView, notify, withdraw])

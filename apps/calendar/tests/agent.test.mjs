@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCalendar } from '../runtime/calendar.mjs';
@@ -162,4 +163,100 @@ test('a guest list too large to review cannot issue a partial confirmation', asy
   const input = { calendarId: event.calendarId, title: 'Review', startMs, endMs, guests };
   assert.throws(() => preview('calendar_invite', input), /smaller.*provider/i);
   assert.equal(writes.length, 0);
+});
+
+test('row 1447: agent can pass scope this or future on repeating edit and delete without any confirmation question', async (t) => {
+  const app = createCalendar({
+    file: ':memory:',
+    now: () => startMs - 1,
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+  const { tools } = app;
+  const { tools: schemaTools } = JSON.parse(
+    readFileSync(new URL('../schemas/tools.json', import.meta.url), 'utf8'),
+  );
+  const uiActions = tools.view_actions();
+  for (const name of ['calendar_edit', 'calendar_delete']) {
+    assert.equal(groupOf(name), 'change', `${name} executes directly without a confirmation card`);
+    const agentSchema = schemaTools.find((entry) => entry.name === name);
+    const uiSchema = uiActions.find((entry) => entry.name === name);
+    assert.deepEqual(agentSchema?.inputSchema?.properties?.scope?.enum, ['this', 'future', 'all']);
+    assert.deepEqual(uiSchema?.inputSchema?.properties?.scope?.enum, ['this', 'future', 'all']);
+    assert.equal(uiSchema?.confirmationView, undefined, `${name} must not ask a confirmation question`);
+  }
+
+  await tools.calendar_create({
+    calendarId: 'local',
+    title: 'Weekly Sync',
+    startMs,
+    endMs,
+    repeat: 'WEEKLY',
+    until: '2030-04-26',
+    timeZone: 'UTC',
+  });
+  const span = { startMs: startMs - 86400000, endMs: startMs + 30 * 86400000 };
+  const initial = (await tools.calendar_events(span)).events;
+  assert.equal(initial.length, 4);
+
+  const editedOne = await tools.calendar_edit({
+    ...identity(initial[1]),
+    title: 'Agent One-Off',
+    scope: 'this',
+  });
+  assert.equal(editedOne.title, 'Agent One-Off');
+
+  const afterOne = (await tools.calendar_events(span)).events;
+  await tools.calendar_edit({
+    ...identity(afterOne[2]),
+    title: 'Agent Split',
+    repeat: 'WEEKLY',
+    until: '2030-04-26',
+    scope: 'future',
+  });
+  const afterSplit = (await tools.calendar_events(span)).events;
+  assert.deepEqual(
+    afterSplit.map((e) => e.title),
+    ['Weekly Sync', 'Agent One-Off', 'Agent Split', 'Agent Split'],
+  );
+
+  const deletedOne = await tools.calendar_delete({ ...identity(afterSplit[3]), scope: 'this' });
+  assert.deepEqual(deletedOne, { deleted: true });
+
+  const beforeFutureDelete = (await tools.calendar_events(span)).events;
+  const deletedFuture = await tools.calendar_delete({ ...identity(beforeFutureDelete[0]), scope: 'future' });
+  assert.deepEqual(deletedFuture, { deleted: true });
+  assert.deepEqual(
+    (await tools.calendar_events(span)).events.map((e) => e.title),
+    ['Agent One-Off', 'Agent Split'],
+  );
+});
+
+test('row 1447: meeting confirmation previews format When in local 24h time without ISO Z', async (t) => {
+  const { event, preview } = await connected(t);
+  const timedRows = preview('calendar_invite', {
+    calendarId: event.calendarId,
+    title: 'Design Sync',
+    startMs: Date.parse('2026-12-29T09:30:00Z'),
+    endMs: Date.parse('2026-12-29T10:30:00Z'),
+    timeZone: 'Europe/Paris',
+    guests: ['teammate@example.org'],
+  });
+  const timedWhen = timedRows.find((r) => r.label === 'When')?.value ?? '';
+  assert.match(timedWhen, /10:30 – 11:30/, 'timed preview uses 24-hour local range');
+  assert.doesNotMatch(timedWhen, /T\d{2}:\d{2}|Z\b|AM|PM/);
+
+  const allDayRows = preview('calendar_invite', {
+    calendarId: event.calendarId,
+    title: 'Company Offsite',
+    startMs: Date.parse('2026-12-29T00:00:00Z'),
+    endMs: Date.parse('2026-12-30T00:00:00Z'),
+    allDay: true,
+    timeZone: 'Europe/Paris',
+    guests: ['teammate@example.org'],
+  });
+  const allDayWhen = allDayRows.find((r) => r.label === 'When')?.value ?? '';
+  assert.match(allDayWhen, /all day/, 'all-day preview states all day');
+  assert.doesNotMatch(allDayWhen, /T\d{2}:\d{2}|Z\b|AM|PM/);
 });

@@ -70,7 +70,8 @@
     height: 5px;
     background: var(--cal-color, var(--cal-0));
   }
-  .date span ~ span {
+  .date span ~ span,
+  .date .more {
     display: none;
   }
   aside {
@@ -107,5 +108,16 @@
   input,
   form select {
     padding: 8px 6px;
+  }
+  .date-pick-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
+  .dp-day {
+    width: 38px;
+    height: 38px;
+    min-height: 38px;
   }
 }

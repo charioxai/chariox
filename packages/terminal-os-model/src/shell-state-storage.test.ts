@@ -243,3 +243,55 @@ test("Row 1439: applyLocalUiDesks restores Desk order and selection while preser
   assert.equal(applyLocalUiDesks(restored, [{ id: "desk-1" }, { id: "desk-2" }], "desk-2"), restored)
   assert.equal(applyLocalUiDesks(restored, [{ id: "desk-1" }], "desk-9"), restored)
 })
+
+test("row 1447: one-time App navigation saves only its durable view route so reloads and second pages never replay creation or sign-in", () => {
+  const storage = memoryStorage()
+  const opened = openWindow(initialShellState(), {
+    id: "",
+    title: "Calendar",
+    kind: "app-view",
+    kernel: "k1",
+    installationId: "inst-cal",
+    appRoute: "/calendar/new",
+    appParams: { startMs: "2026-12-15T00:00:00", create: "1" },
+    appNavNonce: "nonce-1",
+    appNavOneTime: true,
+    appPersistRoute: "/calendar/day",
+    appPersistParams: { startMs: "2026-12-15T00:00:00" },
+  })
+  saveShellState(storage, "person-cal", opened)
+  const raw = Object.values(storage.values)[0]!
+  assert.ok(!raw.includes("/calendar/new"), "saved shell state must never store one-time /calendar/new route")
+  assert.ok(!raw.includes("\"create\""), "saved shell state must never store one-time create=1 param")
+  assert.ok(!raw.includes("appNavOneTime"), "saved shell state must strip transient one-time flag")
+
+  // Both a reload and a second open page reading storage see Calendar open on that day, without New entry.
+  for (const label of ["reload", "second page"]) {
+    const restored = loadShellState(storage, "person-cal")
+    assert.equal(restored.kind, "restored", label)
+    const tab = restored.state.desks[0]!.windows[0]!
+    assert.equal(tab.appRoute, "/calendar/day", `${label} remembers the chosen day`)
+    assert.deepEqual(tab.appParams, { startMs: "2026-12-15T00:00:00" }, `${label} keeps startMs without create`)
+    assert.equal(tab.appNavOneTime, undefined, `${label} has no one-time flag`)
+  }
+
+  // A one-time action without a durable fallback route (such as sign-in) clears navigation completely on save.
+  const signIn = openWindow(initialShellState(), {
+    id: "",
+    title: "Mail",
+    kind: "app-view",
+    kernel: "k1",
+    installationId: "inst-mail",
+    appRoute: "/item",
+    appParams: { action: "sign_in", accountId: "acc-1" },
+    appNavNonce: 42,
+    appNavOneTime: true,
+  })
+  saveShellState(storage, "person-mail", signIn)
+  const mailRestored = loadShellState(storage, "person-mail")
+  assert.equal(mailRestored.kind, "restored")
+  const mailTab = mailRestored.state.desks[0]!.windows[0]!
+  assert.equal(mailTab.appRoute, undefined)
+  assert.equal(mailTab.appParams, undefined)
+  assert.equal(mailTab.appNavNonce, undefined)
+})

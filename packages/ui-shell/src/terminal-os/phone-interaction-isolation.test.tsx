@@ -15624,7 +15624,7 @@ test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden
   const root = createRoot(host)
   try {
     await act(async () => { root.render(<Clock />) })
-    assert.equal(host.querySelector("time")?.textContent, "12:34")
+    assert.equal(host.querySelector("time")?.getAttribute("datetime"), "12:34")
     const firstEntry = [...scheduled.entries()].find(([, item]) => item.delay === 10_000)
     assert.ok(firstEntry, "Clock opened at 12:34:50 must schedule next tick in 10,000ms for 12:35:00 boundary")
 
@@ -15632,7 +15632,7 @@ test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden
     fakeNow += 10_000
     scheduled.delete(firstEntry[0])
     await act(async () => { firstEntry[1].fn() })
-    assert.equal(host.querySelector("time")?.textContent, "12:35")
+    assert.equal(host.querySelector("time")?.getAttribute("datetime"), "12:35")
     assert.ok([...scheduled.values()].some(item => item.delay === 60_000), "At exact minute boundary next tick must schedule 60,000ms")
 
     // Hide document: timer must be cleared.
@@ -15644,7 +15644,7 @@ test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden
     fakeNow = new Date(2026, 11, 22, 12, 37, 45, 0).getTime()
     docHidden = false
     await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-    assert.equal(host.querySelector("time")?.textContent, "12:37")
+    assert.equal(host.querySelector("time")?.getAttribute("datetime"), "12:37")
     assert.ok([...scheduled.values()].some(item => item.delay === 15_000), "Resuming at 12:37:45 must align next tick in 15,000ms for 12:38:00 boundary")
   } finally {
     await act(async () => { root.unmount() })

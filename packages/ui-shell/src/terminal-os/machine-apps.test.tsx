@@ -475,8 +475,8 @@ test("the phone clock reads only this machine's Calendar, closes the read view a
   await ready(shell)
   assert.equal(opened(shell).length, 0)
   const clock = doc.querySelector(".phone-status-bar .calendar-clock")!
-  assert.match(clock.textContent!, /^\d{2}:\d{2} \d{2}\/\d{2}$/)
-  assert.match(clock.getAttribute("aria-label")!, /^\d{2}:\d{2}, \d{2}\/\d{2}, Calendar$/)
+  assert.match(clock.textContent!, /\d{1,2}:\d{2}(?:\s*[AP]M)? \d{2}[/.]\d{2}\.?/i)
+  assert.match(clock.getAttribute("aria-label")!, /\d{1,2}:\d{2}(?:\s*[AP]M)?, \d{2}[/.]\d{2}\.?, Calendar$/i)
   const show = async () => {
     if (doc.querySelector("[aria-label='Close calendar']")) await shell.click("[aria-label='Close calendar']")
     await shell.click(".phone-status-bar button[aria-haspopup=dialog]")
@@ -556,7 +556,11 @@ test("the desktop clock follows the selected machine and clears the previous age
   }
   await select("k1")
   const button = ".system-bar .calendar-clock"
-  assert.match(shell.doc.querySelector(button)?.textContent ?? "", /^\d{2}:\d{2} \d{2}\/\d{2}$/)
+  const clockEl = shell.doc.querySelector(button)!
+  const chipEl = shell.doc.querySelector(".system-bar [data-machine-chip]")!
+  assert.ok(clockEl.compareDocumentPosition(chipEl) & Node.DOCUMENT_POSITION_FOLLOWING, "desktop clock sits left of the machine chip")
+  assert.match(clockEl.textContent ?? "", /\d{1,2}:\d{2}/)
+  assert.ok((clockEl.querySelector("small")?.textContent ?? "").length >= 4, "desktop clock shows locale weekday/day/month")
   await shell.click(button)
   await settle()
   const dialog = "[role=dialog][aria-label=Calendar]"
