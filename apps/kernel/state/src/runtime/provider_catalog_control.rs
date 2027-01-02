@@ -155,6 +155,21 @@ pub struct HeldCatalogPeek {
     pub needs_refresh: bool,
 }
 
+fn catalog_has_usable_connected_provider(
+    catalog: &crate::provider::OpenCodeProviderCatalog,
+) -> bool {
+    catalog.connected.iter().any(|connected_id| {
+        if connected_id == "dev-stub" {
+            return false;
+        }
+        catalog
+            .all
+            .iter()
+            .find(|provider| &provider.id == connected_id)
+            .is_none_or(|provider| !provider.models.is_empty())
+    })
+}
+
 fn cached_usable_stale_catalog(
     provider_catalog_projection: &ProviderCatalogProjectionStore,
     cache_key: &str,
@@ -164,13 +179,13 @@ fn cached_usable_stale_catalog(
     if !allow_stale {
         return None;
     }
-    // A provisional warmup catalog with no connected providers (`CatalogLoad::Warmup`
-    // skips starting OpenCode's server before a client connects) must not be handed
-    // to a cold client as `LoadedStale`, or the UI shows "No model" and refuses the
-    // first prompt before OpenCode's free models finish loading.
+    // A provisional warmup catalog with no usable connected providers (`CatalogLoad::Warmup`
+    // skips starting OpenCode's server before a client connects, and a `dev-stub` or 0-model
+    // connected entry offers no model) must not be handed to a cold client as `LoadedStale`, or
+    // the UI shows "No model" / "No accounts" before OpenCode's free models finish loading.
     provider_catalog_projection
         .cached_scoped_for_revision(cache_key, catalog_revision)
-        .filter(|catalog| !catalog.connected.is_empty())
+        .filter(catalog_has_usable_connected_provider)
 }
 
 /// Checks whether a fresh (or allowed stale) catalog is already held in memory without starting
@@ -913,6 +928,90 @@ mod tests {
         assert!(
             matches!(non_empty_read, CatalogRead::LoadedStale(ref cat) if cat.connected == ["claude-p"]),
             "non-empty provisional catalog should still serve LoadedStale immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_3194_cold_client_waits_past_provisional_warmup_catalog_with_no_usable_models() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestTempDir::new("row3194-devstub-provisional");
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            root.path().join("profiles.json"),
+        )
+        .unwrap();
+        let config = DaemonConfigProjectionStore::new(crate::config::DaemonConfig::for_tests());
+        let owner = "row3194-owner";
+        let request = crate::local::GetProviderCatalogRequest::default();
+        let key = provider_catalog_cache_key(owner, &request);
+        let revision = provider_catalog_revision(&registry, &request);
+
+        // Case 1: startup warmup with `dev-stub` connected (0 models) must not answer a cold
+        // client as `LoadedStale` before OpenCode's free models load.
+        let dev_stub_projection = ProviderCatalogProjectionStore::default();
+        let gen1 = dev_stub_projection.invalidation_generation();
+        dev_stub_projection.update_scoped_provisional_for_revision_if_generation(
+            &key,
+            crate::provider::OpenCodeProviderCatalog {
+                all: vec![crate::provider::OpenCodeProviderInfo {
+                    id: "dev-stub".into(),
+                    name: "Dev Stub".into(),
+                    remote_machine_aliases: Vec::new(),
+                    models: BTreeMap::new(),
+                }],
+                default: BTreeMap::new(),
+                connected: vec!["dev-stub".into()],
+            },
+            gen1,
+            Some(revision.clone()),
+        );
+        let dev_stub_read = read_catalog(
+            &dev_stub_projection,
+            &config,
+            &registry,
+            owner,
+            request.clone(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(dev_stub_read, CatalogRead::Loaded(_)),
+            "cold client must not receive dev-stub-only provisional warmup as LoadedStale"
+        );
+
+        // Case 2: a connected provider entry whose model list is empty also offers no model.
+        let empty_models_projection = ProviderCatalogProjectionStore::default();
+        let gen2 = empty_models_projection.invalidation_generation();
+        empty_models_projection.update_scoped_provisional_for_revision_if_generation(
+            &key,
+            crate::provider::OpenCodeProviderCatalog {
+                all: vec![crate::provider::OpenCodeProviderInfo {
+                    id: "opencode".into(),
+                    name: "OpenCode".into(),
+                    remote_machine_aliases: Vec::new(),
+                    models: BTreeMap::new(),
+                }],
+                default: BTreeMap::new(),
+                connected: vec!["opencode".into()],
+            },
+            gen2,
+            Some(revision),
+        );
+        let empty_models_read = read_catalog(
+            &empty_models_projection,
+            &config,
+            &registry,
+            owner,
+            request,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(empty_models_read, CatalogRead::Loaded(_)),
+            "cold client must not receive a 0-model connected provisional warmup as LoadedStale"
         );
     }
 }

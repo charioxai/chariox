@@ -659,3 +659,165 @@ test("row 2368: unlock overtaking in-flight defaults/catalog device_locked refus
   assert.equal(catalogReads, 2, "in-flight catalog re-reads after unlock overtakes device_locked")
   assert.ok(current.catalog !== null)
 })
+
+test("row 3194: catalog read failure records catalogProblem and clears it on forced retry and success", async () => {
+  let mode: "fail" | "locked" | "ok" = "locked"
+  const link = {
+    status: () => ({ state: "ready", protocol: 1041 }),
+    send: async (request: Record<string, unknown>) => {
+      if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
+      if ("GetClientCatalogSnapshot" in request) {
+        if (mode === "locked") throw Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true })
+        if (mode === "fail") throw new Error("catalog timed out")
+        return catalogSnapshotReply("r1")
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
+  const reader = startLaunchReader({
+    link,
+    now: () => 100,
+    schedule: () => () => {},
+    random: () => 0,
+    freshMs: 30_000,
+    current: () => current,
+    update: patch => { current = { ...current, ...patch } },
+    live: () => true,
+  })
+  reader.warm()
+  await settle()
+  assert.equal(current.catalogProblem ?? null, null, "device_locked does not record catalogProblem")
+
+  mode = "fail"
+  reader.warm(undefined, undefined, { force: true })
+  await settle()
+  assert.equal(current.catalog, null)
+  assert.equal(current.catalogProblem, "catalog timed out", "failed catalog read records catalogProblem")
+
+  mode = "ok"
+  reader.warm(undefined, undefined, { force: true })
+  assert.equal(current.catalogProblem, null, "forced retry clears catalogProblem immediately while reading")
+  await settle()
+  assert.ok(current.catalog !== null, "catalog populates after retry")
+  assert.equal(current.catalogProblem, null, "successful catalog read keeps catalogProblem cleared")
+})
+
+test("row 3194: linkReturned and forced Try again overtake an in-flight catalog failure without flashing catalogProblem", async () => {
+  let status: "ready" | "connecting" = "ready"
+  let catalogAttempts = 0
+  let pendingCatalogReject: ((error: Error) => void) | null = null
+  let pendingCatalogResolve: ((reply: unknown) => void) | null = null
+  const link = {
+    status: () => (status === "ready" ? { state: "ready", protocol: 1041 } : { state: "connecting" }),
+    send: (request: Record<string, unknown>) => {
+      if ("GetUserConfig" in request) return Promise.resolve({ UserConfig: { config: {} } })
+      if ("GetClientCatalogSnapshot" in request) {
+        catalogAttempts += 1
+        return new Promise((resolve, reject) => {
+          pendingCatalogResolve = resolve
+          pendingCatalogReject = reject
+        })
+      }
+      return Promise.resolve({})
+    },
+  } as unknown as KernelLink
+  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
+  const reader = startLaunchReader({
+    link,
+    now: () => 100,
+    schedule: () => () => {},
+    random: () => 0,
+    freshMs: 30_000,
+    current: () => current,
+    update: patch => { current = { ...current, ...patch } },
+    live: () => true,
+  })
+
+  // 1) Break during first load and reconnect before the stale pre-break catalog read rejects.
+  reader.warm()
+  await settle()
+  assert.equal(catalogAttempts, 1)
+  assert.ok(current.defaults !== null, "defaults already arrived while catalog is still in flight")
+  const firstReject = pendingCatalogReject!
+  pendingCatalogReject = null
+  status = "connecting"
+  status = "ready"
+  reader.linkReturned()
+  firstReject(new Error("connection closed"))
+  await settle()
+  assert.equal(catalogAttempts, 2, "returned link immediately starts a fresh catalog read after stale flight fails")
+  assert.equal(current.catalog, null)
+  assert.equal(current.catalogProblem ?? null, null, "superseded pre-reconnect failure does not set catalogProblem")
+  assert.equal(current.refreshing, true, "launch stays refreshing while the post-reconnect catalog read is in flight")
+
+  // 2) Forced Try again while a read is already in flight overtakes its failure cleanly too.
+  const secondReject = pendingCatalogReject!
+  pendingCatalogReject = null
+  reader.warm(undefined, undefined, { force: true })
+  secondReject(new Error("stale background retry failed"))
+  await settle()
+  assert.equal(catalogAttempts, 3, "forced retry queues a fresh catalog read after superseded flight fails")
+  assert.equal(current.catalogProblem ?? null, null, "superseded pre-click failure does not flash catalogProblem")
+
+  pendingCatalogResolve!(catalogSnapshotReply("r1"))
+  await settle()
+  assert.ok(current.catalog !== null, "catalog arrives cleanly once the fresh read resolves")
+  assert.equal(current.catalogProblem ?? null, null)
+  assert.equal(current.refreshing, false)
+})
+
+test("row 3194: transport_resumed followed by link loss still records catalogProblem so Try again appears", async () => {
+  let status: "ready" | "reconnecting" = "ready"
+  let catalogAttempts = 0
+  let pendingCatalogReject: ((error: Error) => void) | null = null
+  let pendingCatalogResolve: ((reply: unknown) => void) | null = null
+  const link = {
+    status: () => (status === "ready" ? { state: "ready", protocol: 1041 } : { state: "reconnecting", reason: "lost" }),
+    send: (request: Record<string, unknown>) => {
+      if ("GetUserConfig" in request) return Promise.resolve({ UserConfig: { config: {} } })
+      if ("GetClientCatalogSnapshot" in request) {
+        catalogAttempts += 1
+        return new Promise((resolve, reject) => {
+          pendingCatalogResolve = resolve
+          pendingCatalogReject = reject
+        })
+      }
+      return Promise.resolve({})
+    },
+  } as unknown as KernelLink
+  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
+  const reader = startLaunchReader({
+    link,
+    now: () => 100,
+    schedule: () => () => {},
+    random: () => 0,
+    freshMs: 30_000,
+    current: () => current,
+    update: patch => { current = { ...current, ...patch } },
+    live: () => true,
+  })
+
+  reader.warm()
+  await settle()
+  assert.equal(catalogAttempts, 1)
+  // Event lane connects shortly after control lane and emits transport_resumed while the first catalog read is still in flight.
+  reader.hear({ event: "transport_resumed" } as never)
+  // Link then drops before the first catalog read settles.
+  status = "reconnecting"
+  pendingCatalogReject!(new Error("The machine did not answer in time."))
+  await settle()
+  assert.equal(catalogAttempts, 1, "cannot start a replacement read while disconnected")
+  assert.equal(current.catalogProblem, "The machine did not answer in time.", "records catalogProblem so Could not load / Try again appears while disconnected")
+
+  // Link returns later -> clears catalogProblem and immediately starts the fresh catalog read.
+  status = "ready"
+  reader.linkReturned()
+  await settle()
+  assert.equal(current.catalogProblem ?? null, null, "linkReturned clears catalogProblem immediately")
+  assert.equal(catalogAttempts, 2, "linkReturned starts a fresh catalog read")
+  pendingCatalogResolve!(catalogSnapshotReply("r1"))
+  await settle()
+  assert.ok(current.catalog !== null, "catalog settles cleanly after reconnect")
+  assert.equal(current.catalogProblem ?? null, null)
+})

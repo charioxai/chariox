@@ -37,6 +37,8 @@ export interface KernelLaunch {
   readonly roomNames?: Readonly<Record<string, string>>
   /** Runtime-only flag: true while a live catalog or defaults refresh is in flight for this kernel. */
   readonly refreshing?: boolean
+  /** Runtime-only error from the last failed catalog read; cleared on success, retry, or link recovery. */
+  readonly catalogProblem?: string | null
 }
 
 export interface LaunchState {

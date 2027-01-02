@@ -9,6 +9,7 @@ import { Icon } from "./icon.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
+import { useStillLoading } from "./loading-patience.js"
 import "./press-styles.js"
 
 function matchesQuery(choice: ProviderModelChoice, tokens: readonly string[]): boolean {
@@ -28,6 +29,7 @@ export const ModelChooser = memo(function ModelChooser({
   onClose,
   onChoose,
   onChooseExecutionMode,
+  onRetry,
   onPointerEnter,
   onPointerLeave,
 }: {
@@ -43,11 +45,19 @@ export const ModelChooser = memo(function ModelChooser({
   readonly onClose: () => void
   readonly onChoose: (choice: { readonly provider: BackendProviderId; readonly model: string; readonly catalogId: string }) => void
   readonly onChooseExecutionMode?: (provider: BackendProviderId) => void
+  readonly onRetry?: () => void
   readonly onPointerEnter?: () => void
   readonly onPointerLeave?: (to: EventTarget | null) => void
 }) {
   const [query, setQuery] = useState("")
+  const [retrySeq, setRetrySeq] = useState(0)
   const providerRegistry = useProviderRegistry()
+  const catalogFailed = Boolean(launch.catalog === null && launch.catalogProblem)
+  const catalogLoading = useStillLoading(launch.catalog === null && !catalogFailed, `${selectedProvider}:${workerKernelId ?? ""}:${retrySeq}`)
+  const handleRetry = () => {
+    setRetrySeq(n => n + 1)
+    onRetry?.()
+  }
   const panel = useRef<HTMLDivElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
   const choices = useMemo(
@@ -98,6 +108,14 @@ export const ModelChooser = memo(function ModelChooser({
     anchor.focus()
   }
   const showGroups = groups.length > 0
+  const catalogStatus = launch.catalog === null
+    ? (catalogFailed || !catalogLoading
+      ? <span className="model-chooser-empty model-chooser-failed" role="status" data-launch-catalog-failed={catalogFailed ? "true" : undefined} data-launch-catalog-stalled={!catalogFailed ? "true" : undefined}>
+          <span>{catalogFailed ? "Could not load models." : "Models not ready yet."}</span>
+          {onRetry ? <button type="button" className="model-chooser-retry" data-new-room-retry onClick={handleRetry}>Try again</button> : null}
+        </span>
+      : <span className="model-chooser-empty" data-pending="true" aria-busy="true">Loading models…</span>)
+    : null
 
   return createPortal(
     <div
@@ -148,36 +166,41 @@ export const ModelChooser = memo(function ModelChooser({
       {/* Region capture needs the shell's default scroll padding after the menu closes. */}
       <div className="agent-option-choices model-chooser-list" data-has-sections={showGroups && groups.length > 0 ? "true" : undefined} style={showGroups ? { scrollPaddingTop: "calc(var(--density-row-compact) + var(--density-pad-block))" } : undefined}>
         {groups.length === 0
-          ? <span className="model-chooser-empty">{choices.length === 0 ? "No models available" : "No matching models"}</span>
-          : groups.map(group => (
-            <div key={group.key} className="model-chooser-section" role="group" aria-label={group.label}>
-              {showGroups ? <div className="choice-section-label">{group.label}</div> : null}
-              {group.items.map(choice => {
-                const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
-                return (
-                  <button
-                    key={choice.key}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={isSelected}
-                    data-provider={choice.provider}
-                    data-service={choice.serviceId}
-                    data-value={choice.model}
-                    data-catalog-id={choice.catalogId}
-                    data-tooltip={choice.serviceLabel ? `${choice.groupLabel} · ${choice.label}` : choice.label}
-                    data-tooltip-overflow="span"
-                    className={`agent-option-choice${isSelected ? " selected" : ""}`}
-                    disabled={busy}
-                    onClick={() => select(choice)}
-                  >
-                    <ProviderIcon provider={choice.provider} />
-                    <span>{choice.label}</span>
-                    {choice.serviceLabel ? <small className="model-chooser-service">{choice.serviceLabel}</small> : null}
-                  </button>
-                )
-              })}
-            </div>
-          ))}
+          ? choices.length === 0 && catalogStatus
+            ? catalogStatus
+            : <span className="model-chooser-empty">{choices.length === 0 ? "No models available" : "No matching models"}</span>
+          : <>
+            {groups.map(group => (
+              <div key={group.key} className="model-chooser-section" role="group" aria-label={group.label}>
+                {showGroups ? <div className="choice-section-label">{group.label}</div> : null}
+                {group.items.map(choice => {
+                  const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
+                  return (
+                    <button
+                      key={choice.key}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isSelected}
+                      data-provider={choice.provider}
+                      data-service={choice.serviceId}
+                      data-value={choice.model}
+                      data-catalog-id={choice.catalogId}
+                      data-tooltip={choice.serviceLabel ? `${choice.groupLabel} · ${choice.label}` : choice.label}
+                      data-tooltip-overflow="span"
+                      className={`agent-option-choice${isSelected ? " selected" : ""}`}
+                      disabled={busy}
+                      onClick={() => select(choice)}
+                    >
+                      <ProviderIcon provider={choice.provider} />
+                      <span>{choice.label}</span>
+                      {choice.serviceLabel ? <small className="model-chooser-service">{choice.serviceLabel}</small> : null}
+                    </button>
+                  )
+                })}
+              </div>
+            ))}
+            {catalogStatus}
+          </>}
       </div>
       {executionModes.length > 1 && onChooseExecutionMode ? (
         <div className="model-chooser-mode-bar" data-model-execution-mode role="group" aria-label="Execution mode">

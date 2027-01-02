@@ -251,7 +251,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       if (!next) throw new Error("The machine's provider catalog cannot be read.")
       // The catalog keeps its identity while the kernel reports the same revisions, so nothing that shows it redraws.
       catalogRead = previous !== null && next.revisions !== null && sameCatalogRevisions(previous.revisions, next.revisions) && (Boolean(previous.providers?.length) || !next.providers?.length) ? previous : next
-      if (deps.live()) deps.update({ catalog: catalogRead })
+      if (deps.live()) deps.update({ catalog: catalogRead, catalogProblem: null })
       pruneMissingLocalScopes(catalogRead)
     },
     async worktrees() {
@@ -285,7 +285,11 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     if (flights.has(part) || held(part)) return
     flights.add(part)
     syncRefreshing()
-    void readers[part]().then(() => { confirmed.set(part, deps.now()); forgive(part) }, error => { if (!withheldByDeviceLock(error)) failedRead(part) }).finally(() => {
+    void readers[part]().then(() => { confirmed.set(part, deps.now()); forgive(part) }, error => {
+      if (withheldByDeviceLock(error) || (again.has(part) && deps.live() && ready())) return
+      failedRead(part)
+      if (part === "catalog" && deps.live()) deps.update({ catalogProblem: error instanceof Error ? error.message : String(error) })
+    }).finally(() => {
       flights.delete(part)
       if (again.delete(part) && deps.live() && ready()) { forgive(part); start(part) }
       else syncRefreshing()
@@ -298,11 +302,16 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     else if (ready()) start(part)
   }
   const due = (part: Part) => !confirmed.has(part) || deps.now() - confirmed.get(part)! >= deps.freshMs
+  const clearCatalogProblem = () => {
+    if (deps.live() && deps.current().catalogProblem) deps.update({ catalogProblem: null })
+  }
   const warm = (scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean }) => {
     if (options?.force) {
       forgive("defaults")
       forgive("catalog")
       forgive("worktrees")
+      clearCatalogProblem()
+      if (flights.has("catalog")) again.add("catalog")
     }
     if (workspaceId) workspaces.add(workspaceId)
     if (scope) readScope(scope)
@@ -333,11 +342,20 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   }
   return {
     warm,
-    linkReturned() { lastCatalogRevision = null; forgive(); warm() },
+    linkReturned() {
+      lastCatalogRevision = null
+      forgive()
+      clearCatalogProblem()
+      for (const part of flights) again.add(part)
+      for (const key of scopeFlights) scopeAgain.add(key)
+      for (const workspace of workspaceFlights) workspaceAgain.add(workspace)
+      warm()
+    },
     hear(event) {
       // Unlocking the device screen only retries reads that failed, were withheld, or are still in flight (about to fail with device_locked); already-confirmed catalog and defaults stay quiet.
       if (announcesUnlock(event)) {
         forgive()
+        clearCatalogProblem()
         for (const part of flights) again.add(part)
         for (const key of scopeFlights) scopeAgain.add(key)
         for (const workspace of workspaceFlights) workspaceAgain.add(workspace)
@@ -357,6 +375,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
       if (event.event === "client_catalog_changed" || announcesMissedEvents(event)) {
         if (event.event !== "client_catalog_changed") lastCatalogRevision = null
         forgive()
+        clearCatalogProblem()
         unavailableScopes.clear()
         invalidateWorkspaces()
         scopeConfirmed.clear()
