@@ -3,7 +3,7 @@
 import type { KernelLink } from "../platform/kernel-link.js"
 import { getSessionHistoryBlobContentRequest, getSessionHistoryBlobContentsRequest, type SessionHistoryBlobContent, type SessionHistoryOutlineBlob } from "@chariox/kernel-transport/session-history-requests"
 import { parseSessionHistoryBlobContentResponse } from "./history.js"
-import { sharedOutlineFitLoader } from "./load-outline-fit.js"
+import { sharedOutlineFitLoader, type OutlineFitLoader } from "./load-outline-fit.js"
 
 type Read = { readonly blobId: string; readonly estimatedBytes: number; readonly resolve: (blob: SessionHistoryBlobContent) => void; readonly reject: (error: unknown) => void }
 
@@ -12,7 +12,11 @@ const maxBatchEntries = 64
 const maxBatchBytes = 768 * 1024
 
 /** A pane asks for its visible outputs together, in batches the relay can carry. */
-export function historyBlobReader(link: Pick<KernelLink, "send">, sessionId: string) {
+export function historyBlobReader(
+  link: Pick<KernelLink, "send">,
+  sessionId: string,
+  outlineFitLoader: OutlineFitLoader = sharedOutlineFitLoader,
+) {
   const queued = new Map<string, Read[]>()
   const flush = async () => {
     const agents = [...queued]
@@ -44,8 +48,8 @@ export function historyBlobReader(link: Pick<KernelLink, "send">, sessionId: str
           currentBatch.forEach((read, i) => read.resolve(blobs[i]!))
         } catch (error) {
           if (currentBatch.length > 1) {
-            const { isReplyTooLargeError } = await sharedOutlineFitLoader.load()
-            if (isReplyTooLargeError(error)) {
+            const fit = await outlineFitLoader.load().catch(() => null)
+            if (fit?.isReplyTooLargeError(error)) {
               const mid = Math.ceil(currentBatch.length / 2)
               await Promise.all([sendBatch(currentBatch.slice(0, mid)), sendBatch(currentBatch.slice(mid))])
               return

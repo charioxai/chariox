@@ -708,7 +708,7 @@ export function startRoomSession(deps: {
     await finishLatestMessages()
     if (!current(epoch)) return
     failures = 0; resetRetry(); readSucceeded(everything); set({ phase: "ready", error: null })
-    // Protocol 1146: the kernel names any agents not included in attach history via remaining_agent_ids.
+    // Protocol 1145: the kernel names any agents not included in attach history via remaining_agent_ids.
     // Fetch only those IDs part-by-part so already-loaded panes stay shown and none are silently empty.
     const remaining = (attachedHistory.remaining_agent_ids ?? []).filter(agentId => memberAgentIds.has(agentId))
     if (remaining.length > 0) void refresh(outputOf(remaining, true))
@@ -1165,7 +1165,7 @@ export function startRoomSession(deps: {
   const openLink = () => {
     if (closed) return
     link = deps.openKernelLink(deps.kernelId)
-    readBlob = historyBlobReader(link, deps.roomId)
+    readBlob = historyBlobReader(link, deps.roomId, outlineFitLoader)
     const initial = link.status()
     let wasReady = initial.state === "ready"
     if (wasReady) { connectedBefore = true; set({ connectionLost: false, manualRetry: false }) }

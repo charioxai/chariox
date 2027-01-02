@@ -338,6 +338,30 @@ test("row3127: historyBlobReader splits a multi-blob batch on reply_too_large an
   assert.ok(sent.some(ids => ids.length === 1), "splits down on reply_too_large")
 })
 
+test("row3127: historyBlobReader rejects every queued blob when outline-fit chunk load fails in catch", async () => {
+  const sendError = new Error("transport disconnected")
+  const link = {
+    send: async <T,>(): Promise<T> => {
+      throw sendError
+    },
+  }
+  const failingLoader = createOutlineFitLoader({
+    importChunk: async () => {
+      throw new TypeError("Failed to fetch dynamically imported module")
+    },
+  })
+  const readBlob = historyBlobReader(link, "r1", failingLoader)
+  const settled = await Promise.allSettled([
+    readBlob("a1", makeBlob(1, 1)),
+    readBlob("a1", makeBlob(2, 2)),
+  ])
+  assert.equal(settled.length, 2)
+  for (const outcome of settled) {
+    assert.equal(outcome.status, "rejected")
+    assert.equal(outcome.reason, sendError)
+  }
+})
+
 test("row3127: live split turn advancing past a gap rebases cursor instead of silently dropping middle steps", async t => {
   const link = new FakeLink(kernelId("k1"))
   link.statusValue = { state: "ready", protocol: 1124 }
