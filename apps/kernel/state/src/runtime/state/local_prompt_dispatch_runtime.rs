@@ -697,12 +697,15 @@ impl KernelRuntimeState {
         prompt: &crate::session::PromptQueueItem,
     ) -> Result<crate::app::KernelPromptDispatch, DaemonError> {
         let (session_id, agent_id) = (dispatch.session_id.as_str(), dispatch.agent_id.as_str());
+        let hook_node = self.pre_resolve_hook_node_for_agent(agent_id).await;
         let provider_run_id = if prompt.workflow_run_id().is_some() {
             self.launch_provider_without_app(
                 |app| {
-                    crate::app::workflow_runtime::start_workflow_provider_run_for_prompt_from_runtime(
-                        app, session_id, agent_id, prompt,
-                    )
+                    crate::provider::with_pre_resolved_claude_hook_node(hook_node.clone(), || {
+                        crate::app::workflow_runtime::start_workflow_provider_run_for_prompt_from_runtime(
+                            app, session_id, agent_id, prompt,
+                        )
+                    })
                 },
                 |app, provider_run_id, fresh_context| {
                     crate::app::workflow_runtime::bind_workflow_prompt_provider_run(
@@ -719,7 +722,10 @@ impl KernelRuntimeState {
         } else {
             self.launch_provider_without_app(
                 |app| {
-                    let run = app.start_prompt_provider_run_for_agent(session_id, agent_id)?;
+                    let run = crate::provider::with_pre_resolved_claude_hook_node(
+                        hook_node.clone(),
+                        || app.start_prompt_provider_run_for_agent(session_id, agent_id),
+                    )?;
                     Ok((run, ()))
                 },
                 |_, provider_run_id, ()| Ok(provider_run_id),

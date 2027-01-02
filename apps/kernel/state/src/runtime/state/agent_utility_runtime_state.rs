@@ -53,9 +53,12 @@ impl KernelRuntimeState {
         } else {
             let session_id = session_id.to_string();
             let agent_id = agent_id.to_string();
+            let hook_node = self.pre_resolve_hook_node_for_agent(&agent_id).await;
             let started = self
                 .with_app_side_effect(move |app| {
-                    app.start_prompt_provider_run_for_agent(&session_id, &agent_id)
+                    crate::provider::with_pre_resolved_claude_hook_node(hook_node, || {
+                        app.start_prompt_provider_run_for_agent(&session_id, &agent_id)
+                    })
                 })
                 .await?;
             let provider_run_id = self.await_prompt_provider_start(started).await?;

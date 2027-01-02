@@ -40,12 +40,14 @@ impl KernelRuntimeState {
                     return Ok(run);
                 }
             }
-            let launch_request = self
+            let mut launch_request = self
                 .prepare_leased_provider_launch_request_with_vault(
                     launch_request,
                     "launch remote lease provider run",
                 )
                 .await?;
+            self.pre_resolve_provider_launch_hook_node(&mut launch_request)
+                .await;
             crate::logging::info_with_fields(
                 "daemon.app",
                 "launching remote lease provider run",
@@ -416,6 +418,41 @@ impl KernelRuntimeState {
         .await
     }
 
+    /// Resolves the Node.js executable needed by Claude hooks or visitor views once on a
+    /// blocking thread off the Tokio async worker pool and off every kernel lock.
+    pub(crate) async fn pre_resolve_provider_launch_hook_node(
+        &self,
+        launch_request: &mut crate::provider::LaunchProviderRequest,
+    ) {
+        pre_resolve_provider_launch_hook_node_request(launch_request).await;
+    }
+
+    /// Resolves Claude's hook Node.js executable off the Tokio worker pool and off every kernel
+    /// lock when `agent_id` runs on Claude, so synchronous `DaemonApp` / workflow launch paths
+    /// reuse it via `with_pre_resolved_claude_hook_node`.
+    pub(crate) async fn pre_resolve_hook_node_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Option<Option<std::path::PathBuf>> {
+        let needs_hook_node =
+            self.owned
+                .agent_store
+                .get_agent(agent_id)
+                .ok()
+                .is_some_and(|agent| {
+                    let provider = crate::provider::provider_id_for_launch(agent.provider());
+                    crate::provider::canonical_provider_family(provider) == Some("claude")
+                });
+        if !needs_hook_node {
+            return None;
+        }
+        let resolved = tokio::task::spawn_blocking(crate::provider::resolve_claude_hook_node)
+            .await
+            .ok()
+            .flatten();
+        Some(resolved)
+    }
+
     pub async fn start_provider_launch(
         &self,
         request: crate::local::LaunchProviderRunRequest,
@@ -485,6 +522,8 @@ impl KernelRuntimeState {
                 .await?;
             self.validate_provider_launch_model(&mut launch_request, explicit_model_requested)
                 .await?;
+            self.pre_resolve_provider_launch_hook_node(&mut launch_request)
+                .await;
             self.authorize_provider_launch_grant(external_grant_id, &request)?;
             if let Some(run) = owned.reusable_provider_run_for_launch(&launch_request)? {
                 return Ok(ProviderLaunchStartOutcome::Reused(run));
@@ -968,13 +1007,35 @@ impl KernelRuntimeState {
     }
 }
 
+pub(crate) async fn pre_resolve_provider_launch_hook_node_request(
+    launch_request: &mut crate::provider::LaunchProviderRequest,
+) {
+    if launch_request.resolved_hook_node.is_some() {
+        return;
+    }
+    let needs_hook_node = crate::provider::canonical_provider_family(&launch_request.provider)
+        == Some("claude")
+        || crate::provider::visitor_place::shared_folder(&launch_request.provider_config_overrides)
+            .is_some();
+    if !needs_hook_node {
+        return;
+    }
+    let resolved = tokio::task::spawn_blocking(crate::provider::resolve_claude_hook_node)
+        .await
+        .ok()
+        .flatten();
+    launch_request.resolved_hook_node = Some(resolved);
+}
+
 fn provider_launch_completion_is_stale(state: crate::provider::ProviderRunState) -> bool {
     state != crate::provider::ProviderRunState::Starting
 }
 
 #[cfg(test)]
 mod tests {
-    use super::provider_launch_completion_is_stale;
+    use super::{
+        pre_resolve_provider_launch_hook_node_request, provider_launch_completion_is_stale,
+    };
     use crate::provider::ProviderRunState;
 
     #[test]
@@ -989,5 +1050,113 @@ mod tests {
             ProviderRunState::Parked
         ));
         assert!(provider_launch_completion_is_stale(ProviderRunState::Ended));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3110_hanging_node_candidate_does_not_delay_other_requests() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        crate::test_support::isolated_env_test!();
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3110-hook-nonblocking");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hang_dir = dir.path().join("hang-bin");
+        let node24_dir = dir.path().join("node24-bin");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&hang_dir).unwrap();
+        std::fs::create_dir_all(&node24_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::set_permissions(&hang_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&node24_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let compile = |folder: &std::path::Path, src_code: &str| {
+            let src = folder.join("node.c");
+            let bin = folder.join("node");
+            std::fs::write(&src, src_code).unwrap();
+            let compiler = std::env::var_os("CC").unwrap_or_else(|| std::ffi::OsString::from("cc"));
+            let status = std::process::Command::new(compiler)
+                .args(["-O0", "-o"])
+                .arg(&bin)
+                .arg(&src)
+                .status()
+                .expect("cc must be available");
+            let _ = std::fs::remove_file(&src);
+            assert!(status.success());
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+
+        compile(
+            &hang_dir,
+            "#include <unistd.h>\nint main(void){sleep(30);return 0;}\n",
+        );
+        let node24 = compile(
+            &node24_dir,
+            "#include <stdio.h>\nint main(void){puts(\"v24.20.2\");return 0;}\n",
+        );
+        let canonical24 = std::fs::canonicalize(&node24).unwrap();
+
+        std::env::remove_var("CHARIOX_NODE_BIN");
+        std::env::set_var("HOME", &home_dir);
+        std::env::set_var(
+            "PATH",
+            std::env::join_paths([&hang_dir, &node24_dir]).unwrap(),
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut request = crate::provider::LaunchProviderRequest::new(
+                "session-r3110",
+                "claude",
+                "claude",
+                "default",
+                "claude-sonnet-4-6",
+            );
+            let probe_task = tokio::spawn(async move {
+                pre_resolve_provider_launch_hook_node_request(&mut request).await;
+                request
+            });
+
+            // Give the single worker thread a moment to enter spawn_blocking, then verify
+            // another request on the same single-worker Tokio pool is NOT delayed by the 5s probe.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let other_started = Instant::now();
+            let other = tokio::spawn(async {
+                tokio::task::yield_now().await;
+                42u32
+            });
+            assert_eq!(other.await.unwrap(), 42);
+            let other_elapsed = other_started.elapsed();
+            assert!(
+                other_elapsed < Duration::from_millis(500),
+                "other async request was delayed by Node probe: {other_elapsed:?}"
+            );
+
+            let request = probe_task.await.unwrap();
+            assert_eq!(
+                request
+                    .resolved_hook_node
+                    .as_ref()
+                    .and_then(|res| res.as_ref()),
+                Some(&canonical24),
+                "pre-resolution must skip stalling candidate and resolve Node 24"
+            );
+
+            // Reusing the pre-resolved request must not re-run the 5s stalling candidate.
+            let reuse_started = Instant::now();
+            let mut reused = request;
+            pre_resolve_provider_launch_hook_node_request(&mut reused).await;
+            assert!(
+                reuse_started.elapsed() < Duration::from_millis(250),
+                "pre-resolved request must reuse cached hook node without re-probing"
+            );
+        });
     }
 }

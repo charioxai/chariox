@@ -6,7 +6,7 @@
 // the person has or installs later in one of the service's folders goes first.
 import { createHash } from "node:crypto"
 import { constants, createReadStream } from "node:fs"
-import { access, chmod, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, stat } from "node:fs/promises"
+import { access, chmod, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, stat } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import { download } from "./download.mjs"
 import { command, existingTree, regular, tree } from "./machine/remote.mjs"
@@ -28,8 +28,51 @@ export function privateUserGroup(uid, gid, passwd, group) {
   return groups.length > 0 && groups.every(row => row[0] === name && (row[3] ?? "").split(",").map(member => member.trim()).filter(Boolean).every(member => member === name))
 }
 
+/**
+ * Returns whether the first 4 bytes of a regular file match the host OS's native executable
+ * binary header (Linux ELF, macOS Mach-O / Fat Mach-O), matching the kernel's check in
+ * `packages/app-runtime/src/worker_process/node.rs`. Wrapper scripts (`#!/bin/sh`, asdf/nodenv
+ * shims) are rejected so Setup installs its own real Node.js binary instead of skipping it.
+ */
+export function isNativeExecutableMagic(bytes, platform = process.platform) {
+  if (!bytes || bytes.length < 4) return false
+  if (platform === "linux") {
+    return bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46
+  }
+  if (platform === "darwin") {
+    const word = ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0
+    return (
+      word === 0xfeedface ||
+      word === 0xcefaedfe ||
+      word === 0xfeedfacf ||
+      word === 0xcffaedfe ||
+      word === 0xcafebabe ||
+      word === 0xbebafeca ||
+      word === 0xcafebabf ||
+      word === 0xbfbafeca
+    )
+  }
+  return !(bytes[0] === 0x23 && bytes[1] === 0x21)
+}
+
+async function isNativeExecutable(path, platform = process.platform) {
+  let handle
+  try {
+    handle = await open(path, "r")
+    const m = await handle.stat()
+    if (!m.isFile()) return false
+    const buf = Buffer.alloc(4)
+    const { bytesRead } = await handle.read(buf, 0, 4, 0)
+    return bytesRead === 4 && isNativeExecutableMagic(buf, platform)
+  } catch {
+    return false
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
 // The same rules as the kernel's own lookup (packages/app-runtime/src/worker_process/node.rs): a Node.js that another
-// user could replace is never run, so Setup must not count one either.
+// user could replace, or a wrapper script instead of a real native binary, is never run, so Setup must not count one either.
 async function ownership() {
   const uid = process.getuid(), gid = process.getgid()
   const [passwd, group] = await Promise.all(["/etc/passwd", "/etc/group"].map(path => readFile(path, "utf8").catch(() => "")))
@@ -47,7 +90,7 @@ async function ownership() {
       const canonical = await realpath(path)
       if (!await chain(dirname(path)) || !await chain(dirname(canonical))) return null
       const m = await stat(canonical)
-      return m.isFile() && (m.mode & 0o111) && safe(m) ? canonical : null
+      return m.isFile() && (m.mode & 0o111) && safe(m) && await isNativeExecutable(canonical) ? canonical : null
     } catch { return null }
   }
 }

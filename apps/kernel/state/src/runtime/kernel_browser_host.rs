@@ -470,6 +470,26 @@ impl KernelBrowserHost {
         &self,
         user: &str,
     ) -> Result<Arc<Mutex<BrowserControllerProcessStdioBackend>>, String> {
+        {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            state.check_open()?;
+            if let Some(existing) = state.browsers.get(user) {
+                return Ok(existing.clone());
+            }
+            if state.browsers.len() >= 16 {
+                return Err("MD-2: browser user limit reached".into());
+            }
+        }
+        // Materialize assets and resolve Node without holding self.inner across subprocess probing.
+        let script = match std::env::var_os("CHARIOX_KERNEL_BROWSER_SCRIPT") {
+            Some(script) => PathBuf::from(script),
+            None => super::kernel_browser_assets::materialize(&self.root)?,
+        };
+        let node = super::browser_controller_process::resolve_browser_controller_node()?;
+
         let mut state = self
             .inner
             .lock()
@@ -479,11 +499,6 @@ impl KernelBrowserHost {
             if state.browsers.len() >= 16 {
                 return Err("MD-2: browser user limit reached".into());
             }
-            let script = match std::env::var_os("CHARIOX_KERNEL_BROWSER_SCRIPT") {
-                Some(script) => PathBuf::from(script),
-                None => super::kernel_browser_assets::materialize(&self.root)?,
-            };
-            let node = super::browser_controller_process::resolve_browser_controller_node()?;
             let backend = BrowserControllerProcessStdioBackend::new(
                 node,
                 vec![

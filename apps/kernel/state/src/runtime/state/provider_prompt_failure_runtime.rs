@@ -783,9 +783,13 @@ impl KernelRuntimeState {
             };
             let started_next = match async {
                 let (session, agent) = (session_for_retry.clone(), agent_for_retry.clone());
+                let hook_node = self.pre_resolve_hook_node_for_agent(&agent).await;
                 let started = self
                     .retry_process_retirement(move |app| {
-                        app.start_prompt_provider_run_for_agent(&session, &agent)
+                        crate::provider::with_pre_resolved_claude_hook_node(
+                            hook_node.clone(),
+                            || app.start_prompt_provider_run_for_agent(&session, &agent),
+                        )
                     })
                     .await?;
                 let _starting_guard = started.starting_target().map(|(session_id, agent_id)| {
@@ -1624,9 +1628,17 @@ impl KernelRuntimeState {
         let session_for_launch = session_id.to_owned();
         let agent_for_launch = agent_id.to_owned();
         let launched = async {
+            let hook_node = self
+                .pre_resolve_hook_node_for_agent(&agent_for_launch)
+                .await;
             let started = self
                 .retry_process_retirement(move |app| {
-                    app.start_prompt_provider_run_for_agent(&session_for_launch, &agent_for_launch)
+                    crate::provider::with_pre_resolved_claude_hook_node(hook_node.clone(), || {
+                        app.start_prompt_provider_run_for_agent(
+                            &session_for_launch,
+                            &agent_for_launch,
+                        )
+                    })
                 })
                 .await?;
             let moved = if self.owned.config_projection.snapshot().room_agent_tools {

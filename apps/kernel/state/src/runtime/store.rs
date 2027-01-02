@@ -2055,10 +2055,10 @@ pub(super) fn app_install_failure_reason(code: &str) -> &'static str {
     }
     match code {
         "app_install_node_runtime_unavailable" => {
-            "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again."
+            "This machine has no Node.js 22 or newer that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again."
         }
         "app_install_node_configured_unusable" => {
-            "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox."
+            "Chariox is set via CHARIOX_NODE_BIN to use a Node.js that is missing, older than 22, untrusted, or a wrapper script. Point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox."
         }
         "app_wasm_runtime" => {
             "The App runtime on this machine isn't installed correctly. Reinstall Chariox."

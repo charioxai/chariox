@@ -34,8 +34,8 @@ const BUILTIN_BUSY_MAX_ATTEMPTS: usize = 20;
 const BUILTIN_BUSY_BACKOFF: Duration = Duration::from_millis(50);
 /// Node.js unpacked by hand often belongs to another user, and the App runtime refuses it; a
 /// package manager installs it for the whole machine.
-const NODE_MISSING: &str = "this machine has no Node.js that Chariox can use. Install Node.js 22 \
-    or newer with this machine's package manager, then restart Chariox.";
+const NODE_MISSING: &str = "this machine has no Node.js 22 or newer that Chariox can use. \
+    Install Node.js 22 or newer with this machine's package manager, then restart Chariox.";
 /// Longer than the lifecycle service gives a first start; only a store that lost its outcome
 /// never answers.
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -378,9 +378,9 @@ fn missing_builtin_apps_notice(
         sentence(
             Some(NodeUnavailable::Configured),
             &format!(
-                "Chariox is set to use the Node.js at {configured_node}, which is gone or not \
-                 accepted. Install Node.js 22 or newer with this machine's package manager, then \
-                 reinstall Chariox."
+                "Chariox is set via CHARIOX_NODE_BIN to use {configured_node}, which is missing, \
+                 older than 22, untrusted, or a wrapper script. Point CHARIOX_NODE_BIN to a real \
+                 Node.js 22 or newer binary or unset it, then restart Chariox."
             ),
         ),
         sentence(
@@ -1248,16 +1248,18 @@ mod tests {
                 ("Mail".into(), Some(NodeUnavailable::NotFound))
             ])
             .unwrap(),
-            "Mail could not be added: this machine has no Node.js that Chariox can use. Install \
-             Node.js 22 or newer with this machine's package manager, then restart Chariox. Camera \
-             could not be added: something went wrong on this machine. Restart Chariox to try again."
+            "Mail could not be added: this machine has no Node.js 22 or newer that Chariox can \
+             use. Install Node.js 22 or newer with this machine's package manager, then restart \
+             Chariox. Camera could not be added: something went wrong on this machine. Restart \
+             Chariox to try again."
         );
         // Another Node.js would not help: only the configured one is tried.
         assert_eq!(
             notice(&[("Mail".into(), Some(NodeUnavailable::Configured))]).unwrap(),
-            "Mail could not be added: Chariox is set to use the Node.js at /opt/node/bin/node, \
-             which is gone or not accepted. Install Node.js 22 or newer with this machine's \
-             package manager, then reinstall Chariox."
+            "Mail could not be added: Chariox is set via CHARIOX_NODE_BIN to use \
+             /opt/node/bin/node, which is missing, older than 22, untrusted, or a wrapper script. \
+             Point CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then \
+             restart Chariox."
         );
     }
 

@@ -107,6 +107,16 @@ pub(crate) fn view_start_error(raw_code: &str) -> (&'static str, &'static str) {
 const ACTIVE_CONTRACT_FAILURE: &str = "app_install_package_incompatible_contract";
 
 fn classify_app_start_failure(failure: Option<&str>, deferred: bool) -> AppStartOutcome {
+    let configured_node =
+        std::env::var_os("CHARIOX_NODE_BIN").map(|value| value.to_string_lossy().into_owned());
+    classify_app_start_failure_with_configured_node(failure, deferred, configured_node.as_deref())
+}
+
+fn classify_app_start_failure_with_configured_node(
+    failure: Option<&str>,
+    deferred: bool,
+    configured_node: Option<&str>,
+) -> AppStartOutcome {
     use std::borrow::Cow;
     let detail = failure.map(str::trim).filter(|value| !value.is_empty());
     match detail {
@@ -124,13 +134,24 @@ fn classify_app_start_failure(failure: Option<&str>, deferred: bool) -> AppStart
             agent_message: Cow::Borrowed("This App was built for an older App format. Update it from the Store, then try again."),
             action: AppStartAction::UpdateApp,
         },
-        Some("app_install_node_configured_unusable") => AppStartOutcome {
-            page_sentence: "The Node.js configured on this machine cannot run this App.",
-            agent_message: Cow::Borrowed(
-                "Chariox is set to use a Node.js that is gone from this machine or not accepted. Install Node.js 22 or newer with this machine's package manager, then reinstall Chariox.",
-            ),
-            action: AppStartAction::Retry,
-        },
+        Some("app_install_node_configured_unusable") => {
+            let agent_message = match configured_node
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(path) => Cow::Owned(format!(
+                    "Chariox is set via CHARIOX_NODE_BIN to use {path}, which is missing, older than 22, untrusted, or a wrapper script. Update CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox."
+                )),
+                None => Cow::Borrowed(
+                    "Chariox is set via CHARIOX_NODE_BIN to use a Node.js that is missing, older than 22, untrusted, or a wrapper script. Update CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox.",
+                ),
+            };
+            AppStartOutcome {
+                page_sentence: "The Node.js configured on this machine cannot run this App.",
+                agent_message,
+                action: AppStartAction::Retry,
+            }
+        }
         Some(
             "app_install_package_incompatible_contract_app_newer"
             | "app_install_package_incompatible_protocol"
@@ -1371,5 +1392,33 @@ mod on_demand_tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn row2954_configured_node_start_failure_names_path_and_never_falsely_claims_setup_repair() {
+        let with_path = super::classify_app_start_failure_with_configured_node(
+            Some("app_install_node_configured_unusable"),
+            false,
+            Some("/usr/local/bin/node"),
+        );
+        assert_eq!(
+            with_path.agent_message,
+            "Chariox is set via CHARIOX_NODE_BIN to use /usr/local/bin/node, which is missing, older than 22, untrusted, or a wrapper script. Update CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox."
+        );
+        let blank_path = super::classify_app_start_failure_with_configured_node(
+            Some("app_install_node_configured_unusable"),
+            false,
+            Some("   "),
+        );
+        assert_eq!(
+            blank_path.agent_message,
+            "Chariox is set via CHARIOX_NODE_BIN to use a Node.js that is missing, older than 22, untrusted, or a wrapper script. Update CHARIOX_NODE_BIN to a real Node.js 22 or newer binary or unset it, then restart Chariox."
+        );
+        let missing =
+            classify_app_start_failure(Some("app_install_node_runtime_unavailable"), false);
+        assert!(
+            !missing.agent_message.contains("Setup brings its own")
+                && !missing.agent_message.contains("Setup's repair")
+        );
     }
 }

@@ -22,6 +22,10 @@ mod account_endpoints;
 mod antigravity;
 pub mod antigravity_runtime;
 mod claude;
+pub use claude::{
+    resolve_hook_node as resolve_claude_hook_node,
+    with_pre_resolved_hook_node as with_pre_resolved_claude_hook_node,
+};
 mod claude_compaction;
 pub mod claude_runtime;
 pub use claude_runtime::claude_rate_limit_snapshot;

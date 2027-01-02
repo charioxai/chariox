@@ -1,7 +1,10 @@
 //! OS containment for the Node.js LTS worker child, prepared in the supervisor
 //! before `fork()` and applied async-signal-safely in `pre_exec` before
 //! `execve(node)` so zero guest JS code ever executes uncontained.
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 #[cfg(target_os = "linux")]
 pub mod cgroup;
@@ -54,6 +57,31 @@ impl PreparedContainment {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = paths;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Node worker containment requires Linux or macOS",
+            ))
+        }
+    }
+
+    /// Prepare OS containment for the `identity` `--version` probe of `node_binary`,
+    /// granting execute/read access only to that candidate and its runtime libraries.
+    pub fn prepare_probe(node_binary: &Path) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self {
+                inner: linux::prepare_probe(node_binary)?,
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                inner: macos::prepare_probe(node_binary)?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = node_binary;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Node worker containment requires Linux or macOS",

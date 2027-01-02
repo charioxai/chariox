@@ -50,7 +50,8 @@ pub use native_tui::{
 };
 pub use project_trust::trusted_workspace_notice;
 use project_trust::{ClaudeStateUpdate, StateChange};
-pub use usage_capture::hook_node;
+pub(super) use usage_capture::{current_pre_resolved_hook_node, resolve_hook_node_nonblocking};
+pub use usage_capture::{hook_node, resolve_hook_node, with_pre_resolved_hook_node};
 pub use usage_probe::{
     probe_claude_skill_version, read_claude_rate_limits, verify_claude_account_credential,
     ClaudeCredentialCheckError,

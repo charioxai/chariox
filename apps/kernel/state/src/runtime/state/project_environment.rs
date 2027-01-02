@@ -658,9 +658,12 @@ impl KernelRuntimeState {
         {
             return Ok(None);
         }
+        let hook_node = self.pre_resolve_hook_node_for_agent(agent_id).await;
         let started = self
             .with_project_prompt_environment(session_id, agent_id, vault_use, |app| {
-                app.start_prompt_provider_run_for_agent(session_id, agent_id)
+                crate::provider::with_pre_resolved_claude_hook_node(hook_node.clone(), || {
+                    app.start_prompt_provider_run_for_agent(session_id, agent_id)
+                })
             })
             .await?;
         self.finish_prompt_provider_start(started).await.map(Some)
