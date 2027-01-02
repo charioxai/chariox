@@ -119,6 +119,7 @@ test('owned desktop failures retain fixed prerequisite and readiness causes priv
  assert.match(hostFailureMessage({message:'MP-08: desktop child exited before readiness'}),/desktop_child_exited_before_readiness/);
  assert.match(hostFailureMessage({message:'MP-08: AT-SPI bus configuration unavailable'}),/desktop_at_spi_configuration_unavailable/);
  assert.match(hostFailureMessage({message:'MP-08: desktop failed to become ready (openbox, exit 1)'}),/desktop_openbox_failed_to_start/);
+ assert.match(hostFailureMessage({message:'MP-08: desktop failed to become ready (phoc, exit 1)'}),/desktop_phoc_failed_to_start/);
  for(const message of ['MP-08: owned desktop prerequisite unavailable (private-canary)','MP-08: desktop failed to become ready (private-canary, exit 1)'])assert(!hostFailureMessage({message}).includes('private-canary'));
 });
 
