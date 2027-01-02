@@ -11,7 +11,7 @@ import type { AgentRef, KernelId, Navigator } from "@chariox/terminal-domain"
 import type { SubAgentRow } from "./sub-agent-list.js"
 import { SubAgentsCardBody, type SubAgentsCardHostDeps } from "./sub-agent-ui.js"
 
-test("sub-agent Move choice menu carries a visible Move … under another agent title above its choices", async t => {
+test("sub-agent Move choice menu has no visible title inside the menu and keeps its spoken aria-label", async t => {
   const host = document.createElement("div")
   host.className = "terminal-os shell"
   document.body.appendChild(host)
@@ -82,10 +82,8 @@ test("sub-agent Move choice menu carries a visible Move … under another agent 
   assert.ok(menu, "Move choice menu opens")
   assert.equal(menu.getAttribute("aria-label"), "Move docs-checker under another agent")
 
-  const title = menu.querySelector<HTMLElement>("[data-sub-agent-move-title]")
-  assert.ok(title, "Move choice menu renders a visible title")
-  assert.equal(title.textContent, "Move docs-checker under another agent")
-  assert.ok(title.classList.contains("choice-section-label"), "Move title uses standard choice-section-label styling")
+  assert.equal(menu.querySelector("[data-sub-agent-move-title]"), null, "Move choice menu renders no visible title")
+  assert.equal(menu.querySelector(".choice-section-label"), null, "Move choice menu renders no section label")
 
   const choices = [...menu.querySelectorAll<HTMLButtonElement>('[data-action="move-sub-agent-to"]')]
   assert.deepEqual(
