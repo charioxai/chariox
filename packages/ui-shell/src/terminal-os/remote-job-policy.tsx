@@ -34,7 +34,7 @@ export const RemoteJobPolicyOption = memo(function RemoteJobPolicyOption({ navig
   }
   return <>
     <ActionControl action="room.remote_jobs"><MenuRow role="menuitem" data-remote-job-policy={scope.agentId ? "agent" : "session"} aria-label={`Remote jobs: ${inherited ? `As ${parent} · ` : ""}${offloadPolicyLabel(value.effective_policy)}`} aria-haspopup="menu" aria-expanded={open !== null}
-      onPointerEnter={event => show(event.currentTarget, false)} onPointerLeave={event => leave(event.relatedTarget)} onClick={event => show(event.currentTarget, true)}>
+      onPointerEnter={event => { if (event.pointerType !== "touch") show(event.currentTarget, false) }} onPointerLeave={event => leave(event.relatedTarget)} onClick={event => show(event.currentTarget, true)}>
       <span>Remote jobs</span><strong>{inherited ? `As ${parent}` : offloadPolicyShortLabel(value.effective_policy)}</strong><Icon name="chevron" />
     </MenuRow></ActionControl>
     {open ? <OptionChooser anchor={open.anchor} takeFocus={open.focus} onPointerEnter={stay} onPointerLeave={leave} label="Remote jobs" choices={choices} selected={value.policy ?? "inherit"} onClose={() => setOpen(null)} onChoose={next => { setOpen(null); void setting.run(next === "inherit" ? null : next as OffloadPolicy) }} /> : null}

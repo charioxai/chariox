@@ -321,9 +321,17 @@ test("phone RoomAgentMenu portals nested choosers to .shell and ignores phone-sh
     row.click()
   })
   const configBtn = await appears(() => shell.doc.querySelector<HTMLButtonElement>('.room-agent-menu [data-action="agent-configuration"]'), "Configuration menuitem rendered")
+  // Touch pointerenter on Configuration must NOT pre-open ConfigurationMenu (which would let the tap's click fall through onto Provider)
+  await act(async () => {
+    const enter = new shell.doc.defaultView!.Event("pointerover", { bubbles: true })
+    Object.assign(enter, { pointerType: "touch" })
+    configBtn.dispatchEvent(enter)
+  })
+  assert.equal(shell.doc.querySelector(".room-agent-configuration"), null, "touch pointerenter must not pre-open ConfigurationMenu")
   await act(async () => { configBtn.click() })
   const configMenu = await appears(() => shell.doc.querySelector<HTMLElement>(".room-agent-configuration"), "ConfigurationMenu phone sheet opened")
   assert.equal(configMenu.hasAttribute("data-phone-sheet"), true, "ConfigurationMenu is a phone sheet")
+  assert.equal(shell.doc.querySelector(".agent-option-submenu"), null, "opening Configuration must not auto-open Provider chooser")
 
   // Open a nested setting chooser inside ConfigurationMenu and verify it portals to .shell, not inside the PhoneSheet parent
   const settingRow = configMenu.querySelector<HTMLButtonElement>(".agent-option-row")
@@ -332,9 +340,10 @@ test("phone RoomAgentMenu portals nested choosers to .shell and ignores phone-sh
   const submenu = await appears(() => shell.doc.querySelector<HTMLElement>(".agent-option-submenu"), "nested OptionChooser opens")
   assert.equal(submenu.parentElement, shell.doc.querySelector(".shell"), "nested phone chooser must portal to .shell so PhoneSheet contain/transform never clips it")
   assert.equal(configMenu.contains(submenu), false, "nested phone chooser must not be trapped inside .room-agent-configuration")
-  // Tapping an option inside the .shell-portaled submenu must not be swallowed as an outside press by parent menus
   const choice = submenu.querySelector<HTMLButtonElement>(".agent-option-choice:not(:disabled)")
-  if (choice) await act(async () => { choice.click() })
+  assert.ok(choice, "nested OptionChooser renders selectable choices")
+  await act(async () => { choice.click() })
+  assert.ok(shell.doc.querySelector(".room-agent-configuration"), "selecting a choice keeps parent ConfigurationMenu open")
 
   // Tapping ConfigurationMenu's scrim must step back to RoomAgentMenu, not tear down the whole menu stack
   const scrims = [...shell.doc.querySelectorAll<HTMLElement>("[data-phone-menu-scrim]")]
