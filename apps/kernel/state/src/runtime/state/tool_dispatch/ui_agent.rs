@@ -486,7 +486,7 @@ impl KernelRuntimeState {
         {
             self.open_page_for_person(auth_token, turn, arguments).await
         } else {
-            self.run_ui_tool(turn, name, arguments).await
+            self.run_ui_tool(turn, name, arguments, true).await
         };
         log_ui_tool(
             turn,
@@ -890,6 +890,7 @@ impl KernelRuntimeState {
                 &turn,
                 INVOKE,
                 json!({"action": "app.open", "input": {"app": "browser"}}),
+                false,
             )
             .await;
         crate::logging::info_with_fields(
@@ -963,6 +964,7 @@ impl KernelRuntimeState {
         turn: &UiTurn,
         name: &str,
         arguments: Value,
+        allow_defer_on_lock: bool,
     ) -> Result<Value, UiSurfaceError> {
         let surfaces = &self.ui_surfaces;
         let persons_screen = |person: &str| self.turns_person(turn, person);
@@ -1021,7 +1023,8 @@ impl KernelRuntimeState {
                 let surface = match surfaces.resolve(&call.target, &audience) {
                     Ok(surface) => surface,
                     Err(err)
-                        if err.code == "UI_CLIENT_NOT_OPEN"
+                        if allow_defer_on_lock
+                            && err.code == "UI_CLIENT_NOT_OPEN"
                             && !call.target.named()
                             && matches!(
                                 call.action.as_str(),
@@ -1036,11 +1039,26 @@ impl KernelRuntimeState {
                             .person
                             .as_deref()
                             .is_some_and(|owner| self.acts_for_kernel_owner(owner))
+                            && self.owned.agent_store.get_agent(&turn.agent.id).is_ok_and(
+                                |agent| {
+                                    self.acts_for_kernel_owner(agent.owner_user_id())
+                                        && !agent.answers_visitor()
+                                        && !agent.works_for_a_guest()
+                                        && self
+                                            .owned
+                                            .session_store
+                                            .get_session(&turn.session_id)
+                                            .is_ok_and(|session| {
+                                                !self.sends_for_a_guest(&session, &agent)
+                                            })
+                                },
+                            )
                             && self
                                 .owned
-                                .agent_store
-                                .get_agent(&turn.agent.id)
-                                .is_ok_and(|agent| !agent.answers_visitor());
+                                .calls
+                                .active_agent_call_of(&turn.session_id, &turn.agent.id)
+                                .is_none()
+                            && !self.owned.calls.is_call_turn(&prompt);
                         if owner_allowed {
                             if let Some(owner) = turn.person.clone() {
                                 let surface_rx = self.ui_surfaces.subscribe_registered();

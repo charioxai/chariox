@@ -2171,6 +2171,7 @@ mod row2468_immediate_app_tools {
         let mut config = DaemonConfig::for_tests();
         config.user_config_path = dir.path().join("config.toml");
         config.room_agent_tools = true;
+        config.signed_out_owner_user_id = Some("alice".to_owned());
         let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
         let store = app.durable_state_store();
         crate::durable_state::app_state::fixture_tool_catalog(&store);
@@ -2706,6 +2707,25 @@ mod row2468_immediate_app_tools {
         assert!(
             err_msg.contains("chariox.request_extension"),
             "refusal for ungranted App tool must name chariox.request_extension: {direct_payload}"
+        );
+
+        // 3. Guest-written turn must NOT discover the owner's installed Apps.
+        router.runtime_state().note_someone_writes(
+            &_session_id,
+            &_agent_id,
+            Ok((crate::session::PromptWriter::Guest, None)),
+        );
+        let guest_raw = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({ "query": "fixture" }),
+        )
+        .await;
+        let guest_payload = parse_tool_result(&guest_raw)["result"]["structuredContent"].clone();
+        assert!(
+            guest_payload.get("available_apps").is_none(),
+            "guest-written turn must not see owner's installed Apps: {guest_payload}"
         );
     }
 }

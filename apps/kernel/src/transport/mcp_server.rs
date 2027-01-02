@@ -679,6 +679,7 @@ async fn handle_json_rpc_value_with_handover(
             } else {
                 requested_tool_name.to_owned()
             };
+            #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
             let is_antigravity_wire = antigravity_names::is_antigravity_run(&router, auth_token);
             let mut effective_tool_name = resolved_tool_name;
             let mut effective_arguments = arguments;
@@ -1024,6 +1025,11 @@ fn switched_off_call_note(
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn query_word_matches(haystack: &str, word: &str) -> bool {
+    if word.len() <= 2 {
+        return haystack
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|token| token == word);
+    }
     if haystack.contains(word) {
         return true;
     }

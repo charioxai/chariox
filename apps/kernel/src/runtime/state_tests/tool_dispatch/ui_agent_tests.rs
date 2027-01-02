@@ -3160,5 +3160,32 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
                 },
             )
             .unwrap();
+        state
+            .ui_surfaces()
+            .unregister(&phone_client, &_surface2)
+            .unwrap();
+        drop(unlocked2);
+
+        // 3. Guest-written turn while locked must NOT defer app.open (stays refused).
+        state.device_services().set_shell_lock_for_test(true);
+        state.note_someone_writes(
+            &world.room,
+            &world.agent,
+            Ok((crate::session::PromptWriter::Guest, None)),
+        );
+        let (guest_ok, guest_payload) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "mail"}}),
+            )
+            .await;
+        assert!(
+            !guest_ok,
+            "guest-written turn must not defer app.open while phone is locked: {guest_payload}"
+        );
+        assert_eq!(
+            guest_payload["code"], "UI_CLIENT_NOT_OPEN",
+            "{guest_payload}"
+        );
     });
 }

@@ -260,7 +260,6 @@ impl AppControlService {
             .collect()
     }
 
-    /// Plain-language notes for Apps the person stopped (`UserStopped`) or action groups the
     /// Installed active Apps visible in `agent`'s Room that `agent` does not yet have access to.
     /// Excludes workflow deployment copies and Apps turned off by the person.
     pub fn available_ungranted_apps(
@@ -286,9 +285,9 @@ impl AppControlService {
                 if installation.active.is_none()
                     || !visible
                     || accessible.contains(&id)
-                    || matches!(
+                    || !matches!(
                         self.store.app_worker_start_gate(owner, &id),
-                        Ok(StartGate::UserStopped)
+                        Ok(StartGate::Allowed)
                     )
                 {
                     continue;
@@ -301,8 +300,22 @@ impl AppControlService {
                 let tools = catalog
                     .as_ref()
                     .map(|c| {
+                        let confirmation_views: BTreeSet<&str> = c
+                            .app_catalog()
+                            .ui_actions()
+                            .iter()
+                            .filter_map(|action| action.confirmation_view.as_deref())
+                            .collect();
                         c.app_catalog()
                             .tools()
+                            .filter(|tool| {
+                                !confirmation_views.contains(tool.local_name.as_str())
+                                    && tool
+                                        .action
+                                        .as_ref()
+                                        .and_then(|action| action.critical_validation.as_ref())
+                                        .is_none()
+                            })
                             .map(|tool| {
                                 (
                                     tool.name.clone(),
@@ -345,6 +358,7 @@ impl AppControlService {
         hints
     }
 
+    /// Plain-language notes for Apps the person stopped (`UserStopped`) or action groups the
     /// person turned off (`AgentSwitch::Off`), naming where in `Settings > Apps` to turn them on.
     pub fn switched_off_notes(
         &self,
