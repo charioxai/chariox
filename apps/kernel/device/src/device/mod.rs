@@ -838,7 +838,25 @@ impl DeviceServices {
     }
 
     pub fn show_talk(&self, talk: Option<crate::local::LockTalk>) {
+        let listening = talk
+            .as_ref()
+            .is_some_and(|t| t.state == crate::local::LockTalkState::Listening);
+        let active = talk.as_ref().is_some_and(|t| {
+            matches!(
+                t.state,
+                crate::local::LockTalkState::Listening
+                    | crate::local::LockTalkState::Understanding
+                    | crate::local::LockTalkState::Heard
+                    | crate::local::LockTalkState::Thinking
+                    | crate::local::LockTalkState::Answering
+            )
+        });
         if self.lock.set_talk(talk) {
+            crate::device_interface::KioskScreenFile::write_talk_state(
+                self.environment.runtime_dir.as_deref(),
+                listening,
+                active,
+            );
             self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));
         }
     }

@@ -117,6 +117,7 @@ impl LockRuntime {
 pub enum TalkStopSource {
     Button,
     Power,
+    PowerCancel,
     DarkScreen,
 }
 
@@ -126,6 +127,7 @@ impl TalkStopSource {
         match self {
             Self::Button => "button",
             Self::Power => "power",
+            Self::PowerCancel => "power_cancel",
             Self::DarkScreen => "dark_screen",
         }
     }
@@ -303,6 +305,11 @@ impl LockController {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn stop_talk_from_power(&self) {
         self.clear_talk_press_and_stop(TalkStopSource::Power);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn cancel_talk_from_power(&self) {
+        self.clear_talk_press_and_stop(TalkStopSource::PowerCancel);
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -1953,13 +1960,16 @@ pub mod linux {
         let (presses, state_dir) = (controller.clone(), dir.to_path_buf());
         // Read here, not after the slower question to the desktop: a person talks at once after the double press.
         // Only what the key handler changes counts: listening can also have begun with a tap, which it does not know.
-        let handler = std::sync::Mutex::new((None, false, None));
+        let handler = std::sync::Mutex::new((None, false, None, None));
         let read_press = move || {
-            let now = crate::device_interface::KioskScreenFile::read_talk_state(&state_dir);
+            let now = crate::device_interface::KioskScreenFile::read_talk_signals(&state_dir);
             let mut before = handler.lock().unwrap_or_else(|error| error.into_inner());
             let went_dark = now.1 && !before.1;
+            let power_cancel = now.3.is_some() && now.3 != before.3;
             let power_stop = now.2.is_some() && now.2 != before.2;
-            if power_stop {
+            if power_cancel {
+                presses.cancel_talk_from_power();
+            } else if power_stop {
                 presses.stop_talk_from_power();
             } else if now.0 != before.0 || went_dark {
                 presses.update_talk_press(now.0, went_dark);
@@ -2252,12 +2262,20 @@ mod row_1409_talk_stop_tests {
         lock.stop_talk_from_power();
         assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::Power);
 
+        // 2b. Power double-press cancel -> PowerCancel
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.cancel_talk_from_power();
+        assert_eq!(
+            stop_event.borrow_and_update().1,
+            TalkStopSource::PowerCancel
+        );
+
         // 3. Screen goes dark during Hey phone / Answering -> DarkScreen
         lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
         lock.update_talk_press(None, true);
         assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
 
-        // 4. KioskScreenFile wake-talk & talk_stop_ms roundtrip
+        // 4. KioskScreenFile wake-talk, talk_stop_ms, talk_cancel_ms, and talk-state roundtrip
         let runtime = TestTempDir::new("chariox-row2557-kiosk-state");
         assert!(crate::device_interface::KioskScreenFile::request_wake_talk(
             Some(runtime.path())
@@ -2269,17 +2287,34 @@ mod row_1409_talk_stop_tests {
         )
         .unwrap();
         assert!(wake_text.contains("wake_talk_ms"));
+        assert!(crate::device_interface::KioskScreenFile::write_talk_state(
+            Some(runtime.path()),
+            true,
+            true,
+        ));
+        let talk_state_text = std::fs::read_to_string(
+            runtime
+                .path()
+                .join(crate::device_interface::KIOSK_TALK_STATE_FILE),
+        )
+        .unwrap();
+        assert!(talk_state_text.contains(r#""listening":true"#));
+        assert!(talk_state_text.contains(r#""active":true"#));
         let pid = std::process::id();
         std::fs::write(
             runtime
                 .path()
                 .join(crate::device_interface::KIOSK_SCREEN_STATE_FILE),
-            format!(r#"{{"screen_blanked":false,"pid":{pid},"talk_pressed_ms":null,"talk_stop_ms":9876}}"#),
+            format!(r#"{{"screen_blanked":false,"pid":{pid},"talk_pressed_ms":null,"talk_stop_ms":9876,"talk_cancel_ms":9900}}"#),
         )
         .unwrap();
         assert_eq!(
             crate::device_interface::KioskScreenFile::read_talk_state(runtime.path()),
             (None, false, Some(9876))
+        );
+        assert_eq!(
+            crate::device_interface::KioskScreenFile::read_talk_signals(runtime.path()),
+            (None, false, Some(9876), Some(9900))
         );
     }
 
