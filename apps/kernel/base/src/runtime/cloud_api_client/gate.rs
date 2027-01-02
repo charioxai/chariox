@@ -99,7 +99,6 @@ pub fn coalesce_key_for_cloud_path(path: &str) -> Option<&'static str> {
         "/v1/phone-sign-ins/notices" => Some("/v1/phone-sign-ins/notices"),
         "/v1/kernels/activity" => Some("/v1/kernels/activity"),
         "/v1/kernels/quiescence/poll" => Some("/v1/kernels/quiescence/poll"),
-        "/auth/device/poll" => Some("/auth/device/poll"),
         _ => None,
     }
 }
@@ -472,18 +471,31 @@ impl Drop for CloudHttpSlotGuard {
     fn drop(&mut self) {
         let now_ms = unix_now_ms();
         let max_pause_ms = MAX_RETRY_AFTER_PAUSE.as_millis() as u64;
-        if let Some(ref path) = self.state_path {
-            let _ = with_locked_gate_state(path, now_ms, self.window_ms, max_pause_ms, |file| {
-                let entry = file.buckets.entry(self.address_key.clone()).or_default();
-                entry
-                    .in_flight
-                    .retain(|lease| lease.lease_id != self.lease_id);
-                if self.used {
-                    entry.completed_ms.push(now_ms);
-                }
-                ((), true)
-            });
-        } else {
+        if let Some(path) = self.state_path.take() {
+            let address_key = std::mem::take(&mut self.address_key);
+            let lease_id = std::mem::take(&mut self.lease_id);
+            let window_ms = self.window_ms;
+            let used = self.used;
+            let bucket = Arc::clone(&self.bucket);
+            let release = move || {
+                let _ = with_locked_gate_state(&path, now_ms, window_ms, max_pause_ms, |file| {
+                    let entry = file.buckets.entry(address_key).or_default();
+                    entry.in_flight.retain(|lease| lease.lease_id != lease_id);
+                    if used {
+                        entry.completed_ms.push(now_ms);
+                    }
+                    ((), true)
+                });
+                bucket.wake_all();
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(release);
+                return;
+            }
+            release();
+            return;
+        }
+        {
             let mut state = self
                 .bucket
                 .state
@@ -743,6 +755,123 @@ impl CloudHttpGate {
         }
     }
 
+    /// Async admission that keeps persisted gate-file flock I/O off Tokio worker threads.
+    async fn try_admit_async(
+        &self,
+        address_key: &str,
+        state_path: Option<&PathBuf>,
+        bucket: &Arc<AddressBucket>,
+        waiter_id: u64,
+        priority: CloudHttpPriority,
+    ) -> Result<Result<String, Duration>, CloudHttpAcquireError> {
+        let Some(path) = state_path else {
+            let mut state = bucket
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            return self.try_admit_locked(address_key, None, &mut state, waiter_id, priority);
+        };
+        {
+            let mut state = bucket
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.take_superseded(waiter_id) {
+                return Err(CloudHttpAcquireError::Superseded);
+            }
+            if !state.is_head(waiter_id, priority) {
+                return Ok(Err(Duration::from_millis(50)));
+            }
+        }
+        let now_ms = unix_now_ms();
+        let window_ms = self.window_ms();
+        let max_pause_ms = MAX_RETRY_AFTER_PAUSE.as_millis() as u64;
+        let limits = BucketLimits {
+            max_per_window: self.max_per_window,
+            background_limit: self.background_limit,
+            window_ms,
+            max_pause_ms,
+        };
+        let lease_id = next_lease_id();
+        let path_owned = path.clone();
+        let address_owned = address_key.to_string();
+        let lease_for_file = lease_id.clone();
+        let file_result = tokio::task::spawn_blocking(move || {
+            with_locked_gate_state(&path_owned, now_ms, window_ms, max_pause_ms, |file| {
+                let entry = file.buckets.entry(address_owned).or_default();
+                match evaluate_bucket_admission(entry, now_ms, priority, limits, lease_for_file) {
+                    Ok(()) => (Ok(()), true),
+                    Err(wait) => (Err(wait), false),
+                }
+            })
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+        let post_lock = {
+            let mut state = bucket
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.take_superseded(waiter_id) {
+                Err(true)
+            } else if !state.is_head(waiter_id, priority) {
+                Err(false)
+            } else {
+                let outcome = match file_result {
+                    Some(res) => res,
+                    None => evaluate_bucket_admission(
+                        &mut state.memory_bucket,
+                        now_ms,
+                        priority,
+                        limits,
+                        lease_id.clone(),
+                    ),
+                };
+                Ok(match outcome {
+                    Ok(()) => {
+                        state.pop_head(priority);
+                        Ok(lease_id.clone())
+                    }
+                    Err(wait_dur) => Err(wait_dur),
+                })
+            }
+        };
+        match post_lock {
+            Ok(admitted) => Ok(admitted),
+            Err(was_superseded) => {
+                if matches!(file_result, Some(Ok(()))) {
+                    let path_release = path.clone();
+                    let address_release = address_key.to_string();
+                    let lease_release = lease_id;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = with_locked_gate_state(
+                            &path_release,
+                            unix_now_ms(),
+                            window_ms,
+                            max_pause_ms,
+                            |file| {
+                                if let Some(entry) = file.buckets.get_mut(&address_release) {
+                                    entry
+                                        .in_flight
+                                        .retain(|lease| lease.lease_id != lease_release);
+                                }
+                                ((), true)
+                            },
+                        );
+                    })
+                    .await;
+                }
+                if was_superseded {
+                    Err(CloudHttpAcquireError::Superseded)
+                } else {
+                    Ok(Err(Duration::from_millis(50)))
+                }
+            }
+        }
+    }
+
     /// Waits asynchronously until a slot is available for `url_or_api_url` without
     /// holding any OS blocking thread.
     pub async fn acquire(
@@ -767,7 +896,7 @@ impl CloudHttpGate {
         let route_kind = cloud_route_key(url_or_api_url);
         let state_path = self.state_path_mode.resolve();
         let bucket = self.bucket(&address_key);
-        let waiter_id = {
+        let (waiter_id, superseded_old) = {
             let mut state = bucket
                 .state
                 .lock()
@@ -794,32 +923,11 @@ impl CloudHttpGate {
                     .coalesced_supersedes
                     .fetch_add(1, Ordering::Relaxed);
             }
-            match self.try_admit_locked(&address_key, state_path.as_ref(), &mut state, id, priority)
-            {
-                Ok(Ok(lease_id)) => {
-                    drop(state);
-                    bucket.wake_all();
-                    self.record_admission(priority, Duration::ZERO);
-                    return Ok(CloudHttpSlotGuard {
-                        address_key,
-                        lease_id,
-                        state_path,
-                        window_ms: self.window_ms(),
-                        bucket,
-                        metrics: Arc::clone(&self.metrics),
-                        used: true,
-                    });
-                }
-                Ok(Err(_)) => {
-                    if superseded_old {
-                        drop(state);
-                        bucket.wake_all();
-                    }
-                    id
-                }
-                Err(error) => return Err(error),
-            }
+            (id, superseded_old)
         };
+        if superseded_old {
+            bucket.wake_all();
+        }
         let mut guard = WaiterGuard {
             bucket: Arc::clone(&bucket),
             waiter_id,
@@ -830,38 +938,34 @@ impl CloudHttpGate {
             let notified = bucket.async_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let wait_dur = {
-                let mut state = bucket
-                    .state
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                match self.try_admit_locked(
+            let wait_dur = match self
+                .try_admit_async(
                     &address_key,
                     state_path.as_ref(),
-                    &mut state,
+                    &bucket,
                     waiter_id,
                     priority,
-                ) {
-                    Ok(Ok(lease_id)) => {
-                        guard.armed = false;
-                        drop(state);
-                        bucket.wake_all();
-                        self.record_admission(priority, started.elapsed());
-                        return Ok(CloudHttpSlotGuard {
-                            address_key,
-                            lease_id,
-                            state_path,
-                            window_ms: self.window_ms(),
-                            bucket: Arc::clone(&bucket),
-                            metrics: Arc::clone(&self.metrics),
-                            used: true,
-                        });
-                    }
-                    Ok(Err(wait_dur)) => wait_dur,
-                    Err(error) => {
-                        guard.armed = false;
-                        return Err(error);
-                    }
+                )
+                .await
+            {
+                Ok(Ok(lease_id)) => {
+                    guard.armed = false;
+                    bucket.wake_all();
+                    self.record_admission(priority, started.elapsed());
+                    return Ok(CloudHttpSlotGuard {
+                        address_key,
+                        lease_id,
+                        state_path,
+                        window_ms: self.window_ms(),
+                        bucket: Arc::clone(&bucket),
+                        metrics: Arc::clone(&self.metrics),
+                        used: true,
+                    });
+                }
+                Ok(Err(wait_dur)) => wait_dur,
+                Err(error) => {
+                    guard.armed = false;
+                    return Err(error);
                 }
             };
             let sleep_dur = if state_path.is_some() {

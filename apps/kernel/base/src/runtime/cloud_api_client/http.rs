@@ -4,9 +4,9 @@
 use super::gate::{acquire_cloud_http_slot_blocking_timeout, observe_cloud_http_result};
 use super::gate::{
     acquire_cloud_http_slot_with_options, cloud_http_observer_middleware,
-    coalesce_key_for_cloud_path, observe_boxed_cloud_http_result, priority_for_cloud_path,
-    run_cloud_ureq_with_429_retry, CloudHttpPriority, CloudHttpRequestOptions,
-    CLOUD_HTTP_MAX_429_RETRIES, CLOUD_HTTP_MAX_429_RETRY_WAIT,
+    coalesce_key_for_cloud_path, priority_for_cloud_path, run_cloud_ureq_with_429_retry,
+    CloudHttpAcquireError, CloudHttpPriority, CloudHttpRequestOptions, CLOUD_HTTP_MAX_429_RETRIES,
+    CLOUD_HTTP_MAX_429_RETRY_WAIT,
 };
 use crate::error::DaemonError;
 
@@ -103,6 +103,54 @@ where
     .await
 }
 
+enum BufferedCloudHttpResponse {
+    Ok {
+        status: u16,
+        body: Result<String, String>,
+    },
+    Status429 {
+        retry_after: Option<String>,
+        body: String,
+    },
+    StatusError {
+        status: u16,
+        body: String,
+    },
+    Transport(Box<ureq::Error>),
+}
+
+/// Reads the response body inside `spawn_blocking` so slow HTTP body streams
+/// never block a Tokio worker thread.
+fn buffer_ureq_response(
+    result: Result<ureq::Response, Box<ureq::Error>>,
+) -> BufferedCloudHttpResponse {
+    match result {
+        Ok(response) => {
+            let status = response.status();
+            if status == 429 {
+                let retry_after = response.header("Retry-After").map(str::to_owned);
+                let body = response.into_string().unwrap_or_default();
+                BufferedCloudHttpResponse::Status429 { retry_after, body }
+            } else {
+                let body = response.into_string().map_err(|e| e.to_string());
+                BufferedCloudHttpResponse::Ok { status, body }
+            }
+        }
+        Err(error) => match *error {
+            ureq::Error::Status(429, response) => {
+                let retry_after = response.header("Retry-After").map(str::to_owned);
+                let body = response.into_string().unwrap_or_default();
+                BufferedCloudHttpResponse::Status429 { retry_after, body }
+            }
+            ureq::Error::Status(status, response) => {
+                let body = response.into_string().unwrap_or_default();
+                BufferedCloudHttpResponse::StatusError { status, body }
+            }
+            transport => BufferedCloudHttpResponse::Transport(Box::new(transport)),
+        },
+    }
+}
+
 async fn post_cloud_json_async_inner<T>(
     api_url: String,
     path: &'static str,
@@ -117,25 +165,41 @@ where
 {
     let url = format!("{api_url}{path}");
     let serialized = body.to_string();
-    let first_timeout = if retry_allowed { timeout / 2 } else { timeout };
-    let mut first_dispatch: Option<std::time::Instant> = None;
+    let overall_started = std::time::Instant::now();
+    let overall_deadline = overall_started + timeout;
 
     for attempt_429 in 0..=CLOUD_HTTP_MAX_429_RETRIES {
-        let first_slot = acquire_cloud_http_slot_with_options(&url, priority, coalesce_key, None)
-            .await
-            .map_err(|error| error.into_daemon_error("post cloud relay json"))?;
+        let first_slot = acquire_cloud_http_slot_with_options(
+            &url,
+            priority,
+            coalesce_key,
+            Some(overall_deadline),
+        )
+        .await
+        .map_err(|error| error.into_daemon_error("post cloud relay json"))?;
         let started = std::time::Instant::now();
-        let overall_started = *first_dispatch.get_or_insert(started);
+        let remaining_budget = overall_deadline.saturating_duration_since(started);
+        if remaining_budget.is_zero() {
+            first_slot.cancel_unused();
+            return Err(CloudHttpAcquireError::TimedOut.into_daemon_error("post cloud relay json"));
+        }
+        let first_timeout = if retry_allowed {
+            remaining_budget / 2
+        } else {
+            remaining_budget
+        };
         let req_url = url.clone();
         let req_body = serialized.clone();
         let first = tokio::task::spawn_blocking(move || {
             let _slot = first_slot;
-            cloud_json_agent()
-                .post(&req_url)
-                .timeout(first_timeout)
-                .set("content-type", "application/json")
-                .send_string(&req_body)
-                .map_err(Box::new)
+            buffer_ureq_response(
+                cloud_json_agent()
+                    .post(&req_url)
+                    .timeout(first_timeout)
+                    .set("content-type", "application/json")
+                    .send_string(&req_body)
+                    .map_err(Box::new),
+            )
         })
         .await
         .map_err(|error| DaemonError::LocalTransport {
@@ -143,13 +207,11 @@ where
             message: error.to_string(),
         })?;
 
-        let first = match first {
-            Err(error) if matches!(*error, ureq::Error::Status(429, _)) => {
-                let ureq::Error::Status(429, response) = *error else {
-                    unreachable!()
-                };
-                let retry_after_header = response.header("Retry-After").map(str::to_owned);
-                let body_text = response.into_string().unwrap_or_default();
+        let (status, payload) = match first {
+            BufferedCloudHttpResponse::Status429 {
+                retry_after: retry_after_header,
+                body: body_text,
+            } => {
                 let pause = if retry_after_header.is_some() {
                     super::gate::shared_cloud_http_gate()
                         .record_429_pause(&url, retry_after_header.as_deref())
@@ -179,29 +241,22 @@ where
                 }
                 return Err(status_err);
             }
-            other => other,
-        };
-
-        if let Some(pause) = observe_boxed_cloud_http_result(&url, &first) {
-            let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
-            if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
-                && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
-                && remaining_overall > pause + CLOUD_JSON_RETRY_MIN_REMAINING
-            {
-                continue;
+            BufferedCloudHttpResponse::StatusError { status, body } => {
+                return Err(cloud_status_error(status, body));
             }
-        }
-
-        let response = match first {
-            Ok(response) => response,
-            Err(error) if retry_allowed && is_retryable_cloud_transport_error(&error) => {
-                let remaining = timeout.saturating_sub(started.elapsed());
+            BufferedCloudHttpResponse::Ok { status, body } => (status, body),
+            BufferedCloudHttpResponse::Transport(error)
+                if retry_allowed && is_retryable_cloud_transport_error(&error) =>
+            {
+                let remaining =
+                    overall_deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining < CLOUD_JSON_RETRY_MIN_REMAINING + CLOUD_JSON_RETRY_DELAY {
                     return Err(cloud_transport_error(*error));
                 }
                 tokio::time::sleep(CLOUD_JSON_RETRY_DELAY).await;
-                let retry_deadline =
-                    started + timeout.saturating_sub(CLOUD_JSON_RETRY_MIN_REMAINING);
+                let retry_deadline = overall_deadline
+                    .checked_sub(CLOUD_JSON_RETRY_MIN_REMAINING)
+                    .unwrap_or(overall_deadline);
                 let retry_slot = match acquire_cloud_http_slot_with_options(
                     &url,
                     priority,
@@ -213,7 +268,8 @@ where
                     Ok(slot) => slot,
                     Err(_) => return Err(cloud_transport_error(*error)),
                 };
-                let retry_budget = timeout.saturating_sub(started.elapsed());
+                let retry_budget =
+                    overall_deadline.saturating_duration_since(std::time::Instant::now());
                 if retry_budget < CLOUD_JSON_RETRY_MIN_REMAINING {
                     retry_slot.cancel_unused();
                     return Err(cloud_transport_error(*error));
@@ -229,33 +285,50 @@ where
                         .redirects(0)
                         .middleware(cloud_http_observer_middleware())
                         .build();
-                    fresh_agent
-                        .post(&retry_url)
-                        .timeout(retry_budget)
-                        .set("content-type", "application/json")
-                        .send_string(&retry_body)
-                        .map_err(Box::new)
+                    buffer_ureq_response(
+                        fresh_agent
+                            .post(&retry_url)
+                            .timeout(retry_budget)
+                            .set("content-type", "application/json")
+                            .send_string(&retry_body)
+                            .map_err(Box::new),
+                    )
                 })
                 .await
                 .map_err(|join_error| DaemonError::LocalTransport {
                     operation: "post cloud relay json",
                     message: join_error.to_string(),
                 })?;
-                if let Some(pause) = observe_boxed_cloud_http_result(&url, &retry_result) {
-                    let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
-                    if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
-                        && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
-                        && remaining_overall > pause + CLOUD_JSON_RETRY_MIN_REMAINING
-                    {
-                        continue;
+                match retry_result {
+                    BufferedCloudHttpResponse::Ok { status, body } => (status, body),
+                    BufferedCloudHttpResponse::Status429 {
+                        retry_after,
+                        body: body_text,
+                    } => {
+                        let pause = super::gate::shared_cloud_http_gate()
+                            .record_429_pause(&url, retry_after.as_deref());
+                        let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
+                        if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
+                            && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
+                            && remaining_overall > pause + CLOUD_JSON_RETRY_MIN_REMAINING
+                        {
+                            continue;
+                        }
+                        return Err(cloud_status_error(429, body_text));
+                    }
+                    BufferedCloudHttpResponse::StatusError { status, body } => {
+                        return Err(cloud_status_error(status, body));
+                    }
+                    BufferedCloudHttpResponse::Transport(err) => {
+                        return Err(cloud_transport_error(*err));
                     }
                 }
-                retry_result.map_err(|e| cloud_transport_error(*e))?
             }
-            Err(error) => return Err(cloud_transport_error(*error)),
+            BufferedCloudHttpResponse::Transport(error) => {
+                return Err(cloud_transport_error(*error));
+            }
         };
 
-        let status = response.status();
         if !(200..300).contains(&status) {
             return Err(DaemonError::LocalTransport {
                 operation: "cloud relay request",
@@ -265,12 +338,10 @@ where
                 ),
             });
         }
-        let payload = response
-            .into_string()
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "read cloud relay response",
-                message: error.to_string(),
-            })?;
+        let payload = payload.map_err(|message| DaemonError::LocalTransport {
+            operation: "read cloud relay response",
+            message,
+        })?;
         return serde_json::from_str::<T>(&payload).map_err(|error| DaemonError::LocalTransport {
             operation: "decode cloud relay response",
             message: error.to_string(),

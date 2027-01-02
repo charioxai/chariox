@@ -90,7 +90,6 @@ fn periodic_coalesce_keys_only_cover_periodic_poll_and_heartbeat_routes() {
         "/v1/phone-sign-ins/notices",
         "/v1/kernels/activity",
         "/v1/kernels/quiescence/poll",
-        "/auth/device/poll",
     ] {
         assert_eq!(coalesce_key_for_cloud_path(periodic), Some(periodic));
     }
@@ -100,6 +99,7 @@ fn periodic_coalesce_keys_only_cover_periodic_poll_and_heartbeat_routes() {
         "/relay/token",
         "/kernels/unlink",
         "/auth/device/start",
+        "/auth/device/poll",
     ] {
         assert_eq!(coalesce_key_for_cloud_path(non_periodic), None);
     }
@@ -555,4 +555,232 @@ async fn many_rooms_and_runaway_caller_stay_within_limit_without_losing_requests
             "background rate exceeded 8 per window ({in_window} in {check_window:?})"
         );
     }
+}
+
+#[tokio::test]
+async fn row2606_overlapping_device_polls_do_not_abort_signin_or_supersede_other_device_code() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let api_url = format!("http://{addr}");
+    let server_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_stop_bg = Arc::clone(&server_stop);
+
+    let server = std::thread::spawn(move || {
+        let mut served = 0usize;
+        while served < 2 && !server_stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"status":"authorization_pending","intervalSeconds":5}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    served += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Hold the bucket paused briefly so overlapping device polls queue in the gate.
+    shared_cloud_http_gate().record_pause_duration(&api_url, Duration::from_millis(300));
+
+    let url_a1 = api_url.clone();
+    let poll_a1 = tokio::spawn(async move {
+        crate::runtime::cloud_api_client::post_cloud_device_poll(url_a1, "code-a".into(), false)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let url_b = api_url.clone();
+    let poll_b = tokio::spawn(async move {
+        crate::runtime::cloud_api_client::post_cloud_device_poll(url_b, "code-b".into(), false)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let url_a2 = api_url.clone();
+    let poll_a2 = tokio::spawn(async move {
+        crate::runtime::cloud_api_client::post_cloud_device_poll(url_a2, "code-a".into(), false)
+            .await
+    });
+
+    let (res_a1, res_b, res_a2) = tokio::join!(poll_a1, poll_b, poll_a2);
+    server_stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    let err_a1 = res_a1
+        .unwrap()
+        .expect_err("earlier overlapping poll for code-a must be superseded");
+    match &err_a1 {
+        DaemonError::LocalTransport { operation, message } => {
+            assert_eq!(
+                *operation, "cloud relay request",
+                "superseded device poll must keep transient poll operation so sign-in returns AuthorizationPending, got: {err_a1:?}"
+            );
+            assert!(
+                !message.starts_with("cloud relay request failed with "),
+                "superseded device poll must pass poll_failure_may_pass, got: {message}"
+            );
+        }
+        other => panic!("expected transient LocalTransport error, got: {other:?}"),
+    }
+    assert_eq!(
+        res_b
+            .unwrap()
+            .expect("poll for distinct device_code code-b must NOT be superseded by code-a")
+            .status,
+        "authorization_pending"
+    );
+    assert_eq!(
+        res_a2
+            .unwrap()
+            .expect("latest poll for code-a must succeed after pause")
+            .status,
+        "authorization_pending"
+    );
+}
+
+#[test]
+fn row2606_slow_body_read_and_persisted_flock_do_not_block_tokio_worker() {
+    use fs2::FileExt;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Part A: slow streaming HTTP body must be read off the Tokio async worker.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+    let api_url = format!("http://{addr}");
+    let body_server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"ok":true,"v":1234}"#;
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = stream.write_all(body.as_bytes());
+    });
+
+    rt.block_on(async {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ticks_bg = Arc::clone(&ticks);
+        let stop_bg = Arc::clone(&stop);
+        let ticker = tokio::spawn(async move {
+            while !stop_bg.load(Ordering::Acquire) {
+                ticks_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let value: serde_json::Value =
+            crate::runtime::cloud_api_client::post_cloud_json(api_url, "/control-plane", serde_json::json!({}))
+                .await
+                .expect("slow body response must decode");
+        stop.store(true, Ordering::Release);
+        ticker.await.unwrap();
+        assert_eq!(value["v"], 1234);
+        let observed = ticks.load(Ordering::Relaxed);
+        assert!(
+            observed >= 5,
+            "slow ureq body read blocked the sole Tokio worker (only {observed} ticks during 350ms body stream)"
+        );
+    });
+    body_server.join().unwrap();
+
+    // Part B: holding the persisted gate flock must not block the sole Tokio worker.
+    let dir = crate::test_support::TestTempDir::new("row2606-flock-nonblock");
+    let state_path = dir.path().join("gate.json");
+    let lock_path = dir.path().join("gate.json.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock_exclusive().unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = lock_file.unlock();
+        drop(lock_file);
+    });
+
+    rt.block_on(async {
+        let gate =
+            CloudHttpGate::with_limits_and_state_path(10, 2, Duration::from_secs(60), state_path);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ticks_bg = Arc::clone(&ticks);
+        let stop_bg = Arc::clone(&stop);
+        let ticker = tokio::spawn(async move {
+            while !stop_bg.load(Ordering::Acquire) {
+                ticks_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let _slot = gate
+            .acquire("https://cloud-flock.example/control-plane", CloudHttpPriority::Immediate)
+            .await
+            .expect("acquire must succeed once flock releases");
+        stop.store(true, Ordering::Release);
+        ticker.await.unwrap();
+        let observed = ticks.load(Ordering::Relaxed);
+        assert!(
+            observed >= 5,
+            "persisted gate flock blocked the sole Tokio worker (only {observed} ticks during 300ms lock)"
+        );
+    });
+    releaser.join().unwrap();
+}
+
+#[tokio::test]
+async fn row2606_post_cloud_json_with_timeout_honors_caller_timeout_while_queued() {
+    // Unique loopback address that never even dials because the gate is paused for 30s.
+    let api_url = "http://127.0.0.1:19999".to_string();
+    shared_cloud_http_gate().record_pause_duration(&api_url, Duration::from_secs(30));
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::runtime::cloud_api_client::post_cloud_json_with_timeout::<serde_json::Value>(
+            api_url,
+            "/control-plane",
+            serde_json::json!({"action": "released_kernel"}),
+            Duration::from_millis(250),
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let inner =
+        outcome.expect("post_cloud_json_with_timeout hung in the gate past its 250ms timeout");
+    assert!(
+        inner.is_err(),
+        "paused probe past its 250ms timeout must return Err"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "probe must return near its 250ms timeout, took {elapsed:?}"
+    );
 }

@@ -18,11 +18,12 @@ pub async fn post_cloud_device_poll(
         body["supportsAccessDenied"] = serde_json::json!(true);
     }
     let url = format!("{api_url}/auth/device/poll");
+    let coalesce_key = format!("/auth/device/poll:{device_code}");
     let options = CloudHttpRequestOptions::with_priority(CloudHttpPriority::Background)
-        .with_coalesce_key(Some("/auth/device/poll"));
+        .with_coalesce_key(Some(&coalesce_key));
     let serialized = body.to_string();
     let url_for_first = url.clone();
-    let first = run_cloud_ureq_with_429_retry(&url, options, "poll cloud relay login", move || {
+    let first = run_cloud_ureq_with_429_retry(&url, options, "cloud relay request", move || {
         crate::outbound_dial::agent_builder()
             .timeout(CLOUD_API_REQUEST_TIMEOUT)
             .build()
@@ -47,7 +48,7 @@ pub async fn post_cloud_device_poll(
             {
                 let legacy_serialized = legacy_body.to_string();
                 let url_for_retry = url.clone();
-                run_cloud_ureq_with_429_retry(&url, options, "poll cloud relay login", move || {
+                run_cloud_ureq_with_429_retry(&url, options, "cloud relay request", move || {
                     crate::outbound_dial::agent_builder()
                         .timeout(CLOUD_API_REQUEST_TIMEOUT)
                         .build()
