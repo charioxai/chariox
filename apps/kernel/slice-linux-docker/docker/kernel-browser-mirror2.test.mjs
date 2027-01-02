@@ -11560,3 +11560,54 @@ test('materializeWorld delivers ok and new near images before retrying slow wait
   const out = await mirror.materialize({ ref: 'm' }, stream, null, 2);
   assert.deepEqual(out.map(r => r.key), ['r2', 'r3'], 'fresh new near images must deliver before a slow waiting retry consumes the slice budget');
 });
+
+test('materializeWorld races slow single-entry readSource against sliceDeadline without blocking or discarding in-flight read', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(24).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { settled: 1 } } } });
+  mirror.materializeSliceMs = 35;
+  let resolveSlow;
+  let slowCalls = 0;
+  const slowPromise = new Promise(r => { resolveSlow = r; });
+  const entries = [
+    { key: 'r1', kind: 'image', url: 'https://example.test/slow.png', state: 'new', tries: 0 },
+    { key: 'r2', kind: 'image', url: 'https://example.test/fast.png', state: 'new', tries: 0 },
+  ];
+  const stream = mirror.stream({ issued: 1, scrollEpoch: 1, pageScroll: '0,0', loadedCount: 0 });
+  const world = { ref: 'm' };
+  for (const e of entries) stream.resources.set(e.key, e);
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) return { all: ['r1', 'r2'], near: [['r1', 100, 100, 10000], ['r2', 100, 100, 10000]], hidden: [] };
+    return 1;
+  };
+  mirror.sourceBody = async (_p, entry) => {
+    if (entry.key === 'r1') {
+      slowCalls++;
+      return slowPromise;
+    }
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+
+  // Slice 1: r1 stalls indefinitely -> must yield within ~35ms instead of blocking forever, keeping r1.reading alive.
+  const t0 = Date.now();
+  const out1 = await mirror.materialize(world, stream, null, 1);
+  const dt1 = Date.now() - t0;
+  assert.ok(dt1 < 120, `expected bounded slice (<120ms) on stalled entry, took ${dt1}ms`);
+  assert.equal(out1.length, 0);
+  assert.equal(stream.materializeYielded, true);
+  assert.ok(entries[0].reading, 'in-flight reading must be preserved across slice timeout');
+
+  // Slice 2: while r1 is still in flight, fast r2 must be delivered ahead of r1 without restarting r1.
+  stream.issued++;
+  const out2 = await mirror.materialize(world, stream, null, 1);
+  assert.deepEqual(out2.map(r => r.key), ['r2'], 'fast image must ship while slow r1 is still in flight');
+  assert.equal(slowCalls, 1, 'slow r1 read must not be restarted while still in flight');
+
+  // Now r1 completes in the background -> Slice 3 collects its already-fetched bytes immediately.
+  resolveSlow({ body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 });
+  await slowPromise;
+  await new Promise(r => setTimeout(r, 5));
+  stream.issued++;
+  const out3 = await mirror.materialize(world, stream, null, 1);
+  assert.deepEqual(out3.map(r => r.key), ['r1'], 'completed background read must be collected on next credit');
+  assert.equal(slowCalls, 1, 'r1 must reuse its completed background read');
+});

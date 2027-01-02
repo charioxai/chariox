@@ -3004,7 +3004,7 @@ export class Mirror2 {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
-    const stateRank = entry => entry.state === 'ok' ? 0 : entry.state === 'waiting' ? 2 : 1;
+    const stateRank = entry => entry.state === 'ok' ? 0 : entry.reading?.done ? 0 : entry.reading ? 2 : entry.state === 'waiting' ? 3 : 1;
     due = [...due].sort((a, b) => fontRank(b) - fontRank(a) || stateRank(a) - stateRank(b));
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
@@ -3078,7 +3078,27 @@ export class Mirror2 {
       if (entry.state !== 'ok' || provisionalRefresh) {
         for (const next of due.slice(at, at + READS_AT_ONCE)) this.startReading(page, next);
         const priorResourceId = provisionalRefresh ? (entry.resource?.resource_id ?? entry.provisionalResourceId ?? null) : null;
-        const read = await this.readSource(page, entry);
+        const pendingReading = entry.reading;
+        let read;
+        if (Number.isFinite(sliceDeadline)) {
+          const SLICE_TIMEOUT = Symbol('slice_timeout');
+          const readPromise = this.readSource(page, entry);
+          let sliceTimer;
+          try {
+            read = await Promise.race([
+              readPromise,
+              new Promise(resolve => { sliceTimer = setTimeout(() => resolve(SLICE_TIMEOUT), Math.max(1, sliceDeadline - Date.now())); }),
+            ]);
+          } finally { clearTimeout(sliceTimer); }
+          if (read === SLICE_TIMEOUT) {
+            readPromise.catch(() => {});
+            if (pendingReading) entry.reading = pendingReading;
+            if (budgetState) budgetState.yielded = true;
+            break;
+          }
+        } else {
+          read = await this.readSource(page, entry);
+        }
         let body = read?.body;
         const pendingUntil = read?.pendingUntil ?? 0;
         const provisional = read?.provisional === true;
@@ -3202,14 +3222,15 @@ export class Mirror2 {
     const provisionalRefresh = entry.state === 'ok' && entry.provisional === true && entry.provisionalSettled !== settledNow;
     if ((entry.state === 'ok' && !provisionalRefresh) || (entry.reading?.page.world === page.world && (!provisionalRefresh || entry.reading.settled === settledNow))) return;
     const result = this.sourceBody(page, entry);
-    result.catch(() => {}); // reported where it is awaited
-    entry.reading = { page, result, provisionalRefresh, settled: settledNow };
+    const reading = { page, result, provisionalRefresh, settled: settledNow, done: false };
+    result.then(() => { reading.done = true; }, () => { reading.done = true; });
+    entry.reading = reading;
   }
   // The source's bytes plus provisional/pending metadata, or body=undefined while the page has not loaded it.
   async readSource(page, entry) {
     const { reading } = entry;
     entry.reading = null;
-    if (reading?.page === page) return reading.result;
+    if (reading?.page === page || (reading && !reading.done && reading.page.world === page.world)) return reading.result;
     // Read ahead for an earlier packet: its completed bytes hold, its miss or provisional fallback may be over.
     const prior = await reading?.result?.catch?.(() => null);
     if (prior?.body && !prior.provisional) return prior;
