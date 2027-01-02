@@ -39,6 +39,28 @@ fn take_before_teardown_hook() -> Option<BeforeTeardownHook> {
         .take()
 }
 
+#[cfg(any(test, feature = "test-support"))]
+static BEFORE_OWNER_CHECK_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send + 'static>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_before_owner_check_hook(hook: impl FnOnce() + Send + 'static) {
+    *BEFORE_OWNER_CHECK_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_before_owner_check_hook() {
+    if let Some(hook) = BEFORE_OWNER_CHECK_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        hook();
+    }
+}
+
 struct DeletionFenceGuard {
     prompts: crate::runtime::prompt_state::PromptStateOwner,
     armed: BTreeSet<String>,
@@ -108,10 +130,15 @@ impl KernelRuntimeState {
                     operation: "destroy agent",
                     message: "Interaction store is unavailable".into(),
                 })?;
-            let _sessions = self.owned.session_store.read();
-            let root = self
-                .owned
-                .ensure_agent_owner(agent_id, caller_user_id, "destroy agent")?;
+            let sessions = self.owned.session_store.read();
+            #[cfg(any(test, feature = "test-support"))]
+            run_before_owner_check_hook();
+            let root = self.owned.ensure_agent_owner_with_sessions(
+                &sessions,
+                agent_id,
+                caller_user_id,
+                "destroy agent",
+            )?;
             let children = self.descendants_depth_first(agent_id);
             let mut ids = Vec::with_capacity(children.len() + 1);
             for agent in std::iter::once(&root).chain(&children) {
@@ -228,6 +255,8 @@ impl KernelRuntimeState {
                     message: "Interaction store is unavailable".into(),
                 })?;
         let sessions = self.owned.session_store.read();
+        #[cfg(any(test, feature = "test-support"))]
+        run_before_owner_check_hook();
         let all_agents = self.owned.agent_store.list_agents();
         let by_id: BTreeMap<&str, &AgentInstance> =
             all_agents.iter().map(|agent| (agent.id(), agent)).collect();
@@ -243,8 +272,12 @@ impl KernelRuntimeState {
                 agent_id: agent_id.to_string(),
             });
         }
-        self.owned
-            .ensure_agent_owner(target.id(), caller_user_id, "delete finished agents")?;
+        self.owned.ensure_agent_owner_with_sessions(
+            &sessions,
+            target.id(),
+            caller_user_id,
+            "delete finished agents",
+        )?;
 
         let mut children_by_parent: BTreeMap<&str, Vec<&AgentInstance>> = BTreeMap::new();
         for agent in &all_agents {
@@ -461,5 +494,172 @@ impl KernelRuntimeState {
                     to_fence,
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod row2793_owner_lock_tests {
+    use super::*;
+    use crate::agent::CreateAgentRequest;
+    use crate::app::DaemonApp;
+    use crate::config::{DaemonConfig, PersistedCloudRelayProfile};
+    use crate::session::{ProjectId, RuntimeSession, DEFAULT_LOCAL_USER_ID};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn enrolled_pre_enrollment_room_fixture() -> (KernelRuntimeState, String, String) {
+        let mut config = DaemonConfig::for_tests();
+        config.cloud_relay = Some(PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            account_id: "acct-row2793".into(),
+            realm_id: "realm-row2793".into(),
+            user_id: "enrolled-owner".into(),
+            kernel_id: Some(config.daemon_id.clone()),
+            kernel_credential: Some("synthetic-grant".into()),
+            ..Default::default()
+        });
+        let app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
+        let session = RuntimeSession::new(
+            format!("row2793-lock-{:016x}", rand::random::<u64>()),
+            ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "kernel",
+        );
+        assert_eq!(session.owner_user_id(), DEFAULT_LOCAL_USER_ID);
+        let session_id = session.id().to_owned();
+        app.sessions_mut().restore_session(session);
+        let config_projection = app.config_projection_store();
+        let sessions = app.session_state_store();
+        let agents = app.agents().clone();
+        let attachments = app.attachments().clone();
+        let providers = app.providers().clone();
+        let tracking = app.provider_process_tracking_store();
+        let slices = app.slices();
+        let projection = app.session_state_projection_store();
+        let runs = app.provider_run_projection_store();
+        let history = app.operational_history_store();
+        let durable = app.durable_state_store();
+        let prompts = app.prompt_state_owner();
+        let turns = app.active_turn_store();
+        let activity = app.prompt_activity_store();
+        let claims = app.prompt_workspace_claim_store();
+        let outputs = app.structured_output_record_store();
+        let terminal = app.terminal_stream_store();
+        let workflow = app.workflow_design_event_store();
+        let meta = app.metaagent_event_store();
+        let workspace = app.workspace_coordinator();
+        let state = KernelRuntimeState::new_with_owned_state(
+            Arc::new(Mutex::new(app)),
+            config_projection,
+            sessions,
+            agents,
+            attachments,
+            providers,
+            tracking,
+            slices,
+            projection,
+            runs,
+            history,
+            durable,
+            prompts,
+            turns,
+            activity,
+            claims,
+            outputs,
+            terminal,
+            workflow,
+            meta,
+            workspace,
+        );
+        let agent = state
+            .spawn_agent_for_test(
+                CreateAgentRequest::new(&session_id, "managed-dev-stub")
+                    .with_owner_user_id(DEFAULT_LOCAL_USER_ID),
+            )
+            .expect("spawn pre-enrollment local agent");
+        assert_eq!(agent.owner_user_id(), DEFAULT_LOCAL_USER_ID);
+        (state, session_id, agent.id().to_owned())
+    }
+
+    fn arm_queued_room_writer(state: &KernelRuntimeState) -> std::sync::mpsc::Receiver<()> {
+        let session_store = state.owned.session_store.clone();
+        let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+        install_before_owner_check_hook(move || {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = started_tx.send(());
+                let _write_guard = session_store.write();
+                let _ = writer_done_tx.send(());
+            });
+            let _ = started_rx.recv();
+            // Give the writer thread time to park on the RwLock write queue before the owner check.
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        writer_done_rx
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row2793_destroy_agent_does_not_deadlock_when_writer_waits_during_enrolled_owner_check()
+    {
+        let (state, _session_id, agent_id) = enrolled_pre_enrollment_room_fixture();
+        let writer_done_rx = arm_queued_room_writer(&state);
+        let deleted = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.destroy_agent(&agent_id, "enrolled-owner"),
+        )
+        .await
+        .expect("destroy_agent deadlocked on re-entrant session_store.read()")
+        .expect("enrolled owner should delete pre-enrollment local agent");
+        assert_eq!(deleted.id(), agent_id);
+        writer_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued Room writer must complete once destroy_agent releases the read lock");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row2793_delete_finished_agents_does_not_deadlock_when_writer_waits_during_enrolled_owner_check(
+    ) {
+        let (state, session_id, agent_id) = enrolled_pre_enrollment_room_fixture();
+        let writer_done_rx = arm_queued_room_writer(&state);
+        let (deleted, kept) = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.delete_finished_agents_in_session(
+                &session_id,
+                &agent_id,
+                "enrolled-owner",
+                None,
+                false,
+            ),
+        )
+        .await
+        .expect("delete_finished_agents_in_session deadlocked on re-entrant session_store.read()")
+        .expect("enrolled owner should clean up pre-enrollment local finished agent");
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].agent_id, agent_id);
+        assert!(kept.is_empty());
+        writer_done_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "queued Room writer must complete once finished cleanup releases the read lock",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row2793_stranger_delete_refusal_does_not_deadlock_when_writer_waits_during_owner_check(
+    ) {
+        let (state, _session_id, agent_id) = enrolled_pre_enrollment_room_fixture();
+        let writer_done_rx = arm_queued_room_writer(&state);
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.destroy_agent(&agent_id, "stranger-user"),
+        )
+        .await
+        .expect("stranger destroy_agent deadlocked on re-entrant session_store.read()");
+        assert!(result.is_err(), "stranger must be refused: {result:?}");
+        writer_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued Room writer must complete after stranger refusal");
     }
 }
