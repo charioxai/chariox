@@ -2725,6 +2725,22 @@ class PageHangRecoveryTest(unittest.TestCase):
         self.assertEqual(ctrl3.on_cover_release_timeout(2.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
         self.assertEqual(neutral3[-1], True)
 
+    def test_repeated_page_shows_never_postpone_call_cover_deadline(self):
+        # Repeated toplevel events while a call rings on a lit lock screen must not reset the 1 s deadline.
+        ctrl, neutral = self._make()
+        ctrl.set_initial_lock(True, True, 0.0)
+        ctrl.on_page_shows((True, False), 1.0)
+        ctrl.on_call_waits(True, 2.0)
+        ctrl.on_call_state(True, False, 2.0)
+        deadline = ctrl._cover_release_deadline
+        self.assertEqual(deadline, 2.0 + ks.NEUTRAL_AFTER_SECS)
+        for step in range(1, 15):
+            ctrl.on_page_shows((True, False), 2.0 + step * 0.05)
+        self.assertEqual(ctrl._cover_release_deadline, deadline)
+        self.assertEqual(ctrl.on_cover_release_timeout(deadline), "neutral")
+        self.assertTrue(ctrl.cover_neutral)
+        self.assertEqual(neutral[-1], True)
+
 
 if __name__ == "__main__":
     unittest.main()
