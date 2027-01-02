@@ -41,12 +41,12 @@ pub use mcp_config::{materialize_runtime_claude_mcp_config, ClaudeMcpConfigFile}
 use native_tui::claude_native_tui_args;
 pub(super) use native_tui::prepare_claude_native_tui_files;
 pub use native_tui::{
-    claude_native_hidden_context_room, claude_native_permission_interaction_id,
-    ensure_claude_native_hidden_context_fits, fit_claude_native_hidden_context,
-    is_claude_native_permission, CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES,
-    CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS, CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS,
-    CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES, CLAUDE_PANE_STATUS_FILE_ENV,
-    CLAUDE_TERMINAL_MODEL_FILE_ENV, CLAUDE_TERMINAL_MODE_FILE_ENV,
+    claude_hidden_context_carries_owner_cancellations, claude_native_hidden_context_room,
+    claude_native_permission_interaction_id, ensure_claude_native_hidden_context_fits,
+    fit_claude_native_hidden_context, is_claude_native_permission,
+    CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES, CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS,
+    CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS, CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
+    CLAUDE_PANE_STATUS_FILE_ENV, CLAUDE_TERMINAL_MODEL_FILE_ENV, CLAUDE_TERMINAL_MODE_FILE_ENV,
 };
 pub use project_trust::trusted_workspace_notice;
 use project_trust::{ClaudeStateUpdate, StateChange};

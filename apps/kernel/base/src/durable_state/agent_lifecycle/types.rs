@@ -898,6 +898,27 @@ pub enum Operation {
         registration_id: String,
         label: String,
     },
+    /// Records that `prompt` carries passive `work_cancelled` notices up to `through_sequence`.
+    RecordCancellationNoticeTurn {
+        room: String,
+        agent: String,
+        prompt: String,
+        through_sequence: u64,
+    },
+    /// Records that `prompt` actually reached the provider so its carried cancellation notices
+    /// can settle automatically when the turn ends.
+    MarkCancellationNoticeTurnDelivered {
+        room: String,
+        agent: String,
+        prompt: String,
+    },
+    /// Clears the tracking row when provider context fitting omitted or stripped the specific
+    /// cancellation notices before delivery, keeping those notices pending for the next turn.
+    ClearCancellationNoticeTurn {
+        room: String,
+        agent: String,
+        prompt: String,
+    },
     /// An agent of another kernel follows `agent` of `room` here; an older generation of the
     /// same subscription changes nothing.
     FollowPeer {

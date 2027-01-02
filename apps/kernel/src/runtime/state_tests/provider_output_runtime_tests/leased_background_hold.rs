@@ -230,6 +230,7 @@ fn completion(message_id: &str, home_prompt_id: Option<&str>) -> RelayProjectedC
     RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
+        owner_cancellations_delivered: false,
         message_id: message_id.into(),
         completed_at_ms: crate::session::unix_epoch_ms(),
         home_prompt_id: home_prompt_id.map(str::to_owned),
@@ -744,6 +745,7 @@ async fn a_failed_leased_notification_turn_fails_the_held_task_instead_of_settli
     let failed_notif = RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
+        owner_cancellations_delivered: false,
         message_id: format!(
             "{}worker:failed-1",
             crate::transport::relay_peer::LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX

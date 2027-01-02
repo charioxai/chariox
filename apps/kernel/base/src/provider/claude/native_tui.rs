@@ -76,47 +76,79 @@ pub fn ensure_claude_native_hidden_context_fits(
     })
 }
 
-// MP-08 / MP-10 / MP-11: optional home replay is sized against the complete worker turn.
-pub fn fit_claude_native_hidden_context(
+/// Generic 1-line fallback used only when the specific cancellation block does not fit Claude's
+/// native hidden-context budget. Because this line omits which work/waits were cancelled, turns
+/// that fall back to it (or drop the block completely) do not settle the underlying notices —
+/// they remain pending until a turn delivers the real notice details.
+const COMPACT_OWNER_CANCELLATIONS: &str = "<chariox-owner-cancellations>Earlier work or waits were cancelled; keep them cancelled.</chariox-owner-cancellations>";
+
+fn find_owner_cancellations_span(hidden_context: &str) -> Option<(usize, usize)> {
+    let open = crate::prompt_assembly::OWNER_CANCELLATIONS_OPEN;
+    let close = crate::prompt_assembly::OWNER_CANCELLATIONS_CLOSE;
+    let close_start = hidden_context.rfind(close)?;
+    let start = hidden_context[..close_start].rfind(open)?;
+    Some((start, close_start + close.len()))
+}
+
+/// True when `hidden_context` still carries the specific `<chariox-owner-cancellations>` notice
+/// details rather than having dropped them or replaced them with the generic 1-line fallback.
+pub fn claude_hidden_context_carries_owner_cancellations(hidden_context: &str) -> bool {
+    let Some((start, end)) = find_owner_cancellations_span(hidden_context) else {
+        return false;
+    };
+    &hidden_context[start..end] != COMPACT_OWNER_CANCELLATIONS
+}
+
+fn replace_owner_cancellations_block(hidden_context: &str, replacement: &str) -> Option<String> {
+    let (start, end) = find_owner_cancellations_span(hidden_context)?;
+    if replacement.is_empty() {
+        let prefix = hidden_context[..start].trim_end_matches('\n');
+        let suffix = hidden_context[end..].trim_start_matches('\n');
+        let joined = match (prefix.is_empty(), suffix.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => suffix.to_string(),
+            (false, true) => prefix.to_string(),
+            (false, false) => format!("{prefix}\n{suffix}"),
+        };
+        return Some(joined);
+    }
+    if &hidden_context[start..end] == replacement {
+        return None;
+    }
+    Some(format!(
+        "{}{replacement}{}",
+        &hidden_context[..start],
+        &hidden_context[end..]
+    ))
+}
+
+fn fit_recreated_lease_context(
     provider_run_id: &str,
-    mut hidden_context: String,
-) -> Result<String, DaemonError> {
-    if ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context).is_ok() {
-        return Ok(hidden_context);
-    }
-    if let Some(fitted) = crate::prompt_assembly::fit_task_recovery_context_to_budget(
-        &hidden_context,
-        CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
-    ) {
-        hidden_context = fitted;
-        if ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context).is_ok() {
-            return Ok(hidden_context);
-        }
-    }
+    hidden_context: &str,
+) -> Result<Option<String>, DaemonError> {
     let open = crate::prompt_assembly::RECREATED_LEASE_CONTEXT_OPEN;
     let close = crate::prompt_assembly::RECREATED_LEASE_CONTEXT_CLOSE;
     let Some(start) = hidden_context.find(open) else {
-        ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context)?;
-        return Ok(hidden_context);
+        return Ok(None);
     };
     let body_start = start + open.len();
     let Some(body_end) = hidden_context[body_start..]
         .find(close)
         .map(|end| body_start + end)
     else {
-        ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context)?;
-        return Ok(hidden_context);
+        return Ok(None);
     };
     let prefix = &hidden_context[..start];
     let suffix = &hidden_context[body_end + close.len()..];
     let required = format!("{prefix}{suffix}");
     // Mandatory origin, skill, attachment and prompt assembly instructions are never truncated.
-    ensure_claude_native_hidden_context_fits(provider_run_id, &required)?;
+    if ensure_claude_native_hidden_context_fits(provider_run_id, &required).is_err() {
+        return Ok(None);
+    }
     let capacity = CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS * (CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES - 3);
     let room = capacity.saturating_sub(required.len() + open.len() + close.len());
     if room == 0 {
-        ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context)?;
-        return Ok(hidden_context);
+        return Ok(None);
     }
     let body = &hidden_context[body_start..body_end];
     const TRUNCATED: &str = "[truncated]\n";
@@ -124,8 +156,7 @@ pub fn fit_claude_native_hidden_context(
     // summaries, trimming the start at a UTF-8 boundary and disclosing the cut.
     let keep = room.saturating_sub(TRUNCATED.len());
     if keep == 0 {
-        ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context)?;
-        return Ok(hidden_context);
+        return Ok(None);
     }
     let latest_start = body
         .find("\nLatest turn:\n")
@@ -139,8 +170,7 @@ pub fn fit_claude_native_hidden_context(
     }
     if !latest.is_empty() && latest_end <= "Latest turn:\n".len() {
         // A header without any latest-turn detail is not a usable replay.
-        ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context)?;
-        return Ok(hidden_context);
+        return Ok(None);
     }
     let prior_room = keep - latest_end;
     let mut begin = prior.len().saturating_sub(prior_room);
@@ -153,7 +183,56 @@ pub fn fit_claude_native_hidden_context(
         &latest[..latest_end]
     );
     ensure_claude_native_hidden_context_fits(provider_run_id, &fitted)?;
-    Ok(fitted)
+    Ok(Some(fitted))
+}
+
+fn fit_recovery_and_lease_context(
+    provider_run_id: &str,
+    mut hidden_context: String,
+) -> Result<Option<String>, DaemonError> {
+    if let Some(fitted) = crate::prompt_assembly::fit_task_recovery_context_to_budget(
+        &hidden_context,
+        CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
+    ) {
+        hidden_context = fitted;
+        if ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context).is_ok() {
+            return Ok(Some(hidden_context));
+        }
+    }
+    fit_recreated_lease_context(provider_run_id, &hidden_context)
+}
+
+// MP-08 / MP-10 / MP-11: optional home replay, task recovery and passive cancellation notices
+// are sized against the complete worker turn so none can block a message from being delivered.
+pub fn fit_claude_native_hidden_context(
+    provider_run_id: &str,
+    mut hidden_context: String,
+) -> Result<String, DaemonError> {
+    if ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context).is_ok() {
+        return Ok(hidden_context);
+    }
+    if let Some(compacted) =
+        replace_owner_cancellations_block(&hidden_context, COMPACT_OWNER_CANCELLATIONS)
+    {
+        hidden_context = compacted;
+        if ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context).is_ok() {
+            return Ok(hidden_context);
+        }
+    }
+    if let Some(fitted) = fit_recovery_and_lease_context(provider_run_id, hidden_context.clone())? {
+        return Ok(fitted);
+    }
+    // Passive cancellation notices must never push out mandatory context or stop delivery.
+    if let Some(stripped) = replace_owner_cancellations_block(&hidden_context, "") {
+        if ensure_claude_native_hidden_context_fits(provider_run_id, &stripped).is_ok() {
+            return Ok(stripped);
+        }
+        if let Some(fitted) = fit_recovery_and_lease_context(provider_run_id, stripped)? {
+            return Ok(fitted);
+        }
+    }
+    ensure_claude_native_hidden_context_fits(provider_run_id, &hidden_context)?;
+    Ok(hidden_context)
 }
 
 pub struct ClaudeNativeTuiFiles {
@@ -501,11 +580,13 @@ mod tests {
     };
 
     use super::{
-        claude_native_hidden_context_room, claude_native_hook_handler, claude_native_tui_args,
+        claude_hidden_context_carries_owner_cancellations, claude_native_hidden_context_room,
+        claude_native_hook_handler, claude_native_tui_args,
         ensure_claude_native_hidden_context_fits, fit_claude_native_hidden_context,
         prepare_claude_native_tui_files, ClaudeNativeTuiFiles, CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES,
         CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS, CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES,
         CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS, CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES,
+        COMPACT_OWNER_CANCELLATIONS,
     };
     use crate::error::DaemonError;
 
@@ -2269,5 +2350,57 @@ mod tests {
             fitted.len(),
             CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES
         );
+    }
+
+    #[test]
+    fn fit_claude_native_hidden_context_compacts_or_drops_owner_cancellations_before_failing() {
+        let base = "m".repeat(CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES - 500);
+        let large_notice = format!(
+            "{}{}{}",
+            crate::prompt_assembly::OWNER_CANCELLATIONS_OPEN,
+            "c".repeat(1_800),
+            crate::prompt_assembly::OWNER_CANCELLATIONS_CLOSE
+        );
+        let with_large = format!("{base}\n{large_notice}");
+        assert!(ensure_claude_native_hidden_context_fits("run-1", &with_large).is_err());
+
+        let compacted = fit_claude_native_hidden_context("run-1", with_large).unwrap();
+        assert!(ensure_claude_native_hidden_context_fits("run-1", &compacted).is_ok());
+        assert!(compacted.contains(&base));
+        assert!(compacted.contains(COMPACT_OWNER_CANCELLATIONS));
+        assert!(
+            !claude_hidden_context_carries_owner_cancellations(&compacted),
+            "generic 1-line fallback must not mark specific notices as delivered"
+        );
+
+        // Quoted earlier tags in base context must not be corrupted when compacting the trailing
+        // kernel-emitted owner-cancellations block.
+        let quoted = format!(
+            "quoted {}example{} {}\n{large_notice}",
+            crate::prompt_assembly::OWNER_CANCELLATIONS_OPEN,
+            crate::prompt_assembly::OWNER_CANCELLATIONS_CLOSE,
+            "q".repeat(CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES - 500),
+        );
+        let fitted_quoted = fit_claude_native_hidden_context("run-1", quoted).unwrap();
+        assert!(ensure_claude_native_hidden_context_fits("run-1", &fitted_quoted).is_ok());
+        assert!(fitted_quoted
+            .contains("quoted <chariox-owner-cancellations>example</chariox-owner-cancellations>"));
+        assert!(fitted_quoted.ends_with(COMPACT_OWNER_CANCELLATIONS));
+        assert!(!claude_hidden_context_carries_owner_cancellations(
+            &fitted_quoted
+        ));
+
+        // Even when mandatory context leaves fewer bytes than the 1-line compact notice,
+        // passive cancellation notices drop rather than blocking delivery.
+        let tight = "m".repeat(CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES - 20);
+        let over_tight = format!("{tight}\n{large_notice}");
+        let dropped = fit_claude_native_hidden_context("run-1", over_tight).unwrap();
+        assert!(ensure_claude_native_hidden_context_fits("run-1", &dropped).is_ok());
+        assert_eq!(dropped, tight);
+        assert!(!dropped.contains(crate::prompt_assembly::OWNER_CANCELLATIONS_OPEN));
+        assert!(!claude_hidden_context_carries_owner_cancellations(&dropped));
+        assert!(claude_hidden_context_carries_owner_cancellations(&format!(
+            "{base}\n{large_notice}"
+        )));
     }
 }

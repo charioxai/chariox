@@ -1121,6 +1121,20 @@ impl<'a> RemoteLeaseRuntime<'a> {
             PromptSubmissionOutcome::Started { prompt }
             | PromptSubmissionOutcome::Queued { prompt } => prompt,
         };
+        if crate::provider::claude_hidden_context_carries_owner_cancellations(
+            &hidden_system_context,
+        ) {
+            // Track whether specific owner-cancellation details survive worker-side provider
+            // context fitting and delivery so the completion receipt can confirm settlement.
+            self.app.durable_state.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::RecordCancellationNoticeTurn {
+                    room: leased_agent.backing_session_id.clone(),
+                    agent: leased_agent.backing_agent_id.clone(),
+                    prompt: accepted_prompt.id().to_string(),
+                    through_sequence: 0,
+                },
+            )?;
+        }
         if let Some(mut receipt) = home_prompt_id.as_deref().and_then(|home| {
             self.app
                 .worker_prompt_receipts
@@ -1933,6 +1947,25 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 &leased_agent.backing_agent_id,
             )?
             .and_then(|active| self.cancelled_leased_prompt_provider_run_id(leased_agent, &active)))
+    }
+
+    /// True when the worker both kept specific `<chariox-owner-cancellations>` details through
+    /// provider fitting and delivered `backing_prompt_id` to the provider.
+    pub fn leased_prompt_owner_cancellations_delivered(
+        &self,
+        leased_agent_id: &str,
+        backing_prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let leased_agent = self.app.leased_agents.get(leased_agent_id).ok_or_else(|| {
+            DaemonError::LeasedAgentNotFound {
+                leased_agent_id: leased_agent_id.to_string(),
+            }
+        })?;
+        self.app.owner_cancellations_delivered_for_turn(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            backing_prompt_id,
+        )
     }
 
     /// Settles whichever prompt is active on the leased agent, with no identity

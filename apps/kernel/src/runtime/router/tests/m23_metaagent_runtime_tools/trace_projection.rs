@@ -489,6 +489,7 @@ async fn remote_runtime_projection_records_metaagent_turn_completion_event() {
                 completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "assistant-msg-1".to_string(),
                     completed_at_ms: 1234,

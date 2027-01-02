@@ -968,6 +968,12 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                             provider_run_id,
                             &context,
                         )?;
+                        self.clear_unsent_cancellation_notices_if_omitted(
+                            session_id,
+                            &agent_id,
+                            dispatch_prompt_id,
+                            &context,
+                        )?;
                         if let Some(request_id) =
                             event.get("hook_context_request_id").and_then(Value::as_str)
                         {
@@ -1020,6 +1026,15 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                             context_file,
                             &format!("accepted:{dispatch_prompt_id}"),
                         );
+                        if crate::provider::claude_hidden_context_carries_owner_cancellations(
+                            &context,
+                        ) {
+                            self.mark_cancellation_notice_turn_delivered(
+                                session_id,
+                                &agent_id,
+                                dispatch_prompt_id,
+                            );
+                        }
                         self.consume_accepted_failed_request_context(
                             session_id,
                             &agent_id,
@@ -2441,6 +2456,87 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
         Ok(ClaudeNativeDispatchAttempt::AwaitingInjection)
     }
 
+    pub(super) fn mark_cancellation_notice_turn_delivered(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) {
+        if self
+            .app
+            .agents
+            .get_agent(agent_id)
+            .ok()
+            .is_some_and(|agent| agent.remote_execution().is_some())
+        {
+            return;
+        }
+        if self
+            .app
+            .durable_state
+            .has_undelivered_cancellation_notice_turn(session_id, agent_id, prompt_id)
+            .unwrap_or(false)
+        {
+            let _ = self.app.durable_state.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::MarkCancellationNoticeTurnDelivered {
+                    room: session_id.to_string(),
+                    agent: agent_id.to_string(),
+                    prompt: prompt_id.to_string(),
+                },
+            );
+        }
+    }
+
+    fn clear_unsent_cancellation_notices_if_omitted(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        context: &str,
+    ) -> Result<(), DaemonError> {
+        let key = (
+            session_id.to_string(),
+            agent_id.to_string(),
+            prompt_id.to_string(),
+        );
+        if crate::provider::claude_hidden_context_carries_owner_cancellations(context) {
+            self.app.omitted_cancellation_notice_turns.remove(&key);
+            return Ok(());
+        }
+        let has_tracking = match self
+            .app
+            .durable_state
+            .has_cancellation_notice_turn(session_id, agent_id, prompt_id)
+        {
+            Ok(has) => has,
+            Err(error) => {
+                // Fail closed in memory so a transient lookup error cannot leave a stale
+                // `delivered=1` row confirming omitted cancellation details.
+                self.app.omitted_cancellation_notice_turns.insert(key);
+                return Err(error);
+            }
+        };
+        if !has_tracking {
+            // Ordinary turn with no cancellation notices: do not allocate an in-memory fence.
+            self.app.omitted_cancellation_notice_turns.remove(&key);
+            return Ok(());
+        }
+        // Fail closed in memory before DELETE; once SQLite confirms deletion, remove the fence
+        // because no row remains for a later `delivered=1` update to match.
+        self.app
+            .omitted_cancellation_notice_turns
+            .insert(key.clone());
+        self.app.durable_state.agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::ClearCancellationNoticeTurn {
+                room: session_id.to_string(),
+                agent: agent_id.to_string(),
+                prompt: prompt_id.to_string(),
+            },
+        )?;
+        self.app.omitted_cancellation_notice_turns.remove(&key);
+        Ok(())
+    }
+
     fn consume_accepted_failed_request_context(
         &mut self,
         session_id: &str,
@@ -2877,6 +2973,13 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                 prompt,
                 &skill_context,
                 handoff_room,
+            )?;
+        } else if let Some(agent_id) = provider_run.agent_instance_id() {
+            self.clear_unsent_cancellation_notices_if_omitted(
+                session_id,
+                agent_id,
+                prompt.id,
+                &hidden_context,
             )?;
         }
         fs::write(context_file, hidden_context).map_err(|error| DaemonError::ProviderProtocol {

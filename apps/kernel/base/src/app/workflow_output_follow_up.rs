@@ -603,6 +603,7 @@ mod tests {
                     completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         message_id: format!("completion-{home_prompt_id}"),
                         completed_at_ms: crate::session::unix_epoch_ms(),
                         home_prompt_id: Some(home_prompt_id.into()),
@@ -838,6 +839,7 @@ mod tests {
                         completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                             model_usage: Vec::new(),
                             background_notifications: Vec::new(),
+                            owner_cancellations_delivered: false,
                             message_id: format!("completion-{id}"),
                             completed_at_ms: crate::session::unix_epoch_ms(),
                             home_prompt_id: Some(id.into()),

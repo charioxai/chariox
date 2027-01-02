@@ -433,6 +433,16 @@ pub(crate) async fn relay_leased_agent_provider_termination(
         .await
 }
 
+pub(crate) async fn relay_leased_prompt_owner_cancellations_delivered(
+    runtime_state: &KernelRuntimeState,
+    leased_agent_id: &str,
+    backing_prompt_id: &str,
+) -> Result<bool, DaemonError> {
+    runtime_state
+        .relay_leased_prompt_owner_cancellations_delivered(leased_agent_id, backing_prompt_id)
+        .await
+}
+
 pub(crate) fn relay_provider_run_terminal_diagnostic(
     provider_run_projection: &ProviderRunProjectionStore,
     provider_run_id: &str,

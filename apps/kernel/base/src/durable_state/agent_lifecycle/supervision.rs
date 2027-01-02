@@ -1221,14 +1221,13 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let retry_wake = resume && t.wait.is_some() && pending_refused_wake(tx, &t)?;
             let blocked_revision = t.blocked_revision;
             super::goals::clock(&mut t, now);
-            t.state = if retry_wake {
-                ExecutionState::Waiting
-            } else if resume {
-                ExecutionState::Working
+            if resume {
+                t.state = if retry_wake {
+                    ExecutionState::Waiting
+                } else {
+                    ExecutionState::Working
+                };
             } else {
-                ExecutionState::Cancelled
-            };
-            if !resume {
                 let reason = if initiator == CancelInitiator::Agent {
                     CancelReason::Agent
                 } else {
@@ -1403,6 +1402,9 @@ pub fn cancel_intent(
     task: &mut AgentTaskExecution,
     reason: CancelReason,
 ) -> Result<(), DaemonError> {
+    // If this turn already reached the provider carrying earlier cancellation notices, settle
+    // those older notices now before recording any new notice for this stopped task.
+    super::cancel_notices::turn_ended(tx, &task.room_id, &task.agent_id, &task.prompt_id, true)?;
     super::goals::clock(task, crate::session::unix_epoch_ms());
     if let Some(g) = &mut task.goal {
         g.next_check_in_ms = None;
@@ -1478,7 +1480,7 @@ pub fn cancel_intent(
         }),
     );
     // A cancellation is context for the next turn, never a new turn that
-    // revives stopped work. It remains in the inbox until the agent handles it.
+    // revives stopped work. The kernel settles it once a delivered turn ends.
     event(tx, notice)?;
     Ok(())
 }

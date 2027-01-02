@@ -14,6 +14,9 @@ mod batch_task_tests;
 #[cfg(test)]
 mod batch_tests;
 #[cfg(test)]
+mod cancel_notice_tests;
+mod cancel_notices;
+#[cfg(test)]
 mod catalog_continuation_tests;
 #[cfg(test)]
 mod child_decision_migration_tests;
@@ -98,6 +101,10 @@ mod told_answers;
 mod transition_log;
 mod transitions;
 mod types;
+pub use cancel_notices::{
+    render_owner_cancellations_context, CancellationNoticeSummary, MAX_CANCELLATION_CONTEXT_BYTES,
+    MAX_FULL_CANCELLATION_NOTICES,
+};
 pub use delivery::{batch_woken_task, woken_task};
 pub use types::{DelegateGoneReason, ReplyOutcome};
 #[cfg(test)]
@@ -275,6 +282,7 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     leased_processes::initialize(db)?;
     worker_stops::initialize(db)?;
     settled_waits::repair_quarantined_expired_waits(db)?;
+    cancel_notices::initialize(db)?;
     workflow_tasks::initialize(db)
 }
 

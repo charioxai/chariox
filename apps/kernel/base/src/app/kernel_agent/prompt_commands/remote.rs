@@ -247,6 +247,7 @@ impl<'a> KernelAgentService<'a> {
                     provider_diagnostic,
                     git_observations,
                     workspace_live_sync_change,
+                    owner_cancellations_delivered,
                     ..
                 } => {
                     revalidate(self.app)?;
@@ -269,6 +270,25 @@ impl<'a> KernelAgentService<'a> {
                         );
                     }
                     revalidate(self.app)?;
+                    if owner_cancellations_delivered
+                        && self
+                            .app
+                            .durable_state
+                            .has_undelivered_cancellation_notice_turn(
+                                &session_id,
+                                &agent_id,
+                                expected_prompt.id(),
+                            )
+                            .unwrap_or(false)
+                    {
+                        let _ = self.app.durable_state.agent_lifecycle(
+                            crate::durable_state::agent_lifecycle::Operation::MarkCancellationNoticeTurnDelivered {
+                                room: session_id.clone(),
+                                agent: agent_id.clone(),
+                                prompt: expected_prompt.id().to_string(),
+                            },
+                        );
+                    }
                     let native_failure = provider_termination
                         .as_ref()
                         .and_then(|t| t.failure.clone());

@@ -153,6 +153,7 @@ impl RemoteQueueFixture {
             completions: vec![RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "first-turn-completed".to_string(),
                 completed_at_ms: crate::session::unix_epoch_ms(),

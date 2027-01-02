@@ -1,6 +1,6 @@
 {
   "local_protocol": 1144,
-  "peer_protocol": 494,
+  "peer_protocol": 510,
   "list": {
     "ListArchivedSessions": null
   },

@@ -1188,6 +1188,7 @@ mod mp11_drain_tests {
             completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 message_id: format!(
                     "{}run:1",
                     crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX

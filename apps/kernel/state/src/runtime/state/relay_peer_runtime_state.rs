@@ -1640,6 +1640,20 @@ impl KernelRuntimeState {
         .await
     }
 
+    pub async fn relay_leased_prompt_owner_cancellations_delivered(
+        &self,
+        leased_agent_id: &str,
+        backing_prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let leased_agent_id = leased_agent_id.to_string();
+        let backing_prompt_id = backing_prompt_id.to_string();
+        self.with_app_side_effect(move |app| {
+            RemoteLeaseRuntime::new(app)
+                .leased_prompt_owner_cancellations_delivered(&leased_agent_id, &backing_prompt_id)
+        })
+        .await
+    }
+
     pub async fn try_pump_relay_leased_runtime_projections(
         &self,
     ) -> Result<Option<Vec<(String, RelayPeerEvent)>>, DaemonError> {
@@ -1772,6 +1786,13 @@ impl KernelRuntimeState {
                     .map(|prompt| (prompt.clone(), completion.background_notifications.clone()))
             })
             .collect::<Vec<_>>();
+        let owner_cancellations_delivered = completions
+            .iter()
+            .filter(|completion| {
+                !completion.is_notification_end() && completion.owner_cancellations_delivered
+            })
+            .filter_map(|completion| completion.home_prompt_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
 
         let provider_auth_observation = provider_run.as_ref().and_then(|run| {
             remote_provider_auth_observation(
@@ -1881,6 +1902,13 @@ impl KernelRuntimeState {
             );
             // Only a completion accepted for this home prompt can carry its native consumption.
             for completion in &outcome.completions {
+                if owner_cancellations_delivered.contains(completion.completed.id()) {
+                    self.owned.mark_cancellation_notice_turn_delivered(
+                        &session_id,
+                        &agent_id,
+                        completion.completed.id(),
+                    );
+                }
                 let notifications = background_notifications
                     .iter()
                     .filter(|(prompt, _)| prompt == completion.completed.id())

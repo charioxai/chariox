@@ -128,6 +128,7 @@ fn assert_stale_worker_snapshot_preserves_selected_profile(active_worker_run: Op
                 completions: vec![RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "old-completion".into(),
                     completed_at_ms: crate::session::unix_epoch_ms(),
@@ -334,6 +335,7 @@ fn remote_workflow_completion_preserves_worker_provider_failure_diagnostic() {
                 completions: vec![RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "failed-turn-1".into(),
                     completed_at_ms: crate::session::unix_epoch_ms(),
@@ -445,6 +447,7 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
     let projected_completion = RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
+        owner_cancellations_delivered: false,
         failure: None,
         message_id: "assistant-msg-1".to_string(),
         completed_at_ms,
@@ -633,6 +636,7 @@ fn remote_runtime_projection_preserves_authoritative_provider_termination() {
                 completions: vec![RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "provider-exit-1".to_string(),
                     completed_at_ms: 9_999,
@@ -697,6 +701,7 @@ fn stale_remote_completion_replay_does_not_complete_the_next_prompt() {
     let stale_completion = RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
+        owner_cancellations_delivered: false,
         failure: None,
         message_id: "assistant-msg-1".to_string(),
         completed_at_ms: 1234,
@@ -810,6 +815,7 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
                 completions: vec![RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "prior-native-completion".to_string(),
                     completed_at_ms: 1234,
@@ -845,6 +851,7 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
                 completions: vec![RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "current-home-completion".to_string(),
                     completed_at_ms: 5678,
@@ -883,6 +890,7 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
                 completions: vec![RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "native-completion".to_string(),
                     completed_at_ms: 6789,
@@ -1039,6 +1047,7 @@ fn assert_leased_usage_model_with_runs(
         completions: vec![RelayProjectedCompletion {
             model_usage: Vec::new(),
             background_notifications: Vec::new(),
+            owner_cancellations_delivered: false,
             failure: None,
             message_id: "usage-completion".into(),
             completed_at_ms: 1234,

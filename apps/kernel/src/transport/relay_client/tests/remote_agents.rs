@@ -340,6 +340,7 @@ async fn public_remote_completion_preserves_worker_termination_async(already_set
             provider_termination: Some(termination),
             git_observations: Vec::new(),
             workspace_live_sync_change: None,
+            owner_cancellations_delivered: false,
             completion: crate::session::PromptCompletion {
                 completed: active_prompt,
                 started_next: None,
@@ -3378,6 +3379,7 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
         completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
             model_usage: Vec::new(),
             background_notifications: Vec::new(),
+            owner_cancellations_delivered: false,
             failure: None,
             message_id: "promoted-worker-completion".into(),
             completed_at_ms: crate::session::unix_epoch_ms(),

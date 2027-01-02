@@ -2135,12 +2135,20 @@ pub(super) async fn handle_daemon_peer_request_inner(
                                 } else {
                                     (Vec::new(), None)
                                 };
+                            let owner_cancellations_delivered = router
+                                .relay_leased_prompt_owner_cancellations_delivered(
+                                    &leased_agent_id,
+                                    completion.completed.id(),
+                                )
+                                .await
+                                .unwrap_or(false);
                             RelayPeerResponse::LeasedPromptCompleted {
                                 provider_run_id,
                                 provider_diagnostic,
                                 provider_termination,
                                 git_observations,
                                 workspace_live_sync_change,
+                                owner_cancellations_delivered,
                                 completion,
                             }
                         }

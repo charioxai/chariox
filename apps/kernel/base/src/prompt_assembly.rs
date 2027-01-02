@@ -9,6 +9,8 @@ pub use task_recovery::{
 // MP-08 / MP-10 / MP-11: identify only optional recreated-lease replay.
 pub const RECREATED_LEASE_CONTEXT_OPEN: &str = "<chariox_context_handoff>\nChariox reconstructed this bounded background from home history after worker lease recreation. The active user request is supplied separately.\n\n";
 pub const RECREATED_LEASE_CONTEXT_CLOSE: &str = "\n</chariox_context_handoff>";
+pub const OWNER_CANCELLATIONS_OPEN: &str = "<chariox-owner-cancellations>";
+pub const OWNER_CANCELLATIONS_CLOSE: &str = "</chariox-owner-cancellations>";
 
 use std::collections::BTreeMap;
 use std::fs;

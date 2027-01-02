@@ -379,6 +379,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 .map_err(sql)?;
             tx.execute("DELETE FROM agent_task_workflows WHERE task_id=?1", [&task])
                 .map_err(sql)?;
+            super::cancel_notices::turn_ended(tx, &t.room_id, &t.agent_id, &t.prompt_id, false)?;
             Ok(Outcome::Saved)
         }
         Operation::ReconcileFailedWorkflow {
@@ -831,6 +832,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     save(tx, &t)?;
                 }
                 super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
+                super::cancel_notices::turn_ended(tx, &t.room_id, &t.agent_id, &prompt, false)?;
                 super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
                 return Ok(Outcome::Task(t));
             }
@@ -850,6 +852,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             save(tx, &t)?;
             super::supervision::record_block_cause(tx, &t, true)?;
             super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
+            super::cancel_notices::turn_ended(tx, &t.room_id, &t.agent_id, &prompt, false)?;
             super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, false)?;
             Ok(Outcome::Task(t))
         }
@@ -859,6 +862,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 return Err(error("stale held-turn end"));
             }
             super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
+            super::cancel_notices::turn_ended(tx, &t.room_id, &t.agent_id, &prompt, true)?;
             super::replies::held_turn_ended(tx, &t.room_id, &t.task_id, &prompt)?;
             super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
             Ok(Outcome::Task(t))
@@ -880,6 +884,13 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     // Refusing it would keep the ended turn "settling" and the continuation
                     // queued behind it for good.
                     if let Some(task) = continued_past(tx, &room, &agent, &prompt)? {
+                        super::cancel_notices::turn_ended(
+                            tx,
+                            &task.room_id,
+                            &task.agent_id,
+                            &prompt,
+                            true,
+                        )?;
                         return Ok(Outcome::Settled {
                             task,
                             correction: false,
@@ -892,6 +903,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 return Err(error("stale provider settlement"));
             }
             super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
+            super::cancel_notices::turn_ended(tx, &t.room_id, &t.agent_id, &prompt, true)?;
             // The turn ended here, whether its task now finishes, parks or corrects.
             super::replies::turn_ended(tx, &t.room_id, &t.task_id, &prompt, !cancelled)?;
             if matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled)
@@ -1088,6 +1100,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::PeerSourceLost { .. }
         | Operation::PeerOutboxDelivered { .. }
         | Operation::PeerOutboxRetry { .. }) => super::peer_follows::apply(tx, op),
+        op @ (Operation::RecordCancellationNoticeTurn { .. }
+        | Operation::MarkCancellationNoticeTurnDelivered { .. }
+        | Operation::ClearCancellationNoticeTurn { .. }) => super::cancel_notices::apply(tx, op),
         Operation::RememberPeerRequest {
             kernel,
             request_id,
