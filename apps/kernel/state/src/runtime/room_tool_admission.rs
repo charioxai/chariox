@@ -128,6 +128,7 @@ pub fn command(tokens: &[String]) -> Result<(), DaemonError> {
                         v.as_str(),
                         "list"
                             | "rename"
+                            | "mode"
                             | "set-default"
                             | "default"
                             | "use-on"

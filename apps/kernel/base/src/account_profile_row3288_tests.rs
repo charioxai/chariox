@@ -226,6 +226,7 @@ fn row3288_legacy_entries_migrate_on_load_leaving_explicit_names_untouched() {
             signed_in_once: Some(true),
             lineage_id: None,
             label_stamp: None,
+            claude_mode_stamp: None,
         }
     };
 

@@ -1003,6 +1003,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
             "provider_account.native.import"
         }
         LocalDaemonRequest::RenameProviderAccountProfile(_) => "provider_account.rename",
+        LocalDaemonRequest::SetProviderAccountClaudeMode(_) => "provider_account.claude_mode.set",
         LocalDaemonRequest::SetDefaultProviderAccountProfile(_) => "provider_account.default.set",
         LocalDaemonRequest::RefreshProviderAccountProfile(_) => "provider_account.refresh",
         LocalDaemonRequest::RemoveProviderAccountProfile(_) => "provider_account.remove",

@@ -916,6 +916,7 @@ pub fn request_session_scope(request: &LocalDaemonRequest) -> Option<SessionMemb
         | LocalDaemonRequest::LinkProviderAccountProfile(_)
         | LocalDaemonRequest::ImportNativeProviderAccountProfile(_)
         | LocalDaemonRequest::RenameProviderAccountProfile(_)
+        | LocalDaemonRequest::SetProviderAccountClaudeMode(_)
         | LocalDaemonRequest::SetDefaultProviderAccountProfile(_)
         | LocalDaemonRequest::RefreshProviderAccountProfile(_)
         | LocalDaemonRequest::RemoveProviderAccountProfile(_)

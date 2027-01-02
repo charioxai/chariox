@@ -184,7 +184,8 @@ export function clearProviderRegistry(): void {
 /** The provider an id belongs to, naming it directly or through one of its backends, or null for an id no provider claims. */
 export function providerFamilyId(providerId: string): string | null {
   const id = providerId.trim().toLowerCase()
-  return entryByIdOrBackend.get(id)?.id ?? null
+  const canonical = canonicalCatalogBackendProviderId(id)
+  return entryByIdOrBackend.get(canonical)?.id ?? entryByIdOrBackend.get(id)?.id ?? null
 }
 
 function fallbackProviderLabel(id: string): string {
@@ -328,17 +329,22 @@ export function readStoredProviderRegistry(value: unknown): ProviderRegistryEntr
 
 /** A provider's own name (Claude for claude, claude-p and claude-headless alike), as the kernel names it. */
 export function providerFamilyName(providerId: string): string {
-  return entryByIdOrBackend.get(providerId)?.display_name ?? providerId
+  const canonical = canonicalCatalogBackendProviderId(providerId)
+  return entryByIdOrBackend.get(canonical)?.display_name ?? entryByIdOrBackend.get(providerId)?.display_name ?? providerId
 }
 
 /** Sign-in methods advertised by the kernel for `providerId`, or empty when the kernel omitted them. */
 export function providerLoginMethods(providerId: string): readonly ProviderLoginMethodEntry[] {
-  return entryByIdOrBackend.get(providerId.trim().toLowerCase())?.login_methods ?? []
+  const normalized = providerId.trim().toLowerCase()
+  const canonical = canonicalCatalogBackendProviderId(normalized)
+  return entryByIdOrBackend.get(canonical)?.login_methods ?? entryByIdOrBackend.get(normalized)?.login_methods ?? []
 }
 
 /** Whether the kernel's provider entry reports plan/quota usage meters (defaults to `true` when omitted by an older kernel). */
 export function providerReportsUsageMeters(providerId: string): boolean {
-  return entryByIdOrBackend.get(providerId.trim().toLowerCase())?.reports_usage_meters ?? true
+  const normalized = providerId.trim().toLowerCase()
+  const canonical = canonicalCatalogBackendProviderId(normalized)
+  return entryByIdOrBackend.get(canonical)?.reports_usage_meters ?? entryByIdOrBackend.get(normalized)?.reports_usage_meters ?? true
 }
 
 /** Where a provider stands in the kernel's list; one the web has not read comes last. */
@@ -385,9 +391,9 @@ export function modelIdForBackend(modelId: string, backendProviderId: string): s
   if (providerHostsThirdPartyModels(backendProviderId)) {
     return modelId
   }
-  const providerPrefix = `${canonicalBackend}/`
-  if (modelId.startsWith(providerPrefix)) {
-    return modelId.slice(providerPrefix.length)
+  const slash = modelId.indexOf("/")
+  if (slash > 0 && canonicalCatalogBackendProviderId(modelId.slice(0, slash)) === canonicalBackend) {
+    return modelId.slice(slash + 1)
   }
   return modelId
 }
@@ -468,20 +474,21 @@ export function providerCatalogModelOptions(
 }
 
 export function providerCatalogItemBelongsToBackend(providerId: string, backendProviderId: string): boolean {
+  const normalizedProviderId = canonicalCatalogBackendProviderId(providerId)
   const normalizedBackendProviderId = canonicalCatalogBackendProviderId(backendProviderId)
   const owner = entryByBackend.get(normalizedBackendProviderId)
   if (!owner) {
-    return providerId === normalizedBackendProviderId
+    return normalizedProviderId === normalizedBackendProviderId
   }
-  if (providerId === normalizedBackendProviderId) {
+  if (normalizedProviderId === normalizedBackendProviderId) {
     return true
   }
-  if (providerId === owner.id) {
+  if (normalizedProviderId === owner.id) {
     return defaultBackendById.get(owner.id) === normalizedBackendProviderId
   }
   // Ids no provider claims are other vendors' models, listed by the provider that hosts them.
   // The kernel's development stand-in adapter is no vendor and is never offered.
-  return owner.hosts_third_party_models && providerId !== "dev-stub" && !entryByIdOrBackend.has(providerId)
+  return owner.hosts_third_party_models && providerId !== "dev-stub" && !entryByIdOrBackend.has(normalizedProviderId)
 }
 
 export function providerCatalogModelLeaf(modelId: string): string {
@@ -490,9 +497,18 @@ export function providerCatalogModelLeaf(modelId: string): string {
   return slash >= 0 ? normalized.slice(slash + 1) : normalized
 }
 
-/** A provider's own id stands for its default backend; any other id is its own. */
+/** A provider's own id stands for its default backend; retired `-headless` ids map to their family's default backend. */
 function canonicalCatalogBackendProviderId(value: string): string {
-  return defaultBackendById.get(value) ?? value
+  const mapped = defaultBackendById.get(value)
+  if (mapped !== undefined) return mapped
+  if (entryByBackend.has(value)) return value
+  const lower = value.trim().toLowerCase()
+  if (lower.endsWith("-headless")) {
+    const family = lower.slice(0, -"-headless".length)
+    const fallback = defaultBackendById.get(family)
+    if (fallback !== undefined) return fallback
+  }
+  return value
 }
 
 export function formatBackendProviderLabel(providerId: string): string {
@@ -509,13 +525,13 @@ export interface ProviderExecutionModeOption {
   readonly isDefault: boolean
 }
 
-/** True when a provider backend is a non-default execution mode of a multi-backend provider family (e.g. interactive PTY headless mode). */
+/** True when a provider backend is a non-default execution mode of a multi-backend provider family. */
 export function isAlternateBackendProvider(providerId: string): boolean {
   const backendId = canonicalCatalogBackendProviderId(providerId).trim()
   if (!backendId) return false
   const entry = entryByBackend.get(backendId)
   if (entry && entry.backends.length > 1) return entry.backends[0]?.id !== backendId
-  return backendId.toLowerCase().endsWith("-headless")
+  return false
 }
 
 function capitalizeModeLabel(value: string): string {
@@ -544,7 +560,6 @@ export function backendExecutionModeLabel(providerId: string): string | null {
     }
     return formatted || backendId
   }
-  if (backendId.toLowerCase().endsWith("-headless")) return "Interactive"
   return null
 }
 

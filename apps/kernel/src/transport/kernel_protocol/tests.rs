@@ -851,6 +851,7 @@ fn provider_account_profile() -> crate::account_profile::ProviderAccountProfile 
         context_transfer: crate::account_profile::ProviderAccountContextTransfer::Available,
         preferred_login_method: None,
         pending_rename_peers: Vec::new(),
+        claude_mode: None,
     }
 }
 

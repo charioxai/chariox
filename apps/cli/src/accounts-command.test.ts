@@ -7,6 +7,7 @@ import {
   runAccountsCommand,
   runAccountsCopyRequest,
   runAccountsListRequest,
+  runAccountsModeRequest,
   runAccountsOffersRequest,
   runAccountsRemoveRequest,
   runAccountsRenameRequest,
@@ -568,4 +569,71 @@ test("Row 3288: accounts set-default, remove, and use-on send direct owner reque
       replace: false,
     },
   })
+})
+
+test("Row 3419: accounts mode sends SetProviderAccountClaudeMode with standard/interactive and rejects internal jargon", async () => {
+  const sent: Record<string, unknown>[] = []
+  const interactive = await runAccountsModeRequest(
+    parseArguments("accounts mode", ["claude1", "interactive"]),
+    async body => {
+      sent.push(body)
+      return {
+        ProviderAccountProfile: {
+          profile: {
+            provider: "claude",
+            profile_id: "claude1",
+            label: "Claude 1",
+            claude_mode: "interactive",
+          },
+        },
+      }
+    },
+  )
+  assert.deepEqual(sent[0], {
+    SetProviderAccountClaudeMode: {
+      provider: "claude",
+      account_profile: "claude1",
+      claude_mode: "interactive",
+      everywhere: true,
+    },
+  })
+  assert.equal((interactive as { profile?: { claude_mode?: string } }).profile?.claude_mode, "interactive")
+
+  await runAccountsModeRequest(
+    parseArguments("accounts mode", ["claude1", "standard", "--this-machine"]),
+    async body => {
+      sent.push(body)
+      return {
+        ProviderAccountProfile: {
+          profile: {
+            provider: "claude",
+            profile_id: "claude1",
+            label: "Claude 1",
+            claude_mode: "standard",
+          },
+        },
+      }
+    },
+  )
+  assert.deepEqual(sent[1], {
+    SetProviderAccountClaudeMode: {
+      provider: "claude",
+      account_profile: "claude1",
+      claude_mode: "standard",
+      everywhere: false,
+    },
+  })
+
+  for (const invalid of ["headless", "-p", "claude-headless", "claude-p"]) {
+    await assert.rejects(
+      () => runAccountsModeRequest(parseArguments("accounts mode", ["claude1", invalid]), async () => ({})),
+      (error: unknown) => {
+        const message = (error as Error).message
+        assert.match(message, /standard.*interactive/i)
+        assert.doesNotMatch(message, /headless/i)
+        assert.doesNotMatch(message, /(^|\s)-p(\s|$)/i)
+        return true
+      },
+    )
+  }
 })

@@ -746,7 +746,14 @@ impl KernelRuntimeState {
             .unwrap_or_else(|| session.worktree_id())
             .to_owned();
         AssistantPrewarmProfile {
-            provider: crate::provider::provider_id_for_launch(agent.provider()).to_owned(),
+            provider: self
+                .owned
+                .provider_account_profiles
+                .resolve_claude_launch_provider(
+                    agent.owner_user_id(),
+                    agent.provider(),
+                    agent.provider_account_profile(),
+                ),
             account_profile: agent.provider_account_profile().to_owned(),
             model: agent.model().map(str::to_owned),
             effort: agent.effort().map(str::to_owned),

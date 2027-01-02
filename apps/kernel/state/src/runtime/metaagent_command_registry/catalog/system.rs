@@ -16,6 +16,12 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
         description: "Rename a provider account. Changes the same account on all of your machines by default (pass --this-machine to keep it local).",
     },
     MetaCommandDoc {
+        name: "provider accounts mode", aliases: &[], usage: "provider accounts mode <profile> <standard|interactive> [--everywhere|--this-machine]", examples: &["provider accounts mode claude1 standard", "provider accounts mode claude1 interactive --this-machine"],
+        tags: &["provider", "account", "mode"], intents: &["set claude account mode"], scope: "kernel",
+        mutates: true, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,
+        description: "Set how a Claude account runs turns: standard or interactive. Takes effect from the next turn without interrupting running turns; syncs across your machines by default.",
+    },
+    MetaCommandDoc {
         name: "provider accounts set-default", aliases: &["provider accounts default"], usage: "provider accounts set-default <provider> <profile>", examples: &["provider accounts set-default claude Work"],
         tags: &["provider", "account", "default"], intents: &["set default provider account"], scope: "kernel",
         mutates: true, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,

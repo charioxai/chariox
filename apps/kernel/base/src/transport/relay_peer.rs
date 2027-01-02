@@ -307,7 +307,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 499 (row 3288, local 1159): adds `RenameProviderAccount` / `ProviderAccountRenamed` for
 /// offline-converging "Change it everywhere" account renames and optional `account_metadata` on
 /// `InstallProviderAccountCopy`. Minimum runtime version stays 481 so older peers keep working.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 499;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 511;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1747,6 +1747,12 @@ pub enum RelayPeerRequest {
         label: String,
         stamp: crate::account_profile::AccountLabelStamp,
     },
+    /// Offline-converging cross-machine Claude account mode update (Row 3419).
+    SetProviderAccountClaudeMode {
+        identity: crate::account_profile::ProviderAccountIdentityMatch,
+        claude_mode: crate::account_profile::ClaudeAccountMode,
+        stamp: crate::account_profile::AccountLabelStamp,
+    },
     InstallVaultEntryCopy {
         binding: crate::vault_entry_copy::VaultEntryCopyBinding,
         credential: crate::config::UserCredentialConfig,
@@ -2279,6 +2285,9 @@ pub enum RelayPeerResponse {
     ProviderAccountRenamed {
         outcome: crate::account_profile::RemoteAccountRenameOutcome,
     },
+    ProviderAccountClaudeModeUpdated {
+        outcome: crate::account_profile::RemoteAccountRenameOutcome,
+    },
     VaultEntryCopyInstalled {
         receipt: crate::vault_entry_copy::VaultEntryCopyReceipt,
     },
@@ -2714,7 +2723,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "9eb5d6e9ecc6e27a596fb8e937f70733ed2709bc94b8e5c046172e08dc6c3df6",
+            "f95219cae010e429b45c44ef0702db0fc1f631cd5cee7c9f2ef07a9b8b5d67b1",
         );
     }
 

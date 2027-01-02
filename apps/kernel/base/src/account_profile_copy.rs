@@ -465,6 +465,8 @@ impl ProviderAccountProfileRegistry {
             identity_summary,
             provider_account_id,
             lineage_id: stored.lineage_id.clone(),
+            claude_mode: stored.public.claude_mode,
+            claude_mode_stamp: stored.claude_mode_stamp.clone(),
         })
     }
 
@@ -701,6 +703,12 @@ impl ProviderAccountProfileRegistry {
         if let Some(stamp) = &meta_label_stamp {
             next.observe_hlc_stamp(stamp);
         }
+        let meta_claude_mode = account_metadata.and_then(|meta| meta.claude_mode);
+        let meta_claude_mode_stamp =
+            account_metadata.and_then(|meta| meta.claude_mode_stamp.clone());
+        if let Some(stamp) = &meta_claude_mode_stamp {
+            next.observe_hlc_stamp(stamp);
+        }
 
         let clean_account = clean_copy_label_part(
             meta_label.or(source_account_label),
@@ -786,6 +794,21 @@ impl ProviderAccountProfileRegistry {
                     next.profiles[index].label_stamp = meta_label_stamp.clone();
                 }
             }
+            if binding.provider == "claude" {
+                let can_update_claude_mode = meta_claude_mode.is_some()
+                    && (next.profiles[index].public.claude_mode.is_none()
+                        || meta_claude_mode_stamp.as_ref().is_some_and(|incoming| {
+                            next.profiles[index].claude_mode_stamp.as_ref() < Some(incoming)
+                        }));
+                if can_update_claude_mode {
+                    public.claude_mode = meta_claude_mode;
+                    if meta_claude_mode_stamp.is_some() {
+                        next.profiles[index].claude_mode_stamp = meta_claude_mode_stamp.clone();
+                    }
+                } else {
+                    public.claude_mode = next.profiles[index].public.claude_mode;
+                }
+            }
             next.profiles[index].public = public;
             next.profiles[index].provider_account_id = observed_provider_account_id
                 .or_else(|| next.profiles[index].provider_account_id.clone());
@@ -814,7 +837,16 @@ impl ProviderAccountProfileRegistry {
                 signed_in_once: Some(true),
                 lineage_id: meta_lineage_id,
                 label_stamp: meta_label_stamp,
+                claude_mode_stamp: if binding.provider == "claude" {
+                    meta_claude_mode_stamp
+                } else {
+                    None
+                },
             });
+            if binding.provider == "claude" && meta_claude_mode.is_some() {
+                let last = next.profiles.len() - 1;
+                next.profiles[last].public.claude_mode = meta_claude_mode;
+            }
             next.profiles.len() - 1
         };
         if next.profiles[target_index]

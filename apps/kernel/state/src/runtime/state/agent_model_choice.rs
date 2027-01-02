@@ -274,7 +274,10 @@ fn belongs(info: &OpenCodeProviderInfo, provider: &str) -> bool {
     }
     let normalized = provider.trim().to_ascii_lowercase();
     let default_backend = descriptor.backends.first().map(|backend| backend.id);
-    if normalized == descriptor.id || Some(normalized.as_str()) == default_backend {
+    if normalized == descriptor.id
+        || Some(normalized.as_str()) == default_backend
+        || descriptor.retired_backends.contains(&normalized.as_str())
+    {
         info.id == descriptor.id || Some(info.id.as_str()) == default_backend
     } else {
         info.id == normalized

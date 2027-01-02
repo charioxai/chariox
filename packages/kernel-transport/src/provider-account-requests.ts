@@ -60,6 +60,22 @@ export function renameProviderAccountProfileRequest(
   }
 }
 
+export function setProviderAccountClaudeModeRequest(
+  provider: string,
+  accountProfile: string,
+  claudeMode: "standard" | "interactive",
+  everywhere?: boolean,
+) {
+  return {
+    SetProviderAccountClaudeMode: {
+      provider,
+      account_profile: accountProfile,
+      claude_mode: claudeMode,
+      ...(everywhere !== undefined ? { everywhere } : {}),
+    },
+  }
+}
+
 export function setDefaultProviderAccountProfileRequest(provider: string, accountProfile: string) {
   return { SetDefaultProviderAccountProfile: { provider, account_profile: accountProfile } }
 }

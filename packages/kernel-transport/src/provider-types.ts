@@ -46,6 +46,8 @@ export type ProviderAccountProfile = ProviderAccountIdentity & {
   readonly last_validated_at_ms?: number | null
   /** Machine aliases or kernel IDs still waiting to receive a pending cross-machine rename. */
   readonly pending_rename_peers?: readonly string[]
+  /** How Claude runs for this account: "standard" (default when omitted) or "interactive". */
+  readonly claude_mode?: "standard" | "interactive" | null
   /** Absent means a managed machine's context transfer can carry this login, a Vault login included. */
   readonly context_transfer?: "available" | "unavailable"
   /** The Claude sign-in the machine wants offered first: the setup token on a managed machine, the subscription on the own computer. Absent: only the subscription. */

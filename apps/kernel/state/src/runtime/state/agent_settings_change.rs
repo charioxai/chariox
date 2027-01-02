@@ -461,6 +461,20 @@ impl KernelRuntimeOwnedState {
         run: &crate::provider::RuntimeProviderRun,
         agent: &crate::agent::AgentInstance,
     ) -> bool {
+        // Row 3419: a Claude account mode change (Standard <-> Interactive) never interrupts or
+        // swaps a running turn mid-turn; it takes effect at the start of the next turn.
+        if crate::provider::canonical_provider_family(run.provider()) == Some("claude") {
+            let desired = self
+                .provider_account_profiles
+                .resolve_claude_launch_provider(
+                    agent.owner_user_id(),
+                    run.provider(),
+                    run.account_profile(),
+                );
+            if desired != run.provider() {
+                return false;
+            }
+        }
         run_eligible_for_mid_turn_settings_swap(
             run,
             agent,

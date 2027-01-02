@@ -22,8 +22,8 @@ export function kernelShapedCatalog(): ProviderCatalog {
   })
   return {
     ...base,
-    all: [...base.all, claude("claude-headless", "Claude interactive"), claude("claude-p", "Claude")],
-    default: { ...base.default, "claude-headless": KERNEL_CLAUDE_MODEL, "claude-p": KERNEL_CLAUDE_MODEL },
-    connected: [...base.connected, "claude-headless", "claude-p"],
+    all: [...base.all, claude("claude-p", "Claude")],
+    default: { ...base.default, "claude-p": KERNEL_CLAUDE_MODEL },
+    connected: [...base.connected, "claude-p"],
   }
 }

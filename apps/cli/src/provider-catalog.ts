@@ -67,20 +67,37 @@ export function isBackendProviderId(value: string): value is BackendProviderId {
   return backendProviderIds().includes(value)
 }
 
-// A provider id the kernel names maps to that provider's default backend; any other value is the kernel's own and passes through.
+// A provider id the kernel names maps to that provider's default backend; retired `-headless` ids map to their family's default backend.
 export function normalizeBackendProviderId(value: string): BackendProviderId {
-  return providerRegistry.find((entry) => entry.id === value)?.backends[0]?.id ?? value
+  const direct = providerRegistry.find((entry) => entry.id === value)?.backends[0]?.id
+  if (direct) return direct
+  if (providerRegistry.some((entry) => entry.backends.some((backend) => backend.id === value))) {
+    return value
+  }
+  const lower = value.trim().toLowerCase()
+  if (lower.endsWith("-headless")) {
+    const family = lower.slice(0, -"-headless".length)
+    const fallback = providerRegistry.find((entry) => entry.id === family)?.backends[0]?.id
+    if (fallback) return fallback
+  }
+  return value
 }
 
 // A provider's own name (Claude for claude, claude-p and claude-headless alike), as the kernel names it.
 export function providerFamilyName(providerId: string) {
-  const entry = providerRegistry.find((candidate) => candidate.id === providerId || candidate.backends.some((backend) => backend.id === providerId))
+  const canonical = normalizeBackendProviderId(providerId)
+  const entry = providerRegistry.find(
+    (candidate) =>
+      candidate.id === providerId
+      || candidate.backends.some((backend) => backend.id === providerId || backend.id === canonical),
+  )
   return entry?.display_name ?? providerId
 }
 
 export function backendProviderLabel(providerId: BackendProviderId) {
+  const canonical = normalizeBackendProviderId(providerId)
   for (const entry of providerRegistry) {
-    const backend = entry.backends.find((candidate) => candidate.id === providerId)
+    const backend = entry.backends.find((candidate) => candidate.id === providerId || candidate.id === canonical)
     if (backend) return backend.label
   }
   return providerId
@@ -237,11 +254,12 @@ function providerBelongsToBackend(
   if (!backendProviderId.trim()) {
     return false
   }
-  const owner = providerRegistry.find((entry) => entry.backends.some((backend) => backend.id === backendProviderId))
+  const normalizedBackend = normalizeBackendProviderId(backendProviderId)
+  const owner = providerRegistry.find((entry) => entry.backends.some((backend) => backend.id === normalizedBackend))
   if (!owner) {
-    return providerId === backendProviderId
+    return providerId === normalizedBackend
   }
-  if (providerId === backendProviderId) {
+  if (providerId === normalizedBackend) {
     return true
   }
   // The catalog names a provider by its own id; that id belongs to its default backend.

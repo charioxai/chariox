@@ -7,10 +7,6 @@
         {
           "id": "claude-p",
           "label": "Claude"
-        },
-        {
-          "id": "claude-headless",
-          "label": "Claude interactive"
         }
       ],
       "hosts_third_party_models": false

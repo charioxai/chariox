@@ -4,7 +4,7 @@ use super::result::meta_command_error;
 use super::*;
 
 pub(super) fn account_copy_request(tokens: &[String]) -> Result<LocalDaemonRequest, DaemonError> {
-    let usage = "provider accounts list [provider] | provider accounts rename <provider> <profile> <new-name> [--everywhere|--this-machine] | provider accounts set-default <provider> <profile> | provider accounts use-on <provider> <profile> <machine-or-kernel> [--replace] | provider accounts remove <provider> <profile> | provider accounts copy-offers | provider accounts <copy-from|copy-to> <provider> <profile> <kernel-id> <key-thumbprint> <operation-id> [--replace]";
+    let usage = "provider accounts list [provider] | provider accounts rename <provider> <profile> <new-name> [--everywhere|--this-machine] | provider accounts mode <profile> <standard|interactive> [--everywhere|--this-machine] | provider accounts set-default <provider> <profile> | provider accounts use-on <provider> <profile> <machine-or-kernel> [--replace] | provider accounts remove <provider> <profile> | provider accounts copy-offers | provider accounts <copy-from|copy-to> <provider> <profile> <kernel-id> <key-thumbprint> <operation-id> [--replace]";
     match tokens {
         [_, accounts, verb] if accounts == "accounts" && verb == "list" => {
             Ok(LocalDaemonRequest::ListProviderAccountProfiles(
@@ -32,6 +32,25 @@ pub(super) fn account_copy_request(tokens: &[String]) -> Result<LocalDaemonReque
                     provider: provider.clone(),
                     account_profile: profile.clone(),
                     label: label.clone(),
+                    everywhere,
+                },
+            ))
+        }
+        [_, accounts, verb, profile, mode, rest @ ..]
+            if accounts == "accounts" && verb == "mode" =>
+        {
+            let everywhere = match rest {
+                [] => true,
+                [flag] if flag == "--everywhere" => true,
+                [flag] if matches!(flag.as_str(), "--this-machine" | "--local-only") => false,
+                _ => return Err(meta_command_error(usage)),
+            };
+            let claude_mode = crate::account_profile::ClaudeAccountMode::parse(mode)?;
+            Ok(LocalDaemonRequest::SetProviderAccountClaudeMode(
+                crate::local::api::SetProviderAccountClaudeModeRequest {
+                    provider: "claude".to_string(),
+                    account_profile: profile.clone(),
+                    claude_mode,
                     everywhere,
                 },
             ))

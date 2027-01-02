@@ -177,6 +177,15 @@ impl KernelRuntimeOwnedState {
         {
             return Err(missing());
         }
+        if crate::provider::canonical_provider_family(&request.provider) == Some("claude")
+            && request.client_interface.is_chariox()
+        {
+            request.provider = profile
+                .claude_mode
+                .unwrap_or_default()
+                .provider_id()
+                .to_string();
+        }
         let selection = request.account_profile.clone();
         request.account_profile = profile.profile_id;
         crate::account_profile::bind_provider_account_authority(
@@ -287,6 +296,15 @@ impl KernelRuntimeOwnedState {
                 &request.provider,
                 &profile.profile_id,
             )?;
+            if crate::provider::canonical_provider_family(&request.provider) == Some("claude")
+                && request.client_interface.is_chariox()
+            {
+                request.provider = profile
+                    .claude_mode
+                    .unwrap_or_default()
+                    .provider_id()
+                    .to_string();
+            }
             let selection = request
                 .resolved_provider_account
                 .as_ref()

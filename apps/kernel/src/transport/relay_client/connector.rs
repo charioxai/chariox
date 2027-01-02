@@ -1621,6 +1621,7 @@ async fn run_daemon_relay_connector_inner(
                         let state = router.runtime_state().clone();
                         Some(tokio::spawn(async move {
                             state.flush_pending_account_renames().await;
+                            state.flush_pending_account_claude_modes().await;
                         }))
                     } else {
                         None
@@ -2024,6 +2025,7 @@ async fn run_daemon_relay_connector_inner(
                                 let state = router.runtime_state().clone();
                                 account_rename_flush_task.0 = Some(tokio::spawn(async move {
                                     state.flush_pending_account_renames().await;
+                            state.flush_pending_account_claude_modes().await;
                                 }));
                             }
                             // The first tick follows the connect at once, then every sixth.

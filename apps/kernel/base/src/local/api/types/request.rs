@@ -244,6 +244,7 @@ pub enum LocalDaemonRequest {
     LinkProviderAccountProfile(LinkProviderAccountProfileRequest),
     ImportNativeProviderAccountProfile(ImportNativeProviderAccountProfileRequest),
     RenameProviderAccountProfile(RenameProviderAccountProfileRequest),
+    SetProviderAccountClaudeMode(SetProviderAccountClaudeModeRequest),
     SetDefaultProviderAccountProfile(SetDefaultProviderAccountProfileRequest),
     RefreshProviderAccountProfile(RefreshProviderAccountProfileRequest),
     RemoveProviderAccountProfile(RemoveProviderAccountProfileRequest),

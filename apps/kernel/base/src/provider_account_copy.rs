@@ -208,6 +208,10 @@ pub struct ProviderAccountCopyMetadata {
     pub provider_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mode: Option<crate::account_profile::ClaudeAccountMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mode_stamp: Option<crate::account_profile::AccountLabelStamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

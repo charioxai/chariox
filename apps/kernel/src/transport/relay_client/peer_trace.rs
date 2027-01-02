@@ -265,6 +265,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         }
         RelayPeerRequest::InstallProviderAccountCopy { .. } => "install_provider_account_copy",
         RelayPeerRequest::RenameProviderAccount { .. } => "rename_provider_account",
+        RelayPeerRequest::SetProviderAccountClaudeMode { .. } => "set_provider_account_claude_mode",
         RelayPeerRequest::InstallVaultEntryCopy { .. } => "install_vault_entry_copy",
         RelayPeerRequest::EnsureRemoteProviderAccount { .. } => "ensure_remote_provider_account",
         RelayPeerRequest::CheckRemoteMcpAvailability { .. } => "check_remote_mcp_availability",

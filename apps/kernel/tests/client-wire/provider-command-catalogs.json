@@ -27,10 +27,6 @@
           {
             "id": "claude-p",
             "label": "Claude"
-          },
-          {
-            "id": "claude-headless",
-            "label": "Claude interactive"
           }
         ],
         "commands": [],

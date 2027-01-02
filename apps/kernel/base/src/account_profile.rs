@@ -28,8 +28,8 @@ mod identity;
 #[path = "account_profile_rename.rs"]
 mod rename;
 pub use rename::{
-    AccountLabelStamp, PendingAccountRename, ProviderAccountIdentityMatch,
-    RemoteAccountRenameOutcome,
+    AccountLabelStamp, PendingAccountClaudeMode, PendingAccountRename,
+    ProviderAccountIdentityMatch, RemoteAccountRenameOutcome,
 };
 #[path = "account_profile_usage.rs"]
 mod usage;
@@ -93,6 +93,9 @@ mod replica_refresh;
 #[cfg(test)]
 #[path = "account_profile_row3288_tests.rs"]
 mod row3288_tests;
+#[cfg(test)]
+#[path = "account_profile_row3419_tests.rs"]
+mod row3419_tests;
 pub const MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -925,6 +928,59 @@ pub struct ProviderAccountProfile {
     /// (offline machines or machines on an older relay peer version). Filled on read; never stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_rename_peers: Vec<String>,
+    /// How Claude runs for this account: `standard` (`claude-p`, default when omitted) or
+    /// `interactive` (`claude-headless`). Only set on Claude accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mode: Option<ClaudeAccountMode>,
+}
+
+/// How Claude runs for a Claude account profile: Standard (`claude-p`) or Interactive (`claude-headless`).
+/// Omitted/missing means `Standard`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeAccountMode {
+    #[default]
+    Standard,
+    Interactive,
+}
+
+impl ClaudeAccountMode {
+    /// Internal launch provider id used by the kernel when starting a turn on this account.
+    pub fn provider_id(self) -> &'static str {
+        match self {
+            Self::Standard => "claude-p",
+            Self::Interactive => "claude-headless",
+        }
+    }
+
+    /// Plain display name shown in Settings at the account and in CLI output.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Interactive => "Interactive",
+        }
+    }
+
+    /// Wire / CLI keyword (`standard` or `interactive`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Interactive => "interactive",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, DaemonError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "interactive" => Ok(Self::Interactive),
+            other => Err(DaemonError::LocalTransport {
+                operation: "set claude account mode",
+                message: format!(
+                    "unsupported Claude account mode `{other}`; use `standard` or `interactive`"
+                ),
+            }),
+        }
+    }
 }
 
 /// Whether a managed machine's context transfer can carry this login. Provider-native
@@ -1374,6 +1430,9 @@ pub struct StoredProviderAccountProfile {
     /// Hybrid Logical Clock stamp of the most recent explicit or cross-machine rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_stamp: Option<AccountLabelStamp>,
+    /// Hybrid Logical Clock stamp of the most recent local or cross-machine Claude mode change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_mode_stamp: Option<AccountLabelStamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1439,6 +1498,8 @@ pub struct RegistryDocument {
     hlc_last_counter: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_account_renames: Vec<PendingAccountRename>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_claude_mode_updates: Vec<PendingAccountClaudeMode>,
 }
 
 fn u64_is_zero(value: &u64) -> bool {
@@ -1472,6 +1533,7 @@ impl Default for RegistryDocument {
             hlc_last_ms: 0,
             hlc_last_counter: 0,
             pending_account_renames: Vec::new(),
+            pending_claude_mode_updates: Vec::new(),
         }
     }
 }
@@ -1706,6 +1768,7 @@ impl ProviderAccountProfileRegistry {
                 signed_in_once: None,
                 lineage_id: None,
                 label_stamp: None,
+                claude_mode_stamp: None,
             });
             changed = true;
         }
@@ -2620,6 +2683,7 @@ impl ProviderAccountProfileRegistry {
             signed_in_once: Some(false),
             lineage_id: None,
             label_stamp: None,
+            claude_mode_stamp: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2717,6 +2781,7 @@ impl ProviderAccountProfileRegistry {
             signed_in_once: None,
             lineage_id: None,
             label_stamp: None,
+            claude_mode_stamp: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2792,6 +2857,7 @@ impl ProviderAccountProfileRegistry {
             signed_in_once: None,
             lineage_id: None,
             label_stamp: None,
+            claude_mode_stamp: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -4554,6 +4620,7 @@ impl ProviderAccountProfileRegistry {
                 signed_in_once: None,
                 lineage_id: None,
                 label_stamp: None,
+                claude_mode_stamp: None,
             });
             public
         };
@@ -4685,6 +4752,7 @@ impl ProviderAccountProfileRegistry {
                 signed_in_once: None,
                 lineage_id: None,
                 label_stamp: None,
+                claude_mode_stamp: None,
             };
         } else {
             document.profiles.remove(index);
@@ -5157,6 +5225,7 @@ pub fn new_public_profile(
         context_transfer: ProviderAccountContextTransfer::Available,
         preferred_login_method: None,
         pending_rename_peers: Vec::new(),
+        claude_mode: None,
     }
 }
 

@@ -9,6 +9,7 @@ export const COPY_TIMEOUT_SECONDS = 450
 const USAGE = [
   "accounts list",
   "accounts rename",
+  "accounts mode",
   "accounts set-default",
   "accounts remove",
   "accounts use-on",
@@ -345,6 +346,31 @@ export async function runAccountsRenameRequest(
   return { profile, everywhere }
 }
 
+export async function runAccountsModeRequest(
+  { flags, positionals }: ReturnType<typeof parseArguments>,
+  send: SendRequest,
+) {
+  const accountProfile = nonEmpty(positionals[0], "ACCOUNT_PROFILE")
+  const rawMode = nonEmpty(positionals[1], "MODE").toLowerCase()
+  if (rawMode !== "standard" && rawMode !== "interactive") {
+    throw new CommandFailure("usage", "MODE must be `standard` or `interactive`")
+  }
+  const everywhere = !flags.has("--this-machine")
+  const response = await send({
+    SetProviderAccountClaudeMode: {
+      provider: "claude",
+      account_profile: accountProfile,
+      claude_mode: rawMode,
+      everywhere,
+    },
+  }) as { ProviderAccountProfile?: { profile?: unknown } } | null
+  const profile = response?.ProviderAccountProfile?.profile
+  if (!isPlainRecord(profile)) {
+    throw new CommandFailure("kernel_error", "kernel returned an unexpected account mode response")
+  }
+  return { profile, mode: rawMode, everywhere }
+}
+
 export async function runAccountsSetDefaultRequest(
   { positionals }: ReturnType<typeof parseArguments>,
   send: SendRequest,
@@ -556,7 +582,7 @@ export async function runAccountsCommand(argv: readonly string[]): Promise<boole
     console.log(USAGE)
     return true
   }
-  if (!["list", "rename", "set-default", "remove", "use-on", "offers", "copy"].includes(sub)) {
+  if (!["list", "rename", "mode", "set-default", "remove", "use-on", "offers", "copy"].includes(sub)) {
     reportFailure(new CommandFailure("usage", USAGE))
     return true
   }
@@ -580,6 +606,11 @@ export async function runAccountsCommand(argv: readonly string[]): Promise<boole
       targetKernel = flags.get("--kernel") as string | undefined
       const timeoutSeconds = timeoutOf(flags, LIST_TIMEOUT_SECONDS)
       const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsRenameRequest(parsed, send))
+      console.log(JSON.stringify(result, null, 2))
+    } else if (sub === "mode") {
+      targetKernel = flags.get("--kernel") as string | undefined
+      const timeoutSeconds = timeoutOf(flags, LIST_TIMEOUT_SECONDS)
+      const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsModeRequest(parsed, send))
       console.log(JSON.stringify(result, null, 2))
     } else if (sub === "set-default") {
       targetKernel = flags.get("--kernel") as string | undefined

@@ -676,4 +676,262 @@ impl ProviderAccountProfileRegistry {
         }
         Ok(changed)
     }
+
+    /// Returns the effective `ClaudeAccountMode` for an account (`Standard` when unset or missing).
+    pub fn claude_mode_for_account(
+        &self,
+        owner_user_id: &str,
+        account_profile: &str,
+    ) -> ClaudeAccountMode {
+        let Ok(profile) = self.get(owner_user_id, "claude", account_profile) else {
+            return ClaudeAccountMode::Standard;
+        };
+        profile.claude_mode.unwrap_or_default()
+    }
+
+    /// Resolves the effective internal launch provider id for a turn: for any Claude agent
+    /// (`claude`, `claude-p`, `claude-headless`), reads the account's `claude_mode` (`Standard`
+    /// -> `claude-p`, `Interactive` -> `claude-headless`); non-Claude providers pass through.
+    pub fn resolve_claude_launch_provider(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        account_profile: &str,
+    ) -> String {
+        if crate::provider::canonical_provider_family(provider) != Some("claude") {
+            return crate::provider::provider_id_for_launch(provider).to_string();
+        }
+        self.claude_mode_for_account(owner_user_id, account_profile)
+            .provider_id()
+            .to_string()
+    }
+
+    /// Sets `claude_mode` (`Standard` or `Interactive`) on a Claude account profile, stamps it
+    /// with an HLC timestamp, and optionally queues offline-converging cross-machine propagation
+    /// (`everywhere == true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_claude_mode_with_propagation(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        account_profile: &str,
+        mode: ClaudeAccountMode,
+        everywhere: bool,
+        origin_kernel_id: &str,
+        now_ms: u64,
+    ) -> Result<(ProviderAccountProfile, Option<PendingAccountClaudeMode>), DaemonError> {
+        let provider = normalize_provider(provider)?;
+        if provider != "claude" {
+            return Err(DaemonError::LocalTransport {
+                operation: "set claude account mode",
+                message: "Claude mode can only be set on a Claude account.".to_string(),
+            });
+        }
+        let mut document = self.write_document()?;
+        let index = resolved_profile_index(&document, owner_user_id, provider, account_profile)?;
+        let holder_id = document
+            .name_holder(&document.profiles[index])
+            .public
+            .profile_id
+            .clone();
+        let holder_index = document
+            .profiles
+            .iter()
+            .position(|stored| {
+                stored.public.owner_user_id == owner_user_id
+                    && stored.public.provider == provider
+                    && stored.public.profile_id == holder_id
+            })
+            .ok_or_else(|| missing_account_profile(provider, &holder_id))?;
+
+        let existing_stamp = document.profiles[holder_index].claude_mode_stamp.clone();
+        let stamp = document.next_hlc_stamp(now_ms, existing_stamp.as_ref(), origin_kernel_id);
+        if document.profiles[holder_index].lineage_id.is_none() {
+            document.profiles[holder_index].lineage_id = Some(generate_lineage_id());
+        }
+        let lineage_id = document.profiles[holder_index].lineage_id.clone();
+
+        let group_ids: BTreeSet<String> = document
+            .account_group(&document.profiles[holder_index])
+            .into_iter()
+            .map(|stored| stored.public.profile_id.clone())
+            .collect();
+        for stored in &mut document.profiles {
+            if stored.public.owner_user_id == owner_user_id
+                && stored.public.provider == provider
+                && group_ids.contains(&stored.public.profile_id)
+            {
+                if stored.lineage_id.is_none() {
+                    stored.lineage_id = lineage_id.clone();
+                }
+                stored.public.claude_mode = Some(mode);
+                stored.claude_mode_stamp = Some(stamp.clone());
+            }
+        }
+
+        let identity = document.profiles[holder_index].identity_match(origin_kernel_id);
+        let pending = if everywhere {
+            let entry = PendingAccountClaudeMode {
+                owner_user_id: owner_user_id.to_string(),
+                identity: identity.clone(),
+                claude_mode: mode,
+                stamp: stamp.clone(),
+                acked_kernel_ids: Vec::new(),
+            };
+            document.pending_claude_mode_updates.retain(|existing| {
+                !(existing.owner_user_id == owner_user_id
+                    && identity_matches_same_pending_account(&existing.identity, &identity))
+            });
+            document.pending_claude_mode_updates.push(entry.clone());
+            Some(entry)
+        } else {
+            None
+        };
+
+        let mut result = document.profiles[holder_index].public.clone();
+        result.pending_rename_peers =
+            document.pending_rename_peers_for(&document.profiles[holder_index]);
+        self.persist_locked(&document)?;
+        Ok((project_usage_freshness(result), pending))
+    }
+
+    /// Applies an incoming cross-machine Claude mode update from another kernel of the same owner.
+    pub fn apply_remote_claude_mode(
+        &self,
+        owner_user_id: &str,
+        local_kernel_id: &str,
+        identity: &ProviderAccountIdentityMatch,
+        mode: ClaudeAccountMode,
+        stamp: AccountLabelStamp,
+    ) -> Result<RemoteAccountRenameOutcome, DaemonError> {
+        let provider = normalize_provider(&identity.provider)?;
+        if provider != "claude" {
+            return Ok(RemoteAccountRenameOutcome::NotPresent);
+        }
+        let mut document = self.write_document()?;
+        let mut changed = document.observe_hlc_stamp(&stamp);
+
+        let matched_indices: Vec<usize> = document
+            .profiles
+            .iter()
+            .enumerate()
+            .filter_map(|(index, stored)| {
+                stored
+                    .matches_remote_identity(owner_user_id, local_kernel_id, identity)
+                    .then_some(index)
+            })
+            .collect();
+        if matched_indices.is_empty() {
+            if changed {
+                self.persist_locked(&document)?;
+            }
+            return Ok(RemoteAccountRenameOutcome::NotPresent);
+        }
+
+        let mut group_ids = BTreeSet::new();
+        for &index in &matched_indices {
+            for member in document.account_group(&document.profiles[index]) {
+                group_ids.insert(member.public.profile_id.clone());
+            }
+        }
+        let max_existing_stamp = document
+            .profiles
+            .iter()
+            .filter(|stored| {
+                stored.public.owner_user_id == owner_user_id
+                    && stored.public.provider == provider
+                    && group_ids.contains(&stored.public.profile_id)
+            })
+            .filter_map(|stored| stored.claude_mode_stamp.as_ref())
+            .max()
+            .cloned();
+        if max_existing_stamp
+            .as_ref()
+            .is_some_and(|existing| existing >= &stamp)
+        {
+            if changed {
+                self.persist_locked(&document)?;
+            }
+            return Ok(RemoteAccountRenameOutcome::Superseded);
+        }
+
+        let lineage_id = identity.lineage_id.clone().or_else(|| {
+            matched_indices
+                .iter()
+                .find_map(|&index| document.profiles[index].lineage_id.clone())
+        });
+        for stored in &mut document.profiles {
+            if stored.public.owner_user_id == owner_user_id
+                && stored.public.provider == provider
+                && group_ids.contains(&stored.public.profile_id)
+            {
+                if stored.lineage_id.is_none() && lineage_id.is_some() {
+                    stored.lineage_id = lineage_id.clone();
+                }
+                stored.public.claude_mode = Some(mode);
+                stored.claude_mode_stamp = Some(stamp.clone());
+                changed = true;
+            }
+        }
+        document.pending_claude_mode_updates.retain(|pending| {
+            !(pending.owner_user_id == owner_user_id
+                && identity_matches_same_pending_account(&pending.identity, identity)
+                && pending.stamp < stamp)
+        });
+        if changed {
+            self.persist_locked(&document)?;
+        }
+        Ok(RemoteAccountRenameOutcome::Applied)
+    }
+
+    pub fn pending_claude_mode_updates(
+        &self,
+    ) -> Result<Vec<PendingAccountClaudeMode>, DaemonError> {
+        let document = self.read_document()?;
+        Ok(document.pending_claude_mode_updates.clone())
+    }
+
+    pub fn record_pending_claude_mode_delivery(
+        &self,
+        op_id: &str,
+        newly_acked_kernel_ids: &[String],
+        all_owner_peers_acked: bool,
+    ) -> Result<bool, DaemonError> {
+        let mut document = self.write_document()?;
+        let Some(index) = document
+            .pending_claude_mode_updates
+            .iter()
+            .position(|entry| entry.stamp.op_id == op_id)
+        else {
+            return Ok(false);
+        };
+        if all_owner_peers_acked {
+            document.pending_claude_mode_updates.remove(index);
+            self.persist_locked(&document)?;
+            return Ok(true);
+        }
+        let entry = &mut document.pending_claude_mode_updates[index];
+        let mut changed = false;
+        for kernel_id in newly_acked_kernel_ids {
+            if !entry.acked_kernel_ids.contains(kernel_id) {
+                entry.acked_kernel_ids.push(kernel_id.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_locked(&document)?;
+        }
+        Ok(changed)
+    }
+}
+
+/// Persisted cross-machine Claude mode update waiting for offline peers to reconnect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAccountClaudeMode {
+    pub owner_user_id: String,
+    pub identity: ProviderAccountIdentityMatch,
+    pub claude_mode: ClaudeAccountMode,
+    pub stamp: AccountLabelStamp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acked_kernel_ids: Vec<String>,
 }

@@ -1034,4 +1034,4 @@ pub use workspace::*;
 /// Local 1144 (row 2924, relay peer unchanged): adds `prompt.hide` to the compiled shell UI catalogue so agents can hide and show the desktop prompt area.
 /// Local 1159 (row 3288 + rows 2512/1864/2949, relay peer 499): adds `everywhere` on `RenameProviderAccountProfileRequest`,
 /// optional `pending_rename_peers` on `ProviderAccountProfile`, and `is_assistant` on `AccountAgentUsageShare`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1159;
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1177;

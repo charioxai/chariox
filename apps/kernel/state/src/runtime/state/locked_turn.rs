@@ -402,6 +402,7 @@ pub fn request_waits(request: &LocalDaemonRequest) -> bool {
         | R::UpdateAgentConfig(_)
         | R::SetDefaultProviderAccountProfile(_)
         | R::RenameProviderAccountProfile(_)
+        | R::SetProviderAccountClaudeMode(_)
         | R::ControlWorkflowPublicationRuntime(_)
         | R::ResendTriggerDelivery(_)
         | R::MachineAcquisition(_)

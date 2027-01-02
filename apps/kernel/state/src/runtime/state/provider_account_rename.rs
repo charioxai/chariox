@@ -320,4 +320,287 @@ impl KernelRuntimeState {
         }
         None
     }
+
+    /// Marks any existing local Chariox Claude provider runs whose resolved account launch mode
+    /// now differs from the run's provider as settings-stale without interrupting a running turn.
+    pub fn mark_claude_account_runs_settings_stale(
+        &self,
+        _profile_id: &str,
+        _mode: crate::account_profile::ClaudeAccountMode,
+    ) {
+        for session in self.owned.session_store.list_sessions() {
+            for agent in self.owned.agent_store.get_session_agents(session.id()) {
+                if crate::provider::canonical_provider_family(agent.provider()) != Some("claude") {
+                    continue;
+                }
+                if let Some(run) = self
+                    .owned
+                    .provider_store
+                    .get_run_for_agent(session.id(), agent.id())
+                {
+                    if !run.client_interface().is_chariox() {
+                        continue;
+                    }
+                    let desired_provider = self
+                        .owned
+                        .provider_account_profiles
+                        .resolve_claude_launch_provider(
+                            agent.owner_user_id(),
+                            run.provider(),
+                            run.account_profile(),
+                        );
+                    if run.provider() != desired_provider {
+                        let _ = self.owned.provider_store.mark_run_settings_stale(run.id());
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn set_provider_account_claude_mode(
+        &self,
+        owner_user_id: &str,
+        request: crate::local::api::SetProviderAccountClaudeModeRequest,
+    ) -> Result<ProviderAccountProfile, DaemonError> {
+        let config = self.config_snapshot().await;
+        let registry = self.provider_account_profile_registry().clone();
+        let owner = owner_user_id.to_string();
+        let origin_kernel_id = config.daemon_id.clone();
+        let mode = request.claude_mode;
+        let (profile, pending) = tokio::task::spawn_blocking(move || {
+            registry.set_claude_mode_with_propagation(
+                &owner,
+                &request.provider,
+                &request.account_profile,
+                mode,
+                request.everywhere,
+                &origin_kernel_id,
+                crate::session::unix_epoch_ms(),
+            )
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "set claude account mode",
+            message: error.to_string(),
+        })??;
+
+        self.mark_claude_account_runs_settings_stale(&profile.profile_id, mode);
+
+        if pending.is_some() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(6),
+                self.flush_pending_account_claude_modes(),
+            )
+            .await;
+        }
+
+        self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
+            .await;
+        self.record_room_list_change();
+        Ok(profile)
+    }
+
+    /// Best-effort non-blocking cross-machine delivery of open Claude mode updates.
+    /// Older peers (< `RELAY_PEER_PROTOCOL_VERSION`) are skipped cleanly without error.
+    pub async fn flush_pending_account_claude_modes(&self) {
+        let pending = match self
+            .provider_account_profile_registry()
+            .pending_claude_mode_updates()
+        {
+            Ok(list) if !list.is_empty() => list,
+            _ => return,
+        };
+        let config = self.config_snapshot().await;
+        if config.cloud_relay.is_none() || !self.owned.relay_peer_client.is_connected().await {
+            return;
+        }
+        let Ok(peers) = crate::managed_context::owner_authority::account_copy_peers(&config).await
+        else {
+            return;
+        };
+        let remote_peers: Vec<_> = peers
+            .into_iter()
+            .filter(|entry| entry.target.kernel_id != config.daemon_id)
+            .collect();
+        let min_peer_version = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+        let mut any_changed = false;
+
+        for update in pending {
+            if remote_peers.is_empty() {
+                if self
+                    .provider_account_profile_registry()
+                    .record_pending_claude_mode_delivery(&update.stamp.op_id, &[], true)
+                    .unwrap_or(false)
+                {
+                    any_changed = true;
+                }
+                continue;
+            }
+            let mut newly_acked = Vec::new();
+            let mut all_acked = true;
+            for peer in &remote_peers {
+                let peer_kernel_id = &peer.target.kernel_id;
+                if update.acked_kernel_ids.contains(peer_kernel_id) {
+                    continue;
+                }
+                let live = match crate::transport::relay_discovery::find_live_kernel(
+                    &config,
+                    peer_kernel_id,
+                )
+                .await
+                {
+                    Ok(live) if live.kernel_id == *peer_kernel_id => live,
+                    _ => {
+                        all_acked = false;
+                        continue;
+                    }
+                };
+                if crate::runtime::terminal_pairings::public_key_thumbprint(&live.public_key)
+                    != peer.target.key_thumbprint
+                {
+                    all_acked = false;
+                    continue;
+                }
+                let ping = self
+                    .owned
+                    .relay_peer_client
+                    .send_peer_request_to_known_kernel(
+                        crate::transport::relay_ports::PeerRelayRoute::PrimaryOnly,
+                        &config,
+                        ClientTarget {
+                            daemon_id: Some(live.kernel_id.clone()),
+                            daemon_alias: None,
+                        },
+                        &live.public_key,
+                        RelayPeerRequest::Ping {
+                            value: "provider-account-claude-mode".into(),
+                        },
+                        crate::transport::relay_ports::PeerRequestTimeout::Fixed(
+                            RENAME_PEER_PING_TIMEOUT,
+                        ),
+                    )
+                    .await;
+                let peer_version = match ping {
+                    Ok(RelayPeerResponse::Pong {
+                        daemon_id,
+                        relay_peer_protocol_version: Some(version),
+                        ..
+                    }) if daemon_id == live.kernel_id => version,
+                    _ => {
+                        all_acked = false;
+                        continue;
+                    }
+                };
+                if peer_version < min_peer_version {
+                    all_acked = false;
+                    continue;
+                }
+                let response = self
+                    .owned
+                    .relay_peer_client
+                    .send_peer_request_to_known_kernel(
+                        crate::transport::relay_ports::PeerRelayRoute::PrimaryOnly,
+                        &config,
+                        ClientTarget {
+                            daemon_id: Some(live.kernel_id.clone()),
+                            daemon_alias: None,
+                        },
+                        &live.public_key,
+                        RelayPeerRequest::SetProviderAccountClaudeMode {
+                            identity: update.identity.clone(),
+                            claude_mode: update.claude_mode,
+                            stamp: update.stamp.clone(),
+                        },
+                        crate::transport::relay_ports::PeerRequestTimeout::Fixed(
+                            RENAME_PEER_REQUEST_TIMEOUT,
+                        ),
+                    )
+                    .await;
+                match response {
+                    Ok(RelayPeerResponse::ProviderAccountClaudeModeUpdated { outcome })
+                        if outcome.settles_peer_delivery() =>
+                    {
+                        newly_acked.push(peer.target.kernel_id.clone());
+                    }
+                    _ => {
+                        all_acked = false;
+                    }
+                }
+            }
+            if self
+                .provider_account_profile_registry()
+                .record_pending_claude_mode_delivery(&update.stamp.op_id, &newly_acked, all_acked)
+                .unwrap_or(false)
+            {
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            self.record_room_list_change();
+        }
+    }
+
+    pub async fn handle_remote_provider_account_claude_mode(
+        &self,
+        source_kernel: &str,
+        source_key: &str,
+        caller_identity: Option<&chariox_relay::protocol::RelayCallerIdentity>,
+        account_identity: ProviderAccountIdentityMatch,
+        claude_mode: crate::account_profile::ClaudeAccountMode,
+        stamp: AccountLabelStamp,
+    ) -> RelayPeerResponse {
+        let config = self.config_snapshot().await;
+        let Some(enrolled_owner) = self.admitted_account_rename_sender_owner(
+            &config,
+            source_kernel,
+            source_key,
+            caller_identity,
+        ) else {
+            return RelayPeerResponse::ProviderAccountClaudeModeUpdated {
+                outcome: RemoteAccountRenameOutcome::Unauthorized,
+            };
+        };
+        let owner = self.provider_account_authority_owner_user_id(&enrolled_owner);
+        let local_kernel_id = config.daemon_id.clone();
+        let registry = self.provider_account_profile_registry().clone();
+        let owner_for_stale = owner.clone();
+        let outcome = match tokio::task::spawn_blocking(move || {
+            registry.apply_remote_claude_mode(
+                &owner,
+                &local_kernel_id,
+                &account_identity,
+                claude_mode,
+                stamp,
+            )
+        })
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) | Err(_) => {
+                return RelayPeerResponse::ProviderAccountCopyFailed {
+                    code: "provider_account_claude_mode_failed".to_string(),
+                };
+            }
+        };
+
+        if outcome == RemoteAccountRenameOutcome::Applied {
+            if let Ok(profiles) = self
+                .provider_account_profile_registry()
+                .list(&owner_for_stale, Some("claude"))
+            {
+                for profile in profiles {
+                    if profile.claude_mode == Some(claude_mode) {
+                        self.mark_claude_account_runs_settings_stale(
+                            &profile.profile_id,
+                            claude_mode,
+                        );
+                    }
+                }
+            }
+            self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
+                .await;
+            self.record_room_list_change();
+        }
+        RelayPeerResponse::ProviderAccountClaudeModeUpdated { outcome }
+    }
 }

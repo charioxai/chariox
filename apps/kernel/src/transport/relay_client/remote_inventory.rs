@@ -83,6 +83,10 @@ pub(super) fn spawn_remote_inventory_projection_refresh(
         let refreshed =
             run_remote_inventory_refresh(router.refresh_remote_relay_inventory_projection()).await;
         router.runtime_state().flush_pending_account_renames().await;
+        router
+            .runtime_state()
+            .flush_pending_account_claude_modes()
+            .await;
         refreshed
     })
 }

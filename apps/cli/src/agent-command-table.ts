@@ -215,6 +215,12 @@ export const COMMANDS: readonly CommandSpec[] = [
     summary: "rename PROVIDER/ACCOUNT_PROFILE to NEW_NAME; updates the same account across all connected and offline machines by default (pass --this-machine to keep it local)",
   },
   {
+    name: "accounts mode", brief: "Set a Claude account's mode (standard or interactive)",
+    flags: [{ name: "--everywhere" }, { name: "--this-machine" }, KERNEL, TIMEOUT, SOCKET],
+    args: ["ACCOUNT_PROFILE", "MODE"],
+    summary: "set Claude account ACCOUNT_PROFILE to standard or interactive; takes effect from the next turn and syncs across your machines by default (pass --this-machine to keep it local)",
+  },
+  {
     name: "accounts set-default", brief: "Make a provider account the default",
     flags: [KERNEL, TIMEOUT, SOCKET],
     args: ["PROVIDER", "ACCOUNT_PROFILE"],

@@ -56,16 +56,17 @@ test("catalogModelOptions uses remote machine qualified provider names", () => {
   assert.equal(options[0]?.providerName, "Codex (builder-west)")
 })
 
-test("a kernel catalog exposes Claude interactive and Claude as isolated backends", () => {
+test("a kernel catalog exposes one Claude provider and keeps legacy claude-headless readable as Claude", () => {
   const catalog = kernelShapedCatalog()
 
-  assert.equal(backendProviderLabel("claude-headless"), "Claude interactive")
+  assert.equal(backendProviderLabel("claude-headless"), "Claude")
   assert.equal(backendProviderLabel("claude-p"), "Claude")
   assert.equal(normalizeBackendProviderId("claude"), "claude-p")
+  assert.equal(normalizeBackendProviderId("claude-headless"), "claude-p")
 
   const claudeHeadlessOptions = catalogModelOptions(catalog, "claude-headless")
-  assert.deepEqual(claudeHeadlessOptions.map((option) => option.providerId), ["claude-headless"])
-  assert.deepEqual(claudeHeadlessOptions.map((option) => option.id), ["claude-headless/claude-sonnet-5-5"])
+  assert.deepEqual(claudeHeadlessOptions.map((option) => option.providerId), ["claude-p"])
+  assert.deepEqual(claudeHeadlessOptions.map((option) => option.id), ["claude-p/claude-sonnet-5-5"])
 
   const claudePrintOptions = catalogModelOptions(catalog, "claude-p")
   assert.deepEqual(claudePrintOptions.map((option) => option.providerId), ["claude-p"])
@@ -158,18 +159,18 @@ test("saved Claude aliases select the newest native id of their family on both b
     return entry
   }
   const catalog: ProviderCatalog = {
-    all: [claudeModels("claude-p"), claudeModels("claude-headless")],
-    connected: ["claude-p", "claude-headless"],
-    default: { "claude-p": "claude-opus-5-5", "claude-headless": "claude-opus-5-5" },
+    all: [claudeModels("claude-p")],
+    connected: ["claude-p"],
+    default: { "claude-p": "claude-opus-5-5" },
   }
   for (const backend of ["claude-p", "claude-headless"] as const) {
     for (const saved of ["haiku", "claude/haiku", "claude-p/haiku", "claude-headless/haiku"]) {
-      assert.equal(selectConfiguredModel(catalog, saved, backend)?.id, `${backend}/claude-haiku-5-5`, `${backend} ${saved}`)
+      assert.equal(selectConfiguredModel(catalog, saved, backend)?.id, "claude-p/claude-haiku-5-5", `${backend} ${saved}`)
     }
-    assert.equal(selectConfiguredModel(catalog, "sonnet", backend)?.id, `${backend}/claude-sonnet-5-5`)
-    assert.equal(selectConfiguredModel(catalog, "fable", backend)?.id, `${backend}/claude-fable-5-1`)
-    assert.equal(selectConfiguredModel(catalog, "opus", backend)?.id, `${backend}/claude-opus-5-5`)
-    assert.equal(selectConfiguredModel(catalog, "claude-haiku-4-5", backend)?.id, `${backend}/claude-haiku-4-5`)
+    assert.equal(selectConfiguredModel(catalog, "sonnet", backend)?.id, "claude-p/claude-sonnet-5-5")
+    assert.equal(selectConfiguredModel(catalog, "fable", backend)?.id, "claude-p/claude-fable-5-1")
+    assert.equal(selectConfiguredModel(catalog, "opus", backend)?.id, "claude-p/claude-opus-5-5")
+    assert.equal(selectConfiguredModel(catalog, "claude-haiku-4-5", backend)?.id, "claude-p/claude-haiku-4-5")
   }
 })
 

@@ -7,7 +7,7 @@ fn prompt_control_receipts_match_the_protocol_fixture() {
     let bytes = include_bytes!("prompt-control-receipts.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "3255d1e9d36d849e0d6d8e63d4f62eba0c17d396388c45f74feedbcbce991401"
+        "0234e744811abcc47871d5a55de02ee500a7a198c90a08f152de45b523485a8b"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

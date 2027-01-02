@@ -72,6 +72,10 @@ pub async fn execute_provider_account_request(
             .rename_provider_account_profile(&owner_user_id, request)
             .await
             .map(|profile| LocalDaemonResponse::ProviderAccountProfile { profile }),
+        LocalDaemonRequest::SetProviderAccountClaudeMode(request) => runtime_state
+            .set_provider_account_claude_mode(&owner_user_id, request)
+            .await
+            .map(|profile| LocalDaemonResponse::ProviderAccountProfile { profile }),
         request => tokio::task::spawn_blocking(move || {
             match request {
         LocalDaemonRequest::GetProviderUsageSnapshot(_) => {

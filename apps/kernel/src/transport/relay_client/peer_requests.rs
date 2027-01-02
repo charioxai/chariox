@@ -513,6 +513,51 @@ pub(super) async fn handle_daemon_peer_request_inner(
             )
             .await;
     }
+    if let RelayPeerRequest::SetProviderAccountClaudeMode {
+        identity: account_identity,
+        claude_mode,
+        stamp,
+    } = request
+    {
+        let identity = match admitted_account_copy_sender(
+            router,
+            from_daemon_id,
+            &requester_public_key,
+            caller_identity.as_ref(),
+            &encrypted_request,
+        ) {
+            Ok(identity) => identity,
+            Err(()) => {
+                return encrypt_peer_response(
+                    &daemon_private_key,
+                    &requester_public_key,
+                    RelayPeerResponse::ProviderAccountClaudeModeUpdated {
+                        outcome: crate::account_profile::RemoteAccountRenameOutcome::Unauthorized,
+                    },
+                );
+            }
+        };
+        return peer_direct
+            .dedup_run_checked(
+                dedup_key,
+                || async { Ok(()) },
+                || async {
+                    let response = router
+                        .runtime_state()
+                        .handle_remote_provider_account_claude_mode(
+                            stable_peer_daemon_id(from_daemon_id),
+                            &requester_public_key,
+                            identity,
+                            account_identity,
+                            claude_mode,
+                            stamp,
+                        )
+                        .await;
+                    encrypt_peer_response(&daemon_private_key, &requester_public_key, response)
+                },
+            )
+            .await;
+    }
     let disposable_home_caller =
         if router.kernel_runtime_role() == crate::config::KernelRuntimeRole::RemoteLeaseWorker {
             router.enrolled_lease_worker_home_caller().ok()
@@ -1330,6 +1375,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 }
                 RelayPeerRequest::InstallProviderAccountCopy { .. }
                 | RelayPeerRequest::RenameProviderAccount { .. }
+                | RelayPeerRequest::SetProviderAccountClaudeMode { .. }
                 | RelayPeerRequest::InstallVaultEntryCopy { .. }
                 | RelayPeerRequest::RequestProviderAccountCopy { .. }
                 | RelayPeerRequest::ReadProviderAccountCopyReceipt { .. } => {

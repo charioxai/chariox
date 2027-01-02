@@ -270,6 +270,7 @@ export type ProviderAccountProfile = {
   context_transfer?: "available" | "unavailable"
   preferred_login_method?: string | null
   pending_rename_peers?: string[]
+  claude_mode?: "standard" | "interactive" | null
 }
 
 export type ProviderAccountMaterializationStatus = {

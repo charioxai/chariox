@@ -407,6 +407,7 @@ impl ProviderAccountProfileRegistry {
                 signed_in_once: Some(true),
                 lineage_id: None,
                 label_stamp: None,
+                claude_mode_stamp: None,
             });
             next.remember_claude_merges();
             self.persist_locked(&next)?;

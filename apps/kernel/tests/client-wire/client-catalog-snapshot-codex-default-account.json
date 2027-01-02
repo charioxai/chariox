@@ -301,262 +301,6 @@
             "remote_machine_aliases": []
           },
           {
-            "id": "claude-headless",
-            "models": {
-              "claude-fable-5": {
-                "id": "claude-fable-5",
-                "limit": null,
-                "name": "Fable 5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-fable-5-1": {
-                "aliases": [
-                  "fable"
-                ],
-                "id": "claude-fable-5-1",
-                "limit": null,
-                "name": "Fable 5.1",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-haiku-4-5": {
-                "id": "claude-haiku-4-5",
-                "limit": null,
-                "name": "Haiku 4.5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-haiku-5-5": {
-                "aliases": [
-                  "haiku"
-                ],
-                "id": "claude-haiku-5-5",
-                "limit": null,
-                "name": "Haiku 5.5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-opus-4-7": {
-                "id": "claude-opus-4-7",
-                "limit": null,
-                "name": "Opus 4.7",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-opus-4-8": {
-                "id": "claude-opus-4-8",
-                "limit": null,
-                "name": "Opus 4.8",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-opus-5-5": {
-                "aliases": [
-                  "opus"
-                ],
-                "id": "claude-opus-5-5",
-                "limit": null,
-                "name": "Opus 5.5",
-                "service_tiers": [
-                  {
-                    "description": "Faster responses",
-                    "id": "fast",
-                    "name": "Fast"
-                  }
-                ],
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-sonnet-4-6": {
-                "id": "claude-sonnet-4-6",
-                "limit": null,
-                "name": "Sonnet 4.6",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-sonnet-5": {
-                "id": "claude-sonnet-5",
-                "limit": null,
-                "name": "Sonnet 5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              },
-              "claude-sonnet-5-5": {
-                "aliases": [
-                  "sonnet"
-                ],
-                "id": "claude-sonnet-5-5",
-                "limit": null,
-                "name": "Sonnet 5.5",
-                "status": "available",
-                "variants": {
-                  "high": {
-                    "name": "High"
-                  },
-                  "low": {
-                    "name": "Low"
-                  },
-                  "max": {
-                    "name": "Max"
-                  },
-                  "medium": {
-                    "name": "Medium"
-                  },
-                  "xhigh": {
-                    "name": "Extra High"
-                  }
-                }
-              }
-            },
-            "name": "Claude interactive",
-            "remote_machine_aliases": []
-          },
-          {
             "id": "codex",
             "models": {
               "gpt-5.6-luna": {
@@ -678,7 +422,6 @@
           "codex"
         ],
         "default": {
-          "claude-headless": "claude-sonnet-5-5",
           "claude-p": "claude-sonnet-5-5",
           "codex": "gpt-6.1-sol"
         }
@@ -710,10 +453,6 @@
             {
               "id": "claude-p",
               "label": "Claude"
-            },
-            {
-              "id": "claude-headless",
-              "label": "Claude interactive"
             }
           ],
           "commands": [],
@@ -790,8 +529,8 @@
       },
       "revisions": {
         "provider_accounts": "<provider-accounts-revision>",
-        "provider_catalog": "47193af00cbe29e14ad65de5cead3b0f60501beb86f4d034a70df2578112fe2e",
-        "provider_commands": "e17802bc871048203f827d481c512d863768ebc91cd1938504fde63baec78604",
+        "provider_catalog": "fe582d0c86fe602a4af7efd9b7d199234f4a606b1842a265cd568d5ee1c08336",
+        "provider_commands": "3d31fb94c71f737b65ca08f4334f319bc368de0a3a628555180724f6581c7243",
         "terminal_commands": "sha256:2e86ae892fc2ae956e54a906cb2441a9163a85d179a6d8e6bf46497e33e3e059"
       },
       "terminal_commands": {

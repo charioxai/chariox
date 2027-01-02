@@ -143,7 +143,13 @@ impl KernelRuntimeOwnedState {
             self.agent_store.get_agent(agent_id)?,
             workflow_node_run_id,
         )?;
-        let provider = crate::provider::provider_id_for_launch(agent.provider());
+        let provider = self
+            .provider_account_profiles
+            .resolve_claude_launch_provider(
+                agent.owner_user_id(),
+                agent.provider(),
+                agent.provider_account_profile(),
+            );
         // Only custom provider variants may reuse an adapter mapping from a prior
         // run. Known providers must always use their official adapter, including
         // when recovering a run created with an inconsistent persisted identity.
@@ -151,11 +157,11 @@ impl KernelRuntimeOwnedState {
             .as_ref()
             .filter(|run| {
                 run.provider() == provider
-                    && crate::provider::canonical_provider_family(provider).is_none()
+                    && crate::provider::canonical_provider_family(&provider).is_none()
                     && run.state() != crate::provider::ProviderRunState::Ended
             })
             .map(|run| run.adapter_key())
-            .unwrap_or_else(|| crate::provider::adapter_key_for_provider(provider));
+            .unwrap_or_else(|| crate::provider::adapter_key_for_provider(&provider));
         // A limit that changed since the agent's last turn applies from this turn on, as for
         // ordinary prompts: an idle run moves to it, in place or by ending its process so this
         // prompt launches at it. A running turn and a backlog keep the run as it is.
@@ -255,10 +261,19 @@ impl KernelRuntimeOwnedState {
                 retired_provider_run_id = Some(ended.id().to_string());
             }
         }
+        let mode_only_claude_switch = previous_run.as_ref().is_some_and(|run| {
+            crate::provider::canonical_provider_family(run.provider()) == Some("claude")
+                && crate::provider::canonical_provider_family(&provider) == Some("claude")
+                && run.provider() != provider
+                && run.account_profile() == agent.provider_account_profile()
+                && run.model() == agent.model().unwrap_or("default")
+                && run.variant() == agent.effort()
+                && run.service_tier() == agent.service_tier()
+        });
         let mut request = crate::provider::LaunchProviderRequest::new(
             session_id,
             adapter_key,
-            provider,
+            provider.as_str(),
             agent.provider_account_profile(),
             agent.model().unwrap_or("default"),
         )
@@ -268,8 +283,10 @@ impl KernelRuntimeOwnedState {
         .with_turn_substitute(
             turn_substitute.map(|turn| (turn, crate::provider::ProviderResumeState::default())),
         );
-        if fresh_context || profile_changed {
+        if fresh_context || (profile_changed && !mode_only_claude_switch) {
             request.resume_state = Some(crate::provider::ProviderResumeState::default());
+        } else if mode_only_claude_switch {
+            request.resume_state = Some(agent.provider_resume_state().for_launch());
         }
         if let Some(working_directory) = previous_run
             .as_ref()

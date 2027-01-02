@@ -42,7 +42,7 @@ pub fn resolve_enrolled_target_key_thumbprint(
         .ok_or_else(|| failure("provider_account_copy_unauthorized"))
 }
 
-pub(super) fn receiver_enrolled(
+pub fn receiver_enrolled(
     profile: &crate::config::PersistedCloudRelayProfile,
     daemon_id: &str,
     target_key_thumbprint: &str,
