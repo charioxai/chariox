@@ -9,6 +9,30 @@
 use super::structured_prompt_dispatch::SteerReceipt;
 use super::*;
 
+fn phase_allows_reroute_for_run(
+    prompt: &crate::session::PromptQueueItem,
+    run: &crate::provider::RuntimeProviderRun,
+    continuation: bool,
+) -> bool {
+    if continuation {
+        return prompt.durable_recovery_phase()
+            != Some(crate::session::DurablePromptDeliveryPhase::Delivered);
+    }
+    match prompt.durable_delivery_phase() {
+        Some(crate::session::DurablePromptDeliveryPhase::Delivered) => false,
+        Some(crate::session::DurablePromptDeliveryPhase::Dispatching) => {
+            if run.unwritten_prompt_to_redispatch() == Some(prompt.id()) {
+                return true;
+            }
+            // A prompt bound to a *different* earlier run has not written to `run`.
+            prompt
+                .durable_delivery_provider_run_id()
+                .is_some_and(|bound| bound != run.id())
+        }
+        _ => true,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptDispatchAcceptance {
     Submitted,
@@ -508,8 +532,7 @@ impl KernelRuntimeState {
             .active_prompt_for_agent(&session, &dispatch.agent_id)
             .filter(|prompt| {
                 prompt.id() == dispatch.prompt_id
-                    && prompt.durable_delivery_phase()
-                        != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                    && phase_allows_reroute_for_run(prompt, &run, false)
             })
         else {
             return Ok(None);
@@ -549,8 +572,7 @@ impl KernelRuntimeState {
         let prompt_still_reroutable = |prompt: &crate::session::PromptQueueItem| {
             prompt.id() == dispatch.prompt_id
                 && prompt.status() != crate::session::PromptStatus::Cancelling
-                && prompt.durable_delivery_phase()
-                    != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                && phase_allows_reroute_for_run(prompt, &run, false)
                 && prompt.durable_recovery_operation_id().is_none()
         };
         let session = self.owned.session_store.get_session(&dispatch.session_id)?;
@@ -661,14 +683,9 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .active_prompt_for_agent(&session, &dispatch.agent_id)
             .filter(|prompt| {
-                let phase = if continuation {
-                    prompt.durable_recovery_phase()
-                } else {
-                    prompt.durable_delivery_phase()
-                };
                 prompt.id() == dispatch.prompt_id
                     && prompt.status() != crate::session::PromptStatus::Cancelling
-                    && phase != Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+                    && phase_allows_reroute_for_run(prompt, &run, continuation)
             })
         else {
             return Ok(None);
@@ -761,6 +778,7 @@ impl KernelRuntimeState {
         receipt_policy: SteerReceipt,
     ) -> Result<PromptDispatchAcceptance, DaemonError> {
         let mut dispatch = std::borrow::Cow::Borrowed(dispatch);
+        let mut ended_reroutes = 0usize;
         loop {
             // The send boundary cut retired fires out of this prompt's batch (now or before a
             // restart): what is sent is rendered from the rows it still carries.
@@ -776,9 +794,33 @@ impl KernelRuntimeState {
                 }
             }
             let sent = dispatch.prompt.clone();
-            let acceptance = self
+            let acceptance = match self
                 .send_prompt_dispatch_after_liveness(&dispatch, owned, receipt_policy)
-                .await?;
+                .await
+            {
+                Ok(acceptance) => acceptance,
+                Err(DaemonError::InvalidProviderRunState {
+                    provider_run_id,
+                    state: crate::provider::ProviderRunState::Ended,
+                    operation,
+                }) if !dispatch.steering && ended_reroutes < 1 => {
+                    let probe = crate::app::KernelPromptDispatch {
+                        provider_run_id: provider_run_id.clone(),
+                        ..dispatch.as_ref().clone()
+                    };
+                    if let Some(rerouted) = self.dispatch_off_ended_run(&probe).await? {
+                        ended_reroutes += 1;
+                        dispatch = std::borrow::Cow::Owned(rerouted);
+                        continue;
+                    }
+                    return Err(DaemonError::InvalidProviderRunState {
+                        provider_run_id,
+                        state: crate::provider::ProviderRunState::Ended,
+                        operation,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
             if acceptance == PromptDispatchAcceptance::Dropped && !dispatch.steering {
                 if owned.prompt_withdrawn_at_send(&dispatch)? {
                     self.end_withdrawn_prompt(&dispatch).await?;
@@ -882,9 +924,16 @@ impl KernelRuntimeState {
         if !owned.ensure_prompt_dispatch_matches_active_prompt(dispatch)? {
             return Ok(PromptDispatchAcceptance::Dropped);
         }
+        let provider_run = owned
+            .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
+        if provider_run.state() != crate::provider::ProviderRunState::Running {
+            return Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: dispatch.provider_run_id.clone(),
+                state: provider_run.state(),
+                operation: "submit prompt",
+            });
+        }
         if !dispatch.steering {
-            let provider_run = owned
-                .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
             // A structured submit crosses into Dispatching where it enters the provider's
             // mailbox, after its awaited preparation (row 741).
             if !owned
@@ -903,15 +952,6 @@ impl KernelRuntimeState {
         }
         let internal_recovery =
             is_internal_recovery_prompt_attachment(&dispatch.source_attachment_id);
-        let provider_run = owned
-            .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
-        if provider_run.state() != crate::provider::ProviderRunState::Running {
-            return Err(DaemonError::InvalidProviderRunState {
-                provider_run_id: dispatch.provider_run_id.clone(),
-                state: provider_run.state(),
-                operation: "submit prompt",
-            });
-        }
         if dispatch.prompt_origin == crate::session::PromptOrigin::CompletionCheck
             && !owned
                 .provider_store
@@ -1644,6 +1684,7 @@ impl KernelRuntimeState {
                 .await;
         }
         let advance_queued_prompt_after_failure;
+        let mut interrupted_handover_reason: Option<String> = None;
         {
             let owned = &self.owned;
             owned.update_metaagent_event_prompt_delivery_for_prompt(
@@ -1683,7 +1724,7 @@ impl KernelRuntimeState {
             // A kernel-side error has no provider outcome and stays an internal
             // diagnostic, except a turn that could not be prepared: its reason is
             // written for the person, so the turn fails with it.
-            let provider_output_failure = if failed_prompt_matches {
+            let mut provider_output_failure = if failed_prompt_matches {
                 owned.record_dispatch_failure_output(
                     &dispatch.session_id,
                     &dispatch.provider_run_id,
@@ -1691,6 +1732,62 @@ impl KernelRuntimeState {
                     &adapter_key,
                     &error,
                 )
+            } else {
+                None
+            };
+            let handover_ended_outcome = if failed_prompt_matches
+                && provider_output_failure.is_none()
+                && unprepared.is_none()
+            {
+                match &error {
+                    DaemonError::InvalidProviderRunState {
+                        provider_run_id,
+                        state: crate::provider::ProviderRunState::Ended,
+                        ..
+                    } => {
+                        let ended_run = owned.provider_store.get_run(provider_run_id).ok();
+                        let outcome = ended_run
+                            .as_ref()
+                            .and_then(|run| run.terminal_diagnostic())
+                            .map(|diag| {
+                                let scrubbed = owned.scrub_room_provider_diagnostic(
+                                    &dispatch.session_id,
+                                    diag.to_string(),
+                                );
+                                crate::provider::TurnOutcome::classify(
+                                    ended_run
+                                        .as_ref()
+                                        .map(|run| run.adapter_key())
+                                        .unwrap_or(&adapter_key),
+                                    &scrubbed,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                let reason = if ended_run
+                                    .as_ref()
+                                    .is_some_and(|run| run.ended_for_profile_change())
+                                {
+                                    "The agent's provider restarted while handing over your message, so it did not run."
+                                } else {
+                                    "The agent's provider stopped while handing over your message, so it did not run."
+                                };
+                                crate::provider::TurnOutcome::new(
+                                    crate::provider::TurnOutcomeKind::InterruptedByRestart,
+                                    false,
+                                    reason,
+                                )
+                            });
+                        owned.record_provider_failure_notice(
+                            &dispatch.session_id,
+                            provider_run_id,
+                            &dispatch.agent_id,
+                            outcome.notice(),
+                        );
+                        provider_output_failure = Some(outcome.clone());
+                        Some(outcome)
+                    }
+                    _ => None,
+                }
             } else {
                 None
             };
@@ -1801,6 +1898,9 @@ impl KernelRuntimeState {
                 );
             }
             if should_advance && failed_prompt_matches {
+                if let Some(outcome) = handover_ended_outcome.as_ref() {
+                    interrupted_handover_reason = Some(outcome.reason.clone());
+                }
                 if let Ok(run) = owned.provider_store.get_run(&dispatch.provider_run_id) {
                     let call_failure = failure.clone().unwrap_or_else(|| {
                         let scrubbed = owned.scrub_room_provider_diagnostic(
@@ -1845,6 +1945,16 @@ impl KernelRuntimeState {
             if released_claim {
                 self.spawn_workflow_prompt_dispatches(owned.workflow_retry_blocked_claims());
             }
+        }
+        if let Some(reason) = interrupted_handover_reason {
+            let _ = self
+                .settle_interrupted_inbox_delivery_after_restart_with_reason(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                    Some(&reason),
+                )
+                .await;
         }
         if dispatch_owns_active_prompt {
             // MP-08/MP-10/MP-11: offer owner retry/cancel now, rather than
@@ -1909,6 +2019,19 @@ impl KernelRuntimeState {
                 // process or a received batch awaiting publication.
                 state
                     .finish_owned_prompt_abort_until_cleaned(&dispatch, false)
+                    .await;
+            });
+        }
+        for (session_id, agent_id, prompt_id, detail) in dispatches.interrupted_inbox_deliveries {
+            let state = self.clone();
+            tokio::spawn(async move {
+                let _ = state
+                    .settle_interrupted_inbox_delivery_after_restart_with_reason(
+                        &session_id,
+                        &agent_id,
+                        &prompt_id,
+                        Some(&detail),
+                    )
                     .await;
             });
         }

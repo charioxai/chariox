@@ -82,6 +82,10 @@ impl KernelRuntimeState {
                             .prompt_state_owner
                             .active_prompt_for_agent(&session, &agent_id)
                             .is_none()
+                            && !state
+                                .owned
+                                .session_projection
+                                .is_starting_prompt_run(&session_id, &agent_id)
                     });
                 if is_idle {
                     let pending = {

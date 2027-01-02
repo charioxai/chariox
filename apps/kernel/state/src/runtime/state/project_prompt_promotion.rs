@@ -194,6 +194,10 @@ impl KernelRuntimeState {
                     // launching the replacement provider run for this queued prompt.
                     self.retire_stale_local_run_for_next_turn(session_id, agent_id, false)
                         .await?;
+                    let _starting_guard = self
+                        .owned
+                        .session_projection
+                        .begin_starting_prompt_run(session_id, agent_id);
                     let (started, fresh_context) = match self
                         .with_project_prompt_environment_until_cancelled(
                             session_id,
@@ -235,12 +239,6 @@ impl KernelRuntimeState {
                         }
                         Err(error) => return Err(error),
                     };
-                    let _starting_guard =
-                        started.starting_target().map(|(session_id, agent_id)| {
-                            self.owned
-                                .session_projection
-                                .begin_starting_prompt_run(session_id, agent_id)
-                        });
                     let mut provider_run_id =
                         match self.finish_prompt_provider_start(started).await? {
                             PromptProviderStart::Live(provider_run_id) => provider_run_id,

@@ -74,7 +74,61 @@ pub struct ValidatedAgentProfile {
     pub service_tier: Option<String>,
 }
 
+pub(super) enum IdleRunTermination {
+    Busy,
+    Skipped,
+    Terminated(String),
+}
+
 impl KernelRuntimeOwnedState {
+    /// Atomically checks under `prompt_state_owner` that the agent has neither an active prompt
+    /// nor a cold-start handover (`is_starting_prompt_run` or `ProviderRunState::Starting`), and
+    /// terminates the run in the same step when `allow` accepts it.
+    pub(super) fn try_terminate_idle_run_for_profile_change(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        allow: impl FnOnce(&crate::provider::RuntimeProviderRun) -> Result<bool, DaemonError>,
+    ) -> Result<IdleRunTermination, DaemonError> {
+        let outcome = self
+            .prompt_state_owner
+            .with_active_prompt(session, agent_id, |active| {
+                if active.is_some()
+                    || self
+                        .session_projection
+                        .is_starting_prompt_run(session.id(), agent_id)
+                {
+                    return Ok(IdleRunTermination::Busy);
+                }
+                let Some(run) = self
+                    .provider_store
+                    .get_run_for_agent(session.id(), agent_id)
+                else {
+                    return Ok(IdleRunTermination::Skipped);
+                };
+                match run.state() {
+                    crate::provider::ProviderRunState::Ended => {
+                        self.provider_store.clear_runtime(run.id());
+                        return Ok(IdleRunTermination::Skipped);
+                    }
+                    crate::provider::ProviderRunState::Starting
+                    | crate::provider::ProviderRunState::Running
+                    | crate::provider::ProviderRunState::Parked => {}
+                }
+                if !allow(&run)? {
+                    return Ok(IdleRunTermination::Skipped);
+                }
+                let ended = self.terminate_run_for_profile_change(session.id(), run.id())?;
+                let ended_id = ended.id().to_string();
+                self.provider_run_projection.update(ended);
+                Ok(IdleRunTermination::Terminated(ended_id))
+            })?;
+        if let IdleRunTermination::Terminated(ended_id) = &outcome {
+            self.clear_active_provider_run_session_pointer(session.id(), ended_id)?;
+        }
+        Ok(outcome)
+    }
+
     /// Covers belong to the old process. Report only public identifiers,
     /// without copying access files or keys.
     pub(super) fn terminate_run_for_profile_change(
@@ -94,10 +148,14 @@ impl KernelRuntimeOwnedState {
             .flatten()
             .map(|job| job.name.clone())
             .collect();
-        let ended = self
+        let mut ended = self
             .provider_store
             .terminate_run_provider_only(session_id, run_id)?
             .into_run();
+        if let Ok(run) = self.provider_store.write().get_run_mut(run_id) {
+            run.mark_ended_for_profile_change();
+            ended.mark_ended_for_profile_change();
+        }
         // Provider process cleanup runs off the request path. Revoke both job and
         // process covers synchronously once termination succeeds, even if PTY
         // removal stalls.
@@ -357,45 +415,27 @@ impl KernelRuntimeOwnedState {
                     effort: target_effort.map(str::to_string),
                     service_tier: target_service_tier.map(str::to_string),
                 });
-        // A running turn keeps its process: the step-boundary swap or the next dispatch replaces
-        // it, since the record now differs from the run.
-        let active_turn = self
-            .prompt_state_owner
-            .active_prompt_for_agent(&self.session_store.get_session(session_id)?, agent_id)
-            .is_some();
-        // A background command is a child of the provider's process, and so is the notification
-        // turn that reports it: while it runs, the next dispatch replaces the process instead.
-        let background_command_runs =
-            match self.provider_store.get_run_for_agent(session_id, agent_id) {
-                Some(run) if run.state() != crate::provider::ProviderRunState::Ended => {
-                    self.run_has_running_background_calls(session_id, run.id())?
-                }
-                _ => false,
-            };
+        // A running turn or cold-start handover keeps its process: the step-boundary swap or the
+        // next dispatch replaces it, since the record now differs from the run.
         let changed = provider_model_or_account_changed
             || target_effort != agent.effort()
             || target_service_tier != agent.service_tier()
             || live_run_stale;
         let window_run = self.opencode_run_of_own_window(session_id, agent_id);
-        if remote_update.is_none()
-            && !active_turn
-            && !background_command_runs
-            && changed
-            && window_run.is_none()
-        {
-            if let Some(run) = self.provider_store.get_run_for_agent(session_id, agent_id) {
-                match run.state() {
-                    crate::provider::ProviderRunState::Starting
-                    | crate::provider::ProviderRunState::Running
-                    | crate::provider::ProviderRunState::Parked => {
-                        let ended = self.terminate_run_for_profile_change(session_id, run.id())?;
-                        let ended_id = ended.id().to_string();
-                        terminated_run_ids.push(ended_id.clone());
-                        self.clear_active_provider_run_session_pointer(session_id, &ended_id)?;
-                        self.provider_run_projection.update(ended);
-                    }
-                    crate::provider::ProviderRunState::Ended => {
-                        self.provider_store.clear_runtime(run.id());
+        if remote_update.is_none() && changed && window_run.is_none() {
+            if let Some(candidate_run_id) = self
+                .provider_store
+                .get_run_for_agent(session_id, agent_id)
+                .map(|run| run.id().to_string())
+            {
+                if !self.run_has_running_background_calls(session_id, &candidate_run_id)? {
+                    let session = self.session_store.get_session(session_id)?;
+                    if let IdleRunTermination::Terminated(ended_id) = self
+                        .try_terminate_idle_run_for_profile_change(&session, agent_id, |run| {
+                            Ok(run.id() == candidate_run_id)
+                        })?
+                    {
+                        terminated_run_ids.push(ended_id);
                     }
                 }
             }

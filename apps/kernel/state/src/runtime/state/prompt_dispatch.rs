@@ -1017,8 +1017,14 @@ impl KernelRuntimeState {
                     authorize()?;
                     let mut starting_workflow_run = None;
                     let mut workflow_run_retirement = None;
+                    let mut started_provider_run_id = None;
                     let mut _starting_prompt_guard = None;
                     if crate::scheduler::runtime::is_workflow_prompt_attachment(&attachment_id) {
+                        _starting_prompt_guard = Some(
+                            self.owned
+                                .session_projection
+                                .begin_starting_prompt_run(&session_id, &target_agent_id),
+                        );
                         let fresh_context = owned.workflow_prompt_requires_fresh_provider_context(
                             &session_id,
                             &target_agent_id,
@@ -1044,6 +1050,7 @@ impl KernelRuntimeState {
                                 run.state() == crate::provider::ProviderRunState::Starting
                             })
                             .map(|run| run.id().to_string());
+                        started_provider_run_id = Some(provider_run_id);
                     } else if is_remote_agent {
                         if let Some(mut submission) = owned
                             .submit_remote_prepared_prompt_with_queue_policy(
@@ -1067,6 +1074,14 @@ impl KernelRuntimeState {
                             Started(Box<crate::app::PromptProviderRun>),
                             Stopped(crate::durable_state::agent_lifecycle::CancelInitiator),
                         }
+                        // Mark the prompt handover active BEFORE starting the cold run so a
+                        // concurrent reload or profile change cannot terminate the Starting run
+                        // in the gap before `finish_prompt_provider_start` or prompt admission.
+                        _starting_prompt_guard = Some(
+                            self.owned
+                                .session_projection
+                                .begin_starting_prompt_run(&session_id, &target_agent_id),
+                        );
                         let started = self
                             .with_project_prompt_environment(
                                 &session_id,
@@ -1123,12 +1138,7 @@ impl KernelRuntimeState {
                                 return self.settle_prompt_of_stopped_start(&prepared, stopped_by);
                             }
                             Ok(ColdLaunchAttempt::Started(started)) => {
-                                _starting_prompt_guard =
-                                    started.starting_target().map(|(session_id, agent_id)| {
-                                        self.owned
-                                            .session_projection
-                                            .begin_starting_prompt_run(session_id, agent_id)
-                                    });
+                                let run_id = started.provider_run_id().to_string();
                                 if let PromptProviderStart::Stopped(stopped_by) =
                                     self.finish_prompt_provider_start(*started).await?
                                 {
@@ -1136,15 +1146,22 @@ impl KernelRuntimeState {
                                     return self
                                         .settle_prompt_of_stopped_start(&prepared, stopped_by);
                                 }
+                                started_provider_run_id = Some(run_id);
                             }
                             Err(error) => return Err(error),
                         }
                     };
                     authorize()?;
+                    // Bind the prompt directly to the cold run that just finished starting so a
+                    // deferred settings change (`settings_stale`) recorded during cold start does
+                    // not bounce this prompt out of admission; the stale run retires after the turn.
                     if let Some(mut submission) = owned
-                        .submit_local_prepared_prompt_with_queue_policy(
+                        .submit_local_prepared_prompt_for_provider_run_with_queue_policy(
                             &prepared,
+                            started_provider_run_id.as_deref(),
                             allow_queue || starting_workflow_run.is_some(),
+                            false,
+                            None,
                         )?
                     {
                         self.finish_owned_prompt_submission(&mut submission, prepared.force_queue)

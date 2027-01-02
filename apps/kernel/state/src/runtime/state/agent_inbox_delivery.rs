@@ -1945,6 +1945,43 @@ impl KernelRuntimeState {
         if self.is_shutting_down() && !matches!(result, Ok(true)) {
             return Ok(());
         }
+        // When handover fails because the provider run ended, only keep the `submitting`
+        // binding when the prompt already crossed into `Dispatching`/`Delivered` (or its phase
+        // cannot be read): provably unwritten (`Accepted`) agent/timer inbox events return to
+        // `pending` via the normal rejection path so they arrive once on the next run.
+        if !dispatch.steering
+            && matches!(
+                result,
+                Err(DaemonError::InvalidProviderRunState {
+                    state: crate::provider::ProviderRunState::Ended,
+                    ..
+                })
+            )
+        {
+            let provably_before_send = self
+                .owned
+                .session_store
+                .get_session(&dispatch.session_id)
+                .ok()
+                .and_then(|session| {
+                    self.owned
+                        .prompt_state_owner
+                        .active_prompt_for_agent(&session, &dispatch.agent_id)
+                })
+                .filter(|prompt| prompt.id() == dispatch.prompt_id)
+                .is_some_and(|prompt| {
+                    !matches!(
+                        prompt.durable_delivery_phase(),
+                        Some(
+                            crate::session::DurablePromptDeliveryPhase::Dispatching
+                                | crate::session::DurablePromptDeliveryPhase::Delivered
+                        )
+                    )
+                });
+            if !provably_before_send {
+                return Ok(());
+            }
+        }
         let Some(event) = self.owned.durable_state_store.agent_event_for_prompt(
             &dispatch.session_id,
             &dispatch.agent_id,

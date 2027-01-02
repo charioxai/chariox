@@ -282,12 +282,16 @@ impl KernelRuntimeState {
         let reason = cause.label();
         let (launch_request, runtime_init_delay_ms, terminated_run_id) = {
             let owned = &self.owned;
-            if owned
+            let is_busy_or_starting = owned
                 .prompt_state_owner
                 .active_prompt_for_agent(&owned.session_store.get_session(session_id)?, agent_id)
                 .is_some()
-            {
-                if let Some(run) = owned.provider_store.get_run_for_agent(session_id, agent_id) {
+                || owned
+                    .session_projection
+                    .is_starting_prompt_run(session_id, agent_id);
+            let run = owned.provider_store.get_run_for_agent(session_id, agent_id);
+            if is_busy_or_starting {
+                if let Some(run) = run {
                     owned.record_internal_notice(
                         session_id,
                         Some(run.id()),
@@ -299,7 +303,7 @@ impl KernelRuntimeState {
                 }
                 return Ok(ProviderReloadOutcome::Deferred);
             }
-            let Some(run) = owned.provider_store.get_run_for_agent(session_id, agent_id) else {
+            let Some(run) = run else {
                 return Ok(ProviderReloadOutcome::Unaffected);
             };
             if !crate::provider::provider_run_supports_policy_reload(&run) {
@@ -341,59 +345,61 @@ impl KernelRuntimeState {
                 }
             };
             self.authorize_current_external_command()?;
-            let has_active_prompt = owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&owned.session_store.get_session(session_id)?, agent_id)
-                .is_some();
-            let current_run = owned.provider_store.get_run_for_agent(session_id, agent_id);
-            if current_run.is_none() {
-                return Ok(ProviderReloadOutcome::Unaffected);
-            }
-            if !provider_reload_snapshot_is_still_current(
-                run.id(),
-                current_run.as_ref(),
-                has_active_prompt,
-            ) {
-                if !has_active_prompt {
+            let session = owned.session_store.get_session(session_id)?;
+            let mut native_catalog_run = None;
+            let mut run_changed = false;
+            let termination =
+                owned.try_terminate_idle_run_for_profile_change(&session, agent_id, |current| {
+                    if !provider_reload_snapshot_is_still_current(run.id(), Some(current), false) {
+                        run_changed = true;
+                        return Ok(false);
+                    }
+                    // An in-place tool refresh must not swallow a simultaneous launch
+                    // configuration/permission change retained by the common queue.
+                    if cause.includes_catalog()
+                        && !current.client_interface().is_chariox()
+                        && ProviderLaunchFingerprint::from_run(current)
+                            == ProviderLaunchFingerprint::from_request(&launch_request)
+                    {
+                        native_catalog_run = Some(current.clone());
+                        return Ok(false);
+                    }
+                    if !cause.requires_reload(
+                        &ProviderLaunchFingerprint::from_run(current),
+                        &ProviderLaunchFingerprint::from_request(&launch_request),
+                    ) {
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+            let terminated_run_id = match termination {
+                super::agent_profile_owned_state::IdleRunTermination::Busy => {
+                    owned.record_internal_notice(
+                        session_id,
+                        Some(run.id()),
+                        owned
+                            .attachment_store
+                            .list_session_attachment_ids(session_id),
+                        format!(
+                            "Provider reload for {reason} is pending until agent `{agent_id}` is idle."
+                        ),
+                    );
                     return Ok(ProviderReloadOutcome::Deferred);
                 }
-                owned.record_internal_notice(
-                    session_id,
-                    Some(run.id()),
-                    owned
-                        .attachment_store
-                        .list_session_attachment_ids(session_id),
-                    format!(
-                        "Provider reload for {reason} is pending until agent `{agent_id}` is idle."
-                    ),
-                );
-                return Ok(ProviderReloadOutcome::Deferred);
-            }
-            let run = current_run.expect("current provider run was checked above");
-            // An in-place tool refresh must not swallow a simultaneous launch
-            // configuration/permission change retained by the common queue.
-            if cause.includes_catalog()
-                && !run.client_interface().is_chariox()
-                && ProviderLaunchFingerprint::from_run(&run)
-                    == ProviderLaunchFingerprint::from_request(&launch_request)
-            {
-                return self.refresh_native_runtime_catalog(run).await;
-            }
-            if !cause.requires_reload(
-                &ProviderLaunchFingerprint::from_run(&run),
-                &ProviderLaunchFingerprint::from_request(&launch_request),
-            ) {
-                return Ok(ProviderReloadOutcome::Unaffected);
-            }
-
-            self.authorize_current_external_command()?;
-            let mut terminated_run_id = None;
-            if run.state() != crate::provider::ProviderRunState::Ended {
-                terminated_run_id = Some(run.id().to_string());
-                let ended = owned.terminate_run_for_profile_change(session_id, run.id())?;
-                owned.clear_active_provider_run_session_pointer(session_id, ended.id())?;
-                owned.provider_run_projection.update(ended);
-            }
+                super::agent_profile_owned_state::IdleRunTermination::Skipped => {
+                    if let Some(native_run) = native_catalog_run {
+                        return self.refresh_native_runtime_catalog(native_run).await;
+                    }
+                    return Ok(if run_changed {
+                        ProviderReloadOutcome::Deferred
+                    } else {
+                        ProviderReloadOutcome::Unaffected
+                    });
+                }
+                super::agent_profile_owned_state::IdleRunTermination::Terminated(ended_id) => {
+                    Some(ended_id)
+                }
+            };
             owned.record_internal_notice(
                 session_id,
                 None,

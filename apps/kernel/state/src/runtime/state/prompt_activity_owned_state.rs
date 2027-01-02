@@ -528,6 +528,12 @@ impl KernelRuntimeOwnedState {
             .as_ref()
             .map(|run| run.adapter_key())
             .unwrap_or_default();
+        let half_handed_over_restart = provider_run
+            .as_ref()
+            .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
+            && failed_prompt.durable_delivery_phase()
+                == Some(crate::session::DurablePromptDeliveryPhase::Dispatching)
+            && !crate::provider::failed_to_start_before_prompt(&error);
         let failure = if failure_reported {
             self.dispatch_failure_outcome(&finished.session_id, adapter_key, &error)
         } else {
@@ -538,7 +544,43 @@ impl KernelRuntimeOwnedState {
                 adapter_key,
                 &error,
             )
-        };
+        }
+        .or_else(|| {
+            half_handed_over_restart.then(|| {
+                let outcome = provider_run
+                    .as_ref()
+                    .and_then(|run| run.terminal_diagnostic())
+                    .map(|diag| {
+                        let scrubbed = self
+                            .scrub_room_provider_diagnostic(&finished.session_id, diag.to_string());
+                        crate::provider::TurnOutcome::classify(adapter_key, &scrubbed)
+                    })
+                    .unwrap_or_else(|| {
+                        let reason = if provider_run
+                            .as_ref()
+                            .is_some_and(|run| run.ended_for_profile_change())
+                        {
+                            "The agent's provider restarted while handing over your message, so it may have partly run."
+                        } else {
+                            "The agent's provider stopped while handing over your message, so it may have partly run."
+                        };
+                        crate::provider::TurnOutcome::new(
+                            crate::provider::TurnOutcomeKind::InterruptedByRestart,
+                            false,
+                            reason,
+                        )
+                    });
+                if !failure_reported {
+                    self.record_provider_failure_notice(
+                        &finished.session_id,
+                        &finished.provider_run_id,
+                        &finished.agent_id,
+                        outcome.notice(),
+                    );
+                }
+                outcome
+            })
+        });
         let already_shown_outcome = failure.is_some();
         let provider_name = provider_run
             .as_ref()
@@ -568,6 +610,16 @@ impl KernelRuntimeOwnedState {
             }),
         ) {
             Ok(Some(released_claim)) => {
+                if half_handed_over_restart {
+                    if let Some(reason) = failure.as_ref().map(|outcome| outcome.reason.clone()) {
+                        follow_ups.interrupted_inbox_deliveries.push((
+                            finished.session_id.clone(),
+                            finished.agent_id.clone(),
+                            finished.prompt_id.clone(),
+                            reason,
+                        ));
+                    }
+                }
                 self.record_failed_request(
                     &finished.session_id,
                     &finished.provider_run_id,

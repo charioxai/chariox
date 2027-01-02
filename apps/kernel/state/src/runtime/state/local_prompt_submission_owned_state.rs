@@ -121,7 +121,7 @@ impl KernelRuntimeOwnedState {
         )
     }
 
-    fn submit_local_prepared_prompt_for_provider_run_with_queue_policy(
+    pub(crate) fn submit_local_prepared_prompt_for_provider_run_with_queue_policy(
         &self,
         prepared: &crate::app::KernelPreparedPromptSubmission,
         expected_provider_run_id: Option<&str>,

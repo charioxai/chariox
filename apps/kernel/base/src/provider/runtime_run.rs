@@ -161,6 +161,8 @@ pub struct RuntimeProviderRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_diagnostic: Option<String>,
     #[serde(skip)]
+    ended_for_profile_change: bool,
+    #[serde(skip)]
     unwritten_prompt_to_redispatch: Option<String>,
     started_at_ms: u64,
     // Clones share it, so a Claude child the run actor restarts moves it for every
@@ -279,6 +281,7 @@ impl RuntimeProviderRun {
                 .and_then(|state| state.provider_session_id(&request.adapter_key))
                 .map(str::to_string),
             terminal_diagnostic: None,
+            ended_for_profile_change: false,
             unwritten_prompt_to_redispatch: None,
             start_stopped_by: None,
             started_at_ms: now,
@@ -361,6 +364,7 @@ impl RuntimeProviderRun {
             external_provider_import: None,
             provider_session_id: None,
             terminal_diagnostic: None,
+            ended_for_profile_change: false,
             unwritten_prompt_to_redispatch: None,
             start_stopped_by: None,
             started_at_ms: now,
@@ -1015,6 +1019,14 @@ impl RuntimeProviderRun {
         by: Option<crate::durable_state::agent_lifecycle::CancelInitiator>,
     ) {
         self.start_stopped_by = by;
+    }
+
+    pub fn ended_for_profile_change(&self) -> bool {
+        self.ended_for_profile_change
+    }
+
+    pub fn mark_ended_for_profile_change(&mut self) {
+        self.ended_for_profile_change = true;
     }
 
     pub fn preserve_unwritten_prompt(&mut self, prompt_id: &str) {

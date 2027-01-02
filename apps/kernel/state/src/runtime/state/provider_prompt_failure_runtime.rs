@@ -783,16 +783,15 @@ impl KernelRuntimeState {
             };
             let started_next = match async {
                 let (session, agent) = (session_for_retry.clone(), agent_for_retry.clone());
+                let _starting_guard = self
+                    .owned
+                    .session_projection
+                    .begin_starting_prompt_run(&session, &agent);
                 let started = self
                     .retry_process_retirement(move |app| {
                         app.start_prompt_provider_run_for_agent(&session, &agent)
                     })
                     .await?;
-                let _starting_guard = started.starting_target().map(|(session_id, agent_id)| {
-                    self.owned
-                        .session_projection
-                        .begin_starting_prompt_run(session_id, agent_id)
-                });
                 if let PromptProviderStart::Stopped(stopped_by) =
                     self.finish_prompt_provider_start(started).await?
                 {
