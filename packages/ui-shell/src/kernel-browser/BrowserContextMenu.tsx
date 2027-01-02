@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
 import { overlayParent } from "../notes/overlay-parent.js"
@@ -234,7 +235,6 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
   }
 
   const itemProps = {
-    type: "button" as const,
     role: "menuitem" as const,
     tabIndex: -1,
     className: "ds-menu-item",
@@ -257,7 +257,7 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
       {hasLink ? (
         <>
           {actions?.openTab ? (
-            <button
+            <OpenArea
               {...itemProps}
               disabled={readOnly}
               onClick={() => {
@@ -266,9 +266,9 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
               }}
             >
               Open link in new tab
-            </button>
+            </OpenArea>
           ) : null}
-          <button
+          <OpenArea
             {...itemProps}
             onClick={() => {
               if (request.linkUrl) void copyText(request.linkUrl, "link address")
@@ -276,12 +276,12 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
             }}
           >
             Copy link address
-          </button>
+          </OpenArea>
         </>
       ) : null}
       {hasLink && (hasEditSection || hasNavSection) ? <hr className="ds-menu-separator" role="separator" /> : null}
       {request.editable && hasSelection ? (
-        <button
+        <OpenArea
           {...itemProps}
           disabled={readOnly}
           onClick={() => {
@@ -292,10 +292,10 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
           }}
         >
           Cut
-        </button>
+        </OpenArea>
       ) : null}
       {hasSelection ? (
-        <button
+        <OpenArea
           {...itemProps}
           onClick={() => {
             void copyText(request.selectionText, "selection")
@@ -303,10 +303,10 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
           }}
         >
           Copy
-        </button>
+        </OpenArea>
       ) : null}
       {request.editable ? (
-        <button
+        <OpenArea
           {...itemProps}
           disabled={readOnly}
           onClick={() => {
@@ -319,10 +319,10 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
           }}
         >
           Paste
-        </button>
+        </OpenArea>
       ) : null}
       {request.canSelectAll ? (
-        <button
+        <OpenArea
           {...itemProps}
           onClick={() => {
             onSelectAll(request.targetNodeId)
@@ -330,11 +330,11 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
           }}
         >
           Select all
-        </button>
+        </OpenArea>
       ) : null}
       {hasEditSection && hasNavSection ? <hr className="ds-menu-separator" role="separator" /> : null}
       {actions?.back ? (
-        <button
+        <OpenArea
           {...itemProps}
           disabled={readOnly || !actions.canGoBack}
           onClick={() => {
@@ -343,10 +343,10 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
           }}
         >
           Back
-        </button>
+        </OpenArea>
       ) : null}
       {actions?.forward ? (
-        <button
+        <OpenArea
           {...itemProps}
           disabled={readOnly || !actions.canGoForward}
           onClick={() => {
@@ -355,10 +355,10 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
           }}
         >
           Forward
-        </button>
+        </OpenArea>
       ) : null}
       {actions?.reload ? (
-        <button
+        <OpenArea
           {...itemProps}
           disabled={readOnly}
           onClick={() => {
@@ -367,7 +367,7 @@ export const BrowserContextMenu = memo(function BrowserContextMenu({
           }}
         >
           Reload
-        </button>
+        </OpenArea>
       ) : null}
     </div>,
     overlayParent(document, document.querySelector<HTMLElement>(".shell")),
