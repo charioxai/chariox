@@ -505,13 +505,26 @@ test("a long pane retains the visible article across window moves and brings bac
 })
 
 test("the first wheel at the tail does not mount every prefetched turn before scrolling", async t => {
-  const { pane, turn } = await openConversation(t, undefined, undefined, undefined, undefined, true, 164, "initial")
-  assert.ok(turn(164))
-  assert.ok(turn(160))
-  assert.ok(pane.querySelectorAll("article[data-turn-id]").length <= 6, `expected <= 6 articles at tail, got ${pane.querySelectorAll("article[data-turn-id]").length}`)
-  assert.equal(turn(1), null)
-  await act(async () => { completePane(pane) })
-  assert.ok(turn(1))
+  await t.test("short newest turn fills the viewport with a 21-turn tail window", async sub => {
+    const { pane, turn } = await openConversation(sub, undefined, undefined, undefined, undefined, true, 164, "initial")
+    assert.ok(turn(164))
+    assert.ok(turn(144))
+    const mounted = pane.querySelectorAll("article[data-turn-id]").length
+    assert.ok(mounted >= 20 && mounted <= 24, `expected 20-24 articles at short tail, got ${mounted}`)
+    assert.equal(turn(1), null)
+    await act(async () => { completePane(pane) })
+    assert.ok(turn(1))
+  })
+  await t.test("stored long newest turn bounds tail window to 5 articles and copy expands all turns", async sub => {
+    const { pane, turn } = await openConversation(sub, undefined, undefined, undefined, undefined, false, 164, "initial")
+    assert.ok(turn(164))
+    assert.ok(turn(160))
+    const mounted = pane.querySelectorAll("article[data-turn-id]").length
+    assert.ok(mounted <= 6, `expected <= 6 articles at tall tail, got ${mounted}`)
+    assert.equal(turn(1), null)
+    await act(async () => { pane.dispatchEvent(new pane.ownerDocument.defaultView!.Event("copy", { bubbles: true })) })
+    assert.ok(turn(1), "copy must mount all turns instead of leaving distant turns unmounted")
+  })
 })
 
 test("row 3409: revealing a pane after its newest long answer arrives snaps scrollTop to the tail before paint", async t => {
@@ -585,23 +598,8 @@ test("row 3409: revealing a pane after its newest long answer arrives snaps scro
   assert.equal(pane.scrollTop, 95525, "pane must snap to the expanded tail synchronously on the reveal commit before rAF/paint")
 })
 
-test("a 20-turn inline tail-windowed pane keeps data-pane-anchor and mounts turn 1 for print and Select All", async t => {
+test("a 20-turn inline conversation stays unwindowed with all turns mounted", async t => {
   const { pane, turn } = await openConversation(t, undefined, undefined, undefined, undefined, true, 20, "initial")
-  const win = pane.ownerDocument.defaultView!
-  assert.equal(turn(1), null, "tail window unmounts distant turns on 20-turn inline pane")
-  assert.equal(pane.hasAttribute("data-pane-anchor"), true, "pane keeps data-pane-anchor when tail-windowed")
-  await act(async () => {
-    win.dispatchEvent(new win.Event("beforeprint"))
-    assert.ok(turn(1), "beforeprint mounts turn 1")
-    win.dispatchEvent(new win.Event("afterprint"))
-  })
-  const view2 = await openConversation(t, undefined, undefined, undefined, undefined, true, 20, "initial")
-  assert.equal(view2.turn(1), null)
-  const selection = view2.pane.ownerDocument.getSelection()!
-  await act(async () => {
-    selection.selectAllChildren(view2.pane)
-    view2.pane.ownerDocument.dispatchEvent(new view2.pane.ownerDocument.defaultView!.Event("selectionchange"))
-  })
-  assert.ok(view2.turn(1), "browser-menu Select All mounts turn 1 on 20-turn inline pane")
-  assert.ok(selection.toString().includes("Answer 1 ends"))
+  assert.equal(pane.querySelectorAll("article[data-turn-id]").length, 20, "short conversations must never be tail-windowed")
+  assert.ok(turn(1), "turn 1 stays mounted and reachable on 20-turn inline pane")
 })
