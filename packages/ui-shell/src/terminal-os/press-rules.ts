@@ -9,6 +9,8 @@ export const pressClasses: ReadonlySet<string> = new Set(`
   account-menu-layer agent-details-actions agent-details-option-list agent-option-after-turn agent-option-choice-label agent-option-value
   agent-usage-alert agent-usage-alert-btn agent-usage-alert-error agent-usage-alert-input agent-usage-alert-row agent-usage-alert-unit
   apply-to-all-machines-row apps-launcher-grid apps-launcher-sheet arrangement-column arrangement-glyph arrangement-preset arrangement-window
+  calendar-agenda-row calendar-agenda-time calendar-agenda-title calendar-day-cell calendar-day-dot calendar-day-num calendar-grid
+  calendar-heading-button calendar-new-entry calendar-popover-actions calendar-popover-header calendar-week-num calendar-weekday
   command-search create-room-button custom-grid-stepper data-customize-tree data-empty-apps data-kernel-needs-update data-new-room
   data-new-workflow-room data-room-invite data-row data-settings-installed-app desk-audio-button desk-card desk-card-actions desk-card-preview
   desk-preview-surface desk-preview-window desktop-add-icon device-setting-row device-settings-note device-settings-row-actions device-settings-section
