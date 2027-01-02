@@ -84,6 +84,9 @@ pub struct AppControlService {
     pub user_views: super::user_app_views::UserAppViews,
     pub client_views: super::client_app_views::ClientAppViews,
     pub client_view_vault: super::client_app_view_vault::ClientAppViewVaultRegistry,
+    /// `(owner, installation)` currently holding the UI camera viewfinder open, so closing its last
+    /// window (explicitly or on lease lapse after a broken connection) stops the camera sensor.
+    pub camera_viewfinder_owner: Arc<std::sync::Mutex<Option<(String, String)>>>,
     /// By owner: what to say about built-in Apps this start could not add.
     pub builtin_apps_missing: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -218,6 +221,7 @@ impl AppControlService {
             user_views,
             client_views,
             client_view_vault,
+            camera_viewfinder_owner: Arc::new(std::sync::Mutex::new(None)),
             builtin_apps_missing: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             vault_config,
@@ -468,6 +472,40 @@ impl AppControlService {
     pub fn has_visible_app_view(&self, owner: &str, installation: &str) -> bool {
         self.user_views.has_open_view(owner, installation)
             || self.views.has_open_view(owner, installation)
+    }
+
+    pub fn note_camera_viewfinder_owner(&self, owner: &str, installation: &str) {
+        if let Ok(mut slot) = self.camera_viewfinder_owner.lock() {
+            *slot = Some((owner.to_owned(), installation.to_owned()));
+        }
+    }
+
+    pub fn clear_camera_viewfinder_owner(&self) {
+        if let Ok(mut slot) = self.camera_viewfinder_owner.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Returns true (and clears the recorded viewfinder owner) when the last visible view of the
+    /// installation that opened the UI camera viewfinder has just closed.
+    pub fn should_stop_camera_viewfinder_on_view_close(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> bool {
+        if self.has_visible_app_view(owner, installation) {
+            return false;
+        }
+        if let Ok(mut slot) = self.camera_viewfinder_owner.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|(o, i)| o == owner && i == installation)
+            {
+                *slot = None;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn handoff_handle(&self) -> super::client_app_views::HandoffSlotHandle {

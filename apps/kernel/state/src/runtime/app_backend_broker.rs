@@ -184,6 +184,8 @@ fn build(
         device_camera: super::app_device_camera_broker::AppDeviceCameraBroker::new(
             package.manifest().capabilities.device_camera
                 && package.signer().publisher_id == "com.chariox",
+            owner.clone(),
+            catalog.installation_id().to_owned(),
             routing_host.clone(),
         ),
         device_sound: super::app_device_sound_broker::AppDeviceSoundBroker::new(
