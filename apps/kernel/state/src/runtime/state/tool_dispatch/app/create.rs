@@ -51,6 +51,11 @@ struct BuildInput {
     app_id: Option<String>,
 }
 
+enum ProjectAction {
+    Create,
+    Build,
+}
+
 struct Project {
     id: String,
     directory: PathBuf,
@@ -104,7 +109,12 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         input: Input,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let project = self.private_project(run, &input.request, input.app_id.as_deref())?;
+        let project = self.private_project(
+            run,
+            &input.request,
+            input.app_id.as_deref(),
+            ProjectAction::Create,
+        )?;
         let Project { id, directory, .. } = project;
         let starter: StarterTools = serde_json::from_str(STARTER_TOOLS).map_err(app_error)?;
         create_source(
@@ -139,7 +149,12 @@ impl KernelRuntimeState {
                 agent,
                 turn_id,
                 update,
-            } = state.private_project(&current, &input.request, input.app_id.as_deref())?;
+            } = state.private_project(
+                &current,
+                &input.request,
+                input.app_id.as_deref(),
+                ProjectAction::Build,
+            )?;
             let consent = state
                 .owner_agent_install_consent_for_run(agent.session_id(), agent.id())
                 .filter(|consent| consent.turn_id == turn_id)
@@ -235,6 +250,7 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         request: &str,
         edit: Option<&str>,
+        action: ProjectAction,
     ) -> Result<Project, DaemonError> {
         let agent = self.app_agent_for_provider_run(run)?;
         let session = self.owned.session_store.get_session(agent.session_id())?;
@@ -288,7 +304,7 @@ impl KernelRuntimeState {
             let personal = id.strip_prefix(PRIVATE_APP_PREFIX).is_some_and(|suffix| {
                 suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
             });
-            if !personal {
+            if !personal || (update.is_none() && matches!(action, ProjectAction::Create)) {
                 return Err(app_error("Choose one of your own installed Apps to edit."));
             }
             if update.is_none() {

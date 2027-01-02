@@ -11,16 +11,16 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 function toolName(value: unknown) {
-  return typeof value === "string" ? value.replace(/^mcp__chariox__/, "").replace(/^chariox[._]/, "").replaceAll(".", "_") : ""
+  return typeof value === "string" ? value.replace(/^mcp_{1,2}chariox_{1,2}/, "").replace(/^chariox[._]/, "").replaceAll(".", "_") : ""
 }
 
 // The outline carries tool inputs even when the full output is folded away.
 // Never take a prompt, a target or a path from tool output or App content.
 function preparedProject(turn: SessionHistoryOutlineTurn): string | null {
   if (turn.lifecycle !== "completed" || turn.system_prompt || turn.prompt_origin === "external") return null
-  const calls = new Map<string, string>()
+  const projects = new Map<string, string>()
   function inspect(text: string): boolean {
-    if (!text.includes("app_create") && !text.includes("app_build")) return true
+    if (!/app[._](?:create|build)/.test(text)) return true
     let row
     try { row = record(JSON.parse(text)) } catch { return false }
     if (!row) return false
@@ -31,17 +31,22 @@ function preparedProject(turn: SessionHistoryOutlineTurn): string | null {
     // app_build already performs the release, including a pending Vault unlock.
     if (operation === "app_build") return false
     if (operation !== "app_create") return true
+    if (row.status !== "completed" || row.error) return true
     const args = call ? record(call.arguments) : input
-    if (row.status !== "completed" || row.error || typeof args?.name !== "string" || typeof row.id !== "string") return false
-    calls.set(row.id, args.name.trim())
-    return calls.size === 1
+    if (typeof args?.name !== "string" || !args.name.trim() || typeof row.id !== "string") return false
+    const title = args.name.trim()
+    const id = args.app_id
+    if (id != null && (typeof id !== "string" || !id.trim())) return false
+    // A retry gets a new tool call ID even when it prepares the same project.
+    projects.set(id == null ? `new:${title}` : `edit:${id}`, title)
+    return projects.size === 1
   }
   for (const item of turn.entries ?? []) {
     const entry = record(record(item)?.entry)
     if (entry?.kind === "provider_tool" && typeof entry.text === "string" && !inspect(entry.text)) return null
   }
   for (const blob of turn.blobs ?? []) if (blob.kind === "provider_tool" && blob.preview && !inspect(blob.preview)) return null
-  return calls.values().next().value || null
+  return projects.values().next().value || null
 }
 
 export const AppReleasePage = memo(function AppReleasePage({ navigator, kernelId, sessionId, agentId, turn }: {

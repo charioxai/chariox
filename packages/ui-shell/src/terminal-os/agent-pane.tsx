@@ -556,7 +556,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {!transcript && subAgent && ownUsageLimit && !savingStopped(room.error) ? <ReadOnlyUsageLimitCard limit={ownUsageLimit} /> : null}
         {subAgent?.reason && !ownUsageLimit && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
-        {room.viewerOwnsRoom && room.phase === "ready" && !subAgentPane && !inlineConfirmOnly && !agentPending.length && latestTurn?.lifecycle === "completed" ? (
+        {room.viewerOwnsRoom && room.phase === "ready" && !room.connectionLost && agent.status !== "working" && !subAgentPane && !inlineConfirmOnly && !agentPending.length && latestTurn?.lifecycle === "completed" ? (
           <AppReleasePage key={latestTurn.turn_id} navigator={navigator} kernelId={kernelId} sessionId={roomId} agentId={agent.id} turn={latestTurn} />
         ) : null}
         <PendingPrompts rows={placed.turn} starting={agent.starting === true} stopping={stopping} />
