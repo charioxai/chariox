@@ -919,6 +919,12 @@ impl DeviceServices {
         if !talks_while_locked {
             return crate::speech_rest::Rest::Soon;
         }
+        self.speech_rest_when_kept(on_call)
+    }
+
+    /// Retention rule for a speech model that should stay loaded across unlocked and locked rest
+    /// (e.g. the chosen better dictation model), unloading only under memory, battery, or thermal pressure.
+    pub fn speech_rest_when_kept(&self, on_call: bool) -> crate::speech_rest::Rest {
         use crate::local::LockTalkState::*;
         let talks_now = self.talk().is_some_and(|talk| {
             matches!(
@@ -927,7 +933,7 @@ impl DeviceServices {
             )
         });
         crate::speech_rest::Machine {
-            talks_while_locked,
+            talks_while_locked: true,
             in_use: on_call || talks_now,
             memory_short: crate::speech_rest::memory_is_short(),
             battery_low: self.battery_low.load(std::sync::atomic::Ordering::SeqCst),

@@ -28,6 +28,7 @@ fn the_enrolled_owner_dictates_into_a_room_made_before_enrollment() {
             "kernel-owner",
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         ))
         .unwrap();
@@ -90,6 +91,7 @@ fn dictation_service_change_during_vault_unlock_does_not_consume_the_recording()
             "alice",
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         ))
         .unwrap();
@@ -134,7 +136,7 @@ fn dictation_service_change_during_vault_unlock_does_not_consume_the_recording()
                     }
                 }) => result.expect("Vault interaction"),
             };
-            state.owned.dictation.handle("alice", DictationCommand::SetService { service: DictationProvider::Local }).await.unwrap();
+            state.owned.dictation.handle("alice", DictationCommand::SetService { service: DictationProvider::Local , origin: None }).await.unwrap();
             state.owned.resolve_runtime_interaction(session.id(), interaction.id(), "unlock_kernel", Some("synthetic-passphrase"), Some("alice"), false).unwrap();
             pending.await
         });

@@ -506,6 +506,7 @@ async fn row_1422_oversized_dictation_preserves_captured_audio_for_transcription
         OWNER,
         DictationCommand::SetService {
             service: DictationProvider::Local,
+            origin: None,
         },
         None,
     )
@@ -756,6 +757,7 @@ async fn dictation_configuration_is_explicit_persistent_and_can_be_cleared() {
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Local,
+                origin: None,
             },
         )
         .await
@@ -1155,6 +1157,7 @@ async fn phone_stt_parakeet_call_filters_unsupported_remote_languages() {
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -1476,6 +1479,7 @@ async fn row2441_discard_audio_frees_slot_immediately_for_ten_cancels_then_good(
         OWNER,
         DictationCommand::SetService {
             service: DictationProvider::Local,
+            origin: None,
         },
         None,
     )

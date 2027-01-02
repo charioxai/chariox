@@ -18,9 +18,9 @@ pub mod streaming;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +40,7 @@ pub use self::streaming::{
 use crate::error::DaemonError;
 use crate::local::{
     DictationCommand, DictationKeyState, DictationModelState, DictationProvider, DictationResult,
-    DictationStatus, DICTATION_SAMPLE_RATE_HZ,
+    DictationServiceOrigin, DictationServiceOriginKind, DictationStatus, DICTATION_SAMPLE_RATE_HZ,
 };
 
 /// The speech library a phone came with. One that was fetched later does not speak in Piper's place yet.
@@ -90,10 +90,19 @@ struct Settings {
     service: DictationProvider,
     /// True only when a service was chosen for dictation via `SetService`.
     service_explicit: bool,
+    /// Who explicitly chose the dictation service and when; `None` if unattributed/old.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_origin: Option<DictationServiceOrigin>,
     /// Each person's recognition languages; without an entry, the phone's language.
     recognition: HashMap<String, languages::LanguageChoice>,
-    /// The person wants the small model although the better one is there.
+    /// The person wants the small model although the better one is there (or the better one is
+    /// still downloading).
     small_model: bool,
+    /// True ONLY when the person explicitly chose the small model via `UseBetterModel { on: false }`.
+    /// `start_better_download` writes `small_model = true` while fetching without setting this,
+    /// so an interrupted download is never mistaken for a person choosing the small model.
+    #[serde(default)]
+    small_model_explicit: bool,
 }
 
 pub enum Download {
@@ -178,6 +187,16 @@ pub struct DictationService {
     /// Changes whenever the model is touched, so only the newest idle timer releases it.
     model_use: Arc<AtomicU64>,
     rest: Arc<crate::speech_rest::ModelRest>,
+    /// Deduplicates concurrent background warm-loads of the better model.
+    better_warming: Arc<AtomicBool>,
+    /// Memory availability gate for pre-loading the better model (>= 1.5 GB left after load).
+    memory_allows_preload: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
@@ -220,8 +239,11 @@ impl DictationService {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        if settings.service != DictationProvider::Local && !settings.service_explicit {
+        if settings.service != DictationProvider::Local
+            && (!settings.service_explicit || settings.service_origin.is_none())
+        {
             settings.service = DictationProvider::Local;
+            settings.service_explicit = false;
             settings.configured = None;
             if let Ok(bytes) = serde_json::to_vec(&settings) {
                 let _ = crate::config::write_private_file(&dir.join("settings.json"), &bytes);
@@ -249,6 +271,8 @@ impl DictationService {
             transcribing: Arc::new(tokio::sync::Semaphore::new(1)),
             model_use: Arc::new(AtomicU64::new(0)),
             rest: Arc::default(),
+            better_warming: Arc::new(AtomicBool::new(false)),
+            memory_allows_preload: Mutex::new(Arc::new(crate::speech_rest::can_preload_better)),
         })
     }
 
@@ -352,7 +376,9 @@ impl DictationService {
             }
             DictationCommand::DownloadBetterModel { .. } => self.start_better_download(owner),
             DictationCommand::UseBetterModel { on } => self.use_better_model(owner, on),
-            DictationCommand::SetService { service } => self.set_service(owner, service),
+            DictationCommand::SetService { service, origin } => {
+                self.set_service(owner, service, origin)
+            }
             DictationCommand::ClearService => self.set_configured(owner, false),
             DictationCommand::SetLanguages {
                 languages,
@@ -485,8 +511,8 @@ impl DictationService {
     ) -> Result<DictationResult, DaemonError> {
         let better = self.better_for(owner)?;
         if !better.ready(&self.dir) && !better.is_downloading() {
-            // Until it is complete, and has been looked at again.
-            self.keep_choice(true)?;
+            // Until it is complete, and has been looked at again. Never marks `small_model_explicit`.
+            self.set_choice_with_explicit(&mut self.lock(), true, Some(false))?;
         }
         let _ = std::fs::create_dir_all(&self.dir);
         let free = || crate::boundary_helpers::free_bytes(&self.dir);
@@ -507,17 +533,86 @@ impl DictationService {
         })
     }
 
-    /// Who asked for the better model wants to use it. A language it does not know may have been chosen meanwhile; then
-    /// the small one goes on.
+    /// Starts or resumes the automatic Wi-Fi download of the better model when this machine
+    /// offers one and the person has not explicitly chosen the small model or an unsupported
+    /// language. Never alters an explicit remote service choice (`service_origin.is_some()`),
+    /// because double-press, "Hey phone", and calls still need the local better model.
+    pub fn try_start_auto_better_download(self: &Arc<Self>) -> bool {
+        let Some(better) = &self.better else {
+            return false;
+        };
+        if better.ready(&self.dir) || better.is_downloading() {
+            return false;
+        }
+        {
+            let mut inner = self.lock();
+            if inner.settings.small_model_explicit
+                || !models::better_knows(&inner.settings.recognition)
+            {
+                return false;
+            }
+            if !inner.settings.small_model {
+                if let Err(error) = self.set_choice_with_explicit(&mut inner, true, None) {
+                    tracing::warn!(%error, "could not record small model fallback before auto download");
+                    return false;
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(&self.dir);
+        let free = || crate::boundary_helpers::free_bytes(&self.dir);
+        let Ok(Some(received)) = better.begin(&self.dir, free) else {
+            return false;
+        };
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(better) = &service.better else {
+                return;
+            };
+            better.fetch(&service.dir, &received, || service.let_better_work());
+        });
+        true
+    }
+
+    /// Who asked for the better model wants to use it. It becomes the chosen model only after
+    /// verifying it can transcribe once on this device, and only if the person has not explicitly
+    /// chosen the small model or an unsupported language meanwhile. Old remote service marks
+    /// without an origin (`service_origin.is_none()`) switch to Local once the better model works.
     pub fn let_better_work(&self) {
-        let mut inner = self.lock();
-        if !models::better_knows(&inner.settings.recognition) {
+        let Some(better) = &self.better else {
+            return;
+        };
+        if !better.ready(&self.dir) {
             return;
         }
-        if let Err(error) = self.set_choice(&mut inner, false) {
+        let smoke = vec![0.0_f32; DICTATION_SAMPLE_RATE_HZ as usize / 2];
+        if let Err(error) = better.model.engine.transcribe(
+            &better.model.path(&self.dir),
+            &smoke,
+            &languages::RecognitionLanguages::Auto,
+        ) {
+            tracing::warn!(
+                %error,
+                "the better speech model did not pass its first-write check; keeping the small model"
+            );
+            return;
+        }
+        let mut inner = self.lock();
+        if inner.settings.small_model_explicit || !models::better_knows(&inner.settings.recognition)
+        {
+            return;
+        }
+        let mut next = inner.settings.clone();
+        next.small_model = false;
+        if next.service != DictationProvider::Local && next.service_origin.is_none() {
+            next.service = DictationProvider::Local;
+            next.service_explicit = false;
+        }
+        if let Err(error) = self.save_settings(&next) {
             tracing::warn!(%error, "the better speech model could not take over");
             return;
         }
+        inner.settings = next;
+        better.unwanted.store(false, Ordering::SeqCst);
         // Its sentence may still be worked out.
         drop(inner);
         self.small.engine.release();
@@ -553,7 +648,7 @@ impl DictationService {
                 false,
             ));
         }
-        self.keep_choice(!on)?;
+        self.set_choice_with_explicit(&mut self.lock(), !on, Some(!on))?;
         let service = self.clone();
         // The other one gives its memory back once its sentence is done.
         tokio::task::spawn_blocking(move || {
@@ -574,18 +669,130 @@ impl DictationService {
     }
 
     pub fn keep_choice(&self, small_model: bool) -> Result<(), DaemonError> {
-        self.set_choice(&mut self.lock(), small_model)
+        self.set_choice_with_explicit(&mut self.lock(), small_model, None)
     }
 
-    fn set_choice(&self, inner: &mut Inner, small_model: bool) -> Result<(), DaemonError> {
+    fn set_choice_with_explicit(
+        &self,
+        inner: &mut Inner,
+        small_model: bool,
+        explicit: Option<bool>,
+    ) -> Result<(), DaemonError> {
         let mut next = inner.settings.clone();
         next.small_model = small_model;
+        if let Some(explicit) = explicit {
+            next.small_model_explicit = explicit;
+        }
         self.save_settings(&next)?;
         inner.settings = next;
         if let Some(better) = &self.better {
             better.unwanted.store(small_model, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    pub fn better_is_ready(&self) -> bool {
+        self.better
+            .as_ref()
+            .is_some_and(|better| better.ready(&self.dir))
+    }
+
+    pub fn better_is_chosen(&self) -> bool {
+        self.better.as_ref().is_some_and(|better| {
+            better.ready(&self.dir)
+                && !(better.unwanted.load(Ordering::SeqCst) && self.small.ready(&self.dir))
+        })
+    }
+
+    pub fn better_is_loaded(&self) -> bool {
+        self.better
+            .as_ref()
+            .is_some_and(|better| better.model.engine.is_loaded())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_memory_allows_preload(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .memory_allows_preload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = check;
+    }
+
+    fn memory_allows_preload(&self) -> bool {
+        let check = self
+            .memory_allows_preload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        check()
+    }
+
+    /// Starts warming the better model on a background blocking thread if it is chosen, not yet
+    /// loaded, and memory allows (>= 1.5 GB left after load). Deduplicated so presses during
+    /// loading never stack duplicate warm-loads.
+    pub fn warm_better_in_background(self: &Arc<Self>) -> bool {
+        if !self.better_is_chosen() || self.better_is_loaded() || !self.memory_allows_preload() {
+            return false;
+        }
+        if self
+            .better_warming
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        let service = self.clone();
+        let spawn = || {
+            let service_inner = service.clone();
+            tokio::task::spawn_blocking(move || {
+                struct Reset<'a>(&'a AtomicBool);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _reset = Reset(&service_inner.better_warming);
+                let Some(better) = &service_inner.better else {
+                    return;
+                };
+                service_inner.model_use.fetch_add(1, Ordering::SeqCst);
+                if let Err(error) = better
+                    .model
+                    .engine
+                    .warm(&better.model.path(&service_inner.dir))
+                {
+                    tracing::warn!(%error, "could not warm the better speech model in background");
+                }
+                service_inner.release_model_when_idle();
+            });
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            spawn();
+        } else {
+            self.better_warming.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Picks ONE model for the entire duration of a press or dictation utterance:
+    /// - If the better model is chosen and already loaded -> `true` (use better).
+    /// - If the better model is chosen but NOT loaded (or currently loading) and the small model
+    ///   is ready -> triggers `warm_better_in_background()` (when memory allows) and returns
+    ///   `false` so this single press uses the small model immediately without waiting.
+    /// - If memory is short, skips warming and silently uses the small model.
+    pub fn select_model_for_press(self: &Arc<Self>) -> bool {
+        if !self.better_is_chosen() {
+            return false;
+        }
+        if self.better_is_loaded() {
+            return true;
+        }
+        if !self.small.ready(&self.dir) {
+            return true;
+        }
+        self.warm_better_in_background();
+        false
     }
 
     pub fn better_model_is_downloading(&self) -> bool {
@@ -600,8 +807,22 @@ impl DictationService {
         }
     }
 
+    /// Single authority for which dictation service is active: a remote service is used ONLY
+    /// when it carries an explicit choice origin (`service_origin.is_some()`). An unattributed
+    /// old mark never asks for an API key and always routes to Local (Row 3424).
+    fn effective_service_locked(&self, inner: &Inner) -> DictationProvider {
+        if inner.settings.service != DictationProvider::Local
+            && inner.settings.service_origin.is_some()
+        {
+            inner.settings.service
+        } else {
+            DictationProvider::Local
+        }
+    }
+
     pub fn selected_service(&self) -> DictationProvider {
-        self.lock().settings.service
+        let inner = self.lock();
+        self.effective_service_locked(&inner)
     }
 
     pub fn model_path(&self) -> PathBuf {
@@ -649,7 +870,24 @@ impl DictationService {
         samples: Vec<f32>,
         languages: languages::RecognitionLanguages,
     ) -> Result<Transcription, DaemonError> {
-        if !self.model_ready() {
+        let use_better = self.select_model_for_press();
+        self.recognize_caller_with_model(kernel, samples, languages, use_better)
+            .await
+    }
+
+    pub async fn recognize_caller_with_model(
+        self: &Arc<Self>,
+        kernel: &tokio::runtime::Handle,
+        samples: Vec<f32>,
+        languages: languages::RecognitionLanguages,
+        use_better: bool,
+    ) -> Result<Transcription, DaemonError> {
+        let chosen_ready = if use_better {
+            self.better_is_ready() || self.small.ready(&self.dir)
+        } else {
+            self.small.ready(&self.dir) || self.model_ready()
+        };
+        if !chosen_ready {
             return Err(refuse(
                 "calls_stt_model_missing",
                 "Download the local dictation model before answering by voice.",
@@ -675,7 +913,13 @@ impl DictationService {
                 // Aborting a speculative turn cannot stop native inference. Hold its permit
                 // until it actually finishes so a resumed sentence never queues unbounded work.
                 let _permit = permit;
-                let model = service.model();
+                let model = if use_better {
+                    service.model()
+                } else if service.small.ready(&service.dir) {
+                    &service.small
+                } else {
+                    service.model()
+                };
                 let heard =
                     model
                         .engine
@@ -835,17 +1079,19 @@ impl DictationService {
         } else {
             inner.download.state(used.spec.size_bytes)
         };
+        let service = self.effective_service_locked(&inner);
         DictationStatus {
-            configured: inner.settings.configured.unwrap_or_else(|| {
-                inner.settings.service != DictationProvider::Local || self.model_ready()
-            }),
-            key_state: if inner.settings.service == DictationProvider::Local {
+            configured: inner
+                .settings
+                .configured
+                .unwrap_or_else(|| service != DictationProvider::Local || self.model_ready()),
+            key_state: if service == DictationProvider::Local {
                 DictationKeyState::NotRequired
             } else {
                 DictationKeyState::Locked
             },
-            service: inner.settings.service,
-            vault_key: vault_key(owner, inner.settings.service),
+            service,
+            vault_key: vault_key(owner, service),
             model_id: used.spec.id.clone(),
             model_size_bytes: used.spec.size_bytes,
             model,
@@ -866,6 +1112,7 @@ impl DictationService {
                 .get(owner)
                 .is_none_or(|choice| choice.auto_detect),
             languages_chosen: inner.settings.recognition.contains_key(owner),
+            service_origin: inner.settings.service_origin.clone(),
         }
     }
 
@@ -934,6 +1181,7 @@ impl DictationService {
             if !configured {
                 next.service = DictationProvider::Local;
                 next.service_explicit = false;
+                next.service_origin = None;
             }
             self.save_settings(&next)?;
             inner.settings = next;
@@ -947,6 +1195,7 @@ impl DictationService {
         &self,
         owner: &str,
         service: DictationProvider,
+        origin: Option<DictationServiceOrigin>,
     ) -> Result<DictationResult, DaemonError> {
         {
             let mut inner = self.lock();
@@ -954,6 +1203,14 @@ impl DictationService {
             next.service = service;
             next.configured = Some(true);
             next.service_explicit = true;
+            next.service_origin = match origin {
+                Some(o) if o.by == DictationServiceOriginKind::Transfer && o.at_ms == 0 => None,
+                Some(o) => Some(o),
+                None => Some(DictationServiceOrigin {
+                    by: DictationServiceOriginKind::Settings,
+                    at_ms: now_epoch_ms(),
+                }),
+            };
             self.save_settings(&next)?;
             inner.settings = next;
         }
@@ -1234,9 +1491,16 @@ impl DictationService {
         let owner_owned = owner.to_owned();
         let local_attempted_inner = local_attempted.clone();
         let fallback_reason_inner = fallback_reason_slot.clone();
+        let use_better = provider == DictationProvider::Local && self.select_model_for_press();
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
-                let model = service.model();
+                let model = if use_better {
+                    service.model()
+                } else if service.small.ready(&service.dir) {
+                    &service.small
+                } else {
+                    service.model()
+                };
                 let samples = prepare_local_samples(&decode_pcm, !model.is_parakeet());
                 let heard = model
                     .engine

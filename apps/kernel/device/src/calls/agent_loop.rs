@@ -67,15 +67,22 @@ pub struct LocalCallTranscriber {
     kernel: tokio::runtime::Handle,
     service: Arc<DictationService>,
     languages: RecognitionLanguages,
+    /// Fixed once per press/call: true only when the better model is chosen and already warm (or
+    /// the small model is absent). If the better model is cold/loading, this press uses the small
+    /// model while warming the better model in the background so no press waits for loading.
+    use_better: bool,
+    use_parakeet: bool,
 }
 
 impl LocalCallTranscriber {
     pub fn for_phone_call(service: Arc<DictationService>, owner: &str) -> Self {
+        let use_better = service.select_model_for_press();
+        let use_parakeet = use_better && service.uses_parakeet();
         // Parakeet decodes its 25 languages jointly with no hint; filter remote-saved
         // unsupported codes so a call never fails on turn 1. On Whisper, pass the person's
         // configured choice on every turn so calls detect among the chosen languages per turn,
         // the same as dictation.
-        let languages = if service.uses_parakeet() {
+        let languages = if use_parakeet {
             parakeet_call_languages(service.recognition_languages(owner))
         } else {
             service.recognition_languages(owner)
@@ -84,6 +91,8 @@ impl LocalCallTranscriber {
             kernel: tokio::runtime::Handle::current(),
             languages,
             service,
+            use_better,
+            use_parakeet,
         }
     }
 
@@ -94,14 +103,14 @@ impl LocalCallTranscriber {
 
 impl CallTranscriber for LocalCallTranscriber {
     fn warm(&self) {
-        if self.service.uses_parakeet() {
+        if self.use_parakeet {
             let service = self.service.clone();
             self.kernel.spawn_blocking(move || service.warm_for_call());
         }
     }
 
     fn early_decode(&self) -> bool {
-        self.service.uses_parakeet()
+        self.use_parakeet
     }
 
     fn decodes_slowly(&self) -> bool {
@@ -113,10 +122,15 @@ impl CallTranscriber for LocalCallTranscriber {
             if pcm.len() < 2 {
                 return Ok(String::new());
             }
-            let speech = prepare_local_samples(pcm, !self.service.uses_parakeet());
+            let speech = prepare_local_samples(pcm, !self.use_parakeet);
             let heard = self
                 .service
-                .recognize_caller(&self.kernel, speech, self.languages.clone())
+                .recognize_caller_with_model(
+                    &self.kernel,
+                    speech,
+                    self.languages.clone(),
+                    self.use_better,
+                )
                 .await?;
             Ok(heard.text)
         })

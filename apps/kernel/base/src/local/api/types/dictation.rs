@@ -26,7 +26,11 @@ pub enum DictationCommand {
     /// Changes between the better model and the small one; both stay where they are.
     UseBetterModel { on: bool },
     /// Selects the speech service for this kernel; secrets use the existing Vault flow.
-    SetService { service: DictationProvider },
+    SetService {
+        service: DictationProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<DictationServiceOrigin>,
+    },
     /// Stops offering dictation until the person selects a service again.
     ClearService,
     /// The person's recognition languages (row 1246).
@@ -113,6 +117,22 @@ pub enum DictationProvider {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DictationServiceOriginKind {
+    Settings,
+    Agent,
+    Cli,
+    Transfer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DictationServiceOrigin {
+    pub by: DictationServiceOriginKind,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DictationKeyState {
     NotRequired,
     Locked,
@@ -159,6 +179,10 @@ pub struct DictationStatus {
     pub auto_detect: bool,
     /// The person chose; otherwise `languages` is the phone's language.
     pub languages_chosen: bool,
+    /// Who explicitly chose the dictation service and when; absent if never explicitly chosen
+    /// or carried from an older kernel without origin tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_origin: Option<DictationServiceOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

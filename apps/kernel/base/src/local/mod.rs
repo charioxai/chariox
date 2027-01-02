@@ -424,9 +424,10 @@ pub use api::{
 };
 pub use api::{
     DictationBetterModel, DictationCommand, DictationContext, DictationKeyState,
-    DictationModelState, DictationProvider, DictationRequest, DictationResult, DictationStatus,
-    VoiceCapabilityProvider, VoiceCommand, VoiceContext, VoiceRequest, VoiceResult,
-    DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_CHUNK_BYTES, DICTATION_SAMPLE_RATE_HZ,
+    DictationModelState, DictationProvider, DictationRequest, DictationResult,
+    DictationServiceOrigin, DictationServiceOriginKind, DictationStatus, VoiceCapabilityProvider,
+    VoiceCommand, VoiceContext, VoiceRequest, VoiceResult, DICTATION_MAX_AUDIO_BYTES,
+    DICTATION_MAX_CHUNK_BYTES, DICTATION_SAMPLE_RATE_HZ,
 };
 pub use api::{
     GetKernelResourceTelemetryRequest, KernelResourceTelemetryDisk, KernelResourceTelemetryLogs,

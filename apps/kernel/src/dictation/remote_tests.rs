@@ -82,7 +82,13 @@ fn service(name: &str, url: String) -> (PathBuf, Arc<DictationService>, UserCred
 
 async fn choose(service: &Arc<DictationService>, provider: DictationProvider) {
     service
-        .handle(OWNER, DictationCommand::SetService { service: provider })
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: provider,
+                origin: None,
+            },
+        )
         .await
         .unwrap();
 }

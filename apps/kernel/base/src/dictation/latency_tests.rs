@@ -204,6 +204,7 @@ async fn remote_speech_reuses_pooled_keep_alive_connection_across_transcriptions
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -235,6 +236,7 @@ async fn remote_speech_trims_leading_and_trailing_silence_while_preserving_speec
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -289,6 +291,7 @@ async fn remote_speech_short_circuits_pure_silence_without_http_round_trip() {
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -322,6 +325,7 @@ async fn remote_speech_prewarm_populates_keep_alive_pool_without_credentials() {
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -558,6 +562,7 @@ async fn remote_speech_retries_once_on_fresh_connection_after_reset_pooled_socke
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -589,6 +594,7 @@ async fn remote_speech_discards_stale_pooled_socket_past_idle_ttl() {
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -675,6 +681,7 @@ async fn remote_speech_records_pool_activity_after_http_error_and_retries_reset_
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await

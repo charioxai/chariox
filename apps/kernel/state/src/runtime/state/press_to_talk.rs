@@ -525,7 +525,19 @@ impl KernelRuntimeState {
                 device.speech_rest(on_call)
             }
         };
-        owned.dictation.rest().follow(rule());
+        let (device, calls, dictation) = (
+            Arc::clone(&owned.device),
+            Arc::downgrade(&owned.calls),
+            Arc::clone(&owned.dictation),
+        );
+        owned.dictation.rest().follow(move || {
+            let on_call = calls.upgrade().is_some_and(|calls| calls.call_open());
+            if dictation.better_is_chosen() {
+                device.speech_rest_when_kept(on_call)
+            } else {
+                device.speech_rest(on_call)
+            }
+        });
         owned.voice.rest().follow(rule());
         if let Some(voice) = owned.calls.owner_voice() {
             voice.rest().follow(rule());

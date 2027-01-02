@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::languages::RecognitionLanguages;
 use super::*;
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
 use crate::local::DictationProvider;
@@ -228,6 +229,7 @@ async fn remote_transcribe_partial_streams_incremental_text_with_local_agreement
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -346,6 +348,7 @@ async fn remote_transcribe_partial_uses_dictation_vault_key_and_isolates_owners(
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -422,6 +425,7 @@ async fn remote_transcribe_partial_preserves_streamed_text_on_empty_or_silent_pa
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -488,6 +492,7 @@ async fn remote_transcribe_partial_is_non_blocking_when_another_partial_is_in_fl
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -543,6 +548,7 @@ async fn remote_transcribe_partial_locked_vault_refuses_without_consuming_upload
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -654,6 +660,7 @@ async fn remote_transcribe_chunks_long_multi_sentence_audio_at_pauses_over_keep_
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -870,6 +877,7 @@ async fn remote_quiet_noise_gate_rejects_room_floor_and_clicks_while_agc_lifts_s
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -959,6 +967,7 @@ async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_scrip
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -1093,6 +1102,7 @@ async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_scrip
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -1251,6 +1261,7 @@ async fn remote_and_local_agc_lift_minus_32_dbfs_speech_despite_tap_click_and_dc
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -1507,11 +1518,26 @@ async fn row3142_load_resets_unexplicit_remote_service_to_local_and_keeps_explic
     assert!(!status_missing.configured);
     assert_eq!(status_missing.model, DictationModelState::NotDownloaded);
 
-    // 3. service=openai with service_explicit=true (chosen by the person) stays OpenAI on load.
+    // 3. Old unattributed mark (service=openai, service_explicit=true, NO service_origin) resets
+    //    to Local on load so dictation never asks for an API key (Row 3424).
+    let dir_old = TestTempDir::new("chariox-r3142-load-old-unattributed");
+    std::fs::write(spec().path(dir_old.path()), b"tiny").unwrap();
+    std::fs::write(
+        dir_old.path().join("settings.json"),
+        r#"{"configured":true,"service":"openai","service_explicit":true,"recognition":{}}"#,
+    )
+    .unwrap();
+    let svc_old = DictationService::with_parts(dir_old.path().to_path_buf(), spec(), engine());
+    let status_old = svc_old.status(OWNER);
+    assert_eq!(status_old.service, DictationProvider::Local);
+    assert_eq!(status_old.key_state, DictationKeyState::NotRequired);
+    assert!(status_old.configured);
+
+    // 3b. service=openai WITH an explicit service_origin stays OpenAI on load.
     let dir_true = TestTempDir::new("chariox-r3142-load-true");
     std::fs::write(
         dir_true.path().join("settings.json"),
-        r#"{"configured":true,"service":"openai","service_explicit":true,"recognition":{}}"#,
+        r#"{"configured":true,"service":"openai","service_explicit":true,"service_origin":{"by":"settings","at_ms":1700000000000},"recognition":{}}"#,
     )
     .unwrap();
     let svc_true = DictationService::with_parts(dir_true.path().to_path_buf(), spec(), engine());
@@ -1527,6 +1553,7 @@ async fn row3142_load_resets_unexplicit_remote_service_to_local_and_keeps_explic
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -1535,4 +1562,647 @@ async fn row3142_load_resets_unexplicit_remote_service_to_local_and_keeps_explic
     let status_reloaded = svc_reloaded.status(OWNER);
     assert_eq!(status_reloaded.service, DictationProvider::Openai);
     assert!(status_reloaded.configured);
+}
+
+#[tokio::test]
+async fn row3142_unloaded_better_model_falls_back_to_small_and_warms_in_background() {
+    struct ColdBetterEngine {
+        loaded: std::sync::atomic::AtomicBool,
+        warm_calls: AtomicUsize,
+        transcribe_calls: AtomicUsize,
+    }
+    impl SpeechEngine for ColdBetterEngine {
+        fn is_loaded(&self) -> bool {
+            self.loaded.load(Ordering::SeqCst)
+        }
+        fn warm(&self, _model: &Path) -> Result<(), String> {
+            self.warm_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            _languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(Transcription {
+                text: "heard by better".into(),
+                language: "en".into(),
+            })
+        }
+        fn release(&self) {
+            self.loaded.store(false, Ordering::SeqCst);
+        }
+    }
+    struct FastSmallEngine;
+    impl SpeechEngine for FastSmallEngine {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            _languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            Ok(Transcription {
+                text: "heard by small".into(),
+                language: "en".into(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("chariox-r3142-cold-fallback");
+    let small_spec = ModelSpec {
+        id: "small.bin".into(),
+        file_name: "small.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 5,
+    };
+    let better_spec = ModelSpec {
+        id: "better.bin".into(),
+        file_name: "better.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 6,
+    };
+    std::fs::write(small_spec.path(dir.path()), b"small").unwrap();
+    std::fs::write(better_spec.path(dir.path()), b"better").unwrap();
+    let better_engine = Arc::new(ColdBetterEngine {
+        loaded: std::sync::atomic::AtomicBool::new(false),
+        warm_calls: AtomicUsize::new(0),
+        transcribe_calls: AtomicUsize::new(0),
+    });
+    let service = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec,
+        Arc::new(FastSmallEngine),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec,
+            better_engine.clone(),
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+    // Better is ready & chosen, but NOT loaded yet -> press 1 must use small immediately and
+    // kick off background warm-load so press 2 uses better.
+    let first = service
+        .recognize_caller(
+            &tokio::runtime::Handle::current(),
+            vec![0.5; 16_000],
+            RecognitionLanguages::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first.text, "heard by small",
+        "press with unloaded better model must use small model immediately"
+    );
+    for _ in 0..100 {
+        if better_engine.is_loaded() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        better_engine.is_loaded(),
+        "press with unloaded better model must start loading better in background"
+    );
+    let second = service
+        .recognize_caller(
+            &tokio::runtime::Handle::current(),
+            vec![0.5; 16_000],
+            RecognitionLanguages::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second.text, "heard by better",
+        "next press after background load finishes must use better model"
+    );
+}
+
+#[tokio::test]
+async fn row3424_unattributed_remote_settings_json_goes_local_without_asking_for_key() {
+    struct SmokeBetterEngine;
+    impl SpeechEngine for SmokeBetterEngine {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            _languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            Ok(Transcription {
+                text: "ok".into(),
+                language: "en".into(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("chariox-r3424-unattributed-settings");
+    let small_spec = ModelSpec {
+        id: "small.bin".into(),
+        file_name: "small.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 5,
+    };
+    let better_spec = ModelSpec {
+        id: "better.bin".into(),
+        file_name: "better.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 6,
+    };
+    std::fs::write(small_spec.path(dir.path()), b"small").unwrap();
+    std::fs::write(better_spec.path(dir.path()), b"better").unwrap();
+    // Unattributed phone settings.json (small_model=true, service="openai", service_explicit=true,
+    // no small_model_explicit, no service_origin).
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"configured":true,"service":"openai","service_explicit":true,"recognition":{"owner":{"languages":["en","es"],"auto_detect":true}},"small_model":true}"#,
+    )
+    .unwrap();
+    let service = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec,
+        Arc::new(CountingLocalEngine {
+            warm_calls: AtomicUsize::new(0),
+            transcribe_calls: AtomicUsize::new(0),
+        }),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec,
+            Arc::new(SmokeBetterEngine),
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+    // Immediately routes to Local with no API key required (small model works until better is on).
+    let before = service.status("owner");
+    assert_eq!(before.service, DictationProvider::Local);
+    assert_eq!(before.key_state, DictationKeyState::NotRequired);
+    // Once better writes once on this device, better becomes active as well.
+    service.let_better_work();
+    let status = service.status("owner");
+    assert_eq!(status.service, DictationProvider::Local);
+    assert_eq!(status.key_state, DictationKeyState::NotRequired);
+    assert!(
+        status.better.as_ref().unwrap().in_use,
+        "better model must be active after writing once"
+    );
+}
+
+#[tokio::test]
+async fn row3142_press_during_loading_uses_small_and_memory_short_never_loads_better() {
+    struct BlockingWarmBetter {
+        loaded: std::sync::atomic::AtomicBool,
+        warm_calls: AtomicUsize,
+        entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl SpeechEngine for BlockingWarmBetter {
+        fn is_loaded(&self) -> bool {
+            self.loaded.load(Ordering::SeqCst)
+        }
+        fn warm(&self, _model: &Path) -> Result<(), String> {
+            self.warm_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            _languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            Ok(Transcription {
+                text: "heard by better".into(),
+                language: "en".into(),
+            })
+        }
+        fn release(&self) {
+            self.loaded.store(false, Ordering::SeqCst);
+        }
+    }
+    struct FastSmall;
+    impl SpeechEngine for FastSmall {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            _languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            Ok(Transcription {
+                text: "heard by small".into(),
+                language: "en".into(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    // 1. Memory floor check: >= 1.5 GB must remain after 1.14 GB Parakeet load.
+    assert!(!crate::speech_rest::can_preload_better_with(Some(
+        crate::speech_rest::PHONE_KEEP_FREE_BYTES + crate::speech_rest::PARAKEET_MEMORY_BYTES - 1
+    )));
+    assert!(crate::speech_rest::can_preload_better_with(Some(
+        crate::speech_rest::PHONE_KEEP_FREE_BYTES + crate::speech_rest::PARAKEET_MEMORY_BYTES
+    )));
+
+    let dir = TestTempDir::new("chariox-r3142-during-load");
+    let small_spec = ModelSpec {
+        id: "small.bin".into(),
+        file_name: "small.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 5,
+    };
+    let better_spec = ModelSpec {
+        id: "better.bin".into(),
+        file_name: "better.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 6,
+    };
+    std::fs::write(small_spec.path(dir.path()), b"small").unwrap();
+    std::fs::write(better_spec.path(dir.path()), b"better").unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let better_engine = Arc::new(BlockingWarmBetter {
+        loaded: std::sync::atomic::AtomicBool::new(false),
+        warm_calls: AtomicUsize::new(0),
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let service = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec.clone(),
+        Arc::new(FastSmall),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec.clone(),
+            better_engine.clone(),
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+
+    // Memory short -> press uses small silently and NEVER starts warming better.
+    service.set_memory_allows_preload(Arc::new(|| false));
+    let short_res = service
+        .recognize_caller(
+            &tokio::runtime::Handle::current(),
+            vec![0.5; 16_000],
+            RecognitionLanguages::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(short_res.text, "heard by small");
+    assert_eq!(better_engine.warm_calls.load(Ordering::SeqCst), 0);
+
+    // Memory OK -> press 1 uses small and kicks off background warm; press 2 DURING loading also
+    // uses small immediately without waiting; after load finishes, press 3 uses better.
+    service.set_memory_allows_preload(Arc::new(|| true));
+    let p1 = service
+        .recognize_caller(
+            &tokio::runtime::Handle::current(),
+            vec![0.5; 16_000],
+            RecognitionLanguages::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.text, "heard by small");
+    entered_rx.await.unwrap();
+
+    let p2 = service
+        .recognize_caller(
+            &tokio::runtime::Handle::current(),
+            vec![0.5; 16_000],
+            RecognitionLanguages::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        p2.text, "heard by small",
+        "press during loading must use small immediately without waiting"
+    );
+    assert_eq!(
+        better_engine.warm_calls.load(Ordering::SeqCst),
+        1,
+        "press during loading must not stack a duplicate warm-load"
+    );
+
+    let _ = release_tx.send(());
+    for _ in 0..100 {
+        if better_engine.is_loaded() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let p3 = service
+        .recognize_caller(
+            &tokio::runtime::Handle::current(),
+            vec![0.5; 16_000],
+            RecognitionLanguages::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(p3.text, "heard by better");
+}
+
+#[tokio::test]
+async fn row3142_auto_arrival_respects_small_model_explicit_smoke_gate_and_service_origin() {
+    struct ToggleSmokeEngine {
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl SpeechEngine for ToggleSmokeEngine {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            _languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err("smoke check failed".into());
+            }
+            Ok(Transcription {
+                text: "ok".into(),
+                language: "en".into(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("chariox-r3142-origin-smoke");
+    let small_spec = ModelSpec {
+        id: "small.bin".into(),
+        file_name: "small.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 5,
+    };
+    let better_spec = ModelSpec {
+        id: "better.bin".into(),
+        file_name: "better.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 6,
+    };
+    std::fs::write(small_spec.path(dir.path()), b"small").unwrap();
+    std::fs::write(better_spec.path(dir.path()), b"better").unwrap();
+    let smoke_engine = Arc::new(ToggleSmokeEngine {
+        fail: std::sync::atomic::AtomicBool::new(true),
+    });
+    let service = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec.clone(),
+        Arc::new(CountingLocalEngine {
+            warm_calls: AtomicUsize::new(0),
+            transcribe_calls: AtomicUsize::new(0),
+        }),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec.clone(),
+            smoke_engine.clone(),
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+    // 1. Failing smoke write keeps small model in use.
+    service.keep_choice(true).unwrap();
+    service.let_better_work();
+    assert!(!service.status(OWNER).better.unwrap().in_use);
+
+    // 2. Explicit OpenAI choice WITH origin survives let_better_work AND restart.
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+                origin: Some(crate::local::DictationServiceOrigin {
+                    by: crate::local::DictationServiceOriginKind::Settings,
+                    at_ms: 1_700_000_000_000,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    smoke_engine.fail.store(false, Ordering::SeqCst);
+    service.let_better_work();
+    let st = service.status(OWNER);
+    assert_eq!(st.service, DictationProvider::Openai);
+    assert_eq!(
+        st.service_origin.as_ref().map(|o| o.by),
+        Some(crate::local::DictationServiceOriginKind::Settings)
+    );
+    assert!(
+        st.better.unwrap().in_use,
+        "better local model becomes active for double-press/calls without changing explicit OpenAI dictation"
+    );
+
+    // 3. Explicit UseBetterModel { on: false } sets small_model_explicit and blocks auto-switch.
+    service
+        .handle(OWNER, DictationCommand::UseBetterModel { on: false })
+        .await
+        .unwrap();
+    service.let_better_work();
+    assert!(!service.status(OWNER).better.unwrap().in_use);
+    // Reload from disk: both explicit OpenAI origin and explicit small_model survive restart.
+    let reloaded = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec,
+        Arc::new(CountingLocalEngine {
+            warm_calls: AtomicUsize::new(0),
+            transcribe_calls: AtomicUsize::new(0),
+        }),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec,
+            smoke_engine,
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+    let rst = reloaded.status(OWNER);
+    assert_eq!(rst.service, DictationProvider::Openai);
+    assert_eq!(
+        rst.service_origin.as_ref().map(|o| o.by),
+        Some(crate::local::DictationServiceOriginKind::Settings)
+    );
+    assert!(!rst.better.unwrap().in_use);
+}
+
+#[tokio::test(start_paused = true)]
+async fn row3205_chosen_better_model_stays_loaded_across_30_min_rest_and_reloads_after_pressure() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TrackedBetter {
+        loaded: AtomicBool,
+        warm_calls: AtomicUsize,
+        transcribe_calls: AtomicUsize,
+    }
+    impl SpeechEngine for TrackedBetter {
+        fn warm(&self, _model: &Path) -> Result<(), String> {
+            self.warm_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn is_loaded(&self) -> bool {
+            self.loaded.load(Ordering::SeqCst)
+        }
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(Transcription {
+                text: "heard by better".into(),
+                language: languages.label(),
+            })
+        }
+        fn release(&self) {
+            self.loaded.store(false, Ordering::SeqCst);
+        }
+    }
+    struct SmallFallback {
+        transcribe_calls: AtomicUsize,
+    }
+    impl SpeechEngine for SmallFallback {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Transcription {
+                text: "heard by small".into(),
+                language: languages.label(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("chariox-r3205-rest-retention");
+    let small_spec = ModelSpec {
+        id: "small.bin".into(),
+        file_name: "small.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 5,
+    };
+    let better_spec = ModelSpec {
+        id: "better.bin".into(),
+        file_name: "better.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 6,
+    };
+    std::fs::write(small_spec.path(dir.path()), b"small").unwrap();
+    std::fs::write(better_spec.path(dir.path()), b"better").unwrap();
+
+    let small_engine = Arc::new(SmallFallback {
+        transcribe_calls: AtomicUsize::new(0),
+    });
+    let better_engine = Arc::new(TrackedBetter {
+        loaded: AtomicBool::new(false),
+        warm_calls: AtomicUsize::new(0),
+        transcribe_calls: AtomicUsize::new(0),
+    });
+    let service = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec,
+        small_engine.clone(),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec,
+            better_engine.clone(),
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+    service.set_memory_allows_preload(Arc::new(|| true));
+
+    // Kept across unlocked/locked rest unless memory/heat/battery pressure sets AtOnce.
+    let under_pressure = Arc::new(AtomicBool::new(false));
+    let pressure_flag = Arc::clone(&under_pressure);
+    service.rest().follow(move || {
+        if pressure_flag.load(Ordering::SeqCst) {
+            crate::speech_rest::Rest::AtOnce
+        } else {
+            crate::speech_rest::Rest::Kept
+        }
+    });
+
+    // Startup warm loads better model before any press.
+    assert!(service.warm_better_in_background());
+    for _ in 0..200 {
+        if service.better_is_loaded() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        tokio::task::yield_now().await;
+    }
+    assert!(service.better_is_loaded());
+
+    // After 35 minutes of idle rest, better model is STILL loaded (no 5-min unload).
+    tokio::time::sleep(std::time::Duration::from_secs(35 * 60)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        service.better_is_loaded(),
+        "chosen better model must remain loaded after 35 minutes of rest"
+    );
+
+    // First press after 35 min rest uses warm better model directly (zero small fallback).
+    let pcm = vec![0.1_f32; 1600];
+    let out = service
+        .recognize_caller(
+            &tokio::runtime::Handle::current(),
+            pcm.clone(),
+            RecognitionLanguages::of(None),
+        )
+        .await
+        .expect("press after 35 min rest");
+    assert_eq!(out.text, "heard by better");
+    assert_eq!(small_engine.transcribe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 1);
+
+    // Memory pressure (Rest::AtOnce) unloads after 10 s quiet.
+    under_pressure.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !service.better_is_loaded(),
+        "memory pressure (Rest::AtOnce) must unload the better model cleanly"
+    );
+
+    // Pressure clears -> background re-warm reloads BEFORE the next press.
+    under_pressure.store(false, Ordering::SeqCst);
+    assert!(service.warm_better_in_background());
+    for _ in 0..200 {
+        if service.better_is_loaded() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        tokio::task::yield_now().await;
+    }
+    assert!(service.better_is_loaded());
+    let out2 = service
+        .recognize_caller(
+            &tokio::runtime::Handle::current(),
+            pcm,
+            RecognitionLanguages::of(None),
+        )
+        .await
+        .expect("press after pressure cleared and re-warmed");
+    assert_eq!(out2.text, "heard by better");
+    assert_eq!(small_engine.transcribe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 2);
 }

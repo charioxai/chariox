@@ -12,9 +12,23 @@ impl KernelRuntimeState {
         &self,
         command_context: &crate::runtime::command::KernelCommand,
         owner: &str,
-        command: DictationCommand,
+        mut command: DictationCommand,
         from_device_screen: bool,
     ) -> Result<DictationResult, DaemonError> {
+        if let DictationCommand::SetService { origin, .. } = &mut command {
+            if origin.is_none() {
+                let by = match command_context.source {
+                    crate::runtime::command::KernelCommandSource::LocalCli => {
+                        crate::local::DictationServiceOriginKind::Cli
+                    }
+                    _ => crate::local::DictationServiceOriginKind::Settings,
+                };
+                *origin = Some(crate::local::DictationServiceOrigin {
+                    by,
+                    at_ms: crate::dictation::now_epoch_ms(),
+                });
+            }
+        }
         let from_this_device = command_context.same_computer
             || command_context.source == crate::runtime::command::KernelCommandSource::LocalCli
             || command_context
@@ -443,6 +457,49 @@ impl KernelRuntimeState {
                 );
             }
             tokio::time::sleep(LOOK_AT_THE_NETWORK).await;
+        }
+    }
+
+    /// Background lifecycle for the better speech model on phones (`Better::for_this_machine`):
+    /// 1. Downloads/resumes automatically over Wi-Fi when no call is open and the person has not
+    ///    explicitly chosen the small model or an unsupported language.
+    /// 2. Once ready and chosen, pre-loads once after boot if memory (>= 1.5 GB left after load),
+    ///    battery, and temperature allow, so even the first press is warm without reloading on
+    ///    every screen-on.
+    pub async fn auto_download_better_model_loop(&self) {
+        if self.owned.dictation.better.is_none() {
+            return;
+        }
+        let device = self.device_services();
+        let calls = &self.owned.calls;
+        let mut network = device.follow(crate::device::Followed::Area(
+            crate::local::DeviceArea::Network,
+        ));
+        while !self.owned.dictation.better_is_ready() {
+            let seen = calls.changes().sequence();
+            if !calls.call_open() && device.over_mobile_data().await == Some(false) {
+                if self.owned.dictation.try_start_auto_better_download() {
+                    self.watch_better_download(false).await;
+                }
+            }
+            if self.owned.dictation.better_is_ready() {
+                break;
+            }
+            tokio::select! {
+                () = calls.changes().wait_for_change_after(seen) => {}
+                _ = network.changed() => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
+            }
+        }
+        loop {
+            if self.owned.dictation.better_is_chosen()
+                && !self.owned.dictation.better_is_loaded()
+                && !calls.call_open()
+                && device.speech_rest_when_kept(false) == crate::speech_rest::Rest::Kept
+            {
+                self.owned.dictation.warm_better_in_background();
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     }
 }

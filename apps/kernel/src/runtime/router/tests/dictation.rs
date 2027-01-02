@@ -113,6 +113,7 @@ fn remote_dictation_uses_owner_scoped_vault_handles_and_refuses_foreign_unlock_c
         "alice",
         DictationCommand::SetService {
             service: crate::local::DictationProvider::Openai,
+            origin: None,
         },
     );
     let DictationResult::Status { status: alice } =

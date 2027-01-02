@@ -624,6 +624,7 @@ async fn transcribe_partial_refuses_remote_service_without_consuming_upload() {
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -4142,7 +4143,8 @@ async fn row3142_stop_waits_for_running_partial_so_same_sound_is_not_decoded_twi
         .await
         .unwrap();
     let svc2_p = service2.clone();
-    let partial2 = tokio::spawn(async move { svc2_p.transcribe_partial(OWNER, "r3142-snap").await });
+    let partial2 =
+        tokio::spawn(async move { svc2_p.transcribe_partial(OWNER, "r3142-snap").await });
     entered2_rx.await.unwrap();
 
     let svc2_s = service2.clone();

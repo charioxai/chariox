@@ -670,6 +670,7 @@ async fn voice_settings_are_refused_to_every_caller_but_the_owners_agent() {
             LocalDaemonRequest::Dictation(DictationRequest {
                 command: DictationCommand::SetService {
                     service: DictationProvider::Openai,
+                    origin: None,
                 },
             }),
             LocalDaemonRequest::Voice(VoiceRequest {
@@ -1361,5 +1362,64 @@ async fn row3142_voice_set_service_changes_spoken_voice_only_while_dictation_tar
             result: VoiceResult::Status { status },
         } => assert!(!status.configured),
         other => panic!("unexpected voice response: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn row_3142_talk_choice_never_marks_dictation_and_explicit_dictation_records_origin() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture("r3142-origin");
+
+    // Choosing OpenAI for Voice/Talk (default target) NEVER changes dictation or sets an origin.
+    let set_talk = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_service", "service": "openai" }),
+        )
+        .await
+        .unwrap();
+    assert!(set_talk.ok, "{:?}", set_talk.payload);
+    match f
+        .person_request(LocalDaemonRequest::Dictation(DictationRequest {
+            command: DictationCommand::Status,
+        }))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::Dictation {
+            result: DictationResult::Status { status },
+        } => {
+            assert_eq!(status.service, DictationProvider::Local);
+            assert!(status.service_origin.is_none());
+        }
+        other => panic!("unexpected dictation response: {other:?}"),
+    }
+
+    // Explicitly naming target="dictation" via agent stamps `service_origin.by == Agent`.
+    let set_dict = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_service", "service": "openai", "target": "dictation" }),
+        )
+        .await
+        .unwrap();
+    assert!(set_dict.ok, "{:?}", set_dict.payload);
+    match f
+        .person_request(LocalDaemonRequest::Dictation(DictationRequest {
+            command: DictationCommand::Status,
+        }))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::Dictation {
+            result: DictationResult::Status { status },
+        } => {
+            assert_eq!(status.service, DictationProvider::Openai);
+            assert_eq!(
+                status.service_origin.as_ref().map(|o| o.by),
+                Some(crate::local::DictationServiceOriginKind::Agent)
+            );
+        }
+        other => panic!("unexpected dictation response: {other:?}"),
     }
 }

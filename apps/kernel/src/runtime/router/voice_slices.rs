@@ -50,7 +50,13 @@ impl CommandRouter {
             } => (
                 target.into(),
                 machine,
-                Some(DictationCommand::SetService { service }),
+                Some(DictationCommand::SetService {
+                    service,
+                    origin: Some(crate::local::DictationServiceOrigin {
+                        by: crate::local::DictationServiceOriginKind::Agent,
+                        at_ms: crate::dictation::now_epoch_ms(),
+                    }),
+                }),
                 Some(VoiceCommand::SetService {
                     service: to_voice_provider(service),
                 }),

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelRequest } from "../platform/kernel-link.js"
 import { DictationServiceError, type DictationServiceFailure } from "./dictation-error.js"
-import type { DictationBetterModel, DictationCalls, DictationModelState, DictationStatus } from "./kernel-dictation.js"
+import type { DictationBetterModel, DictationCalls, DictationModelState, DictationServiceOrigin, DictationStatus } from "./kernel-dictation.js"
 
 const chunkBytes = 256 * 1024
 // Bounded timeouts so a stalled or offline relay never hangs mic startup for 10 minutes (row 1430).
@@ -63,8 +63,15 @@ function statusOf(reply: unknown): DictationStatus {
   if (!Array.isArray(languages) || !languages.every(code => typeof code === "string") || typeof status?.auto_detect !== "boolean" || typeof status?.languages_chosen !== "boolean") {
     throw new DictationServiceError("kernelOutdated", "Dictation languages require machine protocol 1041 or newer.")
   }
-  const common = { configured, keyState, service, vaultKey: typeof status?.vault_key === "string" ? status.vault_key : null, languages: languages as string[], autoDetect: status.auto_detect, languagesChosen: status.languages_chosen } as const
+  const common = { configured, keyState, service, vaultKey: typeof status?.vault_key === "string" ? status.vault_key : null, languages: languages as string[], autoDetect: status.auto_detect, languagesChosen: status.languages_chosen, serviceOrigin: serviceOriginOf(status?.service_origin) } as const
   return { ...common, modelId, modelSizeBytes, model: modelStateOf(model, modelSizeBytes), better: betterOf(status?.better) }
+}
+
+function serviceOriginOf(value: unknown): DictationServiceOrigin | null {
+  if (typeof value !== "object" || value === null) return null
+  const { by, at_ms: atMs } = value as Record<string, unknown>
+  if ((by !== "settings" && by !== "agent" && by !== "cli" && by !== "transfer") || typeof atMs !== "number") return null
+  return { by, atMs }
 }
 
 function modelStateOf(model: WireModelState, sizeBytes: number): DictationModelState {
@@ -109,7 +116,7 @@ export function dictationCalls(send: Send): DictationCalls {
     downloadModel: async () => statusOf(await command({ op: "download_model" })),
     downloadBetterModel: async mobileData => statusOf(await command({ op: "download_better_model", mobile_data: mobileData })),
     useBetterModel: async on => statusOf(await command({ op: "use_better_model", on })),
-    setService: async service => statusOf(await command(service === null ? { op: "clear_service" } : { op: "set_service", service }, statusTimeoutMs)),
+    setService: async (service, origin) => statusOf(await command(service === null ? { op: "clear_service" } : { op: "set_service", service, ...(origin ? { origin: { by: origin.by, at_ms: origin.atMs } } : {}) }, statusTimeoutMs)),
     async saveKey(vaultKey, value) {
       if (!vaultKey) throw new DictationServiceError("noKey", "Choose a speech service before saving its API key.")
       try {

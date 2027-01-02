@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded streaming dictation runner (P2 Listen + conversation barge-in).
 // Kept out of the initial bundle and imported dynamically only when live PCM streaming starts.
-import { createKernelDictationPort, dictationMessage, DictationServiceError } from "@chariox/terminal-domain/dictation"
+import { createKernelDictationPort, dictationMessage, dictationRequiresApiKey, DictationServiceError } from "@chariox/terminal-domain/dictation"
 import {
   deviceLockRefusal,
   DICTATION_MAX_AUDIO_BYTES,
@@ -410,7 +410,7 @@ export function createStreamingDictationCapture(params: {
           throw new DictationServiceError("modelNeeded", "Set up dictation in Settings.")
         }
         if (status.keyState === "locked" && !options.context) throw new DictationRecorderError("roomNeeded")
-        if (status.keyState === "missing") throw new DictationServiceError("noKey", "Add the API key in Settings → Dictation.")
+        if (dictationRequiresApiKey(status)) throw new DictationServiceError("noKey", "Add the API key in Settings → Dictation.")
         if (await micMutedCheck) throw new DictationRecorderError("micMuted")
         if (!live) {
           await captureReady

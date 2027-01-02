@@ -145,6 +145,7 @@ impl KernelRuntimeState {
             call_internet,
             quiet_playback,
             self.run_press_to_talk(),
+            self.auto_download_better_model_loop(),
             connectivity_recovery
         );
     }

@@ -44,13 +44,13 @@ test("a source that never downloaded the model starts no download on the target"
 })
 
 test("copying a remote dictation choice sends only the setting and never downloads a local model or copies a key", async () => {
-  const calls: string[] = []
+  const calls: Array<{ service: unknown; origin: unknown }> = []
   const source = kernel("ready", null), target = kernel("notDownloaded", null)
   const status = await source.side.status()
-  source.side.status = async () => ({ ...status, service: "elevenlabs", vaultKey: "source-only-handle" })
-  target.side.setService = async service => { calls.push(service!); return { ...await target.side.status(), service: service!, vaultKey: "target-only-handle" } }
+  source.side.status = async () => ({ ...status, service: "elevenlabs", vaultKey: "source-only-handle", serviceOrigin: { by: "settings", atMs: 1700000000000 } })
+  target.side.setService = async (service, origin) => { calls.push({ service, origin }); return { ...await target.side.status(), service: service!, vaultKey: "target-only-handle", serviceOrigin: origin ?? null } }
   assert.deepEqual(await copyDictation(source.side, target.side), { settings: "copied", model: "none" })
-  assert.deepEqual(calls, ["elevenlabs"])
+  assert.deepEqual(calls, [{ service: "elevenlabs", origin: { by: "transfer", atMs: 1700000000000 } }])
   assert.deepEqual(target.calls, [])
 })
 
@@ -72,5 +72,17 @@ test("row 3142: copying a machine never copies a remote dictation service unless
   const choices: unknown[] = []
   target.side.setService = async service => { choices.push(service); return { ...current, configured: service !== null, service: service ?? "local" } }
   assert.deepEqual(await copyDictation(source.side, target.side), { settings: "unchanged", model: "none" })
+  assert.deepEqual(choices, [])
+})
+
+test("row 3142: transfer from an old source with OpenAI and no origin never marks OpenAI on the target", async () => {
+  const source = kernel("ready", null), target = kernel("ready", null)
+  const current = await source.side.status()
+  // Old source: configured=true, service="openai", NO serviceOrigin.
+  source.side.status = async () => ({ ...current, configured: true, service: "openai", keyState: "saved" })
+  target.side.status = async () => ({ ...current, configured: true, service: "local", keyState: "notRequired" })
+  const choices: unknown[] = []
+  target.side.setService = async service => { choices.push(service); return { ...current, configured: service !== null, service: service ?? "local" } }
+  assert.deepEqual(await copyDictation(source.side, target.side), { settings: "unchanged", model: "ready" })
   assert.deepEqual(choices, [])
 })

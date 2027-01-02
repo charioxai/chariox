@@ -41,6 +41,10 @@ const HOT_CELSIUS: f64 = 75.0;
     all(target_os = "linux", not(chariox_device_unsupported))
 ))]
 const MEMORY_SHARE: u64 = 8;
+/// At least 1.5 GB must stay available on a phone after the better speech model is loaded.
+pub const PHONE_KEEP_FREE_BYTES: u64 = 1_500_000_000;
+/// Worst-case RAM held by the better speech model (Parakeet).
+pub const PARAKEET_MEMORY_BYTES: u64 = 1_140_000_000;
 
 /// How long models stay after their last use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,33 +133,61 @@ impl Machine {
     }
 }
 
-/// Whether less than an eighth of this machine's memory is left. `false` where it does not say.
+/// Returns available system memory in bytes from `/proc/meminfo`, or `None` if unavailable.
+pub fn available_memory_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    meminfo_kib(&text, "MemAvailable:").map(|kib| kib.saturating_mul(1024))
+}
+
+/// Whether loading the better speech model will still leave at least [`PHONE_KEEP_FREE_BYTES`]
+/// (1.5 GB) available. `true` where `/proc/meminfo` is absent.
+pub fn can_preload_better() -> bool {
+    can_preload_better_with(available_memory_bytes())
+}
+
+pub fn can_preload_better_with(available_bytes: Option<u64>) -> bool {
+    available_bytes
+        .is_none_or(|avail| avail >= PHONE_KEEP_FREE_BYTES.saturating_add(PARAKEET_MEMORY_BYTES))
+}
+
+fn meminfo_kib(meminfo: &str, key: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        line.strip_prefix(key)?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+/// Whether less than an eighth of this machine's memory or under 1.5 GB is left.
+/// `false` where it does not say.
 #[cfg(any(
     any(test, feature = "test-support"),
     all(target_os = "linux", not(chariox_device_unsupported))
 ))]
 pub fn memory_is_short() -> bool {
-    std::fs::read_to_string("/proc/meminfo").is_ok_and(|text| is_short(&text))
+    let floor_kib = PHONE_KEEP_FREE_BYTES / 1024;
+    std::fs::read_to_string("/proc/meminfo").is_ok_and(|text| is_short_with_floor(&text, floor_kib))
+}
+
+#[cfg(test)]
+fn is_short(meminfo: &str) -> bool {
+    is_short_with_floor(meminfo, 0)
 }
 
 #[cfg(any(
     any(test, feature = "test-support"),
     all(target_os = "linux", not(chariox_device_unsupported))
 ))]
-fn is_short(meminfo: &str) -> bool {
-    let kib = |key: &str| {
-        meminfo.lines().find_map(|line| {
-            line.strip_prefix(key)?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
-    };
-    let (total, available): (Option<u64>, Option<u64>) = (kib("MemTotal:"), kib("MemAvailable:"));
+fn is_short_with_floor(meminfo: &str, min_available_kib: u64) -> bool {
+    let (total, available) = (
+        meminfo_kib(meminfo, "MemTotal:"),
+        meminfo_kib(meminfo, "MemAvailable:"),
+    );
     total
         .zip(available)
-        .is_some_and(|(total, available)| available < total / MEMORY_SHARE)
+        .is_some_and(|(total, available)| available < (total / MEMORY_SHARE).max(min_available_kib))
 }
 
 /// One model's rest. Until it is told a rule, the model goes after five minutes.
