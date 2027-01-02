@@ -33,7 +33,7 @@ export const appViewStyles = `
 .terminal-os .app-view-footer-items { display: flex; flex: 1; min-width: 0; align-items: center; gap: calc(var(--density-pad-block) * 1.5); overflow-x: auto; }
 .terminal-os .app-view-footer-chrome { display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .app-view-footer-sep { width: calc(var(--density-pad-block) / 4); height: var(--ui-text); background: var(--line); flex: 0 0 auto; }
-.terminal-os .app-view-footer-status { display: inline-flex; align-items: center; gap: var(--density-pad-block); color: var(--muted); white-space: nowrap; }
+.terminal-os .app-view-footer-status { display: inline-flex; align-items: center; gap: var(--density-pad-block); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .terminal-os .app-view-footer-status.tone-accent { color: var(--accent); }
 .terminal-os .app-view-footer-status.tone-danger { color: var(--danger); }
 .terminal-os .app-view-footer-status .icon { width: var(--ap-small); height: var(--ap-small); flex: 0 0 auto; }
@@ -103,7 +103,7 @@ export const appViewStyles = `
 .terminal-os .app-dev-mode-panel { position: absolute; right: var(--ap-gap); bottom: var(--density-row); z-index: var(--z-dropdown); width: min(calc(var(--room-panel-w) * 2 + var(--density-gap) * 10), calc(100% - var(--ap-gap) * 2)); max-height: min(calc(var(--density-row) * 15 + var(--ap-kind)), calc(100% - var(--ap-gap) * 4)); overflow: auto; display: flex; flex-direction: column; gap: var(--density-gap); padding: var(--ap-kind); border: var(--rule); border-radius: var(--agent-pane-radius); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
 .terminal-os .app-dev-mode-row { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--density-pad-block) * 1.5); flex-wrap: wrap; }
 .terminal-os .app-dev-mode-group { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
-.terminal-os .app-dev-mode-meta { color: var(--muted); }
+.terminal-os .app-dev-mode-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
 .terminal-os .app-dev-mode-form { display: flex; align-items: center; gap: calc(var(--density-pad-block) * 1.5); }
 .terminal-os .app-dev-mode-errors { margin: 0; padding: calc(var(--density-pad-block) * 1.5) var(--density-pad-inline); list-style: none; border: var(--rule); border-radius: calc(var(--density-pad-block) * 1.5); background: var(--paper); color: var(--danger); display: flex; flex-direction: column; gap: var(--density-pad-block); }
 .terminal-os .app-dev-mode-inspector { display: flex; flex-direction: column; gap: calc(var(--density-pad-block) * 1.5); border-top: var(--rule); padding-top: var(--density-gap); }
