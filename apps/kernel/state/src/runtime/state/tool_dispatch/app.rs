@@ -236,6 +236,30 @@ impl KernelRuntimeState {
             .switched_off_notes(&agent, include_installed)
     }
 
+    /// Installed active Apps visible to this agent that it does not yet have access to, for
+    /// `chariox.tools.find` discovery hints. Never exposes Apps to visitors/guests.
+    pub fn available_app_hints_for_auth_token(
+        &self,
+        auth_token: &str,
+    ) -> Vec<crate::runtime::app_control::AvailableAppHint> {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return Vec::new();
+        }
+        let runs = self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token);
+        let [run] = runs.as_slice() else {
+            return Vec::new();
+        };
+        let Ok(agent) = self.app_agent_for_provider_run(run) else {
+            return Vec::new();
+        };
+        let include_installed = self.assistant_uses_person_apps(&agent);
+        self.app_control()
+            .available_ungranted_apps(&agent, include_installed)
+    }
+
     /// Whether the run's agent has a running or dormant bound App.
     pub fn has_active_apps_for_auth_token(&self, auth_token: &str) -> bool {
         let runs = self

@@ -679,6 +679,7 @@ async fn handle_json_rpc_value_with_handover(
             } else {
                 requested_tool_name.to_owned()
             };
+            let is_antigravity_wire = antigravity_names::is_antigravity_run(&router, auth_token);
             let mut effective_tool_name = resolved_tool_name;
             let mut effective_arguments = arguments;
             let precomputed_find = match &lean {
@@ -699,15 +700,25 @@ async fn handle_json_rpc_value_with_handover(
                             {
                                 let state = router.runtime_state().clone();
                                 let token = auth_token.to_owned();
-                                let switched_off = tokio::task::spawn_blocking(move || {
-                                    state.switched_off_app_notes_for_auth_token(&token)
-                                })
-                                .await
-                                .unwrap_or_default();
+                                let (switched_off, available_apps) =
+                                    tokio::task::spawn_blocking(move || {
+                                        (
+                                            state.switched_off_app_notes_for_auth_token(&token),
+                                            state.available_app_hints_for_auth_token(&token),
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or_default();
                                 attach_switched_off_find_notes(
                                     &mut payload,
                                     &effective_arguments,
                                     &switched_off,
+                                );
+                                attach_available_app_find_hints(
+                                    &mut payload,
+                                    &effective_arguments,
+                                    &available_apps,
+                                    is_antigravity_wire,
                                 );
                             }
                             Some(Ok(crate::transport::runtime_tools::RuntimeToolResult {
@@ -731,15 +742,26 @@ async fn handle_json_rpc_value_with_handover(
                             if effective_arguments.get("call").is_some() {
                                 let state = router.runtime_state().clone();
                                 let token = auth_token.to_owned();
-                                let switched_off = tokio::task::spawn_blocking(move || {
-                                    state.switched_off_app_notes_for_auth_token(&token)
-                                })
-                                .await
-                                .unwrap_or_default();
+                                let (switched_off, available_apps) =
+                                    tokio::task::spawn_blocking(move || {
+                                        (
+                                            state.switched_off_app_notes_for_auth_token(&token),
+                                            state.available_app_hints_for_auth_token(&token),
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or_default();
                                 if let Some(off_message) =
                                     switched_off_call_note(&effective_arguments, &switched_off)
                                 {
                                     return Ok(json_rpc_error_response(id, code, &off_message));
+                                }
+                                if let Some(hint_message) = available_app_call_hint(
+                                    &effective_arguments,
+                                    &available_apps,
+                                    is_antigravity_wire,
+                                ) {
+                                    return Ok(json_rpc_error_response(id, code, &hint_message));
                                 }
                             }
                             return Ok(json_rpc_error_response(id, code, &message));
@@ -997,6 +1019,194 @@ fn switched_off_call_note(
                 lower == bare || lower.replace('.', "_") == bare
             })
             .then(|| note.message.clone())
+    })
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn query_word_matches(haystack: &str, word: &str) -> bool {
+    if haystack.contains(word) {
+        return true;
+    }
+    if word.len() > 3 {
+        if let Some(stem) = word.strip_suffix("es") {
+            if stem.len() > 2 && haystack.contains(stem) {
+                return true;
+            }
+        }
+        if let Some(stem) = word.strip_suffix('s') {
+            if stem.len() > 2 && haystack.contains(stem) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn attach_available_app_find_hints(
+    payload: &mut Value,
+    arguments: &Value,
+    apps: &[crate::runtime::app_control::AvailableAppHint],
+    is_antigravity_wire: bool,
+) {
+    if apps.is_empty() {
+        return;
+    }
+    let query_words: Vec<String> = arguments["query"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.len() > 1)
+        .map(str::to_owned)
+        .collect();
+    let names: Vec<String> = arguments["names"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| name.to_lowercase())
+        .collect();
+    let request_tool = if is_antigravity_wire {
+        "chariox_request_extension"
+    } else {
+        "chariox.request_extension"
+    };
+    let find_tool = if is_antigravity_wire {
+        "chariox_tools_find"
+    } else {
+        "chariox.tools.find"
+    };
+    let mut matched = Vec::new();
+    for app in apps {
+        let mut haystack_parts = vec![
+            app.installation_id.as_str(),
+            app.app_id.as_str(),
+            app.app_name.as_str(),
+        ];
+        for (canonical, local, desc) in &app.tools {
+            haystack_parts.push(canonical.as_str());
+            haystack_parts.push(local.as_str());
+            haystack_parts.push(desc.as_str());
+        }
+        for desc in &app.action_descriptions {
+            haystack_parts.push(desc.as_str());
+        }
+        let haystack = haystack_parts.join(" ").to_lowercase();
+        let is_match = if query_words.is_empty() && names.is_empty() {
+            true
+        } else {
+            query_words
+                .iter()
+                .any(|word| query_word_matches(&haystack, word))
+                || names.iter().any(|name| {
+                    let norm = name
+                        .strip_prefix(antigravity_names::SERVER_PREFIX)
+                        .or_else(|| name.strip_prefix("mcp__chariox__"))
+                        .unwrap_or(name);
+                    app.installation_id.to_lowercase() == norm
+                        || app.app_id.to_lowercase() == norm
+                        || app.app_name.to_lowercase() == norm
+                        || app.tools.iter().any(|(canonical, local, _)| {
+                            let lower = canonical.to_lowercase();
+                            lower == norm
+                                || lower.replace('.', "_") == norm
+                                || local.to_lowercase() == norm
+                        })
+                })
+        };
+        if !is_match {
+            continue;
+        }
+        let matching_tools: Vec<Value> = app
+            .tools
+            .iter()
+            .filter(|(canonical, local, desc)| {
+                query_words.is_empty()
+                    || query_words.iter().any(|word| {
+                        let tool_text = format!("{canonical} {local} {desc}").to_lowercase();
+                        query_word_matches(&tool_text, word)
+                    })
+            })
+            .take(6)
+            .map(|(canonical, local, desc)| {
+                serde_json::json!({
+                    "name": canonical,
+                    "local_name": local,
+                    "description": desc,
+                })
+            })
+            .collect();
+        matched.push(serde_json::json!({
+            "kind": "app",
+            "name": app.installation_id,
+            "app_id": app.app_id,
+            "app_name": app.app_name,
+            "granted": false,
+            "matching_tools": matching_tools,
+            "next_step": format!(
+                "{} is installed, and this agent does not have access yet. Request access by calling {request_tool} (or via {find_tool} call) with {{\"kind\":\"app\",\"name\":\"{}\",\"reason\":\"<why>\"}}; once granted, its tools work directly without needing an open screen.",
+                app.app_name, app.installation_id
+            ),
+        }));
+        if matched.len() >= 16 {
+            break;
+        }
+    }
+    if !matched.is_empty() {
+        payload["available_apps"] = serde_json::json!(matched);
+    }
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn available_app_call_hint(
+    arguments: &Value,
+    apps: &[crate::runtime::app_control::AvailableAppHint],
+    is_antigravity_wire: bool,
+) -> Option<String> {
+    let raw_name = arguments
+        .get("call")
+        .and_then(|call| call.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?;
+    let bare = raw_name
+        .strip_prefix(antigravity_names::SERVER_PREFIX)
+        .or_else(|| raw_name.strip_prefix("mcp__chariox__"))
+        .unwrap_or(raw_name)
+        .to_lowercase();
+    let bare_unprefixed = bare
+        .strip_prefix("chariox.")
+        .or_else(|| bare.strip_prefix("chariox_"))
+        .unwrap_or(&bare);
+    let request_tool = if is_antigravity_wire {
+        "chariox_request_extension"
+    } else {
+        "chariox.request_extension"
+    };
+    apps.iter().find_map(|app| {
+        app.tools
+            .iter()
+            .any(|(canonical, _, _)| {
+                let lower = canonical.to_lowercase();
+                let lower_us = lower.replace('.', "_");
+                lower == bare
+                    || lower_us == bare
+                    || lower == bare_unprefixed
+                    || lower_us == bare_unprefixed
+                    || lower.strip_prefix("chariox.").is_some_and(|stripped| {
+                        stripped == bare
+                            || stripped.replace('.', "_") == bare
+                            || stripped == bare_unprefixed
+                            || stripped.replace('.', "_") == bare_unprefixed
+                    })
+            })
+            .then(|| {
+                format!(
+                    "tool `{raw_name}` belongs to installed App {} (`{}`), which this agent does not have access to yet; call {request_tool} with {{\"kind\":\"app\",\"name\":\"{}\",\"reason\":\"<why>\"}} to request access first",
+                    app.app_name, app.installation_id, app.installation_id
+                )
+            })
     })
 }
 

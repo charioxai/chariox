@@ -686,6 +686,113 @@ impl KernelRuntimeState {
             .is_ok()
     }
 
+    async fn try_show_person_action_now(
+        &self,
+        owner: &str,
+        origin: Option<&UiClient>,
+        agent: &UiActionAgent,
+        action: &str,
+        input: Value,
+    ) -> bool {
+        let persons_screen = |person: &str| self.same_owner(person, owner);
+        let audience = UiAudience {
+            origin,
+            person: &persons_screen,
+        };
+        let Ok(surface_id) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) else {
+            return false;
+        };
+        let Ok(registered_actions) = self.ui_surfaces.registrations(&surface_id) else {
+            return false;
+        };
+        if !registered_actions.iter().any(|decl| decl.name == action) {
+            return false;
+        }
+        self.ui_surfaces
+            .call(
+                &surface_id,
+                agent.clone(),
+                action,
+                input,
+                PENDING_PERSON_PAGE_DEADLINE,
+                std::future::pending(),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// Row 2493 / Row 3425: remembers the latest `app.open` / `app.open_installed` action
+    /// requested for the person while the phone is locked and opens it ONCE when the person
+    /// unlocks and their screen registers.
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_person_action_on_unlock(
+        &self,
+        owner: String,
+        origin: Option<UiClient>,
+        agent: UiActionAgent,
+        action: String,
+        input: Value,
+        mut surface_rx: tokio::sync::watch::Receiver<u64>,
+        mut lock_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        static NEXT_ACTION_REVEAL_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1 << 60);
+        let reveal_id = NEXT_ACTION_REVEAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let state = self.clone();
+        let owner_key = self.provider_account_authority_owner_user_id(&owner);
+        let owner_slot = owner_key.clone();
+        let handle = tokio::spawn(async move {
+            let reveal = async {
+                loop {
+                    if !state.device_services().is_locked()
+                        && state
+                            .try_show_person_action_now(
+                                &owner,
+                                origin.as_ref(),
+                                &agent,
+                                &action,
+                                input.clone(),
+                            )
+                            .await
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        changed = surface_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        changed = lock_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(PENDING_PERSON_PAGE_TTL, reveal).await;
+            let mut slots = state
+                .pending_person_pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slots
+                .get(&owner_slot)
+                .is_some_and(|(id, _)| *id == reveal_id)
+            {
+                slots.remove(&owner_slot);
+            }
+        });
+        let abort_handle = handle.abort_handle();
+        let mut slots = self
+            .pending_person_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, previous)) = slots.insert(owner_key, (reveal_id, abort_handle)) {
+            previous.abort();
+        }
+    }
+
     /// Row 2493: remembers the latest page explicitly opened for the person while the phone is
     /// locked and brings that exact Browser tab forward ONCE when the person unlocks and their
     /// screen registers. Pages the assistant opened for its own work never call this.
@@ -911,7 +1018,57 @@ impl KernelRuntimeState {
                 let input = normalize_open_installed_input(&call.action, call.input);
                 declared_input(&call.action, &input)?;
                 let prompt = self.acting_turn(turn)?;
-                let surface = surfaces.resolve(&call.target, &audience)?;
+                let surface = match surfaces.resolve(&call.target, &audience) {
+                    Ok(surface) => surface,
+                    Err(err)
+                        if err.code == "UI_CLIENT_NOT_OPEN"
+                            && !call.target.named()
+                            && matches!(
+                                call.action.as_str(),
+                                "app.open" | "app.open_installed"
+                            )
+                            && self.device_services().is_locked() =>
+                    {
+                        if self.remote_phone_guarded(&turn.session_id, &turn.agent.id) {
+                            return Err(refusal("phone_locked", "Open it on the phone."));
+                        }
+                        let owner_allowed = turn
+                            .person
+                            .as_deref()
+                            .is_some_and(|owner| self.acts_for_kernel_owner(owner))
+                            && self
+                                .owned
+                                .agent_store
+                                .get_agent(&turn.agent.id)
+                                .is_ok_and(|agent| !agent.answers_visitor());
+                        if owner_allowed {
+                            if let Some(owner) = turn.person.clone() {
+                                let surface_rx = self.ui_surfaces.subscribe_registered();
+                                let lock_rx = self.device_services().subscribe_lock_changes();
+                                self.schedule_person_action_on_unlock(
+                                    owner,
+                                    turn.origin.clone(),
+                                    turn.agent.clone(),
+                                    call.action.clone(),
+                                    input.clone(),
+                                    surface_rx,
+                                    lock_rx,
+                                );
+                                return Ok(json!({
+                                    "ok": true,
+                                    "value": {
+                                        "will_show_on_unlock": true,
+                                        "action": call.action,
+                                        "input": input,
+                                        "note": "The screen is locked; this will open automatically once the phone is unlocked."
+                                    }
+                                }));
+                            }
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
                 registered(&surfaces.registrations(&surface)?, &call.action)?;
                 self.ui_call(turn, &prompt, &surface, &call.action, input)
                     .await
