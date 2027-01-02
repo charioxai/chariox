@@ -5,17 +5,23 @@ import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useContext, useEffect, useRef, useState } from "react"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
+import { useHeadStyle } from "./head-style.js"
 import { reportUiError } from "./ui-error.js"
 import { Overlay } from "./overlay.js"
 import { PaneMentionContext } from "./pane-references.js"
 import { Icon } from "./icon.js"
 import { useCompact } from "./use-compact.js"
 
+export const paneImagePreviewZoomStyles = `
+.terminal-os .ap-image-preview .ap-preview-actions > button[aria-pressed] { min-width: 15ch; justify-content: center; }
+`
+
 type Picture = { readonly src: string; readonly caption: string }
 
 /** The caption is the image's name for the preview and screen readers; `showCaption` also draws it under the picture. */
 /** `src` undefined: the picture is still on its way; its thumbnail holds the place and is the element the picture then fills. */
 export const PaneImage = memo(function PaneImage({ src, caption, drawn = false, showCaption = true }: Omit<Picture, "src"> & { readonly src: string | undefined; readonly drawn?: boolean; readonly showCaption?: boolean }) {
+  useHeadStyle("pane-image-preview-zoom", paneImagePreviewZoomStyles)
   const compact = useCompact()
   const [preview, setPreview] = useState<{ readonly pictures: readonly Picture[]; readonly index: number } | null>(null)
   const [actual, setActual] = useState(false)
