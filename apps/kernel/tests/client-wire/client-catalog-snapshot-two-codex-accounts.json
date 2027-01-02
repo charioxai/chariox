@@ -6,7 +6,7 @@
           "auth_state": "unknown",
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "is_default": true,
-          "label": "claude-1",
+          "label": "claude1",
           "origin": "default",
           "owner_user_id": "local",
           "profile_id": "<claude-profile-id>",
@@ -24,7 +24,7 @@
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "detected_provider_version": "codex-cli 0.159.3",
           "is_default": true,
-          "label": "codex-1",
+          "label": "chatgpt1",
           "last_validated_at_ms": 1767225600000,
           "origin": "default",
           "owner_user_id": "local",
@@ -42,7 +42,7 @@
           "auth_state": "unknown",
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "is_default": true,
-          "label": "opencode-1",
+          "label": "opencode1",
           "origin": "default",
           "owner_user_id": "local",
           "profile_id": "<opencode-profile-id>",
@@ -59,7 +59,7 @@
           "auth_state": "unknown",
           "credential_kind_not_reported_reason": "the provider-native login does not report the resulting credential type",
           "is_default": true,
-          "label": "antigravity-1",
+          "label": "antigravity1",
           "origin": "default",
           "owner_user_id": "local",
           "profile_id": "<antigravity-profile-id>",
@@ -773,11 +773,11 @@
           "hosts_third_party_models": false,
           "login_methods": [
             {
-              "label": "Claude subscription",
+              "label": "Claude (this machine)",
               "value": "terminal"
             },
             {
-              "label": "Claude setup token (1 year)",
+              "label": "Claude (other machines)",
               "only_when_preferred": true,
               "value": "setup_token"
             }
@@ -842,7 +842,7 @@
       "revisions": {
         "provider_accounts": "<provider-accounts-revision>",
         "provider_catalog": "47193af00cbe29e14ad65de5cead3b0f60501beb86f4d034a70df2578112fe2e",
-        "provider_commands": "f96c215175a067d840dbb0e56db6b364db82dadc85b2cc640a0f9d2e6be07373",
+        "provider_commands": "e17802bc871048203f827d481c512d863768ebc91cd1938504fde63baec78604",
         "terminal_commands": "sha256:2e86ae892fc2ae956e54a906cb2441a9163a85d179a6d8e6bf46497e33e3e059"
       },
       "terminal_commands": {

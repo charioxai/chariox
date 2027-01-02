@@ -8,6 +8,10 @@ import {
   runAccountsCopyRequest,
   runAccountsListRequest,
   runAccountsOffersRequest,
+  runAccountsRemoveRequest,
+  runAccountsRenameRequest,
+  runAccountsSetDefaultRequest,
+  runAccountsUseOnRequest,
   type ProviderAccountCopyOffer,
 } from "./accounts-command.js"
 
@@ -414,4 +418,154 @@ test("Row 764: invalid accounts copy arguments fail with usage before opening a 
     process.stderr.write = origWrite
     process.exitCode = prevExitCode
   }
+})
+
+test("Row 3288: accounts rename defaults everywhere=true and honors --this-machine", async () => {
+  const sent: Record<string, unknown>[] = []
+  const send = async (body: Record<string, unknown>) => {
+    sent.push(body)
+    return {
+      ProviderAccountProfile: {
+        profile: { provider: "claude", profile_id: "claude1", label: "Work" },
+      },
+    }
+  }
+  const everywhereResult = await runAccountsRenameRequest(
+    parseArguments("accounts rename", ["claude", "claude1", "Work"]),
+    send,
+  )
+  assert.equal(everywhereResult.everywhere, true)
+  assert.deepEqual(sent[0], {
+    RenameProviderAccountProfile: {
+      provider: "claude",
+      account_profile: "claude1",
+      label: "Work",
+      everywhere: true,
+    },
+  })
+
+  const localResult = await runAccountsRenameRequest(
+    parseArguments("accounts rename", ["--this-machine", "claude", "claude1", "LocalOnly"]),
+    send,
+  )
+  assert.equal(localResult.everywhere, false)
+  assert.deepEqual(sent[1], {
+    RenameProviderAccountProfile: {
+      provider: "claude",
+      account_profile: "claude1",
+      label: "LocalOnly",
+      everywhere: false,
+    },
+  })
+})
+
+test("Row 3288: accounts set-default, remove, and use-on send direct owner requests", async () => {
+  const sent: Record<string, unknown>[] = []
+  await runAccountsSetDefaultRequest(
+    parseArguments("accounts set-default", ["claude", "claude1"]),
+    async body => {
+      sent.push(body)
+      return { ProviderAccountProfile: { profile: { provider: "claude", profile_id: "claude1", is_default: true } } }
+    },
+  )
+  assert.deepEqual(sent[0], {
+    SetDefaultProviderAccountProfile: { provider: "claude", account_profile: "claude1" },
+  })
+
+  await runAccountsRemoveRequest(
+    parseArguments("accounts remove", ["antigravity", "antigravity1"]),
+    async body => {
+      sent.push(body)
+      return { ProviderAccountProfileRemoved: { profile: { provider: "antigravity", profile_id: "antigravity1" } } }
+    },
+  )
+  assert.deepEqual(sent[1], {
+    RemoveProviderAccountProfile: { provider: "antigravity", account_profile: "antigravity1" },
+  })
+
+  const useOn = await runAccountsUseOnRequest(
+    parseArguments("accounts use-on", ["--to", "Laptop", "claude", "claude1"]),
+    async body => {
+      sent.push(body)
+      if ("ListGatewayKernels" in body) {
+        return {
+          GatewayKernelsListed: {
+            kernels: [{ kernel_id: "kernel-laptop", label: "Laptop", key_thumbprint: "b".repeat(64) }],
+          },
+        }
+      }
+      return {
+        ProviderAccountCopied: {
+          receipt: {
+            operation_id: "op-3288",
+            provider: "claude",
+            source_profile_id: "claude1",
+            target_kernel_id: "kernel-laptop",
+            account_profile: "copy-1234",
+          },
+        },
+      }
+    },
+    { generateOperationId: () => "op-3288" },
+  )
+  assert.equal(useOn.status, "ready")
+  assert.deepEqual(sent[3], {
+    CopyProviderAccountToKernel: {
+      provider: "claude",
+      account_profile: "claude1",
+      operation_id: "op-3288",
+      target_kernel_id: "kernel-laptop",
+      target_key_thumbprint: "b".repeat(64),
+      replace: false,
+    },
+  })
+
+  // Real ListGatewayKernels wire shape carries no key_thumbprint / public_key_thumbprint;
+  // accounts use-on still succeeds and lets the kernel resolve the enrolled peer's key thumbprint.
+  const sentNoThumb: unknown[] = []
+  const useOnRealShape = await runAccountsUseOnRequest(
+    parseArguments("accounts use-on", ["--to", "Laptop", "claude", "claude1"]),
+    async body => {
+      sentNoThumb.push(body)
+      if ("ListGatewayKernels" in body) {
+        return {
+          GatewayKernelsListed: {
+            kernels: [{
+              name: "Laptop",
+              kernel_id: "kernel-laptop",
+              label: "Laptop",
+              machine_id: "machine-laptop",
+              status: "online",
+              last_seen_ms: 1,
+              gateway_ready: true,
+              via: "relay",
+            }],
+          },
+        }
+      }
+      return {
+        ProviderAccountCopied: {
+          receipt: {
+            operation_id: "op-3288-real",
+            provider: "claude",
+            source_profile_id: "claude1",
+            target_kernel_id: "kernel-laptop",
+            account_profile: "copy-5678",
+          },
+        },
+      }
+    },
+    { generateOperationId: () => "op-3288-real" },
+  )
+  assert.equal(useOnRealShape.status, "ready")
+  assert.deepEqual(sentNoThumb[1], {
+    CopyProviderAccountToKernel: {
+      provider: "claude",
+      account_profile: "claude1",
+      operation_id: "op-3288-real",
+      target_kernel_id: "kernel-laptop",
+      target_key_thumbprint: "",
+      replace: false,
+    },
+  })
 })

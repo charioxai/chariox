@@ -29,6 +29,9 @@ pub struct UsageTurnRecord {
     pub recorded_at_ms: u64,
     pub tokens: ModelTokenCounts,
     pub cost_nanodollars: Option<u128>,
+    pub agent_label: Option<String>,
+    pub session_alias: Option<String>,
+    pub is_assistant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -409,7 +412,10 @@ fn compute_account_top_agents_subscription(
     }
     struct Candidate {
         session_id: String,
+        session_alias: Option<String>,
         agent_id: String,
+        agent_label: Option<String>,
+        is_assistant: bool,
         raw_window_pct: f64,
         total_tokens: u64,
         tokens_per_hour: u64,
@@ -426,9 +432,23 @@ fn compute_account_top_agents_subscription(
                 now_ms,
             );
             let (total_tokens, tokens_per_hour) = token_totals_and_rate(&turns, None, now_ms);
+            let agent_label = turns
+                .iter()
+                .rev()
+                .find_map(|t| t.agent_label.clone())
+                .filter(|label| !label.trim().is_empty());
+            let session_alias = turns
+                .iter()
+                .rev()
+                .find_map(|t| t.session_alias.clone())
+                .filter(|alias| !alias.trim().is_empty());
+            let is_assistant = turns.iter().any(|t| t.is_assistant);
             Candidate {
                 session_id,
+                session_alias,
                 agent_id,
+                agent_label,
+                is_assistant,
                 raw_window_pct: raw_window_pct.unwrap_or(0.0).max(0.0),
                 total_tokens,
                 tokens_per_hour,
@@ -472,9 +492,10 @@ fn compute_account_top_agents_subscription(
         .map(
             |((candidate, share_percent), window_percent)| AccountAgentUsageShare {
                 session_id: candidate.session_id,
-                session_alias: None,
+                session_alias: candidate.session_alias,
                 agent_id: candidate.agent_id,
-                agent_label: None,
+                agent_label: candidate.agent_label,
+                is_assistant: candidate.is_assistant,
                 share_percent,
                 window_percent,
                 spend_nanodollars: None,
@@ -501,7 +522,10 @@ fn compute_account_top_agents_credit(
     }
     struct Candidate {
         session_id: String,
+        session_alias: Option<String>,
         agent_id: String,
+        agent_label: Option<String>,
+        is_assistant: bool,
         spend_nanodollars: Option<u128>,
         total_tokens: u64,
         tokens_per_hour: u64,
@@ -511,9 +535,23 @@ fn compute_account_top_agents_credit(
         .map(|((session_id, agent_id), turns)| {
             let (total_tokens, tokens_per_hour) = token_totals_and_rate(&turns, None, now_ms);
             let (spend_nanodollars, _) = cost_totals_and_rate(&turns, None, now_ms);
+            let agent_label = turns
+                .iter()
+                .rev()
+                .find_map(|t| t.agent_label.clone())
+                .filter(|label| !label.trim().is_empty());
+            let session_alias = turns
+                .iter()
+                .rev()
+                .find_map(|t| t.session_alias.clone())
+                .filter(|alias| !alias.trim().is_empty());
+            let is_assistant = turns.iter().any(|t| t.is_assistant);
             Candidate {
                 session_id,
+                session_alias,
                 agent_id,
+                agent_label,
+                is_assistant,
                 spend_nanodollars,
                 total_tokens,
                 tokens_per_hour,
@@ -550,9 +588,10 @@ fn compute_account_top_agents_credit(
         .take(MAX_ACCOUNT_TOP_AGENTS)
         .map(|(candidate, share_percent)| AccountAgentUsageShare {
             session_id: candidate.session_id,
-            session_alias: None,
+            session_alias: candidate.session_alias,
             agent_id: candidate.agent_id,
-            agent_label: None,
+            agent_label: candidate.agent_label,
+            is_assistant: candidate.is_assistant,
             share_percent,
             window_percent: None,
             spend_nanodollars: candidate.spend_nanodollars.map(|v| v.to_string()),
@@ -788,6 +827,9 @@ mod tests {
                 cache_write_input_tokens: 0,
             },
             cost_nanodollars: cost,
+            agent_label: None,
+            session_alias: None,
+            is_assistant: false,
         }
     }
 

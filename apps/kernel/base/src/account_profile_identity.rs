@@ -46,6 +46,50 @@ impl ProviderAccountLocator {
         .ok()??;
         crate::slice_provider_auth::claude_oauth_account_id(&contents)
     }
+
+    pub fn claude_email_identity(&self) -> Option<String> {
+        let Self::Claude {
+            claude_config_dir,
+            ambient_default,
+        } = self
+        else {
+            return None;
+        };
+        let state_dir = if *ambient_default == Some(true) {
+            claude_config_dir.parent()?
+        } else {
+            claude_config_dir
+        };
+        let contents = read_bounded_regular_file_no_follow(
+            &state_dir.join(CLAUDE_STATE_FILE),
+            MAX_MATERIALIZATION_BYTES,
+            CLAUDE_STATE_FILE,
+        )
+        .ok()??;
+        let text = std::str::from_utf8(&contents).ok()?;
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        value
+            .pointer("/oauthAccount/emailAddress")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Reads Codex `tokens.account_id` from `auth.json` without exposing any secret token.
+    pub fn codex_account_id(&self) -> Option<String> {
+        let Self::Codex { codex_home } = self else {
+            return None;
+        };
+        let contents = read_bounded_regular_file_no_follow(
+            &codex_home.join("auth.json"),
+            MAX_MATERIALIZATION_BYTES,
+            "auth.json",
+        )
+        .ok()??;
+        let text = std::str::from_utf8(&contents).ok()?;
+        crate::slice_provider_auth::parse_codex_auth_json(text)?.account_id
+    }
 }
 
 impl StoredProviderAccountProfile {
@@ -76,13 +120,35 @@ impl StoredProviderAccountProfile {
         if observed.is_none() && self.provider_account_id.is_none() {
             return Ok(());
         }
-        // A registered Chariox login overrides any older native state in this root.
+        // A Chariox setup-token login preserves any previously known or on-disk account identity;
+        // never wipe `provider_account_id` when a setup token is registered.
         if self.uses_chariox_login()? {
-            self.provider_account_id = None;
+            if self.provider_account_id.is_none() {
+                if let Some(observed) = observed {
+                    self.provider_account_id = Some(observed);
+                }
+            }
             return Ok(());
         }
         if observed.is_some() || !self.materialized_replica {
             self.provider_account_id = observed;
+        }
+        Ok(())
+    }
+
+    pub fn observe_codex_account_id(&mut self) {
+        if let Some(observed) = self.locator.codex_account_id() {
+            self.provider_account_id = Some(observed);
+        }
+    }
+
+    /// Refreshes provider-issued account IDs directly from the typed locator without branching on provider strings.
+    pub fn observe_locator_account_ids(&mut self) -> Result<(), DaemonError> {
+        match &self.locator {
+            ProviderAccountLocator::Claude { .. } => self.observe_claude_account_id()?,
+            ProviderAccountLocator::Codex { .. } => self.observe_codex_account_id(),
+            ProviderAccountLocator::Antigravity { .. } => self.observe_antigravity_account_id(),
+            ProviderAccountLocator::Opencode { .. } => {}
         }
         Ok(())
     }
@@ -115,9 +181,36 @@ impl StoredProviderAccountProfile {
         {
             return false;
         }
+        // Conflicting full emails or conflicting provider account IDs are always distinct accounts.
+        if let (Some(a), Some(b)) = (
+            normalized_account_identity(self.public.identity_summary.as_deref()),
+            normalized_account_identity(other.public.identity_summary.as_deref()),
+        ) {
+            if !a.eq_ignore_ascii_case(b) {
+                return false;
+            }
+        }
+        if let (Some(a), Some(b)) = (
+            self.provider_account_id.as_deref(),
+            other.provider_account_id.as_deref(),
+        ) {
+            if !a.eq_ignore_ascii_case(b) {
+                return false;
+            }
+            if provider_account_id_uniquely_identifies_account(&self.public.provider) {
+                return true;
+            }
+        }
         if self.public.provider == "claude" {
-            return self.provider_account_id.is_some()
-                && self.provider_account_id == other.provider_account_id;
+            if let (Some(a), Some(b)) = (
+                normalized_account_identity(self.public.identity_summary.as_deref()),
+                normalized_account_identity(other.public.identity_summary.as_deref()),
+            ) {
+                if a.eq_ignore_ascii_case(b) {
+                    return true;
+                }
+            }
+            return self.lineage_id.is_some() && self.lineage_id == other.lineage_id;
         }
         if self.public.provider == "antigravity" {
             if let (Some(a), Some(b)) = (
@@ -129,13 +222,15 @@ impl StoredProviderAccountProfile {
                 }
             }
         }
-        match (
+        if let (Some(a), Some(b)) = (
             normalized_account_identity(self.public.identity_summary.as_deref()),
             normalized_account_identity(other.public.identity_summary.as_deref()),
         ) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => false,
+            if a.eq_ignore_ascii_case(b) {
+                return true;
+            }
         }
+        self.lineage_id.is_some() && self.lineage_id == other.lineage_id
     }
 }
 
@@ -190,7 +285,7 @@ impl RegistryDocument {
 
     /// All stored profiles belonging to the same real account as `seed` (connected component over
     /// provider account IDs and normalized account identities, e.g. email or Antigravity project ID).
-    fn account_group<'a>(
+    pub(super) fn account_group<'a>(
         &'a self,
         seed: &'a StoredProviderAccountProfile,
     ) -> Vec<&'a StoredProviderAccountProfile> {
@@ -270,7 +365,9 @@ impl RegistryDocument {
     ) -> Option<ProviderAccountProfile> {
         let group = self.account_group(stored);
         if group.len() <= 1 {
-            return Some(project_usage_freshness(stored.public.clone()));
+            let mut public = stored.public.clone();
+            public.pending_rename_peers = self.pending_rename_peers_for(stored);
+            return Some(project_usage_freshness(public));
         }
         if !std::ptr::eq(stored, Self::group_representative(&group)?) {
             return None;
@@ -295,6 +392,15 @@ impl RegistryDocument {
                 ..newest.clone()
             };
         }
+        let mut pending = Vec::new();
+        for member in &group {
+            for peer in self.pending_rename_peers_for(member) {
+                if !pending.contains(&peer) {
+                    pending.push(peer);
+                }
+            }
+        }
+        public.pending_rename_peers = pending;
         Some(project_usage_freshness(public))
     }
 
@@ -347,14 +453,13 @@ impl RegistryDocument {
         let mut changed = false;
         for stored in &mut self.profiles {
             if stored.provider_account_id.is_none() {
-                if let Some(id) = stored.locator.claude_account_id() {
-                    if stored
-                        .uses_chariox_login()
-                        .is_ok_and(|registered| !registered)
-                    {
-                        stored.provider_account_id = Some(id);
-                        changed = true;
-                    }
+                if let Some(id) = stored
+                    .locator
+                    .claude_account_id()
+                    .or_else(|| stored.locator.codex_account_id())
+                {
+                    stored.provider_account_id = Some(id);
+                    changed = true;
                 }
             }
         }
@@ -392,6 +497,14 @@ pub struct ClaudeAccountMerge {
     profile_id: String,
     name: String,
     former_names: Vec<String>,
+}
+
+/// Whether `provider_account_id` uniquely identifies one person's account for `provider`.
+/// Codex's `auth.json` `tokens.account_id` is the ChatGPT workspace/team ID shared by all
+/// members of one ChatGPT Team workspace, so it may tell different workspaces apart but must
+/// never join two profiles without matching full email or lineage.
+pub(super) fn provider_account_id_uniquely_identifies_account(provider: &str) -> bool {
+    provider != "codex"
 }
 
 pub fn normalize_antigravity_account_id(raw: &str) -> Option<String> {

@@ -39,11 +39,11 @@
         "hosts_third_party_models": false,
         "login_methods": [
           {
-            "label": "Claude subscription",
+            "label": "Claude (this machine)",
             "value": "terminal"
           },
           {
-            "label": "Claude setup token (1 year)",
+            "label": "Claude (other machines)",
             "only_when_preferred": true,
             "value": "setup_token"
           }

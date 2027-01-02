@@ -852,10 +852,35 @@ impl<'a> ProviderOutputPumpContext<'a> {
             if let Some((agent_id, prompt_id)) = usage_target {
                 let recorded_at_ms = crate::session::unix_epoch_ms();
                 let account_profile = Some(projected_provider_run.account_profile());
+                let attribution = {
+                    let session = self.app.sessions().get_session(session_id).ok();
+                    let agent = self.app.agents().get_agent(&agent_id).ok();
+                    let agent_label = agent
+                        .as_ref()
+                        .and_then(|a| a.alias())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    let session_alias = session
+                        .as_ref()
+                        .and_then(|s| s.alias())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    let is_assistant = session
+                        .as_ref()
+                        .zip(agent.as_ref())
+                        .is_some_and(|(s, a)| s.is_assistant_agent(a));
+                    crate::history::model_usage::AgentUsageAttribution {
+                        agent_label,
+                        session_alias,
+                        is_assistant,
+                    }
+                };
                 if let Err(error) = self
                     .app
                     .operational_history_store()
-                    .save_model_usage_with_account(
+                    .save_model_usage_with_attribution(
                         session_id,
                         &agent_id,
                         &prompt_id,
@@ -864,6 +889,7 @@ impl<'a> ProviderOutputPumpContext<'a> {
                         account_profile,
                         recorded_at_ms,
                         &poll_result.model_usage,
+                        &attribution,
                     )
                 {
                     self.app
@@ -881,6 +907,7 @@ impl<'a> ProviderOutputPumpContext<'a> {
                                 owner_user_id: projected_provider_run.owner_user_id().to_string(),
                                 recorded_at_ms,
                                 usage: poll_result.model_usage.clone(),
+                                attribution,
                             },
                         );
                     tracing::warn!(

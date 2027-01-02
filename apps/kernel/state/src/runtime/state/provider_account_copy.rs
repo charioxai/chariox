@@ -30,7 +30,19 @@ pub fn unlocked(config: &crate::config::DaemonConfig) -> Result<(), DaemonError>
 /// that enrolled with its machine credential alone holds no kernel credential, and the identity
 /// Cloud pinned for its machine is the relay key it runs with; the install path below verifies
 /// that key against the binding.
-pub fn receiver_enrolled(
+pub fn resolve_enrolled_target_key_thumbprint(
+    peers: &[crate::managed_context::owner_authority::AccountCopyPeer],
+    target_kernel_id: &str,
+) -> Result<String, DaemonError> {
+    peers
+        .iter()
+        .find(|peer| peer.target.kernel_id == target_kernel_id)
+        .map(|peer| peer.target.key_thumbprint.clone())
+        .filter(|thumbprint| !thumbprint.trim().is_empty())
+        .ok_or_else(|| failure("provider_account_copy_unauthorized"))
+}
+
+pub(super) fn receiver_enrolled(
     profile: &crate::config::PersistedCloudRelayProfile,
     daemon_id: &str,
     target_key_thumbprint: &str,
@@ -94,6 +106,17 @@ impl KernelRuntimeState {
         {
             return Err(failure("provider_account_copy_unauthorized"));
         }
+        let target_key_thumbprint = if request.target_key_thumbprint.trim().is_empty() {
+            if request.target_kernel_id == config.daemon_id {
+                crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key)
+            } else {
+                let peers =
+                    crate::managed_context::owner_authority::account_copy_peers(&config).await?;
+                resolve_enrolled_target_key_thumbprint(&peers, &request.target_kernel_id)?
+            }
+        } else {
+            request.target_key_thumbprint
+        };
         let binding = ProviderAccountCopyBinding {
             operation_id: request.operation_id,
             provider: request.provider,
@@ -103,7 +126,7 @@ impl KernelRuntimeState {
                 &config.relay_public_key,
             ),
             target_kernel_id: request.target_kernel_id,
-            target_key_thumbprint: request.target_key_thumbprint,
+            target_key_thumbprint,
             replace: request.replace,
         };
         binding.validate()?;
@@ -326,7 +349,7 @@ impl KernelRuntimeState {
             }
             AccountCopyReuse::Fresh => {}
         }
-        let credential = {
+        let (credential, account_metadata) = {
             let owner = owner.clone();
             let _unlock = vault_unlock_request_lock(&expand_vault_path(
                 &config.user_config.credential_vault.path,
@@ -340,16 +363,29 @@ impl KernelRuntimeState {
             let source_config = config.clone();
             let source_binding = binding.clone();
             tokio::task::spawn_blocking(move || {
-                profiles.export_account_copy_credential(
+                let credential = profiles.export_account_copy_credential(
                     &source_config,
                     &owner,
                     &source_binding.provider,
                     &source_binding.source_profile_id,
-                )
+                )?;
+                let metadata = profiles
+                    .export_account_copy_metadata(
+                        &owner,
+                        &source_binding.provider,
+                        &source_binding.source_profile_id,
+                    )
+                    .ok();
+                Ok::<_, DaemonError>((credential, metadata))
             })
             .await
             .map_err(|_| failure("provider_account_copy_install_failed"))??
         };
+        // Only send `account_metadata` when the receiving peer understands peer protocol >= 499.
+        let account_metadata = (target_peer_protocol
+            >= super::provider_account_rename::RENAME_PROVIDER_ACCOUNT_PEER_PROTOCOL_VERSION)
+            .then_some(account_metadata)
+            .flatten();
         let target_label = peer
             .kernel_alias
             .or(peer.relay_alias)
@@ -365,6 +401,7 @@ impl KernelRuntimeState {
                 let public_key = peer.public_key.clone();
                 let binding = binding.clone();
                 let credential = credential.clone();
+                let account_metadata = account_metadata.clone();
                 async move {
                     if resume_after_unlock {
                         let current = state.config_snapshot().await;
@@ -410,6 +447,7 @@ impl KernelRuntimeState {
                                 token_issued_at_ms: credential.token_issued_at_ms(),
                                 credential,
                                 resume_after_unlock,
+                                account_metadata,
                             },
                             crate::transport::relay_ports::PeerRequestTimeout::Fixed(
                                 Duration::from_secs(90),
@@ -843,6 +881,7 @@ impl KernelRuntimeState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn install_provider_account_copy(
         &self,
         source_kernel: &str,
@@ -851,6 +890,7 @@ impl KernelRuntimeState {
         binding: ProviderAccountCopyBinding,
         credential: ProviderAccountCopyCredential,
         resume_after_unlock: bool,
+        account_metadata: Option<crate::provider_account_copy::ProviderAccountCopyMetadata>,
     ) -> Result<RelayPeerResponse, DaemonError> {
         let config = self.config_snapshot().await;
         let enrolled_owner = self.admitted_copy_receiver_owner(
@@ -945,13 +985,14 @@ impl KernelRuntimeState {
             if uses_vault {
                 unlocked(&config)?;
             }
-            let installed = profiles.install_account_copy_with_origin_labels(
+            let installed = profiles.install_account_copy_with_metadata(
                 &config,
                 &owner,
                 &binding,
                 &credential,
                 None,
                 source_machine_label.as_deref(),
+                account_metadata.as_ref(),
             )?;
             if !uses_vault {
                 if let AccountCopyInstall::Fresh(receipt) = &installed {
@@ -1113,5 +1154,27 @@ mod receiver_enrollment_tests {
     #[test]
     fn a_rented_machine_with_only_its_machine_credential_is_admitted() {
         assert!(receiver_enrolled(&rented(), "kernel-r", THUMB));
+    }
+
+    #[test]
+    fn row3288_resolve_enrolled_target_key_thumbprint_uses_matching_peer_and_refuses_unknown() {
+        use crate::managed_context::{
+            outbound_service::ManagedContextTransferTarget, owner_authority::AccountCopyPeer,
+        };
+        let peers = vec![AccountCopyPeer {
+            label: Some("Laptop".into()),
+            target: ManagedContextTransferTarget {
+                kernel_id: "kernel-laptop".into(),
+                machine_id: "machine-laptop".into(),
+                relay_realm_id: "realm-1".into(),
+                relay_public_key: "pub-laptop".into(),
+                key_thumbprint: "b".repeat(64),
+            },
+        }];
+        assert_eq!(
+            super::resolve_enrolled_target_key_thumbprint(&peers, "kernel-laptop").unwrap(),
+            "b".repeat(64)
+        );
+        assert!(super::resolve_enrolled_target_key_thumbprint(&peers, "kernel-unknown").is_err());
     }
 }

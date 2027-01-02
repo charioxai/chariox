@@ -328,7 +328,21 @@ fn summarize_meta_command_response(
                 "auth_state": profile.auth_state,
                 "identity_summary": profile.identity_summary,
                 "plan": profile.plan,
+                "pending_rename_peers": profile.pending_rename_peers,
             })).collect::<Vec<_>>(),
+        }),
+        LocalDaemonResponse::ProviderAccountProfile { profile } => serde_json::json!({
+            "type": "ProviderAccountProfile",
+            "profile": {
+                "provider": profile.provider,
+                "profile_id": profile.profile_id,
+                "label": profile.label,
+                "is_default": profile.is_default,
+                "auth_state": profile.auth_state,
+                "identity_summary": profile.identity_summary,
+                "plan": profile.plan,
+                "pending_rename_peers": profile.pending_rename_peers,
+            },
         }),
         LocalDaemonResponse::ProviderAccountProfileRemoved { profile } => serde_json::json!({
             "type": "ProviderAccountProfileRemoved",
