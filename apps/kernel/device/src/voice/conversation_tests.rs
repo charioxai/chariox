@@ -645,8 +645,23 @@ impl StandInRealtime {
                                 } else if kind == "response.create" {
                                     let delta = base64::engine::general_purpose::STANDARD
                                         .encode(vec![0x10u8; 4800]);
+                                    let mut created_resp = serde_json::Map::new();
+                                    if val["response"]["conversation"] == "none" {
+                                        created_resp.insert("conversation".into(), json!("none"));
+                                    } else {
+                                        created_resp
+                                            .insert("conversation_id".into(), json!("conv_standin"));
+                                    }
+                                    if let Some(meta) = val["response"].get("metadata") {
+                                        if !meta.is_null() {
+                                            created_resp.insert("metadata".into(), meta.clone());
+                                        }
+                                    }
                                     for frame in [
-                                        json!({ "type": "response.created" }),
+                                        json!({
+                                            "type": "response.created",
+                                            "response": Value::Object(created_resp),
+                                        }),
                                         json!({ "type": "response.output_audio.delta", "delta": delta }),
                                         json!({ "type": "response.output_audio_transcript.done", "transcript": "Spoken on reconnected session." }),
                                         json!({ "type": "response.done" }),
@@ -1873,7 +1888,7 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
     let mut replies = super::TalkReplies::default();
 
     // 1) Direct response starts; slow agent completes mid-response; direct transcript must still
-    //    mirror, and the subsequent readback response must be suppressed.
+    //    mirror, and the subsequent numbered readback response must be suppressed.
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
     replies.apply(
         &shared,
@@ -1882,6 +1897,7 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
             prompt: "Run audit".to_owned(),
             reply: "Audit passed.".to_owned(),
             stored_in_pane: true,
+            readback_id: Some(1),
         },
     );
     replies.apply(
@@ -1892,7 +1908,10 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
-    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 1 }),
+    );
     replies.apply(
         &shared,
         DuplexAction::Transcript {
@@ -1902,7 +1921,7 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
 
-    // 2) Barge-in after AgentToolCompleted before ResponseStarted must not lose pending readback.
+    // 2) Barge-in after AgentToolCompleted before ReadbackResponseStarted must not lose pending readback.
     replies.apply(
         &shared,
         DuplexAction::AgentToolCompleted {
@@ -1910,11 +1929,15 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
             prompt: "Check stock".to_owned(),
             reply: "In stock.".to_owned(),
             stored_in_pane: true,
+            readback_id: Some(2),
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::CallerSpeechStarted));
     replies.apply(&shared, DuplexAction::StopPlayback);
-    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 2 }),
+    );
     replies.apply(
         &shared,
         DuplexAction::Transcript {
@@ -1932,6 +1955,7 @@ fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_r
             prompt: "Deploy".to_owned(),
             reply: "The agent stopped without an answer.".to_owned(),
             stored_in_pane: false,
+            readback_id: None,
         },
     );
     replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
@@ -2978,4 +3002,229 @@ async fn row2505_talk_out_of_band_streamed_sentences_preserve_pending_user_follo
         .end("owner-1", &view.conversation_id, "done")
         .await
         .unwrap();
+}
+
+#[test]
+fn row_2521_overlapping_stored_agent_readbacks_do_not_mirror_twice() {
+    let shared = Shared::new(
+        "conv-row-2521-readback",
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Home".to_owned(),
+        VoiceConversationEngine::Live {
+            provider_id: "openai".to_owned(),
+            stand_in: true,
+        },
+    );
+    let mut mirror = shared.history_mirror.subscribe();
+    let mut feed = shared.feed.subscribe();
+    let mut replies = super::TalkReplies::default();
+
+    // Two pane-stored agent answers complete before either readback starts, AND an intervening
+    // direct in-band reply arrives before the late readbacks (which also arrive out of order).
+    // Neither readback may mirror into pane history, the intervening direct reply must still
+    // mirror once, and every caption still reaches the live watch feed.
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_1".to_owned(),
+            prompt: "Check the calendar".to_owned(),
+            reply: "Your dentist appointment is at ten.".to_owned(),
+            stored_in_pane: true,
+            readback_id: Some(1),
+        },
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_2".to_owned(),
+            prompt: "Check the train".to_owned(),
+            reply: "The next train leaves at four fifteen.".to_owned(),
+            stored_in_pane: true,
+            readback_id: Some(2),
+        },
+    );
+
+    // Intervening direct in-band reply (no readback_id): must mirror and must NOT steal #1 or #2.
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Noon is twelve.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Late readback 2 arrives first: must be suppressed from pane history.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 2 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "The next train leaves at four fifteen.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Late readback 1 arrives second: must also be suppressed from pane history.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 1 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Your dentist appointment is at ten.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Subsequent direct voice answer still mirrors once.
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseStarted));
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Happy to help.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    let mut mirrored_voice = Vec::new();
+    while let Ok(event) = mirror.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            speaker: VoiceCaptionSpeaker::Voice,
+            text,
+            ..
+        } = event
+        {
+            mirrored_voice.push(text);
+        }
+    }
+    let mut feed_voice = Vec::new();
+    while let Ok(event) = feed.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            speaker: VoiceCaptionSpeaker::Voice,
+            text,
+            ..
+        } = event
+        {
+            feed_voice.push(text);
+        }
+    }
+
+    assert_eq!(
+        feed_voice,
+        vec![
+            "Noon is twelve.".to_owned(),
+            "The next train leaves at four fifteen.".to_owned(),
+            "Your dentist appointment is at ten.".to_owned(),
+            "Happy to help.".to_owned(),
+        ],
+        "live feed must still carry every spoken caption"
+    );
+    assert_eq!(
+        mirrored_voice,
+        vec!["Noon is twelve.".to_owned(), "Happy to help.".to_owned()],
+        "overlapping and late numbered readbacks must stay suppressed while direct replies mirror once"
+    );
+}
+
+#[test]
+fn row_2521_unexpected_or_replayed_readback_id_mirrors_instead_of_suppressing() {
+    let shared = Shared::new(
+        "conv-row-2521-unknown",
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Home".to_owned(),
+        VoiceConversationEngine::Live {
+            provider_id: "openai".to_owned(),
+            stand_in: true,
+        },
+    );
+    let mut mirror = shared.history_mirror.subscribe();
+    let mut replies = super::TalkReplies::default();
+
+    // Only readback #10 is expected.
+    replies.apply(
+        &shared,
+        DuplexAction::AgentToolCompleted {
+            call_id: "call_10".to_owned(),
+            prompt: "Check logs".to_owned(),
+            reply: "No errors in logs.".to_owned(),
+            stored_in_pane: true,
+            readback_id: Some(10),
+        },
+    );
+
+    // An unexpected readback_id (#99) must NOT suppress mirroring.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 99 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Unexpected id still mirrors.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Expected readback #10 suppresses ONCE.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 10 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "No errors in logs.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // Replaying already-consumed #10 must NOT suppress a later reply.
+    replies.apply(
+        &shared,
+        DuplexAction::Mark(DuplexMark::ReadbackResponseStarted { readback_id: 10 }),
+    );
+    replies.apply(
+        &shared,
+        DuplexAction::Transcript {
+            role: "assistant".to_owned(),
+            text: "Replayed id mirrors too.".to_owned(),
+        },
+    );
+    replies.apply(&shared, DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    let mut mirrored_voice = Vec::new();
+    while let Ok(event) = mirror.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            speaker: VoiceCaptionSpeaker::Voice,
+            text,
+            ..
+        } = event
+        {
+            mirrored_voice.push(text);
+        }
+    }
+    assert_eq!(
+        mirrored_voice,
+        vec![
+            "Unexpected id still mirrors.".to_owned(),
+            "Replayed id mirrors too.".to_owned(),
+        ],
+        "AgentReadbackState.pending_readbacks must suppress only expected, unconsumed readback IDs"
+    );
 }
