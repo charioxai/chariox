@@ -961,7 +961,7 @@ export function startRoomSession(deps: {
       if (shown && watching && attachmentId && !what.state && what.history && now() >= nextDiskStateRead
         && state.get().agents.some(agent => {
           const wait = agent.liveness?.waitingOn
-          return wait?.kind === "provider" && wait.resource === "disk" && (!what.agents || what.agents.has(agent.id))
+          return wait?.kind === "provider" && wait.resource === "disk" && what.agents?.has(agent.id)
         })) {
         nextDiskStateRead = now() + finishLatestMessagesMs
         void refreshState()
