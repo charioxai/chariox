@@ -28,6 +28,17 @@ impl DaemonApp {
         Ok(())
     }
 
+    pub fn persist_cloud_event_service(
+        &mut self,
+        expected: &crate::config::PersistedCloudRelayProfile,
+        pair: &crate::config::event_service::CloudEventServicePair,
+    ) -> Result<(), DaemonError> {
+        if self.config.persist_cloud_event_service(expected, pair)? {
+            self.config_projection.update(self.config.clone());
+        }
+        Ok(())
+    }
+
     pub fn mark_cloud_kernel_removal(
         &mut self,
         expected: &crate::config::PersistedCloudRelayProfile,

@@ -122,6 +122,17 @@ impl KernelRuntimeState {
         .await
     }
 
+    pub async fn persist_cloud_event_service(
+        &self,
+        expected: crate::config::PersistedCloudRelayProfile,
+        pair: crate::config::event_service::CloudEventServicePair,
+    ) -> Result<(), DaemonError> {
+        self.with_authorized_app_side_effect(move |app| {
+            app.persist_cloud_event_service(&expected, &pair)
+        })
+        .await
+    }
+
     pub async fn set_user_config_value(
         &self,
         path: String,

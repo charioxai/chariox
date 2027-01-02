@@ -42,8 +42,27 @@ pub async fn post_cloud_json<T>(
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
+    post_cloud_json_with_headers(api_url, path, body, Vec::new()).await
+}
+
+pub async fn post_cloud_json_with_headers<T>(
+    api_url: String,
+    path: &'static str,
+    body: serde_json::Value,
+    headers: Vec<(&'static str, String)>,
+) -> Result<T, DaemonError>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
     tokio::task::spawn_blocking(move || {
-        post_cloud_json_blocking_inner(api_url, path, body, CLOUD_API_REQUEST_TIMEOUT, false)
+        post_cloud_json_blocking_inner(
+            api_url,
+            path,
+            body,
+            &headers,
+            CLOUD_API_REQUEST_TIMEOUT,
+            false,
+        )
     })
     .await
     .map_err(|error| DaemonError::LocalTransport {
@@ -278,6 +297,7 @@ where
         api_url,
         path,
         body,
+        &[],
         timeout,
         timeout >= CLOUD_JSON_RETRY_THRESHOLD,
     )
@@ -287,6 +307,7 @@ fn post_cloud_json_blocking_inner<T>(
     api_url: String,
     path: &str,
     body: serde_json::Value,
+    headers: &[(&str, String)],
     timeout: std::time::Duration,
     retry_allowed: bool,
 ) -> Result<T, DaemonError>
@@ -297,11 +318,14 @@ where
     let serialized = body.to_string();
     let started = std::time::Instant::now();
     let first_timeout = if retry_allowed { timeout / 2 } else { timeout };
-    let first = cloud_json_agent()
+    let mut first_request = cloud_json_agent()
         .post(&url)
         .timeout(first_timeout)
-        .set("content-type", "application/json")
-        .send_string(&serialized);
+        .set("content-type", "application/json");
+    for (name, value) in headers {
+        first_request = first_request.set(name, value);
+    }
+    let first = first_request.send_string(&serialized);
     let response = match first {
         Ok(response) => response,
         Err(error) if retry_allowed && is_retryable_cloud_transport_error(&error) => {
@@ -320,10 +344,14 @@ where
                 .timeout_connect(retry_budget.min(CLOUD_HTTP_CONNECT_TIMEOUT))
                 .redirects(0)
                 .build();
-            fresh_agent
+            let mut retry_request = fresh_agent
                 .post(&url)
                 .timeout(retry_budget)
-                .set("content-type", "application/json")
+                .set("content-type", "application/json");
+            for (name, value) in headers {
+                retry_request = retry_request.set(name, value);
+            }
+            retry_request
                 .send_string(&serialized)
                 .map_err(cloud_transport_error)?
         }

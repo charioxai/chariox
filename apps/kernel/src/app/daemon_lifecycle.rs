@@ -198,7 +198,7 @@ async fn run_inner(
         let app = app.lock().await;
         let config_projection = app.config_projection_store();
         crate::transport::event_delivery_client::EventDeliveryClientConfig {
-            url: app.config().event_delivery_url.clone(),
+            url: None,
             identity: crate::transport::gateway_identity::GatewayIdentity::from_config(
                 app.config(),
             ),

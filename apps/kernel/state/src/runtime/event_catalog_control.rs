@@ -27,6 +27,15 @@ const CATALOG_RESPONSE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub const BUILTIN_DUMMY_MANIFEST_DIGEST: &str =
     "sha256:f40b9a94c3319565975f9d23c65a1796869b7083cdfa9f7d8d2d86ed590a15f5";
 
+/// Plain-language error when this computer has no event service configured.
+pub const EVENT_SERVICE_NOT_CONFIGURED_MESSAGE: &str = "This computer has no event service configured. Link this computer to a Chariox account or set the event service addresses in its startup configuration, then try again.";
+
+/// Plain-language error when the configured event service cannot be reached right now.
+pub const EVENT_SERVICE_UNREACHABLE_MESSAGE: &str = "The event service could not be reached right now. Check your network connection and try again.";
+
+/// Plain-language error when the event service refuses this computer because it is not admitted.
+pub const EVENT_SERVICE_NOT_ADMITTED_MESSAGE: &str = "This computer is not admitted to the event service yet. Check your account or ask the service operator to admit this computer, then try again.";
+
 #[derive(Clone)]
 struct CatalogCacheEntry {
     response: LocalDaemonResponse,
@@ -250,6 +259,14 @@ pub async fn resolve_event_generator_management_targets(
     // A generator without a configured target is looked up in the registry, which only lists
     // where its AEGS answers; the kernel then authenticates to that AEGS with its own key.
     let Some(registry_url) = config.event_registry_url.clone() else {
+        if generator_ids
+            .iter()
+            .any(|generator_id| !targets.contains_key(generator_id))
+        {
+            return Err(catalog_error(
+                EVENT_SERVICE_NOT_CONFIGURED_MESSAGE.to_string(),
+            ));
+        }
         return Ok(targets);
     };
     for generator_id in generator_ids {
@@ -1785,21 +1802,13 @@ fn builtin_catalog_request(
             })
         }
         LocalDaemonRequest::GetEventGeneratorDetail(request) => {
-            let detail = builtin_detail(&request.generator_id).ok_or_else(|| {
-                catalog_error(format!(
-                    "event generator `{}` was not found",
-                    request.generator_id
-                ))
-            })?;
+            let detail = builtin_detail(&request.generator_id)
+                .ok_or_else(|| catalog_error(EVENT_SERVICE_NOT_CONFIGURED_MESSAGE.to_string()))?;
             Ok(LocalDaemonResponse::EventGeneratorDetail { detail })
         }
         LocalDaemonRequest::BrowseEventGeneratorEvents(request) => {
-            let detail = builtin_detail(&request.generator_id).ok_or_else(|| {
-                catalog_error(format!(
-                    "event generator `{}` was not found",
-                    request.generator_id
-                ))
-            })?;
+            let detail = builtin_detail(&request.generator_id)
+                .ok_or_else(|| catalog_error(EVENT_SERVICE_NOT_CONFIGURED_MESSAGE.to_string()))?;
             let search = request
                 .query
                 .as_deref()
@@ -1990,7 +1999,17 @@ fn fetch_json<T: serde::de::DeserializeOwned>(url: url::Url) -> Result<T, Daemon
             &chariox_event_protocol::EVENT_DELIVERY_PROTOCOL_VERSION.to_string(),
         )
         .call()
-        .map_err(|error| catalog_error(format!("registry request failed: {error}")))?;
+        .map_err(|error| match error {
+            ureq::Error::Transport(_) => {
+                catalog_error(EVENT_SERVICE_UNREACHABLE_MESSAGE.to_string())
+            }
+            ureq::Error::Status(status, _) if status >= 500 => {
+                catalog_error(EVENT_SERVICE_UNREACHABLE_MESSAGE.to_string())
+            }
+            ureq::Error::Status(status, _) => catalog_error(format!(
+                "The event service returned status {status}. Check the event generator and try again."
+            )),
+        })?;
     let mut body = String::new();
     response
         .into_reader()
