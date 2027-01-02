@@ -87,7 +87,7 @@ export const PaneMinimap = memo(function PaneMinimap({ strip, platform }: { read
           {column.panes.map(pane => <div key={pane} className={`mm-pane${pane === selected ? " focus" : ""}`} data-agent={pane} />)}
         </div>
       ))}
-      {overview ? null : <div className="mm-view" style={{ left: 2 + inView.first * (cell + minimapGap) - 2.5, width: inView.count * (cell + minimapGap) - minimapGap + 5 }}>
+      {overview || size.width <= 0 ? null : <div className="mm-view" style={{ left: 2 + inView.first * (cell + minimapGap) - 2.5, width: inView.count * (cell + minimapGap) - minimapGap + 5 }}>
         <div {...edgeProps("left")} />
         <div {...edgeProps("right")} />
       </div>}
