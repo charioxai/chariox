@@ -333,6 +333,13 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     }
                 }
             }
+            if run.is_some() {
+                tx.execute(
+                    "DELETE FROM agent_unsent_prompts WHERE task_id=?1",
+                    params![task.task_id],
+                )
+                .map_err(sql)?;
+            }
             if task.owner_user_id.is_empty() {
                 task.owner_user_id = owner;
             }

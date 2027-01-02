@@ -747,9 +747,14 @@ impl KernelRuntimeState {
                                     text: prompt.prompt().to_string(),
                                     attachments: prompt.attachments().to_vec(),
                                 })
-                            } else if prev_blocked_revision > 0 {
+                            } else if prev_blocked_revision > 0
+                                && crate::durable_state::agent_lifecycle::goals::is_owner_resume_prompt_id(
+                                    prompt.id(),
+                                )
+                            {
                                 // Carry forward the original unsent user prompt cleanly across repeat
-                                // pre-start timeouts without saving appended continuation context back.
+                                // pre-start timeouts on an owner-resume retry without saving appended
+                                // continuation context back or replaying an already-delivered prompt.
                                 self.owned
                                     .durable_state_store
                                     .unsent_task_prompt(&blocked.task_id, prev_blocked_revision)?

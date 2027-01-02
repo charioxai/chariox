@@ -3259,3 +3259,341 @@ async fn row2784_goal_continuation_turn_with_zero_blocked_revision_does_not_save
         delivered.prompt()
     );
 }
+
+/// Row 2784 regression: after an initial pre-start timeout is successfully Resumed on a live
+/// provider run, a later continuation turn (e.g. `task-catalog:...`) that hits a pre-start
+/// timeout while `blocked_revision` is still `R1 > 0` must NOT carry forward the already-delivered
+/// `agent_unsent_prompts` row onto the new `blocked_revision` or replay the original prompt and
+/// attachments on the next Resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_later_continuation_pre_start_timeout_after_successful_resume_does_not_replay_original_prompt(
+) {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, UnsentTaskPrompt};
+
+    let workspace = crate::test_support::TestWorktree::new("row2784-after-resume-cont");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "dev-stub".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment_rec = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2784-after-resume-cont",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment_rec.id().to_string();
+
+    let attachment = crate::session::PromptAttachment::new(
+        "file:///tmp/r2784-delivered-once.txt",
+        "text/plain",
+        Some("r2784-delivered-once.txt".to_string()),
+    )
+    .with_contents_base64("UjI3ODRfREVMSVZFUkVEX09OQ0UK");
+    let original_text = "R2784_DELIVERED_ONCE_WORDS";
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: session_id.clone(),
+        prompt: crate::session::PromptQueueItem::new(
+            "row2784-after-resume-cont-prompt",
+            &attachment_id,
+            &agent_id,
+            format!("/goal {original_text}"),
+            crate::session::PromptStatus::Queued,
+        )
+        .with_attachments(vec![attachment.clone()]),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let submitted = runtime
+        .submit_prepared_prompt(prepared)
+        .await
+        .expect("initial goal prompt starts");
+    let PromptSubmissionOutcome::Started { prompt } = &submitted.outcome else {
+        panic!("expected started outcome, got {:?}", submitted.outcome);
+    };
+    let old_run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&session_id, &agent_id)
+        .expect("initial run exists");
+
+    // Simulate initial pre-start timeout: task is Blocked at R1 > 0 with saved unsent prompt.
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Block {
+            task: prompt.id().to_string(),
+            prompt: prompt.id().to_string(),
+            reason: "pre-start timeout".into(),
+        })
+        .unwrap();
+    runtime
+        .settle_owned_provider_prompt(&session_id, old_run.id(), false, false, true)
+        .await
+        .unwrap();
+    let first_blocked = runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("first blocked task exists");
+    assert_eq!(first_blocked.state, ExecutionState::Blocked);
+    assert!(first_blocked.blocked_revision > 0);
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::RecordUnsentTaskPrompt {
+            task: first_blocked.task_id.clone(),
+            blocked_revision: first_blocked.blocked_revision,
+            prompt: UnsentTaskPrompt {
+                text: original_text.to_string(),
+                attachments: vec![attachment.clone()],
+            },
+        })
+        .unwrap();
+
+    // First Resume succeeds and delivers the original prompt + attachment to a live provider run.
+    let agent_instance = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("first resumed prompt becomes active on provider", || {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        let active = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id);
+        let task = runtime
+            .owned
+            .durable_state_store
+            .agent_task(&first_blocked.task_id)
+            .unwrap();
+        active.is_some()
+            && task
+                .as_ref()
+                .is_some_and(|t| t.state == ExecutionState::Working && t.provider_run_id.is_some())
+    })
+    .await;
+    let first_resumed = {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .expect("first resumed prompt active")
+    };
+    assert!(first_resumed.prompt().contains(original_text));
+    assert_eq!(
+        first_resumed.attachments(),
+        std::slice::from_ref(&attachment)
+    );
+
+    // Clear the active prompt while the /goal task stays Working (blocked_revision is still R1 > 0),
+    // then prepare a later continuation (`task-catalog:...`) that hits a pre-start timeout.
+    let resumed_run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&session_id, &agent_id)
+        .expect("resumed run exists");
+    {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &agent_id);
+    }
+    let working_task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&first_blocked.task_id)
+        .unwrap()
+        .expect("working task exists after resume");
+    assert_eq!(working_task.state, ExecutionState::Working);
+    assert_eq!(
+        working_task.blocked_revision,
+        first_blocked.blocked_revision
+    );
+    let crate::durable_state::agent_lifecycle::Outcome::Task(cont_task) = runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::PrepareCatalogContinuation {
+            room: session_id.clone(),
+            agent: agent_id.clone(),
+            prompt: working_task.prompt_id.clone(),
+            run: resumed_run.id().to_string(),
+            next_prompt: format!("task-catalog:{}", working_task.prompt_id),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap()
+    else {
+        unreachable!()
+    };
+
+    {
+        let mut agents = runtime.owned.agent_store.write();
+        let mut updated = agents.get_agent(&agent_id).unwrap();
+        updated.set_model(Some("row2784-after-resume-cont-model".into()));
+        agents.restore_agent(updated);
+    }
+    runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(resumed_run.id())
+        .unwrap();
+
+    let probe = runtime.observe_provider_history_write_for_test(resumed_run.id());
+    struct ReleaseWrite(Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release_probe = ReleaseWrite(Arc::clone(&probe.resume));
+    runtime
+        .apply_owned_structured_output_batch(
+            &session_id,
+            resumed_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("row2784-after-resume-cont-hold".into()),
+                    bytes: b"still saving".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(PROMPT_ANSWER, probe.reached.notified())
+        .await
+        .expect("resumed run history write must reach hold probe");
+
+    let mut cont_text = runtime.owned.task_correction_text(&cont_task).unwrap();
+    if let Some(goal) = runtime.owned.goal_continuation_context(&cont_task).unwrap() {
+        cont_text.push('\n');
+        cont_text.push_str(&goal);
+    }
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_history_flush_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    tokio::time::timeout(
+        PROMPT_ANSWER,
+        runtime.dispatch_task_continuation(&cont_task, &attachment_id, cont_text),
+    )
+    .await
+    .expect("later continuation pre-start timeout must return promptly")
+    .unwrap();
+    drop(timeout_guard);
+
+    let second_blocked = runtime
+        .owned
+        .durable_state_store
+        .agent_task(&first_blocked.task_id)
+        .unwrap()
+        .expect("second blocked task exists");
+    assert_eq!(second_blocked.state, ExecutionState::Blocked);
+    assert!(second_blocked.blocked_revision > first_blocked.blocked_revision);
+    assert!(
+        runtime
+            .owned
+            .durable_state_store
+            .unsent_task_prompt(&second_blocked.task_id, second_blocked.blocked_revision)
+            .unwrap()
+            .is_none(),
+        "later continuation pre-start timeout after successful Resume must not carry forward the already-delivered unsent prompt"
+    );
+
+    // Clear the history hold and Resume: must send task_resume_text, NOT the already-delivered original prompt/attachment.
+    probe.resume.notify_one();
+    runtime
+        .flush_provider_history(resumed_run.id())
+        .await
+        .unwrap();
+    runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("second resumed prompt becomes active", || {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .is_some()
+    })
+    .await;
+    let second_resumed = {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .expect("second resumed prompt active")
+    };
+    assert!(
+        second_resumed.prompt().starts_with("Your work was blocked")
+            && !second_resumed.prompt().starts_with(original_text),
+        "Resume after later continuation timeout must send task_resume_text, not replay already-delivered original prompt: {:?}",
+        second_resumed.prompt()
+    );
+    assert!(
+        second_resumed.attachments().is_empty(),
+        "Resume after later continuation timeout must not replay already-delivered attachments: {:?}",
+        second_resumed.attachments()
+    );
+    assert_eq!(
+        second_resumed
+            .prompt()
+            .matches("Continue the owner's original goal")
+            .count(),
+        1,
+        "goal continuation context must appear once: {:?}",
+        second_resumed.prompt()
+    );
+}
