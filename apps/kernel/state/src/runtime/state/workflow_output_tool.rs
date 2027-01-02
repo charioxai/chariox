@@ -124,16 +124,7 @@ impl KernelRuntimeOwnedState {
             Vec::<crate::session::WorkflowArtifactRef>::new(),
         );
         let workflow_run = if is_final {
-            self.session_store
-                .write()
-                .submit_workflow_run_final_output(
-                    &context.session_id,
-                    &workflow_run_id,
-                    &context.workflow_node_run_id,
-                    output,
-                    warning.is_none(),
-                    warning.clone(),
-                )?
+            self.workflow_accept_final_output(context, &workflow_run_id, output, warning.clone())?
         } else {
             self.session_store
                 .write()
@@ -193,17 +184,9 @@ impl KernelRuntimeOwnedState {
             && !defer_prompt_settlement
         {
             let max_turns = self.workflow_max_turns(&context.session_id);
-            // The provider run executing this node's turn is the one calling the output tool:
-            // the node run names it in the same write that completes it, whether or not the
-            // provider turn's own settlement follows.
-            let ran_on = source_agent_id
-                .as_deref()
-                .and_then(|agent_id| {
-                    self.provider_store
-                        .get_run_for_agent(&context.session_id, agent_id)
-                })
-                .map(|run| crate::session::WorkflowNodeRunProvider::from(&run));
             let activity_mutation = self.begin_managed_activity_mutation();
+            let accepted =
+                self.workflow_run_before_prompt_failure(&context.session_id, &workflow_run_id)?;
             let update = self
                 .session_store
                 .write()
@@ -212,12 +195,13 @@ impl KernelRuntimeOwnedState {
                     &workflow_run_id,
                     &context.workflow_node_run_id,
                     max_turns,
-                    ran_on,
+                    None,
                 )?;
-            self.persist_workflow_runtime_session_with_activity_mutation(
+            self.persist_workflow_runtime_session_with_activity_mutation_and_rollback(
                 &context.session_id,
                 "workflow_runtime_output_completed",
                 activity_mutation,
+                || self.restore_workflow_run_after_prompt_failure(&context.session_id, accepted),
             )?;
             dispatches.extend(self.workflow_prepare_dispatches(
                 &context.session_id,
@@ -263,6 +247,61 @@ impl KernelRuntimeOwnedState {
             },
             dispatches,
         ))
+    }
+
+    /// Takes the step's final answer. A valid one is stored before anything else happens, so from
+    /// the moment the agent hears that it was accepted no failure or restart does the step again.
+    fn workflow_accept_final_output(
+        &self,
+        context: &crate::transport::runtime_tools::WorkflowRuntimeToolContext,
+        workflow_run_id: &str,
+        output: crate::session::WorkflowOutputPayload,
+        warning: Option<String>,
+    ) -> Result<crate::session::WorkflowRun, DaemonError> {
+        let valid = warning.is_none();
+        let activity_mutation = self.begin_managed_activity_mutation();
+        let before =
+            self.workflow_run_before_prompt_failure(&context.session_id, workflow_run_id)?;
+        let workflow_run = self
+            .session_store
+            .write()
+            .submit_workflow_run_final_output(
+                &context.session_id,
+                workflow_run_id,
+                &context.workflow_node_run_id,
+                output,
+                valid,
+                warning,
+            )?;
+        if !valid {
+            return Ok(workflow_run);
+        }
+        // The provider run executing this step's turn is the one calling the output tool: the
+        // step names it in the same write, whether or not the turn's own settlement follows.
+        let ran_on = workflow_run
+            .node_runs()
+            .iter()
+            .find(|node_run| node_run.id() == context.workflow_node_run_id)
+            .and_then(|node_run| {
+                self.provider_store
+                    .get_run_for_agent(&context.session_id, node_run.agent_id())
+            })
+            .map(|run| crate::session::WorkflowNodeRunProvider::from(&run));
+        if let Some(ran_on) = ran_on {
+            self.session_store.write().record_workflow_node_ran_on(
+                &context.session_id,
+                workflow_run_id,
+                &context.workflow_node_run_id,
+                ran_on,
+            )?;
+        }
+        self.persist_workflow_runtime_session_with_activity_mutation_and_rollback(
+            &context.session_id,
+            "workflow_output_accepted",
+            activity_mutation,
+            || self.restore_workflow_run_after_prompt_failure(&context.session_id, before),
+        )?;
+        Ok(workflow_run)
     }
 
     fn validate_workflow_runtime_schema_ref(

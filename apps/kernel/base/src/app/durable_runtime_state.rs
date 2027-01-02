@@ -818,6 +818,7 @@ impl DaemonApp {
             })
             .collect::<BTreeSet<_>>();
         for mut session in sessions {
+            let completed_answered_run = self.complete_answered_workflow_runs(&mut session)?;
             // Queue admission persists a run and its entry intent before provider
             // preparation can persist the first prompt. The ordinary queue pump
             // owns these entries after startup; they are not lost provider turns.
@@ -847,7 +848,7 @@ impl DaemonApp {
             }
             let reconciliation = session
                 .reconcile_after_kernel_restart_with_admitted_entries(&admitted_entry_run_ids);
-            if !reconciliation.changed() {
+            if !reconciliation.changed() && !completed_answered_run {
                 continue;
             }
             // Normalized runs override the full snapshot at the next startup
@@ -884,6 +885,30 @@ impl DaemonApp {
         }
         self.restore_workflow_workspace_claims_after_restart();
         self.reconcile_restored_slices_after_restart()
+    }
+
+    /// Completes the runs whose final answer was accepted before the stop, so their steps are not
+    /// started again.
+    fn complete_answered_workflow_runs(
+        &self,
+        session: &mut RuntimeSession,
+    ) -> Result<bool, DaemonError> {
+        let answered_run_ids = session
+            .workflow_runs()
+            .iter()
+            .filter(|run| !run.status().is_terminal() && run.answered_node_run_id().is_some())
+            .map(|run| run.id().to_string())
+            .collect::<Vec<_>>();
+        for workflow_run_id in &answered_run_ids {
+            self.sessions
+                .write()
+                .complete_workflow_run_from_accepted_answer(session.id(), workflow_run_id)?;
+        }
+        if answered_run_ids.is_empty() {
+            return Ok(false);
+        }
+        *session = self.sessions.get_session(session.id())?;
+        Ok(true)
     }
 
     fn reconcile_restored_slices_after_restart(&self) -> Result<(), DaemonError> {
@@ -991,6 +1016,8 @@ mod tests {
     use crate::durable_prompt_state::{
         DurablePromptStateEventPayload, DURABLE_PROMPT_STATE_EVENT_KIND,
     };
+
+    mod workflow_things_stay_gone;
 
     #[test]
     fn semantic_session_activity_replays_across_restart_and_stale_metadata() {

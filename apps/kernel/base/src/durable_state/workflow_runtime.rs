@@ -203,14 +203,22 @@ impl DurableKernelStateStore {
         Ok(sequence)
     }
 
+    /// Moves the workflow state of Rooms that have none here yet out of the last snapshot, once
+    /// per Room. A Room that has its `state_marker` here is never converted again: the snapshot
+    /// stays behind, so it would bring back what was finished or deleted since.
     pub fn migrate_legacy_workflow_runtime(
         &self,
         owner_id: &str,
         sessions: &[RuntimeSession],
     ) -> Result<(), DaemonError> {
+        let converted = self.converted_workflow_session_ids(owner_id)?;
+        let sessions = sessions
+            .iter()
+            .filter(|session| !converted.contains(session.id()))
+            .collect::<Vec<_>>();
         let hot_entities = sessions
             .iter()
-            .map(encode_workflow_hot_entities)
+            .map(|session| encode_workflow_hot_entities(session))
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .flatten()
@@ -242,6 +250,24 @@ impl DurableKernelStateStore {
                 delivery_receipts,
             })?;
         Ok(())
+    }
+
+    fn converted_workflow_session_ids(
+        &self,
+        owner_id: &str,
+    ) -> Result<std::collections::BTreeSet<String>, DaemonError> {
+        let connection = self.lock_connection("durable_state.converted_workflow_session_ids")?;
+        let mut statement = connection
+            .prepare(
+                "SELECT session_id FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND entity_kind = 'state_marker'",
+            )
+            .map_err(|error| storage_error("prepare converted workflow sessions", error))?;
+        let rows = statement
+            .query_map(params![owner_id], |row| row.get::<_, String>(0))
+            .map_err(|error| storage_error("query converted workflow sessions", error))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|error| storage_error("read converted workflow sessions", error))
     }
 
     pub fn migrate_legacy_workflow_history_chunk(
@@ -500,6 +526,26 @@ impl DurableKernelStateStore {
             .transpose()
     }
 
+    /// The workflow step a prompt runs is done (`WorkflowRun::step_is_done`), also when its run
+    /// already left the Room for the history.
+    pub fn workflow_step_is_done(
+        &self,
+        session: &RuntimeSession,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<bool, DaemonError> {
+        let (Some(workflow_run_id), Some(workflow_node_run_id)) =
+            (prompt.workflow_run_id(), prompt.workflow_node_run_id())
+        else {
+            return Ok(false);
+        };
+        if let Some(workflow_run) = session.workflow_run(workflow_run_id) {
+            return Ok(workflow_run.step_is_done(workflow_node_run_id));
+        }
+        Ok(self
+            .resolve_workflow_run(session.host_daemon_id(), session.id(), workflow_run_id)?
+            .is_some_and(|workflow_run| workflow_run.step_is_done(workflow_node_run_id)))
+    }
+
     pub fn resolve_workflow_run(
         &self,
         owner_id: &str,
@@ -749,6 +795,7 @@ pub fn write_workflow_runtime_migration(
         delivery_receipts,
         false,
     )?;
+    delete_answered_queue_items(transaction, owner_id)?;
     transaction.execute(
         "INSERT INTO durable_state_metadata (
             owner_id, metadata_key, metadata_value, updated_at_ms
@@ -764,6 +811,28 @@ pub fn write_workflow_runtime_migration(
         ],
     )?;
     Ok(0)
+}
+
+/// Removes the queued questions whose run has ended. Earlier versions brought them back from the
+/// snapshot at a restart; the ended run is the proof that they were answered.
+fn delete_answered_queue_items(
+    transaction: &Transaction<'_>,
+    owner_id: &str,
+) -> Result<(), rusqlite::Error> {
+    transaction.execute(
+        "DELETE FROM durable_workflow_hot_entities
+         WHERE owner_id = ?1 AND entity_kind = 'queued_prompt'
+           AND EXISTS (
+               SELECT 1 FROM durable_workflow_runs run
+               WHERE run.owner_id = ?1
+                 AND run.session_id = durable_workflow_hot_entities.session_id
+                 AND json_extract(run.payload_json, '$.queue_item_id')
+                     = durable_workflow_hot_entities.entity_id
+                 AND run.status IN ('Completed', 'Failed', 'Stopped')
+           )",
+        params![owner_id],
+    )?;
+    Ok(())
 }
 
 pub fn write_workflow_history_migration_chunk(
@@ -1644,6 +1713,24 @@ mod tests {
             WorkflowRunStatus::Running,
             "legacy migration must not overwrite normalized runtime state",
         );
+
+        // What left the Room since the conversion is not converted again.
+        let mut emptied = newer.clone();
+        emptied
+            .remove_workflow_runtime_instance("instance-1")
+            .expect("runtime instance should exist");
+        store
+            .persist_workflow_runtime_transition(&emptied, "instance_removed")
+            .expect("the removal should persist");
+        store
+            .migrate_legacy_workflow_runtime("kernel-1", std::slice::from_ref(&session))
+            .expect("third migration should succeed");
+        assert!(store
+            .load_workflow_hot_states("kernel-1")
+            .expect("workflow hot state should load")[0]
+            .1
+            .workflow_runtime_instances
+            .is_empty());
 
         let first = store
             .list_workflow_runs_page("kernel-1", "session-1", None, None, 1)
