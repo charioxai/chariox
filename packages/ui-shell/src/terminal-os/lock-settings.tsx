@@ -15,7 +15,7 @@ import { Overlay } from "./overlay.js"
 import { useDelayedReveal } from "./programs/files/delayed-loading-mark.js"
 import { useDeviceLock, useDeviceLockHost, useOwnerVoiceRecorded } from "./data/use-device-lock.js"
 
-const lockSettingsStyles = `
+export const lockSettingsStyles = `
 .terminal-os .device-lock-settings-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-gap) 0; border-bottom: var(--rule); }
 .terminal-os .device-lock-settings-copy { display: grid; gap: calc(var(--px) * 2); min-width: 0; flex: 1; }
 .terminal-os .device-lock-settings-meta { color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
@@ -23,6 +23,7 @@ const lockSettingsStyles = `
 .terminal-os .device-lock-settings-meta.device-lock-settings-status[data-error="true"] { color: var(--danger); }
 .terminal-os .device-lock-settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); }
 .terminal-os .vault-unlock-form > .device-lock-sheet-notice { min-height: calc(var(--ui-text) * 3); margin: 0; color: var(--danger); }
+.terminal-os [data-action="lock-pin-submit"] { min-width: 13ch; justify-content: center; }
 .terminal-os[data-look] .shell .settings-shell [data-lock-settings] button[data-value="__loading__"]:disabled,
 .terminal-os .settings-shell [data-lock-settings] button[data-value="__loading__"]:disabled { opacity: 1; background: transparent; color: var(--ink); border-color: transparent; cursor: var(--cursor-default); }
 `
