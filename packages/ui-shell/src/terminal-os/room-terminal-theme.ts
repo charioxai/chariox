@@ -73,3 +73,44 @@ export function terminalFontSize(style: CSSStyleDeclaration): number {
   const size = Number.parseFloat(style.fontSize)
   return Number.isFinite(size) && size > 0 ? size : 14
 }
+
+export type UnderscoreLineMetrics = {
+  readonly fontBoundingBoxAscent: number
+  readonly fontBoundingBoxDescent: number
+  readonly actualBoundingBoxDescent: number
+}
+
+/**
+ * Returns the xterm.js `lineHeight` multiplier needed when the active monospace font's underscore glyph
+ * extends past xterm.js's `overflow: hidden` row box (for example Linux DejaVu / Bitstream Vera Sans Mono
+ * at 14px @ 1x, where `actualBoundingBoxDescent` is 4px vs `fontBoundingBoxDescent` 3px). Growing the
+ * cell height by the exact physical-pixel overshoot keeps underscores visible on normal, reversed, and
+ * last rows without shifting accented capitals (`Á É Í Ó Ú Ñ Ü Å`) up into the top clip edge. Returns `1`
+ * whenever the underscore already fits cleanly so unaffected fonts, sizes, and zooms stay untouched.
+ */
+export function terminalLineHeight(
+  baseCellHeight: number,
+  scale: number,
+  metricsAtPhysicalSize: UnderscoreLineMetrics,
+): number {
+  if (!(baseCellHeight > 0) || !(scale > 0)) return 1
+  const { fontBoundingBoxAscent, fontBoundingBoxDescent, actualBoundingBoxDescent } = metricsAtPhysicalSize
+  if (
+    !Number.isFinite(fontBoundingBoxAscent) ||
+    !Number.isFinite(fontBoundingBoxDescent) ||
+    !Number.isFinite(actualBoundingBoxDescent)
+  ) return 1
+  const fAsc = fontBoundingBoxAscent / scale
+  const fDesc = fontBoundingBoxDescent / scale
+  const uDesc = actualBoundingBoxDescent / scale
+  // CSS inline layout centers the font box (fAsc + fDesc) inside line-height === baseCellHeight.
+  const underscoreBottom = (baseCellHeight + fAsc - fDesc) / 2 + uDesc
+  const overshootDev = (underscoreBottom - baseCellHeight) * scale
+  if (overshootDev < 0.25) return 1
+  const deviceCharHeight = Math.round(baseCellHeight * scale)
+  if (!(deviceCharHeight > 0)) return 1
+  // xterm's DomRenderer computes device.cell.height = Math.floor(device.char.height * lineHeight).
+  // Adding ceil(overshootDev) device pixels (+ 0.01 floor guard) fits the underscore cleanly.
+  const extraDev = Math.min(Math.ceil(overshootDev), 4)
+  return (deviceCharHeight + extraDev + 0.01) / deviceCharHeight
+}
