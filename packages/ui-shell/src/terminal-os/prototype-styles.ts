@@ -134,8 +134,6 @@ export const prototypeStyles = `
 .terminal-os [data-settings-installed-app] { flex-wrap: wrap; }
 .terminal-os [data-settings-installed-app] > .settings-app-identity { flex-basis: calc(var(--px) * 120); }
 .terminal-os .settings-app-meta { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os [data-settings-app="browser"] [data-settings-app-state] { min-width: 11ch; min-height: 1em; text-align: right; }
-.terminal-os [data-settings-app="browser"] [data-action="restart-browser"] { min-width: 9ch; justify-content: center; }
 .terminal-os .desktop-add-icon { border-style: dashed; background: color-mix(in srgb, var(--panel) 88%, var(--accent-soft)); }
 .terminal-os .desktop-add-icon > .icon { width: calc(var(--px) * 35); height: calc(var(--px) * 35); }
 .terminal-os .desktop-tile-caption { position: relative; display: flex; width: 100%; min-width: 0; align-items: center; justify-content: center; gap: var(--size-4); padding: var(--size-1) var(--size-2) 0; }
