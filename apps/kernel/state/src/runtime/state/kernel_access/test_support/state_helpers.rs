@@ -20,12 +20,22 @@ impl KernelRuntimeState {
         owner: &str,
     ) -> String {
         let id = format!("held-access-{:016x}", rand::random::<u64>());
+        self.insert_access_grant_with_id_held_by_for_test(&id, holder, owner);
+        id
+    }
+
+    pub fn insert_access_grant_with_id_held_by_for_test(
+        &self,
+        id: &str,
+        holder: ProcessIdentity,
+        owner: &str,
+    ) {
         let grant = Grant {
             covered: Vec::new(),
             summary: KernelAccessGrant {
                 covered: Vec::new(),
                 covered_jobs: Vec::new(),
-                grant_id: id.clone(),
+                grant_id: id.to_owned(),
                 owner_user_id: owner.into(),
                 holder_pid: holder.pid,
                 holder_executable: holder.executable.clone(),
@@ -45,8 +55,18 @@ impl KernelRuntimeState {
             .lock()
             .unwrap()
             .grants
-            .insert(id.clone(), grant);
-        id
+            .insert(id.to_owned(), grant);
+    }
+
+    pub fn get_session_for_test(&self, session_id: &str) -> Option<crate::session::RuntimeSession> {
+        self.owned.session_store.get_session(session_id).ok()
+    }
+
+    pub fn restore_session_for_test(
+        &self,
+        session: crate::session::RuntimeSession,
+    ) -> crate::session::RuntimeSession {
+        self.owned.session_store.restore_session(session)
     }
 
     /// Makes the next revocation of grant `id` wait after it took the grant away and before it

@@ -152,7 +152,6 @@ impl Target {
             .with_connection_class(crate::local::KernelConnectionClass::Terminal),
             serde_json::from_value(request.clone()).unwrap(),
             Some(format!("older-{:016x}", rand::random::<u64>())),
-            &CommandResultCache::default(),
             &crate::local::OnBehalfOf {
                 origin_kernel: origin_kernel.into(),
                 origin_name: None,

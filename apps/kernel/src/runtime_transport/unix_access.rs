@@ -911,8 +911,7 @@ pub(super) fn delivery_live(
 const SEPARATE_PID_NAMESPACE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const SEPARATE_PID_NAMESPACE_MAX_LIFETIME: Duration = Duration::from_secs(30);
 const SEPARATE_PID_NAMESPACE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const SEPARATE_PID_NAMESPACE_MESSAGE: &str =
-    "Local kernel access cannot verify a client running in a separate Linux PID namespace \
+const SEPARATE_PID_NAMESPACE_MESSAGE: &str = "Local kernel access cannot verify a client running in a separate Linux PID namespace \
      (SO_PEERCRED returned pid 0). Run the kernel and client in the same PID namespace \
      (for example as a host service or systemd unit), or connect via the authenticated kernel endpoint.";
 
@@ -1111,17 +1110,13 @@ async fn serve_connection_with_peer(
     }
 }
 
-/// Stable across reconnects, and separate for each OS peer and admitted grant.
+/// Stable across reconnects, separate CLI subprocesses under the same grant, and
+/// kernel restarts (when the grant survives restart), while separate for each OS
+/// user and each admitted grant/authority.
 pub(super) fn command_cache_id(peer: &ProcessIdentity, command: &KernelCommand) -> String {
     serde_json::json!([
-        "unix-peer-command",
-        [
-            peer.pid,
-            peer.uid,
-            peer.start,
-            peer.version,
-            peer.executable
-        ],
+        "unix-grant-command",
+        peer.uid,
         command.caller.caller_id,
         command.command_id,
     ])
@@ -3183,5 +3178,1441 @@ mod no_wait_tests {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    #[test]
+    fn row3296_separate_cli_subprocesses_under_same_external_grant_share_command_cache_id() {
+        let request = crate::local::LocalDaemonRequest::CreateSession(
+            crate::session::CreateSessionRequest::new("ws", "wt"),
+        );
+        let caller_a = crate::runtime::command::KernelCaller {
+            caller_id: "grant-alpha".into(),
+            caller_kind: crate::runtime::command::KernelCallerKind::LocalClient,
+            user_id: Some("local".into()),
+            connection_class: Some(KernelConnectionClass::ExternalAgent),
+            ..crate::runtime::command::KernelCaller::default()
+        };
+        let caller_b = crate::runtime::command::KernelCaller {
+            caller_id: "grant-beta".into(),
+            ..caller_a.clone()
+        };
+        let cmd_a = KernelCommand::from_local_request_with_caller(
+            "ext-agent-note-1",
+            KernelCommandSource::LocalIpc,
+            caller_a,
+            None,
+            None,
+            &request,
+        );
+        let cmd_b = KernelCommand::from_local_request_with_caller(
+            "ext-agent-note-1",
+            KernelCommandSource::LocalIpc,
+            caller_b,
+            None,
+            None,
+            &request,
+        );
+        let cli_child_1 = ProcessIdentity {
+            pid: 41_001,
+            uid: 1000,
+            start: 99_001,
+            version: 0,
+            executable: "/usr/bin/node".into(),
+        };
+        let cli_child_2 = ProcessIdentity {
+            pid: 41_088,
+            uid: 1000,
+            start: 99_055,
+            version: 0,
+            executable: "/usr/bin/node".into(),
+        };
+        let other_uid = ProcessIdentity {
+            uid: 1001,
+            ..cli_child_1.clone()
+        };
+        assert_eq!(
+            command_cache_id(&cli_child_1, &cmd_a),
+            command_cache_id(&cli_child_2, &cmd_a),
+            "two CLI subprocesses under the same external grant must share one command cache key"
+        );
+        assert_ne!(
+            command_cache_id(&cli_child_1, &cmd_a),
+            command_cache_id(&cli_child_1, &cmd_b),
+            "different external grants must never share a command cache key"
+        );
+        assert_ne!(
+            command_cache_id(&cli_child_1, &cmd_a),
+            command_cache_id(&other_uid, &cmd_a),
+            "different OS UIDs must never share a command cache key"
+        );
+    }
+
+    async fn read_json_response_or_close(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>,
+    ) -> Option<Value> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        break Some(serde_json::from_str(&text).expect("valid JSON frame"));
+                    }
+                    Some(Ok(Message::Ping(_)) | Ok(Message::Pong(_))) => continue,
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break None,
+                    other => panic!("expected text response frame or close, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("response before timeout")
+    }
+
+    async fn send_unix_frame_as_peer_or_close(
+        runtime: Arc<KernelTransportRuntime>,
+        router: Arc<CommandRouter>,
+        admission: InboundRequestAdmission,
+        peer: ProcessIdentity,
+        frame: Value,
+    ) -> Option<Value> {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(serve_connection_with_peer(
+            runtime,
+            router,
+            admission,
+            server,
+            Ok(peer),
+        ));
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::client_async("ws://localhost/", client),
+        )
+        .await
+        .expect("handshake timeout")
+        .expect("handshake ok");
+        socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+        let reply = read_json_response_or_close(&mut socket).await;
+        let _ = socket.close(None).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+        reply
+    }
+
+    async fn send_unix_request_as_peer_or_close(
+        runtime: Arc<KernelTransportRuntime>,
+        router: Arc<CommandRouter>,
+        admission: InboundRequestAdmission,
+        peer: ProcessIdentity,
+        command_id: &str,
+        request: Value,
+    ) -> Option<Value> {
+        let frame = serde_json::json!({
+            "type": "request",
+            "request_id": format!("req-{command_id}"),
+            "command_id": command_id,
+            "request": request,
+        });
+        send_unix_frame_as_peer_or_close(runtime, router, admission, peer, frame).await
+    }
+
+    async fn send_unix_request_as_peer(
+        runtime: Arc<KernelTransportRuntime>,
+        router: Arc<CommandRouter>,
+        admission: InboundRequestAdmission,
+        peer: ProcessIdentity,
+        command_id: &str,
+        request: Value,
+    ) -> Value {
+        send_unix_request_as_peer_or_close(runtime, router, admission, peer, command_id, request)
+            .await
+            .expect("expected JSON response frame")
+    }
+
+    struct ProcessTreeGuard {
+        guard_stdin: Option<std::process::ChildStdin>,
+        guard_child: std::process::Child,
+        pids: Vec<u32>,
+    }
+
+    impl Drop for ProcessTreeGuard {
+        fn drop(&mut self) {
+            drop(self.guard_stdin.take());
+            for &pid in &self.pids {
+                let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+            let _ = self.guard_child.kill();
+            let _ = self.guard_child.wait();
+        }
+    }
+
+    /// Spawns `test_pid -> guard_sh -> { holder_a -> { cli_1, cli_2 }, holder_b }` and
+    /// stops ancestry inspection at `guard_sh` via `fault::inject(guard_pid, EPERM)`, so
+    /// `cli_1`, `cli_2`, `holder_a`, and `holder_b` appear as real external processes outside
+    /// this in-process kernel test binary. Each shell prints its own PID after `execve` and
+    /// blocks on an inherited pipe fd so `/proc/<pid>/exe` never changes after `inspect`.
+    fn spawn_external_agent_process_tree() -> (
+        ProcessTreeGuard,
+        crate::runtime::kernel_access::process::fault::Fault,
+        ProcessIdentity,
+        ProcessIdentity,
+        ProcessIdentity,
+        ProcessIdentity,
+    ) {
+        use std::io::BufRead;
+        let script = r#"exec 3<&0
+sh -c "sh -c 'echo C1 \$\$; read _ <&3' & sh -c 'echo C2 \$\$; read _ <&3' & echo A \$\$; wait" &
+sh -c "echo B \$\$; read _ <&3" &
+wait
+"#;
+        let mut guard_child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn external agent tree");
+        let guard_pid = guard_child.id();
+        let guard_stdin = guard_child.stdin.take();
+        let mut reader = std::io::BufReader::new(guard_child.stdout.take().unwrap());
+        let mut holder_a_pid = None;
+        let mut cli_1_pid = None;
+        let mut cli_2_pid = None;
+        let mut holder_b_pid = None;
+        for _ in 0..4 {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read pid line");
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["A", h] => holder_a_pid = Some(h.parse::<u32>().unwrap()),
+                ["C1", c1] => cli_1_pid = Some(c1.parse::<u32>().unwrap()),
+                ["C2", c2] => cli_2_pid = Some(c2.parse::<u32>().unwrap()),
+                ["B", h] => holder_b_pid = Some(h.parse::<u32>().unwrap()),
+                other => panic!("unexpected pid line: {other:?}"),
+            }
+        }
+        let holder_a_pid = holder_a_pid.unwrap();
+        let cli_1_pid = cli_1_pid.unwrap();
+        let cli_2_pid = cli_2_pid.unwrap();
+        let holder_b_pid = holder_b_pid.unwrap();
+        let guard = ProcessTreeGuard {
+            guard_stdin,
+            guard_child,
+            pids: vec![cli_1_pid, cli_2_pid, holder_a_pid, holder_b_pid],
+        };
+        let holder_a = crate::runtime::kernel_access::process::inspect(holder_a_pid)
+            .unwrap()
+            .0;
+        let cli_1 = crate::runtime::kernel_access::process::inspect(cli_1_pid)
+            .unwrap()
+            .0;
+        let cli_2 = crate::runtime::kernel_access::process::inspect(cli_2_pid)
+            .unwrap()
+            .0;
+        let holder_b = crate::runtime::kernel_access::process::inspect(holder_b_pid)
+            .unwrap()
+            .0;
+        let fault = crate::runtime::kernel_access::process::fault::inject(guard_pid, libc::EPERM);
+        (guard, fault, holder_a, cli_1, cli_2, holder_b)
+    }
+
+    async fn boot_persistent_unix_kernel(
+        config: &crate::DaemonConfig,
+        counter_path: &std::path::Path,
+    ) -> (
+        Arc<KernelTransportRuntime>,
+        Arc<CommandRouter>,
+        InboundRequestAdmission,
+    ) {
+        let app = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match crate::test_support::bootstrap_authenticated_app(config.clone()) {
+                    Ok(app) => return app,
+                    Err(crate::error::DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(error) => panic!("persistent test kernel should boot: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for previous kernel to release durable state lock");
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ));
+        let runtime = Arc::new(
+            KernelTransportRuntime::new_with_persistent_event_ids(
+                router.transport_health_store(),
+                counter_path.to_path_buf(),
+            )
+            .unwrap(),
+        );
+        let admission = InboundRequestAdmission::new(CONNECTION_INBOUND_REQUEST_LIMIT);
+        (runtime, router, admission)
+    }
+
+    fn compacted_receipt(response: &Value) -> Value {
+        let mut expected = response.clone();
+        crate::runtime::kernel_gateway::write_receipt::compact(&mut expected);
+        expected
+    }
+
+    #[tokio::test]
+    async fn row3296_external_agent_all_mutating_kinds_run_once_conflict_and_survive_restart() {
+        let root = crate::test_support::TestTempDir::new("row3296-all-kinds");
+        let worktree = root.path().join("worktree");
+        let other_worktree = root.path().join("worktree-other");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::create_dir(&other_worktree).unwrap();
+        let event_counter_path = root.path().join("transport/event-counter.json");
+        let external_ledger_path = root
+            .path()
+            .join("transport/external-agent-command-ledger.jsonl");
+        let mut base_config = crate::DaemonConfig::for_tests();
+        base_config.user_config_path = root.path().join("private/config.toml");
+
+        let (runtime, router, admission) =
+            boot_persistent_unix_kernel(&base_config, &event_counter_path).await;
+        let (_guard, _fault, holder, cli_1, cli_2, other_holder) =
+            spawn_external_agent_process_tree();
+        let grant_a = "grant-row3296-alpha";
+        router
+            .runtime_state()
+            .insert_access_grant_with_id_held_by_for_test(grant_a, holder.clone(), "local");
+        assert_ne!(cli_1.pid, cli_2.pid);
+
+        // 1. Rooms: CreateSession across two distinct CLI subprocesses under the same grant.
+        let create_req = serde_json::json!({
+            "CreateSession": {
+                "workspace_id": worktree.to_string_lossy(),
+                "worktree_id": worktree.to_string_lossy()
+            }
+        });
+        let created_1 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-room-1",
+            create_req.clone(),
+        )
+        .await;
+        assert!(created_1["error"].is_null(), "{created_1}");
+        let created_2 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-room-1",
+            create_req.clone(),
+        )
+        .await;
+        let session_id = created_1["response"]["SessionCreated"]["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            created_2["response"],
+            compacted_receipt(&created_1["response"]),
+            "repeat from second CLI subprocess must return compacted first CreateSession receipt"
+        );
+        assert_eq!(
+            created_2["response"]["SessionCreated"]["session_id"], session_id,
+            "compacted CreateSession receipt must keep session_id"
+        );
+        assert!(
+            created_2["response"]["SessionCreated"]["session"].is_null(),
+            "compacted CreateSession receipt must drop full session snapshot"
+        );
+        let sessions = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "list-rooms-1",
+            serde_json::json!({"ListSessions": null}),
+        )
+        .await;
+        assert_eq!(
+            sessions["response"]["SessionsListed"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "CreateSession must have executed once"
+        );
+
+        // Different content under the same command_id is refused with a plain sentence.
+        let conflict = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-room-1",
+            serde_json::json!({
+                "CreateSession": {
+                    "workspace_id": other_worktree.to_string_lossy(),
+                    "worktree_id": other_worktree.to_string_lossy()
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            conflict["error"]["code"], "duplicate_command_conflict",
+            "{conflict}"
+        );
+        assert_eq!(conflict["error"]["retryable"], false);
+        let conflict_msg = conflict["error"]["message"].as_str().unwrap();
+        assert!(
+            conflict_msg.contains("cmd-room-1")
+                && conflict_msg.contains("retry with a fresh unique command_id"),
+            "unexpected conflict sentence: {conflict_msg}"
+        );
+
+        // 2. New agents: SpawnAgent across two distinct CLI subprocesses under the same grant.
+        let spawn_req = serde_json::json!({
+            "SpawnAgent": {
+                "session_id": session_id,
+                "provider": "dev-stub",
+                "alias": "worker-1",
+                "model": null,
+                "effort": null,
+                "worktree_id": null
+            }
+        });
+        let spawn_1 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-agent-1",
+            spawn_req.clone(),
+        )
+        .await;
+        assert!(spawn_1["error"].is_null(), "{spawn_1}");
+        let spawn_2 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-agent-1",
+            spawn_req.clone(),
+        )
+        .await;
+        assert_eq!(spawn_1["response"], spawn_2["response"]);
+        let agent_id = spawn_1["response"]["AgentSpawned"]["agent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let listed_agents = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "list-agents-1",
+            serde_json::json!({"ListAgents": {"session_id": session_id}}),
+        )
+        .await;
+        let worker_count = listed_agents["response"]["AgentsListed"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|agent| agent["alias"] == "worker-1")
+            .count();
+        assert_eq!(worker_count, 1, "SpawnAgent must have executed once");
+
+        // 3. Messages: SubmitPrompt and SteerActivePrompt across two CLI subprocesses.
+        let attached = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-attach-1",
+            serde_json::json!({
+                "AttachToSession": {
+                    "session_id": session_id,
+                    "client_id": "cli-ext",
+                    "capability_level": "FullTerminal"
+                }
+            }),
+        )
+        .await;
+        assert!(attached["error"].is_null(), "{attached}");
+        let attachment_id = attached["response"]["SessionAttached"]["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let prompt_req = serde_json::json!({
+            "SubmitPrompt": {
+                "session_id": session_id,
+                "attachment_id": attachment_id,
+                "target_agent_id": agent_id,
+                "prompt": "hello once",
+                "attachments": []
+            }
+        });
+        let prompt_1 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-msg-1",
+            prompt_req.clone(),
+        )
+        .await;
+        assert!(prompt_1["error"].is_null(), "{prompt_1}");
+        let prompt_2 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-msg-1",
+            prompt_req,
+        )
+        .await;
+        assert_eq!(
+            prompt_2["response"],
+            compacted_receipt(&prompt_1["response"]),
+            "SubmitPrompt repeat must replay the compacted first receipt"
+        );
+        let prompt_conflict = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-msg-1",
+            serde_json::json!({
+                "SubmitPrompt": {
+                    "session_id": session_id,
+                    "attachment_id": attachment_id,
+                    "target_agent_id": agent_id,
+                    "prompt": "different text",
+                    "attachments": []
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            prompt_conflict["error"]["code"],
+            "duplicate_command_conflict"
+        );
+
+        let steer_req = serde_json::json!({
+            "SteerActivePrompt": {
+                "session_id": session_id,
+                "attachment_id": attachment_id,
+                "target_agent_id": agent_id,
+                "expected_active_prompt_id": "",
+                "require_exact_turn": false,
+                "prompt": "steer once",
+                "attachments": []
+            }
+        });
+        let steer_1 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-steer-1",
+            steer_req.clone(),
+        )
+        .await;
+        let steer_2 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-steer-1",
+            steer_req,
+        )
+        .await;
+        assert_eq!(
+            (
+                compacted_receipt(&steer_1["response"]),
+                steer_1["error"].clone()
+            ),
+            (steer_2["response"].clone(), steer_2["error"].clone()),
+            "SteerActivePrompt repeat must replay the compacted first outcome"
+        );
+
+        // 4. Commands: RunCommand(ExecOpen) and RunCommand(JobRun) across two CLI subprocesses.
+        let exec_req = serde_json::json!({
+            "RunCommand": {
+                "target": {"kind": "kernel"},
+                "operation": {
+                    "operation": "exec_open",
+                    "command": ["true"],
+                    "directory": worktree.to_string_lossy()
+                }
+            }
+        });
+        let exec_1 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-exec-1",
+            exec_req.clone(),
+        )
+        .await;
+        assert!(exec_1["error"].is_null(), "{exec_1}");
+        let exec_2 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-exec-1",
+            exec_req,
+        )
+        .await;
+        assert_eq!(exec_1["response"], exec_2["response"]);
+
+        let job_req = serde_json::json!({
+            "RunCommand": {
+                "target": {"kind": "kernel"},
+                "operation": {
+                    "operation": "job_run",
+                    "command": ["true"],
+                    "directory": worktree.to_string_lossy()
+                }
+            }
+        });
+        let job_1 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-job-1",
+            job_req.clone(),
+        )
+        .await;
+        assert!(job_1["error"].is_null(), "{job_1}");
+        let job_2 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-job-1",
+            job_req,
+        )
+        .await;
+        assert_eq!(job_1["response"], job_2["response"]);
+
+        // 5. Isolation: a different external agent (different grant) using the SAME command_id
+        // gets its own execution and never receives Agent A's answer.
+        router
+            .runtime_state()
+            .insert_access_grant_with_id_held_by_for_test(
+                "grant-row3296-beta",
+                other_holder.clone(),
+                "local",
+            );
+        let beta_room = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            other_holder,
+            "cmd-room-1",
+            create_req.clone(),
+        )
+        .await;
+        assert!(beta_room["error"].is_null(), "{beta_room}");
+        assert_ne!(
+            beta_room["response"]["SessionCreated"]["session"]["id"],
+            created_1["response"]["SessionCreated"]["session"]["id"],
+            "another outside agent must never receive Agent A's answer"
+        );
+
+        // 6. Restart + aged receipt below capacity: age ledger entries to 23h59m ago,
+        // restart kernel with restored grant_id, and confirm repeat replays without running again.
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+        drop(runtime);
+        drop(router);
+
+        let nearly_24h_ago =
+            crate::session::unix_epoch_ms().saturating_sub((24 * 60 * 60 - 60) * 1_000);
+        let raw = std::fs::read_to_string(&external_ledger_path).unwrap();
+        assert!(
+            !raw.is_empty(),
+            "external-agent-command-ledger.jsonl must persist receipts"
+        );
+        let aged: String = raw
+            .lines()
+            .map(|line| {
+                let mut value: Value = serde_json::from_str(line).unwrap();
+                value["completed_at_ms"] = serde_json::json!(nearly_24h_ago);
+                value["result"]["completed_at_ms"] = serde_json::json!(nearly_24h_ago);
+                serde_json::to_string(&value).unwrap() + "\n"
+            })
+            .collect();
+        std::fs::write(&external_ledger_path, aged).unwrap();
+
+        let mut restarted_config = crate::DaemonConfig::for_tests();
+        restarted_config.user_config_path = root.path().join("private/config.toml");
+        let (restarted_runtime, restarted_router, restarted_admission) =
+            boot_persistent_unix_kernel(&restarted_config, &event_counter_path).await;
+        restarted_router
+            .runtime_state()
+            .insert_access_grant_with_id_held_by_for_test(grant_a, holder, "local");
+        let replayed_after_restart = send_unix_request_as_peer(
+            Arc::clone(&restarted_runtime),
+            Arc::clone(&restarted_router),
+            restarted_admission,
+            cli_2,
+            "cmd-room-1",
+            create_req,
+        )
+        .await;
+        assert_eq!(
+            replayed_after_restart["response"],
+            compacted_receipt(&created_1["response"]),
+            "after restart within 24h, same grant + same command_id must return the compacted first receipt"
+        );
+        restarted_router
+            .runtime_state()
+            .shutdown_cleanup()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn row3296_in_flight_repeat_waits_and_respects_revocation_and_narrowing() {
+        let root = crate::test_support::TestTempDir::new("row3296-wait-narrow");
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let mut config = crate::DaemonConfig::for_tests();
+        config.user_config_path = root.path().join("private/config.toml");
+        config.publication_control_state_root = Some(root.path().join("control"));
+        let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ));
+        let runtime = Arc::new(KernelTransportRuntime::new(router.transport_health_store()));
+        let admission = InboundRequestAdmission::new(CONNECTION_INBOUND_REQUEST_LIMIT);
+
+        let (_guard, _fault, holder, cli_1, cli_2, _other_holder) =
+            spawn_external_agent_process_tree();
+        let grant_id = router
+            .runtime_state()
+            .insert_access_grant_held_by_for_test(holder.clone(), "local");
+
+        // 1. In-flight repeat waits for the first answer and does not start a second run.
+        let create_req = serde_json::json!({
+            "CreateSession": {
+                "workspace_id": worktree.to_string_lossy(),
+                "worktree_id": worktree.to_string_lossy()
+            }
+        });
+        let (entered, release) = runtime
+            .external_agent_ledger
+            .pause_next_dispatch_for_test()
+            .await;
+        let first_task = tokio::spawn(send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-inflight-1",
+            create_req.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("first dispatch entered")
+            .unwrap();
+        let second_task = tokio::spawn(send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-inflight-1",
+            create_req.clone(),
+        ));
+        // Give the waiter a moment to attach to the Pending reservation before releasing.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !second_task.is_finished(),
+            "in-flight repeat must wait instead of running early"
+        );
+        release.send(()).unwrap();
+        let (first_reply, second_reply) = tokio::join!(first_task, second_task);
+        let first_reply = first_reply.unwrap();
+        let second_reply = second_reply.unwrap();
+        assert!(first_reply["error"].is_null(), "{first_reply}");
+        assert!(second_reply["error"].is_null(), "{second_reply}");
+        assert_eq!(
+            second_reply["response"],
+            compacted_receipt(&first_reply["response"])
+        );
+        let listed = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "list-after-inflight",
+            serde_json::json!({"ListSessions": null}),
+        )
+        .await;
+        assert_eq!(
+            listed["response"]["SessionsListed"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Grant revoked while repeat is waiting in flight: waiter gets refusal, never old answer.
+        let (entered, release) = runtime
+            .external_agent_ledger
+            .pause_next_dispatch_for_test()
+            .await;
+        let first_task = tokio::spawn(send_unix_request_as_peer_or_close(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-inflight-revoke",
+            create_req.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("first dispatch entered")
+            .unwrap();
+        let waiter_task = tokio::spawn(send_unix_request_as_peer_or_close(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-inflight-revoke",
+            create_req,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        router
+            .runtime_state()
+            .revoke_kernel_access(Some("local"), Some(&grant_id), "explicit_revoke")
+            .unwrap();
+        release.send(()).unwrap();
+        let _ = first_task.await.unwrap();
+        if let Some(waiter_reply) = waiter_task.await.unwrap() {
+            assert_eq!(
+                waiter_reply["error"]["code"], "kernel_access_ended",
+                "waiter whose grant was revoked in flight must not receive cached answer: {waiter_reply}"
+            );
+            assert!(waiter_reply["response"].is_null());
+        }
+
+        // 3. Access narrowed (Room membership removed while grant stays live):
+        // both a completed replay AND an in-flight waiter must be refused with session_access_denied.
+        let guest_grant = router
+            .runtime_state()
+            .insert_access_grant_held_by_for_test(holder, "guest-member");
+        let room_id = first_reply["response"]["SessionCreated"]["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut session = router
+            .runtime_state()
+            .get_session_for_test(&room_id)
+            .unwrap();
+        session.add_member(
+            "guest-member",
+            Some("local".into()),
+            crate::session::CollaborationLevel::Full,
+        );
+        router.replace_session_for_test(session.clone());
+        let spawn_req = serde_json::json!({
+            "SpawnAgent": {
+                "session_id": room_id,
+                "provider": "dev-stub",
+                "alias": "narrowed-agent",
+                "model": null,
+                "effort": null,
+                "worktree_id": null
+            }
+        });
+        let first_spawn = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-narrow-completed",
+            spawn_req.clone(),
+        )
+        .await;
+        assert!(first_spawn["error"].is_null(), "{first_spawn}");
+
+        // Narrow Room membership while `guest_grant` remains live.
+        let narrowed = crate::session::RuntimeSession::new(
+            &room_id,
+            crate::session::ProjectId::new(session.project_id()).unwrap(),
+            None,
+            worktree.to_string_lossy().as_ref(),
+            worktree.to_string_lossy().as_ref(),
+            "machine",
+            "kernel",
+        );
+        router.replace_session_for_test(narrowed);
+        let narrowed_replay = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_2.clone(),
+            "cmd-narrow-completed",
+            spawn_req.clone(),
+        )
+        .await;
+        assert_eq!(
+            narrowed_replay["error"]["code"], "kernel_request_failed",
+            "narrowed grant must not receive cached answer after losing Room access: {narrowed_replay}"
+        );
+        assert!(
+            narrowed_replay["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is not a member of session"),
+            "expected session membership refusal: {narrowed_replay}"
+        );
+        assert!(narrowed_replay["response"].is_null());
+
+        // Restore membership, start an in-flight spawn, narrow while waiting, and verify waiter is refused.
+        router.replace_session_for_test(session.clone());
+        let (entered, release) = runtime
+            .external_agent_ledger
+            .pause_next_dispatch_for_test()
+            .await;
+        let first_task = tokio::spawn(send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1,
+            "cmd-narrow-inflight",
+            spawn_req.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("in-flight spawn entered")
+            .unwrap();
+        let waiter_task = tokio::spawn(send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission,
+            cli_2,
+            "cmd-narrow-inflight",
+            spawn_req,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let narrowed_again = crate::session::RuntimeSession::new(
+            &room_id,
+            crate::session::ProjectId::new(session.project_id()).unwrap(),
+            None,
+            worktree.to_string_lossy().as_ref(),
+            worktree.to_string_lossy().as_ref(),
+            "machine",
+            "kernel",
+        );
+        router.replace_session_for_test(narrowed_again);
+        release.send(()).unwrap();
+        let _ = first_task.await.unwrap();
+        let waiter_narrowed = waiter_task.await.unwrap();
+        assert_eq!(
+            waiter_narrowed["error"]["code"], "kernel_request_failed",
+            "waiter whose Room access was narrowed in flight must not receive cached answer: {waiter_narrowed}"
+        );
+        assert!(
+            waiter_narrowed["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("is not a member of session"),
+            "expected session membership refusal: {waiter_narrowed}"
+        );
+        assert!(waiter_narrowed["response"].is_null());
+        router
+            .runtime_state()
+            .revoke_kernel_access(Some("guest-member"), Some(&guest_grant), "cleanup")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn row3296_own_machine_stop_between_start_and_answer_fences_repeat_as_outcome_unknown() {
+        let root = crate::test_support::TestTempDir::new("row3296-stop-midflight");
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let event_counter_path = root.path().join("transport/event-counter.json");
+        let mut base_config = crate::DaemonConfig::for_tests();
+        base_config.user_config_path = root.path().join("private/config.toml");
+
+        let (runtime, router, admission) =
+            boot_persistent_unix_kernel(&base_config, &event_counter_path).await;
+        let (_guard, _fault, holder, cli_1, cli_2, _other_holder) =
+            spawn_external_agent_process_tree();
+        let grant_id = "grant-row3296-midflight";
+        router
+            .runtime_state()
+            .insert_access_grant_with_id_held_by_for_test(grant_id, holder.clone(), "local");
+
+        let create_req = serde_json::json!({
+            "CreateSession": {
+                "workspace_id": worktree.to_string_lossy(),
+                "worktree_id": worktree.to_string_lossy()
+            }
+        });
+        let (entered, release) = runtime
+            .external_agent_ledger
+            .pause_next_settlement_for_test()
+            .await;
+        let first_task = tokio::spawn(send_unix_request_as_peer_or_close(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission,
+            cli_1,
+            "cmd-stop-midflight",
+            create_req.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("first CreateSession finished effect before settlement")
+            .unwrap();
+        // Kernel stops between effect and settlement: abort before settlement without writing
+        // a completed receipt, let the request unwind so durable state can shut down cleanly,
+        // and restart the kernel with the restored grant.
+        let _ = release.send(false);
+        let _ = tokio::time::timeout(Duration::from_secs(5), first_task)
+            .await
+            .expect("interrupted first request should unwind");
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+        drop(runtime);
+        drop(router);
+
+        let (restarted_runtime, restarted_router, restarted_admission) =
+            boot_persistent_unix_kernel(&base_config, &event_counter_path).await;
+        restarted_router
+            .runtime_state()
+            .insert_access_grant_with_id_held_by_for_test(grant_id, holder, "local");
+        let repeat = send_unix_request_as_peer(
+            Arc::clone(&restarted_runtime),
+            Arc::clone(&restarted_router),
+            restarted_admission.clone(),
+            cli_2.clone(),
+            "cmd-stop-midflight",
+            create_req,
+        )
+        .await;
+        assert!(repeat["response"].is_null(), "{repeat}");
+        assert_eq!(
+            repeat["error"]["code"], "kernel_outcome_unknown",
+            "{repeat}"
+        );
+        assert_eq!(repeat["error"]["retryable"], false, "{repeat}");
+        assert!(
+            repeat["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("may or may not have run"),
+            "expected outcome-unknown guidance: {repeat}"
+        );
+        let listed = send_unix_request_as_peer(
+            Arc::clone(&restarted_runtime),
+            Arc::clone(&restarted_router),
+            restarted_admission,
+            cli_2,
+            "cmd-list-after-stop",
+            serde_json::json!({"ListSessions": null}),
+        )
+        .await;
+        assert_eq!(
+            listed["response"]["SessionsListed"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "stopping mid-flight and repeating must leave exactly one Room: {listed}"
+        );
+        restarted_router
+            .runtime_state()
+            .shutdown_cleanup()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn row3296_room_agent_tools_replay_survives_gone_attachment_for_submit_prompt_and_detach()
+    {
+        let root = crate::test_support::TestTempDir::new("row3296-gone-attachment");
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let event_counter_path = root.path().join("transport/event-counter.json");
+        let mut base_config = crate::DaemonConfig::for_tests();
+        base_config.user_config_path = root.path().join("private/config.toml");
+        base_config.room_agent_tools = true;
+
+        let (runtime, router, admission) =
+            boot_persistent_unix_kernel(&base_config, &event_counter_path).await;
+        let (_guard, _fault, holder, cli_1, cli_2, _other_holder) =
+            spawn_external_agent_process_tree();
+        let grant_id = "grant-row3296-room-tools";
+        router
+            .runtime_state()
+            .insert_access_grant_with_id_held_by_for_test(grant_id, holder.clone(), "local");
+
+        let created = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-room-rat",
+            serde_json::json!({
+                "CreateSession": {
+                    "workspace_id": worktree.to_string_lossy(),
+                    "worktree_id": worktree.to_string_lossy()
+                }
+            }),
+        )
+        .await;
+        assert!(created["error"].is_null(), "{created}");
+        let session_id = created["response"]["SessionCreated"]["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let spawned = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-spawn-rat",
+            serde_json::json!({
+                "SpawnAgent": {
+                    "session_id": session_id,
+                    "provider": "dev-stub",
+                    "alias": "rat-agent",
+                    "model": null,
+                    "effort": null,
+                    "worktree_id": null
+                }
+            }),
+        )
+        .await;
+        assert!(spawned["error"].is_null(), "{spawned}");
+        let agent_id = spawned["response"]["AgentSpawned"]["agent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let attached = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-attach-rat-1",
+            serde_json::json!({
+                "AttachToSession": {
+                    "session_id": session_id,
+                    "client_id": "cli-rat",
+                    "capability_level": "FullTerminal"
+                }
+            }),
+        )
+        .await;
+        assert!(attached["error"].is_null(), "{attached}");
+        let attachment_id = attached["response"]["SessionAttached"]["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let prompt_req = serde_json::json!({
+            "SubmitPrompt": {
+                "session_id": session_id,
+                "attachment_id": attachment_id,
+                "target_agent_id": agent_id,
+                "prompt": "survive restart with room_agent_tools",
+                "attachments": []
+            }
+        });
+        let prompt_1 = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-prompt-rat",
+            prompt_req.clone(),
+        )
+        .await;
+        assert!(prompt_1["error"].is_null(), "{prompt_1}");
+
+        // Restart kernel (all ephemeral attachments are gone), restore grant, repeat SubmitPrompt.
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+        drop(runtime);
+        drop(router);
+
+        let (restarted_runtime, restarted_router, restarted_admission) =
+            boot_persistent_unix_kernel(&base_config, &event_counter_path).await;
+        restarted_router
+            .runtime_state()
+            .insert_access_grant_with_id_held_by_for_test(grant_id, holder, "local");
+        let prompt_replayed = send_unix_request_as_peer(
+            Arc::clone(&restarted_runtime),
+            Arc::clone(&restarted_router),
+            restarted_admission.clone(),
+            cli_2.clone(),
+            "cmd-prompt-rat",
+            prompt_req,
+        )
+        .await;
+        assert!(
+            prompt_replayed["error"].is_null(),
+            "SubmitPrompt replay after restart must not fail with attachment_not_found: {prompt_replayed}"
+        );
+        assert_eq!(
+            prompt_replayed["response"],
+            compacted_receipt(&prompt_1["response"]),
+            "SubmitPrompt replay must return compacted receipt: {prompt_replayed}"
+        );
+        assert_eq!(
+            prompt_replayed["response"]["PromptSubmitted"]["session_id"], session_id,
+            "SubmitPrompt replay receipt must keep session_id: {prompt_replayed}"
+        );
+
+        // DetachFromSession twice with the same command_id: attachment is gone on the second call,
+        // so the repeat must replay the first SessionDetached receipt.
+        let attached_2 = send_unix_request_as_peer(
+            Arc::clone(&restarted_runtime),
+            Arc::clone(&restarted_router),
+            restarted_admission.clone(),
+            cli_1.clone(),
+            "cmd-attach-rat-2",
+            serde_json::json!({
+                "AttachToSession": {
+                    "session_id": session_id,
+                    "client_id": "cli-rat-2",
+                    "capability_level": "FullTerminal"
+                }
+            }),
+        )
+        .await;
+        assert!(attached_2["error"].is_null(), "{attached_2}");
+        let attachment_id_2 = attached_2["response"]["SessionAttached"]["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let detach_req = serde_json::json!({
+            "DetachFromSession": {
+                "attachment_id": attachment_id_2
+            }
+        });
+        let detach_1 = send_unix_request_as_peer(
+            Arc::clone(&restarted_runtime),
+            Arc::clone(&restarted_router),
+            restarted_admission.clone(),
+            cli_1,
+            "cmd-detach-rat",
+            detach_req.clone(),
+        )
+        .await;
+        assert!(detach_1["error"].is_null(), "{detach_1}");
+        let detach_2 = send_unix_request_as_peer(
+            Arc::clone(&restarted_runtime),
+            Arc::clone(&restarted_router),
+            restarted_admission,
+            cli_2,
+            "cmd-detach-rat",
+            detach_req,
+        )
+        .await;
+        assert!(
+            detach_2["error"].is_null(),
+            "DetachFromSession replay must not fail with attachment_not_found: {detach_2}"
+        );
+        assert_eq!(detach_2["response"], detach_1["response"]);
+        restarted_router
+            .runtime_state()
+            .shutdown_cleanup()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn row3296_external_agent_without_command_id_never_collides_across_processes() {
+        let root = crate::test_support::TestTempDir::new("row3296-no-cmd-id");
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let mut config = crate::DaemonConfig::for_tests();
+        config.user_config_path = root.path().join("private/config.toml");
+        let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ));
+        let runtime = Arc::new(KernelTransportRuntime::new(router.transport_health_store()));
+        let admission = InboundRequestAdmission::new(CONNECTION_INBOUND_REQUEST_LIMIT);
+        let (_guard, _fault, holder, cli_1, cli_2, _other_holder) =
+            spawn_external_agent_process_tree();
+        router
+            .runtime_state()
+            .insert_access_grant_held_by_for_test(holder, "local");
+
+        let frame = serde_json::json!({
+            "type": "request",
+            "request_id": "1",
+            "request": {
+                "CreateSession": {
+                    "workspace_id": worktree.to_string_lossy(),
+                    "worktree_id": worktree.to_string_lossy()
+                }
+            }
+        });
+        let first = send_unix_frame_as_peer_or_close(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1,
+            frame.clone(),
+        )
+        .await
+        .expect("first response");
+        assert!(first["error"].is_null(), "{first}");
+        let second = send_unix_frame_as_peer_or_close(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission,
+            cli_2,
+            frame,
+        )
+        .await
+        .expect("second response");
+        assert!(second["error"].is_null(), "{second}");
+        assert_ne!(
+            first["response"]["SessionCreated"]["session"]["id"],
+            second["response"]["SessionCreated"]["session"]["id"],
+            "requests without an explicit command_id must not collide across processes"
+        );
+    }
+
+    #[tokio::test]
+    async fn row3296_concurrent_duplicate_steer_queued_prompt_never_deadlocks_send_order() {
+        let root = crate::test_support::TestTempDir::new("row3296-steer-send-order");
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let mut config = crate::DaemonConfig::for_tests();
+        config.user_config_path = root.path().join("private/config.toml");
+        let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ));
+        let runtime = Arc::new(KernelTransportRuntime::new(router.transport_health_store()));
+        let admission = InboundRequestAdmission::new(CONNECTION_INBOUND_REQUEST_LIMIT);
+        let (_guard, _fault, holder, cli_1, _cli_2, _other_holder) =
+            spawn_external_agent_process_tree();
+        router
+            .runtime_state()
+            .insert_access_grant_held_by_for_test(holder, "local");
+
+        let created = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-steer-create",
+            serde_json::json!({
+                "CreateSession": {
+                    "workspace_id": worktree.to_string_lossy(),
+                    "worktree_id": worktree.to_string_lossy()
+                }
+            }),
+        )
+        .await;
+        assert!(created["error"].is_null(), "{created}");
+        let session_id = created["response"]["SessionCreated"]["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let agent_id = created["response"]["SessionCreated"]["agent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let attached = send_unix_request_as_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission.clone(),
+            cli_1.clone(),
+            "cmd-steer-attach",
+            serde_json::json!({
+                "AttachToSession": {
+                    "session_id": session_id,
+                    "client_id": "cli-steer",
+                    "capability_level": "FullTerminal"
+                }
+            }),
+        )
+        .await;
+        assert!(attached["error"].is_null(), "{attached}");
+        let attachment_id = attached["response"]["SessionAttached"]["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(serve_connection_with_peer(
+            Arc::clone(&runtime),
+            Arc::clone(&router),
+            admission,
+            server,
+            Ok(cli_1),
+        ));
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::client_async("ws://localhost/", client),
+        )
+        .await
+        .expect("handshake should not hang")
+        .expect("handshake should succeed");
+
+        let steer_body = serde_json::json!({
+            "SteerQueuedPrompt": {
+                "session_id": session_id,
+                "attachment_id": attachment_id,
+                "prompt_id": "missing-prompt-id",
+                "target_agent_id": agent_id
+            }
+        });
+        for (request_id, command_id) in [
+            ("req-dup-1", "cmd-steer-dup"),
+            ("req-dup-2", "cmd-steer-dup"),
+            ("req-next", "cmd-steer-next"),
+        ] {
+            let frame = serde_json::json!({
+                "type": "request",
+                "request_id": request_id,
+                "command_id": command_id,
+                "request": steer_body
+            });
+            socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        let mut replies = std::collections::BTreeMap::new();
+        for _ in 0..3 {
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_json_response_or_close(&mut socket),
+            )
+            .await
+            .expect("concurrent duplicate SteerQueuedPrompt must not deadlock send_order")
+            .expect("expected json response");
+            let id = reply["request_id"].as_str().unwrap().to_owned();
+            replies.insert(id, reply);
+        }
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert!(replies.contains_key("req-dup-1"));
+        assert!(replies.contains_key("req-dup-2"));
+        assert!(replies.contains_key("req-next"));
+
+        let _ = socket.close(None).await;
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server task should exit promptly after close")
+            .unwrap();
+        router.runtime_state().shutdown_cleanup().await.unwrap();
     }
 }

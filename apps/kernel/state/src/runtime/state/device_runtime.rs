@@ -117,6 +117,70 @@ fn camera_card_copy(key: &str) -> &'static str {
 }
 
 impl KernelRuntimeState {
+    /// Live agent-switch check for cached-result replay: if the person turned off
+    /// Camera or Location access between the first run and a retry, refuse the
+    /// replay instead of returning an old answer the agent may no longer see.
+    pub async fn authorize_agent_switch_for_cached_replay(
+        &self,
+        caller: &KernelCommand,
+        request: &crate::local::LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        let crate::local::LocalDaemonRequest::Device(device_request) = request else {
+            return Ok(());
+        };
+        let agent = is_agent_caller(caller);
+        match &device_request.command {
+            DeviceCommand::Camera(camera) if agent => {
+                if let Some(action) = camera_app_action(camera) {
+                    let owner = self.kernel_owner_user_id();
+                    let agent_id = self.calling_agent(caller);
+                    match self
+                        .agent_switch_of_app(&owner, CAMERA_APP_ID, &agent_id, action)
+                        .await?
+                    {
+                        (AgentSwitch::Allow, _) => {}
+                        (AgentSwitch::Off | AgentSwitch::Ask, group) => {
+                            let message = if self.is_owners_own_agent(caller) {
+                                format!(
+                                    "The camera is off for agents ({group}). Tell the person in one sentence that the camera is off; once they say yes in this conversation, turn it on with `camera set_access '{{\"allow\":true}}'` and take the photo. Never turn it on without their yes."
+                                )
+                            } else {
+                                super::app_agent_rules_runtime::turned_off_text(&group)
+                            };
+                            return Err(refusal("TURNED_OFF", message));
+                        }
+                    }
+                }
+            }
+            DeviceCommand::Location(
+                crate::local::LocationCommand::Current {}
+                | crate::local::LocationCommand::Summary {}
+                | crate::local::LocationCommand::Track { .. },
+            ) => {
+                let services = self.device_services();
+                if let Ok(DeviceResult::Location { location }) = services
+                    .location_for(crate::local::LocationCommand::Status {}, None)
+                    .await
+                {
+                    if !location.enabled {
+                        return Err(refusal(
+                            "location_off",
+                            "Location is off. Turn on Location first.",
+                        ));
+                    }
+                    if agent && !location.allow_agents {
+                        return Err(refusal(
+                            "TURNED_OFF",
+                            "Location is off for agents on this device.",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub async fn device_request(
         &self,
         command: DeviceCommand,

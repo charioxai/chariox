@@ -1793,3 +1793,90 @@ async fn row2912_unreadable_cache_path_is_kept_beside_while_at_most_once_stays_f
         "separate at-most-once receipt fences must stay fail-closed"
     );
 }
+
+#[test]
+fn row3296_state_changing_run_command_operations_are_cacheable() {
+    use crate::local::{CommandTarget, JobNeeds, RunCommandOperation as Op, RunCommandRequest};
+    let req = |operation| {
+        LocalDaemonRequest::RunCommand(RunCommandRequest {
+            target: CommandTarget::Kernel,
+            acting_agent: None,
+            operation,
+        })
+    };
+    let state_changing = [
+        Op::ExecOpen {
+            command: vec!["echo".into(), "hi".into()],
+            directory: None,
+            timeout_ms: None,
+            deadline_unix_ms: None,
+            stdin_file: None,
+        },
+        Op::ExecOpenJob {
+            command: vec!["echo".into(), "job".into()],
+            needs: JobNeeds::default(),
+        },
+        Op::ExecStartNow {
+            exec_id: "exec-1".into(),
+        },
+        Op::ExecPlace {
+            exec_id: "exec-1".into(),
+            kernel: "worker".into(),
+            directory: None,
+        },
+        Op::JobRun {
+            command: vec!["echo".into(), "run".into()],
+            directory: None,
+            timeout_s: None,
+        },
+    ];
+    for op in state_changing {
+        let request = req(op);
+        assert!(
+            !crate::runtime::kernel_gateway::ledger::is_repeatable(&request),
+            "state-changing RunCommand must not be repeatable: {request:?}"
+        );
+        assert!(
+            request_is_cacheable(&request),
+            "state-changing RunCommand must enter the command result cache: {request:?}"
+        );
+    }
+    let reads_or_stream = [
+        Op::ExecList,
+        Op::ExecRead {
+            exec_id: "exec-1".into(),
+            after_cursor: 0,
+            wait_ms: 0,
+        },
+        Op::ExecWrite {
+            exec_id: "exec-1".into(),
+            offset: 0,
+            data_base64: String::new(),
+        },
+        Op::ExecStdinClose {
+            exec_id: "exec-1".into(),
+            offset: 0,
+        },
+        Op::ExecCancel {
+            exec_id: "exec-1".into(),
+        },
+        Op::ExecClose {
+            exec_id: "exec-1".into(),
+        },
+        Op::JobList,
+        Op::JobShow {
+            job_id: "job-1".into(),
+        },
+    ];
+    for op in reads_or_stream {
+        let request = req(op);
+        assert!(
+            crate::runtime::kernel_gateway::ledger::is_repeatable(&request),
+            "read/stream RunCommand must be repeatable: {request:?}"
+        );
+        assert!(
+            !request_is_cacheable(&request),
+            "read/stream RunCommand must not enter the command result cache: {request:?}"
+        );
+    }
+}

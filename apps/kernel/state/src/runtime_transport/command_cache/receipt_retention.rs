@@ -55,7 +55,13 @@ impl ReceiptRetention {
                     .iter()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
             {
-                return Err(io::Error::other("corrupt expired receipt marker"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    at_most_once::AtMostOnceCorruptionError {
+                        journal_corrupt: false,
+                        expired_corrupt: true,
+                    },
+                ));
             }
             let digest = std::array::from_fn(|index| {
                 u8::from_str_radix(
@@ -100,6 +106,63 @@ impl ReceiptRetention {
         self.expire_with_write(path, command_id, |file, bytes| file.write_all(bytes))
     }
 
+    pub fn expire_batch(&mut self, path: &Path, command_ids: &[String]) -> io::Result<()> {
+        if command_ids.is_empty() {
+            return Ok(());
+        }
+        if self.append_unavailable {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                at_most_once::ReceiptCapacityError,
+            ));
+        }
+        let marker_path = Self::marker_path(path);
+        if let Some(parent) = marker_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut options = fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&marker_path)?;
+        let before = file.metadata()?.len();
+        let append_bytes = (command_ids.len() as u64).saturating_mul(65);
+        if before.saturating_add(append_bytes) > COMMAND_RESULT_CACHE_MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                at_most_once::ReceiptCapacityError,
+            ));
+        }
+        let mut payload = String::with_capacity(command_ids.len().saturating_mul(65));
+        let mut inserted = Vec::with_capacity(command_ids.len());
+        for command_id in command_ids {
+            let digest = Self::digest(command_id);
+            if self.expired.insert(digest) {
+                inserted.push(digest);
+            }
+            payload.push_str(&Self::identity(command_id));
+            payload.push('\n');
+        }
+        if let Err(error) = file.write_all(payload.as_bytes()) {
+            if file.set_len(before).and_then(|()| file.sync_all()).is_err() {
+                self.append_unavailable = true;
+            } else {
+                for digest in inserted {
+                    self.expired.remove(&digest);
+                }
+            }
+            return Err(error);
+        }
+        file.sync_all()?;
+        if let Some(parent) = marker_path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     fn expire_with_write(
         &mut self,
         path: &Path,
@@ -117,10 +180,14 @@ impl ReceiptRetention {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut options = fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
         // Refuse new work rather than discard a replay fence at the storage bound.
         let before = file.metadata()?.len();
         if before.saturating_add(65) > COMMAND_RESULT_CACHE_MAX_BYTES {
@@ -158,9 +225,10 @@ impl CommandResultCache {
         let mut order = self.order.lock().await;
         let mut results = self.results.lock().await;
         let now = crate::session::unix_epoch_ms();
-        let candidate = order
+        let batch_limit = (self.retention.max_entries / 16).max(1);
+        let evicting: Vec<String> = order
             .iter()
-            .find(|id| match results.get(*id) {
+            .filter(|id| match results.get(*id) {
                 Some(CommandResultEntry::Completed(result)) => {
                     result.completed_at_ms != 0
                         && now.saturating_sub(result.completed_at_ms)
@@ -168,18 +236,20 @@ impl CommandResultCache {
                 }
                 _ => false, // Pending effects and unknown-age legacy receipts are protected.
             })
-            .cloned();
-        let Some(id) = candidate else {
+            .take(batch_limit)
+            .cloned()
+            .collect();
+        if evicting.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 at_most_once::ReceiptCapacityError,
             ));
-        };
+        }
         let persistence = self.persistence.as_ref().unwrap();
         let _guard = persistence.io_lock.lock().await;
-        // Fence the identity durably BEFORE dropping its response. A crash between
-        // the two writes leaves a redundant old receipt, which recovery filters.
-        retention.expire(&persistence.path, &id)?;
+        // Fence the identities durably BEFORE dropping their responses. A crash between
+        // the two writes leaves redundant old receipts, which recovery filters.
+        retention.expire_batch(&persistence.path, &evicting)?;
         let loaded = read_persistent_results(&persistence.path, self.retention)?;
         let live = loaded
             .entries
@@ -188,11 +258,17 @@ impl CommandResultCache {
             .filter(|entry| !retention.contains(&entry.command_id))
             .collect::<Vec<_>>();
         rewrite_persistent_results(&persistence.path, &live)?;
-        results.remove(&id);
-        order.retain(|entry| entry != &id);
+        let evicted_set: std::collections::BTreeSet<&str> =
+            evicting.iter().map(String::as_str).collect();
+        for id in &evicting {
+            results.remove(id);
+        }
+        order.retain(|entry| !evicted_set.contains(entry.as_str()));
         let mut memory = self.memory_accounting.lock().await;
-        if let Some(bytes) = memory.by_command_id.remove(&id) {
-            memory.total_estimated_bytes = memory.total_estimated_bytes.saturating_sub(bytes);
+        for id in &evicting {
+            if let Some(bytes) = memory.by_command_id.remove(id) {
+                memory.total_estimated_bytes = memory.total_estimated_bytes.saturating_sub(bytes);
+            }
         }
         Ok(())
     }

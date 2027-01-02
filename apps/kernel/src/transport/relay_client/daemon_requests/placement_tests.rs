@@ -39,7 +39,6 @@ struct SecondKernel {
     router: CommandRouter,
     session_id: String,
     owner: String,
-    cache: CommandResultCache,
     faults: Mutex<VecDeque<Fault>>,
     sent: Mutex<Vec<String>>,
     _root: TempDir,
@@ -82,7 +81,6 @@ impl SecondKernel {
             owner: session.owner_user_id().to_string(),
             session_id: session.id().to_string(),
             router,
-            cache: CommandResultCache::default(),
             faults: Mutex::new(faults.iter().copied().collect()),
             sent: Mutex::new(Vec::new()),
             _root: root,
@@ -127,7 +125,6 @@ impl SecondKernel {
             })),
             wire,
             Some(command_id),
-            &self.cache,
             &on_behalf_of,
             GATEWAY_KEY,
         )

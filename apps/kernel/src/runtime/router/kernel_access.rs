@@ -32,6 +32,18 @@ impl CommandRouter {
         command: &KernelCommand,
         request: &LocalDaemonRequest,
     ) -> Result<(), DaemonError> {
+        self.authorize_external_request_for_replay(command, request)?;
+        self.runtime_state
+            .authorize_prompt_attachment_role(command, request)
+    }
+
+    /// Policy and grant checks that remain valid even after an ephemeral
+    /// attachment has detached or been cleared by a kernel restart.
+    pub(super) fn authorize_external_request_for_replay(
+        &self,
+        command: &KernelCommand,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
         // These public routes are human frontend channels; agents use the
         // focus-admitted MCP seam. Refuse before generic session-grant lookup
         // so expired/foreign grants cannot flatten the same admission denial.
@@ -68,8 +80,7 @@ impl CommandRouter {
             self.runtime_state
                 .authorize_external_request(&authority, request)?;
         }
-        self.runtime_state
-            .authorize_prompt_attachment_role(command, request)
+        Ok(())
     }
 
     pub(crate) fn kernel_local_socket_path(&self) -> std::path::PathBuf {
