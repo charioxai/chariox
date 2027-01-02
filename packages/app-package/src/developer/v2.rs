@@ -164,7 +164,11 @@ pub(super) fn pack_directory(
             "manifest publisher key ID does not match the private signing key",
         ));
     }
-    let files = read_bundle_open(&bundle, limits, Some(fs::identity(&signing.file)?))?;
+    let files = read_bundle_open(
+        &bundle,
+        limits,
+        Some(fs::identity(&signing.file, private_key)?),
+    )?;
     let bytes = v2::pack(&manifest, &files, &signing.key, &[], limits)?;
     let policy = policy(
         TrustedPublisher {
