@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { isKernelAwayMessage, slicesResource, type KernelId, type Navigator, type SliceLogEntry, type SliceProviderAuthSummary, type SliceRecord } from "@chariox/terminal-domain"
 import { deleteSliceRequest, getSliceLogsRequest, getSliceRequest, listSlicesRequest, startSliceRequest, stopSliceRequest } from "@chariox/terminal-domain/slices"
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
+import { pollWhileVisible } from "../visible-poll.js"
 import { useDataStore } from "./data-context.js"
 import { useAction, useKeyedAction } from "./use-action.js"
 import { sliceFailureReason } from "./slice-failure.js"
@@ -277,9 +278,8 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
   useEffect(() => {
     if (!active || !kernelId || !movingIds) return
     let live = true
-    let timer: ReturnType<typeof setTimeout> | undefined
     const targetKernel = kernelId
-    const read = async () => {
+    const stop = pollWhileVisible(async () => {
       try {
         const next = await readKernelSlices(navigator, targetKernel)
         if (!live) return
@@ -287,11 +287,10 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
         setStarts(next.starts)
       } catch (error) {
         if (live) reportBackgroundReadError("slices.progress", error)
+        throw error
       }
-      if (live) timer = setTimeout(() => { void read() }, transitionReadMs)
-    }
-    void read()
-    return () => { live = false; clearTimeout(timer) }
+    }, { intervalMs: transitionReadMs })
+    return () => { live = false; stop() }
   }, [navigator, store, kernelId, active, movingIds])
 
   const loadInspection = useCallback(async (sliceId: string) => {
