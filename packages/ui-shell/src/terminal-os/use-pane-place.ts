@@ -4,6 +4,7 @@ import { useContext, useLayoutEffect, useMemo, useReducer, useRef, type RefObjec
 
 import { placeOfReader, readPanePlace, savePanePlace, scrollTopOfPlace, type PaneAddress, type PanePlace, type TurnBox } from "@chariox/terminal-os-model"
 import { PanePlaceContext } from "./pane-place-context.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "./page-screen-blank.js"
 import { reportUiError } from "./ui-error.js"
 import { END_GAP, hasBox } from "./use-pane-scroll.js"
 
@@ -76,14 +77,15 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
   turnLoaded.current = loaded
   const [, shown] = useReducer((count: number) => count + 1, 0)
   const hide = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const restoreControl = useRef<{ start: () => void; stop: () => void } | null>(null)
   const settle = () => { clearTimeout(hide.current); if (visit.current.settled) return; visit.current.settled = true; shown() }
   // The reader navigating (every input goes through the pane's `moved`) ends the restore: the pane shows where it is and asks for no further page.
-  moved.current = () => { visit.current.keeping = false; settle() }
+  moved.current = () => { visit.current.keeping = false; restoreControl.current?.stop(); settle() }
 
   useLayoutEffect(() => {
     const current = visit.current, pane = area.current
     // A restore under way when the pane loses its box starts again when the box comes back: its hold ran out unseen.
-    if (!laidOut && current.keeping && current.settled && current.target !== null && Date.now() <= current.until) { current.target = null; current.settled = false; shown() }
+    if (!laidOut && current.keeping && current.settled && current.target !== null && Date.now() <= current.until) { current.target = null; current.settled = false; restoreControl.current?.stop(); shown() }
     if (current.settled || !pane || !laidOut || history === "loading") return
     const saved = current.pending
     const turn = saved && saved !== "end" ? findTurnById(pane, saved.turnId) : undefined
@@ -95,6 +97,7 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
       current.until = Date.now() + HOLD_MS
       place(current.target, HOLD_MS)
       settle()
+      restoreControl.current?.start()
     } else if (history === "older" && current.pages < MOST_PAGES) {
       current.pages += 1
       pageOlder()
@@ -146,11 +149,63 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
       latest = null
       if (!saved.saved) reportUiError("pane-place.save", saved.reason)
     }
-    const onVisibilityChange = () => {
-      if (pane.ownerDocument.hidden) flush()
+    // The restore completes when the saved turn is whole, the place lies inside it and the pane stands there, with the turn
+    // measuring the same as one frame before. Until the hold runs out; a restore that did not complete by then is abandoned.
+    let frame = 0
+    const cancelRestore = () => {
+      if (!frame) return
+      if (typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(frame)
+      frame = 0
     }
+    const scheduleRestore = () => {
+      if (frame) return
+      const current = visit.current, saved = current.pending
+      if (!current.keeping || !saved || saved === "end" || current.target === null || Date.now() > current.until) return
+      if (pane.ownerDocument.hidden || pageScreenIsBlanked() || pane.closest("[hidden]")) return
+      if (typeof view.requestAnimationFrame === "function") {
+        frame = view.requestAnimationFrame(restored)
+      }
+    }
+    const restored = () => {
+      frame = 0
+      const current = visit.current, saved = current.pending
+      if (!current.keeping || !saved || saved === "end" || current.target === null || Date.now() > current.until) return
+      if (pane.ownerDocument.hidden || pageScreenIsBlanked() || pane.closest("[hidden]")) return
+      const box = findTurnById(pane, saved.turnId)
+      const target = current.target()
+      if (!box || target === null || target === undefined || !turnLoaded.current(saved.turnId)) {
+        current.seen = null
+        scheduleRestore()
+        return
+      }
+      const rect = box.getBoundingClientRect()
+      const measured = `${rect.height}:${pane.scrollTop + rect.top - pane.getBoundingClientRect().top}`
+      const stable = measured === current.seen
+      current.seen = measured
+      if (stable && saved.offset < rect.height && Math.abs(target - pane.scrollTop) <= 1) {
+        current.keeping = false
+        return
+      }
+      scheduleRestore()
+    }
+    const onVisibilityChange = () => {
+      if (pane.ownerDocument.hidden) {
+        cancelRestore()
+        flush()
+      } else {
+        scheduleRestore()
+      }
+    }
+    const stopBlankWatch = onPageScreenBlanked(() => {
+      if (pageScreenIsBlanked()) {
+        cancelRestore()
+        flush()
+      } else {
+        scheduleRestore()
+      }
+    })
     const scrolled = () => {
-      if (!visit.current.settled || visit.current.keeping || pane.ownerDocument.hidden || pane.closest("[hidden]")) return
+      if (!visit.current.settled || visit.current.keeping || pane.ownerDocument.hidden || pageScreenIsBlanked() || pane.closest("[hidden]")) return
       if (!scrollFrame) {
         // Capture immediately on the leading scroll while the pane still has layout,
         // then coalesce any further scroll events in the same frame into one trailing rAF.
@@ -164,32 +219,15 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
       clearTimeout(timer)
       timer = setTimeout(flush, SAVE_AFTER_MS)
     }
-    // The restore completes when the saved turn is whole, the place lies inside it and the pane stands there, with the turn
-    // measuring the same as one frame before. Until the hold runs out; a restore that did not complete by then is abandoned.
-    let frame = 0
-    const restored = () => {
-      const current = visit.current, saved = current.pending
-      if (!current.keeping || !saved || saved === "end") return
-      if (current.settled && (current.target === null || Date.now() > current.until)) return
-      frame = view.requestAnimationFrame(restored)
-      if (pane.ownerDocument.hidden || pane.closest("[hidden]")) return
-      const box = findTurnById(pane, saved.turnId)
-      const target = current.target?.()
-      if (!box || target === null || target === undefined || !turnLoaded.current(saved.turnId)) { current.seen = null; return }
-      const rect = box.getBoundingClientRect()
-      const measured = `${rect.height}:${pane.scrollTop + rect.top - pane.getBoundingClientRect().top}`
-      const stable = measured === current.seen
-      current.seen = measured
-      if (stable && saved.offset < rect.height && Math.abs(target - pane.scrollTop) <= 1) current.keeping = false
-    }
-    if (visit.current.keeping && visit.current.pending && visit.current.pending !== "end") {
-      frame = view.requestAnimationFrame(restored)
-    }
+    restoreControl.current = { start: scheduleRestore, stop: cancelRestore }
+    scheduleRestore()
     pane.addEventListener("scroll", scrolled, { passive: true })
     view.addEventListener("pagehide", flush)
     pane.ownerDocument.addEventListener("visibilitychange", onVisibilityChange)
     return () => {
-      view.cancelAnimationFrame(frame)
+      restoreControl.current = null
+      cancelRestore()
+      stopBlankWatch()
       pane.removeEventListener("scroll", scrolled)
       view.removeEventListener("pagehide", flush)
       pane.ownerDocument.removeEventListener("visibilitychange", onVisibilityChange)
