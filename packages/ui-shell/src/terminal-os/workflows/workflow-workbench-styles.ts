@@ -1868,4 +1868,42 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
     overflow-wrap: anywhere;
   }
 }
+@media (max-width: 700px) {
+  .terminal-os .workflow-canvas-add {
+    width: var(--touch-target);
+    height: var(--touch-target);
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+  .terminal-os .workflow-code-page footer,
+  .terminal-os .workflow-trigger-row,
+  .terminal-os .workflow-trigger-row > span:last-child {
+    flex-wrap: wrap;
+  }
+  .terminal-os .workflow-code-page footer button:nth-child(3) {
+    margin-left: 0;
+  }
+  .terminal-os :is(.workflow-code-page footer, .workflow-trigger-row) :is(button.button-secondary.button-compact.button-compact, button.button-inverted.button-compact.button-compact, button.button-danger.button-compact.button-compact, button:not(.button-inverted)),
+  .terminal-os .workflow-endpoint-weekdays button.button-secondary.button-compact.button-compact,
+  .terminal-os .workflow-node-schema-picker > summary.button-secondary.button-secondary,
+  .terminal-os .workflow-node-schema-picker .agent-option-choice {
+    height: auto;
+    min-height: var(--touch-target);
+    box-sizing: border-box;
+  }
+  .terminal-os .workflow-endpoint-weekdays button.button-secondary.button-compact.button-compact {
+    min-width: var(--touch-target);
+  }
+  .terminal-os .workflow-endpoint-advanced > summary {
+    display: flex;
+    align-items: center;
+    min-height: var(--touch-target);
+  }
+  .terminal-os .workflow-node-schema-option .pane-action {
+    width: var(--touch-target);
+    height: var(--touch-target);
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+}
 ` + responsibleStyles
