@@ -73,6 +73,11 @@ export const subAgentStyles = `
 .terminal-os .inner-panel-collapsed .sub-agent-tree-open.active { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
 .terminal-os .inner-panel-collapsed .sub-agent-tree-open .compact-item-initial { display: block; font-weight: 600; color: var(--ink); }
 .terminal-os .inner-panel-collapsed .sub-agent-tree-state { position: static; width: auto; height: auto; }
+@media (max-width: 700px) {
+  .terminal-os .sub-agent-tree-row,
+  .terminal-os .sub-agent-tree-open { min-height: var(--touch-target); }
+  .terminal-os .sub-agent-tree-toggle { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+}
 
 /* Reduced 7-item footer on the Sub-agents sub-view. */
 .terminal-os .room-window-footer[data-sub-agents-footer] { justify-content: flex-start; }
