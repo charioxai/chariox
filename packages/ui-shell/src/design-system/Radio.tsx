@@ -3,6 +3,6 @@
 import { forwardRef, type InputHTMLAttributes } from "react"
 
 /** One choice in a group where only one may be active at a time. */
-export const Radio = forwardRef<HTMLInputElement, Omit<InputHTMLAttributes<HTMLInputElement>, "type">>(function Radio(props, ref) {
-  return <input ref={ref} type="radio" {...props} />
+export const Radio = forwardRef<HTMLInputElement, Omit<InputHTMLAttributes<HTMLInputElement>, "type">>(function Radio({ className, ...rest }, ref) {
+  return <input ref={ref} type="radio" className={className ? `ds-radio ${className.trim()}` : "ds-radio"} {...rest} />
 })

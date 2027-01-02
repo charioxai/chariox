@@ -3,6 +3,7 @@
 // Settings → Machines → Account: what other accounts have on this device, and bringing them to the signed-in one (row 1900).
 // The approvals are the person's own, given in the browser: none of these controls is a UI action.
 import { Overlay } from "./overlay.js"
+import { Radio } from "../design-system/Radio.js"
 import { ShellLink } from "./shell-link.js"
 import { useStore } from "./use-store.js"
 import type { AccountJoinApp, AccountJoinLine } from "@chariox/kernel-client/account-join"
@@ -122,7 +123,7 @@ const AppChoice = memo(function AppChoice({ joining, state, app, nameOf }: { rea
     <fieldset className="settings-account-app-choice" data-choose-app={app.app} disabled={state.joining}>
       <legend>Whose {app.name} goes on?</legend>
       {app.accounts.map(account => <label key={account}>
-        <input type="radio" name={`account-join-${app.app}`} value={account} checked={state.choices[app.app] === account} onChange={() => joining.choose(app.app, account)} /> {nameOf(account)}
+        <Radio name={`account-join-${app.app}`} value={account} checked={state.choices[app.app] === account} onChange={() => joining.choose(app.app, account)} /> {nameOf(account)}
       </label>)}
       <small className="settings-account-hint">Several accounts have something stored in {app.name}. The other one is put aside: it stays stored on this device, but is not shown, and its connected accounts and permissions end.</small>
     </fieldset>
