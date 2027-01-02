@@ -1397,3 +1397,69 @@ async fn row_2410_list_owner_interactions_surfaces_expired_deadline_and_clears_a
         "answering extend_limit clears the deadline status from GetSessionState"
     );
 }
+
+#[tokio::test]
+async fn a_limit_in_another_room_tells_the_parent_in_its_own_room_once() {
+    check_parent_notice_across_rooms("deadline-apart", false).await;
+}
+
+#[tokio::test]
+async fn an_old_misplaced_notice_does_not_hide_the_parents_notice() {
+    check_parent_notice_across_rooms("deadline-misplaced", true).await;
+}
+
+async fn check_parent_notice_across_rooms(label: &str, misplaced: bool) {
+    use crate::durable_state::agent_lifecycle::{occurrence, Operation};
+
+    let team = super::child_finished::team_apart(label).await;
+    assert_ne!(team.room, team.child_room);
+    let store = &team.runtime.owned.durable_state_store;
+    let at = crate::session::unix_epoch_ms() - 1;
+    let source = format!("deadline:{}", team.child);
+    let id = format!("{at}:ended");
+    store
+        .agent_lifecycle(Operation::SetDeadline {
+            room: team.child_room.clone(),
+            agent: team.child.clone(),
+            deadline: Some(at),
+        })
+        .unwrap();
+    if misplaced {
+        store
+            .agent_lifecycle(Operation::Occur(occurrence(
+                &team.child_room,
+                &team.parent,
+                &source,
+                &id,
+                "child_time_limit_ended",
+                serde_json::json!({"child_agent_id": team.child, "deadline_ms": at}),
+            )))
+            .unwrap();
+    }
+    let notices = |room: &str| {
+        store
+            .agent_inbox_occurrence(room, &team.parent, &id)
+            .unwrap()
+    };
+    let before = notices(&team.child_room);
+    for _ in 0..2 {
+        team.runtime
+            .tell_parent_limit_ended(&team.child_room, &team.child)
+            .await;
+    }
+    let received = notices(&team.room);
+    let wrong = notices(&team.child_room);
+    assert_eq!(
+        (received.len(), wrong.len()),
+        (1, usize::from(misplaced)),
+        "notices in the parent's Room and the helper's Room"
+    );
+    assert_eq!(received[0].kind, "child_time_limit_ended");
+    assert_eq!(received[0].source_id, source);
+    assert_eq!(received[0].payload["child_agent_id"], team.child);
+    assert!(received[0].urgent);
+    if misplaced {
+        assert_eq!(wrong[0].sequence, before[0].sequence);
+        assert_eq!(wrong[0].payload, before[0].payload);
+    }
+}
