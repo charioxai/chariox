@@ -492,6 +492,7 @@ async fn review976_completed_projection_skips_replay_until_lease_identity_change
         }],
         notices: Vec::new(),
         completions: Vec::new(),
+        claimed_steer_prompt_ids: Vec::new(),
     };
     assert!(
         crate::app::RemoteLeaseRuntime::new(&mut app)

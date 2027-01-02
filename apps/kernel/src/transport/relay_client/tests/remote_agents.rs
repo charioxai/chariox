@@ -3384,6 +3384,7 @@ async fn remote_machine_agents_execute_prompts_through_the_home_session_async(
             home_prompt_id: Some(promoted.id().to_string()),
             provider_termination: None,
         }],
+        claimed_steer_prompt_ids: Vec::new(),
     };
     let encrypted = relay_crypto::encrypt_payload_for_peer(
         &config_worker.relay_private_key,

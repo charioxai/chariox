@@ -495,6 +495,7 @@ async fn remote_runtime_projection_records_metaagent_turn_completion_event() {
                     home_prompt_id: None,
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await

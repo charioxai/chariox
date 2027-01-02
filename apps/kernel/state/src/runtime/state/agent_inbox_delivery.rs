@@ -258,8 +258,6 @@ impl KernelRuntimeState {
             if target.archived() {
                 return Ok(InboxDeliveryOutcome::Settled);
             }
-            self.owned
-                .reconcile_reclaimed_antigravity_steers(room, agent);
             let leased = target.remote_execution().is_some();
             // Row 554: a queued message waits for a next turn that nothing will start for an idle agent
             // with nothing armed, so it starts that turn.
@@ -752,8 +750,20 @@ impl KernelRuntimeState {
                     return Ok(InboxDeliveryOutcome::Settled);
                 }
             };
-            self.owned.record_woken_waits(&waiting, &attempt);
-            self.mark_prompt_events_shown(room, agent, &shown)?;
+            let defer_steer_claim = steer.as_ref().is_some_and(|dispatch| {
+                self.owned
+                    .provider_store
+                    .get_run(&dispatch.provider_run_id)
+                    .ok()
+                    .is_some_and(|run| {
+                        crate::provider::canonical_provider_family(run.adapter_key())
+                            == Some("antigravity")
+                    })
+            });
+            if !defer_steer_claim {
+                self.owned.record_woken_waits(&waiting, &attempt);
+                self.mark_prompt_events_shown(room, agent, &shown)?;
+            }
             let payment_binding = self.bind_outlived_payment_approvals_for_delivery(
                 room,
                 agent,

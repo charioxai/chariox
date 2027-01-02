@@ -28,10 +28,8 @@ pub use state::{
 pub use steer_hooks::AFTER_STEER_PUBLISH_BEFORE_FENCE;
 pub use steer_hooks::{
     attach_antigravity_steer_hooks, cleanup_antigravity_steer_hook_dir,
-    note_antigravity_yield_requested, record_reclaimed_antigravity_steers,
-    restore_reclaimed_antigravity_steer, strip_antigravity_steer_hook_args,
-    take_all_reclaimed_antigravity_steers, take_reclaimed_antigravity_steers,
-    ReclaimedAntigravitySteer, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    note_antigravity_yield_requested, strip_antigravity_steer_hook_args,
+    ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
 #[cfg(test)]
@@ -6689,10 +6687,8 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[test]
-    fn row3324_reclaim_pending_steers_on_abort_begin_turn_drop_and_not_when_hook_claimed() {
-        let dir = crate::test_temp_dir::TestTempDir::new("row3324-reclaim-unit");
-        let room_id = "room-r3324-unit";
-        let agent_id = "agent-r3324-unit";
+    fn row3324_steer_hook_records_positive_claim_and_discard_preserves_in_flight_claimed_files() {
+        let dir = crate::test_temp_dir::TestTempDir::new("row3324-claim-unit");
         let mut launch = ProviderLaunchResult {
             endpoint_mode: AgentEndpointMode::Managed,
             process_label: "antigravity:acp".to_string(),
@@ -6710,9 +6706,6 @@ for line in sys.stdin:
         let hook_root = hook_guard.path().to_path_buf();
         hook_guard.persist_for_launch();
 
-        // Drain any leftover entries for this synthetic pair.
-        let _ = super::take_reclaimed_antigravity_steers(room_id, agent_id);
-
         let mut channel = super::steer_hooks::AntigravitySteerChannel::from_env(
             "run-r3324-unit",
             &launch.pty_env,
@@ -6720,18 +6713,12 @@ for line in sys.stdin:
         .expect("steer channel");
 
         // (1) Enqueue two steers: claim the first via PreInvocation hook, leave the second
-        // unclaimed -> begin_turn must reclaim ONLY the unclaimed prompt_id.
+        // unclaimed -> taken/ records ONLY the hook-claimed prompt_id, never the unclaimed one.
         let env_claimed = PromptEnvelope::new("claimed steer", "", Vec::new(), Default::default())
             .with_steering(true)
             .with_prompt_id("prompt-claimed-1");
         channel
-            .enqueue_steer(
-                "run-r3324-unit",
-                Some(room_id),
-                Some(agent_id),
-                &env_claimed,
-                None,
-            )
+            .enqueue_steer("run-r3324-unit", &env_claimed, None)
             .expect("enqueue claimed");
         let mut hook_child = std::process::Command::new("node")
             .arg("./chariox-steer-hook.mjs")
@@ -6760,41 +6747,34 @@ for line in sys.stdin:
                 .with_steering(true)
                 .with_prompt_id("prompt-unclaimed-2");
         channel
-            .enqueue_steer(
-                "run-r3324-unit",
-                Some(room_id),
-                Some(agent_id),
-                &env_unclaimed,
-                None,
-            )
+            .enqueue_steer("run-r3324-unit", &env_unclaimed, None)
             .expect("enqueue unclaimed");
 
+        // (2) Simulate an in-flight hook holding a file inside `claimed/` while `begin_turn` /
+        // `discard_pending_steers` runs: the in-flight `claimed/` file must NOT be deleted until
+        // `clear_claimed_dir_after_child_exit` runs after the child stops.
+        let in_flight_claimed = hook_root.join("claimed").join("in-flight-hook.json");
+        fs::write(&in_flight_claimed, br#"{"userMessage":"in flight"}"#).expect("write claimed");
+
         channel.begin_turn();
+        assert!(
+            in_flight_claimed.exists(),
+            "begin_turn/discard_pending_steers must never delete an in-flight hook's claimed/ file"
+        );
         assert_eq!(
-            super::take_reclaimed_antigravity_steers(room_id, agent_id),
-            vec!["prompt-unclaimed-2".to_string()],
-            "begin_turn must reclaim only unclaimed pending/ steers, never hook-claimed ones"
+            channel.take_claimed_steer_prompt_ids(),
+            vec!["prompt-claimed-1".to_string()],
+            "only hook-claimed steers must produce positive claim receipts in taken/"
+        );
+        assert!(
+            channel.take_claimed_steer_prompt_ids().is_empty(),
+            "taken/ claim receipts must drain once"
         );
 
-        // (2) Drop (simulating provider restart / clear_runtime) must reclaim pending/ BEFORE
-        // cleaning up the hook directory.
-        let env_drop = PromptEnvelope::new("dropped steer", "", Vec::new(), Default::default())
-            .with_steering(true)
-            .with_prompt_id("prompt-dropped-3");
-        channel
-            .enqueue_steer(
-                "run-r3324-unit",
-                Some(room_id),
-                Some(agent_id),
-                &env_drop,
-                None,
-            )
-            .expect("enqueue dropped");
-        drop(channel);
-        assert_eq!(
-            super::take_reclaimed_antigravity_steers(room_id, agent_id),
-            vec!["prompt-dropped-3".to_string()],
-            "dropping AntigravitySteerChannel must reclaim pending/ steers before cleanup"
+        channel.clear_claimed_dir_after_child_exit();
+        assert!(
+            !in_flight_claimed.exists(),
+            "clear_claimed_dir_after_child_exit must clean leftover claimed/ files after child exit"
         );
     }
 }

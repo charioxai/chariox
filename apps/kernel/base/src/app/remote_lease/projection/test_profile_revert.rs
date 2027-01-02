@@ -82,6 +82,7 @@ fn a_lagging_previous_provider_run_keeps_the_switched_profile() {
         output_chunks: Vec::new(),
         notices: Vec::new(),
         completions: Vec::new(),
+        claimed_steer_prompt_ids: Vec::new(),
     };
     assert!(
         crate::app::RemoteLeaseRuntime::new(&mut app)
@@ -176,6 +177,7 @@ fn a_lagging_same_provider_managed_run_keeps_mid_turn_effort_and_model() {
         output_chunks: Vec::new(),
         notices: Vec::new(),
         completions: Vec::new(),
+        claimed_steer_prompt_ids: Vec::new(),
     };
     assert!(
         crate::app::RemoteLeaseRuntime::new(&mut app)

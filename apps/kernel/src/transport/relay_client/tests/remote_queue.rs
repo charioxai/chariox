@@ -349,6 +349,7 @@ fn remote_completion_dispatches_prompts_queued_by_detached_clients() {
                 home_prompt_id: Some(first.id().to_string()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         let encrypted = relay_crypto::encrypt_payload_for_peer(
             &fixture.config_worker.relay_private_key,

@@ -1139,6 +1139,7 @@ mod mp11_drain_tests {
             output_chunks: vec![],
             notices: vec![],
             completions: vec![],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         assert!(projection_reply_matches("home", "agent", "run", &event));
         assert!(!projection_reply_matches("foreign", "agent", "run", &event));
@@ -1197,6 +1198,7 @@ mod mp11_drain_tests {
                 provider_termination: None,
                 failure: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         assert!(intermediate_receipt_projection_matches(
             &dispatch,

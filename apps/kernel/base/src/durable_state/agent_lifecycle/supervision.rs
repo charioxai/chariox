@@ -1348,6 +1348,7 @@ fn cancel_task(
         }
         _ => {
             cancel_intent(tx, &mut t, reason)?;
+            super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &t.prompt_id)?;
             t.revision += 1;
             save(tx, &t)?;
         }

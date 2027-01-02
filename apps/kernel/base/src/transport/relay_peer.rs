@@ -304,7 +304,12 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
+/// Peer 501 (row 3324): `RelayPeerEvent::LeasedRuntimeProjection` adds optional `claimed_steer_prompt_ids`
+/// so leased Antigravity workers project positive hook/continuation steer claims back home.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 501;
+/// Minimum peer protocol version whose leased workers project `claimed_steer_prompt_ids` for
+/// Antigravity hook-claimed steers. Older workers receive deferred next-turn delivery instead.
+pub const RELAY_PEER_PROTOCOL_VERSION_STEER_CLAIMS: u32 = 501;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2400,6 +2405,10 @@ pub enum RelayPeerEvent {
         #[serde(flatten, with = "projected_notices_wire")]
         notices: Vec<RelayProjectedNotice>,
         completions: Vec<RelayProjectedCompletion>,
+        /// Home steer prompt IDs positively claimed by the worker's provider (for example
+        /// Antigravity hook receipts or merged/continuation `session/prompt` dispatches).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        claimed_steer_prompt_ids: Vec<String>,
     },
 }
 
@@ -2636,6 +2645,7 @@ mod tests {
             output_chunks: Vec::new(),
             notices: Vec::new(),
             completions: vec![completion],
+            claimed_steer_prompt_ids: Vec::new(),
         })
         .unwrap();
         // Only timestamps vary in these otherwise real populated runtime wires.
@@ -2699,7 +2709,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
+            "13ca1c42a387501167175f656ff446c7ec2e0b3d619aedbac83b842f76f5b93b",
         );
     }
 
@@ -2726,6 +2736,7 @@ mod tests {
             output_chunks: Vec::new(),
             notices,
             completions: Vec::new(),
+            claimed_steer_prompt_ids: Vec::new(),
         };
         let sent = event(vec![
             RelayProjectedNotice::status("calm"),

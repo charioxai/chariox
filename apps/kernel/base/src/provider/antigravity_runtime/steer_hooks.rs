@@ -21,6 +21,7 @@ pub const ANTIGRAVITY_STEER_HOOK_PREFIX: &str = "chariox-antigravity-steer-";
 const HOOK_SCRIPT_NAME: &str = "chariox-steer-hook.mjs";
 const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
+const TAKEN_DIR_NAME: &str = "taken";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
 const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
 const BOUNCE_ON_PAUSE_FILE_NAME: &str = "bounce-on-pause";
@@ -31,85 +32,6 @@ const REAL_BG_ACTIVE_FILE_NAME: &str = "real-bg-active";
 fn active_steer_channels() -> &'static Mutex<BTreeMap<String, PathBuf>> {
     static REGISTRY: OnceLock<Mutex<BTreeMap<String, PathBuf>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReclaimedAntigravitySteer {
-    pub room_id: String,
-    pub agent_id: String,
-    pub prompt_id: String,
-}
-
-type ReclaimedSteerMap = BTreeMap<(String, String), Vec<String>>;
-
-fn reclaimed_steers() -> &'static Mutex<ReclaimedSteerMap> {
-    static STORE: OnceLock<Mutex<ReclaimedSteerMap>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-/// Records unclaimed Antigravity steer prompt ids that were pulled back from `pending/`
-/// without being claimed by a hook or delivered via `session/prompt`, so the runtime can
-/// revert their durable inbox rows back to `pending` for the next turn.
-pub fn record_reclaimed_antigravity_steers(steers: &[UnclaimedAntigravitySteer]) {
-    let mut store = reclaimed_steers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for steer in steers {
-        let (Some(room_id), Some(agent_id), Some(prompt_id)) = (
-            steer.room_id.as_deref().filter(|value| !value.is_empty()),
-            steer.agent_id.as_deref().filter(|value| !value.is_empty()),
-            steer.prompt_id.as_deref().filter(|value| !value.is_empty()),
-        ) else {
-            continue;
-        };
-        let prompts = store
-            .entry((room_id.to_string(), agent_id.to_string()))
-            .or_default();
-        if !prompts.iter().any(|existing| existing == prompt_id) {
-            prompts.push(prompt_id.to_string());
-        }
-    }
-}
-
-pub fn restore_reclaimed_antigravity_steer(room_id: String, agent_id: String, prompt_id: String) {
-    if room_id.is_empty() || agent_id.is_empty() || prompt_id.is_empty() {
-        return;
-    }
-    let mut store = reclaimed_steers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let prompts = store.entry((room_id, agent_id)).or_default();
-    if !prompts.iter().any(|existing| existing == &prompt_id) {
-        prompts.push(prompt_id);
-    }
-}
-
-pub fn take_reclaimed_antigravity_steers(room_id: &str, agent_id: &str) -> Vec<String> {
-    reclaimed_steers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&(room_id.to_string(), agent_id.to_string()))
-        .unwrap_or_default()
-}
-
-pub fn take_all_reclaimed_antigravity_steers() -> Vec<ReclaimedAntigravitySteer> {
-    let entries = {
-        let mut store = reclaimed_steers()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::take(&mut *store)
-    };
-    let mut out = Vec::new();
-    for ((room_id, agent_id), prompt_ids) in entries {
-        for prompt_id in prompt_ids {
-            out.push(ReclaimedAntigravitySteer {
-                room_id: room_id.clone(),
-                agent_id: agent_id.clone(),
-                prompt_id,
-            });
-        }
-    }
-    out
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -174,8 +96,6 @@ pub struct UnclaimedAntigravitySteer {
     pub user_message: String,
     pub system_message: Option<String>,
     pub prompt_id: Option<String>,
-    pub room_id: Option<String>,
-    pub agent_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -236,7 +156,7 @@ impl AntigravitySteerChannel {
     }
 
     pub fn begin_turn(&mut self) {
-        self.reclaim_pending_steers();
+        self.discard_pending_steers();
         self.clear_stop_allowed();
         self.clear_continuation_paused();
         self.clear_turn_pause_markers();
@@ -295,17 +215,52 @@ impl AntigravitySteerChannel {
         Some(modified.elapsed().unwrap_or(Duration::ZERO))
     }
 
-    /// Atomically pulls back any unclaimed `pending/*.json` steers (never racing hooks that
-    /// already moved a steer into `claimed/`), records their inbox prompt ids for durable
-    /// requeueing, and cleans up leftover `claimed/` files.
-    pub fn reclaim_pending_steers(&self) -> usize {
-        let unclaimed = self.take_unclaimed_steers();
-        let count = unclaimed.len();
-        if count > 0 {
-            record_reclaimed_antigravity_steers(&unclaimed);
-        }
+    /// Atomically pulls back any unclaimed `pending/*.json` steers without touching `claimed/`
+    /// so an in-flight hook that already renamed a file into `claimed/` can still read it.
+    pub fn discard_pending_steers(&self) -> usize {
+        self.take_unclaimed_steers().len()
+    }
+
+    /// Removes leftover files from `claimed/` only after the child process (and its hooks)
+    /// have been stopped.
+    pub fn clear_claimed_dir_after_child_exit(&self) {
         clear_directory_files(&self.claimed_dir());
-        count
+    }
+
+    /// Drains positive claim receipts written by `steer_hook.mjs` into `taken/` right before
+    /// emitting injected steers to Antigravity.
+    pub fn take_claimed_steer_prompt_ids(&self) -> Vec<String> {
+        let taken_dir = self.taken_dir();
+        let Ok(entries) = fs::read_dir(&taken_dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
+            .collect();
+        names.sort();
+
+        let mut prompt_ids = Vec::new();
+        for name in names {
+            let path = taken_dir.join(&name);
+            if let Ok(raw) = fs::read(&path) {
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if let Some(prompt_id) = parsed
+                        .get("promptId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        if !prompt_ids.iter().any(|existing| existing == prompt_id) {
+                            prompt_ids.push(prompt_id.to_string());
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_file(&path);
+        }
+        prompt_ids
     }
 
     pub fn take_unclaimed_steers(&self) -> Vec<UnclaimedAntigravitySteer> {
@@ -351,24 +306,10 @@ impl AntigravitySteerChannel {
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                         .map(str::to_string);
-                    let room_id = parsed
-                        .get("roomId")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string);
-                    let agent_id = parsed
-                        .get("agentId")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string);
                     unclaimed.push(UnclaimedAntigravitySteer {
                         user_message,
                         system_message,
                         prompt_id,
-                        room_id,
-                        agent_id,
                     });
                 }
             }
@@ -380,26 +321,15 @@ impl AntigravitySteerChannel {
     pub fn enqueue_steer(
         &mut self,
         provider_run_id: &str,
-        room_id: Option<&str>,
-        agent_id: Option<&str>,
         envelope: &PromptEnvelope,
         attachment_root: Option<&Path>,
     ) -> Result<(), DaemonError> {
-        self.enqueue_steer_with_pause_fence(
-            provider_run_id,
-            room_id,
-            agent_id,
-            envelope,
-            attachment_root,
-            false,
-        )
+        self.enqueue_steer_with_pause_fence(provider_run_id, envelope, attachment_root, false)
     }
 
     pub fn enqueue_steer_with_pause_fence(
         &mut self,
         provider_run_id: &str,
-        room_id: Option<&str>,
-        agent_id: Option<&str>,
         envelope: &PromptEnvelope,
         attachment_root: Option<&Path>,
         reject_on_continuation_paused: bool,
@@ -444,8 +374,6 @@ impl AntigravitySteerChannel {
             "userMessage": user_message,
             "systemMessage": system_message,
             "promptId": envelope.prompt_id,
-            "roomId": room_id,
-            "agentId": agent_id,
         });
         let serialized = serde_json::to_vec(&payload).map_err(|error| {
             DaemonError::LocalTransport {
@@ -529,6 +457,10 @@ impl AntigravitySteerChannel {
         self.root.join(CLAIMED_DIR_NAME)
     }
 
+    fn taken_dir(&self) -> PathBuf {
+        self.root.join(TAKEN_DIR_NAME)
+    }
+
     fn stop_allowed_path(&self) -> PathBuf {
         self.root.join(STOP_ALLOWED_FILE_NAME)
     }
@@ -556,7 +488,6 @@ impl AntigravitySteerChannel {
 
 impl Drop for AntigravitySteerChannel {
     fn drop(&mut self) {
-        self.reclaim_pending_steers();
         let mut registry = active_steer_channels()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -602,6 +533,10 @@ pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, 
     create_private_dir(
         &root.path().join(CLAIMED_DIR_NAME),
         "prepare antigravity steer claimed dir",
+    )?;
+    create_private_dir(
+        &root.path().join(TAKEN_DIR_NAME),
+        "prepare antigravity steer taken dir",
     )?;
 
     write_private_file(

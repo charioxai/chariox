@@ -1305,6 +1305,7 @@ mod receipt_reconciliation {
                             home_prompt_id: Some(prompt_id.clone()),
                             provider_termination: None,
                         }],
+                        claimed_steer_prompt_ids: Vec::new(),
                     }),
                 },
             )
@@ -1756,6 +1757,7 @@ mod receipt_reconciliation {
                             home_prompt_id: Some(listener_prompt_id),
                             provider_termination: None,
                         }],
+                        claimed_steer_prompt_ids: Vec::new(),
                     }),
                 },
             )
@@ -3747,6 +3749,7 @@ mod receipt_reconciliation {
                         provider_termination: None,
                         failure: None,
                     }],
+                    claimed_steer_prompt_ids: Vec::new(),
                 }),
                 projection_sequence: Some(1),
             };
@@ -4769,6 +4772,7 @@ mod receipt_reconciliation {
                 home_prompt_id: Some(dispatch.prompt_id.clone()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         assert!(completed_receipt_projection_matches(
             &dispatch,
@@ -4792,6 +4796,7 @@ mod receipt_reconciliation {
                 home_prompt_id: Some("another-home-prompt".to_string()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         assert!(!completed_receipt_projection_matches(
             &dispatch,
@@ -5124,6 +5129,7 @@ fn completed_worker_projection(
             home_prompt_id: Some(home_prompt_id.to_string()),
             provider_termination: None,
         }],
+        claimed_steer_prompt_ids: Vec::new(),
     }
 }
 
@@ -5810,6 +5816,7 @@ mod projection_drain {
                 output_chunks: Vec::new(),
                 notices: Vec::new(),
                 completions: Vec::new(),
+                claimed_steer_prompt_ids: Vec::new(),
             }
         };
         let bound = crate::agent::RemoteAgentBinding {
@@ -5928,6 +5935,7 @@ mod projection_drain {
                     output_chunks: Vec::new(),
                     notices: Vec::new(),
                     completions,
+                    claimed_steer_prompt_ids: Vec::new(),
                 }
             };
         assert_eq!(
@@ -9223,6 +9231,7 @@ mod projection_acknowledgement {
                 }],
                 notices: Vec::new(),
                 completions: Vec::new(),
+                claimed_steer_prompt_ids: Vec::new(),
             }),
             projection_sequence: Some(1),
         }
@@ -9379,6 +9388,7 @@ mod projection_acknowledgement {
                 } else {
                     Vec::new()
                 },
+                claimed_steer_prompt_ids: Vec::new(),
             }),
             projection_sequence: Some(sequence),
         }
@@ -9758,6 +9768,7 @@ mod projection_acknowledgement {
                 output_chunks: Vec::new(),
                 notices: Vec::new(),
                 completions: Vec::new(),
+                claimed_steer_prompt_ids: Vec::new(),
             }),
             projection_sequence: Some(1),
         };

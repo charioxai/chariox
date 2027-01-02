@@ -1133,10 +1133,38 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
             }
         }
+        let claimed_steer_backing_prompt = receipt_backing_prompt_id
+            .as_deref()
+            .or(workflow_backing_prompt_id.as_deref())
+            .or_else(|| backing_active_prompt.as_ref().map(|prompt| prompt.id()))
+            .or_else(|| completed_turn.as_ref().map(|turn| turn.prompt_id.as_str()))
+            .or(home_prompt_id.as_deref());
+        let all_claimed_steers = if let Some(backing_prompt) = claimed_steer_backing_prompt {
+            self.app
+                .durable_state_store()
+                .provider_claimed_steers(provider_run_id, backing_prompt)?
+        } else {
+            Vec::new()
+        };
+        let claimed_steer_prompt_ids = if all_claimed_steers.is_empty() {
+            Vec::new()
+        } else if !completions.is_empty() || replay_settled_completion {
+            // Turn completion / replay always carries every claimed steer so home marks them
+            // shown before `unread_steers::turn_ended` runs, even if an earlier mid-turn
+            // projection was skipped or home restarted.
+            all_claimed_steers
+        } else {
+            let delivery = self.projection_delivery(leased_agent_id);
+            all_claimed_steers
+                .into_iter()
+                .filter(|id| !delivery.is_claimed_steer_projected(id))
+                .collect()
+        };
         if output_chunks.is_empty()
             && notices.is_empty()
             && completions.is_empty()
             && prompts.is_empty()
+            && claimed_steer_prompt_ids.is_empty()
             && !provider_run_changed
             && !(replay_settled_completion && provider_run.is_some())
         {
@@ -1175,10 +1203,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 ));
             }
         }
-        if !projected_notice_sequences.is_empty() {
+        if !projected_notice_sequences.is_empty() || !claimed_steer_prompt_ids.is_empty() {
             let delivery = self.projection_delivery(leased_agent_id);
             for sequence in projected_notice_sequences {
                 delivery.note_projected_notice(sequence);
+            }
+            for prompt_id in &claimed_steer_prompt_ids {
+                delivery.note_projected_claimed_steer(prompt_id);
             }
         }
         Ok(Some((
@@ -1192,6 +1223,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 output_chunks,
                 notices,
                 completions,
+                claimed_steer_prompt_ids,
             },
         )))
     }
@@ -1444,6 +1476,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             output_chunks,
             notices,
             completions,
+            claimed_steer_prompt_ids: _,
         } = event;
         let accounting_pending = provider_run
             .as_ref()
@@ -5328,6 +5361,7 @@ mod explicit_completion_tests {
                         home_prompt_id: Some(active_prompt_id),
                         provider_termination: None,
                     }],
+                    claimed_steer_prompt_ids: Vec::new(),
                 },
             )
             .expect("completion should admit the detached ordinary head");
@@ -5401,6 +5435,7 @@ mod explicit_completion_tests {
                         home_prompt_id: Some(ordinary.id().to_string()),
                         provider_termination: None,
                     }],
+                    claimed_steer_prompt_ids: Vec::new(),
                 },
             )
             .expect("ordinary completion should advance the workflow");
@@ -5541,6 +5576,7 @@ mod mp11_projection_admission_tests {
                         home_prompt_id: Some(prompt.id().into()),
                         provider_termination: None,
                     }],
+                    claimed_steer_prompt_ids: Vec::new(),
                 },
             )
             .unwrap();
@@ -5620,6 +5656,7 @@ mod mp11_projection_admission_tests {
                         ],
                         notices: vec![],
                         completions: vec![],
+                        claimed_steer_prompt_ids: Vec::new(),
                     },
                 )
                 .unwrap();
@@ -5724,6 +5761,7 @@ mod mp11_projection_admission_tests {
                             output_chunks: chunks,
                             notices: vec![],
                             completions: vec![],
+                            claimed_steer_prompt_ids: Vec::new(),
                         },
                     )
                     .unwrap();
@@ -5816,6 +5854,7 @@ mod mp11_projection_admission_tests {
                         output_chunks: vec![],
                         notices: vec![],
                         completions: vec![],
+                        claimed_steer_prompt_ids: Vec::new(),
                     },
                 )
                 .unwrap()
@@ -5869,6 +5908,7 @@ mod mp11_projection_admission_tests {
                         "foreign-notice",
                     )],
                     completions: Vec::new(),
+                    claimed_steer_prompt_ids: Vec::new(),
                 },
             )
             .unwrap();

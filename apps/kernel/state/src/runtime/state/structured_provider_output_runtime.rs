@@ -590,9 +590,6 @@ impl KernelRuntimeState {
     ) -> Result<crate::provider::ProviderPromptSignalBatch, DaemonError> {
         let owned = &self.owned;
         let provider_run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
-        if let Some(agent_id) = provider_run.agent_instance_id() {
-            owned.reconcile_reclaimed_antigravity_steers(session_id, agent_id);
-        }
         let session = owned.session_store.get_session(session_id)?;
         reject_workflow_publication_opencode_model_substitution(
             session.is_hidden() && !session.workflow_publications().is_empty(),
@@ -975,6 +972,26 @@ impl KernelRuntimeState {
         } else {
             None
         };
+        if let Some(agent_id) = provider_run.agent_instance_id() {
+            let mut claimed_steers = std::mem::take(&mut poll_result.claimed_steer_prompt_ids);
+            for prompt_id in owned
+                .provider_store
+                .take_antigravity_claimed_steers(provider_run_id)
+            {
+                if !claimed_steers.iter().any(|existing| existing == &prompt_id) {
+                    claimed_steers.push(prompt_id);
+                }
+            }
+            if !claimed_steers.is_empty() {
+                self.apply_claimed_antigravity_steers(
+                    session_id,
+                    agent_id,
+                    Some(provider_run_id),
+                    active_prompt.as_ref().map(|prompt| prompt.id()),
+                    &claimed_steers,
+                );
+            }
+        }
         if let (Some(agent_id), Some(prompt)) =
             (provider_run.agent_instance_id(), active_prompt.as_ref())
         {

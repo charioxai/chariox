@@ -61,6 +61,7 @@ fn drain_without_a_projection_acknowledgement_is_refused() {
             output_chunks: Vec::new(),
             notices: Vec::new(),
             completions: Vec::new(),
+            claimed_steer_prompt_ids: Vec::new(),
         }),
         projection_sequence: Some(4),
     };
@@ -169,6 +170,7 @@ async fn incoming_peer_events_project_runtime_to_the_home_session() {
             home_prompt_id: Some(prompt_id),
             provider_termination: None,
         }],
+        claimed_steer_prompt_ids: Vec::new(),
     })
     .expect("peer event should serialize");
     let encrypted_event =

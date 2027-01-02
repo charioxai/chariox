@@ -76,6 +76,7 @@ async fn a_leased_merged_notification_points_to_its_home_answer_receipt() {
         output_chunks: vec![tool(&ended), text("the one combined answer")],
         notices: Vec::new(),
         completions: vec![completion("answer-q", Some(prompt.id()))],
+        claimed_steer_prompt_ids: Vec::new(),
     };
     // The wire boundary must retain this typed native control, independently of answer text.
     let mut wire = serde_json::to_value(event).unwrap();
@@ -267,6 +268,7 @@ async fn project(
                 output_chunks,
                 notices: vec![],
                 completions,
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await
@@ -611,6 +613,7 @@ async fn a_held_projection_ignores_worker_prompts_and_delivers_follow_up_output_
                 output_chunks: vec![],
                 notices: vec![],
                 completions: vec![],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await

@@ -429,8 +429,18 @@ impl KernelRuntimeState {
                         notices,
                         prompts,
                         completions,
+                        claimed_steer_prompt_ids,
                         ..
                     } = event;
+                    if !claimed_steer_prompt_ids.is_empty() {
+                        self.apply_claimed_antigravity_steers(
+                            &run.room_id,
+                            &run.agent_id,
+                            None,
+                            None,
+                            &claimed_steer_prompt_ids,
+                        );
+                    }
                     if provider_run
                         .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
                     {

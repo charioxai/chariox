@@ -147,6 +147,7 @@ async fn check_cleanup(fixture: &mut LiveWorker, finished: bool) {
                 output_chunks: Vec::new(),
                 notices: Vec::new(),
                 completions: Vec::new(),
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await

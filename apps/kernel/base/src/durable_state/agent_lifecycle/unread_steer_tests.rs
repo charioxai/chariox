@@ -329,7 +329,7 @@ fn shown_successful_source_outcomes_still_settle_on_receipt() {
 }
 
 #[test]
-fn row3324_revert_unclaimed_steer_requeues_shown_unclaimed_batch_and_respects_inbox_read() {
+fn row3324_claim_steer_marks_shown_and_settles_while_unclaimed_reverts_on_cancel() {
     let f = Fixture::new();
     f.begin("turn-1");
     let mut msg1 = occurrence(
@@ -357,32 +357,19 @@ fn row3324_revert_unclaimed_steer_requeues_shown_unclaimed_batch_and_respects_in
         panic!("msg2");
     };
 
-    // Both rows share one steered prompt batch; pre-send MarkShown (reader: None) marks both
-    // shown before the provider write, so Receipt("accepted") settles both to `acknowledged`.
-    let steer_prompt = "steer-batch-1";
+    // Steer msg1 WITHOUT pre-send MarkShown (positive-claim model): Receipt("accepted") leaves it
+    // `accepted` (not `acknowledged`) until ClaimSteer arrives.
+    let steer1 = "steer-claimed-1";
     f.apply(Operation::Attempt {
         room: ROOM.into(),
         agent: AGENT.into(),
         sequence: msg1.sequence,
-        prompt: steer_prompt.into(),
+        prompt: steer1.into(),
         target: Some("turn-1".into()),
         run: Some("run-1".into()),
         now: 10,
         work: None,
-        through: msg2.sequence,
-    });
-    read(&f.store, msg1.sequence);
-    read(&f.store, msg2.sequence);
-    // Suppose the agent explicitly read msg2 via events.inbox (`Operation::MarkRead`), while msg1
-    // was never read.
-    f.apply(Operation::MarkRead {
-        room: ROOM.into(),
-        agent: AGENT.into(),
-        sequences: vec![msg2.sequence],
-        reader: Some(InboxReader {
-            task: "turn-1".into(),
-            prompt: "turn-1".into(),
-        }),
+        through: msg1.sequence,
     });
     f.apply(Operation::Receipt {
         room: ROOM.into(),
@@ -391,35 +378,63 @@ fn row3324_revert_unclaimed_steer_requeues_shown_unclaimed_batch_and_respects_in
         state: "accepted".into(),
         now: 11,
     });
-    assert_eq!(row(&f.store, msg1.sequence).state, "acknowledged");
-    assert_eq!(row(&f.store, msg2.sequence).state, "acknowledged");
+    assert_eq!(row(&f.store, msg1.sequence).state, "accepted");
 
-    // Reclaiming the unclaimed steer file reverts ONLY unread msg1 back to `pending` and clears
-    // its pre-send `shown` marker, while keeping msg2 (explicitly read via events.inbox) settled.
-    f.apply(Operation::RevertUnclaimedSteer {
+    // Steer msg2 WITHOUT pre-send MarkShown, and never claim it.
+    let steer2 = "steer-unclaimed-2";
+    f.apply(Operation::Attempt {
         room: ROOM.into(),
         agent: AGENT.into(),
-        prompt_id: steer_prompt.into(),
+        sequence: msg2.sequence,
+        prompt: steer2.into(),
+        target: Some("turn-1".into()),
+        run: Some("run-1".into()),
+        now: 12,
+        work: None,
+        through: msg2.sequence,
     });
-    let after1 = row(&f.store, msg1.sequence);
-    assert_eq!(after1.state, "pending");
-    assert!(after1.prompt_id.is_none() && after1.target_prompt_id.is_none());
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg2.sequence,
+        state: "accepted".into(),
+        now: 13,
+    });
+    assert_eq!(row(&f.store, msg2.sequence).state, "accepted");
+
+    // Positive claim for steer1 marks msg1 shown and acknowledges it.
+    let Outcome::ClaimedSteers(claimed) = f.apply(Operation::ClaimSteer {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        prompt_id: steer1.into(),
+        now: 14,
+    }) else {
+        panic!("expected ClaimedSteers");
+    };
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].sequence, msg1.sequence);
+    assert_eq!(row(&f.store, msg1.sequence).state, "acknowledged");
+    assert_eq!(row(&f.store, msg2.sequence).state, "accepted");
+
+    // Cancelling the running turn reverts ONLY unclaimed msg2 back to `pending`, keeping msg1
+    // acknowledged.
+    let task = f
+        .store
+        .agent_turn_task(ROOM, AGENT, "turn-1")
+        .unwrap()
+        .unwrap();
+    f.apply(Operation::CancelTask {
+        task: task.task_id,
+        owner: task.owner_user_id,
+        revision: task.revision,
+    });
+    assert_eq!(row(&f.store, msg1.sequence).state, "acknowledged");
+    let after2 = row(&f.store, msg2.sequence);
+    assert_eq!(after2.state, "pending");
+    assert!(after2.prompt_id.is_none() && after2.target_prompt_id.is_none());
     assert!(
-        after1.attempted_at_ms.is_some(),
+        after2.attempted_at_ms.is_some(),
         "attempted_at_ms stays set so the row rides on the next turn without steer-looping"
-    );
-    assert!(
-        !f.store
-            .agent_inbox_event(msg1.sequence)
-            .unwrap()
-            .expect("msg1 event")
-            .1,
-        "pre-send shown marker must be cleared when unclaimed steer is reverted"
-    );
-    assert_eq!(
-        row(&f.store, msg2.sequence).state,
-        "acknowledged",
-        "row explicitly read via events.inbox must not be reverted"
     );
 }
 

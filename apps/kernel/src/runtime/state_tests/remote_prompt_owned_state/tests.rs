@@ -269,6 +269,7 @@ async fn mp11_projection_drain_rebind_barrier_rejects_old_lease_without_notices(
                                 ),
                             ],
                             completions: vec![],
+                            claimed_steer_prompt_ids: Vec::new(),
                         },
                     )
                 })
@@ -1030,6 +1031,7 @@ async fn assert_leased_failed_projection_ends_task(goal: bool) {
                         "SIGKILL", now,
                     )),
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await
@@ -1087,6 +1089,7 @@ async fn mp11_provider_stopped_answering(
                         "The provider stopped responding, so this request was stopped.",
                     )),
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await
@@ -1358,6 +1361,7 @@ async fn assert_leased_check_reply_is_correlated(has_reply: bool) {
                     home_prompt_id: Some(check),
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await
@@ -2609,6 +2613,7 @@ async fn leased_failure_without_termination_reaches_home_history() {
                     provider_termination: None,
                     failure: Some(failure.clone()),
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await
@@ -2770,6 +2775,7 @@ async fn projected_remote_completion_waits_for_prompt_state_writes_so_stale_mirr
                     provider_termination: None,
                     failure: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await

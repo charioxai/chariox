@@ -395,7 +395,6 @@ impl KernelRuntimeOwnedState {
                     });
             }
         }
-        self.reconcile_all_reclaimed_antigravity_steers();
         follow_ups
     }
 

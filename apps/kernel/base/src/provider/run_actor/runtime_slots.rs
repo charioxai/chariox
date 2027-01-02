@@ -498,6 +498,34 @@ impl ProviderRunRuntimeRegistry {
             .collect()
     }
 
+    /// Drains any pending positive Antigravity steer claim receipts owned by `run_id`.
+    pub fn take_antigravity_claimed_steers(&self, run_id: &str) -> Vec<String> {
+        let Some(slot) = self
+            .antigravity_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.as_mut() else {
+            return Vec::new();
+        };
+        let mut claimed = std::mem::take(&mut state.pending_claimed_steer_prompt_ids);
+        if let Some(channel) = state.steer_channel.as_ref() {
+            for prompt_id in channel.take_claimed_steer_prompt_ids() {
+                if !claimed.iter().any(|existing| existing == &prompt_id) {
+                    claimed.push(prompt_id);
+                }
+            }
+        }
+        claimed
+    }
+
     /// Whether `run_id` currently owns an unparked Claude runtime process slot.
     pub fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {
         let slot = self

@@ -1759,8 +1759,10 @@ impl KernelRuntimeState {
             provider_run,
             output_chunks,
             completions,
+            claimed_steer_prompt_ids,
             ..
         } = &event;
+        let claimed_steer_prompt_ids = claimed_steer_prompt_ids.clone();
         let worker_provider_run_id = worker_provider_run_id.clone();
         let background_notifications = completions
             .iter()
@@ -1867,6 +1869,15 @@ impl KernelRuntimeState {
         if !outcome.accepted {
             self.spawn_deferred_workflow_remote_prompt_dispatches(deferred_workflow_dispatches);
             return Ok(true);
+        }
+        if !claimed_steer_prompt_ids.is_empty() {
+            self.apply_claimed_antigravity_steers(
+                &session_id,
+                &agent_id,
+                None,
+                None,
+                &claimed_steer_prompt_ids,
+            );
         }
         if let Some(leased_agent_id) = self
             .owned

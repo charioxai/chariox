@@ -61,6 +61,53 @@ impl DurableKernelStateStore {
         .map(Option::unwrap_or_default)
     }
 
+    pub fn record_provider_claimed_steers(
+        &self,
+        run: &str,
+        prompt: &str,
+        claimed_steer_prompt_ids: &[String],
+    ) -> Result<(), DaemonError> {
+        if claimed_steer_prompt_ids.is_empty() {
+            return Ok(());
+        }
+        let mut recorded = self.provider_claimed_steers(run, prompt)?;
+        let previous_len = recorded.len();
+        for prompt_id in claimed_steer_prompt_ids {
+            if !prompt_id.is_empty() && !recorded.iter().any(|existing| existing == prompt_id) {
+                recorded.push(prompt_id.clone());
+            }
+        }
+        if recorded.len() != previous_len {
+            self.append_event(
+                "provider.prompt.claimed_steers",
+                Some(format!("{run}/{prompt}")),
+                serde_json::json!(recorded),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn provider_claimed_steers(
+        &self,
+        run: &str,
+        prompt: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        self.load_subject_events_by_kind(
+            &format!("{run}/{prompt}"),
+            "provider.prompt.claimed_steers",
+            1,
+        )?
+        .pop()
+        .map(|event| {
+            serde_json::from_value(event.payload).map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.claimed_steers",
+                message: format!("The claimed steer prompt IDs are invalid: {error}"),
+            })
+        })
+        .transpose()
+        .map(Option::unwrap_or_default)
+    }
+
     pub fn record_answer_turn(
         &self,
         task_id: &str,
