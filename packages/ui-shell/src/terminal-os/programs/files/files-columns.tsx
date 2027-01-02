@@ -79,13 +79,12 @@ export const FilesColumns = memo(function FilesColumns({ chain, reads, active, c
   const strip = useRef<HTMLDivElement>(null)
   const contextRef = useRef(context)
   contextRef.current = context
-  // The newest column is the one the person works in, so the strip follows it. The last column takes the width that leaves the others whole, so no column is cut at the left edge.
+  // The newest column is the one the person works in, so the strip follows it. Directory columns keep a steady width so opening a subfolder never resizes the parent column; only the preview column takes the remainder.
   const follow = () => {
     const element = strip.current
     if (!element || element.closest("[hidden]") || element.clientWidth === 0) return
-    const smallest = active ? previewWidth : columnWidth
-    const width = `${smallest + ((((element.clientWidth - smallest) % columnWidth) + columnWidth) % columnWidth)}px`
-    const last = element.lastElementChild as HTMLElement | null
+    const width = active ? `${previewWidth + ((((element.clientWidth - previewWidth) % columnWidth) + columnWidth) % columnWidth)}px` : ""
+    const last = active ? element.lastElementChild as HTMLElement | null : null
     for (const child of element.children) {
       const target = child === last ? width : ""
       if ((child as HTMLElement).style.flexBasis !== target) (child as HTMLElement).style.flexBasis = target
