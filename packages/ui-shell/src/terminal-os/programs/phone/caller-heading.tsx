@@ -5,7 +5,7 @@ import { ContactAvatar } from "../contacts/contact-avatar.js"
 import { contactAvatarStyles } from "../contacts/contacts-styles.js"
 import { Icon } from "../../icon.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
-import { memo, useEffect, useLayoutEffect, useRef } from "react"
+import { memo } from "react"
 import type { CallSnapshot } from "@chariox/terminal-domain"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 
@@ -18,36 +18,10 @@ export const muteLabel = ({ handler, muted }: Pick<CallSnapshot, "handler" | "mu
     ? muted ? "Agent muted" : "Mute agent"
     : muted ? "Muted" : "Mute"
 
-/** Fit the name to the visible screen after zoom, resizing or a change of caller. */
 export const CallerHeading = memo(function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
-  const ref = useRef<HTMLHeadingElement>(null)
-  const lastFitRef = useRef<{ readonly name: string; readonly width: number } | null>(null)
-  const fitRef = useRef<() => void>(() => {})
-  fitRef.current = () => {
-    const heading = ref.current
-    if (!heading || heading.closest("[hidden]")) return
-    const width = heading.clientWidth
-    if (!width) return
-    if (lastFitRef.current && lastFitRef.current.name === name && lastFitRef.current.width === width) return
-    lastFitRef.current = { name, width }
-    if (heading.style.getPropertyValue("--caller-scale")) heading.style.removeProperty("--caller-scale")
-    if (heading.scrollWidth > width) {
-      const scale = Math.max(1, 2 * (width - 1) / heading.scrollWidth)
-      heading.style.setProperty("--caller-scale", String(scale))
-    }
-  }
-  useLayoutEffect(() => { fitRef.current() }, [name])
-  useEffect(() => {
-    const heading = ref.current
-    const ObserverCtor = heading?.ownerDocument.defaultView?.ResizeObserver ?? (typeof ResizeObserver === "function" ? ResizeObserver : null)
-    if (!heading || !ObserverCtor) return
-    const observer = new ObserverCtor(() => { fitRef.current() })
-    observer.observe(heading)
-    return () => observer.disconnect()
-  }, [])
   const formatted = number && formatDialNumber(number)
   return <>
-    <h2 ref={ref} className="incoming-call-screen-caller">{name}</h2>
+    <h2 className="incoming-call-screen-caller">{name}</h2>
     {formatted && formatted !== name && number !== name ? <small dir="ltr">{formatted}</small> : null}
   </>
 })

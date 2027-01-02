@@ -12,7 +12,7 @@ import { ActionControl } from "./action-control.js"
 import type { OpenAppItem } from "./pane-turn-info.js"
 import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
-import { BANNER_AUTO_HIDE_MS, bannerContent, bannerToFront, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, isUrgentBanner, newestBanner, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
+import { BANNER_AUTO_HIDE_MS, bannerContent, bannerKeyNow, bannerToFront, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, isUrgentBanner, newestBanner, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound, type BannerCall, type BannerUnlock } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { useMessagePlace } from "./message-place.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
@@ -167,7 +167,7 @@ function openBannerTarget(entry: InboxEntry, targets: BannerTargets): void {
 
 /**
  * This terminal's banner queue: first the Inbox changes that came while the chunk loaded (`waiting`), in order, then the live Inbox.
- * It keeps following the Inbox while the lock screen or a pop-out hides it (`hidden`), so a banner hidden there is not raised again.
+ * It keeps following the Inbox while the lock screen or a pop-out hides it (`hidden`), so what came there raises no banner afterwards.
  */
 /** Short two-tone chime via Web Audio; closes its AudioContext when done and fails silently if audio is unavailable. */
 export function playNotificationChime(closeFallbackMs = 600): void {
@@ -223,35 +223,44 @@ function moveOut(layer: HTMLElement, host: Element, leaving: Set<() => void>): v
   else void Promise.allSettled(movements.map(movement => movement.finished)).then(gone)
 }
 
-export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets, storage }: {
+const NO_UNLOCK: { readonly current: BannerUnlock | null } = { current: null }
+
+export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, call = null, unlocked = NO_UNLOCK, hidden, compact, targets, storage }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
   readonly doNotDisturb: boolean
   readonly quietKernels: ReadonlySet<KernelId>
   readonly preferences?: NotificationDeliveryPreferences
+  readonly call?: BannerCall
+  readonly unlocked?: { readonly current: BannerUnlock | null }
   readonly hidden: boolean
   readonly compact: boolean
   readonly targets: BannerTargets
   readonly storage?: ClientStorage
 }) {
   const [queue, setQueue] = useState(() => waiting.reduce(
-    (state, change) => reconcileBannerQueue(state, change.entries, change.loadedKernels, { doNotDisturb: change.doNotDisturb, quietKernels: change.quietKernels, preferences: change.preferences }),
+    (state, change) => reconcileBannerQueue(state, change.entries, change.loadedKernels, { doNotDisturb: change.doNotDisturb, quietKernels: change.quietKernels, preferences: change.preferences, call: change.call ?? null, hidden: change.hidden ?? false, unlocked: change.unlocked ?? null }),
     emptyBannerQueueState(),
   ))
   useEffect(() => {
-    setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences }))
-  }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences])
+    setQueue(previous => reconcileBannerQueue(previous, entries, loadedKernels, { doNotDisturb, quietKernels, preferences, call, hidden, unlocked: unlocked.current }))
+  }, [entries, loadedKernels, doNotDisturb, quietKernels, preferences, call, unlocked, hidden])
   const dismiss = useCallback((key: string) => { setQueue(previous => dismissBannerKey(previous, key)) }, [])
   // One question, one place (Row 2602): while an approval card or open Inbox already shows this question with its
   // buttons on screen (or its chunk is still loading), never raise a duplicate banner for the same request on phone
   // or desktop. On the phone an approval card fills the screen, so unrelated non-urgent banners also wait (Row 1912)
   // and only the newest comes when the card closes. All stay in the Inbox.
+  // Calls come first (#4228): while a call rings or settles, no banner or chime appears.
   const card = useStore(cardOnScreen), [late, setLate] = useState<string | null>(null)
   const inboxQuestions = useStore(inboxQuestionsOnScreen)
   const cardActive = !hidden && card !== null && (card.open || late !== card.key)
   const holding = compact && cardActive
-  const queued = queue.queue.flatMap(key => entries.find(item => item.key === key) ?? [])
+  const queued = call === "rings" || call === "settles"
+    ? []
+    : queue.queue
+        .filter(key => call === null || !queue.waited.has(key))
+        .flatMap(key => entries.find(item => item.key === key) ?? [])
   const shownInInbox = (item: InboxEntry) => !hidden && item.card.kind === "needs_you" && inboxQuestions.has(item.key)
   const held = queued.filter(item =>
     shownInInbox(item)
@@ -262,19 +271,19 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   const readTalkSilent = useCallback(() => isActiveTalkAudio(storage), [storage])
   const talkSilent = useSyncExternalStore(subscribeTalkAudio, readTalkSilent, readTalkSilent)
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
-  const audible = Boolean(entry && !hidden && !quiet && !talkSilent && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
+  const audible = Boolean(entry && call === null && !hidden && !quiet && !talkSilent && !queue.waited.has(entry.key) && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
   const soundedArrivals = useRef<Set<string>>(new Set())
   useEffect(() => {
     if (hidden) return
     let sounds = false
     for (const item of [...held, entry]) {
       if (!item || isQuietEntry(item, { doNotDisturb, quietKernels }) || hasSeenBannerArrival(item, soundedArrivals.current)) continue
-      // Also one that arrives during Talk (or an unresolved cross-window Talk claim): it shows silently and does not chime later.
+      // Also one that arrives during Talk or an active call (or waited for a call): it shows silently and does not chime later.
       recordBannerArrival(item, soundedArrivals.current)
-      if (!talkSilent && shouldPlayNotificationSound(item, preferences, { doNotDisturb, quietKernels })) sounds = true
+      if (call === null && !talkSilent && !queue.waited.has(item.key) && shouldPlayNotificationSound(item, preferences, { doNotDisturb, quietKernels })) sounds = true
     }
     if (sounds) playNotificationChime()
-  }, [hidden, cardActive, holding, inboxQuestions, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent])
+  }, [hidden, call, cardActive, holding, inboxQuestions, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent])
   // After the sound above. A request leaves the queue only when its card stands: one whose card does not load still gets its banner.
   const waits = held.filter(item => !shownInInbox(item) && (!card || !isInCard(card, item))), newest = newestBanner(waits)
   const done = held.filter(item => waits.includes(item) ? item !== newest : (shownInInbox(item) || card?.open))
