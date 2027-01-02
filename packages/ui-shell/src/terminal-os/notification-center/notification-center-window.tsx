@@ -3,6 +3,11 @@
 // The Notification center (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4, 9 and 17): the one Inbox merging every listed machine,
 // independent of which machine is currently selected, with per-card origin icon + name, origin & machine filters, Seen tracking on
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { NavRowButton } from "../../design-system/NavRowButton.js"
+import { SettingButton } from "../../design-system/SettingButton.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
 import { navigatorOutline, personInboxResource, storeCatalogResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
@@ -139,15 +144,15 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
   readonly hasOpenAssistant: boolean
   readonly actionsRef: RefObject<NotificationCenterCardActions>
 }) {
-  const item = (action: string, label: string, run: () => void) => (close: () => void) => <ActionControl key={action} action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action={action} disabled={!entry.answerable} onClick={() => { close(); run() }}>{label}</button></ActionControl>
+  const item = (action: string, label: string, run: () => void) => (close: () => void) => <ActionControl key={action} action="notifications.card"><MenuChoice role="menuitem" data-action={action} disabled={!entry.answerable} onClick={() => { close(); run() }}>{label}</MenuChoice></ActionControl>
   const snooze = [
     item("snooze-hour", "Snooze for 1 hour", () => void actionsRef.current.change.run([entry], { snoozeUntilMs: Date.now() + 3_600_000 })),
     item("snooze-tomorrow", "Snooze until tomorrow", () => void actionsRef.current.change.run([entry], { snoozeUntilMs: tomorrowMorning(Date.now()) })),
   ]
   const isAssistantCard = entry.card.origin.kind === "assistant" || entry.card.origin.itemTarget?.kind === "open_assistant"
   const openOrigin = (close: () => void) => isAssistantCard && hasOpenAssistant
-    ? <ActionControl key="open-assistant" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-assistant" onClick={() => { close(); actionsRef.current.openTargetAndMarkRead(entry) }}>Open Assistant</button></ActionControl>
-    : <ActionControl key="open-in-room" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); actionsRef.current.openRoom(entry) }}>Open in Room</button></ActionControl>
+    ? <ActionControl key="open-assistant" action="notifications.card"><MenuChoice role="menuitem" data-action="open-assistant" onClick={() => { close(); actionsRef.current.openTargetAndMarkRead(entry) }}>Open Assistant</MenuChoice></ActionControl>
+    : <ActionControl key="open-in-room" action="notifications.card"><MenuChoice role="menuitem" data-action="open-in-room" onClick={() => { close(); actionsRef.current.openRoom(entry) }}>Open in Room</MenuChoice></ActionControl>
   const rowMenu = (items: readonly ((close: () => void) => ReactNode)[]) => <MachineRowMenu label="More for this card">{close => items.map(render => render(close))}</MachineRowMenu>
   const installAppId = entry.card.kind === "needs_you"
     && entry.card.interaction.appInstall
@@ -188,9 +193,9 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     const hasDirectTarget = isAppCard || isAssistantCard
     const appLabel = entry.card.origin.appName ?? entry.card.origin.label
     const openAppMenu = (close: () => void) => (
-      <ActionControl key="open-app" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-app" onClick={() => { close(); actionsRef.current.openTargetAndMarkRead(entry) }}>
+      <ActionControl key="open-app" action="notifications.card"><MenuChoice role="menuitem" data-action="open-app" onClick={() => { close(); actionsRef.current.openTargetAndMarkRead(entry) }}>
         {`Open ${appLabel}`}
-      </button></ActionControl>
+      </MenuChoice></ActionControl>
     )
     const items = [
       item("dismiss", "Dismiss", () => void actionsRef.current.change.run([entry], { dismiss: true })),
@@ -653,11 +658,11 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       return <div key={key} role="group" aria-label={key} className="center-group-section">
         <div className="center-group-header">
           {phone
-            ? <ActionControl action="notifications.view"><button className="nav-row" aria-expanded={!folded.has(key)} onClick={() => setFolded(before => {
+            ? <ActionControl action="notifications.view"><NavRowButton aria-expanded={!folded.has(key)} onClick={() => setFolded(before => {
                 const after = new Set(before); if (after.has(key)) after.delete(key); else after.add(key); return after
-              })}>{key}</button></ActionControl>
+              })}>{key}</NavRowButton></ActionControl>
             : <p className="center-group">{key}</p>}
-          {clearable.length > 0 ? <button type="button" className="button-secondary" data-action="clear-group" onClick={() => void change.run(clearable, { dismiss: true })}>Clear</button> : null}
+          {clearable.length > 0 ? <ActionButton kind="secondary" data-action="clear-group" onClick={() => void change.run(clearable, { dismiss: true })}>Clear</ActionButton> : null}
         </div>
         {(!phone || !folded.has(key)) && <div className="center-card-grid">{group.map(card)}</div>}
       </div>
@@ -742,8 +747,8 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       <ActionControl action="notifications.view"><button type="button" className="view-tab" role="tab" data-center-tab="inbox" aria-selected={tab === "inbox"} onClick={() => { setOpenFilter(null); setTab("inbox") }}><span>Inbox</span>{inboxWaitingCount ? <small className="nav-row-count">{inboxWaitingCount}</small> : null}</button></ActionControl>
       <ActionControl action="notifications.view"><button type="button" className="view-tab" role="tab" data-center-tab="subscriptions" aria-selected={tab === "subscriptions"} onClick={() => { setOpenFilter(null); setTab("subscriptions") }}><span>Subscriptions</span></button></ActionControl>
       <ActionControl action="notifications.view"><button type="button" className="view-tab" role="tab" data-center-tab="sources" aria-selected={tab === "sources"} onClick={() => { setOpenFilter(null); setTab("sources"); setSources({ kind: "list" }) }}><span>Sources</span></button></ActionControl></div>
-      {tab === "sources" ? <ActionControl action="notifications.source"><button type="button" className="window-action machines-action" aria-label="New source" data-tooltip="New source" data-phone-section="new-source" data-action="new-source" aria-pressed={sources.kind !== "list"} onClick={() => setSources(sources.kind === "list" ? { kind: "prompt" } : { kind: "list" })}><Icon name="plus" /></button></ActionControl> : null}
-      {tab === "inbox" && !phone ? <ActionControl action="notifications.view"><button type="button" className="window-action machines-action" data-phone-section="group-inbox" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button></ActionControl> : null}
+      {tab === "sources" ? <ActionControl action="notifications.source"><ToolbarButton className="window-action machines-action" label="New source" data-tooltip="New source" data-phone-section="new-source" data-action="new-source" aria-pressed={sources.kind !== "list"} onClick={() => setSources(sources.kind === "list" ? { kind: "prompt" } : { kind: "list" })}><Icon name="plus" /></ToolbarButton></ActionControl> : null}
+      {tab === "inbox" && !phone ? <ActionControl action="notifications.view"><ToolbarButton className="window-action machines-action" data-phone-section="group-inbox" data-action="group" aria-pressed={grouped} label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></ToolbarButton></ActionControl> : null}
     </div>
     {tab === "sources" ? <NotificationSourcesTab navigator={navigator} kernels={kernels} notify={notify} view={sources} show={setSources} />
       : tab === "subscriptions" ? <NotificationSubscriptionsTab navigator={navigator} kernels={kernels} selected={selected} select={setSelected} openTurn={openTurn} />
@@ -752,10 +757,9 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
           onScroll={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}
           onTouchStart={progressivePending ? () => setPhoneRenderLimit(Number.POSITIVE_INFINITY) : undefined}>
         <div className="center-filters" role="group" aria-label="Filter notifications">
-          <button
+          <SettingButton
             ref={machineTriggerRef}
-            type="button"
-            className={`prompt-setting center-filter-menu-button${effectiveMachineFilter !== "all" ? " is-filtered" : ""}`}
+            className={`center-filter-menu-button${effectiveMachineFilter !== "all" ? " is-filtered" : ""}`}
             data-filter-menu="machine"
             data-value={effectiveMachineFilter}
             aria-label="Filter by machine"
@@ -765,11 +769,10 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
           >
             <MachineName name={selectedMachineLabel} className="center-filter-menu-label" />
             <Icon name="chevron" className="center-filter-chevron" />
-          </button>
-          <button
+          </SettingButton>
+          <SettingButton
             ref={originTriggerRef}
-            type="button"
-            className={`prompt-setting center-filter-menu-button${originFilter !== "all" ? " is-filtered" : ""}`}
+            className={`center-filter-menu-button${originFilter !== "all" ? " is-filtered" : ""}`}
             data-filter-menu="origin"
             data-value={originFilter}
             aria-label="Filter by source"
@@ -780,34 +783,32 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
             {selectedOriginOption.value !== "all" && selectedOriginOption.icon ? <Icon name={selectedOriginOption.icon} className="center-origin-icon" /> : null}
             <span className="center-filter-menu-label">{selectedOriginOption.label}</span>
             <Icon name="chevron" className="center-filter-chevron" />
-          </button>
-          {phone ? <ActionControl action="notifications.view"><button type="button" className="window-action center-group-toggle" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button></ActionControl> : null}
+          </SettingButton>
+          {phone ? <ActionControl action="notifications.view"><ToolbarButton className="window-action center-group-toggle" data-action="group" aria-pressed={grouped} label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></ToolbarButton></ActionControl> : null}
           {openFilter === "machine" && machineTriggerRef.current ? (
             <DictationMenu trigger={machineTriggerRef.current} label="Filter by machine" below align="left" className="center-filter-menu" close={() => setOpenFilter(null)}>
-              <button
-                type="button"
+              <NavRowButton
                 role="menuitemradio"
-                className={`nav-row nav-row-primary center-filter-option${effectiveMachineFilter === "all" ? " active" : ""}`}
+                className={`nav-row-primary center-filter-option${effectiveMachineFilter === "all" ? " active" : ""}`}
                 aria-checked={effectiveMachineFilter === "all"}
                 data-machine-filter="all"
                 onClick={() => { setMachineFilter("all"); setOpenFilter(null); machineTriggerRef.current?.focus() }}
               >
                 <span>All machines</span>
-              </button>
+              </NavRowButton>
               {listedMachines.map(machine => {
                 const active = effectiveMachineFilter === machine.id
                 return (
-                  <button
+                  <NavRowButton
                     key={machine.id}
-                    type="button"
                     role="menuitemradio"
-                    className={`nav-row nav-row-primary center-filter-option${active ? " active" : ""}`}
+                    className={`nav-row-primary center-filter-option${active ? " active" : ""}`}
                     aria-checked={active}
                     data-machine-filter={machine.id}
                     onClick={() => { setMachineFilter(machine.id); setOpenFilter(null); machineTriggerRef.current?.focus() }}
                   >
                     <MachineName name={machineDisplayName(machine)} />
-                  </button>
+                  </NavRowButton>
                 )
               })}
             </DictationMenu>
@@ -817,18 +818,17 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
               {originOptions.map(option => {
                 const active = originFilter === option.value
                 return (
-                  <button
+                  <NavRowButton
                     key={option.value}
-                    type="button"
                     role="menuitemradio"
-                    className={`nav-row nav-row-primary center-filter-option${active ? " active" : ""}`}
+                    className={`nav-row-primary center-filter-option${active ? " active" : ""}`}
                     aria-checked={active}
                     data-origin-filter={option.value}
                     onClick={() => { setOriginFilter(option.value); setOpenFilter(null); originTriggerRef.current?.focus() }}
                   >
                     {option.icon ? <Icon name={option.icon} className="center-origin-icon" /> : null}
                     <span>{option.label}</span>
-                  </button>
+                  </NavRowButton>
                 )
               })}
             </DictationMenu>
@@ -840,8 +840,8 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
             {offerNotices.length ? <OfferNotices notices={offerNotices} onDismiss={id => setOfferNotices(current => current.filter(item => item.id !== id))} copy={text => { void window.navigator.clipboard?.writeText(text) }} /> : null}
             {shownNeedsYou.length ? <section className="workflow-settings-section" aria-label="Needs you"><header><span>Needs you</span></header>{list(shownNeedsYou, false)}</section>
               : needsYou.length ? null : unconfirmed.length ? <p className="workflow-settings-muted" data-inbox-unconfirmed>{waitingFor(unconfirmed)}</p> : <p className="workflow-settings-muted">Nothing needs you.</p>}
-            {shownAppCards.length ? <section className="workflow-settings-section" aria-label="Apps"><header><span>Apps</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="clear-apps" disabled={clearableEntries(appCards).length === 0} onClick={() => void change.run(clearableEntries(appCards), { dismiss: true })}>Clear</button></div></header>{list(shownAppCards, true)}</section> : null}
-            {shownInformation.length ? <section className="workflow-settings-section" aria-label="For your information"><header><span>For your information</span><div className="center-section-actions"><ActionControl action="notifications.card"><button type="button" className="button-secondary" data-action="read-all" disabled={unread.length === 0} onClick={() => void change.run(unread, { read: true })}>Mark all read</button></ActionControl><button type="button" className="button-secondary" data-action="clear-notices" disabled={clearableEntries(information).length === 0} onClick={() => void change.run(clearableEntries(information), { dismiss: true })}>Clear</button></div></header>{list(shownInformation, true)}</section> : null}
+            {shownAppCards.length ? <section className="workflow-settings-section" aria-label="Apps"><header><span>Apps</span><div className="center-section-actions"><ActionButton kind="secondary" data-action="clear-apps" disabled={clearableEntries(appCards).length === 0} onClick={() => void change.run(clearableEntries(appCards), { dismiss: true })}>Clear</ActionButton></div></header>{list(shownAppCards, true)}</section> : null}
+            {shownInformation.length ? <section className="workflow-settings-section" aria-label="For your information"><header><span>For your information</span><div className="center-section-actions"><ActionControl action="notifications.card"><ActionButton kind="secondary" data-action="read-all" disabled={unread.length === 0} onClick={() => void change.run(unread, { read: true })}>Mark all read</ActionButton></ActionControl><ActionButton kind="secondary" data-action="clear-notices" disabled={clearableEntries(information).length === 0} onClick={() => void change.run(clearableEntries(information), { dismiss: true })}>Clear</ActionButton></div></header>{list(shownInformation, true)}</section> : null}
             {shownReconnecting.length ? <section className="workflow-settings-section" aria-label="Reconnecting"><header><span>Reconnecting</span></header>{list(shownReconnecting, false)}</section> : null}
             {!hasActiveFilter ? extraCards : null}
           </>}
