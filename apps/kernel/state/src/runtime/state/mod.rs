@@ -687,6 +687,7 @@ pub struct KernelRuntimeOwnedState {
         crate::runtime::browser_controller_process::BrowserControllerProcessStore,
     pub browser_import_admission: crate::runtime::browser_import_admission::BrowserImportAdmission,
     pub human_control_task_waits: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
+    pub leftover_questions_settled: Arc<std::sync::atomic::AtomicBool>,
     pub uncertain_leased_tasks: UncertainLeasedTasks,
     /// The prompt and sentence an agent's room last read about a message without confirmation.
     pub unconfirmed_prompts_shown: Arc<std::sync::Mutex<BTreeMap<String, (String, &'static str)>>>,
@@ -1846,6 +1847,7 @@ impl KernelRuntimeState {
                     crate::runtime::browser_import_admission::BrowserImportAdmission::default(),
                 environment_execution_gates: Default::default(),
                 human_control_task_waits: Default::default(),
+                leftover_questions_settled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 uncertain_leased_tasks: Default::default(),
                 unconfirmed_prompts_shown: Default::default(),
                 git_workspaces_seen: Default::default(),
@@ -2442,6 +2444,7 @@ pub mod agent_leased_process_worker;
 pub mod agent_lifecycle_runtime;
 pub use agent_lifecycle_runtime::earlier_turn_id_refusal;
 pub mod agent_parent_runtime;
+pub mod agent_question_settlement;
 pub mod agent_queued_messages;
 pub mod agent_run;
 #[cfg(any(test, feature = "test-support"))]

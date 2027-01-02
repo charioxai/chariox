@@ -15,6 +15,7 @@ pub fn followed_step(operation: &Operation) -> Option<&'static str> {
         Operation::AskOwner { .. } => "ask owner",
         Operation::Sweep { .. } => "sweep",
         Operation::RetireRestartFailure { .. } => "retire restart failure",
+        Operation::SettleAnsweredQuestion { .. } => "settle answered question",
         _ => return None,
     })
 }

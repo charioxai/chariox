@@ -119,6 +119,66 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             .map_err(sql)?;
             Ok(Outcome::Saved)
         }
+        Operation::SettleAnsweredQuestion {
+            room,
+            task,
+            blocked_revision,
+            reason,
+            source_key,
+        } => {
+            let mut t = load(tx, &task)?;
+            if t.room_id != room
+                || t.state != ExecutionState::Blocked
+                || t.blocked_revision != blocked_revision
+                || t.owner_action != Some(TaskOwnerAction::Question)
+                || t.owns_unfinished_work()
+            {
+                return Ok(Outcome::Task(t));
+            }
+            if let Some(key) = source_key.as_deref() {
+                let already_used: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_question_answers WHERE room_id=?1 AND agent_id=?2 AND source_key=?3)",
+                        params![t.room_id, t.agent_id, key],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql)?;
+                if already_used {
+                    return Ok(Outcome::Task(t));
+                }
+            }
+            t.state = ExecutionState::Done;
+            t.owner_action = None;
+            t.question_reply = None;
+            t.wait = None;
+            t.pending_prompt_id = None;
+            t.reason = reason;
+            // Keep `last_progress_at_ms` unchanged so settling an older question at startup
+            // never overtakes a newer finished turn in agent status projection.
+            t.revision += 1;
+            save(tx, &t)?;
+            super::working_questions::record_block(tx, &t, false)?;
+            if let Some(key) = source_key.as_deref() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO agent_question_answers(room_id,agent_id,source_key,task_id) VALUES(?1,?2,?3,?4)",
+                    params![t.room_id, t.agent_id, key, t.task_id],
+                )
+                .map_err(sql)?;
+            }
+            Ok(Outcome::Task(t))
+        }
+        Operation::RecordConsumedQuestionAnswer {
+            room,
+            agent,
+            source_key,
+        } => {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_question_answers(room_id,agent_id,source_key,task_id) VALUES(?1,?2,?3,'')",
+                params![room, agent, source_key],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
+        }
         Operation::Outside(mutation) => super::outside::apply(tx, mutation),
         Operation::EnrollOwner { rooms, old, new } => {
             super::owner_enrollment::enroll_owner_in(
@@ -773,7 +833,11 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             {
                 return Ok(Outcome::Task(t));
             }
-            super::goals::clock(&mut t, crate::session::unix_epoch_ms());
+            let now = crate::session::unix_epoch_ms();
+            super::goals::clock(&mut t, now);
+            if question {
+                t.last_progress_at_ms = t.last_progress_at_ms.max(now);
+            }
             // Refreshing the reason must keep the existing owner Resume/Cancel valid.
             if t.state == ExecutionState::Working || t.owner_action != owner_action {
                 t.blocked_revision = t.revision + 1;

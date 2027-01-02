@@ -200,6 +200,7 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_interrupted_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_working_questions(task_id TEXT PRIMARY KEY,reason TEXT NOT NULL,reply TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_question_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_question_answers(room_id TEXT NOT NULL,agent_id TEXT NOT NULL,source_key TEXT NOT NULL,task_id TEXT NOT NULL,PRIMARY KEY(room_id,agent_id,source_key)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_lifecycle_quarantine(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(kind,id));
     CREATE TABLE IF NOT EXISTS agent_source_occurrences(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,success INTEGER NOT NULL,public_answer TEXT,peer_only INTEGER NOT NULL DEFAULT 0,UNIQUE(room_id,source_id,occurrence_id));
     CREATE TABLE IF NOT EXISTS agent_inbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,agent_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,payload TEXT NOT NULL,UNIQUE(room_id,agent_id,source_id,occurrence_id));
@@ -1894,6 +1895,102 @@ impl DurableKernelStateStore {
         after: u64,
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         self.agent_work_inbox(room, agent, after, None)
+    }
+
+    /// Every `(holder_agent_id, inbox_sequence)` that was sent a `child_decision` event for
+    /// `interaction_id`. Persisted in `agent_inbox`, so it survives restarts.
+    pub fn child_decision_holders_for_card(
+        &self,
+        interaction_id: &str,
+    ) -> Result<Vec<(String, u64)>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.child_decision_holders")?;
+        let mut stmt = db
+            .prepare(
+                "SELECT agent_id, sequence FROM agent_inbox \
+                 WHERE json_valid(payload) \
+                 AND json_extract(payload, '$.kind') = 'child_decision' \
+                 AND json_extract(payload, '$.payload.interaction_id') = ?1 \
+                 ORDER BY sequence ASC",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map([interaction_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+            })
+            .map_err(sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql);
+        rows
+    }
+
+    /// Every `kind == "message"` inbox event ever recorded for `(room, agent)`, oldest first.
+    pub fn agent_inbox_messages_for(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox_messages")?;
+        let mut stmt = db
+            .prepare(
+                "SELECT sequence, payload FROM agent_inbox \
+                 WHERE room_id = ?1 AND agent_id = ?2 \
+                 AND json_valid(payload) \
+                 AND json_extract(payload, '$.kind') = 'message' \
+                 ORDER BY sequence ASC",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(params![room, agent], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?))
+            })
+            .map_err(sql)?
+            .map(|row| {
+                let (sequence, payload) = row.map_err(sql)?;
+                let mut event: InboxEvent = decode(&payload)?;
+                event.sequence = sequence;
+                Ok(event)
+            })
+            .collect();
+        rows
+    }
+
+    /// Answer keys (`inbox:<seq>` or `prompt:<id>`) that already settled a Question card of
+    /// `(room, agent)`, so no single message can ever settle a second card during later sweeps
+    /// or after a restart.
+    pub fn consumed_question_answer_keys(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<std::collections::BTreeSet<String>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.consumed_question_answers")?;
+        let mut stmt = db
+            .prepare(
+                "SELECT source_key FROM agent_question_answers WHERE room_id=?1 AND agent_id=?2",
+            )
+            .map_err(sql)?;
+        let keys = stmt
+            .query_map(params![room, agent], |row| row.get::<_, String>(0))
+            .map_err(sql)?
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()
+            .map_err(sql);
+        keys
+    }
+
+    /// Marks an answer key (`inbox:<seq>` or `prompt:<id>`) as already evaluated (for example
+    /// when a message was ambiguous across multiple open Question cards) so later sweeps or
+    /// restarts cannot retroactively apply it after one of those cards closes.
+    pub fn record_consumed_question_answer_key(
+        &self,
+        room: &str,
+        agent: &str,
+        source_key: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::RecordConsumedQuestionAnswer {
+            room: room.to_owned(),
+            agent: agent.to_owned(),
+            source_key: source_key.to_owned(),
+        })?;
+        Ok(())
     }
 
     /// The answer this kernel gave to a peer request of another kernel, if it already acted on it.

@@ -568,6 +568,35 @@ impl KernelRuntimeState {
                 workflow,
                 for_a_guest,
             } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
+            for msg_event in std::iter::once(&event)
+                .chain(batch.iter())
+                .filter(|candidate| candidate.kind == "message")
+            {
+                let msg_text = msg_event
+                    .payload
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if let Ok(Some(open)) = self.ambiguous_open_questions_for_message(
+                    room,
+                    agent,
+                    super::agent_question_settlement::QuestionAnswerSource::AgentMessage {
+                        sender_agent_id: &msg_event.source_id,
+                        text: msg_text,
+                        source_key: None,
+                    },
+                ) {
+                    let note =
+                        super::agent_question_settlement::format_ambiguous_open_questions_line(
+                            &open,
+                        );
+                    if !text.trim().is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&note);
+                    break;
+                }
+            }
             let workflow_attachment = workflow.as_ref().map(|(run, _)| {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
             });
