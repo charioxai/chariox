@@ -10,7 +10,7 @@ const FIXTURE: &[u8] = include_bytes!("session-outline-tool-image-count-1000.jso
 fn mp10_session_outline_tool_image_count_1000_snapshot_and_hash() {
     assert_eq!(
         format!("{:x}", Sha256::digest(FIXTURE)),
-        "7ac22923ef0ac2166363c1edcce1741663fc5efc537f8380b25665ee71aea2c2"
+        "057423d0e00e4d4a2d3aa1ca44c1d38191c7ddc6c5f6393027d92d6ebc89d6e2"
     );
     let fixture: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

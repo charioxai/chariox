@@ -11,7 +11,7 @@ fn component_updates_1040_463_snapshot_and_hash() {
     let bytes = include_bytes!("component-updates-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "0c7333d812a0a97abece7003dc65ba90b45bb6bf12810b1007a9d8d837fc6ed3"
+        "8220a29ff287e21f1cf00a746edeff5da4cdf546ef6d129860e87cefbbebf539"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

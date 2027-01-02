@@ -150,7 +150,12 @@ export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, 
         {node.can_emit_intermediate_run_output ? <SchemaControl notify={setNotice} workflow={workflow} label="Intermediate output schema" assigned={node.intermediate_output_schema_ref} controller={controller} assign={id => controller.design({ kind: "node_update", workflow_id: workflow.id, node_id: node.id, patch: { intermediate_output_schema_ref: id } })} /> : null}
         <label className="workflow-inspector-text"><span>Max turns</span><input className="ui-input" data-node-field="maxTurnsDraft" type="number" min={1} step={1} placeholder="Leave empty for no limit" value={maxTurns} onChange={event => setMaxTurns(event.target.value)} /></label>
         <div className="workflow-node-field-actions"><ActionControl action="workflow.node"><button type="button" className="button-inverted" disabled={busy || !turnLimitValid} onClick={() => patch({ max_turns: turnLimit }, "Turn limit saved")}>Save max turns</button></ActionControl></div>
-        <ProofChecksEditor nodeId={node.id} checks={node.proof_checks} busy={busy} onSave={proof_checks => patch({ proof_checks }, "Proof checks saved")} />
+        <ProofChecksEditor
+          nodeId={node.id}
+          checks={node.proof_checks}
+          busy={busy}
+          onSave={proof_checks => patch({ proof_checks }, "Proof checks saved")}
+        />
         <div className="workflow-node-delete">{confirmDelete ? <><p>Delete this node from the workflow? The agent stays in the room.</p><div className="workflow-node-field-actions"><ActionControl action="workflow.node"><button type="button" className="button-secondary" onClick={() => setConfirmDelete(false)}>Cancel</button></ActionControl><ActionControl action="workflow.node"><button type="button" className="button-danger" data-solid="true" data-danger="true" disabled={busy} onClick={() => void act(async () => { await controller.design({ kind: "node_remove", workflow_id: workflow.id, node_id: node.id }) }, "Node deleted")}><Icon name="trash" /><span>Delete node</span></button></ActionControl></div></> : <ActionControl action="workflow.node"><button type="button" className="button-danger" data-danger="true" onClick={() => setConfirmDelete(true)}><Icon name="trash" /><span>Delete node</span></button></ActionControl>}</div>
       </> : <section className="workflow-node-traces" aria-label="Selected model trace">
         <header><span>{workflowNodeDisplayName(node, agent?.alias, "Agent")}</span><span className="workflow-node-trace-status">{roomAgent?.status ?? "idle"}</span></header>

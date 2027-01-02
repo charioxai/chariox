@@ -9,7 +9,7 @@ fn machine_acquire_snapshot_and_hash() {
     let bytes = include_bytes!("machine-acquire-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "8ff677060cb1b0d12b52d2ce3fbb0bcc072447014b9c36ebf30bdd860797d12e"
+        "ca5e75536eb7277e51bdacb22847214973d629d7789f04f129f54731d5a94983"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -40,7 +40,7 @@ fn machine_option_architecture_snapshot_and_hash() {
     let bytes = include_bytes!("machine-option-architecture-1049.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "e6f94293254f1de202b403498966def4acefbac1cf75901678e7eeb227ff348e"
+        "0d9c7c8478f9fc334f32284326aee0456b8367f19817e687fb36c19f8b582d23"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);

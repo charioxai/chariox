@@ -660,6 +660,9 @@ pub struct KernelRuntimeOwnedState {
     pub workflow_provider_launch_lock: Arc<std::sync::Mutex<()>>,
     pub workflow_instance_provision_lock: Arc<std::sync::Mutex<()>>,
     pub workflow_entry_claims: workflow_queue_durable::WorkflowEntryClaims,
+    /// In-flight `(session_id, prompt_id)` workflow proof-check evaluations so concurrent
+    /// settlement triggers never run the same command proof check twice.
+    pub workflow_proof_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
     pub publication_activation: Arc<publication_activation::PublicationActivation>,
     pub provider_process_tracking: ProviderProcessTrackingStore,
     pub provider_launch_failure_retries: ProviderLaunchFailureRetryStore,
@@ -1267,6 +1270,7 @@ pub mod workflow_node_owned_state;
 pub mod workflow_output_tool;
 pub mod workflow_prompt_dispatches;
 pub mod workflow_prompt_queue_owned_state;
+pub mod workflow_proof_command;
 pub mod workflow_queue_durable;
 pub mod workflow_responsible_prompt;
 pub mod workflow_responsible_state;
@@ -1807,6 +1811,9 @@ impl KernelRuntimeState {
                 workflow_provider_launch_lock: Arc::new(std::sync::Mutex::new(())),
                 workflow_instance_provision_lock: Arc::new(std::sync::Mutex::new(())),
                 workflow_entry_claims: workflow_queue_durable::WorkflowEntryClaims::default(),
+                workflow_proof_in_flight: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                )),
                 publication_activation,
                 provider_process_tracking,
                 provider_launch_failure_retries,
