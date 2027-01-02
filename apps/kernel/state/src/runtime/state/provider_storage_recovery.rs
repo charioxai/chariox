@@ -50,6 +50,10 @@ enum AnswerStatus {
 }
 
 impl Recovery {
+    pub(super) fn stopped(&self) -> bool {
+        matches!(self.status, AnswerStatus::Stopped)
+    }
+
     pub(super) fn settled(&self) -> bool {
         matches!(
             self.status,
@@ -181,7 +185,7 @@ impl Slots {
     }
 }
 
-pub(super) struct RestartRecords(StdMutex<Option<Slots>>);
+pub(super) struct RestartRecords(StdMutex<Option<Slots>>, std::path::PathBuf);
 impl RestartRecords {
     pub(super) fn open(database: &std::path::Path) -> Self {
         let slots = Slots::open(database)
@@ -189,17 +193,62 @@ impl RestartRecords {
                 |error| tracing::warn!(%error,"could not reserve space for unsaved answers"),
             )
             .ok();
-        Self(StdMutex::new(slots))
+        Self(StdMutex::new(slots), database.to_owned())
     }
 
     pub(super) fn write(&self, key: Key, record: Option<&Recovery>) -> bool {
+        self.write_if(key, record, || true)
+    }
+
+    pub(super) fn write_if(
+        &self,
+        key: Key,
+        record: Option<&Recovery>,
+        current: impl FnOnce() -> bool,
+    ) -> bool {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !current() {
+            return false;
+        }
+        if guard.is_none() {
+            *guard = Slots::open(&self.1)
+                .inspect_err(|error| tracing::warn!(%error,"could not reopen unsaved answers"))
+                .ok();
+        }
         guard.as_mut().is_some_and(|slots| {
             slots
                 .put(key, record)
                 .inspect_err(|error| tracing::error!(%error,"could not update unsaved answer"))
                 .unwrap_or(false)
         })
+    }
+
+    // Only keys of active prompts can ever be claimed at restart. A crash
+    // between settlement and clearing must not permanently consume a slot.
+    pub(super) fn discard_stale(&self, sessions: &crate::session::SessionStateStore) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(slots) = guard.as_mut() else { return };
+        let mut stale: BTreeSet<_> = slots
+            .keys
+            .iter()
+            .copied()
+            .filter(|key| *key != [0; 32])
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for room in sessions.list_all_sessions() {
+            for (agent, state) in room.prompt_states() {
+                if let Some(prompt) = state.active_prompt() {
+                    stale.remove(&turn_key(room.id(), agent, prompt.id()));
+                }
+            }
+        }
+        for key in stale {
+            if let Err(error) = slots.put(key, None) {
+                tracing::warn!(%error, "could not clear stale unsaved answer");
+            }
+        }
     }
 
     pub(super) fn stop(&self, key: Key) {
@@ -237,8 +286,13 @@ impl KernelRuntimeState {
         }
         let run = provider.id();
         let adapter = provider.adapter_key();
-        let mut answer = self.provider_history_appends.refused_answer(run);
-        let id = prompt.map(|prompt| prompt.id().to_owned());
+        let Some(active) = prompt else {
+            return Recovery::default();
+        };
+        let mut answer = self
+            .provider_history_appends
+            .refused_answer(run, active.id());
+        let id = Some(active.id().to_owned());
         let failed = |message: &str,
                       outcome: Option<TurnOutcome>,
                       mut termination: Option<ProviderRunTermination>| {
@@ -269,6 +323,16 @@ impl KernelRuntimeState {
         // Accounting or session persistence can fail before the writer sees
         // the chunks. Only keep plain answers, using the normal protection.
         for job in jobs {
+            use crate::provider::ProviderOutputPromptIdentity;
+            let polled = match &job.prompt_identity {
+                ProviderOutputPromptIdentity::Captured(id) => Some(id.clone()),
+                ProviderOutputPromptIdentity::InFlightPoll => {
+                    owned.structured_output_records.in_flight_prompt_id(run)
+                }
+            };
+            if job.provider_run_id != run || polled != id {
+                continue;
+            }
             let Ok(Some(batch)) = &job.result else {
                 continue;
             };
@@ -408,9 +472,17 @@ impl KernelRuntimeState {
 }
 
 impl Recovery {
-    pub(super) fn from_events(events: &[crate::history::HistoryEvent]) -> Self {
+    pub(super) fn from_events(
+        events: &[crate::history::HistoryEvent],
+        run: &str,
+        prompt: &str,
+    ) -> Self {
         let entries = events
             .iter()
+            .filter(|event| {
+                event.provider_run_id.as_deref() == Some(run)
+                    && event.prompt_id.as_deref() == Some(prompt)
+            })
             .filter_map(|event| event.to_session_history_entry())
             .filter(|entry| entry.kind == SessionHistoryEntryKind::ProviderOutput)
             .collect();

@@ -299,6 +299,7 @@ impl ProviderHistoryAppends {
     pub(super) fn refused_answer(
         &self,
         run_id: &str,
+        prompt_id: &str,
     ) -> super::provider_storage_recovery::Recovery {
         let run = self
             .tails
@@ -311,7 +312,13 @@ impl ProviderHistoryAppends {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
-                .map(|batch| super::provider_storage_recovery::Recovery::from_events(&batch.events))
+                .map(|batch| {
+                    super::provider_storage_recovery::Recovery::from_events(
+                        &batch.events,
+                        run_id,
+                        prompt_id,
+                    )
+                })
         })
         .unwrap_or_default()
     }

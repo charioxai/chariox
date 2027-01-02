@@ -80,7 +80,8 @@ impl KernelRuntimeState {
         if self.provider_history_appends.has_refusal(provider_run_id) {
             if let Err(error) = self.flush_provider_history(provider_run_id).await {
                 if matches!(error, DaemonError::StorageFull { .. }) {
-                    self.defer_for_storage(session_id, provider_run_id, pending, false);
+                    self.defer_for_storage(session_id, provider_run_id, pending, false)
+                        .await;
                 }
                 return Err(error);
             }
@@ -434,7 +435,8 @@ impl KernelRuntimeState {
                             &finished_run_id,
                             std::iter::once(job).chain(pending).collect(),
                             false,
-                        );
+                        )
+                        .await;
                         return Ok(records);
                     }
                     owned
@@ -472,7 +474,8 @@ impl KernelRuntimeState {
                             &finished_run_id,
                             pending.collect(),
                             false,
-                        );
+                        )
+                        .await;
                     }
                     return Err(error);
                 }
@@ -1350,7 +1353,8 @@ impl KernelRuntimeState {
                         provider_run_id,
                         Vec::new(),
                         prompt_completed && terminal_failure.is_none(),
-                    );
+                    )
+                    .await;
                     if prompt_completed
                         || (terminal_failure.is_some() && prompt_metadata.prompt_id.is_some())
                     {

@@ -12,6 +12,7 @@ use super::provider_storage_recovery::{turn_key, RestartRecords};
 pub(super) struct ProviderStorageWaits {
     runs: StdMutex<BTreeMap<String, Wait>>,
     pub(super) records: RestartRecords,
+    pub(super) recovering: StdMutex<BTreeMap<[u8; 32], (u64, bool)>>,
 }
 
 struct Wait {
@@ -30,6 +31,7 @@ impl ProviderStorageWaits {
         Self {
             runs: StdMutex::default(),
             records: RestartRecords::open(database),
+            recovering: StdMutex::default(),
         }
     }
     pub(super) fn waiting_since(&self, run: &str, prompt: &str) -> Option<(u64, bool)> {
@@ -61,12 +63,15 @@ impl ProviderStorageWaits {
         else {
             return false;
         };
-        if let Some(key) = wait.key {
-            self.records.stop(key);
-        }
-        wait.jobs.clear();
+        let key = wait.key;
+        let jobs = std::mem::take(&mut wait.jobs);
         wait.cancelled = true;
         wait.after = Instant::now();
+        drop(waits);
+        drop(jobs);
+        if let Some(key) = key {
+            self.records.stop(key);
+        }
         true
     }
 
@@ -107,7 +112,7 @@ impl ProviderStorageWaits {
 }
 
 impl KernelRuntimeState {
-    pub(super) fn defer_for_storage(
+    pub(super) async fn defer_for_storage(
         &self,
         session_id: &str,
         run: &str,
@@ -124,45 +129,84 @@ impl KernelRuntimeState {
         });
         let prompt_id = prompt.as_ref().map(|p| p.id().to_owned());
         let storage = &owned.provider_storage_waits;
-        let mut waits = storage.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        let first = !waits.contains_key(run);
-        let wait = waits.entry(run.to_owned()).or_insert_with(|| {
-            let key = agent
-                .zip(prompt_id.as_deref())
-                .map(|(agent, id)| turn_key(session_id, agent, id));
-            let saved =
-                key.zip(agent)
-                    .zip(provider.as_ref())
-                    .is_some_and(|((key, agent), provider)| {
-                        let record = self.pending_answer(
+        let key = agent
+            .zip(prompt_id.as_deref())
+            .map(|(agent, id)| turn_key(session_id, agent, id));
+        let first = !storage
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(run);
+        let pending = if first {
+            agent
+                .zip(provider.as_ref())
+                .zip(key)
+                .map(|((agent, provider), key)| {
+                    (
+                        key,
+                        self.pending_answer(
                             session_id,
                             agent,
                             provider,
                             prompt.as_ref(),
                             &jobs,
                             finished,
-                        );
-                        storage.records.write(key, Some(&record)) && record.settled()
-                    });
-            Wait {
+                        ),
+                    )
+                })
+        } else {
+            None
+        };
+        {
+            let mut waits = storage.runs.lock().unwrap_or_else(PoisonError::into_inner);
+            let wait = waits.entry(run.to_owned()).or_insert_with(|| Wait {
                 key,
-                saved,
+                saved: false,
                 prompt_id,
                 jobs: Vec::new(),
                 since_ms: crate::session::unix_epoch_ms(),
                 after: Instant::now(),
                 delay: Duration::from_secs(1),
                 cancelled: false,
+            });
+            if !wait.cancelled {
+                wait.jobs.extend(jobs);
             }
-        });
-        if !wait.cancelled {
-            wait.jobs.extend(jobs);
+            // The durable writer probes its own volume. A separately full history
+            // volume has no such signal, so back off its probes to once a minute.
+            wait.after = Instant::now() + wait.delay;
+            wait.delay = (wait.delay * 2).min(Duration::from_secs(60));
         }
-        // The durable writer probes its own volume. A separately full history
-        // volume has no such signal, so back off its probes to once a minute.
-        wait.after = Instant::now() + wait.delay;
-        wait.delay = (wait.delay * 2).min(Duration::from_secs(60));
-        drop(waits);
+        if let Some((key, record)) = pending {
+            let storage = storage.clone();
+            let run = run.to_owned();
+            // The record lock orders this write with Stop and clear. Never
+            // hold the shared activity map across file I/O or a blocking join.
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                let current = |w: &Wait| !w.cancelled && w.key == Some(key);
+                let saved = storage.records.write_if(key, Some(&record), || {
+                    storage
+                        .runs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(&run)
+                        .is_some_and(current)
+                }) && record.settled();
+                if let Some(wait) = storage
+                    .runs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_mut(&run)
+                    .filter(|w| current(w))
+                {
+                    wait.saved = saved;
+                }
+            })
+            .await
+            {
+                tracing::warn!(%error, "could not save pending answer");
+            }
+        }
         if first {
             owned.publish_storage_wait_change(session_id);
         }
@@ -170,6 +214,18 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeOwnedState {
+    pub(super) fn restart_storage_blocked(&self) -> bool {
+        self.durable_state_store.writer_condition() != DurableWriterCondition::Writable
+            || self
+                .durable_state_store
+                .path()
+                .parent()
+                .and_then(|dir| fs2::available_space(dir).ok())
+                .is_some_and(|available| {
+                    available < crate::durable_state::storage_full::startup::RESUME_BYTES
+                })
+    }
+
     pub(super) fn publish_storage_wait_change(&self, session_id: &str) {
         self.session_projection
             .record_session_activity_change(session_id);

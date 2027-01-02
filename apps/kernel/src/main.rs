@@ -194,6 +194,7 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
     chariox_kernel::init_runtime_process_identity();
     chariox_kernel::secret::init_vault_process_started_at_ms();
     chariox_kernel::slice::initialize_managed_docker_broker();
+    chariox_kernel::durable_state::storage_full::startup::prepare();
     chariox_kernel::runtime_transport::initialize_kernel_local_auth_from_env()?;
     // Consume bootstrap-only environment before runtime/logger workers start.
     #[cfg(unix)]
@@ -390,6 +391,8 @@ async fn async_main(
     chariox_kernel::register_upper_app_bootstrap();
     let bootstrap_started = Instant::now();
     let app = DaemonApp::bootstrap(config)?;
+    // The state directory can first appear during initial setup.
+    chariox_kernel::durable_state::storage_full::startup::prepare();
     chariox_kernel::logging::info_with_fields(
         "daemon.startup",
         "daemon app bootstrapped",

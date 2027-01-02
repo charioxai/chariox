@@ -88,6 +88,7 @@ pub struct DurableRestartRecoverySummary {
     pub remote_reconciliations_started: usize,
     pub uncertain_local_prompts_preserved: usize,
     pub transcript_recovery_pending: usize,
+    pub waiting_for_storage: BTreeSet<DurableRestartRecoveryTarget>,
     pub queued_local_prompts_started: usize,
     pub orphaned_workflow_prompts_finalized: usize,
     pub failed_reconciliations: usize,
@@ -114,6 +115,7 @@ impl DurableRestartRecoverySummary {
             remote_reconciliations_started,
             uncertain_local_prompts_preserved,
             transcript_recovery_pending,
+            waiting_for_storage,
             queued_local_prompts_started,
             orphaned_workflow_prompts_finalized,
             failed_reconciliations,
@@ -133,6 +135,7 @@ impl DurableRestartRecoverySummary {
         self.remote_reconciliations_started += remote_reconciliations_started;
         self.uncertain_local_prompts_preserved += uncertain_local_prompts_preserved;
         self.transcript_recovery_pending += transcript_recovery_pending;
+        self.waiting_for_storage.extend(waiting_for_storage);
         self.queued_local_prompts_started += queued_local_prompts_started;
         self.orphaned_workflow_prompts_finalized += orphaned_workflow_prompts_finalized;
         self.failed_reconciliations += failed_reconciliations;
@@ -530,12 +533,36 @@ impl KernelRuntimeState {
                 .map(|target| (target, UNANSWERABLE_PROMPT_REASON));
             self.end_prompts_interrupted_by_restart(&mut summary, unanswerable)
                 .await;
-            if summary.transcript_recovery_pending == 0 && summary.failed_reconciliations == 0 {
-                return summary;
-            }
-            if started.elapsed() >= window {
-                self.cancel_unrecoverable_local_prompts_after_restart(&mut summary)
-                    .await;
+            let expired = started.elapsed() >= window;
+            if expired
+                || (summary.transcript_recovery_pending == 0 && summary.failed_reconciliations == 0)
+            {
+                if expired {
+                    self.cancel_unrecoverable_local_prompts_after_restart(&mut summary)
+                        .await;
+                }
+                // A delivered answer is local. It needs neither a live provider
+                // nor the reconciliation window. Retry only its own target.
+                while !summary.waiting_for_storage.is_empty() {
+                    tokio::time::sleep(retry_delay).await;
+                    if self.owned.restart_storage_blocked() {
+                        continue;
+                    }
+                    for (room, agent, id) in std::mem::take(&mut summary.waiting_for_storage) {
+                        let Ok(session) = self.owned.session_store.get_session(&room) else {
+                            continue;
+                        };
+                        if let Some(active) = self
+                            .owned
+                            .prompt_state_owner
+                            .active_prompt_for_agent(&session, &agent)
+                            .filter(|active| active.id() == id)
+                        {
+                            summary
+                                .add(self.recover_restart_target(&session, &agent, active).await);
+                        }
+                    }
+                }
                 return summary;
             }
             vault_unlocks.clear();
@@ -686,6 +713,10 @@ impl KernelRuntimeState {
         for ((session_id, agent_id, prompt_id), reason) in prompts {
             let cancelled = async {
                 let session = self.owned.session_store.get_session(&session_id)?;
+                let before = self
+                    .owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &agent_id);
                 let Some(prompt) = self
                     .owned
                     .prompt_state_owner
@@ -693,8 +724,17 @@ impl KernelRuntimeState {
                 else {
                     return Ok(None);
                 };
-                self.owned
-                    .mirror_prompt_owner_agent_state(&session_id, &agent_id)?;
+                if let Err(error) = self
+                    .owned
+                    .mirror_prompt_owner_agent_state(&session_id, &agent_id)
+                {
+                    if let Some(before) = before.as_ref().filter(|p| p.id() == prompt.id()) {
+                        self.owned
+                            .prompt_state_owner
+                            .take_back_cancellation(&session, &agent_id, before);
+                    }
+                    return Err(error);
+                }
                 self.finalize_cancelled_local_prompt_after_restart(
                     &session_id,
                     &agent_id,
@@ -748,6 +788,11 @@ impl KernelRuntimeState {
                     );
                 }
                 Ok(None) => {}
+                Err(DaemonError::StorageFull { .. }) => {
+                    summary
+                        .waiting_for_storage
+                        .insert((session_id, agent_id, prompt_id));
+                }
                 Err(error) => {
                     log_restart_recovery_failure(&session_id, &agent_id, &prompt_id, &error)
                 }
@@ -1130,23 +1175,37 @@ impl KernelRuntimeState {
             }
             return summary;
         }
-        let records = &self.owned.provider_storage_waits.records;
+        let storage = &self.owned.provider_storage_waits;
         let key = super::provider_storage_recovery::turn_key(session.id(), agent_id, prompt.id());
-        if let Some(record) = records.get(&key) {
-            match self
-                .restore_answer(session.id(), agent_id, &prompt, record)
-                .await
-            {
+        if let Some(record) = storage.records.get(&key) {
+            let target = (
+                session.id().to_owned(),
+                agent_id.to_owned(),
+                prompt.id().to_owned(),
+            );
+            let saved = record.settled();
+            let stopped =
+                record.stopped() || prompt.status() == crate::session::PromptStatus::Cancelling;
+            let restored = if self.owned.restart_storage_blocked() {
+                Err(DaemonError::StorageFull { volume: None })
+            } else if stopped {
+                self.finish_saved_stop(session.id(), agent_id, &prompt)
+                    .await
+                    .map(|()| true)
+            } else {
+                self.restore_answer(session.id(), agent_id, &prompt, record)
+                    .await
+            };
+            match restored {
                 Ok(true) => {
-                    summary.finished_local_prompts_ended += 1;
-                    records.write(key, None);
+                    if stopped {
+                        summary.cancelled_local_prompts_finalized += 1;
+                    } else {
+                        summary.finished_local_prompts_ended += 1;
+                    }
+                    storage.records.write(key, None);
                 }
                 Ok(false) => {
-                    let target = (
-                        session.id().to_owned(),
-                        agent_id.to_owned(),
-                        prompt.id().to_owned(),
-                    );
                     let reason = "The disk was full when Chariox restarted. The end of this answer was not saved.";
                     self.end_prompts_interrupted_by_restart(
                         &mut summary,
@@ -1154,18 +1213,35 @@ impl KernelRuntimeState {
                     )
                     .await;
                     if summary.unrecoverable_local_prompts_cancelled == 1 {
-                        records.write(key, None);
+                        storage.records.write(key, None);
                     }
+                }
+                Err(DaemonError::StorageFull { .. }) => {
+                    summary.waiting_for_storage.insert(target);
                 }
                 Err(error) => {
                     summary.failed_reconciliations += 1;
-                    summary.failed_local_prompts.push((
-                        session.id().to_owned(),
-                        agent_id.to_owned(),
-                        prompt.id().to_owned(),
-                    ));
+                    summary.failed_local_prompts.push(target);
                     log_restart_recovery_failure(session.id(), agent_id, prompt.id(), &error);
                 }
+            }
+            let changed = {
+                let mut pending = storage
+                    .recovering
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if summary.waiting_for_storage.is_empty() {
+                    pending.remove(&key).is_some()
+                } else if let std::collections::btree_map::Entry::Vacant(slot) = pending.entry(key)
+                {
+                    slot.insert((crate::session::unix_epoch_ms(), saved));
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.owned.publish_storage_wait_change(session.id());
             }
             return summary;
         }
@@ -1636,6 +1712,29 @@ impl KernelRuntimeState {
             }
         }
         Ok(Some(dispatches))
+    }
+
+    async fn finish_saved_stop(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let task = self.cancel_stopped_turn_task_after_restart(room, agent, prompt)?;
+        self.finalize_cancelled_local_prompt_after_restart(
+            room,
+            agent,
+            prompt,
+            PromptEnding::Cancelled,
+        )
+        .await?;
+        if let Some(task) = task {
+            self.spawn_workflow_prompt_dispatches(WorkflowPromptDispatches {
+                stopped_task_settlements: vec![(task, prompt.clone())],
+                ..Default::default()
+            });
+        }
+        Ok(())
     }
 
     /// A Stop the restart caught before the provider acknowledged it ends the turn's task as that

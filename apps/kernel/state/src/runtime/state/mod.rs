@@ -1510,6 +1510,7 @@ impl KernelRuntimeState {
         let provider_storage_waits = Arc::new(provider_storage_wait::ProviderStorageWaits::open(
             durable_state_store.path(),
         ));
+        provider_storage_waits.records.discard_stale(&session_store);
         let workspace_live_sync_journal =
             match crate::git_observer::WorkspaceLiveSyncJournal::restore_from_durable_state(
                 &durable_state_store,

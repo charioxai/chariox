@@ -226,6 +226,15 @@ impl StructuredOutputRecordStore {
         prompt_ids.insert(provider_run_id.to_string(), prompt_id);
     }
 
+    pub fn in_flight_prompt_id(&self, provider_run_id: &str) -> Option<String> {
+        self.in_flight_prompt_ids
+            .lock()
+            .expect("structured output poll prompt map poisoned")
+            .get(provider_run_id)
+            .cloned()
+            .flatten()
+    }
+
     pub fn take_in_flight_prompt_id(&self, provider_run_id: &str) -> Option<String> {
         self.in_flight_prompt_ids
             .lock()
