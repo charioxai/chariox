@@ -336,6 +336,13 @@ test("phone RoomAgentMenu portals nested choosers to .shell and ignores phone-sh
   // Open a nested setting chooser inside ConfigurationMenu and verify it portals to .shell, not inside the PhoneSheet parent
   const settingRow = configMenu.querySelector<HTMLButtonElement>(".agent-option-row")
   assert.ok(settingRow, "ConfigurationMenu renders setting rows")
+  // Chrome compatibility-mouse pointerenter (pointerType === "mouse") on a newly mounted phone-sheet row must NOT auto-open Provider chooser
+  await act(async () => {
+    const synthHover = new shell.doc.defaultView!.Event("pointerover", { bubbles: true })
+    Object.assign(synthHover, { pointerType: "mouse" })
+    settingRow.dispatchEvent(synthHover)
+  })
+  assert.equal(shell.doc.querySelector(".agent-option-submenu"), null, "synthetic mouse pointerenter on phone-sheet Configuration row must not auto-open Provider chooser")
   await act(async () => { settingRow.click() })
   const submenu = await appears(() => shell.doc.querySelector<HTMLElement>(".agent-option-submenu"), "nested OptionChooser opens")
   assert.equal(submenu.parentElement, shell.doc.querySelector(".shell"), "nested phone chooser must portal to .shell so PhoneSheet contain/transform never clips it")
