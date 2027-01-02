@@ -161,7 +161,17 @@ impl KernelRuntimeState {
         .await
         .map_err(|_| unavailable())??;
         let vault = self.wait_for_personal_release(&consent).await?;
+        // The build can outlive the request. Recheck the same owner turn
+        // before authorizing recovery, even when the Vault was already open.
+        let state = self.clone();
+        let asked = consent.clone();
         let private = PrivateBuild {
+            owner_turn_active: Box::new(move || {
+                state
+                    .owner_agent_install_consent_for_run(&asked.session_id, &asked.agent_id)
+                    .as_ref()
+                    == Some(&asked)
+            }),
             app_id: id,
             consent,
             update,

@@ -135,27 +135,34 @@ impl AppPackagePreparation {
         owner: &str,
         bytes: &[u8],
         generation: u64,
+        owner_turn_active: &dyn Fn() -> bool,
     ) -> std::result::Result<Vec<u8>, &'static str> {
         use crate::durable_state::app_publishers::AppPublisherMutation;
-        let key_id = self.personal_scope(owner);
+        let scope = self.personal_scope(owner);
         let key =
             crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &self.vault_config)
-                .and_then(|vault| vault.personal_app_signing_key(&key_id))
+                .and_then(|vault| vault.personal_app_signing_key(&scope))
                 .map_err(|_| "Open the Vault and release the App again.")?;
-        let signed = chariox_app_package::dev_bundle::sign_personal_bundle(
+        let receipt = self
+            .store
+            .mutate_app_publisher_with_budget(
+                owner,
+                AppPublisherMutation::BindPersonalIdentity {
+                    scope,
+                    public_key: key.verifying_key().to_bytes(),
+                    owner_requested_recovery: owner_turn_active(),
+                },
+                super::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
+            )
+            .map_err(|_| "Ask to update this App again on the computer where you made it.")?;
+        chariox_app_package::dev_bundle::sign_personal_bundle(
             bytes,
             &key,
             &Limits::default(),
-            &key_id,
+            &receipt.key_id,
             generation,
         )
-        .map_err(|_| "Check the App files and release again.")?;
-        self.store.mutate_app_publisher_with_budget(
-            owner,
-            AppPublisherMutation::BindPersonalIdentity { key_id, public_key: key.verifying_key().to_bytes() },
-            super::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
-        ).map_err(|_| "Could not confirm this App belongs to you on this computer. Check the Vault and retry.")?;
-        Ok(signed)
+        .map_err(|_| "Check the App files and release again.")
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -410,7 +417,7 @@ impl AppPackagePreparation {
             ),
         };
         if claimed.id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID
-            && claimed.key_id != self.personal_scope(owner)
+            && claimed.key_id.split('.').next() != Some(self.personal_scope(owner).as_str())
         {
             return Err(PreparationError::PublisherNotEnrolled);
         }

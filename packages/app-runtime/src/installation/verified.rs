@@ -219,7 +219,8 @@ impl StageTrustBinding {
     ) -> Result<()> {
         self.require_binding(transaction, trusted_owner)?;
         current_update(transaction, &self.token)?;
-        self.require_signer(transaction, trusted_owner, current_trust)?;
+        current_trust.require_current(transaction, trusted_owner)?;
+        self.require_signer(current_trust)?;
         Ok(())
     }
 
@@ -234,7 +235,8 @@ impl StageTrustBinding {
         current_trust: &TrustedPublisherSnapshot,
     ) -> Result<ActiveGeneration> {
         self.require_binding(transaction, trusted_owner)?;
-        self.require_signer(transaction, trusted_owner, current_trust)?;
+        current_trust.require_enrolled(transaction, trusted_owner)?;
+        self.require_signer(current_trust)?;
         let installation = load_installation(transaction, &self.token.installation_id)?;
         if installation.generation != self.token.generation {
             return Err(InstallationError::Conflict.into());
@@ -260,13 +262,7 @@ impl StageTrustBinding {
         Ok(())
     }
 
-    fn require_signer(
-        &self,
-        transaction: &Transaction<'_>,
-        trusted_owner: &str,
-        current_trust: &TrustedPublisherSnapshot,
-    ) -> Result<()> {
-        current_trust.require_current(transaction, trusted_owner)?;
+    fn require_signer(&self, current_trust: &TrustedPublisherSnapshot) -> Result<()> {
         let publisher = current_trust.publisher();
         if self.publisher_id != publisher.publisher_id
             || self.key_id != publisher.key_id

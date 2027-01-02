@@ -103,6 +103,29 @@ impl TrustedPublisherSnapshot {
         transaction: &rusqlite::Transaction<'_>,
         trusted_owner: &str,
     ) -> Result<()> {
+        self.require_enrolled(transaction, trusted_owner)?;
+        if self.publisher.publisher_id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID {
+            // A recovery retires the previous identity for all new stages,
+            // including approvals that were pending when the Vault changed.
+            let latest: String = transaction.query_row(
+                "SELECT key_id FROM app_publisher_keys WHERE owner_id=?1 AND publisher_id=?2
+                 ORDER BY key_id DESC LIMIT 1",
+                rusqlite::params![trusted_owner, self.publisher.publisher_id],
+                |row| row.get(0),
+            )?;
+            if self.publisher.key_id != latest {
+                return Err(PublisherTrustError::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    /// Already installed generations retain their exact signer and revision.
+    pub(crate) fn require_enrolled(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        trusted_owner: &str,
+    ) -> Result<()> {
         valid_owner(trusted_owner)?;
         if self.owner_id != trusted_owner {
             return Err(PublisherTrustError::NotFound);
@@ -198,34 +221,63 @@ impl<'a> PublisherTrustRegistry<'a> {
         )
     }
 
-    /// Only the kernel may supply this public half from the owner's local Vault.
-    /// Use the ordinary revision and receipt checks. A retry cannot rotate the
-    /// identity or undo a revocation.
+    /// The kernel derives the scope from the owner and machine. Only a
+    /// current owner request may recover a lost local Vault identity.
     pub fn bind_personal_identity(
         &mut self,
         owner: &str,
-        key_id: &str,
+        scope: &str,
         public_key: [u8; 32],
+        owner_requested_recovery: bool,
         now_ms: u64,
     ) -> Result<TrustDecisionReceipt> {
+        use chariox_app_package::v2::PERSONAL_PUBLISHER_ID;
+        valid_owner(owner)?;
+        valid_identifier(scope)?;
+        checked_integer(now_ms)?;
         let key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)
             .map_err(|_| PublisherTrustError::Invalid)?;
         if key.is_weak() {
             return Err(PublisherTrustError::Invalid);
         }
-        self.decide(
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Fixed-width suffixes sort in issue order. Never overwrite an
+        // earlier binding: active Apps still verify against that record.
+        let mut personal = store::list(&tx, owner)?;
+        personal.retain(|entry| entry.publisher_id == PERSONAL_PUBLISHER_ID);
+        let key_id = match personal.last() {
+            None => scope.to_owned(),
+            Some(_) if personal[0].key_id != scope => return Err(PublisherTrustError::Conflict),
+            Some(current) if !current.enrolled => return Err(PublisherTrustError::Revoked),
+            Some(current) if current.public_key == public_key => current.key_id.clone(),
+            Some(_)
+                if owner_requested_recovery
+                    && !personal.iter().any(|entry| entry.public_key == public_key) =>
+            {
+                format!("{scope}.{:08}", personal.len())
+            }
+            Some(_) => return Err(PublisherTrustError::Conflict),
+        };
+        valid_identifier(&key_id)?;
+        let decision = TrustDecision {
+            decision_id: format!("personal-{key_id}"),
+            authority_ref: "kernel-local-app".into(),
+        };
+        valid_text(&decision.decision_id, 128)?;
+        let receipt = store::decide(
+            &tx,
             owner,
-            chariox_app_package::v2::PERSONAL_PUBLISHER_ID,
-            key_id,
+            PERSONAL_PUBLISHER_ID,
+            &key_id,
             Some(public_key),
             0,
-            &TrustDecision {
-                decision_id: format!("personal-{key_id}"),
-                authority_ref: "kernel-local-app".into(),
-            },
+            &decision,
             now_ms,
-            || Ok(()),
-        )
+        )?;
+        tx.commit()?;
+        Ok(receipt)
     }
 
     pub fn revoke(

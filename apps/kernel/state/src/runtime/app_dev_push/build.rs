@@ -579,6 +579,7 @@ mod tests {
                 &root.join("scratch"),
                 &AtomicBool::new(false),
                 Some(super::super::PrivateBuild {
+                    owner_turn_active: Box::new(|| false),
                     unlock: super::super::PendingUnlock::new(
                         crate::runtime::state::VaultUnlockGuard::not_required(),
                     ),

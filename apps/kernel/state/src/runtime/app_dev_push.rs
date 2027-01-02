@@ -34,6 +34,7 @@ impl Drop for PendingUnlock {
 }
 
 pub(super) struct PrivateBuild {
+    pub owner_turn_active: Box<dyn Fn() -> bool + Send + Sync>,
     pub update: Option<crate::durable_state::app_installation_operations::UpdateTarget>,
     pub unlock: PendingUnlock,
     pub app_id: String,

@@ -24,11 +24,12 @@ impl AppInstallControl {
             .update
             .as_ref()
             .map_or(0, |target| target.expected_generation);
-        build.bytes =
-            self.0
-                .shared
-                .preparation
-                .sign_personal_release(owner, &build.bytes, generation)?;
+        build.bytes = self.0.shared.preparation.sign_personal_release(
+            owner,
+            &build.bytes,
+            generation,
+            &private.owner_turn_active,
+        )?;
         build.digest = format!("sha256:{:x}", Sha256::digest(&build.bytes));
         Ok(())
     }

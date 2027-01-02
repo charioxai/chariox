@@ -704,7 +704,7 @@ mod personal_release {
         let mut registry = Registry::new(machine);
         for _ in 0..2 {
             registry
-                .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), 1)
+                .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), false, 1)
                 .unwrap();
         }
         let trust = registry
@@ -712,7 +712,13 @@ mod personal_release {
             .unwrap();
         assert_eq!(trust.publisher().public_key, p.public_key);
         assert!(registry
-            .bind_personal_identity("alice", &p.key_id, publisher(3).public_key.to_bytes(), 2)
+            .bind_personal_identity(
+                "alice",
+                &p.key_id,
+                publisher(3).public_key.to_bytes(),
+                false,
+                2
+            )
             .is_err());
     }
 
@@ -726,10 +732,72 @@ mod personal_release {
                 "alice",
                 "different-machine",
                 publisher(7).public_key.to_bytes(),
+                true,
                 3
             )
             .is_err());
         assert_eq!(registry.list("alice").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recovery_preserves_the_original_binding_but_retires_it_for_new_installs() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let p = personal();
+        let fresh = publisher(7).public_key.to_bytes();
+        let mut registry = Registry::new(&mut machine);
+        let old = registry
+            .trusted_publisher("alice", &p.publisher_id, &p.key_id)
+            .unwrap();
+        let next = registry
+            .bind_personal_identity("alice", &p.key_id, fresh, true, 3)
+            .unwrap();
+        assert_ne!(next.key_id, p.key_id);
+        assert_eq!(
+            registry
+                .bind_personal_identity("alice", &p.key_id, fresh, false, 4)
+                .unwrap(),
+            next
+        );
+        assert!(registry
+            .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), true, 5)
+            .is_err());
+        let original = registry
+            .trusted_publisher("alice", &p.publisher_id, &p.key_id)
+            .unwrap();
+        assert_eq!(original.revision(), old.revision());
+        assert_eq!(original.publisher().public_key, old.publisher().public_key);
+        let current = registry
+            .trusted_publisher("alice", &p.publisher_id, &next.key_id)
+            .unwrap();
+        let tx = machine.transaction().unwrap();
+        assert!(matches!(
+            old.require_current(&tx, "alice"),
+            Err(Error::Conflict)
+        ));
+        current.require_current(&tx, "alice").unwrap();
+        tx.commit().unwrap();
+        let mut registry = Registry::new(&mut machine);
+        registry
+            .revoke(
+                "alice",
+                &p.publisher_id,
+                &next.key_id,
+                next.revision,
+                &decision("stop"),
+                6,
+            )
+            .unwrap();
+        assert!(matches!(
+            registry.bind_personal_identity(
+                "alice",
+                &p.key_id,
+                publisher(5).public_key.to_bytes(),
+                true,
+                7
+            ),
+            Err(Error::Revoked)
+        ));
     }
 
     #[test]
