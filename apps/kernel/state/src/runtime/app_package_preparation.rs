@@ -135,7 +135,7 @@ impl AppPackagePreparation {
         owner: &str,
         bytes: &[u8],
         generation: u64,
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> std::result::Result<Vec<u8>, &'static str> {
         use crate::durable_state::app_publishers::AppPublisherMutation;
         let key_id = self.personal_scope(owner);
         let key =

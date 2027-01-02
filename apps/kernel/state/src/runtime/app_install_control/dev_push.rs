@@ -123,7 +123,7 @@ impl AppInstallControl {
             store
                 .reserve_app_install(&owner, &id, input, &digest, budget)
                 .map_err(requests::code)?;
-            Ok(())
+            Ok::<_, AppRequestErrorCode>(())
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
