@@ -368,7 +368,15 @@ impl KernelRuntimeState {
                         LocalDaemonResponse::WorkflowDesignOpAccepted { session, event }
                     });
                 if result.is_ok() && !removed_workflow_publications.is_empty() {
-                    if let Err(error) = Box::pin(
+                    if let Err(error) = owned
+                        .durable_state_store
+                        .persist_workflow_publications_deleted(
+                            &session_id,
+                            &removed_workflow_publications,
+                        )
+                    {
+                        result = Err(error);
+                    } else if let Err(error) = Box::pin(
                         super::workflow_publication_runtime_lifecycle::delete_deployment_copies_for_publications_locked(
                             &self,
                             &session_id,
@@ -377,6 +385,9 @@ impl KernelRuntimeState {
                     )
                     .await
                     {
+                        self.owned
+                            .deleted_deployment_copy_purge_pending
+                            .store(true, std::sync::atomic::Ordering::Release);
                         result = Err(error);
                     }
                 }

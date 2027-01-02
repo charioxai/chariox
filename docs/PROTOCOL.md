@@ -4272,11 +4272,15 @@ Workflow trigger and deployment direction:
   tunnel. Recovery skips copy publications and re-applies the copy from the
   source. `ControlWorkflowPublicationRuntime` `Stop` of such a deployment
   uninstalls its copies with their data (and so their routes, automations and
-  connection grants), resumes the owner's routes and deletes the copy
-  sessions. The kernel also removes, on its runtime reconcile, the copies whose
-  source publication was deleted (with its session), disabled, marked stopped
-  or bound to another deployment; the owner's routes resume. Events an
-  automation accepted but could not deliver are recorded in the App's log.
+  connection grants), resumes the owner's routes and retires the copy
+  sessions (`Ended`, keeping their words). The kernel also retires, on its
+  runtime reconcile, live copies whose source publication is disabled, marked
+  stopped or bound to another deployment (keeping their words), and resumes
+  the owner's routes; explicitly deleting the source Room, project or workflow
+  deletes its copies (live and retired) with all their words, and startup or
+  retry reconcile finishes interrupted deletions only on stored deletion marks.
+  Events an automation accepted but could not deliver are recorded in the App's
+  log.
   App data is never copied from the owner's installations.
 - protocol 377: App plans are per release, not pinned per publication. Every
   successful `ExportWorkflowPublicationPackage` by the owner (a new deployment

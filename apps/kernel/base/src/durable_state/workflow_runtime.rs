@@ -269,35 +269,68 @@ impl DurableKernelStateStore {
         reason: &str,
     ) -> Result<u64, DaemonError> {
         let assistant_id = session.assistant().map(|a| a.assistant_id.clone());
-        let tombstone = session.durable_deletion_tombstone();
-        let payload_value = if let Some(assistant_id) = assistant_id {
-            serde_json::json!({
-                "session": tombstone,
-                "reason": reason,
-                "assistant_id": assistant_id,
-            })
+        let deleted_publication_ids: Vec<(String, String)> = if !session.is_hidden() {
+            session
+                .workflow_publications()
+                .iter()
+                .filter(|publication| {
+                    !publication
+                        .runtime_materialization()
+                        .is_some_and(|materialization| {
+                            materialization.key.starts_with("deployment:")
+                        })
+                })
+                .map(|publication| {
+                    (
+                        publication.created_by_user_id().to_owned(),
+                        publication.id().to_owned(),
+                    )
+                })
+                .collect()
         } else {
-            serde_json::json!({
-                "session": tombstone,
-                "reason": reason,
-            })
+            Vec::new()
         };
+        let tombstone = session.durable_deletion_tombstone();
+        let mut payload_value = serde_json::json!({
+            "session": tombstone,
+            "reason": reason,
+        });
+        if let Some(obj) = payload_value.as_object_mut() {
+            if let Some(assistant_id) = assistant_id {
+                obj.insert(
+                    "assistant_id".to_string(),
+                    serde_json::Value::String(assistant_id),
+                );
+            }
+            if !deleted_publication_ids.is_empty() {
+                obj.insert(
+                    "deleted_publication_ids".to_string(),
+                    serde_json::json!(deleted_publication_ids),
+                );
+            }
+        }
         self.write_session_deleted(session, payload_value)
     }
 
-    /// The Room goes without a person having deleted it, so everything written in it stays, here and
-    /// in its own record. Only its inbox notices go, with their snoozes: nobody can open them any more.
-    pub fn persist_session_deleted_keeping_words(
+    /// Durable positive mark recording that explicit workflow removal deleted these source
+    /// `(owner_id, publication_id)` publications, so deployment-copy cleanup can finish on retry
+    /// or after a hard stop without inferring deletion from missing Rooms.
+    pub fn persist_workflow_publications_deleted(
         &self,
-        session: &RuntimeSession,
-        reason: &str,
+        session_id: &str,
+        publications: &[(String, String)],
     ) -> Result<u64, DaemonError> {
-        let payload = serde_json::json!({
-            "session": session.durable_runtime_snapshot(),
-            "reason": reason,
-            "words_kept": true,
-        });
-        self.write_session_deleted(session, payload)
+        if publications.is_empty() {
+            return Ok(0);
+        }
+        let event = self.append_event(
+            super::session_purge::WORKFLOW_PUBLICATIONS_DELETED_EVENT_KIND,
+            Some(session_id.to_string()),
+            serde_json::json!({
+                "deleted_publication_ids": publications,
+            }),
+        )?;
+        Ok(event.sequence)
     }
 
     fn write_session_deleted(

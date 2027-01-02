@@ -228,16 +228,18 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// Retires or deletes hidden deployment copies that are no longer live:
-    /// - When a copy's source publication still exists (in a live or archived Room whose workflow
-    ///   still exists) but is stopped, disabled, or bound to another deployment, retire any live
-    ///   copy (`end_session`, keeping all words). Already-ended copies stay untouched.
-    /// - When a copy's source Room or workflow was explicitly deleted (`!(owner, pub_id)` in
-    ///   `existing_sources`), delete every matching copy (live and retired) with all words/files.
+    /// Reconciles hidden deployment copies in the background:
+    /// - Steady-state (in-memory only, zero SQLite reads): any live copy whose source publication
+    ///   is not currently active in `sources` (stopped, disabled, re-bound, or whose source Room is
+    ///   closed/set-aside/mid-restore) is at most retired (`end_session`, keeping all words).
+    ///   Absence of a source Room NEVER deletes words.
+    /// - Recovery (only when `deleted_deployment_copy_purge_pending` is set — once on startup or
+    ///   after an explicit delete/purge error): checks stored positive deletion marks
+    ///   (`session.deleted` and `workflow.publications_deleted`) and deletes copies ONLY for those
+    ///   explicitly marked publications, then finishes any incomplete deployment-copy purges.
     pub async fn remove_orphaned_deployment_copies(
         &self,
         sources: &BTreeMap<(String, String), Option<String>>,
-        existing_sources: &BTreeSet<(String, String)>,
     ) {
         // Non-blocking try_lock: if an explicit delete (`DeleteSession`, `DeleteProject`, or
         // `WorkflowRemove`) is already cleaning up deployment copies, skip this maintenance tick
@@ -246,13 +248,16 @@ impl KernelRuntimeState {
             return;
         };
         let mut to_retire: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut deleted_source_publications: BTreeSet<(String, String)> = BTreeSet::new();
-        let collect_session =
-            |session: &crate::session::RuntimeSession,
-             to_retire: &mut BTreeSet<(String, String)>,
-             deleted_source_publications: &mut BTreeSet<(String, String)>| {
+        {
+            let store = self.owned.session_store.read();
+            for session in store
+                .all_session_refs()
+                .filter(|session| session.is_hidden())
+            {
+                if session.status() == crate::session::SessionStatus::Ended {
+                    continue;
+                }
                 let owner = session.owner_user_id().to_owned();
-                let is_ended = session.status() == crate::session::SessionStatus::Ended;
                 for publication in session.workflow_publications() {
                     let Some(materialization) = publication.runtime_materialization() else {
                         continue;
@@ -265,13 +270,6 @@ impl KernelRuntimeState {
                         continue;
                     };
                     let source_key = (owner.clone(), publication.id().to_owned());
-                    if !existing_sources.contains(&source_key) {
-                        deleted_source_publications.insert(source_key);
-                        continue;
-                    }
-                    if is_ended {
-                        continue;
-                    }
                     let kept = match sources.get(&source_key) {
                         Some(None) => true,
                         Some(Some(bound)) => bound == deployment,
@@ -281,45 +279,6 @@ impl KernelRuntimeState {
                         to_retire.insert((owner.clone(), deployment.to_owned()));
                     }
                 }
-            };
-        {
-            let store = self.owned.session_store.read();
-            for session in store
-                .all_session_refs()
-                .filter(|session| session.is_hidden())
-            {
-                collect_session(session, &mut to_retire, &mut deleted_source_publications);
-            }
-        }
-        let ended = match self.owned.session_store.ended_sessions() {
-            Ok(ended) => ended,
-            Err(error) => {
-                crate::logging::warn_with_fields(
-                    "daemon.publication_runtime",
-                    "failed to read retired sessions while reconciling orphaned deployment copies; skipping cleanup",
-                    serde_json::json!({
-                        "error": error.to_string(),
-                    }),
-                );
-                return;
-            }
-        };
-        for session in ended.iter().filter(|session| session.is_hidden()) {
-            collect_session(session, &mut to_retire, &mut deleted_source_publications);
-        }
-        if !deleted_source_publications.is_empty() {
-            let pubs: Vec<(String, String)> = deleted_source_publications.into_iter().collect();
-            if let Err(error) = self
-                .delete_deployment_copies_for_publications_locked(&pubs)
-                .await
-            {
-                crate::logging::warn_with_fields(
-                    "daemon.publication_runtime",
-                    "failed to delete deployment copies of deleted source publication",
-                    serde_json::json!({
-                        "error": error.to_string(),
-                    }),
-                );
             }
         }
         for (owner, deployment_id) in to_retire {
@@ -342,8 +301,58 @@ impl KernelRuntimeState {
             .deleted_deployment_copy_purge_pending
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            self.finish_incomplete_deleted_deployment_copy_purges()
-                .await;
+            let mut all_clean = true;
+            let durable = self.owned.durable_state_store.clone();
+            match tokio::task::spawn_blocking(move || durable.deleted_publication_marks()).await {
+                Ok(Ok(marks)) => {
+                    if !marks.is_empty() {
+                        if let Err(error) = self
+                            .delete_deployment_copies_for_publications_locked(&marks)
+                            .await
+                        {
+                            all_clean = false;
+                            crate::logging::warn_with_fields(
+                                "daemon.publication_runtime",
+                                "failed to delete deployment copies for marked deleted publications",
+                                serde_json::json!({
+                                    "error": error.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    all_clean = false;
+                    crate::logging::warn_with_fields(
+                        "daemon.publication_runtime",
+                        "failed to inspect deleted publication marks for pending copy cleanup",
+                        serde_json::json!({
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+                Err(error) => {
+                    all_clean = false;
+                    crate::logging::warn_with_fields(
+                        "daemon.publication_runtime",
+                        "deleted publication mark scan task failed",
+                        serde_json::json!({
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
+            if !self
+                .finish_incomplete_deleted_deployment_copy_purges()
+                .await
+            {
+                all_clean = false;
+            }
+            if all_clean {
+                self.owned
+                    .deleted_deployment_copy_purge_pending
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 

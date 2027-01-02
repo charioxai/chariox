@@ -1305,3 +1305,244 @@ fn failed_app_uninstall_retains_copy_session_for_retry_while_deleting_independen
     drop(setup.harness);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn reconcile_without_delete_mark_keeps_words_when_source_room_is_absent_or_restored() {
+    // Simulates both:
+    // - a Room set aside at start by #5057 (absent from open and closed session stores, with NO
+    //   durable `session.deleted` mark), and
+    // - a Room brought back (`restore_ended_room`) between two unlocked open/closed reads.
+    // Without a positive `session.deleted` or removed-publication mark, background reconcile must
+    // NEVER delete any copy's words for good (retired copies stay untouched; live copies are at
+    // most retired keeping all words).
+    let setup = setup_retired_after_restart_and_live_copies(
+        "row2836-setaside-or-restore",
+        "setasideretiredword",
+        "setasideliveword",
+    );
+    let before_retired = tables_with(&setup.config, &setup.written_retired.word);
+    let before_live = tables_with(&setup.config, &setup.written_live.word);
+    let runtime = setup.harness.runtime_state();
+    // Remove the source Room from the in-memory store WITHOUT writing `session.deleted` (and it
+    // is not in `retired_sessions`), exactly matching a set-aside Room or a restore race window.
+    let _ = runtime
+        .owned
+        .session_store
+        .remove_restored_session(&setup.source_session_id);
+    setup.harness.block_on_test_task(
+        crate::runtime::state::workflow_publication_runtime_lifecycle::remove_orphaned_deployment_copies(
+            &runtime,
+        ),
+    );
+    drop(runtime);
+
+    // Neither copy's words may be deleted without a positive delete mark.
+    assert_words_stay(
+        &setup.harness,
+        &setup.config,
+        &setup.retired_copy_id,
+        &setup.written_retired,
+        &before_retired,
+    );
+    assert_words_stay(
+        &setup.harness,
+        &setup.config,
+        &setup.live_copy_id,
+        &setup.written_live,
+        &before_live,
+    );
+
+    let root = setup.root;
+    drop(setup.harness);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn reconcile_hard_stop_after_session_deleted_mark_finishes_copy_deletion_on_restart() {
+    // Simulates a hard stop immediately after `session.deleted` is durably written for the source
+    // Room, BEFORE `delete_deployment_copies_for_publications_locked` could run. On restart, the
+    // stored `session.deleted` mark provides positive proof and finishes deleting both retired and
+    // live copies with all their words.
+    let setup = setup_retired_after_restart_and_live_copies(
+        "row2836-hardstop-after-delete-mark",
+        "hardstopretiredword",
+        "hardstopliveword",
+    );
+    let runtime = setup.harness.runtime_state();
+    let source_snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&setup.source_session_id)
+        .expect("source session present before simulated hard stop");
+    runtime
+        .owned
+        .durable_state_store
+        .persist_session_deleted(&source_snapshot, "user_delete_session")
+        .expect("write durable session.deleted mark for source Room");
+    let _ = runtime
+        .owned
+        .session_store
+        .remove_restored_session(&setup.source_session_id);
+    // Simulate fresh kernel boot where `deleted_deployment_copy_purge_pending` starts true.
+    runtime
+        .owned
+        .deleted_deployment_copy_purge_pending
+        .store(true, std::sync::atomic::Ordering::Release);
+    setup.harness.block_on_test_task(
+        crate::runtime::state::workflow_publication_runtime_lifecycle::remove_orphaned_deployment_copies(
+            &runtime,
+        ),
+    );
+    assert!(
+        runtime.fixture_session(&setup.retired_copy_id).is_err(),
+        "retired copy of deleted source Room must be deleted on recovery"
+    );
+    assert!(
+        runtime.fixture_session(&setup.live_copy_id).is_err(),
+        "live copy of deleted source Room must be deleted on recovery"
+    );
+    drop(runtime);
+
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_retired);
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_live);
+
+    let root = setup.root;
+    drop(setup.harness);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn reconcile_pump_does_not_decode_500_closed_rooms() {
+    // With 500 closed Rooms in `retired_sessions`, the steady-state background reconcile pump
+    // (every 0.5-5 s) must NOT call `ended_sessions()` or touch SQLite to decode archived Rooms.
+    let setup = setup_retired_after_restart_and_live_copies(
+        "row2836-500-closed-rooms",
+        "perf500retiredword",
+        "perf500liveword",
+    );
+    let runtime = setup.harness.runtime_state();
+    let template = runtime
+        .owned
+        .session_store
+        .get_session(&setup.source_session_id)
+        .expect("template session");
+    let host_daemon_id = template.host_daemon_id().to_owned();
+    let db = rusqlite::Connection::open(setup.config.durable_state_path()).expect("open state db");
+    let tx = db.unchecked_transaction().expect("begin tx");
+    let template_json = serde_json::to_value(template.durable_runtime_snapshot()).unwrap();
+    for i in 0..500 {
+        let sid = format!("closed-room-{i:04}");
+        let mut obj = template_json.clone();
+        obj["id"] = serde_json::Value::String(sid.clone());
+        obj["status"] = serde_json::Value::String("Ended".into());
+        let payload = serde_json::to_string(&obj).unwrap();
+        tx.execute(
+            "INSERT INTO retired_sessions(owner_id, session_id, project_id, payload) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![&host_daemon_id, &sid, "proj-closed", &payload],
+        )
+        .expect("insert closed room");
+    }
+    tx.commit().expect("commit 500 closed rooms");
+    drop(db);
+
+    // Clear the startup-only purge flag so we measure the steady-state 0.5-5 s background pump.
+    runtime
+        .owned
+        .deleted_deployment_copy_purge_pending
+        .store(false, std::sync::atomic::Ordering::Release);
+
+    let reads_before = crate::durable_state::DurableKernelStateStore::lock_read_count();
+    let started = std::time::Instant::now();
+    setup.harness.block_on_test_task(
+        crate::runtime::state::workflow_publication_runtime_lifecycle::remove_orphaned_deployment_copies(
+            &runtime,
+        ),
+    );
+    let elapsed = started.elapsed();
+    let reads_after = crate::durable_state::DurableKernelStateStore::lock_read_count();
+    assert_eq!(
+        reads_after.saturating_sub(reads_before),
+        0,
+        "steady-state background reconcile pump must not read/decode 500 closed Rooms from SQLite (elapsed={elapsed:?})"
+    );
+    drop(runtime);
+
+    let root = setup.root;
+    drop(setup.harness);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn reconcile_hard_stop_after_workflow_remove_mark_finishes_copy_deletion_on_restart() {
+    // Simulates a hard stop right after `WorkflowRemove` writes its durable
+    // `workflow.publications_deleted` mark, BEFORE `delete_deployment_copies_for_publications_locked`
+    // completes. On restart, the stored mark provides positive proof and deletes both retired and
+    // live copies with all their words.
+    let setup = setup_retired_after_restart_and_live_copies(
+        "row2836-hardstop-after-wf-remove",
+        "wfremovehardstopretiredword",
+        "wfremovehardstopliveword",
+    );
+    let runtime = setup.harness.runtime_state();
+    let owner_id = runtime
+        .owned
+        .session_store
+        .get_session(&setup.source_session_id)
+        .expect("source session")
+        .owner_user_id()
+        .to_owned();
+    runtime
+        .owned
+        .durable_state_store
+        .persist_workflow_publications_deleted(
+            &setup.source_session_id,
+            &[
+                (owner_id.clone(), setup.retired_pub_id.clone()),
+                (owner_id, setup.live_pub_id.clone()),
+            ],
+        )
+        .expect("write durable workflow.publications_deleted mark");
+    runtime
+        .owned
+        .deleted_deployment_copy_purge_pending
+        .store(true, std::sync::atomic::Ordering::Release);
+    setup.harness.block_on_test_task(
+        crate::runtime::state::workflow_publication_runtime_lifecycle::remove_orphaned_deployment_copies(
+            &runtime,
+        ),
+    );
+    assert!(
+        runtime.fixture_session(&setup.retired_copy_id).is_err(),
+        "retired copy of removed workflow must be deleted on recovery"
+    );
+    assert!(
+        runtime.fixture_session(&setup.live_copy_id).is_err(),
+        "live copy of removed workflow must be deleted on recovery"
+    );
+    drop(runtime);
+
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_retired);
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_live);
+
+    let root = setup.root;
+    drop(setup.harness);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn has_session_files_fails_closed_on_non_utf8_legacy_entry() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = crate::test_support::TestTempDir::new("row2836-non-utf8-history");
+    let store =
+        crate::history::SessionHistoryStore::new(dir.path().to_path_buf()).expect("history store");
+    let bad_name = OsStr::from_bytes(b"unreadable-\xff.jsonl");
+    std::fs::write(dir.path().join(bad_name), b"{}\n").expect("write non-utf8 legacy file");
+    assert!(
+        store
+            .has_session_files("some-session")
+            .expect("has_session_files should succeed"),
+        "non-UTF-8 legacy history entry must fail closed (never count as removed)"
+    );
+}

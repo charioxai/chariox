@@ -52,6 +52,10 @@ fn exec_if_table(
 /// Used on startup to finish any copy purge that was interrupted or failed before completing.
 pub const DEPLOYMENT_COPY_DELETE_REASON: &str = "runtime_delete_deployment_copy";
 
+/// Durable event kind recording opaque `(owner_id, publication_id)` pairs removed by an explicit
+/// `WorkflowRemove` so deployment-copy deletion can finish cleanly after a failure or hard stop.
+pub const WORKFLOW_PUBLICATIONS_DELETED_EVENT_KIND: &str = "workflow.publications_deleted";
+
 /// Deletes `person_inbox_snoozes` strictly for `session_id`'s notice `card_id`s (no whole-table
 /// `NOT IN` sweep). Must be called BEFORE inserting `session.deleted` (which fires the
 /// `person_inbox_session_deleted` trigger that deletes `person_inbox_notices`).
@@ -766,18 +770,25 @@ fn scrub_session_deleted_tombstone_in(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("runtime_delete_session")
         .to_string();
-    let new_value = if let Some(assistant_id) = assistant_id {
-        serde_json::json!({
-            "session": scrubbed,
-            "reason": reason,
-            "assistant_id": assistant_id,
-        })
-    } else {
-        serde_json::json!({
-            "session": scrubbed,
-            "reason": reason,
-        })
-    };
+    let deleted_publication_ids = payload.get("deleted_publication_ids").cloned();
+    let mut new_value = serde_json::json!({
+        "session": scrubbed,
+        "reason": reason,
+    });
+    if let Some(obj) = new_value.as_object_mut() {
+        if let Some(assistant_id) = assistant_id {
+            obj.insert(
+                "assistant_id".to_string(),
+                serde_json::Value::String(assistant_id),
+            );
+        }
+        if let Some(deleted_publication_ids) = deleted_publication_ids {
+            obj.insert(
+                "deleted_publication_ids".to_string(),
+                deleted_publication_ids,
+            );
+        }
+    }
     let Ok(new_json) = serde_json::to_string(&new_value) else {
         return Ok((0, Some(seq)));
     };
@@ -971,6 +982,44 @@ impl DurableKernelStateStore {
             message: error.to_string(),
         })?;
         Ok(owned.into_iter().collect())
+    }
+
+    /// Positive proof lookup of every `(owner_id, publication_id)` explicitly marked deleted by a
+    /// stored `session.deleted` tombstone or `workflow.publications_deleted` event. Never reads or
+    /// decodes `retired_sessions`.
+    pub fn deleted_publication_marks(&self) -> Result<Vec<(String, String)>, DaemonError> {
+        let connection = self.lock_connection("durable_state.deleted_publication_marks")?;
+        let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.deleted_publication_marks",
+            message: error.to_string(),
+        };
+        let mut stmt = connection
+            .prepare(
+                "SELECT json_extract(payload_json, '$.deleted_publication_ids')
+                 FROM durable_state_events
+                 WHERE kind IN ('session.deleted', ?1)
+                   AND json_valid(payload_json)
+                   AND json_extract(payload_json, '$.deleted_publication_ids') IS NOT NULL",
+            )
+            .map_err(read_err)?;
+        let rows = stmt
+            .query_map([WORKFLOW_PUBLICATIONS_DELETED_EVENT_KIND], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(read_err)?;
+        let mut marks = BTreeSet::new();
+        for row in rows {
+            let raw = row.map_err(read_err)?;
+            let pairs: Vec<(String, String)> =
+                serde_json::from_str(&raw).map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.deleted_publication_marks",
+                    message: error.to_string(),
+                })?;
+            for pair in pairs {
+                marks.insert(pair);
+            }
+        }
+        Ok(marks.into_iter().collect())
     }
 
     /// Positive proof lookup of every deleted deployment copy session whose latest lifecycle event

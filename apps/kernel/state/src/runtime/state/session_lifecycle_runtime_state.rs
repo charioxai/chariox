@@ -1311,7 +1311,7 @@ impl KernelRuntimeState {
         &self,
         session_id: &str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        self.delete_session(session_id, false, "runtime_delete_session")
+        self.delete_session(session_id, "runtime_delete_session")
             .await
     }
 
@@ -1320,23 +1320,12 @@ impl KernelRuntimeState {
         session_id: &str,
         delete_reason: &'static str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        self.delete_session(session_id, false, delete_reason).await
-    }
-
-    /// Takes a session the kernel itself has no more use for (an old deployment copy) out of view. No
-    /// person deleted it, so everything written in it stays.
-    pub async fn retire_session_keeping_words(
-        &self,
-        session_id: &str,
-    ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        self.delete_session(session_id, true, "runtime_delete_session")
-            .await
+        self.delete_session(session_id, delete_reason).await
     }
 
     async fn delete_session(
         &self,
         session_id: &str,
-        words_kept: bool,
         delete_reason: &'static str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
         let session_id = session_id.to_string();
@@ -1344,26 +1333,23 @@ impl KernelRuntimeState {
         let session_before_delete = owned.session_store.get_session(&session_id)?;
         let room_was_active =
             session_before_delete.status() != crate::session::SessionStatus::Ended;
-        let owned_publications: Vec<(String, String)> =
-            if !words_kept && !session_before_delete.is_hidden() {
-                session_before_delete
-                    .workflow_publications()
-                    .iter()
-                    .filter(|publication| {
-                        !super::workflow_publication_runtime_lifecycle::is_deployment_copy(
-                            publication,
-                        )
-                    })
-                    .map(|publication| {
-                        (
-                            publication.created_by_user_id().to_owned(),
-                            publication.id().to_owned(),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let owned_publications: Vec<(String, String)> = if !session_before_delete.is_hidden() {
+            session_before_delete
+                .workflow_publications()
+                .iter()
+                .filter(|publication| {
+                    !super::workflow_publication_runtime_lifecycle::is_deployment_copy(publication)
+                })
+                .map(|publication| {
+                    (
+                        publication.created_by_user_id().to_owned(),
+                        publication.id().to_owned(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Hold the deployment-copy cleanup lock before removing a source Room with publications
         // so background orphan reconciliation cannot race between removing the source Room and
         // deleting its copies. Hidden deployment copies never hold `owned_publications`, so this
@@ -1406,14 +1392,8 @@ impl KernelRuntimeState {
             )
             .await?;
         }
-        if words_kept {
-            owned
-                .durable_state_store
-                .persist_session_deleted_keeping_words(&durable_session, delete_reason)?;
-        } else {
-            self.append_session_durable_event("session.deleted", &durable_session, delete_reason)
-                .await?;
-        }
+        self.append_session_durable_event("session.deleted", &durable_session, delete_reason)
+            .await?;
         // Only AFTER `session.deleted` is durably stored do we collect and mark cross-room
         // agents taken by deleting an active Room, so a failed `session.deleted` write or a stop
         // beforehand never marks or ends any agent in another Room.
@@ -1494,13 +1474,10 @@ impl KernelRuntimeState {
         // have stopped, purge every remaining stored copy of its words (operational history,
         // FTS search index, archive outbox, handoff briefs, artifacts/blobs, legacy transcripts,
         // and write-ahead files). If any store cannot finish, fail clearly naming what remains.
-        let storage_purge = if words_kept {
-            Ok(())
-        } else {
-            self.purge_deleted_session_storage(&session_id, &agent_ids)
-                .await
-                .map(|_| ())
-        };
+        let storage_purge = self
+            .purge_deleted_session_storage(&session_id, &agent_ids)
+            .await
+            .map(|_| ());
         if storage_purge.is_err()
             && delete_reason == crate::durable_state::session_purge::DEPLOYMENT_COPY_DELETE_REASON
         {
@@ -1534,14 +1511,20 @@ impl KernelRuntimeState {
         let copy_delete = if owned_publications.is_empty() {
             Ok(())
         } else {
-            Box::pin(
+            let result = Box::pin(
                 super::workflow_publication_runtime_lifecycle::delete_deployment_copies_for_publications_locked(
                     self,
                     &session_id,
                     &owned_publications,
                 ),
             )
-            .await
+            .await;
+            if result.is_err() {
+                self.owned
+                    .deleted_deployment_copy_purge_pending
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            result
         };
         drop(_copy_cleanup_guard);
         storage_purge?;
@@ -1580,7 +1563,7 @@ impl KernelRuntimeState {
     /// Finishes purging any deleted hidden deployment copy whose previous purge failed or was
     /// interrupted after `session.deleted` was written. Runs once per kernel start (and again
     /// after any deployment-copy purge error) while holding the deployment-copy cleanup lock.
-    pub async fn finish_incomplete_deleted_deployment_copy_purges(&self) {
+    pub async fn finish_incomplete_deleted_deployment_copy_purges(&self) -> bool {
         let durable = self.owned.durable_state_store.clone();
         let tombstones = match tokio::task::spawn_blocking(move || {
             durable.deleted_deployment_copy_tombstones()
@@ -1594,7 +1577,7 @@ impl KernelRuntimeState {
                     "failed to inspect deleted deployment copy tombstones for pending storage purge",
                     serde_json::json!({ "error": error.to_string() }),
                 );
-                return;
+                return false;
             }
             Err(error) => {
                 crate::logging::warn_with_fields(
@@ -1602,7 +1585,7 @@ impl KernelRuntimeState {
                     "deleted deployment copy tombstone scan task failed",
                     serde_json::json!({ "error": error.to_string() }),
                 );
-                return;
+                return false;
             }
         };
         let mut all_clean = true;
@@ -1643,11 +1626,7 @@ impl KernelRuntimeState {
                 );
             }
         }
-        if all_clean {
-            self.owned
-                .deleted_deployment_copy_purge_pending
-                .store(false, std::sync::atomic::Ordering::Release);
-        }
+        all_clean
     }
 
     async fn deleted_session_has_remaining_storage(
