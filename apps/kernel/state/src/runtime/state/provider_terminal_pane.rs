@@ -82,9 +82,13 @@ impl KernelRuntimeState {
             let previous = owned.agent_store.get_agent(&agent_id)?;
             if previous.service_tier() != Some(service_tier.as_str()) {
                 let mut current = previous.clone();
-                current.set_service_tier(Some(service_tier));
+                current.set_service_tier(Some(service_tier.clone()));
                 owned.persist_agent_profile_record(&current)?;
-                owned.agent_store.write().restore_agent(current);
+                let _ = owned
+                    .agent_store
+                    .patch_committed_agent(&agent_id, current, |live| {
+                        live.set_service_tier(Some(service_tier))
+                    });
             }
         }
         let scope_changed = execution_mode.is_some() || permission_level.is_some();

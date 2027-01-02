@@ -139,27 +139,45 @@ impl KernelRuntimeState {
         };
         let staged = {
             let _durable_guard = owned.agent_store.lock_durable_profile_write();
-            owned
-                .prompt_state_owner
-                .with_active_prompt(session, agent_id, |active| {
-                    if active.is_none() {
-                        return Ok(None);
-                    }
-                    let current = owned.agent_store.get_agent(agent_id)?;
-                    let requested_matches = pending.provider == current.provider()
-                        && pending.model.as_deref() == current.model()
-                        && pending.effort.as_deref() == current.effort()
-                        && pending.service_tier.as_deref() == current.service_tier()
-                        && pending.account_profile == current.provider_account_profile();
-                    let mut updated = current.clone();
-                    updated.set_pending_profile((!requested_matches).then_some(pending));
-                    if updated != current {
-                        owned.persist_agent_profile_record(&updated)?;
-                        let committed = owned.agent_store.write().restore_agent(updated);
-                        return Ok(Some((current, committed)));
-                    }
-                    Ok(Some((current, updated)))
-                })?
+            let candidate =
+                owned
+                    .prompt_state_owner
+                    .with_active_prompt(session, agent_id, |active| {
+                        if active.is_none() {
+                            return Ok(None);
+                        }
+                        let current = owned.agent_store.get_agent(agent_id)?;
+                        let requested_matches = pending.provider == current.provider()
+                            && pending.model.as_deref() == current.model()
+                            && pending.effort.as_deref() == current.effort()
+                            && pending.service_tier.as_deref() == current.service_tier()
+                            && pending.account_profile == current.provider_account_profile();
+                        let next_pending = (!requested_matches).then_some(pending);
+                        let mut updated = current.clone();
+                        updated.set_pending_profile(next_pending.clone());
+                        Ok(Some((current, updated, next_pending)))
+                    })?;
+            match candidate {
+                None => None,
+                Some((current, updated, next_pending)) if updated != current => {
+                    // Persist outside both `prompt_state_owner` and `agent_store` locks.
+                    owned.persist_agent_profile_record(&updated)?;
+                    owned
+                        .prompt_state_owner
+                        .with_active_prompt(session, agent_id, |active| {
+                            if active.is_none() {
+                                return Ok(None);
+                            }
+                            let committed = owned.agent_store.patch_committed_agent(
+                                agent_id,
+                                updated,
+                                |live| live.set_pending_profile(next_pending),
+                            );
+                            Ok(Some((current, committed)))
+                        })?
+                }
+                Some((current, updated, _)) => Some((current, updated)),
+            }
         };
         let Some((current, updated)) = staged else {
             return Ok(None);
@@ -390,41 +408,64 @@ impl KernelRuntimeOwnedState {
         }
         let applied = {
             let _durable_guard = self.agent_store.lock_durable_profile_write();
+            let candidate =
+                self.prompt_state_owner
+                    .with_active_prompt(session, agent_id, |active| {
+                        if active.is_some() {
+                            return Ok(None);
+                        }
+                        let agent = self.agent_store.get_agent(agent_id)?;
+                        let Some(pending) = agent.pending_profile().cloned() else {
+                            return Ok(None);
+                        };
+                        let source_account = self.agent_profile_source_account(&agent);
+                        self.provider_store
+                            .mark_agent_runs_settings_stale(session.id(), agent_id);
+                        let mut current = agent.clone();
+                        let resume = current.provider_resume_state().after_profile_change(
+                            current.provider(),
+                            &source_account,
+                            current.model(),
+                            &pending.provider,
+                            &pending.account_profile,
+                            pending.model.as_deref(),
+                        );
+                        current.set_provider(pending.provider.clone());
+                        current.set_account_profile(Some(pending.account_profile.clone()));
+                        current.set_model(pending.model.clone());
+                        current.set_effort(pending.effort.clone());
+                        current.set_service_tier(pending.service_tier.clone());
+                        current.set_provider_resume_state(resume.clone());
+                        current.set_pending_profile(None);
+                        Ok(Some((pending, resume, current)))
+                    })?;
+            let Some((pending, resume, current)) = candidate else {
+                return Ok(false);
+            };
+            // Persist outside `prompt_state_owner`, `provider_store`, and `agent_store`.
+            self.persist_agent_profile_record(&current)?;
             self.prompt_state_owner
                 .with_active_prompt(session, agent_id, |active| {
                     if active.is_some() {
                         return Ok(false);
                     }
-                    let agent = self.agent_store.get_agent(agent_id)?;
-                    let Some(pending) = agent.pending_profile() else {
+                    let Ok(live) = self.agent_store.get_agent(agent_id) else {
                         return Ok(false);
                     };
-                    let source_account = self.agent_profile_source_account(&agent);
-                    self.provider_store
-                        .mark_agent_runs_settings_stale(session.id(), agent_id);
-
-                    let previous = self.agent_store.get_agent(agent_id)?;
-                    if previous.pending_profile() != Some(pending) {
+                    if live.pending_profile() != Some(&pending) {
                         return Ok(false);
                     }
-                    let mut current = previous.clone();
-                    let resume = current.provider_resume_state().after_profile_change(
-                        current.provider(),
-                        &source_account,
-                        current.model(),
-                        &pending.provider,
-                        &pending.account_profile,
-                        pending.model.as_deref(),
-                    );
-                    current.set_provider(pending.provider.clone());
-                    current.set_account_profile(Some(pending.account_profile.clone()));
-                    current.set_model(pending.model.clone());
-                    current.set_effort(pending.effort.clone());
-                    current.set_service_tier(pending.service_tier.clone());
-                    current.set_provider_resume_state(resume);
-                    current.set_pending_profile(None);
-                    self.persist_agent_profile_record(&current)?;
-                    self.agent_store.write().restore_agent(current);
+                    let _ = self
+                        .agent_store
+                        .patch_committed_agent(agent_id, current, |live| {
+                            live.set_provider(pending.provider.clone());
+                            live.set_account_profile(Some(pending.account_profile.clone()));
+                            live.set_model(pending.model.clone());
+                            live.set_effort(pending.effort.clone());
+                            live.set_service_tier(pending.service_tier.clone());
+                            live.set_provider_resume_state(resume);
+                            live.set_pending_profile(None);
+                        });
                     Ok(true)
                 })?
         };

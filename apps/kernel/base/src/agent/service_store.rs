@@ -51,13 +51,18 @@ impl AgentServiceStore {
         .expect("agent durable profile write lock poisoned")
     }
 
-    fn install_committed_agent(&self, agent_id: &str, updated: AgentInstance) -> AgentInstance {
+    pub fn patch_committed_agent(
+        &self,
+        agent_id: &str,
+        fallback: AgentInstance,
+        patch: impl FnOnce(&mut AgentInstance),
+    ) -> AgentInstance {
         let mut agents = self.write();
-        if agents.get_agent(agent_id).is_ok() {
-            agents.restore_agent(updated)
-        } else {
-            updated
-        }
+        let Ok(mut live) = agents.get_agent(agent_id) else {
+            return fallback;
+        };
+        patch(&mut live);
+        agents.restore_agent(live)
     }
 
     pub fn has_pending_profile(&self, agent_id: &str) -> bool {
@@ -181,7 +186,12 @@ impl AgentServiceStore {
             )?;
         }
         if updated != previous {
-            let _ = self.install_committed_agent(stored.id(), updated);
+            let new_owner = updated.owner_user_id().to_string();
+            let _ = self.patch_committed_agent(stored.id(), updated, |live| {
+                if live.owner_user_id() == old {
+                    live.set_owner_user_id(&new_owner);
+                }
+            });
         }
         Ok(())
     }
@@ -425,12 +435,12 @@ impl AgentServiceStore {
         let previous = self.get_agent(agent_id)?;
         let mut updated = previous.clone();
         updated.set_provider(provider.to_string());
-        updated.set_model(model);
-        updated.set_effort(effort);
+        updated.set_model(model.clone());
+        updated.set_effort(effort.clone());
         if account_profile.is_some() {
-            updated.set_account_profile(account_profile);
+            updated.set_account_profile(account_profile.clone());
         }
-        updated.set_provider_resume_state(resume_state);
+        updated.set_provider_resume_state(resume_state.clone());
         // Every provider poll repeats the resume state; only a change is history.
         if updated == previous {
             return Ok(updated);
@@ -447,7 +457,15 @@ impl AgentServiceStore {
             Some(updated.id().to_string()),
             payload,
         )?;
-        Ok(self.install_committed_agent(agent_id, updated))
+        Ok(self.patch_committed_agent(agent_id, updated, |live| {
+            live.set_provider(provider.to_string());
+            live.set_model(model);
+            live.set_effort(effort);
+            if account_profile.is_some() {
+                live.set_account_profile(account_profile);
+            }
+            live.set_provider_resume_state(resume_state);
+        }))
     }
 
     /// Syncs an agent's durable runtime profile from a provider run that just finished launching.
@@ -463,7 +481,7 @@ impl AgentServiceStore {
         let _durable_guard = self.lock_durable_profile_write();
         let account_selection =
             crate::account_profile::provider_account_selection_for_run(run).to_string();
-        let (previous, updated) = {
+        let (previous, updated, run_settings_stale, next_model, next_effort, next_resume) = {
             // Re-check live `settings_stale` and `Ended` under `provider_store` before reading
             // `agent_store` (matching `provider_store` -> `agent_store` lock order), then
             // release both locks before appending to SQLite.
@@ -489,7 +507,8 @@ impl AgentServiceStore {
                 let merged_resume = run
                     .resume_state()
                     .with_preserved_remembered_sessions(previous.provider_resume_state());
-                updated.set_provider_resume_state(merged_resume);
+                updated.set_provider_resume_state(merged_resume.clone());
+                (previous, updated, true, None, None, merged_resume)
             } else {
                 let same_provider_family =
                     crate::provider::canonical_provider_family(run.provider())
@@ -521,12 +540,12 @@ impl AgentServiceStore {
                         .with_preserved_remembered_sessions(&transitioned)
                 };
                 updated.set_provider(run.provider().to_string());
-                updated.set_model(model);
-                updated.set_effort(effort);
-                updated.set_account_profile(Some(account_selection));
-                updated.set_provider_resume_state(merged_resume);
+                updated.set_model(model.clone());
+                updated.set_effort(effort.clone());
+                updated.set_account_profile(Some(account_selection.clone()));
+                updated.set_provider_resume_state(merged_resume.clone());
+                (previous, updated, false, model, effort, merged_resume)
             }
-            (previous, updated)
         };
         if updated == previous {
             return Ok(updated);
@@ -536,7 +555,15 @@ impl AgentServiceStore {
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated, "provider_run_id": run.id() }),
         )?;
-        Ok(self.install_committed_agent(agent_id, updated))
+        Ok(self.patch_committed_agent(agent_id, updated, |live| {
+            if !run_settings_stale {
+                live.set_provider(run.provider().to_string());
+                live.set_model(next_model);
+                live.set_effort(next_effort);
+                live.set_account_profile(Some(account_selection));
+            }
+            live.set_provider_resume_state(next_resume);
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -562,10 +589,10 @@ impl AgentServiceStore {
             return Ok(previous);
         }
         let mut updated = previous.clone();
-        updated.set_model(model);
-        updated.set_effort(effort);
+        updated.set_model(model.clone());
+        updated.set_effort(effort.clone());
         if service_tier.is_some() {
-            updated.set_service_tier(service_tier);
+            updated.set_service_tier(service_tier.clone());
         }
         if updated == previous {
             return Ok(updated);
@@ -575,7 +602,13 @@ impl AgentServiceStore {
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated }),
         )?;
-        Ok(self.install_committed_agent(agent_id, updated))
+        Ok(self.patch_committed_agent(agent_id, updated, |live| {
+            live.set_model(model);
+            live.set_effort(effort);
+            if service_tier.is_some() {
+                live.set_service_tier(service_tier);
+            }
+        }))
     }
 
     /// MP-08 / MP-10 / MP-11: native identity confirmation does not change
@@ -592,7 +625,26 @@ impl AgentServiceStore {
         provider_run_id: &str,
         run_selection: (&str, &str),
     ) -> Result<AgentInstance, DaemonError> {
-        let _durable_guard = self.lock_durable_profile_write();
+        let durable_guard = self.lock_durable_profile_write();
+        self.set_agent_provider_resume_state_durably_locked(
+            &durable_guard,
+            durable_state_store,
+            agent_id,
+            resume_state,
+            provider_run_id,
+            run_selection,
+        )
+    }
+
+    pub fn set_agent_provider_resume_state_durably_locked(
+        &self,
+        _durable_guard: &MutexGuard<'_, ()>,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        resume_state: ProviderResumeState,
+        provider_run_id: &str,
+        run_selection: (&str, &str),
+    ) -> Result<AgentInstance, DaemonError> {
         let previous = self.get_agent(agent_id)?;
         if (previous.provider(), previous.provider_account_profile()) != run_selection {
             return Ok(previous);
@@ -600,7 +652,7 @@ impl AgentServiceStore {
         let merged_resume =
             resume_state.with_preserved_remembered_sessions(previous.provider_resume_state());
         let mut updated = previous.clone();
-        updated.set_provider_resume_state(merged_resume);
+        updated.set_provider_resume_state(merged_resume.clone());
         if updated == previous {
             return Ok(updated);
         }
@@ -609,7 +661,9 @@ impl AgentServiceStore {
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated, "provider_run_id": provider_run_id }),
         )?;
-        Ok(self.install_committed_agent(agent_id, updated))
+        Ok(self.patch_committed_agent(agent_id, updated, |live| {
+            live.set_provider_resume_state(merged_resume);
+        }))
     }
 
     /// Atomically updates only a single provider session identity inside `provider_resume_state`
@@ -638,7 +692,7 @@ impl AgentServiceStore {
         let merged_resume =
             resume_state.with_preserved_remembered_sessions(previous.provider_resume_state());
         let mut updated = previous.clone();
-        updated.set_provider_resume_state(merged_resume);
+        updated.set_provider_resume_state(merged_resume.clone());
         if updated == previous {
             return Ok(updated);
         }
@@ -651,7 +705,9 @@ impl AgentServiceStore {
             Some(updated.id().to_string()),
             payload,
         )?;
-        Ok(self.install_committed_agent(agent_id, updated))
+        Ok(self.patch_committed_agent(agent_id, updated, |live| {
+            live.set_provider_resume_state(merged_resume);
+        }))
     }
 
     pub fn clear_provider_resume_state_durably_if_matches(
@@ -689,7 +745,7 @@ impl AgentServiceStore {
             .provider_resume_state()
             .without_provider_session_id(provider);
         let mut updated = previous.clone();
-        updated.set_provider_resume_state(replacement_resume_state);
+        updated.set_provider_resume_state(replacement_resume_state.clone());
         durable_state_store.append_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
@@ -699,7 +755,9 @@ impl AgentServiceStore {
                 "reason": reason,
             }),
         )?;
-        let _ = self.install_committed_agent(agent_id, updated);
+        let _ = self.patch_committed_agent(agent_id, updated, |live| {
+            live.set_provider_resume_state(replacement_resume_state);
+        });
         Ok(ProviderResumeClearOutcome::Cleared)
     }
 
@@ -832,13 +890,19 @@ impl AgentServiceStore {
             return Ok(None);
         };
         let mut updated = previous.clone();
-        updated.set_usage_limit_stop(changed);
+        updated.set_usage_limit_stop(changed.clone());
         durable_state_store.append_event(
             "agent.updated",
             Some(agent_id.to_string()),
             serde_json::json!({ "agent": &updated }),
         )?;
-        Ok(Some(self.install_committed_agent(agent_id, updated)))
+        Ok(Some(self.patch_committed_agent(
+            agent_id,
+            updated,
+            |live| {
+                live.set_usage_limit_stop(changed);
+            },
+        )))
     }
 
     pub fn set_agent_substitution_timeout(

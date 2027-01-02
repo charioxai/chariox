@@ -1425,3 +1425,259 @@ async fn row2841_persist_current_local_agent_profile_does_not_hold_agent_store_l
         "native conversation binding must survive restart after concurrent profile persist"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2841_durable_resume_save_preserves_concurrent_runtime_fields_and_two_refused_saves_keep_disk_state(
+) {
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("workspace", "worktree"))
+        .expect("session should be created");
+    let agent_id = agent.id().to_string();
+    let provider = agent.provider().to_string();
+    let account_profile = agent.provider_account_profile().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 16);
+
+    // Mark agent Working + processing before starting the durable resume save.
+    router
+        .runtime_state()
+        .owned
+        .agent_store
+        .set_agent_state(&agent_id, crate::agent::AgentState::Working)
+        .expect("set working");
+    router
+        .runtime_state()
+        .owned
+        .agent_store
+        .set_agent_processing(&agent_id, true)
+        .expect("set processing");
+
+    // Hold SQLite's write lock via a separate connection (`BEGIN IMMEDIATE`) so `chariox-durable`
+    // blocks inside commit while `set_agent_provider_resume_state_durably` is in flight.
+    let db_path = router
+        .runtime_state()
+        .durable_state_store()
+        .path()
+        .to_path_buf();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer_blocker = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite for writer lock");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("acquire sqlite write lock");
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    locked_rx.recv().expect("sqlite write lock acquired");
+
+    let agent_store = router.runtime_state().owned.agent_store.clone();
+    let durable_store = router.runtime_state().durable_state_store().clone();
+    let save_agent_id = agent_id.clone();
+    let save_provider = provider.clone();
+    let save_account = account_profile.clone();
+    let save_handle = tokio::task::spawn_blocking(move || {
+        agent_store.set_agent_provider_resume_state_durably(
+            &durable_store,
+            &save_agent_id,
+            crate::provider::ProviderResumeState::from_codex_thread_id("native-thread-preserved"),
+            "provider-run-preserve",
+            (&save_provider, &save_account),
+        )
+    });
+
+    // Give `set_agent_provider_resume_state_durably` time to enter `append_event` and block on
+    // SQLite's write lock, then mutate non-profile runtime fields concurrently.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let live_store = router.runtime_state().owned.agent_store.clone();
+    let live_agent_id = agent_id.clone();
+    let mutate_ok = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::task::spawn_blocking(move || {
+            live_store
+                .set_agent_state(&live_agent_id, crate::agent::AgentState::Idle)
+                .expect("concurrent set_agent_state");
+            live_store
+                .set_agent_processing(&live_agent_id, false)
+                .expect("concurrent set_agent_processing");
+            live_store
+                .set_parent_agent(
+                    &live_agent_id,
+                    Some(crate::agent::AgentRef::local("parent-row2841")),
+                )
+                .expect("concurrent set_parent_agent");
+            live_store
+                .alias_agent(&live_agent_id, Some("renamed-row2841".to_string()))
+                .expect("concurrent alias_agent");
+        }),
+    )
+    .await
+    .expect("non-profile runtime updates must not block while durable profile save waits on disk");
+    mutate_ok.expect("runtime mutation task should join");
+
+    let _ = release_tx.send(());
+    writer_blocker.join().expect("release sqlite writer lock");
+
+    let saved = tokio::time::timeout(std::time::Duration::from_secs(5), save_handle)
+        .await
+        .expect("durable resume save must finish after writer unblocks")
+        .expect("save task should join")
+        .expect("set_agent_provider_resume_state_durably should succeed");
+    assert_eq!(
+        saved.provider_resume_state().codex_thread_id(),
+        Some("native-thread-preserved")
+    );
+    let live = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent exists");
+    assert_eq!(
+        live.state(),
+        crate::agent::AgentState::Idle,
+        "concurrent set_agent_state(Idle) must not be clobbered by durable resume save"
+    );
+    assert!(
+        !live.is_processing(),
+        "concurrent set_agent_processing(false) must not be clobbered by durable resume save"
+    );
+    assert_eq!(
+        live.parent_agent_id(),
+        Some("parent-row2841"),
+        "concurrent set_parent_agent must not be clobbered by durable resume save"
+    );
+    assert_eq!(
+        live.alias(),
+        Some("renamed-row2841"),
+        "concurrent alias_agent rename must not be clobbered by durable resume save"
+    );
+    assert_eq!(
+        live.provider_resume_state().codex_thread_id(),
+        Some("native-thread-preserved")
+    );
+
+    // Verify deferred turn-end profile persistence does NOT hold prompt_state_owner across disk
+    // I/O (another agent's prompt state can still be read while apply_agent_profile_after_turn
+    // waits on SQLite), and two refused saves across agent_profile_turn_end + service_store keep
+    // live agent_store equal to the last committed state on disk.
+    {
+        let agent_store = router.runtime_state().owned.agent_store.clone();
+        let mut guard = agent_store.write();
+        let mut staged = guard.get_agent(&agent_id).expect("agent exists");
+        staged.set_pending_profile(Some(crate::agent::PendingAgentProfile {
+            provider: provider.clone(),
+            account_profile: account_profile.clone(),
+            model: Some("deferred-model-row2841".to_string()),
+            effort: None,
+            service_tier: None,
+        }));
+        guard.restore_agent(staged);
+    }
+    let db_path2 = router
+        .runtime_state()
+        .durable_state_store()
+        .path()
+        .to_path_buf();
+    let (locked2_tx, locked2_rx) = std::sync::mpsc::channel();
+    let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+    let writer_blocker2 = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path2).expect("open sqlite for writer lock 2");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("acquire sqlite write lock 2");
+        let _ = locked2_tx.send(());
+        let _ = release2_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    locked2_rx.recv().expect("sqlite write lock 2 acquired");
+
+    let owned_turn_end = router.runtime_state().owned.clone();
+    let session_for_turn_end = session.clone();
+    let turn_end_agent_id = agent_id.clone();
+    let turn_end_handle = tokio::task::spawn_blocking(move || {
+        owned_turn_end.apply_agent_profile_after_turn(&session_for_turn_end, &turn_end_agent_id)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let prompt_owner = router.runtime_state().owned.prompt_state_owner.clone();
+    let session_probe = session.clone();
+    let other_prompt_read = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        tokio::task::spawn_blocking(move || {
+            prompt_owner.active_prompt_for_agent(&session_probe, "other-agent-probe")
+        }),
+    )
+    .await
+    .expect(
+        "prompt_state_owner must not be held while apply_agent_profile_after_turn waits on disk",
+    );
+    assert!(other_prompt_read
+        .expect("prompt probe task should join")
+        .is_none());
+
+    let _ = release2_tx.send(());
+    writer_blocker2
+        .join()
+        .expect("release sqlite writer lock 2");
+    let applied = tokio::time::timeout(std::time::Duration::from_secs(5), turn_end_handle)
+        .await
+        .expect("apply_agent_profile_after_turn must finish after writer unblocks")
+        .expect("turn_end task should join")
+        .expect("apply_agent_profile_after_turn should succeed");
+    assert!(applied);
+
+    // Now test two consecutive refused saves across agent_profile_turn_end AND service_store.
+    let committed_before_refusals = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent exists before refusals");
+    {
+        let agent_store = router.runtime_state().owned.agent_store.clone();
+        let mut guard = agent_store.write();
+        let mut staged = guard.get_agent(&agent_id).expect("agent exists");
+        staged.set_pending_profile(Some(crate::agent::PendingAgentProfile {
+            provider: provider.clone(),
+            account_profile: account_profile.clone(),
+            model: Some("refused-turn-end-model".to_string()),
+            effort: None,
+            service_tier: None,
+        }));
+        guard.restore_agent(staged);
+    }
+    router
+        .runtime_state()
+        .durable_state_store()
+        .set_writer_fatal_for_test(true);
+    let refused_turn_end = router
+        .runtime_state()
+        .owned
+        .apply_agent_profile_after_turn(&session, &agent_id);
+    assert!(refused_turn_end.is_err());
+    let refused_service_store = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .set_agent_provider_resume_state_durably(
+            router.runtime_state().durable_state_store(),
+            &agent_id,
+            crate::provider::ProviderResumeState::from_codex_thread_id("refused-conv-b"),
+            "provider-run-refused-2",
+            (&provider, &account_profile),
+        );
+    assert!(refused_service_store.is_err());
+
+    let after_refusals = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent readable after refusals");
+    assert_eq!(after_refusals.model(), committed_before_refusals.model());
+    assert_eq!(
+        after_refusals.provider_resume_state().codex_thread_id(),
+        Some("native-thread-preserved"),
+        "two refused saves across turn_end and service_store must keep committed state"
+    );
+}

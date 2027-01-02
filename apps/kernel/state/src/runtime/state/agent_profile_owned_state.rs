@@ -403,10 +403,11 @@ impl KernelRuntimeOwnedState {
         let agent = if remote_update.is_some() {
             agent
         } else {
-            // Acquire `provider_store` before `agent_store` (matching `app_bindings`) so
-            // marking non-ended runs stale is atomic with the profile commit: a `Starting`
-            // run (including `NativeTui`) finishing concurrently cannot revert the new
-            // profile even before `settle_settings_change` runs.
+            // Lock order: `durable_profile_writes` -> `provider_store` -> `agent_store`.
+            // Serialize against concurrent durable profile commits before taking
+            // `provider_store` and `agent_store` so a concurrent durable writer
+            // cannot persist a stale snapshot over this update.
+            let _durable_guard = self.agent_store.lock_durable_profile_write();
             let mut providers = changed.then(|| self.provider_store.write());
             // MP-08 / MP-10 / MP-11: source retirement fences native writes.
             // Retain identities confirmed since validation, under the same
