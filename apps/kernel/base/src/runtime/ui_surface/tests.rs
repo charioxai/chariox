@@ -111,7 +111,7 @@ fn the_shell_catalogue_parses_with_unique_names() {
         .iter()
         .map(|action| action.name.as_str())
         .collect();
-    assert_eq!(catalogue().len(), 165);
+    assert_eq!(catalogue().len(), 166);
     assert_eq!(
         names.len(),
         catalogue().len(),
@@ -301,6 +301,15 @@ fn an_agent_can_open_an_installed_app_by_name_or_id() {
         "app.open_installed description must not list built-in Phone: {}",
         open.description
     );
+    let open_link = declared("app.open_link");
+    assert!(!is_person_only_ui_action(&open_link.name));
+    assert_eq!(open_link.input_schema["required"], json!(["url"]));
+    assert_eq!(open_link.input_schema["additionalProperties"], json!(false));
+    chariox_app_package::v2::check_input(
+        &open_link,
+        &json!({"url": "https://github.com/charioxai/chariox/pull/5071"}),
+    )
+    .unwrap();
 }
 
 #[test]

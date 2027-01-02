@@ -11,15 +11,24 @@ export interface AppLinkDescriptor {
   readonly appId: string
   readonly name: string
   readonly icon: string | null
+  readonly generation?: string
   readonly windowMode?: AppWindowMode
   readonly links?: readonly AppLinkPattern[]
   readonly channel?: "dev" | "release"
   readonly devRoomId?: string | null
+  /** False when the machine hosting this installation is offline; skipped in favor of online own machines. */
+  readonly online?: boolean
+  /** True when the machine belongs to another person (shared/guest Room); never matched for conversation links. */
+  readonly shared?: boolean
+  /** False when the App still needs an account connected before claiming external web links. */
+  readonly linksReady?: boolean
 }
 
 export interface AppLinkResolutionScope {
   readonly kernelId?: string | null
   readonly roomId?: string | null
+  /** Currently selected own machine in the shell, preferred after the originating machine. */
+  readonly selectedKernelId?: string | null
 }
 
 export interface MatchedAppDeepLink {
@@ -140,7 +149,24 @@ function safeIcon(icon: string | null): string | null {
   return typeof icon === "string" && safeIconDataUrl.test(icon) ? icon : null
 }
 
-function buildMatch(app: AppLinkDescriptor, route: string, params: Readonly<Record<string, string>>, href: string, title?: string): MatchedAppDeepLink {
+const titlePlaceholder = /\{([A-Za-z][A-Za-z0-9_]{0,31})\}/g
+
+function interpolateLinkTitle(template: string | undefined, params: Readonly<Record<string, string>>): string | undefined {
+  if (!template) return undefined
+  let missing = false
+  const rendered = template.replace(titlePlaceholder, (_full, key: string) => {
+    if (!Object.prototype.hasOwnProperty.call(params, key)) {
+      missing = true
+      return ""
+    }
+    return params[key]!
+  }).trim()
+  if (missing || !rendered || /\{[^}]*\}/.test(rendered)) return undefined
+  return rendered
+}
+
+function buildMatch(app: AppLinkDescriptor, route: string, params: Readonly<Record<string, string>>, href: string, titleTemplate?: string): MatchedAppDeepLink {
+  const title = interpolateLinkTitle(titleTemplate, params) ?? (route === "/" ? app.name : `${app.name} · ${route.slice(1)}`)
   return {
     ...(app.kernelId ? { kernelId: app.kernelId } : {}),
     installationId: app.installationId,
@@ -151,40 +177,53 @@ function buildMatch(app: AppLinkDescriptor, route: string, params: Readonly<Reco
     route,
     params,
     href,
-    title: title ?? (route === "/" ? app.name : `${app.name} · ${route.slice(1)}`),
+    title,
   }
 }
 
 /**
- * Filters and ranks candidate App installations strictly against the originating kernel and Room
- * (APPS_V2_CONTRACTS.md §3):
- * 1) Never match an unrelated machine's installation when a source `kernelId` is known.
- * 2) Never match another Room's `dev` installation; within the source kernel, prefer the Room's
- *    matching `dev` installation strictly ahead of that kernel's `release` installation.
+ * Filters and ranks candidate App installations deterministically for conversation links:
+ * 1) Never match another person's machine (`shared === true`) or an offline machine (`online === false`).
+ * 2) External HTTPS links require a connected App (`linksReady !== false`); `chariox-app://` prefers connected first.
+ * 3) Never match another Room's `dev` installation; within the originating machine, prefer that Room's `dev`
+ *    installation ahead of its `release` installation.
+ * 4) If the originating machine has no eligible install (or is shared/offline/unconnected), fall through
+ *    deterministically to the selected own online machine, then remaining own online machines in outline order.
  */
 function scopedCandidates(
   apps: readonly AppLinkDescriptor[],
-  scope?: AppLinkResolutionScope,
+  scope: AppLinkResolutionScope | undefined,
+  requireReady: boolean,
 ): readonly AppLinkDescriptor[] {
   const kernelId = scope?.kernelId ?? null
   const roomId = scope?.roomId ?? null
-  const devMatches: AppLinkDescriptor[] = []
-  const releaseMatches: AppLinkDescriptor[] = []
+  const selectedKernelId = scope?.selectedKernelId ?? null
 
-  for (const app of apps) {
-    if (kernelId && app.kernelId !== kernelId) continue
+  const tier = (app: AppLinkDescriptor): number | null => {
+    if (app.shared === true || app.online === false) return null
+    if (requireReady && app.linksReady === false) return null
     if (app.channel === "dev") {
-      if (roomId && app.devRoomId === roomId) devMatches.push(app)
-      continue
+      if (roomId && app.devRoomId === roomId && (!kernelId || app.kernelId === kernelId)) {
+        return app.linksReady === false ? 4 : 0
+      }
+      return null
     }
-    releaseMatches.push(app)
+    const base = kernelId && app.kernelId === kernelId ? 1
+      : selectedKernelId && app.kernelId === selectedKernelId ? 2
+        : 3
+    return app.linksReady === false ? base + 4 : base
   }
 
-  return [...devMatches, ...releaseMatches]
+  const buckets: AppLinkDescriptor[][] = [[], [], [], [], [], [], [], []]
+  for (const app of apps) {
+    const rank = tier(app)
+    if (rank !== null) buckets[rank]!.push(app)
+  }
+  return buckets.flat()
 }
 
 /**
- * Matches a URL against installed Apps scoped to the originating kernel and Room:
+ * Matches a URL against installed Apps scoped to the viewer's own online connected machines:
  * 1) Canonical `chariox-app://<appId>/<route>` URIs.
  * 2) Manifest-declared HTTPS `ui.links[].external` templates (e.g. `https://github.com/{owner}/{repo}/pull/{number}`).
  */
@@ -199,7 +238,7 @@ export function matchAppDeepLink(
   try { url = new URL(trimmed) } catch { return null }
   if (!allowedSchemes.has(url.protocol)) return null
 
-  const candidates = scopedCandidates(apps, scope)
+  const candidates = scopedCandidates(apps, scope, url.protocol === "https:")
 
   if (url.protocol === "chariox-app:") {
     const targetAppId = url.hostname.toLowerCase()
@@ -253,17 +292,19 @@ export function splitBareAppDeepLinks(text: string): readonly ({ readonly kind: 
 
 let deepLinkNavSeq = 0
 
-/** Resolves a matched deep link against the visible Desktop apps (enforcing kernel + dev-Room scoping) and mints a unique navigation nonce. */
+/** Resolves a matched deep link against the visible Desktop apps (enforcing ownership, online state, and dev-Room scoping) and mints a unique navigation nonce. */
 export function resolveAppDeepLinkOpen<T extends AppLinkDescriptor & { readonly kernelId: string }>(
   desktopApps: readonly T[],
   match: MatchedAppDeepLink,
   scope?: AppLinkResolutionScope,
 ): { readonly target: T; readonly navigation: AppNavigationRequest } | null {
-  const targetKernelId = scope?.kernelId ?? match.kernelId ?? null
+  const targetKernelId = match.kernelId ?? scope?.kernelId ?? null
   const target = desktopApps.find(entry =>
     entry.installationId === match.installationId
+    && entry.shared !== true
+    && entry.online !== false
     && (!targetKernelId || entry.kernelId === targetKernelId)
-    && (entry.channel !== "dev" || (Boolean(scope?.roomId) && entry.devRoomId === scope?.roomId)),
+    && (entry.channel !== "dev" || (Boolean(scope?.roomId) && entry.devRoomId === scope?.roomId && (!scope?.kernelId || entry.kernelId === scope.kernelId))),
   )
   if (!target) return null
   const nonce = typeof globalThis.crypto?.randomUUID === "function"

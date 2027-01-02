@@ -38,7 +38,7 @@ export interface ShellUiHost extends UiSurfaceHost {
   isActive(agentId: string): boolean
 }
 
-const surfaceOpeningActions = new Set(["app.open", "app.open_installed", "room.open", "project.open", "window.focus"])
+const surfaceOpeningActions = new Set(["app.open", "app.open_installed", "app.open_link", "room.open", "project.open", "window.focus"])
 
 const wait = (delayMs: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
   if (signal.aborted) { reject(cancelled()); return }
