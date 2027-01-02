@@ -1,8 +1,10 @@
 import {
+  compactedReceiptPatchedAgent,
   compactedSessionOmittedFieldSet,
 } from "@chariox/kernel-client/runtime-session-normalization"
 import {
   normalizeRuntimeSession,
+  type AgentInstance,
   type RuntimeSession,
 } from "./cli-types.js"
 import type { MultiAgentResponseLayout } from "./preferences.js"
@@ -68,12 +70,8 @@ const COMPACT_RECEIPT_PRESERVED_FIELDS = [
   "queued_prompts",
   "active_interactions",
   "machine_approval_receipts",
-  "metaagent_tasks",
-  "queued_metaagent_tasks",
   "agent_work",
   "agent_wakes",
-  "agent_triggers",
-  "trigger_deliveries",
   "workflows",
   "workflow_publications",
   "workflow_runs",
@@ -82,7 +80,6 @@ const COMPACT_RECEIPT_PRESERVED_FIELDS = [
   "workflow_queued_prompts",
   "workflow_schedules",
   "workflow_consoles",
-  "workspace_links",
   "external_provider_imports",
   "prompt_states",
   "agent_activity",
@@ -105,6 +102,14 @@ function mergeCompactedSessionReceipt(
     if (wasOmitted && currentRecord[field] !== undefined) {
       merged[field] = currentRecord[field]
     }
+  }
+  const patchedAgent = compactedReceiptPatchedAgent<AgentInstance>(incomingSession)
+  if (patchedAgent && Array.isArray(merged.agents)) {
+    const currentAgents = merged.agents as AgentInstance[]
+    const exists = currentAgents.some((entry) => entry.id === patchedAgent.id)
+    merged.agents = exists
+      ? currentAgents.map((entry) => entry.id === patchedAgent.id ? patchedAgent : entry)
+      : [...currentAgents, patchedAgent]
   }
   return merged as unknown as RuntimeSession
 }

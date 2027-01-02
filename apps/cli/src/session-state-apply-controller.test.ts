@@ -3,6 +3,12 @@ import test from "node:test"
 
 import type { AgentInstance, PromptQueueItem, RuntimeSession, WorkflowDefinition, WorkflowRun } from "./cli-types.js"
 import { normalizeRuntimeSession, normalizeRuntimeSessions, normalizeRuntimeSessionWithAgentActivity } from "./cli-types.js"
+import {
+  withCompactedReceiptAgent,
+} from "@chariox/kernel-client/runtime-session-normalization"
+import {
+  isCompleteSessionSnapshot,
+} from "@chariox/kernel-client/session-lifecycle-state"
 import { createSessionStateApplyController } from "./session-state-apply-controller.js"
 import { getSessionState } from "./session-api.js"
 import { deriveWorkflowSelectionState } from "./workflow-selection-sync.js"
@@ -561,6 +567,11 @@ test("session state apply merges compacted mutation receipt without agents into 
 
   // Also verify a receipt that already passed through session-api normalizeRuntimeSession preserves state.
   const preNormalized = normalizeRuntimeSession({ ...receipt, alias: "after-alias-api" })
+  assert.equal(
+    isCompleteSessionSnapshot(preNormalized as never),
+    false,
+    "normalized compacted receipt must not be treated as a complete session snapshot",
+  )
   const appliedNormalized = harness.controller.apply(preNormalized)
   assert.equal(appliedNormalized.alias, "after-alias-api")
   assert.deepEqual(appliedNormalized.agents.map((entry) => entry.id), ["agent-1", "agent-2"])
@@ -569,4 +580,28 @@ test("session state apply merges compacted mutation receipt without agents into 
   assert.equal(appliedNormalized.workflows?.length, 1)
   assert.equal(appliedNormalized.workflow_runs?.length, 1)
   assert.equal(appliedNormalized.prompt_states?.["agent-1"]?.active_prompt?.id, "prompt-1")
+
+  // Agent mutation receipt patches updated payload.agent while preserving runtime collections.
+  const updatedAgent = agent("agent-1", { model: "gpt-6", permission_level_override: "yolo" })
+  const agentReceipt = withCompactedReceiptAgent(normalizeRuntimeSession({ ...receipt }), updatedAgent)
+  const appliedAgent = harness.controller.apply(agentReceipt)
+  assert.equal(appliedAgent.agents.find((entry) => entry.id === "agent-1")?.model, "gpt-6")
+  assert.equal(appliedAgent.agents.find((entry) => entry.id === "agent-1")?.permission_level_override, "yolo")
+  assert.equal(appliedAgent.queued_prompts.length, 1)
+  assert.equal(appliedAgent.active_interactions?.length, 1)
+  assert.equal(appliedAgent.workflows?.length, 1)
+
+  // Serialized skip_serializing_if fields (workspace_links, agent_triggers, metaagent_tasks) clear to [] when omitted.
+  const withSerialized = createHarness({
+    session: session({
+      agents: [agent("agent-1")],
+      workspace_links: [{ id: "wl-1" } as never],
+      agent_triggers: [{ id: "tr-1" } as never],
+      metaagent_tasks: [{ id: "mt-1" } as never],
+    }),
+  })
+  const cleared = withSerialized.controller.apply(normalizeRuntimeSession({ ...receipt }))
+  assert.deepEqual(cleared.workspace_links, [])
+  assert.deepEqual(cleared.agent_triggers, [])
+  assert.deepEqual(cleared.metaagent_tasks, [])
 })
