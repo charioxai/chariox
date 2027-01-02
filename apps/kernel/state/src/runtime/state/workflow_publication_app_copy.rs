@@ -373,11 +373,17 @@ impl KernelRuntimeState {
             return Ok(());
         }
         let target_set: BTreeSet<(String, String)> = publications.iter().cloned().collect();
-        let mut copy_sessions: BTreeSet<String> = BTreeSet::new();
+        let mut copy_session_deployments: std::collections::BTreeMap<
+            String,
+            BTreeSet<(String, String)>,
+        > = std::collections::BTreeMap::new();
         let mut deployments_to_uninstall: BTreeSet<(String, String)> = BTreeSet::new();
         let collect =
             |session: &crate::session::RuntimeSession,
-             copy_sessions: &mut BTreeSet<String>,
+             copy_session_deployments: &mut std::collections::BTreeMap<
+                String,
+                BTreeSet<(String, String)>,
+            >,
              deployments_to_uninstall: &mut BTreeSet<(String, String)>| {
                 let owner = session.owner_user_id().to_owned();
                 for publication in session.workflow_publications() {
@@ -392,8 +398,12 @@ impl KernelRuntimeState {
                         continue;
                     };
                     if target_set.contains(&(owner.clone(), publication.id().to_owned())) {
-                        copy_sessions.insert(session.id().to_owned());
-                        deployments_to_uninstall.insert((owner.clone(), deployment.to_owned()));
+                        let key = (owner.clone(), deployment.to_owned());
+                        copy_session_deployments
+                            .entry(session.id().to_owned())
+                            .or_default()
+                            .insert(key.clone());
+                        deployments_to_uninstall.insert(key);
                     }
                 }
             };
@@ -403,7 +413,11 @@ impl KernelRuntimeState {
                 .all_session_refs()
                 .filter(|session| session.is_hidden())
             {
-                collect(session, &mut copy_sessions, &mut deployments_to_uninstall);
+                collect(
+                    session,
+                    &mut copy_session_deployments,
+                    &mut deployments_to_uninstall,
+                );
             }
         }
         for session in self
@@ -413,7 +427,11 @@ impl KernelRuntimeState {
             .iter()
             .filter(|session| session.is_hidden())
         {
-            collect(session, &mut copy_sessions, &mut deployments_to_uninstall);
+            collect(
+                session,
+                &mut copy_session_deployments,
+                &mut deployments_to_uninstall,
+            );
         }
         let mut first_error: Option<DaemonError> = None;
         let mut record_error = |label: &'static str, id: &str, error: DaemonError| {
@@ -429,11 +447,13 @@ impl KernelRuntimeState {
                 first_error = Some(error);
             }
         };
+        let mut failed_deployments: BTreeSet<(String, String)> = BTreeSet::new();
         for (owner, deployment_id) in deployments_to_uninstall {
             if let Err(error) = self
                 .uninstall_deployment_app_installations(&owner, &deployment_id)
                 .await
             {
+                failed_deployments.insert((owner, deployment_id.clone()));
                 record_error(
                     "failed to uninstall deployment App copy during explicit delete",
                     &deployment_id,
@@ -441,7 +461,15 @@ impl KernelRuntimeState {
                 );
             }
         }
-        for session_id in copy_sessions {
+        for (session_id, deployments) in copy_session_deployments {
+            // Keep a copy session discoverable for retry when uninstalling its deployment's
+            // Apps failed; independent copies whose uninstall succeeded still delete normally.
+            if deployments
+                .iter()
+                .any(|deployment| failed_deployments.contains(deployment))
+            {
+                continue;
+            }
             match Box::pin(self.delete_session_id_with_reason(
                 &session_id,
                 crate::durable_state::session_purge::DEPLOYMENT_COPY_DELETE_REASON,

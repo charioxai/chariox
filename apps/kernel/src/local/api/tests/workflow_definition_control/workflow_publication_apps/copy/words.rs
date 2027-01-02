@@ -785,6 +785,7 @@ fn approve_for(
                 passkey: None,
                 passkey_remember_minutes: None,
                 files: None,
+                username: None,
             },
         ))
         .unwrap();
@@ -1215,4 +1216,92 @@ fn concurrent_delete_deployment_copies_ignores_already_gone_copy_and_deletes_liv
     let root2 = setup2.root;
     drop(setup2.harness);
     let _ = std::fs::remove_dir_all(root2);
+}
+
+#[test]
+fn failed_app_uninstall_retains_copy_session_for_retry_while_deleting_independent_copy() {
+    let setup = setup_retired_after_restart_and_live_copies(
+        "copy-del-uninstall-retry",
+        "coralhawk49441",
+        "amberfinch49442",
+    );
+    let pubs = vec![
+        (
+            DEFAULT_LOCAL_USER_ID.to_owned(),
+            setup.retired_pub_id.clone(),
+        ),
+        (DEFAULT_LOCAL_USER_ID.to_owned(), setup.live_pub_id.clone()),
+    ];
+
+    // Inject a transient SQLite failure when uninstalling the live deployment's App copy
+    // installation, while the already-retired copy has no App installation left to uninstall.
+    let db = rusqlite::Connection::open(setup.config.durable_state_path()).expect("open state db");
+    let live_installations: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM app_installation_deployments",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count live deployment app copies");
+    assert!(
+        live_installations > 0,
+        "live deployment must have at least one App copy installation to exercise uninstall failure"
+    );
+    db.execute_batch(
+        "CREATE TRIGGER test_fail_live_copy_uninstall_del
+         BEFORE DELETE ON app_installations
+         WHEN EXISTS (SELECT 1 FROM app_installation_deployments d WHERE d.installation_id = OLD.installation_id)
+         BEGIN SELECT RAISE(ABORT, 'simulated app uninstall failure'); END;
+         CREATE TRIGGER test_fail_live_copy_uninstall_upd
+         BEFORE UPDATE ON app_installations
+         WHEN EXISTS (SELECT 1 FROM app_installation_deployments d WHERE d.installation_id = OLD.installation_id)
+         BEGIN SELECT RAISE(ABORT, 'simulated app uninstall failure'); END;",
+    )
+    .expect("install uninstall-failure triggers");
+    drop(db);
+
+    let runtime = setup.harness.runtime_state();
+    let first = setup
+        .harness
+        .block_on_test_task(runtime.delete_deployment_copies_for_publications(&pubs));
+    assert!(
+        first.is_err(),
+        "copy deletion must report an error when App uninstall fails"
+    );
+    // Independent retired copy (no App left to uninstall) was deleted cleanly,
+    // while the live copy whose App uninstall failed MUST remain as a retry target.
+    assert!(
+        runtime.fixture_session(&setup.retired_copy_id).is_err(),
+        "independent copy whose uninstall succeeded must still be deleted"
+    );
+    assert!(
+        runtime.fixture_session(&setup.live_copy_id).is_ok(),
+        "copy session whose App uninstall failed must stay retained for retry"
+    );
+    drop(runtime);
+
+    // Clear the injected failure and retry: the retained copy now completes uninstall and deletion.
+    let db = rusqlite::Connection::open(setup.config.durable_state_path()).expect("open state db");
+    db.execute_batch(
+        "DROP TRIGGER test_fail_live_copy_uninstall_del;
+         DROP TRIGGER test_fail_live_copy_uninstall_upd;",
+    )
+    .expect("drop uninstall-failure triggers");
+    drop(db);
+    let runtime = setup.harness.runtime_state();
+    setup
+        .harness
+        .block_on_test_task(runtime.delete_deployment_copies_for_publications(&pubs))
+        .expect("retry after App uninstall recovers must succeed");
+    assert!(
+        runtime.fixture_session(&setup.live_copy_id).is_err(),
+        "retained copy session must be deleted once App uninstall succeeds"
+    );
+    drop(runtime);
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_retired);
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_live);
+
+    let root = setup.root;
+    drop(setup.harness);
+    let _ = std::fs::remove_dir_all(root);
 }

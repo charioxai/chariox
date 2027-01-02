@@ -419,7 +419,14 @@ impl OperationalArtifactStore {
         })?;
         connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE session_id = ?1 LIMIT 1)",
+                "SELECT EXISTS(SELECT 1 FROM artifacts WHERE session_id = ?1 LIMIT 1)
+                     OR EXISTS(SELECT 1 FROM pending_artifact_blob_removals WHERE session_id = ?1 LIMIT 1)
+                     OR EXISTS(
+                         SELECT 1 FROM artifact_archive_outbox
+                         WHERE json_valid(record_json)
+                           AND json_extract(record_json, '$.session_id') = ?1
+                         LIMIT 1
+                     )",
                 [session_id],
                 |row| row.get(0),
             )
@@ -1016,6 +1023,80 @@ mod tests {
             .expect("second chunk should read");
         assert_eq!(second.data, b" artifact");
         assert!(second.eof);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn has_session_artifacts_counts_pending_blob_removals_after_interruption() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-artifact-pending-blob-{}-{}",
+            std::process::id(),
+            unix_epoch_ms()
+        ));
+        let source = root.join("picture.png");
+        fs::create_dir_all(&root).expect("root should exist");
+        fs::write(&source, b"png-bytes-pending-removal").expect("source should write");
+        let db_path = root.join("index.db");
+        let store =
+            OperationalArtifactStore::open(root.join("store"), db_path.clone()).expect("open");
+        let record = store
+            .store_existing_file(StoreArtifactRequest {
+                source_path: source,
+                display_name: "picture.png".to_string(),
+                source_kind: "room_environment_screenshot".to_string(),
+                media_type: Some("image/png".to_string()),
+                enqueue_archive: false,
+                session_id: Some("session-interrupted".to_string()),
+                attachment_id: None,
+                workspace_id: None,
+                worktree_path: None,
+                metadata: BTreeMap::new(),
+            })
+            .expect("artifact should store");
+        assert!(record.operational_path.exists());
+
+        // Simulate crash/interruption right after `purge_session_artifacts` commits deletion of
+        // `artifacts` and records `pending_artifact_blob_removals`, before unlinking the blob.
+        {
+            let conn = Connection::open(&db_path).expect("open sqlite");
+            conn.execute(
+                "INSERT INTO pending_artifact_blob_removals (session_id, sha256, operational_path)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    "session-interrupted",
+                    &record.sha256,
+                    record.operational_path.display().to_string()
+                ],
+            )
+            .expect("insert pending removal");
+            conn.execute(
+                "DELETE FROM artifacts WHERE session_id = ?1",
+                ["session-interrupted"],
+            )
+            .expect("delete artifacts row");
+        }
+
+        assert!(
+            store
+                .has_session_artifacts("session-interrupted")
+                .expect("check remaining artifacts"),
+            "pending blob removals must keep has_session_artifacts true after interruption"
+        );
+
+        store
+            .purge_session_artifacts("session-interrupted")
+            .expect("retry purge");
+        assert!(
+            !record.operational_path.exists(),
+            "retried purge must unlink the pending blob file"
+        );
+        assert!(
+            !store
+                .has_session_artifacts("session-interrupted")
+                .expect("check after purge"),
+            "has_session_artifacts must become false once pending blob is unlinked"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
