@@ -56,6 +56,7 @@ export const vaultStyles = `
 .terminal-os .workflow-settings .vault-danger { color: var(--danger); height: var(--density-row-compact); min-height: var(--density-row-compact); border-radius: var(--density-radius); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); font-weight: 500 !important; }
 .terminal-os .vault-activity-popup .app-popup-body { max-height: min(60vh, calc(var(--px) * 416)); overflow: auto; }
 .terminal-os [data-vault-value-activity] table { min-width: 0; }
+.terminal-os [data-vault-value-activity] td[data-numeric="true"] { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .terminal-os .vault-empty { color: var(--muted); padding: calc(var(--density-gap) * 1.5); }
 .terminal-os .vault-action-notice { color: var(--danger); padding: 0 calc(var(--density-gap) * 1.5); line-height: 1.5; }
 .terminal-os .vault-window-toolbar { display: flex; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-start; align-items: center; min-height: calc(var(--density-row) + var(--density-gap)); gap: var(--density-pad-block) var(--density-gap); padding: var(--density-pad-block) calc(var(--density-gap) + var(--density-pad-block)); border-bottom: var(--rule); }
