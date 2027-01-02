@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
 import Fastify from "fastify"
+import { buildServer } from "./index.js"
 import { baseConfig } from "./index.test-support.js"
 import type { WorkflowPublicationConfig, WorkflowRun } from "./publication-types.js"
 import { collectPublicationTraceEvents, createPublicationTraceStreamState } from "./publication-trace-events.js"
@@ -138,6 +139,40 @@ test("row 3043: publication viewer uses Chariox light/dark tokens, Instrument Sa
   assert.match(css, /@font-face\s*\{[^}]*font-family:\s*"Instrument Sans"[^}]*\/\.well-known\/chariox\/publication\/viewer\/fonts\//)
   assert.doesNotMatch(css, /https?:\/\//i)
   assert.match(css, /body\s*\{[^}]*font-family:\s*var\(--ui-font\)/)
+
+  // Announced Instrument Sans @font-face weight and files must match packages/ui-shell/src/terminal-os/fonts.ts (shellFontFaceSpecs)
+  // so static weight-400 woff2 files are not misdeclared as a 400-700 variable range (which suppresses bold headings).
+  const shellFontsSource = readFileSync(
+    fileURLToPath(new URL("../../../packages/ui-shell/src/terminal-os/fonts.ts", import.meta.url)),
+    "utf8",
+  )
+  const fileConsts = new Map<string, string>()
+  for (const m of shellFontsSource.matchAll(/(\w+):\s*"([^"]+\.(?:woff2|ttf))"/g)) {
+    fileConsts.set(m[1]!, m[2]!)
+  }
+  const expectedShellWeights = new Map<string, string>()
+  for (const m of shellFontsSource.matchAll(
+    /\{\s*family:\s*"Instrument Sans",\s*file:\s*shellFontFiles\.(\w+)[^}]*weight:\s*(\d+)/g,
+  )) {
+    const file = fileConsts.get(m[1]!)
+    assert.ok(file, `unknown shellFontFiles key ${m[1]}`)
+    expectedShellWeights.set(file, m[2]!)
+  }
+  assert.equal(expectedShellWeights.size, 2, "shellFontFaceSpecs must declare both Instrument Sans faces")
+  const viewerFaces = [...css.matchAll(/@font-face\s*\{([^}]+)\}/g)].map(m => m[1]!)
+  assert.equal(viewerFaces.length, expectedShellWeights.size)
+  for (const face of viewerFaces) {
+    const fileMatch = face.match(/\/\.well-known\/chariox\/publication\/viewer\/fonts\/([^")]+)/)
+    const weightMatch = face.match(/font-weight:\s*([^;]+);/)
+    assert.ok(fileMatch && weightMatch, `@font-face must declare url and font-weight: ${face}`)
+    const expectedWeight = expectedShellWeights.get(fileMatch[1]!)
+    assert.ok(expectedWeight, `unexpected viewer font file ${fileMatch[1]}`)
+    assert.equal(
+      weightMatch[1]!.trim(),
+      expectedWeight,
+      `viewer @font-face weight for ${fileMatch[1]} must match shellFontFaceSpecs (${expectedWeight}), got ${weightMatch[1]!.trim()}`,
+    )
+  }
 
   // No legacy dark/orange literals, no raw hex colours outside :root, only --ui-text and --ui-text-small.
   for (const legacy of ["#0c0e0d", "#111411", "#a95f39", "#f39a62", "#a55d37"]) {
@@ -338,6 +373,33 @@ test("row 3043: publication viewer serves Instrument Sans, renders running/finis
   })
   assert.equal(badFont.statusCode, 404)
 
+  // Default human_http root publication (route "/") must also expose the font route through buildServer().
+  const { app: rootApp } = buildServer({
+    ...samplePublication,
+    route: "/",
+    methods: ["GET", "POST"],
+    transport: "human_http",
+  })
+  t.after(() => rootApp.close())
+  const rootPage = await rootApp.inject({
+    method: "GET",
+    url: "/",
+    headers: { accept: "text/html" },
+  })
+  assert.equal(rootPage.statusCode, 200)
+  for (const fontFile of [
+    "instrument-sans-latin-ext.a7bedd76b981e6cc.woff2",
+    "instrument-sans-latin.9a91efaa3599a6ef.woff2",
+  ]) {
+    const rootFont = await rootApp.inject({
+      method: "GET",
+      url: `/.well-known/chariox/publication/viewer/fonts/${fontFile}`,
+    })
+    assert.equal(rootFont.statusCode, 200, `root human_http buildServer must serve ${fontFile}`)
+    assert.match(String(rootFont.headers["content-type"]), /^font\/woff2\b/)
+    assert.ok(rootFont.rawPayload.length > 5000)
+  }
+
   const chromePath = [
     process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
     process.env.CHROME_PATH,
@@ -373,6 +435,22 @@ test("row 3043: publication viewer serves Instrument Sans, renders running/finis
       const runState = document.querySelector<HTMLElement>("#run-state")!
       const researcherItems = document.querySelectorAll('[data-trace-node="researcher"] .trace-item').length
       const labelColors = [...document.querySelectorAll<HTMLElement>('[data-trace-node="researcher"] .trace-meta strong')].map(el => getComputedStyle(el).color)
+      const measureInk = (weight: number) => {
+        const canvas = document.createElement("canvas")
+        canvas.width = 260
+        canvas.height = 40
+        const ctx = canvas.getContext("2d")!
+        ctx.fillStyle = "#000000"
+        ctx.font = `${weight} 14px "Instrument Sans", sans-serif`
+        const width = ctx.measureText("release-brief-pub Output").width
+        ctx.fillText("release-brief-pub Output", 4, 24)
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+        let alphaSum = 0
+        for (let i = 3; i < data.length; i += 4) alphaSum += data[i]!
+        return { width, alphaSum }
+      }
+      const ink400 = measureInk(400)
+      const ink600 = measureInk(600)
       return {
         fontLoaded: document.fonts.check('14px "Instrument Sans"'),
         fontFamily: body.fontFamily,
@@ -385,10 +463,16 @@ test("row 3043: publication viewer serves Instrument Sans, renders running/finis
         promptRect: prompt.getBoundingClientRect().toJSON(),
         sendRect: send.getBoundingClientRect().toJSON(),
         overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        ink400,
+        ink600,
       }
     })
     assert.equal(completed.fontLoaded, true)
     assert.match(completed.fontFamily, /Instrument Sans/)
+    assert.ok(
+      completed.ink600.alphaSum > completed.ink400.alphaSum * 1.15 || completed.ink600.width > completed.ink400.width + 1,
+      `Instrument Sans weight 600 heading must render noticeably bolder than weight 400 (ink600=${JSON.stringify(completed.ink600)}, ink400=${JSON.stringify(completed.ink400)})`,
+    )
     assert.equal(completed.bg, scheme === "light" ? "rgb(248, 247, 239)" : "rgb(24, 24, 37)")
     assert.equal(completed.sendBg, scheme === "light" ? "rgb(37, 33, 31)" : "rgb(203, 166, 247)")
     assert.equal(completed.runStateHidden, true, "finished run must not display Completed/Live status")
