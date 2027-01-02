@@ -532,12 +532,12 @@ async fn read_aloud_interrupted_turn_is_not_read_to_the_end() {
 #[tokio::test]
 async fn read_aloud_block_boundary_flushes_pre_tool_sentence_and_interrupt_stops_cleanly() {
     let (_tmp, voice, engine) = test_voice_service(Duration::from_millis(80));
-    let replies = voice.replies().listen("sess-1", "agent-1");
+    let replies = voice.replies().listen("sess-1", "assistant-a");
     let shared = Shared::new(
         "read-aloud-boundary",
         VoiceConversationTarget {
             session_id: "sess-1".to_owned(),
-            agent_id: "agent-1".to_owned(),
+            agent_id: "assistant-a".to_owned(),
         },
         "Agent".to_owned(),
         VoiceConversationEngine::ReadAloud {
@@ -559,12 +559,14 @@ async fn read_aloud_block_boundary_flushes_pre_tool_sentence_and_interrupt_stops
     // READ_ALOUD_QUIET = 1200ms).
     voice.replies().publish(
         "sess-1",
-        "agent-1",
+        "assistant-a",
         Some("m1"),
         b"I'm looking at your Friday.",
         false,
     );
-    voice.replies().publish_block_boundary("sess-1", "agent-1");
+    voice
+        .replies()
+        .publish_block_boundary("sess-1", "assistant-a");
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
     loop {
@@ -588,13 +590,15 @@ async fn read_aloud_block_boundary_flushes_pre_tool_sentence_and_interrupt_stops
     // Talking over / interrupting after the boundary still emits StopPlayback and drops unsaid text.
     voice.replies().publish(
         "sess-1",
-        "agent-1",
+        "assistant-a",
         Some("m2"),
         b"After tool sentence one. Unsaid tail after interrupt",
         false,
     );
     tokio::time::sleep(Duration::from_millis(20)).await;
-    voice.replies().publish_turn_cancelled("sess-1", "agent-1");
+    voice
+        .replies()
+        .publish_turn_cancelled("sess-1", "assistant-a");
 
     let saw_stop = tokio::time::timeout(Duration::from_millis(500), async {
         loop {

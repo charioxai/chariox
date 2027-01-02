@@ -604,6 +604,7 @@ impl PromptTheAgent {
         };
         let mut splitter = SentenceSplitter::starting_early();
         let mut streamed_sentences: Vec<String> = Vec::new();
+        let mut turn_cancelled = false;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             match state.completed_prompt_answer(session_id, agent_id, &prompt_id)? {
@@ -670,6 +671,11 @@ impl PromptTheAgent {
                             Ok(piece) => {
                                 if reply_belongs_to_prompt(&piece, &prompt_id) {
                                     match piece.signal {
+                                        ReplySignal::TurnCancelled => {
+                                            turn_cancelled = true;
+                                            splitter.clear_unsaid();
+                                        }
+                                        _ if turn_cancelled => {}
                                         ReplySignal::Chunk => emit_spoken_sentences(
                                             splitter.pieces(&piece),
                                             on_sentence.as_ref(),
@@ -685,7 +691,6 @@ impl PromptTheAgent {
                                             on_sentence.as_ref(),
                                             &mut streamed_sentences,
                                         ),
-                                        ReplySignal::TurnCancelled => splitter.clear_unsaid(),
                                     }
                                 }
                             }
@@ -695,6 +700,18 @@ impl PromptTheAgent {
                                 | tokio::sync::broadcast::error::TryRecvError::Closed,
                             ) => break,
                         }
+                    }
+                    if turn_cancelled
+                        || state
+                            .prompt_was_cancelled(session_id, agent_id, &prompt_id)
+                            .unwrap_or(false)
+                    {
+                        splitter.clear_unsaid();
+                        return Ok(ToolInvocationOutcome {
+                            reply: String::new(),
+                            streamed_all: true,
+                            stored_in_pane: false,
+                        });
                     }
                     if !streamed_sentences.is_empty() {
                         emit_spoken_sentences(
@@ -757,7 +774,10 @@ impl PromptTheAgent {
                                     on_sentence.as_ref(),
                                     &mut streamed_sentences,
                                 ),
-                                ReplySignal::TurnCancelled => splitter.clear_unsaid(),
+                                ReplySignal::TurnCancelled => {
+                                    turn_cancelled = true;
+                                    splitter.clear_unsaid();
+                                }
                             }
                         }
                     }
@@ -1333,18 +1353,82 @@ mod tests {
             ))
             .unwrap();
 
-        let _outcome = harness.block_on(fut).unwrap();
+        let outcome = harness.block_on(fut).unwrap();
         let mut remaining = Vec::new();
         while let Ok(sentence) = rx.try_recv() {
             remaining.push(sentence);
         }
         assert!(
-            !remaining.iter().any(|s| s == "I'm looking at your Friday."),
-            "pre-tool sentence must not be repeated when the turn stops: {remaining:?}"
+            remaining.is_empty(),
+            "a stopped turn must not speak an ended-without-answer notice or cancelled tail: {remaining:?}"
         );
         assert!(
-            !remaining.iter().any(|s| s == "Unsaid tail after hangup"),
-            "cancelled tail must not be spoken as a streamed sentence: {remaining:?}"
+            outcome.reply.is_empty() && outcome.streamed_all && !outcome.stored_in_pane,
+            "a stopped turn must not be taken for ended without an answer: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn ask_streaming_stopped_turn_without_pre_tool_speech_is_not_taken_for_ended_without_answer() {
+        let (harness, session_id, agent_id, provider_run_id, attachment_id, invoker) =
+            setup_prompt_harness();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fut = invoker.ask_streaming(&session_id, &agent_id, "Check Monday morning.", Some(tx));
+        tokio::pin!(fut);
+
+        let mut prompt_id = None;
+        for _ in 0..200 {
+            assert!(harness
+                .block_on(async {
+                    let p = poll_once(&mut fut);
+                    tokio::task::yield_now().await;
+                    p
+                })
+                .is_pending());
+            prompt_id = harness.with_app(|app| {
+                app.sessions().get_session(&session_id).ok().and_then(|s| {
+                    s.active_prompt_for_agent(&agent_id)
+                        .map(|p| p.id().to_owned())
+                })
+            });
+            if prompt_id.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _prompt_id = prompt_id.expect("prompt must become active");
+
+        write_agent_text(
+            &harness,
+            &session_id,
+            &provider_run_id,
+            &agent_id,
+            "Partial thought before cancel",
+        );
+        harness
+            .dispatch(LocalDaemonRequest::CancelActivePrompt(
+                CancelActivePromptRequest {
+                    session_id: session_id.clone(),
+                    attachment_id: attachment_id.clone(),
+                    target_agent_id: Some(agent_id.clone()),
+                    expected_prompt_id: None,
+                    expected_stop_ends: None,
+                },
+            ))
+            .unwrap();
+
+        let outcome = harness.block_on(fut).unwrap();
+        let mut emitted = Vec::new();
+        while let Ok(sentence) = rx.try_recv() {
+            emitted.push(sentence);
+        }
+        assert!(
+            emitted.is_empty(),
+            "stopped turn must not emit any spoken sentence: {emitted:?}"
+        );
+        assert!(
+            outcome.reply.is_empty() && outcome.streamed_all && !outcome.stored_in_pane,
+            "stopped turn must not return an EndedWithoutAnswer reply: {outcome:?}"
         );
     }
 

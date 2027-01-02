@@ -366,6 +366,19 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Whether one prompt settled specifically as cancelled/stopped rather than ending without an
+    /// answer.
+    pub fn prompt_was_cancelled(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        self.owned
+            .operational_history_store
+            .prompt_was_cancelled(session_id, agent_id, prompt_id)
+    }
+
     /// The name of the agent a person wants to talk with, once the Room is known to be theirs.
     pub fn voice_conversation_agent_name(
         &self,

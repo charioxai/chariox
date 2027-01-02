@@ -738,6 +738,47 @@ impl OperationalHistoryStore {
         Ok(events)
     }
 
+    /// Whether one prompt settled specifically as cancelled/stopped rather than ending naturally
+    /// without an answer.
+    pub fn prompt_was_cancelled(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "check cancelled prompt settlement",
+            message: error.to_string(),
+        };
+        let cancelled = connection
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM history_events
+                    WHERE session_id = ?1 AND agent_id = ?2 AND prompt_id = ?3
+                      AND kind = 'provider_status'
+                      AND json_extract(event_json, ?4) IS NOT NULL
+                      AND json_extract(event_json, ?5) = ?6
+                )",
+                params![
+                    session_id,
+                    agent_id,
+                    prompt_id,
+                    format!("$.metadata.{}", super::PROMPT_SETTLED_AT_MS_METADATA_KEY),
+                    format!(
+                        "$.metadata.{}",
+                        super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY
+                    ),
+                    crate::git_observer::CompletedTurnSettlementStatus::Cancelled.as_str(),
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(read_error)?;
+        Ok(cancelled != 0)
+    }
+
     /// What the agent wrote for one prompt so far, settled or not: the text a turn that stopped early left.
     pub fn prompt_output(
         &self,
