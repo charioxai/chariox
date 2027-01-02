@@ -10,6 +10,7 @@ import {
   CAPTURE_FORM_DRAFTS_EXPRESSION,
   buildRestoreFormDraftsExpression,
   FORM_DRAFT_CHECKPOINT_MS,
+  isTransientDraftPageUrl,
   normalizeDraftUrl,
 } from "./kernel-browser-history.mjs";
 import {resolveDisplayTarget,nativeStateObservationOptions} from './kernel-browser-display-document.mjs';
@@ -405,6 +406,7 @@ export class KernelBrowserHost {
     this.formDraftTimers = new Map();
     this.formDraftRestoreTimers = new Set();
     this.formDraftRestoreTasks = new Set();
+    this.formDraftRestoreWaiters = new Map();
     this.secretFilledDocs = new Map();
     this.formDraftCheckpointMs = FORM_DRAFT_CHECKPOINT_MS;
     this.header = new BrowserHeaderState(() => this.stateSignal.notify(), {
@@ -682,7 +684,10 @@ export class KernelBrowserHost {
       this.noteCommittedDocument(targetId, documentId, url);
       this.handleRequestedPlaybackCommit(targetId, documentId, sessionId, url);
     };
-    this.browser.onDocumentLoaded = (targetId, documentId, sessionId) => this.handleRequestedPlaybackLoad(targetId, documentId, sessionId);
+    this.browser.onDocumentLoaded = (targetId, documentId, sessionId) => {
+      this.handleRequestedPlaybackLoad(targetId, documentId, sessionId);
+      this.noteLoadedDocument(targetId);
+    };
     this.browser.visitedLinks = this.visitedLinks;
     connection.presentationFence?.bindOwner?.(this.browser, this.timing);
     this.browser.protectedValues = new Set(this.protection.values);
@@ -840,7 +845,7 @@ export class KernelBrowserHost {
       }
       await this.save();
       for (const tab of restoreTabs) {
-        if (quarantineIds.has(tab.tab_id) || this.webBotAuthRestoreUrls.has(tab.tab_id) || this.isDeferredUnloaded(tab.tab_id)) continue;
+        if (quarantineIds.has(tab.tab_id) || this.isDraftRestoreHeld(tab.tab_id)) continue;
         if (this.formDrafts.pendingFor(tab.tab_id)) this.scheduleFormDraftRestore(tab.tab_id, this.generation);
       }
       this.recovery.watch(connection);
@@ -1469,11 +1474,26 @@ export class KernelBrowserHost {
       for (const timer of this.formDraftRestoreTimers) clearTimeout(timer);
       this.formDraftRestoreTimers.clear();
     }
+    if (this.formDraftRestoreWaiters) {
+      for (const wake of this.formDraftRestoreWaiters.values()) wake();
+      this.formDraftRestoreWaiters.clear();
+    }
     this.formDraftRestoreTasks?.clear();
+  }
+  isErrorPageTarget(targetId) {
+    const frame = this.browser?.currentPageFrame?.(targetId)?.frame;
+    return Boolean(frame && (frame.unreachableUrl !== undefined || (typeof frame.url === "string" && frame.url.startsWith("chrome-error://"))));
+  }
+  wakeFormDraftRestore(tabId) {
+    const wake = this.formDraftRestoreWaiters?.get(tabId);
+    if (wake) {
+      this.formDraftRestoreWaiters.delete(tabId);
+      wake();
+    }
   }
   async snapshotTabFormDraft(tab, browser = this.browser) {
     if (!tab || !browser || !this.isBrowserLive(browser) || this.restoring || this.protection.unknown) return false;
-    if (this.quarantinedRestoreUrls.has(tab.tab_id) || this.webBotAuthRestoreUrls.has(tab.tab_id)) return false;
+    if (this.isDraftRestoreHeld(tab.tab_id)) return false;
     if (this.secretFilledDocs.get(tab.tab_id) === tab.document_id) {
       return this.formDrafts.delete(tab.tab_id);
     }
@@ -1486,8 +1506,8 @@ export class KernelBrowserHost {
       const value = reply?.result?.value;
       if (!value || typeof value !== "object" || !Array.isArray(value.fields)) return false;
       const pageUrl = typeof value.url === "string" && value.url ? value.url : tab.url;
-      // Do not overwrite a still-pending restore draft while the restored document is still blank or loading.
-      if (this.formDrafts.pendingFor(tab.tab_id) && (pageUrl === "about:blank" || value.readyState === "loading")) {
+      // Do not overwrite a still-pending restore draft while the restored document is blank, loading, or an error page.
+      if (this.formDrafts.pendingFor(tab.tab_id) && (isTransientDraftPageUrl(pageUrl) || value.readyState === "loading")) {
         return false;
       }
       return this.formDrafts.observe(tab.tab_id, pageUrl, value.fields, {
@@ -1520,22 +1540,44 @@ export class KernelBrowserHost {
     timer.unref?.();
     this.formDraftTimers.set(tabId, timer);
   }
+  schedulePendingFormDraftRestore(tabId, url) {
+    if (this.restoring || this.isDraftRestoreHeld(tabId)) return;
+    const tab = this.tabs.get(tabId);
+    if (tab && this.isErrorPageTarget(tab.target_id)) return;
+    const pending = this.formDrafts?.pendingFor(tabId);
+    if (pending && normalizeDraftUrl(url) === pending.url) {
+      if (this.formDraftRestoreTasks.has(tabId)) this.wakeFormDraftRestore(tabId);
+      else this.scheduleFormDraftRestore(tabId, this.generation);
+    }
+  }
   scheduleFormDraftRestore(tabId, generation) {
-    if (!tabId || this.formDraftRestoreTasks.has(tabId) || this.isDeferredUnloaded(tabId)) return;
+    if (!tabId || this.formDraftRestoreTasks.has(tabId) || this.isDraftRestoreHeld(tabId)) return;
     this.formDraftRestoreTasks.add(tabId);
     const pause = ms => new Promise(resolve => {
-      const timer = setTimeout(() => { this.formDraftRestoreTimers.delete(timer); resolve(); }, ms);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.formDraftRestoreTimers.delete(timer);
+        if (this.formDraftRestoreWaiters?.get(tabId) === done) this.formDraftRestoreWaiters.delete(tabId);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
       timer.unref?.();
       this.formDraftRestoreTimers.add(timer);
+      this.formDraftRestoreWaiters?.set(tabId, done);
     });
     const run = async () => {
-      const waits = [50, 100, 150, 250, 400, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500];
+      const ramp = [50, 100, 150, 250, 400, 500];
       let completeNoMatch = 0;
-      for (const waitMs of waits) {
-        if (this.generation !== generation || this.stopping || !this.isBrowserLive() || this.protection.unknown) return;
+      let transientProbes = 0;
+      for (;;) {
+        if (this.generation !== generation || this.stopping || !this.isBrowserLive() || this.protection.unknown || this.isDraftRestoreHeld(tabId)) return;
         const draft = this.formDrafts.pendingFor(tabId);
         const tab = this.tabs.get(tabId);
-        if (!draft || !tab) return;
+        if (!draft || !tab || this.isErrorPageTarget(tab.target_id)) return;
+        let sawComplete = false;
         try {
           const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
           const reply = await withinMs(connection.send("Runtime.evaluate", {
@@ -1548,6 +1590,7 @@ export class KernelBrowserHost {
             this.formDrafts.markFieldsRestored(tabId, draft.indices, committedDocId);
             if (!this.formDrafts.pendingFor(tabId)) return;
             completeNoMatch = 0;
+            transientProbes = 0;
           } else if (outcome?.status === "partial") {
             const matchedOriginal = Array.isArray(outcome.matchedIndices)
               ? outcome.matchedIndices.map(i => draft.indices[i]).filter(Number.isInteger)
@@ -1556,26 +1599,60 @@ export class KernelBrowserHost {
               this.formDrafts.markFieldsRestored(tabId, matchedOriginal, committedDocId);
               if (!this.formDrafts.pendingFor(tabId)) return;
               completeNoMatch = 0;
+              transientProbes = 0;
+            } else if (outcome.readyState === "complete") {
+              sawComplete = true;
+              completeNoMatch++;
+              if (completeNoMatch >= 6) {
+                this.formDrafts.clearPendingRestore(tabId);
+                void this.save().catch(() => {});
+                return;
+              }
+            } else {
+              completeNoMatch = 0;
+              transientProbes++;
             }
-          } else if (outcome?.status === "url_mismatch" && outcome.currentUrl && outcome.currentUrl !== "about:blank") {
-            this.formDrafts.clearPendingRestore(tabId, { drop: true });
-            void this.save().catch(() => {});
-            return;
-          } else if (outcome?.status === "no_match" && outcome.readyState === "complete") {
-            completeNoMatch++;
-            if (completeNoMatch >= 6) {
-              this.formDrafts.clearPendingRestore(tabId);
+          } else if (outcome?.status === "url_mismatch") {
+            if (typeof outcome.currentUrl === "string" && outcome.currentUrl.startsWith("chrome-error://")) {
+              // Error page committed: stop polling without dropping the saved draft; reload wakes restore via document events.
               return;
             }
+            if (!isTransientDraftPageUrl(outcome.currentUrl)) {
+              this.formDrafts.clearPendingRestore(tabId, { drop: true });
+              void this.save().catch(() => {});
+              return;
+            }
+            completeNoMatch = 0;
+            transientProbes++;
+          } else if (outcome?.status === "no_match" && outcome.readyState === "complete") {
+            sawComplete = true;
+            completeNoMatch++;
+            transientProbes = 0;
+            if (completeNoMatch >= 6) {
+              this.formDrafts.clearPendingRestore(tabId);
+              void this.save().catch(() => {});
+              return;
+            }
+          } else {
+            completeNoMatch = 0;
+            transientProbes++;
           }
         } catch {
-          // Tab target may still be attaching or navigating; retry within the bounded schedule.
+          // Tab target may still be attaching or navigating; never drop the draft while the page has not finished loading.
+          completeNoMatch = 0;
+          transientProbes++;
         }
+        // After ~60s of blank/loading without a commit or load event, pause polling without dropping the draft;
+        // onDocumentCommitted / onDocumentLoaded / reconcile still wake restore whenever the page finishes loading.
+        if (!sawComplete && transientProbes >= 60) return;
+        const waitMs = sawComplete ? 500 : (ramp[Math.max(0, transientProbes - 1)] ?? 1000);
         await pause(waitMs);
       }
-      if (this.generation === generation) this.formDrafts.clearPendingRestore(tabId);
     };
-    void run().finally(() => { this.formDraftRestoreTasks.delete(tabId); });
+    void run().finally(() => {
+      this.formDraftRestoreTasks.delete(tabId);
+      this.formDraftRestoreWaiters?.delete(tabId);
+    });
   }
   async stopNow({ recovering = false, preserveDesktop = false } = {}) {
     if (this.stopped && !this.browser && !this.chromium?.child && !this.chromium?.desktop?.isLive?.()
@@ -1952,13 +2029,9 @@ export class KernelBrowserHost {
     }
     let formDraftsChanged = false;
     for (const tab of this.tabs.values()) {
+      if (this.isDraftRestoreHeld(tab.tab_id)) continue;
       if (this.formDrafts?.noteLiveTab(tab.tab_id, tab.url, tab.document_id)) formDraftsChanged = true;
-      if (!this.restoring && !this.quarantinedRestoreUrls?.has(tab.tab_id) && !this.webBotAuthRestoreUrls?.has(tab.tab_id) && !this.isDeferredUnloaded(tab.tab_id)) {
-        const pending = this.formDrafts?.pendingFor(tab.tab_id);
-        if (pending && normalizeDraftUrl(tab.url) === pending.url) {
-          this.scheduleFormDraftRestore(tab.tab_id, this.generation);
-        }
-      }
+      this.schedulePendingFormDraftRestore(tab.tab_id, tab.url);
     }
     if (formDraftsChanged && !this.restoring) void this.save().catch(() => {});
     // A surviving Tab keeps its committed page size; only retired Tabs drop theirs.
@@ -2301,9 +2374,33 @@ export class KernelBrowserHost {
       if (tab.target_id !== targetId) continue;
       if (tab.document_id === documentId) return;
       dropAsyncWheels(this.browser, targetId);
-      // An empty page keeps the address the Tab is waiting to open or to restore.
-      this.tabs.set(id, { ...tab, document_id: documentId, ...(url && url !== "about:blank" ? { url } : {}) });
+      const frame = this.browser?.currentPageFrame?.(targetId)?.frame;
+      const effectiveUrl = isTransientDraftPageUrl(url) && typeof frame?.unreachableUrl === "string" && frame.unreachableUrl
+        ? frame.unreachableUrl
+        : url;
+      const keepUrl = Boolean(effectiveUrl && !isTransientDraftPageUrl(effectiveUrl));
+      // An empty or error page keeps the address the Tab is waiting to open or to restore.
+      this.tabs.set(id, { ...tab, document_id: documentId, ...(keepUrl ? { url: effectiveUrl } : {}) });
       this.commitsToRead.add(targetId);
+      if (!this.restoring && !this.isDraftRestoreHeld(id)) {
+        if (keepUrl && this.formDrafts?.noteLiveTab(id, effectiveUrl, documentId)) {
+          void this.save().catch(() => {});
+        }
+        if (keepUrl && !this.isErrorPageTarget(targetId)) {
+          this.schedulePendingFormDraftRestore(id, effectiveUrl);
+        }
+      }
+      return;
+    }
+  }
+  noteLoadedDocument(targetId) {
+    if (this.restoring || this.stopping || this.isErrorPageTarget(targetId)) return;
+    const frame = this.browser?.currentPageFrame?.(targetId)?.frame;
+    for (const [id, tab] of this.tabs) {
+      if (tab.target_id !== targetId) continue;
+      if (this.isDraftRestoreHeld(id)) return;
+      const url = typeof frame?.url === "string" && !isTransientDraftPageUrl(frame.url) ? frame.url : tab.url;
+      this.schedulePendingFormDraftRestore(id, url);
       return;
     }
   }
@@ -2377,6 +2474,7 @@ export class KernelBrowserHost {
     await sendNavigation(connection, deferred.url, sessionId);
     this.webBotAuthRestoreUrls.delete(tabId);
     tab.url = deferred.url;
+    this.schedulePendingFormDraftRestore(tabId, tab.url);
     this.stateSignal.notify();
   }
   isDeferredUnloaded(tabId) {
@@ -2397,6 +2495,13 @@ export class KernelBrowserHost {
     const liveDoc = this.browser?.documentIdsByTarget?.get?.(liveTab.target_id) ?? liveTab.document_id;
     if (deferred.blankDocId && liveDoc && liveDoc !== deferred.blankDocId) return false;
     return true;
+  }
+  isDraftRestoreHeld(tabId) {
+    return Boolean(
+      this.quarantinedRestoreUrls?.has(tabId)
+      || this.webBotAuthRestoreUrls?.has(tabId)
+      || this.isDeferredUnloaded(tabId),
+    );
   }
   async waitForDeferredCommit(tabId, signal, timeoutMs = this.deferredCommitWaitMs) {
     assertNotCancelled(signal);
@@ -2510,7 +2615,7 @@ export class KernelBrowserHost {
       }
       const live = this.tabs.get(tabId) ?? tab;
       live.url = deferred.url;
-      if (this.formDrafts?.pendingFor(tabId)) this.scheduleFormDraftRestore(tabId, this.generation);
+      this.schedulePendingFormDraftRestore(tabId, live.url);
       this.stateSignal.notify();
       return { resumed: true, committed };
     })().finally(() => { this.resumingRestoreTabs?.delete(tabId); });
@@ -2535,6 +2640,7 @@ export class KernelBrowserHost {
     const sent = await sendNavigation(connection, url, sessionId);
     this.quarantinedRestoreUrls.delete(tabId);
     tab.url = url;
+    this.schedulePendingFormDraftRestore(tabId, tab.url);
     await this.save().catch(() => {});
     this.stateSignal.notify();
     return sent;
@@ -4033,6 +4139,7 @@ export class KernelBrowserHost {
       this.restoredOpeners.delete(tab.tab_id);
       this.quarantinedRestoreUrls.delete(tab.tab_id);
       this.deferredRestoreTabs.delete(tab.tab_id);
+      this.formDrafts.delete(tab.tab_id);
       this.savedFavicons.delete(tab.tab_id);
       this.pendingRestoreUrls.delete(tab.tab_id);
       for (const observed of this.observedDocuments.values()) observed.delete(tab.tab_id);
@@ -4210,6 +4317,8 @@ export class KernelBrowserHost {
       }
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
+      if (this.formDrafts?.noteLiveTab(tab.tab_id, targetUrl, navigated?.document_id ?? null)) void this.save().catch(() => {});
+      this.schedulePendingFormDraftRestore(tab.tab_id, targetUrl);
       const stored = this.tabs.get(tab.tab_id);
       // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
       if (navigated?.still_loading) {

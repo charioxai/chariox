@@ -8573,6 +8573,450 @@ test("Row 2520: staggered async form mount keeps unmatched fields pending across
   assert.equal(host.formDrafts.pendingFor(opened.tab_id), null, "pending queue clears once every staggered field has restored");
 }));
 
+test("Row 3067: deferred background tab keeps form draft past 30s and across a second restart, restores on wake, and drops on close or address change", { timeout: 10000 }, async (t) => using(async ({ host, connection, pages }, root) => {
+  const fgUrl = "https://reading.example.test/article";
+  const bgUrl = "https://notes.example.test/bg-draft";
+  const otherUrl = "https://other.example.test/elsewhere";
+  const draftText = "Half-written note in background tab";
+  const draftFields = [
+    { tag: "textarea", type: "", id: "draft-field", name: "", formIndex: -1, index: 0, defaultValue: "", value: draftText },
+  ];
+
+  const restoreCalls = [];
+  const applied = [];
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      const targetId = typeof sessionId === "string" ? sessionId.replace(/^session-/, "") : "";
+      const liveUrl = pages.get(targetId)?.url ?? "about:blank";
+      if (params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        if (liveUrl === bgUrl) return { result: { value: { url: bgUrl, readyState: "complete", fields: draftFields } } };
+        return { result: { value: { url: liveUrl, readyState: "complete", fields: [] } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        restoreCalls.push({ targetId, liveUrl });
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : { url: "", fields: [] };
+        if (liveUrl !== parsed.url) {
+          return { result: { value: { status: "url_mismatch", currentUrl: liveUrl, readyState: "complete" } } };
+        }
+        for (const f of parsed.fields) applied.push([f.id, f.value]);
+        return { result: { value: { status: "applied", restored: parsed.fields.length, matched: parsed.fields.length, matchedIndices: parsed.fields.map((_, i) => i), readyState: "complete" } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Seed two tabs: background tab with form draft, then foreground tab active.
+  const bg = await host.request({ op: "open", url: bgUrl });
+  const fg = await host.request({ op: "open", url: fgUrl });
+  await host.stop();
+  const savedBefore = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.equal(savedBefore.tabs.find(x => x.tab_id === bg.tab_id)?.form_draft?.fields?.[0]?.value, draftText);
+
+  // 1. Restart #1: background tab stays deferred on about:blank. Advance 35s (>30s) with intermediate reconciles & saves.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await host.start();
+    assert.equal(host.deferredRestoreTabs.has(bg.tab_id), true, "background tab must restore lazily as deferred");
+    assert.equal(host.formDraftRestoreTasks.has(bg.tab_id), false, "unloaded background tab must not start form-draft restore timer");
+    for (let s = 0; s < 35; s++) {
+      t.mock.timers.tick(1000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await host.reconcile({ readOnly: true });
+    await host.save();
+    assert.equal(restoreCalls.filter(c => c.liveUrl === "about:blank").length, 0, "must never poll form-draft restore against unloaded about:blank");
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id)?.fields?.[0]?.value, draftText, "pending draft survives >30s while background tab stays unloaded");
+    assert.equal(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === bg.tab_id)?.form_draft?.fields?.[0]?.value,
+      draftText,
+      "tabs.json keeps form_draft across >30s while background tab stays unloaded",
+    );
+
+    // 2. Restart #2 before the background tab is ever opened: draft survives a second restart intact.
+    await host.stop();
+    assert.equal(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === bg.tab_id)?.form_draft?.fields?.[0]?.value,
+      draftText,
+      "stop() before opening background tab preserves form_draft in tabs.json",
+    );
+    await host.start();
+    assert.equal(host.deferredRestoreTabs.has(bg.tab_id), true, "background tab stays deferred after second restart");
+    assert.equal(host.formDraftRestoreTasks.has(bg.tab_id), false, "second restart still does not start timer before wake");
+    for (let s = 0; s < 35; s++) {
+      t.mock.timers.tick(1000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id)?.fields?.[0]?.value, draftText, "pending draft survives second restart + >30s");
+
+    // Wake the background tab via show_tab -> timer starts only now and restores the draft!
+    await host.request({ op: "show_tab", tab_id: bg.tab_id, generation: host.generation });
+    for (let i = 0; i < 10 && applied.length === 0; i++) {
+      t.mock.timers.tick(100);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.deepEqual(applied, [["draft-field", draftText]], "opening deferred tab after second restart + >30s restores draft");
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id), null, "pending draft clears once restored");
+
+    // 3. Tab closed while still unloaded -> text gone.
+    await host.request({ op: "show_tab", tab_id: fg.tab_id, generation: host.generation });
+    await host.stop();
+    await host.start();
+    assert.equal(host.deferredRestoreTabs.has(bg.tab_id), true);
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id)?.fields?.[0]?.value, draftText);
+    await host.request({ op: "close", tab_id: bg.tab_id, generation: host.generation });
+    assert.equal(host.formDrafts.pendingFor(bg.tab_id), null, "closing deferred tab clears pending draft");
+    assert.equal(host.formDrafts.tabs.has(bg.tab_id), false, "closing deferred tab removes draft entry");
+    await host.save();
+    assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === bg.tab_id), undefined);
+
+    // 4. Deferred tab navigated to a different address -> old draft dropped, as today.
+    const bg2 = await host.request({ op: "open", url: bgUrl });
+    await host.request({ op: "show_tab", tab_id: fg.tab_id, generation: host.generation });
+    await host.stop();
+    await host.start();
+    assert.equal(host.deferredRestoreTabs.has(bg2.tab_id), true);
+    assert.equal(host.formDrafts.pendingFor(bg2.tab_id)?.fields?.[0]?.value, draftText);
+    await host.request({ op: "navigate", tab_id: bg2.tab_id, generation: host.generation, url: otherUrl });
+    await host.save();
+    assert.equal(host.formDrafts.pendingFor(bg2.tab_id), null, "navigating deferred tab to another address drops old draft");
+    assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === bg2.tab_id)?.form_draft, undefined);
+
+    // 5. Protected Vault value stays excluded even while deferred across restart.
+    host.protection = { values: [draftText], unknown: false };
+    assert.equal(host.formDrafts.restoreTab("host-tab-vault-check", { form_draft: { url: bgUrl, fields: draftFields } }, host.protection.values), false, "protected Vault value stays excluded");
+  } finally {
+    t.mock.timers.reset();
+  }
+}));
+
+test("Row 3067: quarantined and web_bot_auth held-back tabs keep form drafts until resumed, then restore on load", { timeout: 10000 }, async (t) => using(async ({ host, connection, pages }, root) => {
+  const qUrl = "https://quarantine.example.test/form";
+  const wbaUrl = "https://wba.example.test/form";
+  const qDraft = [{ tag: "textarea", type: "", id: "q-box", name: "", formIndex: -1, index: 0, defaultValue: "", value: "Quarantined draft" }];
+  const wbaDraft = [{ tag: "textarea", type: "", id: "wba-box", name: "", formIndex: -1, index: 0, defaultValue: "", value: "WBA draft" }];
+  const applied = [];
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      const targetId = typeof sessionId === "string" ? sessionId.replace(/^session-/, "") : "";
+      const liveUrl = pages.get(targetId)?.url ?? "about:blank";
+      if (params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        return { result: { value: { url: liveUrl, readyState: "complete", fields: [] } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : { url: "", fields: [] };
+        if (liveUrl !== parsed.url) return { result: { value: { status: "url_mismatch", currentUrl: liveUrl, readyState: "complete" } } };
+        for (const f of parsed.fields) applied.push([f.id, f.value]);
+        return { result: { value: { status: "applied", restored: parsed.fields.length, matched: parsed.fields.length, matchedIndices: parsed.fields.map((_, i) => i), readyState: "complete" } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  await host.stop();
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    active_tab_id: "host-tab-q1",
+    last_crash_at_ms: Date.now(),
+    rapid_crashes: 1,
+    tabs: [
+      { tab_id: "host-tab-q1", url: qUrl, title: "Q", form_draft: { url: qUrl, fields: qDraft } },
+      { tab_id: "host-tab-wba1", url: wbaUrl, title: "WBA", web_bot_auth: true, web_bot_auth_project_id: "proj-1", form_draft: { url: wbaUrl, fields: wbaDraft } },
+    ],
+  }));
+  host.pendingCrashExit = { cause: "browser_crashed_sigsegv", signal: "SIGSEGV" };
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await host.start();
+    assert.equal(host.quarantinedRestoreUrls.has("host-tab-q1"), true);
+    assert.equal(host.webBotAuthRestoreUrls.has("host-tab-wba1"), true);
+    assert.equal(host.formDraftRestoreTasks.has("host-tab-q1"), false);
+    assert.equal(host.formDraftRestoreTasks.has("host-tab-wba1"), false);
+    for (let s = 0; s < 35; s++) {
+      t.mock.timers.tick(1000);
+      await Promise.resolve();
+    }
+    assert.equal(host.formDrafts.pendingFor("host-tab-q1")?.fields?.[0]?.value, "Quarantined draft");
+    assert.equal(host.formDrafts.pendingFor("host-tab-wba1")?.fields?.[0]?.value, "WBA draft");
+
+    await host.resumeQuarantinedRestore("host-tab-q1");
+    await host.resumeWebBotAuthRestore("host-tab-wba1", { allowUnsigned: true });
+    for (let i = 0; i < 10 && applied.length < 2; i++) {
+      t.mock.timers.tick(100);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.deepEqual(applied.sort((a, b) => a[0].localeCompare(b[0])), [
+      ["q-box", "Quarantined draft"],
+      ["wba-box", "WBA draft"],
+    ]);
+  } finally {
+    t.mock.timers.reset();
+  }
+}));
+
+test("Row 3067: slow page answering after 12s keeps form draft until load completes, while complete page with no matching field gives up", { timeout: 10000 }, async (t) => using(async ({ host, connection, pages }, root) => {
+  const fgSlowUrl = "https://slow.example.test/fg-form";
+  const bgSlowUrl = "https://slow.example.test/bg-form";
+  const noFieldUrl = "https://slow.example.test/empty";
+  const fgDraft = [{ tag: "textarea", type: "", id: "fg-note", name: "", formIndex: -1, index: 0, defaultValue: "", value: "Slow front draft" }];
+  const bgDraft = [{ tag: "textarea", type: "", id: "bg-note", name: "", formIndex: -1, index: 0, defaultValue: "", value: "Slow bg draft" }];
+  const emptyDraft = [{ tag: "textarea", type: "", id: "gone-note", name: "", formIndex: -1, index: 0, defaultValue: "", value: "Missing field draft" }];
+
+  // Per-URL simulated load phase: "blank" -> "loading" -> "complete"
+  const loadPhaseByUrl = new Map([
+    [fgSlowUrl, { url: "about:blank", readyState: "loading" }],
+    [bgSlowUrl, { url: "about:blank", readyState: "loading" }],
+    [noFieldUrl, { url: noFieldUrl, readyState: "complete" }],
+  ]);
+  const applied = [];
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      const targetId = typeof sessionId === "string" ? sessionId.replace(/^session-/, "") : "";
+      const targetUrl = pages.get(targetId)?.url ?? "about:blank";
+      const sim = loadPhaseByUrl.get(targetUrl);
+      const liveUrl = sim ? sim.url : targetUrl;
+      const readyState = sim ? sim.readyState : "complete";
+      if (params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        return { result: { value: { url: liveUrl, readyState, fields: [] } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : { url: "", fields: [] };
+        if (liveUrl !== parsed.url) {
+          return { result: { value: { status: "url_mismatch", currentUrl: liveUrl, readyState } } };
+        }
+        if (readyState === "loading") {
+          return { result: { value: { status: "loading", readyState } } };
+        }
+        if (liveUrl === noFieldUrl) {
+          return { result: { value: { status: "no_match", restored: 0, matched: 0, matchedIndices: [], readyState } } };
+        }
+        for (const f of parsed.fields) applied.push([f.id, f.value]);
+        return { result: { value: { status: "applied", restored: parsed.fields.length, matched: parsed.fields.length, matchedIndices: parsed.fields.map((_, i) => i), readyState } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  await host.stop();
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    active_tab_id: "host-tab-slow-fg",
+    tabs: [
+      { tab_id: "host-tab-slow-fg", url: fgSlowUrl, title: "Slow FG", form_draft: { url: fgSlowUrl, fields: fgDraft } },
+      { tab_id: "host-tab-slow-bg", url: bgSlowUrl, title: "Slow BG", form_draft: { url: bgSlowUrl, fields: bgDraft } },
+    ],
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advanceMs = async (ms) => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 100) {
+      t.mock.timers.tick(100);
+      for (let m = 0; m < 6; m++) await Promise.resolve();
+    }
+  };
+  try {
+    await host.start();
+    const frames = new Map();
+    host.browser.currentPageFrame = tid => frames.get(tid) ?? null;
+    const fgTarget = host.tabs.get("host-tab-slow-fg").target_id;
+    const bgTarget = host.tabs.get("host-tab-slow-bg").target_id;
+
+    // Front tab starts slow: 6s still about:blank, then 6s readyState="loading" (12s total, past old ~8.5s limit).
+    await advanceMs(6000);
+    assert.equal(host.formDrafts.pendingFor("host-tab-slow-fg")?.fields?.[0]?.value, "Slow front draft", "front draft stays pending while slow server is still at about:blank (6s)");
+
+    loadPhaseByUrl.set(fgSlowUrl, { url: fgSlowUrl, readyState: "loading" });
+    await advanceMs(6000);
+    assert.equal(host.formDrafts.pendingFor("host-tab-slow-fg")?.fields?.[0]?.value, "Slow front draft", "front draft stays pending while slow server is still loading at 12s");
+
+    // Server finishes after 12s -> load event fires -> draft restores immediately!
+    loadPhaseByUrl.set(fgSlowUrl, { url: fgSlowUrl, readyState: "complete" });
+    frames.set(fgTarget, { connection, sessionId: `session-${fgTarget}`, frame: { loaderId: "fg-doc-complete", url: fgSlowUrl } });
+    host.browser.onDocumentCommitted?.(fgTarget, "fg-doc-complete", `session-${fgTarget}`, fgSlowUrl);
+    host.browser.onDocumentLoaded?.(fgTarget, "fg-doc-complete", `session-${fgTarget}`);
+    await advanceMs(500);
+    assert.ok(applied.some(([id, v]) => id === "fg-note" && v === "Slow front draft"), "front draft restores once slow server answers after 12s");
+    assert.equal(host.formDrafts.pendingFor("host-tab-slow-fg"), null);
+
+    // Now wake background tab, whose server ALSO takes 12s after show_tab!
+    await host.request({ op: "show_tab", tab_id: "host-tab-slow-bg", generation: host.generation });
+    await advanceMs(6000);
+    loadPhaseByUrl.set(bgSlowUrl, { url: bgSlowUrl, readyState: "loading" });
+    await advanceMs(6000);
+    assert.equal(host.formDrafts.pendingFor("host-tab-slow-bg")?.fields?.[0]?.value, "Slow bg draft", "woken background tab draft stays pending across 12s slow load");
+
+    loadPhaseByUrl.set(bgSlowUrl, { url: bgSlowUrl, readyState: "complete" });
+    frames.set(bgTarget, { connection, sessionId: `session-${bgTarget}`, frame: { loaderId: "bg-doc-complete", url: bgSlowUrl } });
+    host.browser.onDocumentCommitted?.(bgTarget, "bg-doc-complete", `session-${bgTarget}`, bgSlowUrl);
+    host.browser.onDocumentLoaded?.(bgTarget, "bg-doc-complete", `session-${bgTarget}`);
+    await advanceMs(500);
+    assert.ok(applied.some(([id, v]) => id === "bg-note" && v === "Slow bg draft"), "woken background draft restores once slow server answers after 12s");
+    assert.equal(host.formDrafts.pendingFor("host-tab-slow-bg"), null);
+
+    // Complete page with NO matching field gives up after bounded post-load retries.
+    await host.stop();
+    await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+      generation: 3,
+      active_tab_id: "host-tab-no-field",
+      tabs: [
+        { tab_id: "host-tab-no-field", url: noFieldUrl, title: "Empty", form_draft: { url: noFieldUrl, fields: emptyDraft } },
+      ],
+    }));
+    await host.start();
+    await advanceMs(5000);
+    assert.equal(host.formDrafts.pendingFor("host-tab-no-field"), null, "complete page with no matching field gives up pending restore");
+  } finally {
+    t.mock.timers.reset();
+  }
+}));
+
+test("Row 3067: unreachable server error page keeps form draft across a second restart until Reload succeeds, and drops if navigated elsewhere", { timeout: 10000 }, async (t) => using(async ({ host, connection, pages }, root) => {
+  const formUrl = "http://127.0.0.1:41999/offline-form";
+  const otherUrl = "https://other.example.test/elsewhere";
+  const errorUrl = "chrome-error://chromewebdata/";
+  const draftText = "Typed before server went down";
+  const draftFields = [{ tag: "textarea", type: "", id: "offline-box", name: "", formIndex: -1, index: 0, defaultValue: "", value: draftText }];
+
+  let serverUp = false;
+  const applied = [];
+  const frames = new Map();
+  const bindFrames = () => { host.browser.currentPageFrame = tid => frames.get(tid) ?? null; };
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      const targetId = typeof sessionId === "string" ? sessionId.replace(/^session-/, "") : "";
+      const targetUrl = pages.get(targetId)?.url ?? "about:blank";
+      const pageHref = targetUrl === formUrl && !serverUp ? errorUrl : targetUrl;
+      if (params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        return { result: { value: { url: pageHref, readyState: "complete", fields: [] } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : { url: "", fields: [] };
+        if (pageHref !== parsed.url) {
+          return { result: { value: { status: "url_mismatch", currentUrl: pageHref, readyState: "complete" } } };
+        }
+        for (const f of parsed.fields) applied.push([f.id, f.value]);
+        return { result: { value: { status: "applied", restored: parsed.fields.length, matched: parsed.fields.length, matchedIndices: parsed.fields.map((_, i) => i), readyState: "complete" } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  await host.stop();
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    active_tab_id: "host-tab-offline",
+    tabs: [
+      { tab_id: "host-tab-offline", url: formUrl, title: "Offline Form", form_draft: { url: formUrl, fields: draftFields } },
+    ],
+  }));
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    // Restart #1 while server is DOWN: Chrome commits chrome-error://chromewebdata/ with unreachableUrl = formUrl.
+    await host.start();
+    bindFrames();
+    let targetId = host.tabs.get("host-tab-offline").target_id;
+    frames.set(targetId, {
+      connection,
+      sessionId: `session-${targetId}`,
+      frame: { loaderId: "err-doc-1", url: errorUrl, unreachableUrl: formUrl },
+    });
+    host.browser.onDocumentCommitted?.(targetId, "err-doc-1", `session-${targetId}`, errorUrl);
+    host.browser.onDocumentLoaded?.(targetId, "err-doc-1", `session-${targetId}`);
+    for (let s = 0; s < 15; s++) {
+      t.mock.timers.tick(1000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await host.reconcile({ readOnly: true });
+    await host.save();
+    assert.equal(host.tabs.get("host-tab-offline")?.url, formUrl, "error page must not overwrite tab.url with chrome-error://");
+    assert.equal(host.formDrafts.pendingFor("host-tab-offline")?.fields?.[0]?.value, draftText, "error page must keep form draft pending");
+    assert.equal(
+      JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-offline")?.form_draft?.fields?.[0]?.value,
+      draftText,
+      "tabs.json keeps form_draft while tab is on Chrome error page",
+    );
+
+    // Restart #2 while server is STILL DOWN: stop() snapshots against error page, must NOT drop draft.
+    await host.stop();
+    const savedBetween = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+    assert.equal(savedBetween.tabs.find(x => x.tab_id === "host-tab-offline")?.url, formUrl);
+    assert.equal(savedBetween.tabs.find(x => x.tab_id === "host-tab-offline")?.form_draft?.fields?.[0]?.value, draftText, "second restart while server is down preserves draft");
+
+    await host.start();
+    bindFrames();
+    targetId = host.tabs.get("host-tab-offline").target_id;
+    frames.set(targetId, {
+      connection,
+      sessionId: `session-${targetId}`,
+      frame: { loaderId: "err-doc-2", url: errorUrl, unreachableUrl: formUrl },
+    });
+    host.browser.onDocumentCommitted?.(targetId, "err-doc-2", `session-${targetId}`, errorUrl);
+    for (let s = 0; s < 5; s++) {
+      t.mock.timers.tick(1000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    assert.equal(host.formDrafts.pendingFor("host-tab-offline")?.fields?.[0]?.value, draftText, "draft stays pending after second restart on error page");
+
+    // Server comes back UP and person reloads the tab -> draft restores!
+    serverUp = true;
+    frames.set(targetId, {
+      connection,
+      sessionId: `session-${targetId}`,
+      frame: { loaderId: "live-doc-1", url: formUrl },
+    });
+    host.browser.onDocumentCommitted?.(targetId, "live-doc-1", `session-${targetId}`, formUrl);
+    host.browser.onDocumentLoaded?.(targetId, "live-doc-1", `session-${targetId}`);
+    for (let i = 0; i < 10 && (applied.length === 0 || host.formDrafts.pendingFor("host-tab-offline") !== null); i++) {
+      t.mock.timers.tick(100);
+      for (let m = 0; m < 6; m++) await Promise.resolve();
+    }
+    assert.deepEqual(applied, [["offline-box", draftText]], "reloading after server returns restores saved draft");
+    assert.equal(host.formDrafts.pendingFor("host-tab-offline"), null);
+
+    // Navigating away from an error page to a DIFFERENT address drops the draft.
+    serverUp = false;
+    await host.stop();
+    await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+      generation: 4,
+      active_tab_id: "host-tab-offline",
+      tabs: [
+        { tab_id: "host-tab-offline", url: formUrl, title: "Offline Form", form_draft: { url: formUrl, fields: draftFields } },
+      ],
+    }));
+    await host.start();
+    bindFrames();
+    targetId = host.tabs.get("host-tab-offline").target_id;
+    frames.set(targetId, {
+      connection,
+      sessionId: `session-${targetId}`,
+      frame: { loaderId: "err-doc-3", url: errorUrl, unreachableUrl: formUrl },
+    });
+    host.browser.onDocumentCommitted?.(targetId, "err-doc-3", `session-${targetId}`, errorUrl);
+    assert.equal(host.formDrafts.pendingFor("host-tab-offline")?.fields?.[0]?.value, draftText);
+    await host.request({ op: "navigate", tab_id: "host-tab-offline", generation: host.generation, url: otherUrl });
+    await host.save();
+    assert.equal(host.formDrafts.pendingFor("host-tab-offline"), null, "navigating away from error page to another address drops draft");
+    assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs.find(x => x.tab_id === "host-tab-offline")?.form_draft, undefined);
+  } finally {
+    t.mock.timers.reset();
+  }
+}));
+
 test("Row 2372: background <video> pauses and freezes while an in-flight foreground request keeps host.running > 0, and background <audio> keeps playing", () => using(async ({ host, sent, connection }) => {
   const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
   process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
