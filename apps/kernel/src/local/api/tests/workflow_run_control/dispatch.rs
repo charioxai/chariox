@@ -18,6 +18,7 @@ fn local_request_api_routes_and_schedules_downstream_workflow_nodes() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,
@@ -46,6 +47,7 @@ fn local_request_api_routes_and_schedules_downstream_workflow_nodes() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,
@@ -625,6 +627,7 @@ fn workflow_node_dispatch_blocks_and_retries_on_workspace_claim_release() {
     });
     match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: interactive_session.id().to_string(),
             attachment_id: interactive_attachment.id().to_string(),
             target_agent_id: Some(interactive_agent.id().to_string()),
@@ -667,6 +670,7 @@ fn workflow_node_dispatch_blocks_and_retries_on_workspace_claim_release() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

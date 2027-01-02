@@ -171,6 +171,7 @@ fn local_request_api_invokes_lists_gets_and_cancels_workflow_runs_inner(provider
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

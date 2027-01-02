@@ -40,6 +40,8 @@ pub struct SendAgentMessageArgs {
     pub urgent: bool,
     #[serde(default)]
     pub reply_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     #[serde(default)]
     pub attachments: Vec<crate::session::PromptAttachment>,
     #[serde(default)]
@@ -176,6 +178,7 @@ pub fn agent_messaging_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                         }
                     },
                     "urgent": { "type": "boolean", "default": false, "description": "Steer the receiver's running turn, or start one if idle. False queues for the next turn." },
+                    "notify": { "type": "string", "enum": ["results", "every_turn", "inbox_only"], "default": "results", "description": "Results, Every turn or Inbox only for the task you assign. Questions, failures and stalled tasks always wake you." },
                     "reply_requested": { "type": "boolean", "default": false, "description": "Request one correlated reply. Default requires no courtesy response." },
                     "idempotency_key": {
                         "type": "string",
@@ -225,5 +228,21 @@ pub fn canonical_agent_messaging_tool_name(tool_name: &str) -> Option<&'static s
         | "mcp__chariox__promote_agent_message"
         | "mcp__chariox__chariox_promote_agent_message" => Some(PROMOTE_AGENT_MESSAGE_TOOL),
         _ => None,
+    }
+}
+
+#[test]
+fn message_wake_choice_round_trips_and_rejects_unknown_values() {
+    for mode in ["results", "every_turn", "inbox_only", "unknown"] {
+        let wire = serde_json::json!({"origin_prompt_id":"plan","agent":"Tree","message":"Pick fruit","notify":mode});
+        let parsed = serde_json::from_value::<SendAgentMessageArgs>(wire);
+        if mode == "unknown" {
+            assert!(parsed.is_err());
+        } else {
+            assert_eq!(
+                serde_json::to_value(parsed.unwrap()).unwrap()["notify"],
+                mode
+            );
+        }
     }
 }

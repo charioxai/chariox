@@ -262,19 +262,22 @@ impl KernelRuntimeState {
             .any(|event| event.source_id == child.id());
         if !told {
             let unblock = owned.task_unblock(&child, task);
+            let usage_stop = owned.fresh_usage_stop(task).is_some();
             let mut payload = serde_json::json!({
                 "child_agent_id": child.id(),
                 "child_alias": child.alias(),
                 // Not `task_id`: that key names a task of the recipient, and a notice about work
                 // its recipient does not have open expires instead of waking it.
                 "child_task_id": task.task_id,
+                "usage_stop": usage_stop,
+                "work_pending": task.obligations.iter().any(|o| o.status == "open") || task.wait.is_some(),
                 "reason": crate::terminal::public_task_failure_reason(&task.reason),
                 "unblock": unblock.steps,
                 "needs_answer": false,
             });
             // Under Ask me a resume is refused to an agent, and a cancel would take the decision
             // away from the person.
-            if owned.fresh_usage_stop(task).is_none() || !owned.person_decides_usage_stops() {
+            if !usage_stop || !owned.person_decides_usage_stops() {
                 payload["resume_command"] = unblock.resume_command.into();
                 payload["cancel_command"] = unblock.cancel_command.into();
             }

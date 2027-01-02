@@ -62,6 +62,7 @@ async fn daemon_health_projection_reports_session_and_agent_mailboxes_inner() {
         .expect("focus should create a session lane");
 
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),

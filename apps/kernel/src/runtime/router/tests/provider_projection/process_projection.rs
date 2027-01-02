@@ -220,6 +220,7 @@ async fn provider_process_projection_invalidates_when_prompt_state_changes_inner
     );
 
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),

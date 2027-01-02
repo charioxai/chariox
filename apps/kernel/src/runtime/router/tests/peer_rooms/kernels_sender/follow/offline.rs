@@ -824,6 +824,8 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             message: "allow".into(),
             urgent: false,
             reply_requested: true,
+            sender_prompt_id: None,
+            notify: None,
             caller_authority: authority,
         },
         RelayPeerRequest::PeerAgentMessage {
@@ -834,6 +836,8 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             message: "allow".into(),
             urgent: true,
             reply_requested: false,
+            sender_prompt_id: None,
+            notify: None,
             caller_authority: authority,
         },
         RelayPeerRequest::PeerAppMessage {
@@ -873,6 +877,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             effort: None,
             alias: Some("allow".into()),
             prompt: Some("allow".into()),
+            notify: None,
             execution_mode: None,
             permission_level: None,
             caller_authority: authority,
@@ -899,6 +904,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             protocol_version: v,
             delivery_id: "fence-event".into(),
             outcome: PeerAgentOutcome::Event {
+                notice: None,
                 subscription_id: "perm-fence".into(),
                 source: source.clone(),
                 occurrence_id: "perm-fence".into(),

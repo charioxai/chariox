@@ -113,6 +113,9 @@ async fn row777_done_task_publishes_while_an_unrelated_prompt_runs() {
         "a fresh finish gets no late-notice line: {}",
         event.payload
     );
+    assert_eq!(event.payload["child_room_id"], f.room);
+    assert_eq!(event.payload["worked_since"], true);
+    assert_eq!(event.payload["quiet"], true);
     f.runtime.task_work_settled().await;
 }
 
@@ -604,5 +607,58 @@ async fn row777_provider_crashed_turn_publishes_while_other_tasks_are_open_and_d
         "a fresh provider_crashed finish gets no late-age line: {}",
         fresh_event.payload
     );
+    f.runtime.task_work_settled().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_wake_groups_quiet_turns_without_acknowledging_their_answers() {
+    use crate::durable_state::agent_lifecycle::{is_open, occurrence};
+    let f = child_fixture("quiet-turns").await;
+    let parent = f.parent.as_deref().unwrap();
+    let mut turns = Vec::new();
+    for n in 1..=4 {
+        let task = format!("quiet-{n}");
+        let mut payload = serde_json::json!({"success":true,"child_task_id":task,
+            "child_agent_id":f.agent, "child_alias":"Rowan",
+            "public_answer":{"excerpt":format!("Part {n}")}});
+        if n == 4 {
+            payload["success"] = false.into();
+            payload["outcome"] = serde_json::json!({"kind":"model_refused"});
+        }
+        let event = occurrence(&f.room, parent, &f.agent, &task, "child_finished", payload);
+        let Outcome::Event(row) = f.store().agent_lifecycle(Operation::Occur(event)).unwrap()
+        else {
+            panic!("no event")
+        };
+        turns.push(row);
+    }
+    let render = || {
+        f.runtime
+            .inline_wake(&f.room, parent, &turns[3], &[], 0)
+            .unwrap()
+    };
+    let wake = render();
+    assert_eq!(
+        wake.text.matches("Rowan: turn ended").count(),
+        1,
+        "{}",
+        wake.text
+    );
+    assert!(wake.text.contains("3 notices"));
+    assert!(wake.text.contains("Rowan: refused by its provider"));
+    assert_eq!(wake.shown.len(), 4);
+    f.runtime
+        .mark_prompt_events_shown(&f.room, parent, &wake.shown)
+        .unwrap();
+    assert!(!render().text.contains("Rowan: turn ended"));
+    let rows = f.child_finished();
+    assert_eq!(rows.len(), 4);
+    for (n, row) in rows.iter().enumerate() {
+        assert!(is_open(row));
+        assert_eq!(
+            row.payload["public_answer"]["excerpt"],
+            format!("Part {}", n + 1)
+        );
+    }
     f.runtime.task_work_settled().await;
 }

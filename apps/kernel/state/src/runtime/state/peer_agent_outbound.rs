@@ -169,6 +169,8 @@ pub enum PeerAgentCall {
         message: String,
         urgent: bool,
         reply_requested: bool,
+        sender_prompt_id: Option<String>,
+        notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     },
     Cancel,
 }
@@ -182,6 +184,7 @@ pub struct RoomPeerSpawn {
     pub effort: Option<String>,
     pub alias: Option<String>,
     pub prompt: Option<String>,
+    pub notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     pub permission_level: Option<crate::provider::AgentPermissionLevel>,
     /// Names the call across turns, as `agent spawn --command-id` does on this kernel.
     pub command_id: Option<String>,
@@ -363,6 +366,8 @@ impl KernelRuntimeState {
                 message,
                 urgent,
                 reply_requested,
+                sender_prompt_id,
+                notify,
             } => RelayPeerRequest::PeerAgentMessage {
                 protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 request_id,
@@ -371,6 +376,8 @@ impl KernelRuntimeState {
                 message,
                 urgent,
                 reply_requested,
+                sender_prompt_id,
+                notify,
                 caller_authority: caller.authority,
             },
             PeerAgentCall::Cancel => RelayPeerRequest::PeerAgentCancel {
@@ -532,6 +539,7 @@ impl KernelRuntimeState {
             effort: spawn.effort,
             alias: spawn.alias,
             prompt: spawn.prompt,
+            notify: spawn.notify,
             execution_mode: None,
             permission_level: spawn.permission_level,
             caller_authority: caller.authority,

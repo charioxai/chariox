@@ -52,6 +52,7 @@ impl KernelRuntimeState {
         };
         self.submit_sudo_entry(
             SubmitPromptRequest {
+                notify: None,
                 session_id,
                 attachment_id: attachment.id().into(),
                 target_agent_id: Some(request.agent_id.clone()),

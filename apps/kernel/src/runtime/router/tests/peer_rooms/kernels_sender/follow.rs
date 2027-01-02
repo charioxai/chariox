@@ -297,6 +297,10 @@ fn a_peer_created_on_another_kernel_ends_with_its_answer_for_its_creator() {
         let events = a.peer_events_after_delivery(1).await;
         assert_eq!(events.len(), 1, "{events:?}");
         let answer = &events[0].payload["public_answer"];
+        assert_eq!(
+            events[0].payload["quiet"], true,
+            "the creator did not assign this turn"
+        );
         assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
         let store = b.app.lock().await;
         let task = store
@@ -405,6 +409,10 @@ fn a_creator_that_follows_its_peer_again_from_a_later_turn_hears_its_end_once_wi
         end_peer_turn_with_answer(&b, &peer).await;
         let events = a.peer_events_after_delivery(1).await;
         assert_eq!(events.len(), 1, "{events:?}");
+        assert_ne!(
+            events[0].payload["quiet"], true,
+            "the creator also asked to follow this peer"
+        );
         assert!(carries_the_answer(&events[0]), "{:?}", events[0]);
         let tasks = events[0].payload["task_ids"]
             .as_array()
@@ -532,6 +540,7 @@ fn the_same_peer_outcome_delivered_twice_is_one_inbox_row() {
             protocol_version: PEER_AGENT_PROTOCOL_VERSION,
             delivery_id: owed[0].delivery_id.clone(),
             outcome: PeerAgentOutcome::Event {
+                notice: None,
                 subscription_id: follow["registration_id"].as_str().unwrap().into(),
                 source: PeerAgentStamp {
                     kernel_id: b.id.clone(),

@@ -184,6 +184,7 @@ impl KernelRuntimeState {
             "child_finished",
             serde_json::json!({
                 "child_agent_id": child.id(),
+                "child_room_id": task.room_id,
                 "child_alias": child.alias(),
                 "child_task_id": task.task_id,
                 "success": matches!(
@@ -203,6 +204,9 @@ impl KernelRuntimeState {
                 "public_answer": event_answer,
             }),
         );
+        if let Some(notify) = task.notify {
+            event.payload["notify"] = serde_json::json!(notify);
+        }
         self.owned.tell_work_going_on(task, &mut event.payload)?;
         self.attach_late_finish_note(
             task,
@@ -278,6 +282,20 @@ impl KernelRuntimeState {
                         .as_str()
                         .is_some_and(|s| !s.trim().is_empty())
             });
+        let active_other_prompt = self
+            .owned
+            .session_store
+            .get_session(&task.room_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &task.agent_id)
+            })
+            .is_some_and(|prompt| prompt.id() != answer_prompt_id);
+        if active_other_prompt {
+            payload["worked_since"] = true.into();
+        }
         let Some(ended_at_ms) = ended_at_ms else {
             if earlier_answer {
                 payload["note"] =
@@ -287,10 +305,6 @@ impl KernelRuntimeState {
             return;
         };
         let lag_ms = delivered_at_ms.saturating_sub(ended_at_ms);
-        if lag_ms < LATE_CHILD_FINISH_MS && !earlier_answer {
-            return;
-        }
-        let when = format_utc_timestamp(ended_at_ms);
         // A later turn is a reading reference only. Failure to look it up must not block delivery.
         let later_turn_id = self
             .owned
@@ -307,6 +321,20 @@ impl KernelRuntimeState {
             })
             .and_then(|event| event.prompt_id)
             .filter(|id| id != answer_prompt_id);
+        // Do not use `other_tasks_unfinished` here: an older parked wait is not work after this turn.
+        let taken_over = payload
+            .get("continues_in_task")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        let worked_since = later_turn_id.is_some() || active_other_prompt || taken_over;
+
+        if worked_since {
+            payload["worked_since"] = true.into();
+        }
+        if lag_ms < LATE_CHILD_FINISH_MS && !earlier_answer {
+            return;
+        }
+        let when = format_utc_timestamp(ended_at_ms);
         if lag_ms < LATE_CHILD_FINISH_MS {
             let mut note = format!("This answer was written at {when}. The task then waited. The same agent may have a newer answer.");
             if let Some(id) = later_turn_id {
@@ -319,24 +347,6 @@ impl KernelRuntimeState {
             return;
         }
         let ago = format_elapsed_ago(lag_ms);
-        let active_other_prompt = self
-            .owned
-            .session_store
-            .get_session(&task.room_id)
-            .ok()
-            .and_then(|session| {
-                self.owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(&session, &task.agent_id)
-            })
-            .is_some_and(|prompt| prompt.id() != answer_prompt_id);
-        // Do not use `other_tasks_unfinished` here: an older parked wait is not work after this turn.
-        let taken_over = payload
-            .get("continues_in_task")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|id| !id.is_empty());
-        let worked_since = later_turn_id.is_some() || active_other_prompt || taken_over;
-
         if let Some(existing) = payload
             .get("note")
             .and_then(serde_json::Value::as_str)

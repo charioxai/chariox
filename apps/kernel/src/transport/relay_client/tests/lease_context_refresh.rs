@@ -137,6 +137,7 @@ async fn sync_refresh_async() {
         crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
     );
     let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session.id().into(),
         attachment_id: attachment.id().into(),
         prompt: "continue audit".into(),

@@ -1134,6 +1134,7 @@ impl CommandRouter {
         let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: spawn.instructions,
             initial_task: spawn.initial_task,
+            notify: spawn.notify,
             peer_spawn: None,
             max_context_tokens: spawn.max_context_tokens,
             no_subscribe: false,
@@ -1255,6 +1256,7 @@ impl CommandRouter {
             effort: spawn.effort.or_else(|| inherited(metaagent.effort())),
             alias: spawn.alias,
             prompt: spawn.initial_task,
+            notify: spawn.notify,
             permission_level: spawn
                 .permission_level
                 .or(metaagent.permission_level_override()),

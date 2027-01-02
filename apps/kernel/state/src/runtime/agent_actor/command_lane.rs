@@ -359,6 +359,7 @@ impl AgentCommand {
                 ..
             } if !skill_selections.is_empty() => {
                 LocalDaemonRequest::SkillsV2(crate::skill::v2::SkillsV2Request::Submit {
+                    notify: request.notify,
                     session_id: request.session_id.clone(),
                     attachment_id: request.attachment_id.clone(),
                     target_agent_id: request.target_agent_id.clone().unwrap_or_default(),

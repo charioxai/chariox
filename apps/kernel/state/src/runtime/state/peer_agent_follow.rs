@@ -169,6 +169,7 @@ impl KernelRuntimeState {
             delivery_id: _,
             outcome:
                 PeerAgentOutcome::Event {
+                    notice,
                     subscription_id,
                     source,
                     occurrence_id,
@@ -213,7 +214,8 @@ impl KernelRuntimeState {
         if lost != occurrence_id.starts_with(ledger::peer_follows::SOURCE_LOST_OCCURRENCE) {
             return Err(ledger::error("peer outcome names another occurrence kind"));
         }
-        store.agent_lifecycle(Operation::SourceOutcome {
+        store.agent_lifecycle(Operation::PeerReported {
+            notice,
             public_answer,
             room: task.room_id.clone(),
             source: source_id,
@@ -794,6 +796,7 @@ fn outcome_request(kernel_id: &str, row: PeerOutboxRow) -> RelayPeerRequest {
         protocol_version: VERSION,
         delivery_id: row.delivery_id,
         outcome: PeerAgentOutcome::Event {
+            notice: row.notice,
             subscription_id: row.subscription_id,
             source: PeerAgentStamp {
                 kernel_id: kernel_id.into(),

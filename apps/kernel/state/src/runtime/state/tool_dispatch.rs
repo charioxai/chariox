@@ -580,10 +580,18 @@ impl KernelRuntimeState {
                         | "restart"
                 )
             );
-        let rooms = self
+        let runs = self
             .owned
             .provider_store
-            .get_runs_by_runtime_mcp_auth_token(auth_token)
+            .get_runs_by_runtime_mcp_auth_token(auth_token);
+        // Do this before dispatch, including tools with an early return.
+        // A message sent by this call can still be the last action.
+        for run in &runs {
+            self.owned
+                .durable_state_store
+                .continued_after_message(run.id(), |_| Ok(true))?;
+        }
+        let rooms = runs
             .into_iter()
             .map(|run| run.session_id().to_string())
             .collect::<std::collections::BTreeSet<_>>();

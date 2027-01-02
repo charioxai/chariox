@@ -803,6 +803,7 @@ impl StopWorld {
         let response = self
             .dispatch(LocalDaemonRequest::SubmitPrompt(
                 crate::local::SubmitPromptRequest {
+                    notify: None,
                     session_id: self.session_id.clone(),
                     attachment_id: self.attachment_id.clone(),
                     target_agent_id: Some(self.agent_id.clone()),

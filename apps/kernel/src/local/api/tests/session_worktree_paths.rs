@@ -107,6 +107,7 @@ fn spawn_request(session_id: &str, worktree_id: Option<String>) -> SpawnAgentReq
     SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,

@@ -1,6 +1,6 @@
 {
-  "local": 1144,
-  "peer": 494,
+  "local": 1167,
+  "peer": 505,
   "liveness": {
     "waiting_on": {
       "kind": "declared",

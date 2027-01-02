@@ -93,6 +93,7 @@ async fn kernel_access_revocation_during_meta_credential_wait_keeps_run_and_task
     );
     let grant = state.insert_access_grant_for_test(session.id());
     let request = crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session.id().into(),
         attachment_id: attachment.id().into(),
         target_agent_id: Some(agent.id().into()),
@@ -275,6 +276,7 @@ async fn kernel_access_revocation_retains_accepted_deferred_prompt_policy_reload
         .unwrap();
     let grant = state.insert_access_grant_for_test(session.id());
     let local = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session.id().into(),
         attachment_id: attachment.id().into(),
         target_agent_id: Some(agent.id().into()),
@@ -328,6 +330,7 @@ async fn kernel_access_revocation_blocks_prompt_policy_relaunch_at_app_wait() {
         policy_fixture("access-meta-relaunch");
     let grant = state.insert_access_grant_for_test(session.id());
     let local = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session.id().into(),
         attachment_id: attachment.id().into(),
         target_agent_id: Some(agent.id().into()),

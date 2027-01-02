@@ -52,6 +52,7 @@ pub(super) fn meta_agent_request(
             Ok(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
                 instructions: spawn.instructions,
                 initial_task: spawn.initial_task,
+                notify: spawn.notify,
                 peer_spawn: None,
                 max_context_tokens: spawn.max_context_tokens,
                 no_subscribe: false,

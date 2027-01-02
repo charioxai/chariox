@@ -417,6 +417,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             let admitted = event(tx, e)?;
             tx.execute("INSERT INTO agent_delegation_messages VALUES(?1,?2,?3) ON CONFLICT(sequence) DO NOTHING",params![sql_integer(admitted.sequence)?,t.task_id,t.prompt_id]).map_err(sql)?;
+            if admitted.urgent {
+                tx.execute(
+                    "UPDATE agent_result_messages SET run_id=?1 WHERE sequence=?2 AND run_id IS NULL",
+                    params![t.provider_run_id, sql_integer(admitted.sequence)?],
+                )
+                .map_err(sql)?;
+            }
             if admitted.reply_requested {
                 let id = format!("reply-{}", admitted.sequence);
                 if !t.obligations.iter().any(|o| o.id == id) {
@@ -551,8 +558,16 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         } => {
             for sequence in sequences {
                 tx.execute(
-                    "INSERT OR IGNORE INTO agent_inbox_shown(sequence) SELECT sequence FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3",
-                    params![room, agent, sql_integer(sequence)?],
+                    "INSERT OR IGNORE INTO agent_inbox_shown(sequence,read_task)
+                     SELECT sequence, CASE WHEN json_extract(payload,'$.kind')='message'
+                       AND json_extract(payload,'$.state')='pending' THEN ?4 END
+                     FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND sequence=?3",
+                    params![
+                        room,
+                        agent,
+                        sql_integer(sequence)?,
+                        reader.as_ref().map(|r| &r.task)
+                    ],
                 )
                 .map_err(sql)?;
                 super::replies::read_in_turn(tx, &room, &agent, sequence, reader.as_ref())?;
@@ -1218,6 +1233,7 @@ fn prompt_events(
 pub fn batch_member(event: &InboxEvent, steer: bool, work: Option<&str>) -> bool {
     event.state == "pending"
         && !matches!(event.kind.as_str(), "work_cancelled" | "access_ended")
+        && !event.quiet_notice()
         && !(steer && (!event.urgent || event.attempted_at_ms.is_some()))
         && work.is_none_or(|work| super::work_correlated(event, work))
 }
@@ -1501,8 +1517,24 @@ fn admit(
     e.attempted_at_ms = Some(now);
     save_event(tx, e)?;
     super::wakes::record_delivery(tx, e)?;
-    // A wake retains the original task and its progress clock.
     let tasks = live_tasks(tx, &room, &agent)?;
+    // A later wake replaces prompt_id. Remember the receiver while this
+    // turn is still current, without marking an unread steer as shown.
+    if e.kind == "message" {
+        if let Some(target) = target {
+            let task = tasks.iter().find(|t| t.prompt_id == target).or_else(|| {
+                tasks
+                    .iter()
+                    .find(|t| t.pending_prompt_id.as_deref() == Some(target))
+            });
+            tx.execute(
+                "UPDATE agent_inbox SET steered_task=?1 WHERE sequence=?2",
+                params![task.map(|t| &t.task_id), sql_integer(e.sequence)?],
+            )
+            .map_err(sql)?;
+        }
+    }
+    // A wake retains the original task and its progress clock.
     let Some(mut t) = woken_task(&tasks, e).cloned() else {
         return Ok(());
     };

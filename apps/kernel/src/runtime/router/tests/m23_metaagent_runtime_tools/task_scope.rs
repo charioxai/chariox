@@ -464,6 +464,7 @@ async fn prompt_to_metaagent_creates_task_without_overwriting_active_task() {
 
     let first_prompt = "figure out the repo and organize the work";
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(metaagent.id().to_string()),
@@ -493,6 +494,7 @@ async fn prompt_to_metaagent_creates_task_without_overwriting_active_task() {
     );
 
     let followup = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(metaagent.id().to_string()),
@@ -1119,6 +1121,7 @@ async fn resumed_metaagent_task_defers_private_continuation_behind_active_user_p
 
     let user_text = "user priority prompt is already running";
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(metaagent.id().to_string()),

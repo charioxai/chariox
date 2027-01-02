@@ -831,6 +831,7 @@ async fn a12_owner_paused_goal_withdraws_decision_without_reopening_on_interval(
         .state
         .control_goal_prompt(
             &crate::local::SubmitPromptRequest {
+                notify: None,
                 session_id: f.session.clone(),
                 attachment_id: attachment.id().into(),
                 target_agent_id: Some("root".into()),

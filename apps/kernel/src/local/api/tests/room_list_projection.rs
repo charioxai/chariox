@@ -373,6 +373,7 @@ fn room_list_snapshot_includes_public_workflow_summaries() {
             .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
                 instructions: None,
                 initial_task: None,
+                notify: None,
                 peer_spawn: None,
                 max_context_tokens: None,
                 no_subscribe: false,
@@ -535,6 +536,7 @@ fn room_list_snapshot_includes_public_session_activity_counts() {
             .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
                 instructions: None,
                 initial_task: None,
+                notify: None,
                 peer_spawn: None,
                 max_context_tokens: None,
                 no_subscribe: false,
@@ -580,6 +582,7 @@ fn room_list_snapshot_includes_public_session_activity_counts() {
         });
         let submitted = harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: session.id().to_string(),
                 attachment_id: attachment.id().to_string(),
                 target_agent_id: Some(agent.id().to_string()),

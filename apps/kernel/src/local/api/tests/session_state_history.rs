@@ -59,6 +59,7 @@ fn turn(harness: &LocalRouterTestHarness, room: &Room) -> (WorkSample, AgentTask
     let _ = DurableKernelStateStore::take_agent_task_work_for_test();
     let prompt = match harness
         .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: room.session.clone(),
             attachment_id: room.attachment.clone(),
             target_agent_id: Some(room.agent.clone()),

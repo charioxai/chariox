@@ -477,6 +477,7 @@ async fn mp11_vault_wait_revocation(credential: bool) {
     let grant = runtime.insert_access_grant_for_test(&session);
     let request =
         crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: session.clone(),
             attachment_id: attachment,
             target_agent_id: Some(agent.clone()),
@@ -2083,6 +2084,7 @@ async fn mp11_project_environment_reauthorizes_after_app_mutex_wait() {
     let grant = runtime.insert_access_grant_for_test(&session);
     let request =
         crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: session.clone(),
             attachment_id: attachment,
             target_agent_id: Some(agent.clone()),

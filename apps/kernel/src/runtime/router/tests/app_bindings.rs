@@ -611,6 +611,7 @@ async fn a_persons_spawn_gets_the_foreground_app_and_a_meta_agents_spawn_does_no
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,

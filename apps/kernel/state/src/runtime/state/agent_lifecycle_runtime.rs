@@ -81,6 +81,20 @@ impl KernelRuntimeOwnedState {
                 run: None,
                 now: crate::session::unix_epoch_ms(),
             }
+        } else if let Some(notify) = prepared.prompt.task_notify() {
+            Operation::BeginAssigned {
+                owner: self
+                    .session_store
+                    .get_session(&prepared.session_id)?
+                    .owner_user_id()
+                    .into(),
+                room: prepared.session_id.clone(),
+                agent: prepared.prompt.target_agent_id().into(),
+                prompt: prompt.into(),
+                run: None,
+                now: crate::session::unix_epoch_ms(),
+                notify,
+            }
         } else {
             Operation::Begin {
                 owner: self
@@ -932,6 +946,7 @@ impl KernelRuntimeState {
                     let payload = self
                         .send_agent_message_to_kernel(
                             sender,
+                            &args.origin_prompt_id,
                             kernel,
                             args.room.as_deref(),
                             &agent_ref,
@@ -939,6 +954,7 @@ impl KernelRuntimeState {
                             &args.attachments,
                             args.urgent,
                             args.reply_requested,
+                            args.notify,
                             args.idempotency_key.clone(),
                         )
                         .await?;
@@ -959,6 +975,7 @@ impl KernelRuntimeState {
                         &args.attachments,
                         args.urgent,
                         args.reply_requested,
+                        args.notify,
                         args.idempotency_key.clone(),
                     )
                     .await?;
@@ -1032,6 +1049,7 @@ impl KernelRuntimeState {
             match self
                 .send_agent_message_to_kernel(
                     sender,
+                    &args.origin_prompt_id,
                     kernel,
                     args.room.as_deref(),
                     trimmed,
@@ -1039,6 +1057,7 @@ impl KernelRuntimeState {
                     &args.attachments,
                     args.urgent,
                     args.reply_requested,
+                    args.notify,
                     Some(batch_request_id.clone()),
                 )
                 .await
@@ -1130,6 +1149,7 @@ impl KernelRuntimeState {
                     &args.attachments,
                     args.urgent,
                     args.reply_requested,
+                    args.notify,
                     per_target_key,
                 )
                 .await
@@ -1184,6 +1204,7 @@ impl KernelRuntimeState {
                     &args.attachments,
                     args.urgent,
                     args.reply_requested,
+                    args.notify,
                     per_target_key,
                 )
                 .await
@@ -1273,6 +1294,7 @@ impl KernelRuntimeState {
         attachments: &[crate::session::PromptAttachment],
         urgent: bool,
         reply_requested: bool,
+        notify: Option<ledger::finish_notice::Notify>,
         idempotency_key: Option<String>,
     ) -> Result<serde_json::Value, DaemonError> {
         let target_room = target.session_id();
@@ -1366,6 +1388,9 @@ impl KernelRuntimeState {
                 "cross_room_child": session.id() != target_room && target.parent_agent_id() == Some(sender.id()),
                 "no_reply":!reply_requested,"attachments":attachments}),
         );
+        if let Some(notify) = notify {
+            event.payload["notify"] = serde_json::json!(notify);
+        }
         if self.sends_for_a_guest(session, sender) {
             event.payload["for_a_guest"] = true.into();
         }
@@ -1570,6 +1595,7 @@ impl KernelRuntimeState {
     async fn send_agent_message_to_kernel(
         &self,
         sender: &crate::agent::AgentInstance,
+        sender_prompt: &str,
         kernel: &str,
         room: Option<&str>,
         target_agent: &str,
@@ -1577,6 +1603,7 @@ impl KernelRuntimeState {
         attachments: &[crate::session::PromptAttachment],
         urgent: bool,
         reply_requested: bool,
+        notify: Option<ledger::finish_notice::Notify>,
         idempotency_key: Option<String>,
     ) -> Result<serde_json::Value, DaemonError> {
         let Some(room) = room else {
@@ -1597,9 +1624,11 @@ impl KernelRuntimeState {
                 room,
                 target_agent,
                 super::peer_agent_outbound::PeerAgentCall::Message {
+                    sender_prompt_id: Some(sender_prompt.into()),
                     message: message.to_owned(),
                     urgent,
                     reply_requested,
+                    notify,
                 },
                 request_id.clone(),
             )

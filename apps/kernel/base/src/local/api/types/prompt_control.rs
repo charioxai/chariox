@@ -70,6 +70,9 @@ impl From<PromptCancellation> for PromptCancellation<PromptReceipt> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitPromptRequest {
+    /// An explicit request to tell the recipient's leader about this prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     pub session_id: String,
     pub attachment_id: String,
     pub target_agent_id: Option<String>,
@@ -113,6 +116,7 @@ impl SubmitPromptsRequestItem {
         attachment_id: String,
     ) -> SubmitPromptRequest {
         SubmitPromptRequest {
+            notify: None,
             session_id: self.session_id.unwrap_or(session_id),
             attachment_id: self.attachment_id.unwrap_or(attachment_id),
             target_agent_id: Some(self.target_agent_id),

@@ -732,3 +732,85 @@ async fn row1892_a_sweep_during_the_newer_turn_does_not_swallow_the_first_notice
     assert_eq!(delegation(), "satisfied");
     publisher.abort();
 }
+
+/// A spawned task can finish its turn while a watched process is still running.
+/// The turn is visible, but only the final result should start the leader.
+#[tokio::test]
+async fn spawned_background_work_wakes_the_leader_once_at_settlement() {
+    let f = child_fixture("spawned-background-result").await;
+    let parent = f.parent.as_deref().unwrap();
+    let task = f.begin(&format!("spawn-prompt-{}", f.agent));
+    start_command(&f, &task, "build", "check the boxes");
+    let ended = f.end_turn(&task.prompt_id).await;
+    assert_eq!(ended.state, ExecutionState::Done);
+    let inbox = || f.store().agent_inbox(&f.room, parent, 0).unwrap();
+    let early = inbox();
+    assert_eq!(early.len(), 1);
+    assert!(early[0].quiet_notice());
+    assert!(f
+        .store()
+        .agent_delivery_front(&f.room, parent)
+        .unwrap()
+        .is_none());
+
+    exit_undelivered(&f, "build", Some(0));
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    for _ in 0..2 {
+        let task = f.task(&ended.task_id);
+        f.runtime
+            .publish_finished_task(&task, &session)
+            .await
+            .unwrap();
+    }
+    assert!(f.store().agent_task_terminal_recorded(&ended).unwrap());
+    // Delivery can finish while the second publication checks for a duplicate.
+    // Read the front first so a racing dispatch is visible in the inbox below.
+    let front = f.store().agent_delivery_front(&f.room, parent).unwrap();
+    let notices = inbox();
+    let wakes: Vec<_> = notices.iter().filter(|e| !e.quiet_notice()).collect();
+    assert_eq!(
+        wakes.len(),
+        1,
+        "the assigned result was lost or repeated: {notices:?}"
+    );
+    let result = wakes[0];
+    assert_eq!(result.payload["child_task_id"], task.task_id);
+    assert!(result
+        .payload
+        .get("background_work_still_running")
+        .is_none());
+    if let Some(event) = front {
+        assert_eq!(event.sequence, result.sequence);
+    } else {
+        assert_eq!(result.prompt_id, Some(result.transport_prompt_id(false)));
+    }
+    assert_eq!(notices.iter().filter(|e| e.quiet_notice()).count(), 1);
+}
+
+#[tokio::test]
+async fn followed_background_work_wakes_once_at_settlement_across_rooms() {
+    let f = child_fixture("followed-background-result").await;
+    super::peer_task_follow::follow(&f);
+    let task = f.begin(&f.prompt_id);
+    start_command(&f, &task, "build", "check the boxes");
+    let ended = f.end_turn(&task.prompt_id).await;
+    let inbox = || f.store().agent_inbox("coordinator", "watcher", 0).unwrap();
+    assert_eq!(inbox().len(), 1);
+    assert!(inbox()[0].quiet_notice());
+
+    exit_undelivered(&f, "build", Some(0));
+    let session = f.runtime.owned.session_store.get_session(&f.room).unwrap();
+    for _ in 0..2 {
+        let task = f.task(&ended.task_id);
+        f.runtime
+            .publish_finished_task(&task, &session)
+            .await
+            .unwrap();
+    }
+    let events = inbox();
+    assert_eq!(
+        events.iter().filter(|e| !e.quiet_notice()).count(),
+        1,
+        "{events:?}"
+    );
+}

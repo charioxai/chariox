@@ -159,6 +159,7 @@ fn local_request_api_rejects_workflow_run_when_agent_lacks_required_control_capa
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

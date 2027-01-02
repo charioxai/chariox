@@ -261,6 +261,7 @@ impl CommandRouter {
             // this brief starts it.
             urgent: true,
             reply_requested: false,
+            notify: None,
             attachments: Vec::new(),
             idempotency_key: None,
         };

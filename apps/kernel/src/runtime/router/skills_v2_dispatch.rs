@@ -14,6 +14,7 @@ impl CommandRouter {
         caller_user_id: &str,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         if let SkillsV2Request::Submit {
+            notify,
             session_id,
             attachment_id,
             target_agent_id,
@@ -30,6 +31,7 @@ impl CommandRouter {
                 .dispatch_prompt_submit_with_skills(
                     command,
                     SubmitPromptRequest {
+                        notify,
                         session_id,
                         attachment_id,
                         target_agent_id: Some(target_agent_id),

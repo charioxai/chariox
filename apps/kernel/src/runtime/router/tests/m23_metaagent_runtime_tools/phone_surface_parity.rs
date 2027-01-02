@@ -764,6 +764,7 @@ async fn submits(
         room,
         agent,
         LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: room.session_id.clone(),
             attachment_id: client,
             target_agent_id: Some(room.agent_id.clone()),
@@ -895,6 +896,7 @@ async fn row_1936_a_kernel_request_of_an_agent_from_a_guests_turn_counts_as_the_
         }
 
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: room.session_id.clone(),
             attachment_id: attach(&room, None).await,
             target_agent_id: Some(other.id().into()),
@@ -989,6 +991,7 @@ async fn row_1936_an_elevated_request_from_a_guests_turn_counts_as_the_guests() 
         }
 
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: room.session_id.clone(),
             attachment_id: attach(&room, None).await,
             target_agent_id: None,
@@ -1083,6 +1086,7 @@ async fn row_1936_a_guest_of_the_room_is_not_the_person_asking() {
         starts_a_turn(&room, None, "Good morning.").await;
         let owners_client = attach(&room, None).await;
         let submit = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: room.session_id.clone(),
             attachment_id: owners_client.clone(),
             target_agent_id: Some(room.agent_id.clone()),
@@ -1128,6 +1132,7 @@ async fn row_1936_a_waiting_meta_task_of_a_guest_starts_as_the_guests_turn() {
         // The login decides, also when the request names a client of the owner.
         let owners_client = attach(&room, None).await;
         let waits = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: room.session_id.clone(),
             attachment_id: owners_client.clone(),
             target_agent_id: Some(room.agent_id.clone()),
@@ -1425,6 +1430,7 @@ async fn an_agent_of_another_machine_needs_its_kernels_word() {
 
     // A prompt that the agent there sends to the agent here is not the person's question.
     let prompt = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: room.session_id.clone(),
         attachment_id: attach(&room, None).await,
         target_agent_id: Some(room.agent_id.clone()),

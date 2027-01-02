@@ -41,6 +41,7 @@ impl CommandRouter {
             effort,
             alias,
             prompt,
+            notify,
             execution_mode,
             permission_level,
             caller_authority,
@@ -121,6 +122,7 @@ impl CommandRouter {
         let spawn = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: prompt,
+            notify,
             peer_spawn: Some(crate::local::PeerSpawnOrigin {
                 kernel_id: kernel.to_string(),
                 owner_id: owner.to_string(),

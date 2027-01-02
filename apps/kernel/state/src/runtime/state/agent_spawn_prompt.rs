@@ -8,6 +8,7 @@ impl KernelRuntimeState {
         agent: &AgentInstance,
         author_name: &str,
         task: String,
+        notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     ) -> Result<(), DaemonError> {
         let room = agent.session_id();
         // One agent can have only one first prompt, even when its spawn is retried.
@@ -56,7 +57,8 @@ impl KernelRuntimeState {
             task,
             PromptStatus::Queued,
         )
-        .with_prompt_author(author_name);
+        .with_prompt_author(author_name)
+        .with_task_notify(notify);
         // Without a parent an agent on another machine started it, and who asked that one is not known.
         if agent.parent_agent_id().is_none() {
             let guest = crate::session::PromptWriter::Guest;

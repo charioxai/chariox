@@ -830,6 +830,7 @@ fn only_a_persons_connection_gives_a_prompt_an_origin() {
     };
     let submit = |attachment: &str| {
         LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: "room".into(),
             attachment_id: attachment.into(),
             target_agent_id: None,

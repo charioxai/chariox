@@ -23,6 +23,7 @@ async fn prompt_submit_rejects_cross_session_agent_before_admission() {
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
 
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: second_session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(first_agent_id.clone()),
@@ -86,6 +87,7 @@ async fn agent_and_workflow_lanes_are_removed_when_session_ends() {
 
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -166,6 +168,7 @@ async fn agent_lane_is_removed_when_agent_is_destroyed() {
 
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -249,6 +252,7 @@ async fn prompt_submit_uses_agent_lane_without_generic_interactive_lane() {
         tokio::spawn(async move { first_router.dispatch(first_command, first_request).await });
 
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -316,6 +320,7 @@ async fn prompt_submit_uses_session_focus_projection_without_app_lock_for_routin
 
     let app_guard = app.lock().await;
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: None,
@@ -384,6 +389,7 @@ async fn prompt_submit_uses_warmed_session_projection_without_app_lock_for_focus
 
     let app_guard = app.lock().await;
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: None,
@@ -438,6 +444,7 @@ async fn agent_spawn_refreshes_focus_projection_for_followup_prompt_routing() {
     let spawn_request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -481,6 +488,7 @@ async fn agent_spawn_refreshes_focus_projection_for_followup_prompt_routing() {
 
     let app_guard = app.lock().await;
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: None,
@@ -554,6 +562,7 @@ async fn get_session_state_uses_projection_after_prompt_submit_without_app_lock(
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),

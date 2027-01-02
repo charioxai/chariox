@@ -1507,6 +1507,7 @@ async fn open_leased_sudo(
         .to_string();
     let state = fixture.home.runtime_state.clone();
     let request = crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: room.clone(),
         attachment_id: attachment.clone(),
         target_agent_id: Some(agent.clone()),
@@ -1626,6 +1627,7 @@ async fn leased_sudo_window_is_enforced_on_home_and_worker() {
         Duration::from_secs(2),
         worker.router.runtime_state.submit_sudo_prompt(
             crate::local::SubmitPromptRequest {
+                notify: None,
                 session_id: worker_session,
                 attachment_id,
                 target_agent_id: run.agent_instance_id().map(str::to_owned),

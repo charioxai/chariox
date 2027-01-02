@@ -356,9 +356,11 @@ impl SessionRuntimeStore {
         };
         let spawned_by = settings_context(caller_metaagent_id.as_deref(), connection_class, None);
         let peer_spawn = request.peer_spawn;
-        if request.initial_task.as_deref().is_some_and(|task| {
-            task.trim().is_empty() || (caller_metaagent_id.is_none() && peer_spawn.is_none())
-        }) {
+        if (request.notify.is_some() && request.initial_task.is_none())
+            || request.initial_task.as_deref().is_some_and(|task| {
+                task.trim().is_empty() || (caller_metaagent_id.is_none() && peer_spawn.is_none())
+            })
+        {
             return self
                 .with_session_projection_action_result(Err(DaemonError::LocalTransport {
                     operation: "agent.spawn",
@@ -427,7 +429,9 @@ impl SessionRuntimeStore {
                     .as_ref()
                     .map(|agent| agent.alias().unwrap_or_else(|| agent.agent_ref()))
             });
-        let initial_prompt = author.zip(request.initial_task);
+        let initial_prompt = author
+            .zip(request.initial_task)
+            .map(|(author, task)| (author, task, request.notify));
         // A parent's command id, or a peer spawn's request from another kernel, names one agent.
         if let Some(key) = idempotency_key.as_deref() {
             let parent_id = parent.as_ref().map(|parent| parent.id());
@@ -712,7 +716,11 @@ impl SessionRuntimeStore {
         &self,
         agent: &crate::agent::AgentInstance,
         peer_spawn: Option<&crate::local::PeerSpawnOrigin>,
-        initial_prompt: Option<(&str, String)>,
+        initial_prompt: Option<(
+            &str,
+            String,
+            Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
+        )>,
     ) -> Result<(), DaemonError> {
         // Register the follower before dispatch so a fast first turn still reports its result.
         if let Some(peer) = peer_spawn {
@@ -726,8 +734,10 @@ impl SessionRuntimeStore {
                 )?;
             }
         }
-        if let Some((author, task)) = initial_prompt {
-            self.state.start_spawn_prompt(agent, author, task).await?;
+        if let Some((author, task, notify)) = initial_prompt {
+            self.state
+                .start_spawn_prompt(agent, author, task, notify)
+                .await?;
         }
         Ok(())
     }

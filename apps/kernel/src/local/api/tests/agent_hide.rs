@@ -55,6 +55,7 @@ fn hide_agent_never_stops_its_run_or_queue_and_comes_back_when_the_work_is_done(
     };
     for text in ["first hidden work", "queued hidden work"] {
         h.dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session.id().into(),
             attachment_id: attachment.id().into(),
             target_agent_id: Some(agent.id().into()),

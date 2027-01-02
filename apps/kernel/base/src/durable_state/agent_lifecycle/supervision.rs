@@ -51,6 +51,7 @@ fn close_outlived(
             success,
             public_answer,
             super::transitions::EndHeardBy::Waiter,
+            None,
         );
         told.payload["after_turn"] = true.into();
         event(tx, told)?;
@@ -183,6 +184,14 @@ fn release_delegates(
 
 pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
     let peer_only = matches!(&op, Operation::PeerTurnEnded { .. });
+    let parent = match &op {
+        Operation::PeerTurnEnded { parent, .. } => parent.clone(),
+        _ => None,
+    };
+    let incoming = match &op {
+        Operation::PeerReported { notice, .. } => notice.clone(),
+        _ => None,
+    };
     match op {
         Operation::Progress {
             task,
@@ -329,6 +338,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if !task_exists {
                 return Ok(Outcome::Saved);
             }
+            let settling = terminal.is_some();
             if let Some(terminal) = terminal {
                 apply(tx, *terminal)?;
             }
@@ -336,41 +346,76 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             crate::secret_redaction::redact_json_secrets(&mut delivery);
             tx.execute(
                 "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer)
-                 VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                params![room, publication_source(&task), encode(&delivery)?],
+                 VALUES(?1,?2,'published',0,?3) ON CONFLICT(room_id,source_id,occurrence_id)
+                 DO UPDATE SET success=0,public_answer=excluded.public_answer
+                 WHERE ?4 AND success=1 AND public_answer='{\"progress\":true}'",
+                params![room, publication_source(&task), encode(&delivery)?, settling],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)
         }
         Operation::TaskPublished { room, task, event } => {
-            let task_exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE task_id = ?1 AND room_id = ?2 LIMIT 1)",
-                    params![task, room],
-                    |row| row.get(0),
-                )
-                .map_err(sql)?;
-            if !task_exists {
+            let settled: Option<bool> = tx.query_row(
+                "SELECT terminal_outcome_recorded FROM agent_tasks WHERE task_id=?1 AND room_id=?2",
+                params![task,room], |row| row.get(0)
+            ).optional().map_err(sql)?;
+            let Some(settled) = settled else {
                 return Ok(Outcome::Saved);
-            }
-            if let Some(e) = event {
+            };
+            // Only a quiet progress report for an assigned result leaves a
+            // second telling due. Record that fact atomically with the event.
+            let mut progress = false;
+            if let Some(mut e) = event {
+                if e.payload["success"] == true
+                    && e.payload["deadline_reached"] != true
+                    && e.payload["continues_in_task"].is_null()
+                    && e.payload["background_work_still_running"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty())
+                    && finish_notice::assignment(tx, &e)? == Some(finish_notice::Notify::Results)
+                {
+                    if settled {
+                        // The terminal claim won the race with this delivery.
+                        e.payload
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("background_work_still_running");
+                    } else {
+                        progress = true;
+                        e.occurrence_id = format!("child-progress-{task}");
+                    }
+                }
                 super::event(tx, e)?;
             }
             tx.execute(
-                "UPDATE agent_source_occurrences SET success=1,public_answer=NULL
+                "UPDATE agent_source_occurrences SET success=1,public_answer=?3
                  WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published'",
-                params![room, publication_source(&task)],
+                params![
+                    room,
+                    publication_source(&task),
+                    progress.then_some(r#"{"progress":true}"#)
+                ],
             )
             .map_err(sql)?;
             Ok(Outcome::Saved)
         }
         Operation::PeerTurnEnded {
+            parent: _,
             mut public_answer,
             room,
             agent: source,
             occurrence: id,
             success,
             now,
+        }
+        | Operation::PeerReported {
+            mut public_answer,
+            room,
+            source,
+            occurrence: id,
+            success,
+            now,
+            ..
         }
         | Operation::SourceOutcome {
             mut public_answer,
@@ -399,20 +444,26 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             // The turn can end before the task. Keep one occurrence so that completing the
             // task later reaches its waiters without sending a second turn to followers.
             let encoded_answer = public_answer.as_ref().map(encode).transpose()?;
+            let mut notice = if source.contains('/') {
+                incoming
+            } else {
+                super::peer_notice::facts(tx, &room, &source, &id, None)?
+            };
             let first = tx.execute(
-                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer,peer_only)
-                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
-                params![room,source,id,success,encoded_answer,peer_only],
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer,peer_only,notice)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                params![room,source,id,success,encoded_answer,peer_only,notice.as_ref().map(encode).transpose()?],
             ).map_err(sql)? != 0;
             if !first {
-                let (prior_success, answer, turn_only): (bool, Option<String>, bool) = tx
+                let (prior_success, answer, turn_only,stored_notice): (bool, Option<String>, bool,Option<String>) = tx
                     .query_row(
-                        "SELECT success,public_answer,peer_only FROM agent_source_occurrences
+                        "SELECT success,public_answer,peer_only,notice FROM agent_source_occurrences
                      WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
                         params![room, source, id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?)),
                     )
                     .map_err(sql)?;
+                notice = stored_notice.map(|s| decode(&s)).transpose()?;
                 if prior_success != success {
                     return Err(error("conflicting terminal source occurrence"));
                 }
@@ -439,17 +490,22 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let tasks = source_tasks(tx, &room, &source)?;
             // One receipt per recipient: how an agent hears this end is chosen once for it, before
             // any of its tasks' follows change below, so all of them write the same receipt. Only
-            // an answer tells a creator from a follower.
-            let mut creators = std::collections::BTreeSet::new();
-            if public_answer.is_some() {
+            // the creator gets the complete public answer.
+            let mut roles = std::collections::BTreeMap::new();
+            if public_answer.is_some() || notice.is_some() {
                 let recipients: std::collections::BTreeSet<_> =
                     tasks.iter().map(|t| (&t.room_id, &t.agent_id)).collect();
                 for (room, agent) in recipients {
-                    if super::created_peers::hears_as_creator(tx, room, agent, &source)? {
-                        creators.insert((room.clone(), agent.clone()));
-                    }
+                    let role = super::created_peers::hearing(tx, room, agent, &source, None)?;
+                    roles.insert((room.clone(), agent.clone()), role);
                 }
             }
+            let role = |t: &AgentTaskExecution| {
+                roles
+                    .get(&(t.room_id.clone(), t.agent_id.clone()))
+                    .copied()
+                    .unwrap_or(super::transitions::EndHeardBy::Follower)
+            };
             for mut t in tasks {
                 let held = registrations(tx, &t.task_id);
                 if peer_only {
@@ -459,12 +515,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         .iter()
                         .any(|reg| reg.peer && reg.live && reg.source_id == source)
                     {
-                        let heard_by =
-                            if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
-                                super::transitions::EndHeardBy::Creator
-                            } else {
-                                super::transitions::EndHeardBy::Follower
-                            };
+                        let heard_by = role(&t);
                         event(
                             tx,
                             super::transitions::source_end(
@@ -474,6 +525,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                                 success,
                                 &public_answer,
                                 heard_by,
+                                notice.as_ref(),
                             ),
                         )?;
                     }
@@ -591,11 +643,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         &public_answer,
                         if !peers_ended || obligations_changed {
                             super::transitions::EndHeardBy::Waiter
-                        } else if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
-                            super::transitions::EndHeardBy::Creator
                         } else {
-                            super::transitions::EndHeardBy::Follower
+                            role(&t)
                         },
+                        notice.as_ref(),
                     );
                     // A wake that only names an ended or blocked task is retired; this is still news.
                     if after_turn {
@@ -621,6 +672,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
             }
             if first {
+                if let (Some(parent), Some(facts)) = (parent, &notice) {
+                    super::peer_notice::waiting_child(tx, parent, &source, &id, facts)?;
+                }
                 super::peer_follows::turn_ended(
                     tx,
                     &room,
@@ -824,7 +878,8 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             for mut e in events {
                 if e.state == "pending"
-                    && matches!(e.kind.as_str(), "work_cancelled" | "access_ended")
+                    && (matches!(e.kind.as_str(), "work_cancelled" | "access_ended")
+                        || e.quiet_notice())
                 {
                     continue;
                 }

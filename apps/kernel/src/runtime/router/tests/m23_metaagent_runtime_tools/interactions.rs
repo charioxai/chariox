@@ -64,6 +64,7 @@ async fn metaagent_lists_interaction_events_but_cannot_resolve_them_inner() {
         other => panic!("unexpected attach response: {other:?}"),
     };
     let meta_prompt = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(metaagent.id().to_string()),

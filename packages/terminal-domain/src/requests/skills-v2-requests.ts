@@ -196,7 +196,7 @@ export type SkillsV2Request =
   | { action: "resolve_repository_update"; package_id: string }
   | { action: "list"; session_id: string; agent_id: string; cursor: string | null; limit: number }
   | { action: "load"; session_id: string; agent_id: string; skill_id: string }
-  | { action: "submit"; session_id: string; attachment_id: string; target_agent_id: string; prompt: string; attachments: (PromptAttachmentPart)[]; selections: (SkillSelection)[] }
+  | { action: "submit"; notify?: "results" | "every_turn"; session_id: string; attachment_id: string; target_agent_id: string; prompt: string; attachments: (PromptAttachmentPart)[]; selections: (SkillSelection)[] }
 
 export type SkillsV2Response =
   | { kind: "catalog"; revision: number; skills: (SkillProjection)[]; packages: (SkillPackageRecord)[]; native: (NativeSkillEntry)[]; metadata_budget_percent: number }

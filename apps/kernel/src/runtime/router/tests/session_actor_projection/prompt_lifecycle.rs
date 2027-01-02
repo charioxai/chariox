@@ -28,6 +28,7 @@ async fn get_session_state_projection_tracks_prompt_completion_without_app_lock(
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -149,6 +150,7 @@ async fn session_snapshot_refresh_tracks_agent_runtime_projection_inner() {
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -234,6 +236,7 @@ async fn prompt_complete_uses_agent_runtime_projection_when_session_projection_i
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(spawned_agent_id.clone()),
@@ -325,6 +328,7 @@ async fn get_session_state_projection_tracks_prompt_cancellation_without_app_loc
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(agent_id.clone()),
@@ -447,6 +451,7 @@ async fn prompt_cancel_uses_agent_runtime_projection_when_session_projection_is_
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
     let prompt_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: attachment.id().to_string(),
         target_agent_id: Some(spawned_agent_id.clone()),

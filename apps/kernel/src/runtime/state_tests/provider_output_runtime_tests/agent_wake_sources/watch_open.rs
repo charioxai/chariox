@@ -1308,3 +1308,42 @@ async fn row1389_stalled_turn_with_only_non_outcome_inbox_event_does_not_close_a
     );
     let _ = f.app.lock().await.end_agent_provider_run(&f.room, &f.agent);
 }
+
+#[tokio::test]
+async fn only_every_turn_wakes_the_parent_when_a_child_yields_without_finishing() {
+    use crate::durable_state::agent_lifecycle::finish_notice::Notify;
+    for choice in [Notify::Results, Notify::EveryTurn, Notify::InboxOnly] {
+        let f = child_fixture("child-yield-notice").await;
+        let Outcome::Task(task) = f
+            .store()
+            .agent_lifecycle(Operation::BeginAssigned {
+                owner: "local".into(),
+                room: f.room.clone(),
+                agent: f.agent.clone(),
+                prompt: f.prompt_id.clone(),
+                run: Some(f.run.clone()),
+                notify: choice,
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap()
+        else {
+            panic!("expected an assigned task")
+        };
+        let wake = f.arm(&task, "check-again").unwrap();
+        f.wait_on(&task, &wake.registration_id);
+        let task = f.end_turn(&f.prompt_id).await;
+        assert_eq!(task.state, ExecutionState::Waiting);
+        assert!(f.child_finished().is_empty());
+        assert!(!f.published(&task));
+        let notices: Vec<_> = f
+            .store()
+            .agent_inbox(&f.room, f.parent.as_deref().unwrap(), 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "peer_event")
+            .collect();
+        assert_eq!(notices.len(), 1, "{choice:?}");
+        assert_eq!(notices[0].quiet_notice(), choice != Notify::EveryTurn);
+        assert_eq!(notices[0].payload["waiting"], true);
+    }
+}

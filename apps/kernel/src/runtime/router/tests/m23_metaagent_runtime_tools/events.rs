@@ -41,6 +41,7 @@ async fn user_agent_lifecycle_events_notify_metaagent_but_meta_commands_do_not_i
     let human_spawn = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -192,6 +193,7 @@ async fn forged_metaagent_caller_id_does_not_suppress_lifecycle_events() {
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -479,6 +481,7 @@ async fn regular_agent_turn_completion_injects_metaagent_event_and_inbox_entry_i
         other => panic!("unexpected attach response: {other:?}"),
     };
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(worker.id().to_string()),
@@ -635,6 +638,7 @@ async fn idle_metaagent_turn_with_active_task_injects_orphaned_task_event_inner(
         other => panic!("unexpected attach response: {other:?}"),
     };
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(metaagent.id().to_string()),
@@ -809,6 +813,7 @@ async fn metaagent_turn_with_active_worker_does_not_inject_orphaned_task_event_i
         other => panic!("unexpected attach response: {other:?}"),
     };
     let submit_worker = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id: attachment_id.clone(),
         target_agent_id: Some(worker.id().to_string()),
@@ -823,6 +828,7 @@ async fn metaagent_turn_with_active_worker_does_not_inject_orphaned_task_event_i
         .await
         .expect("worker prompt should submit");
     let submit_meta = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().to_string(),
         attachment_id,
         target_agent_id: Some(metaagent.id().to_string()),

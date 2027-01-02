@@ -17,6 +17,7 @@ fn local_request_api_manages_workflows_endpoints_and_graph_edits() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,
@@ -130,6 +131,7 @@ fn local_request_api_manages_workflows_endpoints_and_graph_edits() {
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,
@@ -362,6 +364,7 @@ fn local_request_api_materializes_workflow_publication_as_hidden_runtime_session
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

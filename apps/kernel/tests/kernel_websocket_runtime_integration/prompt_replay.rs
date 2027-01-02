@@ -89,6 +89,7 @@ fn kernel_websocket_replayed_prompt_submit_reuses_original_prompt() {
         wait_for_provider_run_state(&mut first_socket, &provider_run_id, "Running").await;
 
         let submit_request = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: session_id.clone(),
             attachment_id: attachment_id.clone(),
             target_agent_id: Some(agent_id.clone()),

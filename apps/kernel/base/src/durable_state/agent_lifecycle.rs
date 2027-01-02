@@ -28,6 +28,7 @@ mod delivery;
 mod delivery_failure;
 #[cfg(test)]
 mod delivery_failure_tests;
+pub mod finish_notice;
 mod leased_processes;
 #[cfg(test)]
 mod live_wait_tests;
@@ -72,6 +73,7 @@ pub mod outside;
 mod outside_tests;
 pub mod owner_enrollment;
 pub mod peer_follows;
+pub mod peer_notice;
 #[cfg(test)]
 mod peer_room_reply_tests;
 #[cfg(test)]
@@ -84,6 +86,9 @@ mod queued_message_tests;
 pub mod replies;
 #[cfg(test)]
 mod reply_terminal_tests;
+mod result_messages;
+#[cfg(test)]
+mod result_wakes;
 mod settled_waits;
 #[cfg(test)]
 mod steered_turn_tests;
@@ -132,7 +137,7 @@ pub use types::{
     unresolved_source_outcome, work_obligation, work_one, work_payload, work_row, work_rows,
     work_state, work_state_wire, AttemptOutcome, CancelInitiator, CutBatch, InboxEvent,
     InboxReader, Operation, Outcome, PublicationDelivery, Registration, ReturnedWorkerTask,
-    UndeliveredDelegateEnd, WakeEnd,
+    UndeliveredDelegateEnd, WaitingChild, WakeEnd,
 };
 pub const SWEEP_MS: u64 = 30_000;
 pub const DELIVERY_TIMEOUT_MS: u64 = 120_000;
@@ -186,6 +191,8 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE UNIQUE INDEX IF NOT EXISTS agent_task_turn ON agent_tasks(room_id,agent_id,prompt_id);
     CREATE TABLE IF NOT EXISTS agent_progress_receipts(task_id TEXT NOT NULL,receipt_id TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,PRIMARY KEY(task_id,receipt_id));
     CREATE TABLE IF NOT EXISTS agent_delegation_messages(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,prompt_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_result_messages(sequence INTEGER PRIMARY KEY,run_id TEXT,arrived INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS agent_result_messages_run ON agent_result_messages(run_id);
     CREATE TABLE IF NOT EXISTS agent_reply_turns(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,started_by_request INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS agent_reply_turns_by_task ON agent_reply_turns(task_id);
     CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL,seen INTEGER NOT NULL,reread INTEGER NOT NULL);
@@ -269,6 +276,10 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     outside::initialize(db)?;
     created_peers::initialize(db)?;
     peer_follows::initialize(db)?;
+    peer_follows::add_column(db, "agent_inbox", "steered_task", "TEXT")?;
+    db.execute_batch("CREATE INDEX IF NOT EXISTS agent_inbox_steered_task ON agent_inbox(steered_task) WHERE steered_task IS NOT NULL").map_err(sql)?;
+    peer_follows::add_column(db, "agent_inbox_shown", "read_task", "TEXT")?;
+    db.execute_batch("CREATE INDEX IF NOT EXISTS agent_inbox_read_task ON agent_inbox_shown(read_task) WHERE read_task IS NOT NULL").map_err(sql)?;
     deadlines::initialize(db)?;
     wakes::initialize(db)?;
     backfill_inbox_indexes(db)?;
@@ -3019,6 +3030,7 @@ fn new_task(
     now: u64,
 ) -> AgentTaskExecution {
     AgentTaskExecution {
+        notify: None,
         goal: None,
         task_id: prompt.clone(),
         room_id: room,
@@ -3055,6 +3067,7 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     let previous:Option<String>=tx.query_row("SELECT payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id=?4",params![room,agent,e.source_id,e.occurrence_id],|r|r.get(0)).optional().map_err(sql)?;
     if let Some(previous) = previous {
         let mut p: InboxEvent = decode(&previous)?;
+        finish_notice::retain_decision(&p, &mut e);
         if matches!(
             e.kind.as_str(),
             "source_completed" | "source_lost" | "peer_event"
@@ -3158,14 +3171,24 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     // A child's end is told once, by its `child_finished`, and a run's end once to an agent that
     // follows the run, by its notification's prompt (row 599): a receipt of the same end arrives
     // handled.
+    finish_notice::record(tx, &mut e)?;
     if receipt_folded(tx, &e)? || run_end_told(tx, &e)? {
         e.state = "handled".into();
     }
     tx.execute("INSERT INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,?2,?3,?4,'{}')",params![e.room_id,e.agent_id,e.source_id,e.occurrence_id]).map_err(sql)?;
     e.sequence = tx.last_insert_rowid() as u64;
-    e.arrived_at_ms = Some(crate::session::unix_epoch_ms());
+    let now = crate::session::unix_epoch_ms();
+    e.arrived_at_ms = Some(now);
     save_event(tx, &e)?;
-    if let Some(task) = e.occurrence_id.strip_prefix("child-finished-") {
+    if e.kind == "message" && e.urgent {
+        result_messages::remember_urgent(tx, e.sequence, now)?;
+    }
+    // An explicit wait still needs its own wake when the finish was only filed.
+    if let Some(task) = e
+        .occurrence_id
+        .strip_prefix("child-finished-")
+        .filter(|_| !e.quiet_notice())
+    {
         tx.execute("UPDATE agent_inbox SET payload=json_set(payload,'$.state','handled') WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind') IN ('source_completed','source_lost') AND json_extract(payload,'$.state')='pending'", params![room, agent, format!("task-terminal-{task}")]).map_err(sql)?;
     }
     Ok(e)
@@ -3179,7 +3202,7 @@ fn folded_into_handled_child_end(
     let Some(task) = e.occurrence_id.strip_prefix("task-terminal-") else {
         return Ok(false);
     };
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND json_extract(payload,'$.state')='handled') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND coalesce(json_extract(payload,'$.payload.quiet'),0)<>1 AND json_extract(payload,'$.state')='handled') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
 }
 /// Prefix of the occurrence id of a workflow run's end: `<prefix><run id>-<completed at ms>`.
 pub const RUN_END_OCCURRENCE: &str = "source-terminal-";
@@ -3213,7 +3236,7 @@ fn receipt_folded(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonEr
         return Ok(false);
     }
     // A blocking call that returned the worker's result told that end too.
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND coalesce(json_extract(payload,'$.payload.quiet'),0)<>1) OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
 }
 // Retain occurrence identity for replay dedup; age the delivered message window.
 // Source outcomes and unresolved reply links keep their handling authority.
@@ -3341,7 +3364,9 @@ fn get_event(
 /// Owner cancellations and ended access are passive. Both wait for the next
 /// ordinary turn and must never start one or hold up an unrelated wake.
 const WAKE_KIND: &str =
-    "COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('work_cancelled','access_ended')";
+    "(COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('work_cancelled','access_ended','message_delivered')
+      AND (COALESCE(json_extract(payload,'$.kind'),'') NOT IN ('child_finished','peer_event')
+           OR COALESCE(json_extract(payload,'$.payload.quiet'),0)=0))";
 
 /// SQL predicate: a message that waits for its recipient's next turn. It never starts a turn
 /// and never stands in front of the wakes behind it.

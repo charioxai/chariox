@@ -117,8 +117,17 @@ impl DurableKernelStateStore {
         task: &AgentTaskExecution,
     ) -> Result<Vec<String>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.tasks_ended_in")?;
-        // The inbox is read through its indexes on the turn: both expressions repeat theirs.
-        let mut query = db
+        tasks_ended_in(&db, task)
+    }
+}
+
+/// Peer publication needs the same set inside its existing transaction.
+pub(super) fn tasks_ended_in(
+    db: &Connection,
+    task: &AgentTaskExecution,
+) -> Result<Vec<String>, DaemonError> {
+    // The inbox is read through its indexes on the turn: both expressions repeat theirs.
+    let mut query = db
             .prepare_cached(
                 "WITH ends AS (
                      SELECT i.source_id,i.payload FROM agent_inbox i WHERE i.room_id=?2 AND i.agent_id=?3
@@ -149,12 +158,11 @@ impl DurableKernelStateStore {
                  ORDER BY k.task_id",
             )
             .map_err(sql)?;
-        let rows = query
-            .query_map(
-                params![task.task_id, task.room_id, task.agent_id, task.prompt_id],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(sql)?;
-        rows.collect::<Result<_, _>>().map_err(sql)
-    }
+    let rows = query
+        .query_map(
+            params![task.task_id, task.room_id, task.agent_id, task.prompt_id],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(sql)?;
+    rows.collect::<Result<_, _>>().map_err(sql)
 }

@@ -49,6 +49,8 @@ fn message_as(
         message: "parser.rs is mine for the next hour".into(),
         urgent,
         reply_requested: false,
+        sender_prompt_id: None,
+        notify: None,
         caller_authority: authority(AgentExecutionMode::Build, level),
     }
 }
@@ -393,6 +395,7 @@ fn spawn(request_id: &str, room: &str) -> RelayPeerRequest {
         effort: None,
         alias: Some(format!("remote-{request_id}")),
         prompt: Some("review parser.rs".into()),
+        notify: None,
         execution_mode: None,
         permission_level: Some(AgentPermissionLevel::Yolo),
         caller_authority: authority(AgentExecutionMode::Build, AgentPermissionLevel::Required),
@@ -535,6 +538,7 @@ fn a_peer_spawn_retried_after_its_answer_was_lost_to_a_restart_finds_its_agent()
         let spawn = crate::local::LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: true,

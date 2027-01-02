@@ -43,6 +43,8 @@ pub struct TaskUnblock {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<super::finish_notice::Notify>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<super::goals::AgentGoal>,
     pub task_id: String,
     pub room_id: String,
@@ -610,6 +612,14 @@ pub struct AgentWake {
     pub alerted_sequence: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct WaitingChild {
+    pub room: String,
+    pub agent: String,
+    pub task: String,
+    pub alias: String,
+}
+
 /// How a driver reports the end of its source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeEnd {
@@ -783,6 +793,16 @@ pub enum Operation {
         run: Option<String>,
         now: u64,
     },
+    /// Like Begin, with the notification choice of a direct assignment.
+    BeginAssigned {
+        owner: String,
+        room: String,
+        agent: String,
+        prompt: String,
+        run: Option<String>,
+        now: u64,
+        notify: super::finish_notice::Notify,
+    },
     BindDelegate {
         parent_task: String,
         child_task: String,
@@ -952,6 +972,10 @@ pub enum Operation {
         agent: String,
         original_task: String,
         repeat_task: String,
+    },
+    ContinuedAfterMessage {
+        run: String,
+        through: u64,
     },
     Send {
         task: String,
@@ -1168,6 +1192,15 @@ pub enum Operation {
         task: String,
         event: Option<InboxEvent>,
     },
+    PeerReported {
+        notice: Option<super::peer_notice::PeerNotice>,
+        public_answer: Option<serde_json::Value>,
+        room: String,
+        source: String,
+        occurrence: String,
+        success: bool,
+        now: u64,
+    },
     SourceOutcome {
         public_answer: Option<serde_json::Value>,
         room: String,
@@ -1180,6 +1213,8 @@ pub enum Operation {
     /// left background work running, or parked in a wait/block. Reports only to
     /// live peer followers without settling non-peer delegate obligations.
     PeerTurnEnded {
+        /// A local child that yielded still has a live task. No delegation is settled.
+        parent: Option<WaitingChild>,
         public_answer: Option<serde_json::Value>,
         room: String,
         agent: String,

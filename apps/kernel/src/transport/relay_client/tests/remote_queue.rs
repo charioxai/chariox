@@ -171,6 +171,7 @@ impl RemoteQueueFixture {
         prompt: &str,
     ) -> PromptSubmissionOutcome<crate::local::PromptReceipt> {
         let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            notify: None,
             session_id: self.session_id.clone(),
             attachment_id: attachment_id.to_string(),
             target_agent_id: Some(self.agent_id.clone()),

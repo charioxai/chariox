@@ -228,6 +228,34 @@ impl KernelRuntimeState {
         store.agent_task_terminal_recorded(child)
     }
 
+    fn note_continued_after_message_on_success(
+        &self,
+        task: &AgentTaskExecution,
+        success: bool,
+    ) -> Result<(), DaemonError> {
+        if let Some(run) = task.provider_run_id.as_deref().filter(|_| success) {
+            self.owned
+                .durable_state_store
+                .continued_after_message(run, |arrived| {
+                    let entries = self
+                        .owned
+                        .operational_history_store
+                        .load_prompt_turn_history_entries(
+                            &task.room_id,
+                            &task.agent_id,
+                            &task.prompt_id,
+                        )?;
+                    Ok(super::agent_task_projection::worked_after_message(
+                        &entries,
+                        &task.prompt_id,
+                        run,
+                        arrived,
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
     /// Row 777: tells the parent that `task` is finished while work its turn left running goes
     /// on. The task's sources are recorded when that work ends (`publish_agent_task_completion`),
     /// and that receipt reaches the parent already handled.
@@ -244,7 +272,8 @@ impl KernelRuntimeState {
         };
         let failure = failure.or(recovered.as_ref());
         let (success, answer) = self.task_source_answer(task, failure, public_answer.as_ref());
-        self.report_peer_turn_end(task, success, answer)?;
+        self.note_continued_after_message_on_success(task, success)?;
+        self.report_peer_end(task, success, answer, success)?;
         self.publish_to_parent_once(task, failure, public_answer.as_ref(), None)
             .await
     }
@@ -277,16 +306,50 @@ impl KernelRuntimeState {
         success: bool,
         public_answer: Option<serde_json::Value>,
     ) -> Result<(), DaemonError> {
-        // Several yielded turns can share a task. A terminal turn shares its occurrence
-        // with the eventual task publication, even if background work delays that.
-        let occurrence = if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
+        self.note_continued_after_message_on_success(task, success)?;
+        self.report_peer_end(task, success, public_answer, false)
+    }
+
+    fn report_peer_end(
+        &self,
+        task: &AgentTaskExecution,
+        success: bool,
+        public_answer: Option<serde_json::Value>,
+        progress: bool,
+    ) -> Result<(), DaemonError> {
+        // The successful turn that left work running is progress. Its id
+        // must not consume the task's eventual result on either kernel.
+        let occurrence = if !progress
+            && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
+        {
             format!("task-terminal-{}", task.task_id)
         } else {
             format!("task-terminal-turn-{}", task.prompt_id)
         };
+        let parent = if task.state == ExecutionState::Waiting && success {
+            let agents = &self.owned.agent_store;
+            agents
+                .get_agent(&task.agent_id)
+                .ok()
+                .filter(|child| !child.answers_visitor())
+                .and_then(|child| {
+                    let parent = agents.get_agent(child.parent_agent_id()?).ok()?;
+                    (!parent.archived()).then(|| {
+                        crate::durable_state::agent_lifecycle::WaitingChild {
+                            room: parent.session_id().into(),
+                            agent: parent.id().into(),
+                            task: task.task_id.clone(),
+                            alias: child.alias().unwrap_or(child.id()).to_owned(),
+                        }
+                    })
+                })
+        } else {
+            None
+        };
         self.owned
             .durable_state_store
             .agent_lifecycle(Operation::PeerTurnEnded {
+                parent,
                 now: crate::session::unix_epoch_ms(),
                 public_answer,
                 room: task.room_id.clone(),
@@ -349,6 +412,7 @@ impl KernelRuntimeState {
         let failure = failure.or(recovered.as_ref());
         let (success, source_answer) =
             self.task_source_answer(task, failure, public_answer.as_ref());
+        self.note_continued_after_message_on_success(task, success)?;
         let other_unfinished = self
             .owned
             .durable_state_store

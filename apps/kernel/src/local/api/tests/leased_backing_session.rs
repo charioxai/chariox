@@ -63,6 +63,7 @@ fn a_client_cannot_prompt_a_leased_agents_backing_session_on_the_worker() {
     refused(harness.dispatch_as_user(
         "user-home",
         LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: leased.backing_session_id.clone(),
             attachment_id: "attachment-forged".to_string(),
             target_agent_id: Some(leased.backing_agent_id.clone()),
@@ -96,6 +97,7 @@ fn a_profile_less_local_client_cannot_reach_a_leased_agents_backing_session() {
     )));
     refused(
         harness.dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: leased.backing_session_id.clone(),
             attachment_id: "attachment-forged".to_string(),
             target_agent_id: Some(leased.backing_agent_id.clone()),

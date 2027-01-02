@@ -304,7 +304,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 505;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1123,6 +1123,10 @@ pub enum RelayPeerRequest {
         message: String,
         urgent: bool,
         reply_requested: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_prompt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
         caller_authority: PeerCallerAuthority,
     },
     /// An App on the sending kernel prompts an ordinary agent of a room here. The person allowed
@@ -1187,6 +1191,8 @@ pub enum RelayPeerRequest {
         effort: Option<String>,
         alias: Option<String>,
         prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
         execution_mode: Option<crate::provider::AgentExecutionMode>,
         permission_level: Option<crate::provider::AgentPermissionLevel>,
         caller_authority: PeerCallerAuthority,
@@ -2699,7 +2705,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
+            "096b527d129f52f94e5af8bb21aacf5d68b9eab7c6185b9d0e901bacf6a18417",
         );
     }
 

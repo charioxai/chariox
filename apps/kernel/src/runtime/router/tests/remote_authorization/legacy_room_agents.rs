@@ -91,6 +91,7 @@ async fn f4_legacy_agents_inner() {
             let spawn = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
                 instructions: None,
                 initial_task: None,
+                notify: None,
                 peer_spawn: None,
                 max_context_tokens: None,
                 session_id: id.clone(),
@@ -182,6 +183,7 @@ async fn f4_legacy_agents_inner() {
                 (
                     "prompt",
                     LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                        notify: None,
                         session_id: id.clone(),
                         attachment_id: attachment_id.clone(),
                         target_agent_id: Some(agent_id.clone()),
@@ -286,6 +288,7 @@ async fn f4_legacy_fork_inner() {
     };
     shown(&session);
     let prompt = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: id.clone(),
         attachment_id: attachment.id().into(),
         target_agent_id: Some(agent.id().into()),

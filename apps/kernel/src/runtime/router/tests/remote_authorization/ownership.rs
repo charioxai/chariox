@@ -127,6 +127,7 @@ async fn enrolled_owner_existing_run(check_read: bool) {
         .await
         .expect("enrolling owner must manage triggers on their existing agent");
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session.id().into(),
         attachment_id: attachment.id().into(),
         target_agent_id: Some(agent.id().into()),
@@ -181,6 +182,7 @@ async fn remote_owned_session_objects_record_caller_user_inner() {
     let spawn_one = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -215,6 +217,7 @@ async fn remote_owned_session_objects_record_caller_user_inner() {
     let spawn_two = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -471,6 +474,7 @@ async fn remote_user_cannot_control_other_users_agents_or_endpoint_inner() {
     );
 
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id: "remote-attachment".to_string(),
         target_agent_id: Some(local_agent_id.clone()),
@@ -617,6 +621,7 @@ async fn remote_user_cannot_control_other_users_agents_or_endpoint_inner() {
     let spawn_user_two = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -738,6 +743,7 @@ async fn full_collaboration_invite_allows_prompting_other_users_agents() {
     let app = Arc::new(Mutex::new(app));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
     let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        notify: None,
         session_id,
         attachment_id: "remote-attachment".to_string(),
         target_agent_id: Some(local_agent_id),

@@ -38,12 +38,29 @@ pub fn spawn_follow_id(request_id: &str, task: &str) -> String {
 /// another kernel: one of its live follows of it is the one its spawn took. All its tasks then
 /// hear the same end alike, so they share one receipt. Only follows that read count: a task whose
 /// follows do not is quarantined where its sources settle, and must not stop the others.
-pub fn hears_as_creator(
+pub(super) fn hearing(
     tx: &Transaction<'_>,
     room: &str,
     agent: &str,
     source: &str,
-) -> Result<bool, DaemonError> {
+    pending: Option<&Registration>,
+) -> Result<super::transitions::EndHeardBy, DaemonError> {
+    use super::transitions::EndHeardBy;
+    let mut created = false;
+    let mut followed = false;
+    let mut register = |reg: &Registration| -> Result<(), DaemonError> {
+        if reg.peer && reg.live && reg.source_id == source {
+            if is_creator_follow(tx, agent, reg)? {
+                created = true;
+            } else if reg.obligation_id.is_none() {
+                followed = true;
+            }
+        }
+        Ok(())
+    };
+    if let Some(reg) = pending {
+        register(reg)?;
+    }
     let mut q = tx
         .prepare("SELECT DISTINCT r.task_id FROM agent_registrations r JOIN agent_tasks t ON t.task_id=r.task_id WHERE t.room_id=?1 AND t.agent_id=?2 AND r.source_id=?3")
         .map_err(sql)?;
@@ -57,16 +74,14 @@ pub fn hears_as_creator(
             continue;
         };
         for registration in held {
-            if registration.peer
-                && registration.live
-                && registration.source_id == source
-                && is_creator_follow(tx, agent, &registration)?
-            {
-                return Ok(true);
-            }
+            register(&registration)?;
         }
     }
-    Ok(false)
+    Ok(match (created, followed) {
+        (true, true) => EndHeardBy::CreatorAndFollower,
+        (true, false) => EndHeardBy::Creator,
+        _ => EndHeardBy::Follower,
+    })
 }
 
 /// Whether `registration` is the follow `agent` took when it created that peer on another

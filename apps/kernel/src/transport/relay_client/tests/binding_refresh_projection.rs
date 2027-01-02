@@ -104,6 +104,7 @@ async fn prompt_after_binding_renewal_async() {
         .expect("the binding is renewed");
 
     let request = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+        notify: None,
         session_id: session_id.clone(),
         attachment_id,
         target_agent_id: Some(child_id.clone()),

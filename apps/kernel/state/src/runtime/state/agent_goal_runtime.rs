@@ -1406,6 +1406,7 @@ mod tests {
     #[test]
     fn is_goal_continuation_turn_rejects_superseded_turn_when_edit_pending() {
         let mut task = AgentTaskExecution {
+            notify: None,
             unblock: None,
             task_id: "p".into(),
             room_id: "room".into(),

@@ -1008,6 +1008,7 @@ async fn router_refuses_device_screen_while_locked_allows_remote_and_enforces_hu
             LocalDaemonRequest::ListCredentials(ListCredentialsRequest),
             LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
             LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: "room-1".into(),
                 attachment_id: "att-1".into(),
                 target_agent_id: None,

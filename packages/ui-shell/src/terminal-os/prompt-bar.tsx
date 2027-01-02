@@ -116,6 +116,7 @@ function interruptedNoteKey(principal: string, draftKey: string): ClientStorageK
     serialize: note => JSON.stringify({ principal, note }),
   }
 }
+import type { LeaderNotice } from "./prompt-plus-menu.js"
 import { PromptSettings } from "./prompt-settings.js"
 import { useCompact } from "./use-compact.js"
 import { getFloatingPromptChunkSnapshot, loadFloatingPromptRuntime, useFloatingPromptChunk } from "./floating-prompt-pref.js"
@@ -957,6 +958,15 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const microphone = useRef<HTMLButtonElement | null>(null)
   const plus = useRef<HTMLButtonElement>(null)
   const plusMenu = useRef<HTMLDivElement>(null)
+  const leaderNotice = useRef<LeaderNotice | null>(null)
+  const takeLeaderNotice = (destination: PromptTarget) => {
+    const choice = leaderNotice.current
+    if (!choice || (destination.kind !== "agent" && destination.kind !== "roomDefault")) return
+    const to = destination.agent
+    if (choice.agent.agentId !== to.agentId || choice.agent.sessionId !== to.sessionId || choice.agent.kernelId !== to.kernelId) return
+    leaderNotice.current = null
+    if (navigator.prompts.configurationSnapshot(to)?.leader?.id === choice.leader) return choice.mode
+  }
   // A slash opens the menu while the person is typing: the keys that follow still belong to the field, and Escape returns focus there.
   const [plusOrigin, setPlusOrigin] = useState<"button" | "slash">("button")
   useEffect(() => { if (panel !== "plus") setPlusOrigin("button") }, [panel])
@@ -1791,6 +1801,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     sourceWindowKey: string = promptWindowKeyRef.current(),
     options?: {
       readonly orderEntry?: Promise<unknown>
+      readonly tellLeader?: LeaderNotice["mode"] | undefined
       readonly replacedSendIds?: readonly string[]
       readonly preHoldKey?: string
       readonly capturedSelections?: ReturnType<typeof skills.selections>
@@ -2036,7 +2047,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       options?.stagedPending?.claim()
       ownStagedClaimed = true
       const stagedId = options?.stagedPending?.id ?? ownStagedPending?.id
-      return navigator.prompts.submit(target, readySent.text, readyAttachments, dispatch, selections, stagedId, readySizes)
+      return navigator.prompts.submit(target, readySent.text, readyAttachments, dispatch, selections, stagedId, readySizes, options?.tellLeader)
     })
     const settled = submitted.catch(() => {})
     if (!options?.orderEntry) {
@@ -2188,6 +2199,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     return stored
   }
   const dispatchPreparedSend = async (params: {
+    readonly tellLeader?: LeaderNotice["mode"] | undefined
     readonly sourceKey: string
     readonly sourceWindowKey: string
     readonly draft: PromptDraft
@@ -2223,6 +2235,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       return latest.current.panel !== "newRoom" && !latest.current.pending && now.kind === "assistant" && now.key === assistantKey(assistant)
     }
     const deliverOptions = {
+      tellLeader: params.tellLeader,
       orderEntry,
       replacedSendIds,
       preHoldKey,
@@ -2286,6 +2299,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     // so a double-Enter never submits twice and follow-up typing starts the next message cleanly.
     const claimed = attachmentLoads.current!.claim(sourceKey, draftKeyNow)
     if (!claimed) return
+    const tellLeader = takeLeaderNotice(liveTarget)
     const capturedSelections = skills.selections(sourceKey)
     const capturedChips = skills.take(sourceKey)
     let releaseOrder: () => void = () => {}
@@ -2329,7 +2343,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       onAssistantPromptSubmitted, addUnanchoredPending, clearUnanchoredPending, put,
       syncAttachmentLoads, removedNow,
       onStorageFullRefusal: () => showFloatingSendRefusal("Browser storage is full. Your draft is kept; free space and try again."),
-      dispatchPreparedSend,
+      dispatchPreparedSend: params => dispatchPreparedSend({ ...params, tellLeader }),
     })
   }
   queueRoomCreatedSendRef.current = (key, agent) => {
@@ -2411,6 +2425,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     }
     if (!draft.text.trim() && draft.attachments.length === 0) return
     await dispatchPreparedSend({
+      tellLeader: takeLeaderNotice(liveTarget),
       sourceKey: resolvedDraftId,
       sourceWindowKey,
       draft,
@@ -3129,6 +3144,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       hasUsage={hasUsage}
       context={context}
       agent={agent}
+      leaderNotice={leaderNotice.current}
+      onLeaderNotice={choice => { leaderNotice.current = choice }}
       navigator={navigator}
       desktopPromptHidden={desktopHidden}
       desktopFloating={desktopFloating}

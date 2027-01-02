@@ -64,6 +64,7 @@ pub(super) fn spawns_same_provider(
 pub(super) struct MetaAgentSpawnArgs {
     pub(super) alias: Option<String>,
     pub(super) initial_task: Option<String>,
+    pub(super) notify: Option<crate::durable_state::agent_lifecycle::finish_notice::Notify>,
     pub(super) provider: Option<String>,
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
@@ -110,6 +111,7 @@ pub(super) fn parse_meta_agent_spawn_args(
 ) -> Result<MetaAgentSpawnArgs, DaemonError> {
     let mut positional = Vec::new();
     let mut initial_task = None;
+    let mut notify = None;
     let mut provider = None;
     let mut explicit_model = None;
     let mut effort = None;
@@ -297,6 +299,17 @@ pub(super) fn parse_meta_agent_spawn_args(
                 room = Some(value.clone());
                 index += 2;
             }
+            "--notify" if notify.is_none() => {
+                let choice = args.get(index + 1).ok_or_else(|| {
+                    meta_command_error("--notify needs results, every_turn or inbox_only")
+                })?;
+                notify = Some(
+                    serde_json::from_value(serde_json::Value::String(choice.clone())).map_err(
+                        |_| meta_command_error("--notify needs results, every_turn or inbox_only"),
+                    )?,
+                );
+                index += 2;
+            }
             "--no-follow" => {
                 no_follow = true;
                 index += 1;
@@ -433,6 +446,11 @@ pub(super) fn parse_meta_agent_spawn_args(
             ));
         }
     }
+    if notify.is_some() && (initial_task.is_none() || no_follow) {
+        return Err(meta_command_error(
+            "--notify needs --task and cannot be combined with --no-follow",
+        ));
+    }
     if no_follow && room.is_none() {
         return Err(meta_command_error(
             "usage: agent spawn --no-follow needs --room <room>",
@@ -479,6 +497,7 @@ pub(super) fn parse_meta_agent_spawn_args(
     Ok(MetaAgentSpawnArgs {
         alias: positional.first().cloned(),
         initial_task,
+        notify,
         provider,
         model: explicit_model.or_else(|| positional.get(1).cloned()),
         effort,

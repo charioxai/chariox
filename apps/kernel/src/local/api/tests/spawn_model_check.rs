@@ -66,6 +66,7 @@ fn spawn_request(session_id: &str, profile_id: &str, model: &str) -> LocalDaemon
     LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,

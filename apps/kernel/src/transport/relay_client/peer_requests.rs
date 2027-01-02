@@ -7436,6 +7436,8 @@ mod peer_agent_stamp_tests {
             message: "hello".into(),
             urgent: false,
             reply_requested: false,
+            sender_prompt_id: None,
+            notify: None,
             caller_authority: PeerCallerAuthority {
                 mode: crate::provider::AgentExecutionMode::Build,
                 permission_level: crate::provider::AgentPermissionLevel::Required,

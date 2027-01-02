@@ -567,6 +567,7 @@ impl PromptTheAgent {
             .person_component(
                 &self.command,
                 LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                    notify: None,
                     session_id: session_id.to_owned(),
                     attachment_id: self.attachment_id.clone(),
                     target_agent_id: Some(agent_id.to_owned()),
@@ -1118,6 +1119,7 @@ mod tests {
             ..
         } = harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                notify: None,
                 session_id: session_id.clone(),
                 attachment_id: attachment_id.clone(),
                 target_agent_id: Some(agent_id.clone()),

@@ -588,6 +588,7 @@ async fn f4_legacy_member_inner() {
             };
 
         let submit = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+            notify: None,
             session_id: id.clone(),
             attachment_id: attachment_id.clone(),
             target_agent_id: Some(agent_id.clone()),

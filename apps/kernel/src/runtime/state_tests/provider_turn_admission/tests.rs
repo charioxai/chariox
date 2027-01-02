@@ -213,6 +213,7 @@ fn provider_turn_admission_holds_cold_local_turns_and_preserves_person_priority(
         let response = harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(
                 crate::local::SubmitPromptRequest {
+                    notify: None,
                     session_id: session.id().into(),
                     attachment_id: attachment.id().into(),
                     target_agent_id: Some(agent.id().into()),

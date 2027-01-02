@@ -288,6 +288,7 @@ fn an_agents_spawn_through_kernel_request_is_its_own_child() {
         let spawn = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
             instructions: None,
             initial_task: None,
+            notify: None,
             peer_spawn: None,
             max_context_tokens: None,
             no_subscribe: false,

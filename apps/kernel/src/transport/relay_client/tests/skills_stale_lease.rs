@@ -320,6 +320,7 @@ fn skill_submit_recovers_a_lease_the_restarted_worker_forgot() {
         let fixture = StaleLeaseFixture::new().await;
         let response = fixture
             .skills(SkillsV2Request::Submit {
+                notify: None,
                 session_id: fixture.session_id.clone(),
                 attachment_id: fixture.attachment_id.clone(),
                 target_agent_id: fixture.agent_id.clone(),

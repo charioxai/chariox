@@ -84,6 +84,10 @@ fn end_registration(
 }
 
 pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError> {
+    let task_notify = match &op {
+        Operation::BeginAssigned { notify, .. } => Some(*notify),
+        _ => None,
+    };
     let question = matches!(
         &op,
         Operation::BlockForQuestion { .. } | Operation::AskOwner { .. }
@@ -256,7 +260,16 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             reason,
             now,
         } => super::goals::retry_continuation(tx, task, prompt, attempt, max_attempts, reason, now),
-        Operation::Begin {
+        Operation::BeginAssigned {
+            owner,
+            room,
+            agent,
+            prompt,
+            run,
+            now,
+            ..
+        }
+        | Operation::Begin {
             owner,
             room,
             agent,
@@ -300,7 +313,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     // continuation owns the task now, and this turn begins nothing.
                     return Ok(Outcome::Task(task));
                 } else {
-                    new_admitted_task(tx, room, agent, prompt, run.clone(), now)?
+                    let mut created = new_admitted_task(tx, room, agent, prompt, run.clone(), now)?;
+                    created.notify = task_notify;
+                    created
                 }
             };
             // Queue recovery can race an owner cancellation/block. Provider
@@ -684,6 +699,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let mut selected = vec![];
             for r in regs.iter().filter(|r| ids.contains(&r.id)) {
                 let pending:i64=tx.query_row("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND sequence>?4 AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') AND json_extract(payload,'$.kind') IN ('source_completed','source_lost','peer_event')",params![t.room_id,t.agent_id,r.source_id,sql_integer(cursor)?],|row|row.get(0)).map_err(sql)?;
+                if r.peer && pending > 0 {
+                    super::finish_notice::wake_pending_peer(tx, &t, &r.source_id, cursor)?;
+                }
                 if r.live || pending > 0 {
                     selected.push(r);
                 }
@@ -1024,6 +1042,14 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 correction,
             })
         }
+        Operation::ContinuedAfterMessage { run, through } => {
+            tx.execute(
+                "DELETE FROM agent_result_messages WHERE run_id=?1 AND sequence<=?2",
+                params![run, sql_integer(through)?],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
+        }
         op @ (Operation::Send { .. }
         | Operation::WithdrawReply { .. }
         | Operation::BindReplyRepeat { .. }
@@ -1049,6 +1075,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::ClaimTaskPublication { .. }
         | Operation::TaskPublished { .. }
         | Operation::SourceOutcome { .. }
+        | Operation::PeerReported { .. }
         | Operation::PeerTurnEnded { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ReleaseSpawn { .. }
@@ -1124,6 +1151,8 @@ pub enum EndHeardBy {
     /// The agent that created the peer on another kernel: it hears the end as a parent hears its
     /// child's, with the peer's answer.
     Creator,
+    /// An independent follow also asks for results of turns the creator did not assign.
+    CreatorAndFollower,
 }
 
 /// The event that tells `task` its source ended. A peer is followed, not waited on: its event
@@ -1135,10 +1164,17 @@ pub fn source_end(
     success: bool,
     public_answer: &Option<serde_json::Value>,
     heard_by: EndHeardBy,
+    notice: Option<&super::peer_notice::PeerNotice>,
 ) -> InboxEvent {
     if heard_by != EndHeardBy::Waiter {
         let mut payload = serde_json::json!({"task_id":task.task_id,"source_id":source,"occurrence_id":occurrence_id,"success":success,"event":peer_event_name(occurrence_id, success)});
-        let answer = if heard_by == EndHeardBy::Creator {
+        if let Some(notice) = notice {
+            super::peer_notice::attach(notice, heard_by, &task.agent_id, &mut payload);
+        }
+        let answer = if matches!(
+            heard_by,
+            EndHeardBy::Creator | EndHeardBy::CreatorAndFollower
+        ) {
             public_answer.clone()
         } else {
             public_answer
@@ -1155,6 +1191,8 @@ pub fn source_end(
             .and_then(|answer| Some((answer.get("agent_id")?, answer.get("prompt_id")?)))
         {
             payload["turn"] = serde_json::json!({"agent_id":turn.0,"turn_ref":turn.1});
+        } else if let (Some(notice), Some((_, agent))) = (notice, source.rsplit_once('/')) {
+            payload["turn"] = serde_json::json!({"agent_id":agent,"turn_ref":notice.prompt});
         }
         return occurrence(
             &task.room_id,
@@ -1218,8 +1256,43 @@ pub fn recover_source(
     // A followed task may end in another room of the owner; its outcome is recorded there.
     let any_room = registration.peer
         && super::peer_follows::followed_task(tx, &registration.source_id)?.is_some();
-    let source: Option<(i64,String,bool,Option<String>)> = tx.query_row("SELECT sequence,occurrence_id,success,public_answer FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 AND (peer_only=0 OR ?5) ORDER BY sequence DESC LIMIT 1",params![task.room_id,registration.source_id,sql_integer(registration.source_cursor)?,any_room,registration.peer],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
-    if let Some((seq, id, success, answer)) = source {
+    struct RecoveredSource {
+        seq: i64,
+        id: String,
+        success: bool,
+        answer: Option<String>,
+        notice: Option<String>,
+    }
+    let source = tx
+        .query_row(
+            "SELECT sequence,occurrence_id,success,public_answer,notice FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 AND (peer_only=0 OR ?5) ORDER BY sequence DESC LIMIT 1",
+            params![
+                task.room_id,
+                registration.source_id,
+                sql_integer(registration.source_cursor)?,
+                any_room,
+                registration.peer
+            ],
+            |r| {
+                Ok(RecoveredSource {
+                    seq: r.get(0)?,
+                    id: r.get(1)?,
+                    success: r.get(2)?,
+                    answer: r.get(3)?,
+                    notice: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql)?;
+    if let Some(RecoveredSource {
+        seq,
+        id,
+        success,
+        answer,
+        notice,
+    }) = source
+    {
         if success && super::delegation::unbound(task, &registration) {
             return Ok(());
         }
@@ -1235,6 +1308,7 @@ pub fn recover_source(
                 success,
                 &public_answer,
                 heard_by(tx, task, &registration)?,
+                notice.map(|raw| decode(&raw)).transpose()?.as_ref(),
             ),
         )?;
         registration.live = super::peer_follows::outlives(tx, &registration, &id)?;
@@ -1325,18 +1399,11 @@ fn heard_by(
     if !registration.peer || registration.obligation_id.is_some() {
         return Ok(EndHeardBy::Waiter);
     }
-    Ok(
-        if super::created_peers::is_creator_follow(tx, &task.agent_id, registration)?
-            || super::created_peers::hears_as_creator(
-                tx,
-                &task.room_id,
-                &task.agent_id,
-                &registration.source_id,
-            )?
-        {
-            EndHeardBy::Creator
-        } else {
-            EndHeardBy::Follower
-        },
+    super::created_peers::hearing(
+        tx,
+        &task.room_id,
+        &task.agent_id,
+        &registration.source_id,
+        Some(registration),
     )
 }

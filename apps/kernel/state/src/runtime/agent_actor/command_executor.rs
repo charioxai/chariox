@@ -81,6 +81,7 @@ impl AgentRuntimeCommandExecutor {
                 operation_fingerprint,
                 response_mode,
             } => boxed_agent_handler(|| {
+                let task_notify = request.notify;
                 self.submit_prompt(
                     request,
                     crate::session::SkillIntent {
@@ -88,6 +89,7 @@ impl AgentRuntimeCommandExecutor {
                         user_syntax: user_skill_syntax,
                         // `submit_prompt` asks who sent it.
                         by_a_guest: false,
+                        task_notify,
                     },
                     trace_id,
                     operation_id,
@@ -142,6 +144,7 @@ impl AgentRuntimeCommandExecutor {
             selections: skill_selections,
             user_syntax: user_skill_syntax,
             by_a_guest: _,
+            task_notify,
         } = skill_intent;
         let mut timing = crate::runtime::perf_timing::Phases::new();
         let target_agent_id =
@@ -183,6 +186,7 @@ impl AgentRuntimeCommandExecutor {
                         selections: skill_selections,
                         user_syntax: user_skill_syntax,
                         by_a_guest: self.prompt_commands.is_a_guests(&request.attachment_id),
+                        task_notify,
                     },
                 )?;
                 let queued_prompt = PromptQueueItem::new(
@@ -192,6 +196,7 @@ impl AgentRuntimeCommandExecutor {
                     task.task_markdown(),
                     PromptStatus::Queued,
                 )
+                .with_task_notify(task.task_notify())
                 .with_attachments(task.attachments().to_vec())
                 .with_skill_selections(task.skill_selections().to_vec())
                 .with_user_skill_syntax(task.user_skill_syntax());
@@ -234,6 +239,7 @@ impl AgentRuntimeCommandExecutor {
             PromptStatus::Queued,
         )
         .with_hidden_system_context(hidden_system_context)
+        .with_task_notify(task_notify)
         .with_skill_selections(skill_selections)
         .with_user_skill_syntax(user_skill_syntax)
         .with_durable_operation(operation_id, operation_fingerprint)

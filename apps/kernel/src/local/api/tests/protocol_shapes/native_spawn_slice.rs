@@ -83,6 +83,7 @@ fn local_daemon_protocol_kernel_targeted_spawn_shape_is_versioned() {
     let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: Some("Inspect the current change and report.".to_string()),
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
@@ -111,6 +112,19 @@ fn local_daemon_protocol_kernel_targeted_spawn_shape_is_versioned() {
         snapshot.pointer("/SpawnAgent/initial_task"),
         Some(&serde_json::json!("Inspect the current change and report.")),
     );
+    for choice in ["results", "every_turn", "inbox_only", "unknown"] {
+        let mut selected = snapshot.clone();
+        selected["SpawnAgent"]["notify"] = choice.into();
+        let request = serde_json::from_value::<LocalDaemonRequest>(selected);
+        if choice == "unknown" {
+            assert!(request.is_err());
+        } else {
+            assert_eq!(
+                serde_json::to_value(request.unwrap()).unwrap()["SpawnAgent"]["notify"],
+                choice
+            );
+        }
+    }
     let serialized =
         serde_json::to_string(&snapshot).expect("kernel-targeted spawn snapshot should encode");
     let hash = Sha256::digest(serialized.as_bytes());
@@ -130,6 +144,7 @@ fn local_daemon_protocol_slice_targeted_spawn_shape_is_versioned() {
     let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,

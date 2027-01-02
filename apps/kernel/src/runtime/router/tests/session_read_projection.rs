@@ -589,6 +589,7 @@ async fn session_inspection_reads_use_warmed_projection_without_app_lock() {
     let spawn_request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
         instructions: None,
         initial_task: None,
+        notify: None,
         peer_spawn: None,
         max_context_tokens: None,
         no_subscribe: false,
