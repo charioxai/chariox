@@ -13,7 +13,7 @@ export const filesStyles = `
 .terminal-os .files-toolbar-spacer { flex: 1; }
 .terminal-os .files-toolbar .button-secondary, .terminal-os .files-toolbar .workflow-settings-button, .terminal-os .files-toolbar .button-inverted { min-height: var(--density-row-compact); height: var(--density-row-compact); }
 .terminal-os .files-toolbar .files-toolbar-action { width: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0; border: 0; background: transparent; color: color-mix(in srgb, var(--ink) 74%, var(--muted)); }
-.terminal-os .files-toolbar-transfers-slot { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; min-width: calc(var(--density-row-compact) - var(--density-pad-block)); min-height: var(--density-row-compact); }
+.terminal-os .files-toolbar-transfers-slot { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: flex-end; width: calc(var(--density-row-compact) * 2 + var(--density-gap)); min-width: calc(var(--density-row-compact) * 2 + var(--density-gap)); min-height: var(--density-row-compact); }
 .terminal-os .files-toolbar .files-toolbar-action:disabled { opacity: .52; color: var(--muted); }
 .terminal-os .files-toolbar .files-toolbar-action:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .files-toolbar .files-toolbar-action[data-files-transfers-running] { width: auto; min-width: var(--density-row-compact); padding: 0 var(--density-pad-inline); gap: calc(var(--density-gap) - var(--density-pad-block) / 2); }
@@ -178,6 +178,8 @@ export const phoneFilesStyles = `
   .terminal-os .files-toolbar .files-toolbar-action, .terminal-os .phone-file-row button:last-child { flex: 0 0 auto; justify-content: center; }
   .terminal-os .files-toolbar .files-toolbar-action .icon, .terminal-os .phone-file-row button:last-child .icon { width: var(--nav-icon-size); height: var(--nav-icon-size); flex: none; }
   .terminal-os .files-toolbar .files-toolbar-action[data-labeled="true"] { flex: 1 0 auto; width: auto; height: auto; flex-direction: column; padding: var(--density-pad-block); gap: 0; }
+  .terminal-os .files-toolbar-transfers-slot { width: auto; min-width: 0; }
+  .terminal-os .files-toolbar-transfers-slot[data-has-transfers="false"] { display: none; }
   .terminal-os .files-toolbar .files-toolbar-action:disabled { opacity: 1; color: var(--glass-secondary); }
   .terminal-os .files-toolbar .files-toolbar-action:disabled .icon { opacity: .65; }
   .terminal-os .phone-file-row small { margin-left: auto; color: var(--glass-secondary); text-align: right; white-space: nowrap; }

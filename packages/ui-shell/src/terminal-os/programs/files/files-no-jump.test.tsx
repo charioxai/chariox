@@ -56,7 +56,7 @@ test("Place 6 Files toolbar buttons stay steady when transfers start and column 
     ["/home/alpha", makeRead("/home/alpha", ["one", "two"])],
   ])
 
-  const renderFiles = (hasTransfers: boolean, chain: readonly string[]) => (
+  const renderFiles = (hasTransfers: boolean, progress: { readonly percent: number | null } | null, chain: readonly string[], treeExpanded: boolean) => (
     <div className="files-window" style={{ width: 960, height: 600 }}>
       <FilesToolbar
         picker={<span className="files-kernel-picker"><span>local</span></span>}
@@ -73,13 +73,19 @@ test("Place 6 Files toolbar buttons stay steady when transfers start and column 
         download={() => {}}
         upload={() => {}}
         hasTransfers={hasTransfers}
-        progress={null}
+        progress={progress}
         transfersOpen={false}
         toggleTransfers={() => {}}
         pasteRef={() => {}}
       />
       <div className="files-body">
         <FilesColumns chain={chain} reads={reads} active={null} context={emptyContext} viewer={null} />
+      </div>
+      <div className="files-tree-pane" style={{ height: 320, flex: "0 0 320px" }}>
+        <div className="files-tree">
+          <div>/</div>
+          {treeExpanded ? <div style={{ height: 180 }}>children</div> : null}
+        </div>
       </div>
     </div>
   )
@@ -97,22 +103,30 @@ test("Place 6 Files toolbar buttons stay steady when transfers start and column 
     })
     const col1 = document.querySelector('[data-files-column="/home"]')?.getBoundingClientRect()
     const row1 = document.querySelector('[data-files-column="/home"] .files-row')?.getBoundingClientRect()
+    const tree = document.querySelector(".files-tree")?.getBoundingClientRect()
     return {
       buttons,
       col1W: col1 ? Math.round(col1.width) : null,
       row1W: row1 ? Math.round(row1.width) : null,
+      treeH: tree ? Math.round(tree.height) : null,
     }
   })
 
-  await act(async () => { root.render(renderFiles(false, ["/home"])) })
+  await act(async () => { root.render(renderFiles(false, null, ["/home"], false)) })
+  const strip = host.querySelector<HTMLElement>(".files-columns")!
+  Object.defineProperty(strip, "clientWidth", { configurable: true, value: 960 })
+  await act(async () => { root.render(renderFiles(false, null, ["/home"], false)) })
+  assert.equal(host.querySelector<HTMLElement>('[data-files-column="/home"]')!.style.flexBasis, "", "follow() must not set inline flexBasis on directory columns")
   await paint()
   const before = await measure()
 
-  await act(async () => { root.render(renderFiles(true, ["/home", "/home/alpha"])) })
+  await act(async () => { root.render(renderFiles(true, { percent: 50 }, ["/home", "/home/alpha"], true)) })
+  assert.equal(host.querySelector<HTMLElement>('[data-files-column="/home"]')!.style.flexBasis, "", "follow() must keep column 1 flexBasis empty when column 2 opens")
   await paint()
   const after = await measure()
 
-  assert.deepEqual(after.buttons, before.buttons, "Copy/Cut/Paste/Download/Upload buttons must not shift when Transfers appears")
+  assert.deepEqual(after.buttons, before.buttons, "Copy/Cut/Paste/Download/Upload buttons must not shift when a running Transfer with percent appears")
   assert.equal(after.col1W, before.col1W, "Column 1 width must not snap/resize when Column 2 opens")
   assert.equal(after.row1W, before.row1W, "Column 1 rows must not resize when Column 2 opens")
+  assert.equal(after.treeH, before.treeH, "Tree container height must not grow when expanding /")
 })
