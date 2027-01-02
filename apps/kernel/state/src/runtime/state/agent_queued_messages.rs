@@ -33,9 +33,11 @@ impl KernelRuntimeOwnedState {
     /// non-quiet wake or an in-flight `submitting` inbox delivery in one single DB query.
     pub fn room_inbox_snapshot_of(&self, room: &str) -> Result<RoomInboxProjection, DaemonError> {
         let submit_epoch = self.provider_store.structured_submit_epoch();
-        let raw = self
-            .durable_state_store
-            .agent_room_inbox_snapshot(room, submit_epoch)?;
+        let raw = self.durable_state_store.agent_room_inbox_snapshot(
+            room,
+            submit_epoch,
+            self.kernel_started_at_ms,
+        )?;
         let queued_messages = self.format_queued_agent_messages(&raw.queued_messages);
         Ok(RoomInboxProjection {
             queued_messages,

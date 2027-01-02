@@ -1857,6 +1857,8 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
         DoneUnread,
         WorkingActivePrompt,
         WorkingSubmittingInbox,
+        WorkingSubmittingInboxBeforeBind,
+        WorkingSubmittingInboxLeased,
         WorkingDurablePendingPrompt,
         WaitingScheduledTimer,
         WaitingYieldedTask,
@@ -1894,6 +1896,16 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
         (
             Case::WorkingSubmittingInbox,
             "working (submitting inbox)",
+            WORKING,
+        ),
+        (
+            Case::WorkingSubmittingInboxBeforeBind,
+            "working (submitting inbox before bind)",
+            WORKING,
+        ),
+        (
+            Case::WorkingSubmittingInboxLeased,
+            "working (submitting inbox leased)",
             WORKING,
         ),
         (
@@ -2120,6 +2132,71 @@ async fn row2448_truth_table_all_states_across_all_four_places() {
                             run: "run-sub".into(),
                             submit_epoch: current_epoch,
                             before_send: true,
+                            now: now + 2,
+                        })
+                        .unwrap();
+                }
+                Case::WorkingSubmittingInboxBeforeBind => {
+                    let seq = append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-sub-pre-bind",
+                        true,
+                        now,
+                    );
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::TryAttempt {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-sub-pre-bind".into(),
+                            target: None,
+                            run: None,
+                            now: now + 1,
+                            work: None,
+                            through: seq,
+                        })
+                        .unwrap();
+                }
+                Case::WorkingSubmittingInboxLeased => {
+                    let seq = append_urgent_message(
+                        &state,
+                        room.id(),
+                        agent.id(),
+                        "occ-sub-leased",
+                        true,
+                        now,
+                    );
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::TryAttempt {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-sub-leased".into(),
+                            target: None,
+                            run: None,
+                            now: now + 1,
+                            work: None,
+                            through: seq,
+                        })
+                        .unwrap();
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::BindSubmission {
+                            room: room.id().into(),
+                            agent: agent.id().into(),
+                            sequence: seq,
+                            prompt: "p-sub-leased".into(),
+                            target: None,
+                            run: "leased:agent-remote:run-sub-leased".into(),
+                            submit_epoch: 0,
+                            before_send: false,
                             now: now + 2,
                         })
                         .unwrap();

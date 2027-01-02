@@ -1465,12 +1465,14 @@ impl DurableKernelStateStore {
     /// Urgent steers targeting an already-running turn (`target_prompt_id IS NOT NULL`) are
     /// excluded because the running turn itself determines `Working` status; excluding them
     /// prevents a still-`submitting` steer from masking owner Stop or Error after the turn ends.
-    /// Turn-start `submitting` rows from an earlier kernel run (`submit_epoch != current_submit_epoch`)
-    /// are treated as pending wakes (`Waiting`) rather than `Working` until re-delivered.
+    /// Turn-start `submitting` rows from an earlier kernel run (`submit_epoch` bound to another
+    /// nonzero epoch, or an unbound/leased row attempted before this kernel started) are treated
+    /// as pending wakes (`Waiting`) rather than `Working` until re-delivered.
     pub fn agent_room_inbox_snapshot(
         &self,
         room: &str,
         current_submit_epoch: u64,
+        kernel_started_at_ms: u64,
     ) -> Result<RoomInboxSnapshot, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.room_inbox_snapshot")?;
         let mut q = db
@@ -1512,7 +1514,13 @@ impl DurableKernelStateStore {
             match bucket {
                 1 => {
                     let event = decode_inbox(seq, room, &agent_id, &source, &id, &payload)?;
-                    if event.submit_epoch == Some(current_submit_epoch) {
+                    let in_current_run = match event.submit_epoch {
+                        Some(epoch) if epoch != 0 => epoch == current_submit_epoch,
+                        _ => event
+                            .attempted_at_ms
+                            .is_some_and(|at| at >= kernel_started_at_ms),
+                    };
+                    if in_current_run {
                         snapshot.agents_with_submitting_inbox.insert(agent_id);
                     } else {
                         snapshot.agents_with_pending_wakes.insert(agent_id);
@@ -3909,7 +3917,7 @@ mod room_inbox_snapshot_tests {
         );
 
         // 3. `agent_room_inbox_snapshot` must still exclude `stopped_agent` from pending wakes.
-        let snapshot = store.agent_room_inbox_snapshot(room, 1).unwrap();
+        let snapshot = store.agent_room_inbox_snapshot(room, 1, 0).unwrap();
         assert!(
             !snapshot.agents_with_pending_wakes.contains(stopped_agent),
             "owner-stopped agent must stay excluded from agents_with_pending_wakes past 32 Room turns"
@@ -3937,7 +3945,7 @@ mod room_inbox_snapshot_tests {
                 now: 1_001,
             })
             .unwrap();
-        let snapshot_after = store.agent_room_inbox_snapshot(room, 1).unwrap();
+        let snapshot_after = store.agent_room_inbox_snapshot(room, 1, 0).unwrap();
         assert!(
             snapshot_after
                 .agents_with_pending_wakes

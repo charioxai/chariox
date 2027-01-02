@@ -645,6 +645,7 @@ pub struct KernelRuntimeOwnedState {
     pub agent_store: AgentServiceStore,
     pub attachment_store: AttachmentServiceStore,
     pub provider_store: ProviderProcessServiceStore,
+    pub kernel_started_at_ms: u64,
     pub agent_moves: crate::agent_move::AgentMoveStore,
     pub room_setup: crate::session::RoomSetupStore,
     /// The model lists a settings change resolves against, held here so reading them never waits
@@ -1665,6 +1666,10 @@ impl KernelRuntimeState {
             }
         };
         let environment_operation_changes = crate::project_environment::OperationChanges::new();
+        let kernel_started_at_ms = app
+            .try_lock()
+            .map(|guard| guard.started_at_ms())
+            .unwrap_or_else(|_| crate::session::unix_epoch_ms());
         let mut runtime = Self {
             external_command_authority: None,
             skills_catalog_caller: None,
@@ -1735,6 +1740,7 @@ impl KernelRuntimeState {
             job_wake_driver: None,
             managed_work_activity: None,
             owned: KernelRuntimeOwnedState {
+                kernel_started_at_ms,
                 agent_deadline_edit: Arc::new(tokio::sync::Mutex::new(())),
                 person_card_changes: Default::default(),
                 agent_deadline_rearm: Arc::new(tokio::sync::Mutex::new(())),
