@@ -568,8 +568,11 @@ class ScreenController:
         if self._neutral_call_after is not None:
             # Answered on the neutral picture: that one can end it, the page has not even noticed the call.
             return True
-        if self.page_call and not self._page_call_is_old:
-            return not self.in_call
+        if self.page_call:
+            if not self.in_call:
+                return True
+            if not self._page_call_is_old:
+                return False
         # Only a ringing call needs its own screen. A running one may be on the lock screen or behind it.
         if self.ringing_in or not self._lock_paint_confirmed:
             return True
@@ -917,11 +920,12 @@ class ScreenController:
         self.ring_drawn = call
         if call:
             self.page_hung_since = None
+            self._page_call_is_old = False
+        elif self.ringing_in and self.call_waits:
+            self._page_call_is_old = self.page_call
         self._note_ring_screen()
         if not self.cover_visible and not self.screen_off:
             if not call:
-                if self.ringing_in and self.call_waits:
-                    self._page_call_is_old = self.page_call
                 self._expect_call_screen(now)
             return None
         if not (self.locked or self.cover_neutral) or not self.cover_visible or self.screen_off:
@@ -1181,6 +1185,8 @@ class ScreenController:
             if was_in_call:
                 self._last_call_ended_at = now
             self._neutral_call_after = None
+        if not ringing_in and self._neutral_call_after is None:
+            self._page_call_is_old = False
         self._note_ring_screen()
         if ringing_in:
             if was_in_call and self.page_call and not self.ring_drawn:

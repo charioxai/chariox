@@ -2741,6 +2741,53 @@ class PageHangRecoveryTest(unittest.TestCase):
         self.assertTrue(ctrl.cover_neutral)
         self.assertEqual(neutral[-1], True)
 
+    def test_cal1_stale_page_call_lifecycle_and_recovery(self):
+        # 1. Locked lit hung page stays covered when both calls end with _page_call_is_old=True.
+        ctrl1, _neutral1 = self._make()
+        ctrl1.set_initial_lock(True, True, 0.0)
+        ctrl1.on_page_shows((True, False), 0.5)
+        ctrl1.on_page_lit(True, 0.5)
+        ctrl1.on_page_shows((True, True), 1.0)
+        ctrl1.on_call_state(False, True, 1.0)
+        ctrl1.on_call_waits(True, 2.0)
+        ctrl1.on_call_state(True, True, 2.0)
+        self.assertEqual(ctrl1.on_cover_release_timeout(2.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertTrue(ctrl1.cover_neutral)
+        ctrl1.on_call_waits(False, 4.0)
+        ctrl1.on_call_state(False, False, 4.0)
+        self.assertTrue(ctrl1.cover_neutral, "hung locked page with ended page_call=True must stay covered")
+        self.assertTrue(ctrl1.cover_visible)
+
+        # 2. Locked active Call 1 + Call 2 drawn & answered/declined stays uncovered without cover_again/page_hung_since.
+        ctrl2, _neutral2 = self._make()
+        ctrl2.set_initial_lock(False, True, 0.0)
+        ctrl2.on_page_shows((False, True), 1.0)
+        ctrl2.on_call_state(False, True, 1.0)
+        ctrl2.on_lock_changed(True, True, 1.5)
+        ctrl2._uncovered_for_call = True
+        ctrl2.on_call_waits(True, 2.0)
+        ctrl2.on_call_state(True, True, 2.0)
+        ctrl2.on_ring_screen_drawn("2", 2.2)
+        ctrl2.on_call_waits(False, 2.5)
+        ctrl2.on_ring_screen_drawn(None, 2.5)
+        ctrl2.on_call_state(False, True, 2.5)
+        self.assertIsNone(ctrl2.on_page_shows((False, True), 2.55))
+        self.assertFalse(ctrl2.cover_visible, "healthy Call 2 answered/declined must not slam cover_again")
+        self.assertIsNone(ctrl2.page_hung_since)
+
+        # 3. Unlocked hung Call 1 + Call 2 answered on OwnPicture stays on OwnPicture.
+        ctrl3, _neutral3 = self._make()
+        ctrl3.set_initial_lock(False, True, 0.0)
+        ctrl3.on_page_shows((False, True), 1.0)
+        ctrl3.on_call_state(False, True, 1.0)
+        ctrl3.on_call_waits(True, 2.0)
+        ctrl3.on_call_state(True, True, 2.0)
+        self.assertEqual(ctrl3.on_cover_release_timeout(2.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        ctrl3.on_call_waits(False, 3.5)
+        ctrl3.on_call_state(False, True, 3.5)
+        self.assertTrue(ctrl3.cover_neutral, "Call 2 answered on OwnPicture on unlocked hung page must stay on OwnPicture")
+        self.assertTrue(ctrl3.cover_visible)
+
 
 if __name__ == "__main__":
     unittest.main()
