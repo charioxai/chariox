@@ -147,6 +147,7 @@ export const phoneModelSheetStyles = `
   flex: none;
   width: calc(100% + var(--px) * 2);
   max-width: calc(var(--px) * 540);
+  height: min(84dvh, 92%);
   max-height: min(84dvh, 92%);
   display: flex;
   flex-direction: column;
@@ -224,6 +225,7 @@ export const phoneModelSheetStyles = `
 }
 .terminal-os .phone-model-sheet-body {
   display: flex;
+  flex: 1 1 0;
   flex-direction: column;
   gap: calc(var(--px) * 12);
   overflow-y: auto;
