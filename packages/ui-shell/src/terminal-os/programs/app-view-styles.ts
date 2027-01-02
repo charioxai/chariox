@@ -46,6 +46,8 @@ export const appViewStyles = `
 .terminal-os .app-view-footer-btn.variant-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 85%, var(--paper)); color: var(--paper); }
 .terminal-os .app-view-footer-btn.variant-danger { color: var(--danger); }
 .terminal-os .app-view-footer-btn:disabled { opacity: 0.5; }
+.terminal-os .workspace-app-view [data-folder-action="revoke"],
+.terminal-os .workspace-app-view .app-view-footer-btn[data-folder-action="revoke"] { min-width: 12ch; justify-content: center; }
 .terminal-os .app-view-agent-pane { position: relative; display: flex; flex-direction: column; flex: 0 0 auto; min-width: calc(var(--density-row) * 4); max-width: calc(var(--density-row) * 40); min-height: 0; background: var(--panel); color: var(--ink); }
 .terminal-os .app-view-agent-pane.placement-right { border-left: var(--rule); }
 .terminal-os .app-view-agent-pane.placement-left { border-right: var(--rule); }
