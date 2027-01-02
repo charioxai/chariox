@@ -1339,6 +1339,42 @@ export default handlers;
 "#,
     )
     .unwrap();
+    // Release on the project page is a new owner prompt. It must build the
+    // prepared source, with the new turn's consent and the original App ID.
+    let release = "Release the App you just prepared on this computer. Keep my saved entries.";
+    {
+        let mut app = app.lock().await;
+        app.prompt_owner_complete_active_prompt_only(room.id(), agent.id())
+            .unwrap();
+        app.submit_prompt(
+            room.id(),
+            attachment.id(),
+            Some(agent.id()),
+            release,
+            Vec::new(),
+        )
+        .unwrap();
+    }
+    assert!(
+        build(request).await.is_err(),
+        "the old request is no longer consent"
+    );
+    assert!(
+        state
+            .dispatch_authenticated_runtime_tool_call(
+                auth,
+                "app_create",
+                serde_json::json!({"request":release,"app_id":manifest.app_id,"name":"Nutrition"}),
+            )
+            .await
+            .is_err(),
+        "only app_build can resume the previous turn's uninstalled project"
+    );
+    let other = format!("local.private.a{}", "1".repeat(64));
+    assert!(build(serde_json::json!({"request":release,"app_id":other}))
+        .await
+        .is_err());
+    let request = serde_json::json!({"request":release,"app_id":manifest.app_id});
     crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
     let pending = build(request.clone());
     tokio::pin!(pending);

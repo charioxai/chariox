@@ -39,7 +39,7 @@ pub(super) fn specs() -> [RuntimeToolSpec; 2] {
     },
     RuntimeToolSpec {
         name: BUILD.into(),
-        description: "Release the checked App on this computer. Pass the exact request and, for edits, the app_id from app_create. Fix errors and retry.".into(),
+        description: "Release the checked App on this computer. Pass the exact current request. For edits or a separate Release request, pass the app_id from app_create in this Room. Fix errors and retry.".into(),
         input_schema: json!({"type":"object","properties":{"request":{"type":"string","minLength":1},"app_id":{"type":"string","minLength":1}},"required":["request"],"additionalProperties":false}),
     }]
 }
@@ -49,6 +49,11 @@ pub(super) fn specs() -> [RuntimeToolSpec; 2] {
 struct BuildInput {
     request: String,
     app_id: Option<String>,
+}
+
+enum ProjectAction {
+    Create,
+    Build,
 }
 
 struct Project {
@@ -104,7 +109,12 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         input: Input,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let project = self.private_project(run, &input.request, input.app_id.as_deref())?;
+        let project = self.private_project(
+            run,
+            &input.request,
+            input.app_id.as_deref(),
+            ProjectAction::Create,
+        )?;
         let Project { id, directory, .. } = project;
         let starter: StarterTools = serde_json::from_str(STARTER_TOOLS).map_err(app_error)?;
         create_source(
@@ -139,7 +149,12 @@ impl KernelRuntimeState {
                 agent,
                 turn_id,
                 update,
-            } = state.private_project(&current, &input.request, input.app_id.as_deref())?;
+            } = state.private_project(
+                &current,
+                &input.request,
+                input.app_id.as_deref(),
+                ProjectAction::Build,
+            )?;
             let consent = state
                 .owner_agent_install_consent_for_run(agent.session_id(), agent.id())
                 .filter(|consent| consent.turn_id == turn_id)
@@ -235,6 +250,7 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         request: &str,
         edit: Option<&str>,
+        action: ProjectAction,
     ) -> Result<Project, DaemonError> {
         let agent = self.app_agent_for_provider_run(run)?;
         let session = self.owned.session_store.get_session(agent.session_id())?;
@@ -270,10 +286,12 @@ impl KernelRuntimeState {
 
         // The title can change and two people can ask for identical Apps.
         // Neither the title nor the person's words belong in a file name.
-        let key = serde_json::to_vec(&(owner, session.id(), prompt.id())).map_err(app_error)?;
-        let new_id = format!("{PRIVATE_APP_PREFIX}{:x}", Sha256::digest(key));
+        let project_id = |turn: &str| {
+            let key = serde_json::to_vec(&(owner, session.id(), turn)).map_err(app_error)?;
+            Ok::<_, DaemonError>(format!("{PRIVATE_APP_PREFIX}{:x}", Sha256::digest(key)))
+        };
+        let new_id = project_id(prompt.id())?;
         let id = edit.unwrap_or(&new_id);
-        // Only a release owned here can select a project from another turn.
         // Look up the generation once, before compiling, and fence the update on it.
         let update = crate::runtime::app_install_control::dev_push::build_target(
             self.durable_state_store(),
@@ -282,13 +300,36 @@ impl KernelRuntimeState {
             None,
         )
         .map_err(|_| app_error("Check the installed App and try again."))?;
-        if id != new_id
-            && (update.is_none()
-                || !id.strip_prefix(PRIVATE_APP_PREFIX).is_some_and(|suffix| {
-                    suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-                }))
-        {
-            return Err(app_error("Choose one of your own installed Apps to edit."));
+        if id != new_id {
+            let personal = id.strip_prefix(PRIVATE_APP_PREFIX).is_some_and(|suffix| {
+                suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            if !personal || (update.is_none() && matches!(action, ProjectAction::Create)) {
+                return Err(app_error("Choose one of your own installed Apps to edit."));
+            }
+            if update.is_none() {
+                // Release in the builder's pane starts a new owner turn. Only
+                // the immediately preceding project may lack an installation.
+                // Its identity comes from this agent's history, never a path
+                // supplied by the caller. Consent stays with the current turn.
+                let turns = self
+                    .owned
+                    .operational_history_store
+                    .load_latest_chariox_owned_user_prompt_events(
+                        session.id(),
+                        agent.id(),
+                        None,
+                        2,
+                    )?;
+                let previous = turns
+                    .iter()
+                    .rev()
+                    .find(|event| event.prompt_id.as_deref() != Some(prompt.id()))
+                    .and_then(|event| event.prompt_id.as_deref());
+                if previous.map(project_id).transpose()?.as_deref() != Some(id) {
+                    return Err(app_error("Choose the App you just prepared in this Room."));
+                }
+            }
         }
         // A running provider already has its selected workspace. Its view of
         // the kernel database directory is intentionally empty and read-only.
@@ -298,7 +339,7 @@ impl KernelRuntimeState {
             .ok_or_else(|| app_error("Open a working folder for this App and retry."))?;
         let root = workspace.join(".chariox-apps");
         let directory = root.join(id);
-        if update.is_some()
+        if (update.is_some() || id != new_id)
             && !directory
                 .symlink_metadata()
                 .is_ok_and(|entry| entry.is_dir())

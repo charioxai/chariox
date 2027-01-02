@@ -8,6 +8,7 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import { reportUiError } from "./ui-error.js"
 import { type KernelId, type Navigator, type PendingUserPrompt, type RoomAgent, type RoomBanner, type RoomDecision, type RoomInteraction, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type RoomUsageLimit, type SessionHistoryOutlineTurn, decisionAsRequest } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
+import { AppReleasePage } from "./app-release-page.js"
 import { AgentDot } from "./agent-dot.js"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
@@ -181,8 +182,8 @@ export const CrossRoomSubAgentPane = memo(function CrossRoomSubAgentPane({
 export interface SubAgentView { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void; readonly settings: ReportedSettings; /** What the child waits on, from its node of the kernel's tree. */ readonly liveness?: RoomLiveness | undefined; /** Active usage-limit stop on the sub-agent so its read-only pane shows the calm card without buttons. */ readonly usageLimit?: RoomUsageLimit | undefined; /** Public failure reason from the agent tree when the sub-agent failed before or without a failed turn in its transcript. */ readonly reason?: string | undefined }
 
 /** The parts of a Room that its agents' panes show: a pane is drawn again when one of these changes, not with every change of the Room. */
-const paneRoom = ({ interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error, agents }: RoomState, agentId: string) => ({
-  interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error,
+const paneRoom = ({ viewerOwnsRoom, interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error, agents }: RoomState, agentId: string) => ({
+  viewerOwnsRoom, interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error,
   firstAgentId: agents[0]?.id, own: agents.find(agent => agent.id === agentId),
 })
 
@@ -555,6 +556,9 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {!transcript && subAgent && ownUsageLimit && !savingStopped(room.error) ? <ReadOnlyUsageLimitCard limit={ownUsageLimit} /> : null}
         {subAgent?.reason && !ownUsageLimit && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
+        {room.viewerOwnsRoom && room.phase === "ready" && !room.connectionLost && agent.status !== "working" && !subAgentPane && !inlineConfirmOnly && !agentPending.length && latestTurn?.lifecycle === "completed" ? (
+          <AppReleasePage key={latestTurn.turn_id} navigator={navigator} kernelId={kernelId} sessionId={roomId} agentId={agent.id} turn={latestTurn} />
+        ) : null}
         <PendingPrompts rows={placed.turn} starting={agent.starting === true} stopping={stopping} />
         {agent.status === "working" && !agent.starting && latestTurn?.lifecycle !== "open" && placed.turn.length === 0 && !stopping && !subAgentPane && !inlineConfirmOnly && !waitShown ? <ContinuingClock sinceMs={liveness?.waitingOn?.sinceMs ?? liveness?.lastActivityAtMs} /> : null}
         <PromptFailures prompts={navigator.prompts} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
