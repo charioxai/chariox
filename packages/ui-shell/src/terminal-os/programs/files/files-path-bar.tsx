@@ -3,6 +3,8 @@
 // The Files window's path bar: the folder as segments the person can go back to, or, after a click on its empty part
 // or Ctrl+L, a field in the same place for a typed or pasted path.
 import { memo, useLayoutEffect, useRef, useState } from "react"
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { TextField } from "../../../design-system/TextField.js"
 
 import { ActionControl } from "../../action-control.js"
 import { pathChain, nameOf } from "./files-paths.js"
@@ -25,7 +27,7 @@ export const FilesPathBar = memo(function FilesPathBar({ folder, go, drag, typin
   const chain = pathChain(folder)
   return <nav className="files-path" data-files-path aria-label="Folder" onClick={event => { if (!typing && !(event.target as Element).closest("button")) setTyping(true) }}>
     {typing ? <PathField key={folder} folder={folder} goTo={goTo} cancel={refocusing => { setTyping(false); if (refocusing) refocus() }} />
-      : chain.map((path, index) => <span key={path}>{index > 1 ? "/" : null}<ActionControl action="files.navigate"><button type="button" className="files-path-segment" aria-current={index === chain.length - 1 ? "location" : undefined} data-files-drop-target={drag.over === path && index < chain.length - 1 ? "" : undefined} onClick={() => go(path)} {...(index < chain.length - 1 ? drag.target(path) : {})}>{index === 0 ? "/" : nameOf(path)}</button></ActionControl></span>)}
+      : chain.map((path, index) => <span key={path}>{index > 1 ? "/" : null}<ActionControl action="files.navigate"><OpenArea className="files-path-segment" aria-current={index === chain.length - 1 ? "location" : undefined} data-files-drop-target={drag.over === path && index < chain.length - 1 ? "" : undefined} onClick={() => go(path)} {...(index < chain.length - 1 ? drag.target(path) : {})}>{index === 0 ? "/" : nameOf(path)}</OpenArea></ActionControl></span>)}
   </nav>
 })
 
@@ -38,7 +40,7 @@ const PathField = memo(function PathField({ folder, goTo, cancel }: { readonly f
   const [text, setText] = useState(folder)
   const field = useRef<HTMLInputElement>(null)
   useLayoutEffect(() => { field.current?.focus(); field.current?.select() }, [])
-  return <input ref={field} className="ui-input ui-input-compact files-path-field" aria-label="Go to path" spellCheck={false} autoComplete="off" value={text}
+  return <TextField ref={field} compact className="files-path-field" aria-label="Go to path" spellCheck={false} autoComplete="off" value={text}
     onChange={event => setText(event.target.value)}
     onKeyDown={event => {
       if (event.nativeEvent.isComposing) return

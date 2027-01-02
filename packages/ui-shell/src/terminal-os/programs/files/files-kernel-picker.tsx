@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine selector of Files and of a new notification source: the kernel chooser, as the Vault's.
 import { useRef, useState, memo } from "react"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import type { KernelId, OutlineKernel } from "@chariox/terminal-domain"
 
 import { ActionControl } from "../../action-control.js"
@@ -28,9 +29,9 @@ export const FilesKernelPicker = memo(function FilesKernelPicker({ kernels, sele
     envelope.detail = { machine: target.name, kernelId: target.id }
   })
   return <>
-    <ActionControl action="files.machine"><button ref={trigger} type="button" className="sidebar-kernel-chooser prompt-setting files-kernel-picker" data-files-kernel-picker aria-label={label} aria-haspopup="menu" aria-expanded={anchor !== null} onClick={event => setAnchor(anchor ? null : event.currentTarget)}>
+    <ActionControl action="files.machine"><ToolbarButton ref={trigger} className="sidebar-kernel-chooser prompt-setting files-kernel-picker" data-files-kernel-picker label={label} aria-haspopup="menu" aria-expanded={anchor !== null} onClick={event => setAnchor(anchor ? null : event.currentTarget)}>
       <KernelStatus connectivity={selected.connectivity} name={selected.name} kernelId={selected.id} /><span>{selected.name}</span><Icon name="chevron" />
-    </button></ActionControl>
+    </ToolbarButton></ActionControl>
     {anchor ? <KernelChooser anchor={anchor} kernels={kernels} selected={selected.id} choose={id => { setAnchor(null); choose(id as KernelId) }} close={() => setAnchor(null)} /> : null}
   </>
 })

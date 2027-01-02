@@ -1,5 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../../design-system/ActionButton.js"
+import { FileInput } from "../../../design-system/FileInput.js"
+import { NavRowButton } from "../../../design-system/NavRowButton.js"
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { Overlay } from "../../overlay.js"
 import { useCompact } from "../../use-compact.js"
 import { PhoneFiles } from "./phone-files.js"
@@ -429,7 +434,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         {machine?.tabs.length ? <div className="room-view-tabs files-tabs" role="tablist" aria-label="Open files">
           {machine.tabs.map(path => <div key={path} className={`window-tab${machine.active === path ? " active" : ""}`}>
             <ActionControl action="files.tab"><button type="button" className="window-tab-main" role="tab" aria-selected={machine.active === path} data-files-tab={path} title={path} onClick={() => dispatch({ type: "open", kernel: kernel.id, path })}><span>{nameOf(path)}</span></button></ActionControl>
-            <ActionControl action="files.tab"><button type="button" className="window-tab-action window-tab-close" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path })}><Icon name="close" /></button></ActionControl>
+            <ActionControl action="files.tab"><ToolbarButton className="window-tab-action window-tab-close" label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path })}><Icon name="close" /></ToolbarButton></ActionControl>
           </div>)}
         </div> : null}
         <div className="files-viewer-pane">{viewer}</div>
@@ -445,25 +450,25 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   const showSyncControl = currentSync !== null || folderSyncs.length > 0 || (folder !== null && peerMachines.length > 0)
 
   return <div ref={root} className="files-window" tabIndex={-1} data-files-window {...(ownWindow ? cachedViewMarks("files", drawn) : {})} data-files-view={state.view} data-files-finder-mode={state.mode} onKeyDown={onKeyDown}>
-    <FilesToolbar phoneMenu={phone ? <ActionControl action="files.navigate"><button type="button" className="workflow-settings-button" data-phone-service-menu aria-label="Files navigation" onClick={() => setLocations(true)}><Icon name="folder" /></button></ActionControl> : null} picker={picker} view={state.view} mode={state.mode} setView={view => dispatch({ type: "view", kernel: kernel.id, view })} setMode={mode => dispatch({ type: "mode", mode })}
+    <FilesToolbar phoneMenu={phone ? <ActionControl action="files.navigate"><ToolbarButton className="workflow-settings-button" data-phone-service-menu label="Files navigation" onClick={() => setLocations(true)}><Icon name="folder" /></ToolbarButton></ActionControl> : null} picker={picker} view={state.view} mode={state.mode} setView={view => dispatch({ type: "view", kernel: kernel.id, view })} setMode={mode => dispatch({ type: "mode", mode })}
       canCopy={clipboardItems.length > 0} canPaste={clipboard !== null && folder !== null} canDownload={singleFile !== null}
       copy={copy} cut={cutSelection} paste={() => paste()} download={() => download()} upload={() => upload.current?.click()} pasteRef={setPasteButton} transfersRef={setTransfersButton}
       activeSync={currentSync} showSyncControl={showSyncControl} syncOpen={syncAnchor !== null} toggleSync={button => { setSyncAnchor(anchor => { const opening = anchor === null; if (opening) void files.refreshFolderSyncs().catch(() => { /* older kernels without folder sync stay quiet */ }); return opening ? button : null }) }}
       hasTransfers={rows.length > 0} progress={runningProgress(rows)} transfersOpen={transfersAnchor !== null} toggleTransfers={button => setTransfersAnchor(anchor => anchor ? null : button)} />
     {phone && locations && <Overlay label="Files navigation" className="phone-files-navigation" deferFocus="after-transition" onClose={() => setLocations(false)}>
       {picker}
-      {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <ActionControl key={path} action="files.navigate"><button type="button" className="nav-row nav-row-primary" aria-current={path === folder ? "location" : undefined} onClick={() => {
+      {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <ActionControl key={path} action="files.navigate"><NavRowButton className="nav-row-primary" aria-current={path === folder ? "location" : undefined} onClick={() => {
         if (folder) go(path)
         else dispatch({ type: "start", kernel: kernel.id, folder: path })
         setLocations(false)
-      }}><Icon name="folder" /><span>{path}</span></button></ActionControl>)}</nav>}
+      }}><Icon name="folder" /><span>{path}</span></NavRowButton></ActionControl>)}</nav>}
       <FilesLayouts phone view={state.view} mode={state.mode} setView={view => { dispatch({ type: "view", kernel: kernel.id, view }); setLocations(false) }} setMode={mode => { dispatch({ type: "mode", mode }); setLocations(false) }} />
       {state.view === "editor" && machine?.tabs.map(path => <div key={path} className="phone-file-row">
-        <ActionControl action="files.tab"><button type="button" data-files-tab={path} onClick={() => { dispatch({ type: "reveal", kernel: kernel.id, path }); setLocations(false) }}>{nameOf(path)}</button></ActionControl>
-        <ActionControl action="files.tab"><button type="button" aria-label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path, followActive: true })}><Icon name="close" /></button></ActionControl>
+        <ActionControl action="files.tab"><OpenArea data-files-tab={path} onClick={() => { dispatch({ type: "reveal", kernel: kernel.id, path }); setLocations(false) }}>{nameOf(path)}</OpenArea></ActionControl>
+        <ActionControl action="files.tab"><ToolbarButton label={`Close ${nameOf(path)}`} onClick={() => dispatch({ type: "closeTab", kernel: kernel.id, path, followActive: true })}><Icon name="close" /></ToolbarButton></ActionControl>
       </div>)}
     </Overlay>}
-    <input ref={upload} type="file" multiple hidden data-files-upload-input onChange={event => { uploadFiles([...(event.target.files ?? [])]); event.target.value = "" }} />
+    <FileInput ref={upload} multiple hidden data-files-upload-input onChange={event => { uploadFiles([...(event.target.files ?? [])]); event.target.value = "" }} />
     <>
       {phone ? null : folder && (drawn || pictured.current === kernel.id) ? <FilesPathBar folder={folder} go={go} drag={drag} typing={typingPath} setTyping={typing => { setTypingPath(typing); if (!typing) { typedAttempt.current++; actions.dismiss() } }} goTo={typed => void goToTyped.run(typed, ++typedAttempt.current)} refocus={() => root.current?.focus()} /> : <FilesPathPlace />}
       <div className="files-body" data-files-drop={folder !== null && drag.over === folder ? "" : undefined} {...drag.target(null)}
@@ -479,7 +484,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         {body}
       </div>
       {actions.notice ? <p className="files-notice" role="alert">{actions.notice}</p> : null}
-      {actions.trashed ? <p className="files-notice files-trashed" role="status" data-files-trashed>Moved to Trash{actions.trashed.kernelId !== kernel.id ? ` on ${names(actions.trashed.kernelId)}` : ""} <ActionControl action="files.entry"><button type="button" className="button-ghost button-compact" data-files-undo onClick={() => void actions.undoTrash()}>Undo</button></ActionControl></p> : null}
+      {actions.trashed ? <p className="files-notice files-trashed" role="status" data-files-trashed>Moved to Trash{actions.trashed.kernelId !== kernel.id ? ` on ${names(actions.trashed.kernelId)}` : ""} <ActionControl action="files.entry"><ActionButton kind="ghost" compact data-files-undo onClick={() => void actions.undoTrash()}>Undo</ActionButton></ActionControl></p> : null}
     </>
     {drag.hint && root.current ? <FilesDragHint host={root.current} {...drag.hint} /> : null}
     {menu && !menuExpired && root.current ? <FilesContextMenu host={root.current} at={menu} label={menu.entry?.name ?? "Files"} items={menuItems(menu.entry, menu.text)} close={() => setMenu(null)} /> : null}

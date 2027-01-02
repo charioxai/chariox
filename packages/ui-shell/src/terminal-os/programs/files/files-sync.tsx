@@ -4,6 +4,7 @@
 // Targets peers strictly by machine name, never raw kernel IDs.
 import { MenuChoice } from "../../../design-system/MenuChoice.js"
 import { ActionButton } from "../../../design-system/ActionButton.js"
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import { memo, useState, type FormEvent } from "react"
 import { plainKernelFailure, type CreateFolderSyncInput, type FolderSync, type FolderSyncPeer, type FolderSyncState } from "@chariox/terminal-domain"
 
@@ -175,9 +176,9 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
           const fullPath = joinSyncConflictPath(activeSync.path, rel)
           const originalName = conflictOriginalName(nameOf(fullPath))
           return <div key={rel} className="agent-option-choice files-sync-conflict-row" data-files-sync-conflict-row={rel}>
-            <button type="button" className="files-sync-conflict-name" data-files-sync-conflict={rel} title={rel} disabled={busy} onClick={() => revealFile(fullPath)}>
+            <OpenArea className="files-sync-conflict-name" data-files-sync-conflict={rel} title={rel} disabled={busy} onClick={() => revealFile(fullPath)}>
               <span className="files-name">{rel}</span>
-            </button>
+            </OpenArea>
             <div className="files-sync-conflict-actions">
               <ActionButton kind="secondary" compact data-files-sync-conflict-open={rel} disabled={busy} onClick={() => revealFile(fullPath)}>Open</ActionButton>
               {originalName ? <ActionButton kind="secondary" compact data-files-sync-conflict-keep={rel} disabled={busy} onClick={() => void run(() => keepConflict(fullPath, originalName))}>Keep this one</ActionButton> : null}
@@ -231,12 +232,12 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
         </label>
         <div className="files-sync-actions">
           <ActionButton kind="inverted" compact type="submit" data-files-sync-create disabled={busy || !remotePath.trim()}>Sync folder</ActionButton>
-          {close ? <button type="button" className="button-ghost button-compact" data-files-sync-create-cancel disabled={busy} onClick={close}>Cancel</button> : null}
+          {close ? <ActionButton kind="ghost" compact data-files-sync-create-cancel disabled={busy} onClick={close}>Cancel</ActionButton> : null}
         </div>
       </> : <>
         <p className="files-sync-note">Pair another machine to sync this folder.</p>
         {close ? <div className="files-sync-actions">
-          <button type="button" className="button-ghost button-compact" data-files-sync-close onClick={close}>Close</button>
+          <ActionButton kind="ghost" compact data-files-sync-close onClick={close}>Close</ActionButton>
         </div> : null}
       </>}
     </form> : null}
