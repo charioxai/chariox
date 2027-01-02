@@ -7,6 +7,7 @@ import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useContext, useState } from "react"
 import type { CollaborationLevel, KernelId, Navigator } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
+import { useHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { KernelStatus } from "./kernel-status.js"
 import { Overlay } from "./overlay.js"
@@ -14,6 +15,11 @@ import { PaneClipboardContext } from "./pane-clipboard.js"
 import { reportUiError } from "./ui-error.js"
 import { useCompact } from "./use-compact.js"
 import "./press-styles.js"
+
+export const roomInviteActionStyles = `
+.terminal-os [data-room-invite] [data-action="copy-invite-link"] { min-width: 12ch; justify-content: center; }
+.terminal-os [data-room-invite] .dialog-actions button[type="submit"] { min-width: 14ch; justify-content: center; }
+`
 
 const hour = 3_600_000
 const levels: readonly { readonly level: CollaborationLevel; readonly name: string; readonly line: string }[] = [
@@ -24,6 +30,7 @@ const levels: readonly { readonly level: CollaborationLevel; readonly name: stri
 const expiries = [{ ms: hour, label: "1 hour" }, { ms: 24 * hour, label: "1 day" }, { ms: 7 * 24 * hour, label: "7 days" }] as const
 
 export const RoomInvite = memo(function RoomInvite({ navigator, kernelId, roomId, title, close }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly title: string; readonly close: () => void }) {
+  useHeadStyle("room-invite-actions", roomInviteActionStyles)
   const compact = useCompact()
   const clipboard = useContext(PaneClipboardContext)
   const [level, setLevel] = useState<CollaborationLevel>("private"), [expiresInMs, setExpiresInMs] = useState<number>(24 * hour)
