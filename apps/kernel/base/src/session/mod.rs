@@ -8,7 +8,7 @@ mod agent_triggers;
 mod internal_prompts;
 pub use internal_prompts::{
     is_agent_inbox_prompt_id, is_internal_prompt_echo_id, is_internal_prompt_turn,
-    is_usage_resume_prompt_id, WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
+    is_usage_resume_prompt_id, USAGE_RESUME_PROMPT_PREFIX, WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
 };
 mod metaagent_task;
 mod owner;

@@ -4116,3 +4116,69 @@ async fn row2448_usage_limit_stop_holds_queued_followup_prompt() {
         "held follow-up stays queued behind the resumed turn until that turn finishes"
     );
 }
+
+#[tokio::test]
+async fn row2448_usage_limit_continue_on_starts_resume_ahead_of_held_queued_prompt() {
+    let team = team(config(UsageLimitResume::Ask), 1).await;
+    let session_id = team.session_id.clone();
+    let agent_id = team.lanes[0].agent_id.clone();
+
+    let attachment_id = team
+        .rt()
+        .owned
+        .attachment_store
+        .list_session_attachment_ids(&session_id)
+        .into_iter()
+        .next()
+        .expect("team attachment exists");
+    let followup = crate::session::PromptQueueItem::new(
+        "queued-behind-usage-limit-continue-on",
+        &attachment_id,
+        &agent_id,
+        "queued follow-up behind 429",
+        crate::session::PromptStatus::Queued,
+    );
+    team.rt()
+        .with_app_side_effect(|app| {
+            app.prompt_owner_submit_prepared_prompt(&session_id, followup, true)
+        })
+        .await
+        .expect("queue follow-up prompt");
+
+    team.hit_the_limit(0).await;
+    assert!(matches!(
+        team.stop(0).as_ref().map(|stop| &stop.state),
+        Some(UsageLimitStopState::Asking)
+    ));
+
+    let moved = team
+        .decide(
+            0,
+            crate::local::UsageLimitStopAction::ContinueOn {
+                account_profile: "backup-account".to_string(),
+            },
+        )
+        .await
+        .expect("continue_on must succeed when a follow-up prompt is held in the queue");
+    assert_eq!(moved.provider_account_profile(), "backup-account");
+    let_senders_run().await;
+
+    let snap = team
+        .rt()
+        .owned
+        .session_snapshot(&session_id)
+        .expect("session snapshot after continue_on");
+    let active = snap
+        .active_prompt_for_agent(&agent_id)
+        .expect("continue_on must start the resumed turn as active");
+    assert!(
+        crate::session::is_usage_resume_prompt_id(active.id()),
+        "continue_on must start the usage-resume turn ahead of the held follow-up, got active prompt {}",
+        active.id()
+    );
+    let queued = snap
+        .queued_prompts_for_agent(&agent_id)
+        .expect("held follow-up stays queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt(), "queued follow-up behind 429");
+}

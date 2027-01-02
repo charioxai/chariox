@@ -1070,7 +1070,7 @@ impl KernelRuntimeState {
         let mut prompt = crate::session::PromptQueueItem::new(
             format!(
                 "{}{}-{}",
-                crate::runtime::prompt_state::USAGE_RESUME_PROMPT_PREFIX,
+                crate::session::USAGE_RESUME_PROMPT_PREFIX,
                 agent.id(),
                 crate::session::unix_epoch_ms()
             ),
@@ -1202,7 +1202,13 @@ impl KernelRuntimeState {
                 )
                 .await?;
                 let agent = owned.agent_store.get_agent(agent_id)?;
-                self.resume_stopped_agent_now(&agent, now).await?;
+                if !self
+                    .resume_stopped_agent_now_if_claimed(&agent, now)
+                    .await?
+                    && agent.remote_execution().is_none()
+                {
+                    self.spawn_idle_local_prompt_queue_promotion(session_id, agent_id)?;
+                }
             }
         }
         owned.agent_store.get_agent(agent_id)
@@ -1228,12 +1234,23 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         now: u64,
     ) -> Result<(), DaemonError> {
+        let _ = self.resume_stopped_agent_now_if_claimed(agent, now).await?;
+        Ok(())
+    }
+
+    async fn resume_stopped_agent_now_if_claimed(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        now: u64,
+    ) -> Result<bool, DaemonError> {
         if let Some((taken, pace_gen)) =
             self.claim_resume(agent, now, ResumeReason::Decided).await?
         {
             self.spawn_resume(agent.clone(), taken, now, pace_gen);
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(())
     }
 }
 
