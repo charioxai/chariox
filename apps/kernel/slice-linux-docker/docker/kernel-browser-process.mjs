@@ -30,6 +30,7 @@ function platformPolicy(platform) {
 // A cold Chromium on a busy host answers its first command after several seconds; later
 // commands keep the running browser's request bound.
 const STARTUP_ANSWER_MS = 30_000;
+const KEYCHAIN_PROBE_MS = 4_000;
 // Row 2072: the supervisor reports the browser's end at once. This look is only for a supervisor that cannot (it is stopped).
 const BROWSER_LOOK_MS = 5000;
 export function headlessLaunch(platform, environment) { return platformPolicy(platform).headless(environment); }
@@ -133,10 +134,13 @@ export function ownedBrowserPid(processInfo, owned) {
 }
 
 export class HostChromium {
-  constructor(root, { environment = process.env, appStorageRoot } = {}) {
+  constructor(root, { environment = process.env, appStorageRoot, keychainPromptWaiting = null, startupAnswerMs = STARTUP_ANSWER_MS, keychainProbeMs = KEYCHAIN_PROBE_MS } = {}) {
     this.root = root;
     this.appStorageRoot = appStorageRoot;
     this.environment = environment;
+    this.keychainPromptWaiting = keychainPromptWaiting ?? ((opts = {}) => macos.isKeychainPromptWaiting({ environment: this.environment, ...opts }));
+    this.startupAnswerMs = startupAnswerMs;
+    this.keychainProbeMs = keychainProbeMs;
     this.child = null;
     this.browserPid = null;
     this.lastExit = null;
@@ -187,7 +191,12 @@ export class HostChromium {
   async start({ preserveDesktop = false, windowLayout = null } = {}) {
     const keepDesktop = preserveDesktop && this.desktop?.isLive?.() === true;
     if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
-      if (this.connection?.isOpen()) return this.connection;
+      if (this.connection?.isOpen()) {
+        if (this.activeLaunch && !this.activeLaunch.started) {
+          return await this.finishStartup(this.child, this.connection, this.activeLaunch, { keepDesktop });
+        }
+        return this.connection;
+      }
       await this.stop(this.connection, { preserveDesktop: keepDesktop });
     }
     // MP-08/MP-11: settle a previously owned display before failed recovery.
@@ -282,10 +291,14 @@ export class HostChromium {
     this.child = child;
     child.on('error', () => {});
     // MP-11: startup and runtime stderr remain bounded in memory and raw text is never logged/replied.
-    let startupStderr='', spawnCode;
     const launchState = {
       started: false,
       stopping: false,
+      waitingForKeychain: false,
+      startedAtMs: Date.now(),
+      startupStderr: '',
+      spawnCode: undefined,
+      readReports: null,
       stderr: '',
       observedCode: null,
       observedSignal: null,
@@ -319,7 +332,7 @@ export class HostChromium {
     };
     const collectStderr = chunk => {
       const piece = chunk.toString('utf8');
-      if (!launchState.started && startupStderr.length < 8192) startupStderr += piece.slice(0, 8192 - startupStderr.length);
+      if (!launchState.started && launchState.startupStderr.length < 8192) launchState.startupStderr += piece.slice(0, 8192 - launchState.startupStderr.length);
       launchState.stderr = (launchState.stderr + piece).slice(-8192);
       readReports();
     };
@@ -376,7 +389,8 @@ export class HostChromium {
         launchState.cdpTimer.unref?.();
       }
     });
-    child.once('error', error => { spawnCode=error.code; resolveExitWaiters(); void connection.close('browser_exited'); });
+    launchState.readReports = readReports;
+    child.once('error', error => { launchState.spawnCode = error.code; resolveExitWaiters(); void connection.close('browser_exited'); });
     child.once('exit', (code, signal) => {
       clearTimeout(launchState.cdpTimer); launchState.cdpTimer = null;
       const finalCode = launchState.observedCode ?? code;
@@ -385,27 +399,77 @@ export class HostChromium {
       resolveExitWaiters();
       void connection.close('browser_exited');
     });
+    if (this.desktop?.binding()) {
+      try { await this.desktop.recordOwned(child, true); }
+      catch (startupError) {
+        launchState.stopping = true;
+        await this.stop(this.connection, { preserveDesktop: keepDesktop });
+        const code = browserLaunchFailureReason(launchState.startupStderr, launchState.spawnCode, startupError?.code);
+        launchState.startupStderr = '';
+        process.stderr.write(`CHARIOX-LOG browser_launch_failed ${code}\n`);
+        throw Object.assign(new Error('MD-2: host Chromium launch failed'), { code });
+      }
+    }
+    return await this.finishStartup(child, connection, launchState, { keepDesktop });
+  }
+  async finishStartup(child, connection, launchState, { keepDesktop = false } = {}) {
+    const wasWaitingForKeychain = launchState.waitingForKeychain === true;
+    const timeoutMs = wasWaitingForKeychain ? this.keychainProbeMs : this.startupAnswerMs;
+    const promptOpts = { startedAfterMs: launchState.startedAtMs ?? Date.now(), chromePid: child.pid };
+    const probeAbort = new AbortController();
+    let keychainAborted = false;
+    let settled = false;
+    const probeTimer = !wasWaitingForKeychain && this.keychainProbeMs < timeoutMs
+      ? setTimeout(() => {
+        void this.keychainPromptWaiting(promptOpts).catch(() => false).then(waiting => {
+          if (waiting && !settled && child.exitCode === null && child.signalCode === null && connection.isOpen?.() !== false) {
+            keychainAborted = true;
+            probeAbort.abort();
+          }
+        });
+      }, this.keychainProbeMs)
+      : null;
+    probeTimer?.unref?.();
     try {
-      if (this.desktop?.binding()) await this.desktop.recordOwned(child, true);
-      await connection.send('Browser.getVersion', {}, undefined, { timeoutMs: STARTUP_ANSWER_MS });
+      await connection.send('Browser.getVersion', {}, undefined, { timeoutMs, signal: probeAbort.signal });
+      settled = true;
       if (this.desktop?.binding()) {
         const owned = await this.desktop.browserProcesses();
         this.browserPid = ownedBrowserPid((await connection.send('SystemInfo.getProcessInfo')).processInfo, owned);
         this.watchBrowserProcess(connection, owned.find(item => item.pid === this.browserPid));
       } else this.browserPid = child.pid;
       launchState.started = true;
-      startupStderr = '';
+      launchState.waitingForKeychain = false;
+      launchState.startupStderr = '';
       this.lastExit = null;
-      readReports();
+      launchState.readReports?.();
       return connection;
-    }
-    catch(startupError){
+    } catch (startupError) {
+      settled = true;
+      const stillAlive = child.exitCode === null && child.signalCode === null && connection.isOpen?.() !== false;
+      // Row 2647: when a macOS SecurityAgent started at or after our Chrome blocks startup CDP
+      // while Chrome stays alive, keep Chrome running so the person can answer the Keychain window
+      // and continue on the same connection. Once SecurityAgent leaves, grant a fresh startupAnswerMs
+      // window so a genuinely hung Chrome still terminates as browser_startup_timeout and recovers.
+      if (stillAlive && (keychainAborted || (startupError?.code === 'browser_cdp_timeout' && await this.keychainPromptWaiting(promptOpts).catch(() => false)))) {
+        launchState.waitingForKeychain = true;
+        throw Object.assign(new Error('MD-2: host Chromium launch waiting for macOS Keychain'), { code: 'browser_macos_keychain_waiting' });
+      }
+      if (stillAlive && wasWaitingForKeychain && startupError?.code === 'browser_cdp_timeout') {
+        clearTimeout(probeTimer);
+        launchState.waitingForKeychain = false;
+        return await this.finishStartup(child, connection, launchState, { keepDesktop });
+      }
       launchState.stopping = true;
+      launchState.waitingForKeychain = false;
       await this.stop(this.connection, { preserveDesktop: keepDesktop });
-      const code=browserLaunchFailureReason(startupStderr,spawnCode,startupError?.code);startupStderr='';
+      const code = browserLaunchFailureReason(launchState.startupStderr, launchState.spawnCode, startupError?.code);
+      launchState.startupStderr = '';
       // Once per failed launch, class only: the startup text itself is never logged.
       process.stderr.write(`CHARIOX-LOG browser_launch_failed ${code}\n`);
-      throw Object.assign(new Error('MD-2: host Chromium launch failed'),{code});
+      throw Object.assign(new Error('MD-2: host Chromium launch failed'), { code });
+    } finally {
+      clearTimeout(probeTimer);
     }
   }
   async stop(connection = this.connection, { preserveDesktop = false } = {}) {

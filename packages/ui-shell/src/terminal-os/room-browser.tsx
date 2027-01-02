@@ -252,7 +252,7 @@ const RoomBrowser = memo(function RoomBrowser(props: Omit<Parameters<typeof Kern
 
 export default RoomBrowser
 
-const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, navigator, kernelId, roomId, ownerScope, agents, focused, visible = true, suspendWhenHidden, showTab, onShown, hasCardPage = false, onSwitchView }: { readonly chooseRoom?: (() => void) | undefined; readonly selectedTab?: RoomBrowserPage | null; readonly interactions?: readonly RoomInteraction[]; readonly showTab?: ShowRequest | null; readonly onShown?: (nonce: number) => void; readonly host: RoomBrowserHost; readonly navigator?: Pick<Navigator, "watchKernelFeed"> | undefined; readonly kernelId: KernelId; readonly roomId: string | null; readonly ownerScope?: "person"; readonly name: string; readonly agents: readonly Pick<RoomAgent, "id" | "name" | "status">[]; readonly focused: boolean; readonly visible?: boolean; readonly suspendWhenHidden?: boolean; readonly hasCardPage?: boolean; readonly onSwitchView?: (mode: "room" | "card") => void }) {
+const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, navigator, kernelId, roomId, ownerScope, agents, focused, visible = true, suspendWhenHidden, showTab, onShown, hasCardPage = false, onSwitchView }: { readonly chooseRoom?: (() => void) | undefined; readonly selectedTab?: RoomBrowserPage | null; readonly interactions?: readonly RoomInteraction[]; readonly showTab?: ShowRequest | null; readonly onShown?: (nonce: number) => void; readonly host: RoomBrowserHost; readonly navigator?: (Pick<Navigator, "watchKernelFeed"> & Partial<Pick<Navigator, "kernels">>) | undefined; readonly kernelId: KernelId; readonly roomId: string | null; readonly ownerScope?: "person"; readonly name: string; readonly agents: readonly Pick<RoomAgent, "id" | "name" | "status">[]; readonly focused: boolean; readonly visible?: boolean; readonly suspendWhenHidden?: boolean; readonly hasCardPage?: boolean; readonly onSwitchView?: (mode: "room" | "card") => void }) {
   const compact = useCompact()
   const screenLocked = useScreenLocked()
   const screenBlanked = useScreenBlanked()
@@ -306,6 +306,8 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
   }, [selectedTab?.tabId, selectedTab?.interactionId])
   const parkKey = roomId ?? (ownerScope ? PERSON_BROWSER_KEY : "default")
   const scope = `${kernelId}\0${parkKey}`
+  const navigatorRef = useRef(navigator)
+  navigatorRef.current = navigator
   const makeFreshBrowser = (): Browser => {
     const entry: Browser = {
       scope,
@@ -314,6 +316,7 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
       controller: new KernelBrowserController({
         client: () => entry.client,
         bindingKey: () => JSON.stringify([kernelId]),
+        machineName: () => navigatorRef.current?.kernels?.get?.().byId?.[kernelId]?.name,
         withoutBand: true,
         ...(roomId ? { roomId } : {}),
         ...(ownerScope ? { ownerScope } : {}),

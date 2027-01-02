@@ -19,7 +19,7 @@ import { supportsBrowserChromePopups, supportsBrowserLiveResize, supportsPointer
 import { BrowserResize, type BrowserResizeCache } from "./browser-resize.js"
 import type { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic } from "./diagnostics.js"
-import { browserResizeFailure } from "./failure-wording.js"
+import { browserResizeFailure, isMacosKeychainNotice } from "./failure-wording.js"
 import type { DisplayReadiness } from "./display-readiness.js"
 import { browserPageGeometry, browserMirrorProjection } from "./browser-page-geometry.js"
 import { AgentPointer, type AgentPointerShown } from "./AgentPointer.js"
@@ -87,7 +87,7 @@ export class SurfacePlayback {
 }
 
 const LOST_TYPING_NOTICE_MS=12_000
-export const BrowserPageSurface = memo(function BrowserPageSurface({view,kernelId,roomId=null,paneSize=null,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,kernelId,roomId=null,paneSize=null,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,pointer=null,quiet=false,keychainWaiting=null,machineName,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; kernelId?: string; roomId?: string | null; paneSize?: PictureSize | null; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
@@ -103,6 +103,10 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,kernelI
   pointer?: AgentPointerShown | null
   /** The Room's Browser view draws no failure sentence: an interruption reaches onError (the host logs it) and the paint mode only. A lost press or choice reaches onInputLost too; lost typing is drawn here. */
   quiet?: boolean
+  /** Row 2647: macOS key store wait notice from controller; replaces "Loading page…" before first paint. */
+  keychainWaiting?: string | null
+  /** Row 2647: human-readable machine name for macOS key store waiting notices. */
+  machineName?(): string | null | undefined
   /** A popup crops this shared viewport without resizing the source Tab. Input still uses full-page CSS coordinates.
    *  The crop is the shown, interactive surface of its popup, so it takes input although it is not the current Tab. */
   fixedViewport?: { width: number; height: number }
@@ -163,6 +167,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,kernelI
   const screenLockedRef=useRef(screenLocked);screenLockedRef.current=screenLocked
   const identityProps=useRef({kernelId,roomId,paneSize});identityProps.current={kernelId,roomId,paneSize}
   const drawnRef=useRef<{ readonly kernel: string; readonly roomId: string | null; readonly tabId: string; readonly generation: number; readonly documentId: string; readonly url: string; readonly size: PictureSize } | null>(null)
+  const machineNameRef=useRef(machineName);machineNameRef.current=machineName
   const activity=useRef(onActivity);activity.current=onActivity
   const grace=useRef({ms:FOLLOW_GRACE_MS})
   const [followEpoch,setFollowEpoch]=useState(0)
@@ -327,7 +332,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,kernelI
       drawnRef.current={kernel,roomId:resolveRoom(),tabId:boundTabId,generation:boundGeneration,documentId:docId,url:latest.current.tab.url,size:{width,height}}
     }
     drawnRef.current=null
-    runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
+    runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,machineName:()=>machineNameRef.current?.(),retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
       onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active){notifyEmbeddedUserActivity(root.ownerDocument);activity.current?.(latest.current)}};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
@@ -401,10 +406,10 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,kernelI
     }).filter((doc): doc is Document => Boolean(doc))
     : undefined
   return <div ref={host} className="kernel-browser-page-surface" data-paint-mode={mode??"loading"} data-browser-tab={view.tab.tab_id} data-browser-document={view.tab.document_id} data-browser-url={view.tab.url}>
-    {!quiet&&(mode==="unavailable"||mode==="recovering") ? <p className="kernel-browser-recovery" role="status">{failure}</p> : null}
+    {(!quiet||isMacosKeychainNotice(failure))&&(mode==="unavailable"||mode==="recovering") ? <p className="kernel-browser-recovery" role="status">{keychainWaiting&&isMacosKeychainNotice(failure)?keychainWaiting:failure}</p> : null}
     {/* Row 1666: also in the quiet Room view, which draws no other failure: nothing else shows that typed letters are gone. */}
     {lostTyping ? <p className="kernel-browser-notice kernel-browser-typing-lost" role="alert">{lostTyping}</p> : null}
-    {mode===null?picture?<img className="kernel-browser-page-picture" alt="" draggable={false} src={picture} ref={element=>{if(element)excludeCaptureNode(element)}} />:<BrowserPagePlaceholder role="status">Loading page…</BrowserPagePlaceholder>:null}
+    {mode===null?keychainWaiting?<BrowserPagePlaceholder role="status">{keychainWaiting}</BrowserPagePlaceholder>:picture?<img className="kernel-browser-page-picture" alt="" draggable={false} src={picture} ref={element=>{if(element)excludeCaptureNode(element)}} />:<BrowserPagePlaceholder role="status">Loading page…</BrowserPagePlaceholder>:null}
     {/* The registered surface stays interactive on every tab, including agent-opened tabs. */}
     <div ref={inputs} className="kernel-browser-page-inputs" />
     {pointer&&placed?<div className="kernel-browser-page-pointer"><AgentPointer pointer={pointer} left={placed.left+pointer.x*placed.scale} top={placed.top+pointer.y*placed.scale} /></div>:null}

@@ -354,7 +354,7 @@ export class BrowserCdpClient {
     }
   }
 
-  async close() {
+  async close({ closeConnection = true } = {}) {
     this.closed = true;
     this.deferredOpenOptionsByTarget.clear();
     await this.webBotAuth.clearAll();
@@ -362,7 +362,7 @@ export class BrowserCdpClient {
     this.memory.close();
     const connection = this.invalidateConnection(undefined, { preserveFrameSessions: true });
     await this.frameSessions.close();
-    if (connection) await connection.close();
+    if (closeConnection && connection) await connection.close();
   }
 
   async withCookieWritersQuiesced(operation) {
@@ -689,7 +689,7 @@ export class BrowserCdpClient {
           load_error: loadError,
         });
       } catch (error) {
-        this.openNavigationOutcomesByTarget.set(targetId, navigationStillLoading(error) ? { loader_id: null, still_loading: true } : {
+        this.openNavigationOutcomesByTarget.set(targetId, navigationStillLoading(error) ? { loader_id: null, still_loading: true, still_loading_error: error } : {
           loader_id: null,
           load_error: classifyNavigationLoadError({
             errorText: error?.message || "navigation_failed",
@@ -765,7 +765,8 @@ export class BrowserCdpClient {
         await this.frameSessions.removeTarget(targetId);
       }
       if (sessionId) {
-        await connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+        const detach = connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+        if (error?.code !== "browser_cdp_timeout") await detach;
       }
       throw error;
     }

@@ -723,3 +723,298 @@ test('row 2406: launchArguments passes saved windowLayout to --window-size and k
  const defaultArgs = launchArguments('/private', false, true, 1, [], [], true, [], null);
  assert(defaultArgs.includes(`--window-size=${displayGeometry.width},${displayGeometry.height + chromeBandHeight}`));
 });
+
+test('row 2647: isKeychainPromptWaiting detects macOS SecurityAgent only on darwin and never false-positives on Linux or helper names', async () => {
+ const macos = await import('./kernel-browser-macos.mjs');
+ assert.equal(typeof macos.isKeychainPromptWaiting, 'function');
+ let called = 0;
+ assert.equal(await macos.isKeychainPromptWaiting({ platform: 'linux', runCommand: async () => { called++; return { stdout: 'SecurityAgent\n' }; } }), false);
+ assert.equal(called, 0, 'non-darwin never spawns ps');
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  runCommand: async (cmd, args) => {
+   assert.equal(cmd, '/bin/ps');
+   assert.deepEqual(args, ['-axo', 'comm=']);
+   return { stdout: '/usr/sbin/syslogd\n/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent\n' };
+  },
+ }), true);
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  runCommand: async () => ({ stdout: 'launchd\nSecurityAgent\n' }),
+ }), true);
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  runCommand: async () => ({ stdout: '/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/XPCServices/SecurityAgentHelper.xpc/Contents/MacOS/SecurityAgentHelper\nMySecurityAgent\nGoogle Chrome\n' }),
+ }), false);
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  runCommand: async () => { throw new Error('ps failed'); },
+ }), false);
+});
+
+test('row 2647: HostChromium keeps Chrome alive across startup Keychain waits and completes on the same connection once answered', async () => {
+ const { HostChromium } = await import('./kernel-browser-process.mjs');
+ const { BrowserControllerError } = await import('./browser-controller-cdp.mjs');
+ let keychainOpen = true;
+ let versionCalls = 0;
+ let stops = 0;
+ const host = new HostChromium('/unused', {
+  keychainPromptWaiting: async () => keychainOpen,
+  keychainProbeMs: 25,
+  startupAnswerMs: 200,
+ });
+ host.stop = async () => { stops++; };
+ const child = { pid: 424242, exitCode: null, signalCode: null };
+ const connection = {
+  isOpen: () => true,
+  send: async (method, _params, _session, { timeoutMs, signal } = {}) => {
+   if (method === 'Browser.getVersion') {
+    versionCalls++;
+    if (!keychainOpen) return { product: 'Chrome/155' };
+    return await new Promise((_resolve, reject) => {
+     const onAbort = () => { clearTimeout(t); reject(Object.assign(new Error('aborted'), { code: 'browser_action_cancelled' })); };
+     const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); reject(new BrowserControllerError('browser_cdp_timeout', `browser CDP method ${method} timed out after ${timeoutMs}ms`)); }, timeoutMs ?? 200);
+     signal?.addEventListener('abort', onAbort, { once: true });
+    });
+   }
+   return {};
+  },
+ };
+ const launchState = { started: false, stopping: false, observedCode: null, observedSignal: null, cdpCloseReason: null, stderr: '', cdpTimer: null, exitWaiters: [], exitResolved: false, loggedExit: false, startupStderr: '', spawnCode: undefined, waitingForKeychain: false };
+ host.child = child;
+ host.connection = connection;
+ host.activeLaunch = launchState;
+
+ await assert.rejects(host.start(), { code: 'browser_macos_keychain_waiting' });
+ assert.equal(stops, 0, 'startup Keychain wait must never kill Chrome');
+ assert.equal(host.child, child);
+ assert.equal(host.connection, connection);
+ assert.equal(launchState.started, false);
+
+ // Answering the stand-in Keychain window lets the next start() complete on the exact same live connection.
+ keychainOpen = false;
+ const live = await host.start();
+ assert.equal(live, connection);
+ assert.equal(stops, 0);
+ assert.equal(launchState.started, true);
+ assert.ok(versionCalls >= 2);
+});
+
+test('row 2647: isKeychainPromptWaiting ignores SecurityAgent older than our Chrome launch and matches one started at or after Chrome launch', async () => {
+ const macos = await import('./kernel-browser-macos.mjs');
+ const chromeLaunchMs = Date.parse('Fri Jan  1 23:30:10 2027');
+ const olderPs = [
+  '  100 Fri Jan  1 23:25:00 2027 /System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent',
+  '  4242 Fri Jan  1 23:30:10 2027 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+ ].join('\n');
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  startedAfterMs: chromeLaunchMs,
+  chromePid: 4242,
+  runCommand: async (cmd, args) => {
+   assert.equal(cmd, '/bin/ps');
+   assert.deepEqual(args, ['-axo', 'pid=,lstart=,comm=']);
+   return { stdout: olderPs };
+  },
+ }), false, 'SecurityAgent started before our Chrome must never count as ours');
+
+ const youngerPs = [
+  '  100 Fri Jan  1 23:25:00 2027 /System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent',
+  '  4242 Fri Jan  1 23:30:10 2027 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '  4300 Fri Jan  1 23:30:12 2027 /System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent',
+ ].join('\n');
+ assert.equal(await macos.isKeychainPromptWaiting({
+  platform: 'darwin',
+  startedAfterMs: chromeLaunchMs,
+  chromePid: 4242,
+  runCommand: async () => ({ stdout: youngerPs }),
+ }), true, 'SecurityAgent started after our Chrome must count as ours');
+});
+
+test('row 2647: finishStartup with older SecurityAgent and slow start opens normally without Keychain notice', async () => {
+ const { HostChromium } = await import('./kernel-browser-process.mjs');
+ const { BrowserControllerError } = await import('./browser-controller-cdp.mjs');
+ const macos = await import('./kernel-browser-macos.mjs');
+ const launchedAt = Date.parse('Fri Jan  1 23:30:10 2027');
+ const olderPs = [
+  '  100 Fri Jan  1 23:25:00 2027 /System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent',
+  '  4242 Fri Jan  1 23:30:10 2027 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+ ].join('\n');
+ let stops = 0;
+ const host = new HostChromium('/unused', {
+  keychainPromptWaiting: (opts) => macos.isKeychainPromptWaiting({ platform: 'darwin', runCommand: async () => ({ stdout: olderPs }), ...opts }),
+  keychainProbeMs: 20,
+  startupAnswerMs: 200,
+ });
+ host.stop = async () => { stops++; };
+ const child = { pid: 4242, exitCode: null, signalCode: null };
+ const connection = {
+  isOpen: () => true,
+  send: async (method, _params, _session, { timeoutMs, signal } = {}) => {
+   if (method === 'Browser.getVersion') {
+    return await new Promise((resolve, reject) => {
+     const onAbort = () => { clearTimeout(t1); clearTimeout(t2); reject(Object.assign(new Error('aborted'), { code: 'browser_action_cancelled' })); };
+     const t1 = setTimeout(() => { clearTimeout(t2); signal?.removeEventListener('abort', onAbort); resolve({ product: 'Chrome/155' }); }, 60);
+     const t2 = setTimeout(() => { clearTimeout(t1); signal?.removeEventListener('abort', onAbort); reject(new BrowserControllerError('browser_cdp_timeout', 'timeout')); }, timeoutMs ?? 200);
+     signal?.addEventListener('abort', onAbort, { once: true });
+    });
+   }
+   return {};
+  },
+ };
+ const launchState = { started: false, stopping: false, observedCode: null, observedSignal: null, cdpCloseReason: null, stderr: '', cdpTimer: null, exitWaiters: [], exitResolved: false, loggedExit: false, startupStderr: '', spawnCode: undefined, waitingForKeychain: false, startedAtMs: launchedAt };
+ host.child = child;
+ host.connection = connection;
+ host.activeLaunch = launchState;
+
+ const live = await host.start();
+ assert.equal(live, connection, 'slow start with older SecurityAgent must open normally');
+ assert.equal(stops, 0);
+ assert.equal(launchState.waitingForKeychain, false);
+ assert.equal(launchState.started, true);
+});
+
+test('row 2647: finishStartup with older SecurityAgent and hanging Chrome ends as browser_startup_timeout and never loops on Keychain wait', async () => {
+ const { HostChromium } = await import('./kernel-browser-process.mjs');
+ const { BrowserControllerError } = await import('./browser-controller-cdp.mjs');
+ const macos = await import('./kernel-browser-macos.mjs');
+ const launchedAt = Date.parse('Fri Jan  1 23:30:10 2027');
+ const olderPs = [
+  '  100 Fri Jan  1 23:25:00 2027 /System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent',
+  '  4242 Fri Jan  1 23:30:10 2027 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+ ].join('\n');
+ let stops = 0;
+ const host = new HostChromium('/unused', {
+  keychainPromptWaiting: (opts) => macos.isKeychainPromptWaiting({ platform: 'darwin', runCommand: async () => ({ stdout: olderPs }), ...opts }),
+  keychainProbeMs: 20,
+  startupAnswerMs: 70,
+ });
+ host.stop = async () => { stops++; host.child = null; host.connection = null; host.activeLaunch = null; };
+ const makeHanging = () => {
+  const child = { pid: 4242, exitCode: null, signalCode: null };
+  const connection = {
+   isOpen: () => true,
+   send: async (method, _params, _session, { timeoutMs, signal } = {}) => {
+    if (method === 'Browser.getVersion') {
+     return await new Promise((_resolve, reject) => {
+      const onAbort = () => { clearTimeout(t); reject(Object.assign(new Error('aborted'), { code: 'browser_action_cancelled' })); };
+      const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); reject(new BrowserControllerError('browser_cdp_timeout', 'timeout')); }, timeoutMs ?? 70);
+      signal?.addEventListener('abort', onAbort, { once: true });
+     });
+    }
+    return {};
+   },
+  };
+  const launchState = { started: false, stopping: false, observedCode: null, observedSignal: null, cdpCloseReason: null, stderr: '', cdpTimer: null, exitWaiters: [], exitResolved: false, loggedExit: false, startupStderr: '', spawnCode: undefined, waitingForKeychain: false, startedAtMs: launchedAt };
+  host.child = child; host.connection = connection; host.activeLaunch = launchState;
+  return launchState;
+ };
+ // Three consecutive hangs with an older SecurityAgent all fail with browser_startup_timeout and stop Chrome (allowing host rebuild after 3).
+ for (let attempt = 1; attempt <= 3; attempt++) {
+  const st = makeHanging();
+  await assert.rejects(host.start(), { code: 'browser_startup_timeout' }, `attempt ${attempt} must fail with browser_startup_timeout`);
+  assert.equal(st.waitingForKeychain, false);
+ }
+ assert.equal(stops, 3, 'every hanging start with an older SecurityAgent must stop Chrome so recovery/rebuild runs');
+});
+
+test('row 2647: finishStartup with younger SecurityAgent answered after two minutes keeps the same Chrome and continues', async () => {
+ const { HostChromium } = await import('./kernel-browser-process.mjs');
+ const { BrowserControllerError } = await import('./browser-controller-cdp.mjs');
+ const macos = await import('./kernel-browser-macos.mjs');
+ const launchedAt = Date.parse('Fri Jan  1 23:30:10 2027');
+ const youngerPs = [
+  '  4242 Fri Jan  1 23:30:10 2027 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '  4300 Fri Jan  1 23:30:12 2027 /System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent',
+ ].join('\n');
+ let youngerOpen = true;
+ let stops = 0;
+ const host = new HostChromium('/unused', {
+  keychainPromptWaiting: (opts) => macos.isKeychainPromptWaiting({ platform: 'darwin', runCommand: async () => ({ stdout: youngerOpen ? youngerPs : '  4242 Fri Jan  1 23:30:10 2027 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n' }), ...opts }),
+  keychainProbeMs: 15,
+  startupAnswerMs: 80,
+ });
+ host.stop = async () => { stops++; };
+ const child = { pid: 4242, exitCode: null, signalCode: null };
+ const connection = {
+  isOpen: () => true,
+  send: async (method, _params, _session, { timeoutMs, signal } = {}) => {
+   if (method === 'Browser.getVersion') {
+    if (!youngerOpen) return { product: 'Chrome/155' };
+    return await new Promise((_resolve, reject) => {
+     const onAbort = () => { clearTimeout(t); reject(Object.assign(new Error('aborted'), { code: 'browser_action_cancelled' })); };
+     const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); reject(new BrowserControllerError('browser_cdp_timeout', 'timeout')); }, timeoutMs ?? 80);
+     signal?.addEventListener('abort', onAbort, { once: true });
+    });
+   }
+   return {};
+  },
+ };
+ const launchState = { started: false, stopping: false, observedCode: null, observedSignal: null, cdpCloseReason: null, stderr: '', cdpTimer: null, exitWaiters: [], exitResolved: false, loggedExit: false, startupStderr: '', spawnCode: undefined, waitingForKeychain: false, startedAtMs: launchedAt };
+ host.child = child; host.connection = connection; host.activeLaunch = launchState;
+
+ // Repeated polls across a long wait (e.g. >2 min) keep the same Chrome alive while younger SecurityAgent is present.
+ for (let poll = 0; poll < 5; poll++) {
+  await assert.rejects(host.start(), { code: 'browser_macos_keychain_waiting' });
+  assert.equal(stops, 0);
+  assert.equal(host.child, child);
+ }
+ // Answering after two minutes lets the exact same Chrome continue.
+ youngerOpen = false;
+ const live = await host.start();
+ assert.equal(live, connection);
+ assert.equal(stops, 0);
+ assert.equal(launchState.started, true);
+});
+
+test('row 2647: finishStartup with younger SecurityAgent that goes away while Chrome still hangs resets startup timeout and ends as browser_startup_timeout', async () => {
+ const { HostChromium } = await import('./kernel-browser-process.mjs');
+ const { BrowserControllerError } = await import('./browser-controller-cdp.mjs');
+ const macos = await import('./kernel-browser-macos.mjs');
+ const launchedAt = Date.parse('Fri Jan  1 23:30:10 2027');
+ const youngerPs = [
+  '  4242 Fri Jan  1 23:30:10 2027 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '  4300 Fri Jan  1 23:30:12 2027 /System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent',
+ ].join('\n');
+ let youngerOpen = true;
+ let stops = 0;
+ const timeoutsSeen = [];
+ const host = new HostChromium('/unused', {
+  keychainPromptWaiting: (opts) => macos.isKeychainPromptWaiting({ platform: 'darwin', runCommand: async () => ({ stdout: youngerOpen ? youngerPs : '  4242 Fri Jan  1 23:30:10 2027 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n' }), ...opts }),
+  keychainProbeMs: 15,
+  startupAnswerMs: 75,
+ });
+ host.stop = async () => { stops++; host.child = null; host.connection = null; host.activeLaunch = null; };
+ const child = { pid: 4242, exitCode: null, signalCode: null };
+ const connection = {
+  isOpen: () => true,
+  send: async (method, _params, _session, { timeoutMs, signal } = {}) => {
+   if (method === 'Browser.getVersion') {
+    timeoutsSeen.push(timeoutMs);
+    return await new Promise((_resolve, reject) => {
+     const onAbort = () => { clearTimeout(t); reject(Object.assign(new Error('aborted'), { code: 'browser_action_cancelled' })); };
+     const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); reject(new BrowserControllerError('browser_cdp_timeout', 'timeout')); }, timeoutMs ?? 75);
+     signal?.addEventListener('abort', onAbort, { once: true });
+    });
+   }
+   return {};
+  },
+ };
+ const launchState = { started: false, stopping: false, observedCode: null, observedSignal: null, cdpCloseReason: null, stderr: '', cdpTimer: null, exitWaiters: [], exitResolved: false, loggedExit: false, startupStderr: '', spawnCode: undefined, waitingForKeychain: false, startedAtMs: launchedAt };
+ host.child = child; host.connection = connection; host.activeLaunch = launchState;
+
+ // Phase 1: younger SecurityAgent is present -> browser_macos_keychain_waiting, Chrome kept alive.
+ await assert.rejects(host.start(), { code: 'browser_macos_keychain_waiting' });
+ assert.equal(stops, 0);
+ assert.equal(launchState.waitingForKeychain, true);
+
+ // Phase 2: younger SecurityAgent goes away while Chrome still hangs -> gets a fresh startupAnswerMs window, then ends as browser_startup_timeout and stops Chrome.
+ youngerOpen = false;
+ const t0 = Date.now();
+ await assert.rejects(host.start(), { code: 'browser_startup_timeout' });
+ const elapsed = Date.now() - t0;
+ assert.ok(elapsed >= 70, `must grant a fresh startupAnswerMs window after SecurityAgent leaves (elapsed=${elapsed}ms)`);
+ assert.ok(timeoutsSeen.includes(75), `must re-arm full startupAnswerMs (75ms) after SecurityAgent leaves: ${JSON.stringify(timeoutsSeen)}`);
+ assert.equal(stops, 1, 'hanging Chrome after SecurityAgent leaves must be stopped so recovery rebuilds it');
+ assert.equal(launchState.waitingForKeychain, false);
+});

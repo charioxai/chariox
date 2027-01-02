@@ -264,7 +264,14 @@ impl KernelRuntimeState {
         })
         .await
         .map_err(|_| host_error("MD-5: browser task failed".into()))?
-        .map_err(|message| protection.scrub_error(&scope, message.into_daemon("kernel_browser")))?;
+        .map_err(|message| {
+            let machine = self.machine_name();
+            let error = name_macos_keychain_waiting_error(
+                message.into_daemon("kernel_browser"),
+                machine.as_deref(),
+            );
+            protection.scrub_error(&scope, error)
+        })?;
         crate::transport::kernel_browser_display::timing("protected_host_ipc", at);
         // The capture reply is the value itself, headed for the Vault and never for the model:
         // scrubbing it would store the redaction marker when the value is already protected.
@@ -1113,6 +1120,31 @@ struct SecretFillContext<'a> {
     plain: bool,
 }
 
+/// Row 2647: stamp the kernel's live machine name onto a macOS key store waiting failure so
+/// agents and viewers always hear which Mac needs an answer on its own screen.
+fn name_macos_keychain_waiting_error(
+    error: DaemonError,
+    machine_name: Option<&str>,
+) -> DaemonError {
+    match error {
+        DaemonError::LocalTransport { operation, message }
+            if message.contains("browser_macos_keychain_waiting") =>
+        {
+            let name = machine_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("That Mac");
+            DaemonError::LocalTransport {
+                operation,
+                message: format!(
+                    "browser_macos_keychain_waiting: {name} is showing a keychain question on its own screen. Answer it there and this page opens by itself."
+                ),
+            }
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1530,6 +1562,34 @@ mod tests {
         assert_eq!(
             output["tab_id"], "host-tab-acted",
             "snapshot scrubbing must preserve the host-owned tab_id"
+        );
+    }
+
+    #[test]
+    fn row_2647_keychain_waiting_error_names_machine_for_agents_and_viewers() {
+        let raw = crate::error::HostFailure::from(
+            "browser controller `host.browser` failed with browser_macos_keychain_waiting: host-fallback",
+        )
+        .into_daemon("kernel_browser");
+        let named = name_macos_keychain_waiting_error(raw, Some("Studio Mac"));
+        assert_eq!(
+            named.to_string(),
+            "local transport `kernel_browser` failed: browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself."
+        );
+        let fallback = name_macos_keychain_waiting_error(
+            crate::error::HostFailure::from("browser_macos_keychain_waiting: host-fallback")
+                .into_daemon("kernel_browser"),
+            Some("   "),
+        );
+        assert_eq!(
+            fallback.to_string(),
+            "local transport `kernel_browser` failed: browser_macos_keychain_waiting: That Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself."
+        );
+        let unrelated =
+            crate::error::HostFailure::from("browser_cdp_timeout").into_daemon("kernel_browser");
+        assert_eq!(
+            name_macos_keychain_waiting_error(unrelated, Some("Studio Mac")).to_string(),
+            "local transport `kernel_browser` failed: browser_cdp_timeout"
         );
     }
 }

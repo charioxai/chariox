@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { browserFailureReason } from "./diagnostics.js"
-import { browserActionFailure } from "./failure-wording.js"
+import { browserActionFailure, browserMacosKeychainNotice, isMacosKeychainNotice } from "./failure-wording.js"
 
 // kernel-browser-error-label.mjs names up to three waiting callers of a timed-out browser request, joined by " < ".
 const kernelTimeout = (callers: string) => Object.assign(
@@ -18,4 +18,20 @@ test("a browser that answers too late is never called an interrupted connection"
 
 test("a real interruption keeps its own message", () => {
   assert.equal(said(Object.assign(new Error("link lost"), { code: "local_transport_error" })), "The browser action failed because the connection to the machine was interrupted. Try again, or close and reopen Browser.")
+})
+
+test("row 2647: macOS keychain wait names the machine, never says on this Mac, and includes no code or command", () => {
+  const err = Object.assign(
+    new Error("local transport `kernel_browser` failed: browser controller `host.browser` failed with browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself."),
+    { code: "local_transport_error" },
+  )
+  const named = browserMacosKeychainNotice(browserFailureReason(err), "Studio Mac")
+  assert.equal(named, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+  assert.equal(isMacosKeychainNotice(named), true)
+  assert.doesNotMatch(named!, /on this Mac|browser_|MP-|MD-|SecurityAgent|--use-mock/i)
+
+  const unnamed = browserMacosKeychainNotice(browserFailureReason(err))
+  assert.equal(unnamed, "That Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+  assert.equal(isMacosKeychainNotice(unnamed), true)
+  assert.doesNotMatch(unnamed!, /on this Mac/i)
 })

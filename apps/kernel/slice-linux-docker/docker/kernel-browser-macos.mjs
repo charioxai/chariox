@@ -33,6 +33,7 @@ const DARWIN_USER_TEMP_PATTERN = /^(?:\/private)?\/var\/folders\/[^/]+\/[^/]+\/T
 const CLEANUP_HELPER_FLAG = "--type=code-sign-clone-cleanup";
 const CLEANUP_SUFFIX_PATTERN = /--unique-temp-dir-suffix=([A-Za-z0-9._-]{6})(?:\s|$)/;
 const PS_LINE_PATTERN = /^\s*(\d+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
+const SECURITY_AGENT_COMM_PATTERN = /(?:^|\/)SecurityAgent$/;
 
 const DEFAULT_MIN_AGE_MS = 10 * 60_000;
 const LIVE_START_BEFORE_MS = 60_000;
@@ -285,4 +286,55 @@ export async function pruneOrphanedCodeSignClones({
   } finally {
     clearTimeout(timer);
   }
+}
+
+const PS_LSTART_COMM_PATTERN = /^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$/;
+
+// Row 2647: detect an active macOS Keychain authorization prompt (SecurityAgent) when CDP
+// times out on a live browser, without touching TCC-gated APIs or running on non-macOS hosts.
+// When startedAfterMs or chromePid is provided (pre-CDP startup), only a SecurityAgent started
+// at or after our Chrome's launch second counts as ours; older/lingering agents never do.
+export async function isKeychainPromptWaiting({
+  platform = process.platform,
+  environment = process.env,
+  timeoutMs = 1500,
+  runCommand = defaultRunCommand,
+  startedAfterMs = null,
+  chromePid = null,
+} = {}) {
+  if (platform !== "darwin") return false;
+  const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 5000) : 1500;
+  const filterByStart = Number.isFinite(startedAfterMs) || Number.isSafeInteger(chromePid);
+  try {
+    const result = await runCommand("/bin/ps", ["-axo", filterByStart ? "pid=,lstart=,comm=" : "comm="], {
+      env: { ...environment, LC_ALL: "C" },
+      timeout: safeTimeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const stdout = typeof result?.stdout === "string" ? result.stdout : "";
+    if (!filterByStart) {
+      return stdout.split(/\r?\n/).some(line => SECURITY_AGENT_COMM_PATTERN.test(line.trim()));
+    }
+    let chromeStartMs = null;
+    const agentStarts = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const match = PS_LSTART_COMM_PATTERN.exec(rawLine);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      const startMs = Date.parse(match[2]);
+      if (!Number.isFinite(startMs)) continue;
+      if (Number.isSafeInteger(chromePid) && pid === chromePid) chromeStartMs = startMs;
+      if (SECURITY_AGENT_COMM_PATTERN.test(match[3].trim())) agentStarts.push(startMs);
+    }
+    const thresholdMs = chromeStartMs ?? (Number.isFinite(startedAfterMs) ? Math.floor(startedAfterMs / 1000) * 1000 : null);
+    if (thresholdMs === null) return false;
+    return agentStarts.some(startMs => startMs >= thresholdMs);
+  } catch {
+    return false;
+  }
+}
+
+export function macosKeychainWaitingMessage(machineName) {
+  const who = typeof machineName === "string" && machineName.trim() ? machineName.trim() : "That Mac";
+  return `${who} is showing a keychain question on its own screen. Answer it there and this page opens by itself.`;
 }

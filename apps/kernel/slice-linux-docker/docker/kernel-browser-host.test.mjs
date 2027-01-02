@@ -11913,3 +11913,371 @@ test("Row 3011: deferred tab with saved form draft stays unattached until visibl
   }
 }));
 
+test("row 2647: proven Mac sequence (start OK, first Page.navigate + Network.getCookies hang on SecurityAgent) reports machine-named wait, never fires on slow pages, and recovers after Allow or Cancel", () => using(async ({ host, connection, chromium }) => {
+  host.machineName = () => "Studio Mac";
+  host.keychainNavProbeDelayMs = 20;
+  host.keychainCookieProbeTimeoutMs = 40;
+
+  // Start succeeds cleanly (Browser.getVersion and initial calls answer), then a blank tab opens.
+  const opened = await host.handle({ id: 800, method: "host.browser", params: { op: "open", url: "about:blank" } });
+  assert.equal(opened.ok, true);
+  const tabId = opened.result.tab_id;
+  const generationBefore = host.generation;
+  let stops = 0;
+  const origStop = chromium.stop.bind(chromium);
+  chromium.stop = async (...args) => { stops++; return origStop(...args); };
+
+  // Negative control FIRST: slow website on a Mac where SecurityAgent happens to be running in ps,
+  // Page.navigate times out, BUT Network.getCookies still answers immediately -> NEVER Keychain wait.
+  let keychainWindowOpen = true;
+  let blockNavigate = true;
+  let blockCookies = false;
+  let navigateCalls = 0;
+  host.keychainPromptWaiting = async () => keychainWindowOpen;
+  const origSend = connection.send;
+  connection.send = async (method, params, session, opts) => {
+    if (method === "Page.navigate" && params?.url === "https://slow.example/") {
+      throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Page.navigate timed out after 250ms");
+    }
+    if (method === "Page.navigate" && params?.url === "https://example.com/") {
+      navigateCalls++;
+      if (blockNavigate) {
+        throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Page.navigate timed out after 250ms");
+      }
+      return origSend(method, params, session, opts);
+    }
+    if (method === "Network.getCookies" || method === "Storage.getCookies") {
+      if (blockCookies) {
+        throw new BrowserControllerError("browser_cdp_timeout", `browser CDP method ${method} timed out after 40ms`);
+      }
+      return { cookies: [] };
+    }
+    return origSend(method, params, session, opts);
+  };
+
+  const slowNav = await host.handle({ id: 801, method: "host.browser", params: { op: "navigate", tab_id: tabId, generation: generationBefore, url: "https://slow.example/" } });
+  assert.equal(slowNav.ok, true);
+  await new Promise(resolve => setTimeout(resolve, 70));
+  const slowState = await host.handle({ id: 802, method: "host.browser", params: { op: "state" } });
+  assert.equal(slowState.ok, true, "slow website with answering Network.getCookies must NEVER trigger Keychain wait even if SecurityAgent is running");
+
+  // Real Mac Keychain block: Page.navigate AND Network.getCookies both hang while SecurityAgent runs.
+  blockCookies = true;
+  const nav = await host.handle({ id: 803, method: "host.browser", params: { op: "navigate", tab_id: tabId, generation: generationBefore, url: "https://example.com/" } });
+  assert.equal(nav.ok, true);
+  assert.equal(nav.result.tabs.find(t => t.tab_id === tabId)?.url, "https://example.com/", "tab shows the typed URL while waiting, not about:blank");
+  assert.notEqual(nav.result.tabs.find(t => t.tab_id === tabId)?.title, "about:blank");
+  await new Promise(resolve => setTimeout(resolve, 70));
+
+  const blocked = await host.handle({ id: 804, method: "host.browser", params: { op: "state" } });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error.code, "browser_macos_keychain_waiting");
+  assert.equal(blocked.error.message, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+  assert.equal(stops, 0, "waiting Keychain window must never kill or restart Chrome");
+  assert.equal(host.generation, generationBefore);
+
+  // Person clicks "Cancel" (or Allow) in macOS Keychain: Network.getCookies unblocks,
+  // and even if Chrome left the tab on about:blank after Cancel, host re-issues Page.navigate once.
+  const callsBeforeUnblock = navigateCalls;
+  blockCookies = false;
+  blockNavigate = false;
+  keychainWindowOpen = false;
+  const recovered = await host.handle({ id: 805, method: "host.browser", params: { op: "state" } });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.result.generation, generationBefore);
+  assert.ok(navigateCalls > callsBeforeUnblock, "when Cancel leaves the tab on about:blank, host re-navigates to requested URL automatically");
+  assert.equal(recovered.result.tabs.find(t => t.tab_id === tabId)?.url, "https://example.com/");
+}, { realCdp: true }));
+
+test("row 2647: agent open/navigate during macOS Keychain block gets machine-named reason instead of bare timeout or silent still_loading", () => using(async ({ host, connection }) => {
+  host.machineName = () => "Studio Mac";
+  host.keychainCookieProbeTimeoutMs = 40;
+  let keychainWindowOpen = true;
+  let blockCookies = true;
+  host.keychainPromptWaiting = async () => keychainWindowOpen;
+
+  // Start Chrome cleanly first (matching real Mac where Browser.getVersion answers OK).
+  const started = await host.handle({ id: 810, method: "host.browser", params: { op: "start" } });
+  assert.equal(started.ok, true);
+
+  const origSend = connection.send;
+  connection.send = async (method, params, session, opts) => {
+    if (method === "Page.navigate") {
+      throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Page.navigate timed out after 5000ms");
+    }
+    if (method === "Network.getCookies" || method === "Storage.getCookies") {
+      if (blockCookies) {
+        throw new BrowserControllerError("browser_cdp_timeout", `browser CDP method ${method} timed out after 40ms`);
+      }
+      return { cookies: [] };
+    }
+    return origSend(method, params, session, opts);
+  };
+
+  // Agent open while Keychain blocks -> explicit machine-named Keychain error (never silent ok/still_loading).
+  const agentOpen = await host.handle({ id: 811, method: "host.browser", params: { op: "open", url: "https://example.com/", focused_agent: true } });
+  assert.equal(agentOpen.ok, false);
+  assert.equal(agentOpen.error.code, "browser_macos_keychain_waiting");
+  assert.equal(agentOpen.error.message, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+
+  // Negative control: slow page on a Mac with answering Network.getCookies -> agent open still returns ok/still_loading.
+  blockCookies = false;
+  const slowAgentOpen = await host.handle({ id: 812, method: "host.browser", params: { op: "open", url: "https://slow.example/", focused_agent: true } });
+  assert.equal(slowAgentOpen.ok, true, "slow page without cookie-store block must not fail as Keychain wait");
+  const tabId = slowAgentOpen.result.tab_id;
+
+  // Agent navigate while Keychain blocks -> explicit machine-named Keychain error.
+  blockCookies = true;
+  const agentNav = await host.handle({ id: 813, method: "host.browser", params: { op: "navigate", tab_id: tabId, generation: host.generation, url: "https://example.com/", focused_agent: true } });
+  assert.equal(agentNav.ok, false);
+  assert.equal(agentNav.error.code, "browser_macos_keychain_waiting");
+  assert.equal(agentNav.error.message, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+}, { realCdp: true }));
+
+test("row 2647: startup and startNow Keychain waits keep Chrome alive and dead Chrome is never misclassified", () => using(async ({ host, connection, chromium }) => {
+  host.machineName = () => "Studio Mac";
+  const origStart = chromium.start.bind(chromium);
+  const origStop = chromium.stop.bind(chromium);
+  let open = true;
+  connection.isOpen = () => open;
+  let starts = 0;
+  let stops = 0;
+  let blockLaunch = true;
+  let blockKeepalive = true;
+  let keychainWindowOpen = true;
+  host.keychainPromptWaiting = async () => keychainWindowOpen;
+
+  chromium.start = async (...args) => {
+    starts++;
+    open = true;
+    if (blockLaunch) {
+      chromium.child = { exitCode: null, signalCode: null };
+      chromium.connection = connection;
+      throw Object.assign(new Error("MD-2: host Chromium launch waiting for macOS Keychain"), { code: "browser_macos_keychain_waiting" });
+    }
+    const res = await origStart(...args);
+    chromium.connection = connection;
+    return res;
+  };
+  chromium.stop = async (...args) => { if (starts > 0) stops++; return origStop(...args); };
+
+  // Phase 1: Keychain blocks during chromium.start().
+  const duringLaunch = await host.handle({ id: 820, method: "host.browser", params: { op: "open", url: "https://example.com/start" } });
+  assert.equal(duringLaunch.ok, false);
+  assert.equal(duringLaunch.error.code, "browser_macos_keychain_waiting");
+  assert.equal(stops, 0);
+  assert.equal(host.launchFailures, 0);
+  assert.equal(host.recovery.waiting(), false);
+
+  const passive1 = await host.handle({ id: 821, method: "host.browser", params: { op: "state" } });
+  assert.equal(passive1.ok, false);
+  assert.equal(passive1.error.code, "browser_macos_keychain_waiting");
+
+  // Phase 2: chromium.start() finishes, then Keychain blocks during startNow() at Target.getTargets.
+  blockLaunch = false;
+  const origSend = connection.send;
+  let deadMode = false;
+  connection.send = async (method, params, session, opts) => {
+    if (method === "Target.getTargets" && deadMode) {
+      open = false;
+      chromium.child.exitCode = 1;
+      throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Target.getTargets timed out after 5000ms");
+    }
+    if ((method === "Target.getTargets" || method === "Storage.getCookies") && blockKeepalive) {
+      throw new BrowserControllerError("browser_cdp_timeout", `browser CDP method ${method} timed out after 5000ms`);
+    }
+    return origSend(method, params, session, opts);
+  };
+
+  const duringKeepalive = await host.handle({ id: 822, method: "host.browser", params: { op: "open", url: "https://example.com/start" } });
+  assert.equal(duringKeepalive.ok, false);
+  assert.equal(duringKeepalive.error.code, "browser_macos_keychain_waiting");
+  assert.equal(stops, 0);
+  assert.equal(starts, 2);
+  assert.equal(host.browser, null);
+  assert.equal(host.launchFailures, 0);
+
+  // Answering lets the next open finish startup on the same live Chrome without relaunch.
+  keychainWindowOpen = false;
+  blockKeepalive = false;
+  const recovered = await host.handle({ id: 823, method: "host.browser", params: { op: "open", url: "https://example.com/start" } });
+  assert.equal(recovered.ok, true);
+  assert.equal(starts, 2);
+  assert.equal(stops, 0);
+
+  // Dead Chrome with SecurityAgent open must never be misclassified as Keychain wait.
+  await host.stop();
+  keychainWindowOpen = true;
+  deadMode = true;
+  const dead = await host.handle({ id: 824, method: "host.browser", params: { op: "open", url: "https://example.com/dead" } });
+  assert.equal(dead.ok, false);
+  assert.notEqual(dead.error.code, "browser_macos_keychain_waiting");
+  assert.equal(host.keychainWaitingError, null);
+}, { realCdp: true }));
+
+test("row 2647: deferred foreground open with inline mirror arms Keychain watcher and auto-recovers after Cancel leaves about:blank", () => using(async ({ host, connection }) => {
+  const prevMirrorEnv = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  try {
+    host.machineName = () => "Studio Mac";
+    host.keychainNavProbeDelayMs = 20;
+    host.keychainCookieProbeTimeoutMs = 40;
+
+    // Start browser first so op:"open" takes the foreground inline-mirror deferredSession path.
+    const started = await host.handle({ id: 830, method: "host.browser", params: { op: "start" } });
+    assert.equal(started.ok, true);
+
+    let keychainWindowOpen = true;
+    let blockNavigate = true;
+    let blockCookies = true;
+    let navigateCalls = 0;
+    host.keychainPromptWaiting = async () => keychainWindowOpen;
+    const origSend = connection.send;
+    connection.send = async (method, params, session, opts) => {
+      if (method === "Page.navigate" && params?.url === "https://example.com/") {
+        navigateCalls++;
+        if (blockNavigate) {
+          throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Page.navigate timed out after 250ms");
+        }
+        return origSend(method, params, session, opts);
+      }
+      if (method === "Network.getCookies" || method === "Storage.getCookies") {
+        if (blockCookies) {
+          throw new BrowserControllerError("browser_cdp_timeout", `browser CDP method ${method} timed out after 40ms`);
+        }
+        return { cookies: [] };
+      }
+      return origSend(method, params, session, opts);
+    };
+
+    const opened = await host.handle({
+      id: 831,
+      method: "host.browser",
+      params: {
+        op: "open",
+        url: "https://example.com/",
+        observed_by: "terminal:a",
+        mirror_subscribe: { observed_by: "terminal:a", width: 1280, height: 800 },
+      },
+    });
+    assert.equal(opened.ok, true);
+    const tabId = opened.result.tab_id;
+    assert.equal(opened.result.tabs.find(t => t.tab_id === tabId)?.url, "https://example.com/");
+
+    await new Promise(resolve => setTimeout(resolve, 80));
+
+    // Watcher must have detected the Keychain block on the deferred foreground open.
+    const blocked = await host.handle({ id: 832, method: "host.browser", params: { op: "state" } });
+    assert.equal(blocked.ok, false, "deferred foreground open blocked on Keychain must surface browser_macos_keychain_waiting");
+    assert.equal(blocked.error.code, "browser_macos_keychain_waiting");
+    assert.equal(blocked.error.message, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.");
+
+    // Person clicks Cancel in macOS Keychain: Chrome stayed on about:blank; host must re-navigate automatically.
+    const callsBeforeUnblock = navigateCalls;
+    blockCookies = false;
+    blockNavigate = false;
+    keychainWindowOpen = false;
+    const recovered = await host.handle({ id: 833, method: "host.browser", params: { op: "state" } });
+    assert.equal(recovered.ok, true);
+    assert.ok(navigateCalls > callsBeforeUnblock, "answering Cancel must automatically re-navigate the deferred open tab from about:blank");
+    assert.equal(recovered.result.tabs.find(t => t.tab_id === tabId)?.url, "https://example.com/");
+  } finally {
+    if (prevMirrorEnv === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirrorEnv;
+  }
+}, { realCdp: true }));
+
+test("row 2647: post-launch startNow CDP timeout (Target.getTargets) with open connection and lingering SecurityAgent is not misclassified as Keychain wait when cookie store responds", () => using(async ({ host, connection, chromium }) => {
+  host.machineName = () => "Studio Mac";
+  host.keychainCookieProbeTimeoutMs = 40;
+  const origStart = chromium.start.bind(chromium);
+  let open = true;
+  connection.isOpen = () => open;
+  host.keychainPromptWaiting = async () => true;
+  chromium.start = async (...args) => {
+    open = true;
+    const res = await origStart(...args);
+    chromium.connection = connection;
+    return res;
+  };
+  let cookieProbes = 0;
+  const origSend = connection.send;
+  connection.send = async (method, params, session, opts) => {
+    if (method === "Target.getTargets") {
+      throw new BrowserControllerError("browser_cdp_timeout", "browser CDP method Target.getTargets timed out after 5000ms");
+    }
+    if (method === "Storage.getCookies" || method === "Network.getCookies") {
+      cookieProbes++;
+      return { cookies: [] };
+    }
+    return origSend(method, params, session, opts);
+  };
+
+  const reply = await host.handle({ id: 840, method: "host.browser", params: { op: "open", url: "https://example.com/slow-start" } });
+  assert.equal(reply.ok, false);
+  assert.notEqual(reply.error.code, "browser_macos_keychain_waiting", "startup CDP timeout must not be misclassified as Keychain wait when cookie store responds");
+  assert.ok(cookieProbes >= 1, "startNow catch must probe the cookie store when CDP connection is open");
+  assert.equal(host.keychainWaitingError, null);
+  assert.equal(host.keychainPausedConnection, null);
+}, { realCdp: true }));
+
+test("row 2647: KernelBrowserHost forwards startedAfterMs and chromePid into keychainPromptWaiting so an older SecurityAgent never hangs startup", async () => {
+  const { tmpdir } = await import("node:os");
+  const { isKeychainPromptWaiting } = await import("./kernel-browser-macos.mjs");
+  const seenOpts = [];
+  const root = await mkdtemp(path.join(tmpdir(), "kbh-r2647-opts-"));
+  const appStorageRoot = await mkdtemp(path.join(tmpdir(), "kbh-r2647-apps-"));
+  // 0. Default KernelBrowserHost constructor must wire isKeychainPromptWaiting directly without dropping opts.
+  const defaultHost = new KernelBrowserHost(root, { appStorageRoot });
+  try {
+    assert.equal(defaultHost.keychainPromptWaiting, isKeychainPromptWaiting, "default host keychainPromptWaiting must not drop { startedAfterMs, chromePid }");
+    assert.equal(defaultHost.chromium.keychainPromptWaiting, isKeychainPromptWaiting, "default HostChromium keychainPromptWaiting must receive opts");
+  } finally {
+    clearInterval(defaultHost.shownTimer);
+  }
+  const host = new KernelBrowserHost(root, {
+    appStorageRoot,
+    machineName: () => "Studio Mac",
+    keychainPromptWaiting: async (opts = {}) => {
+      seenOpts.push(opts);
+      // Simulate a SecurityAgent started 10 minutes before Chrome: must only match if filter opts were dropped!
+      return !(Number.isFinite(opts.startedAfterMs) && Number.isInteger(opts.chromePid));
+    },
+  });
+  try {
+    host.chromium.keychainProbeMs = 20;
+    host.chromium.startupAnswerMs = 60;
+    const child = { pid: 42424, exitCode: null, signalCode: null, kill() {} };
+    const connection = {
+      isOpen: () => true,
+      send: async () => new Promise((_, reject) => setTimeout(() => reject(new BrowserControllerError("browser_cdp_timeout", "timeout")), 80)),
+      close: async () => {},
+    };
+    const launchState = { startedAtMs: Date.now(), started: false, waitingForKeychain: false, stopping: false, startupStderr: "" };
+    host.chromium.activeLaunch = launchState;
+    host.chromium.browserPid = child.pid;
+    host.chromium.stop = async () => {};
+
+    // 1. finishStartup through KernelBrowserHost's own HostChromium must forward { startedAfterMs, chromePid } and time out cleanly.
+    await assert.rejects(
+      host.chromium.finishStartup(child, connection, launchState),
+      err => err?.code === "browser_startup_timeout",
+      "older SecurityAgent must not trigger keychain wait or hang startup indefinitely",
+    );
+    assert.ok(seenOpts.length >= 1, "finishStartup must invoke keychainPromptWaiting");
+    assert.ok(seenOpts.every(o => Number.isFinite(o.startedAfterMs) && o.chromePid === 42424), `expected { startedAfterMs, chromePid: 42424 } on every call, got: ${JSON.stringify(seenOpts)}`);
+
+    // 2. Host's classifyKeychainWaiting must also pass keychainPromptOpts() so older SecurityAgent is ignored.
+    seenOpts.length = 0;
+    const timeoutErr = new BrowserControllerError("browser_cdp_timeout", "timeout");
+    const classified = await host.classifyKeychainWaiting(timeoutErr, true, { requireCookieBlock: false });
+    assert.equal(classified.code, "browser_cdp_timeout", "classifyKeychainWaiting must ignore older SecurityAgent");
+    assert.equal(seenOpts.length, 1);
+    assert.equal(seenOpts[0].chromePid, 42424);
+    assert.ok(Number.isFinite(seenOpts[0].startedAfterMs));
+  } finally {
+    clearInterval(host.shownTimer);
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(appStorageRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
