@@ -207,13 +207,42 @@ impl CommandRouter {
                 if let crate::local::DeviceResult::Lock { lock } = &mut result {
                     lock.enforced_for_client =
                         self.is_device_screen_caller(&command.caller, command.same_computer);
-                    // Row 2429: expose talk state to the phone's own screen both while locked and
-                    // while unlocked (double press on Power over an open App/Browser); never to remote clients.
+                    // Row 2429 / 3427: expose talk state and target to the phone's own screen both
+                    // while locked and while unlocked; never to remote clients. Fill local target
+                    // display name so the locked screen identifies the agent even while local
+                    // room/assistant resources are withheld behind the lock.
                     if lock.enforced_for_client {
                         lock.talk = self.runtime_state.device_services().talk();
-                        if !lock.locked {
-                            lock.talk_to = self.runtime_state.device_services().talk_to();
-                        }
+                        lock.talk_to =
+                            self.runtime_state
+                                .device_services()
+                                .talk_to()
+                                .map(|mut agent| {
+                                    if agent.kernel_id.is_none()
+                                        && agent
+                                            .name
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .unwrap_or("")
+                                            .is_empty()
+                                    {
+                                        if let Ok(session) = self
+                                            .runtime_state
+                                            .session_with_agents(&agent.session_id)
+                                        {
+                                            let resolved = match session.assistant() {
+                                                Some(assistant) => Some(assistant.name.clone()),
+                                                None => session.agent_display_name(&agent.agent_id),
+                                            };
+                                            if let Some(name) =
+                                                resolved.filter(|value| !value.trim().is_empty())
+                                            {
+                                                agent.name = Some(name);
+                                            }
+                                        }
+                                    }
+                                    agent
+                                });
                     }
                     if lock.locked && command.is_terminal_caller() {
                         let locked_since_ms =

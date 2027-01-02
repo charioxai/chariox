@@ -21,6 +21,7 @@ export interface LockTalkAgent {
   readonly follows_default?: boolean
   readonly kernel_id?: string
   readonly name?: string
+  readonly room_title?: string
   readonly session_id: string
   readonly agent_id: string
 }
@@ -116,6 +117,8 @@ export interface LockTalk {
   readonly agent?: string
   /** What it has answered so far. */
   readonly answer?: string
+  /** True when listening ends on its own after speech stops (e.g. "Hey phone"). */
+  readonly auto_ends?: boolean
 }
 
 export interface DeviceLockResponse {

@@ -418,6 +418,68 @@ export const lockScreenStyles = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.terminal-os .device-lock-screen .device-lock-talk-meta {
+  margin: calc(var(--px) * -10) 0 0;
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--px) * 5);
+  color: var(--muted);
+}
+.terminal-os .device-lock-screen .device-lock-talk-room {
+  flex: 0 10000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-os .device-lock-screen .device-lock-talk-machine {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.terminal-os .device-lock-screen .device-lock-talk-sep {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+.terminal-os .device-lock-screen .device-lock-talk-target {
+  margin: calc(var(--density-gap) * 0.5) 0 0;
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(var(--px) * 2);
+  color: var(--muted);
+}
+.terminal-os .device-lock-screen .device-lock-talk-target-name {
+  max-width: 100%;
+  color: var(--ink);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-os .device-lock-screen .device-lock-talk-target-sub {
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--px) * 5);
+}
+.terminal-os .device-lock-screen .device-lock-talk-target-room {
+  flex: 0 10000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-os .device-lock-screen .device-lock-talk-target-machine {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 .terminal-os .device-lock-talk-status,
 .terminal-os .device-lock-talk-words {
   margin: 0;

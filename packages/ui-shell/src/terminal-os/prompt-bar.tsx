@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ActionControl } from "./action-control.js"
+import { SettingButton } from "../design-system/SettingButton.js"
+import { AgentDot } from "./agent-dot.js"
 import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } from "./workflows/workflow-node-name.js"
 import { AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, LazySentAttachmentStrip, NewRoomPromptSettings, PromptAttachmentTiles, PromptPlusMenu, PromptSound, PromptVoiceConversation } from "./lazy-surfaces.js"
 import { useKernelRestarted } from "./kernel-unreachable.js"
@@ -46,7 +48,7 @@ const idleMachineRoom: MachineRoomLaunchState = {
 }
 import {
   assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, roomsOf, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, hasLargeDraftAttachments, isExternalDraftAttachment, withoutExternalDraftAttachments,
-  type KernelId, type OutlineKernel, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptAttachment, type PromptDraft, type PromptTarget,
+  type KernelId, type OutlineKernel, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptAttachment, type PromptDraft, type PromptTarget, type RoomAgent,
 } from "@chariox/terminal-domain"
 import { focusKey, type PromptFocus } from "./prompt-focus.js"
 import { activeDesk, activeTabForFrame, isPrintableAltChar, tabsForFrame, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
@@ -214,12 +216,23 @@ function creatingRoomSignature(pending: CreatingRoom | null): string {
   return `${pending.id}\0${pending.progress ?? ""}\0${pending.failure ?? ""}\0${pending.machine ? JSON.stringify(pending.machine) : ""}`
 }
 
+export interface PhonePromptTarget {
+  readonly kind: "assistant" | "roomAgent"
+  readonly key?: string | undefined
+  readonly agent: AgentRef
+  readonly name: string
+  readonly roomName: string | null
+  readonly machineName: string | null
+  readonly status: RoomAgent["status"]
+}
+
 type PromptBarProps = {
   readonly machineContributions?: MachineContributions | undefined
   readonly assistants?: readonly PersonAssistantRow[] | undefined
   readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined
   readonly exposed: boolean
   readonly lockKernel?: OutlineKernel | undefined
+  readonly localKernelId?: KernelId | null | undefined
   readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }
   readonly canEnsureDefaultAssistant?: boolean | undefined
   readonly onEnsureDefaultAssistant?: ((draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>) | undefined
@@ -246,6 +259,7 @@ type PromptBarProps = {
   readonly getFiles?: (() => Promise<FilesRegistryApi>) | undefined
   readonly unlockedTalk?: UnlockedTalk | null | undefined
   readonly unlockedTalkSurfaceKey?: string | undefined
+  readonly onPhone?: boolean | undefined
   readonly desktopPromptHidden?: boolean | undefined
   readonly desktopPromptHidePending?: boolean | undefined
   readonly desktopPromptWantsHidden?: boolean | undefined
@@ -254,6 +268,9 @@ type PromptBarProps = {
   readonly onDesktopPromptHiddenChange?: ((hidden: boolean) => void) | undefined
   readonly desktopPromptControlRef?: MutableRefObject<((hidden: boolean) => void) | null> | undefined
   readonly desktopQuestionSignal?: string | undefined
+  readonly phoneTargetVisible?: boolean | undefined
+  readonly onOpenPhoneTarget?: ((target: PhonePromptTarget) => void) | undefined
+  readonly onResolvedTargetChange?: ((target: PhonePromptTarget | null) => void) | undefined
 }
 
 type PromptBarInnerProps = PromptBarProps & {
@@ -283,6 +300,7 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.assistantFocus === next.assistantFocus
     && prev.exposed === next.exposed
     && prev.lockKernel === next.lockKernel
+    && prev.localKernelId === next.localKernelId
     && prev.shellPerson === next.shellPerson
     && prev.canEnsureDefaultAssistant === next.canEnsureDefaultAssistant
     && prev.onEnsureDefaultAssistant === next.onEnsureDefaultAssistant
@@ -308,6 +326,7 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.getFiles === next.getFiles
     && prev.unlockedTalk === next.unlockedTalk
     && prev.unlockedTalkSurfaceKey === next.unlockedTalkSurfaceKey
+    && prev.onPhone === next.onPhone
     && prev.desktopPromptHidden === next.desktopPromptHidden
     && prev.desktopPromptHidePending === next.desktopPromptHidePending
     && prev.desktopPromptWantsHidden === next.desktopPromptWantsHidden
@@ -316,6 +335,9 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.onDesktopPromptHiddenChange === next.onDesktopPromptHiddenChange
     && prev.desktopPromptControlRef === next.desktopPromptControlRef
     && prev.desktopQuestionSignal === next.desktopQuestionSignal
+    && prev.phoneTargetVisible === next.phoneTargetVisible
+    && prev.onOpenPhoneTarget === next.onOpenPhoneTarget
+    && prev.onResolvedTargetChange === next.onResolvedTargetChange
 }
 
 export function PromptBar(props: PromptBarProps) {
@@ -394,7 +416,7 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, getFiles, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, openMachines, unlockedTalk = null, unlockedTalkSurfaceKey, desktopPromptHidden = false, desktopPromptHidePending = false, desktopPromptWantsHidden = false, onDesktopPromptKeptShownChange, promptActiveForWidenRef, onDesktopPromptHiddenChange, desktopPromptControlRef, desktopQuestionSignal = "", currentShell, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, localKernelId = null, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, getFiles, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, openMachines, unlockedTalk = null, unlockedTalkSurfaceKey, onPhone = false, desktopPromptHidden = false, desktopPromptHidePending = false, desktopPromptWantsHidden = false, onDesktopPromptKeptShownChange, promptActiveForWidenRef, onDesktopPromptHiddenChange, desktopPromptControlRef, desktopQuestionSignal = "", phoneTargetVisible = false, onOpenPhoneTarget, onResolvedTargetChange, currentShell, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -822,6 +844,52 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // Assistant threads are absent from the Room list. Use the same activity as their spinner in every window.
   const reportedWorking = matchedAssistant ? assistantStatusDot(matchedAssistant) === "working" : listedAgent?.working === true
   const working = reportedWorking || started
+  const agentDotStatus: RoomAgent["status"] = matchedAssistant
+    ? assistantStatusDot(matchedAssistant)
+    : working
+      ? "working"
+      : listedAgent?.status ?? "idle"
+  const localPhoneId = lockKernel?.id ?? localKernelId ?? null
+  const resolvedPhoneTarget = useMemo<PhonePromptTarget | null>(() => {
+    if (matchedAssistant && matchedAssistant.session_id && matchedAssistant.agent_id) {
+      const remoteName = !localPhoneId || matchedAssistant.kernel_id === localPhoneId
+        ? null
+        : (kernels.byId[matchedAssistant.kernel_id]?.name || null)
+      return {
+        kind: "assistant",
+        key: assistantKey(matchedAssistant),
+        agent: { kernelId: matchedAssistant.kernel_id, sessionId: matchedAssistant.session_id, agentId: matchedAssistant.agent_id },
+        name: matchedAssistantName,
+        roomName: null,
+        machineName: remoteName,
+        status: agentDotStatus,
+      }
+    }
+    if (agent) {
+      const remoteName = !localPhoneId || agent.kernelId === localPhoneId
+        ? null
+        : (listedKernel?.name || null)
+      return {
+        kind: "roomAgent",
+        agent,
+        name: agentDisplayName || "Agent",
+        roomName: humanTargetName(listedRoom?.title) || null,
+        machineName: remoteName,
+        status: agentDotStatus,
+      }
+    }
+    return null
+  }, [matchedAssistant, matchedAssistantName, agent, agentDisplayName, listedRoom?.title, listedKernel?.name, localPhoneId, kernels, agentDotStatus])
+  const lastResolvedTargetKeyRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!onResolvedTargetChange) return
+    const nextKey = resolvedPhoneTarget
+      ? `${resolvedPhoneTarget.kind}\0${resolvedPhoneTarget.key ?? ""}\0${resolvedPhoneTarget.agent.kernelId}\0${resolvedPhoneTarget.agent.sessionId}\0${resolvedPhoneTarget.agent.agentId}\0${resolvedPhoneTarget.name}\0${resolvedPhoneTarget.roomName ?? ""}\0${resolvedPhoneTarget.machineName ?? ""}`
+      : ""
+    if (lastResolvedTargetKeyRef.current === nextKey) return
+    lastResolvedTargetKeyRef.current = nextKey
+    onResolvedTargetChange(resolvedPhoneTarget)
+  }, [onResolvedTargetChange, resolvedPhoneTarget])
   const stopSince = useRef<number | null>(null)
   const stopAndReleaseHold = useCallback<typeof stopTurn.stop>((stopTarget, scope, rescoped) => {
     stopSince.current = null
@@ -2603,7 +2671,17 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const stopLabel = stopTurn.stopping ? "Stopping…" : "Stop turn"
   const sendLabel = stopMode ? stopLabel : "Send prompt"
   const newRoomHint = phone.active ? "Start a Room…" : "Ask to start a new Room…"
-  const placeholder = matchedAssistant ? `Ask ${matchedAssistantName}…` : firstDefaultAssistantMode ? "Ask an assistant…" : target.kind === "newRoom" ? newRoomHint : target.kind === "none" ? target.reason : `Message ${name || "an agent"}…`
+  const showPhoneTargetButton = Boolean(phone.active && onOpenPhoneTarget && resolvedPhoneTarget && !phoneTargetVisible && !dictationLive)
+  const unlockedTalkTargetName = unlockedTalk?.talk.agent || resolvedPhoneTarget?.name || ""
+  const placeholder = matchedAssistant
+    ? matchedAssistantName
+    : firstDefaultAssistantMode
+      ? "Ask an assistant…"
+      : target.kind === "newRoom"
+        ? newRoomHint
+        : target.kind === "none"
+          ? target.reason
+          : name || "an agent"
   const newRoomSourceDraftId = (retryDraftId: string | undefined) =>
     activeMachineDraft?.draftId ?? retryDraftId ?? (panel === "newRoom" ? dialogDraftKey : target.kind === "newRoom" && !firstDefaultAssistantMode && !creating ? newRoomDraftId : null)
   deliverRef.current = deliver
@@ -3004,6 +3082,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       onClick={event => {
         if (!event.currentTarget.contains(event.target as Node | null)) return
         if (pointerInPromptBox.current) releasePromptPointer()
+        if (compact && !(event.target as Element | null)?.closest("button, a, textarea, input, [role='button'], [data-prompt-resize-handle]")) {
+          input.current?.focus()
+        }
       }}
       onFocus={event => {
         if (!event.currentTarget.contains(event.target as Node | null)) return
@@ -3029,7 +3110,44 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const note = readInterruptedNote(id)
         return note ? <p className="prompt-bar-note" role="status" data-interrupted-draft-note>{note}</p> : null
       })()}
-      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote ? "" : placeholder} onFocus={event => { touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => { markPromptUsedRef.current(); if (sendRefusalNote) setSendRefusalNote(null); change(event.currentTarget.value, event.currentTarget.selectionStart) }} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
+      {unlockedTalkRunning && unlockedTalk ? (
+        <div className="prompt-unlocked-talk-top" data-unlocked-talk-top>
+          <span className="prompt-unlocked-talk-status" role="status" data-unlocked-talk-status>
+            {stoppingUnlockedTalk ? (unlockedTalk.talk.state === "listening" ? "Understanding…" : "Stopping…") : unlockedTalkLabel(unlockedTalk.talk.state)}
+          </span>
+          {unlockedTalk.talk.words?.trim() ? (
+            <span
+              className="prompt-unlocked-talk-words"
+              data-unlocked-talk-words
+              ref={el => { if (el) el.scrollLeft = el.scrollWidth }}
+            >
+              {unlockedTalk.talk.words}
+            </span>
+          ) : unlockedTalk.talk.state === "listening" && !unlockedTalk.talk.auto_ends ? (
+            <span className="prompt-unlocked-talk-hint" role="status" data-unlocked-talk-hint>
+              {onPhone ? "Press the power button or tap when done." : "Tap when done."}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      {showPhoneTargetButton && !phoneExpanded && !unlockedTalkRunning && !displayedText && resolvedPhoneTarget ? (
+        <SettingButton
+          className="prompt-target-open"
+          data-action="open-phone-target"
+          aria-label={`Open ${resolvedPhoneTarget.name}`}
+          onMouseDown={event => { event.preventDefault() }}
+          onPointerDown={event => { event.preventDefault() }}
+          onClick={() => { onOpenPhoneTarget?.(resolvedPhoneTarget) }}
+        >
+          <AgentDot status={agentDotStatus} />
+          <span className="prompt-target-name">{resolvedPhoneTarget.name}</span>
+        </SettingButton>
+      ) : phone.active && !phoneExpanded && !unlockedTalkRunning && !dictationLive && resolvedPhoneTarget && phoneTargetVisible && !displayedText ? (
+        <span className="prompt-target-dot" data-phone-target-dot aria-hidden="true">
+          <AgentDot status={agentDotStatus} />
+        </span>
+      ) : null}
+      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label={matchedAssistant || name ? `Message ${matchedAssistantName || name}` : "Prompt"} enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictationLive || recipientRemovedNote || (showPhoneTargetButton && !phoneExpanded) ? "" : placeholder} onFocus={event => { touchRecipient(); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => { markPromptUsedRef.current(); if (sendRefusalNote) setSendRefusalNote(null); change(event.currentTarget.value, event.currentTarget.selectionStart) }} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
           if ((!phone.active || event.key === "Escape") && skills.key(event)) return
@@ -3065,26 +3183,46 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           ? <button type="button" className="prompt-icon-button prompt-plus" data-action="cancel-dictation" data-tooltip="Cancel dictation" aria-label="Cancel dictation" onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={cancelDictationSession}><Icon name="close" /></button>
           : <button type="button" ref={plus} className="prompt-icon-button prompt-plus" data-action="prompt-plus" data-tooltip="Add to the prompt" aria-label="Add to the prompt" aria-haspopup="menu" aria-expanded={panel === "plus"} onClick={() => { setPlusOrigin("button"); setPanel(panel === "plus" ? null : "plus") }}><Icon name="plus" /></button>}
         <div className="prompt-controls-settings">
-          {matchedAssistant ? <span className="prompt-recipient" data-prompt-recipient={matchedAssistantName} data-tooltip={`Talking to ${matchedAssistantName}`} data-tooltip-overflow>{matchedAssistantName}</span> : desktopFloating && name ? <span className="prompt-recipient" data-prompt-recipient={name} data-tooltip={`Message ${name}`} data-tooltip-overflow>{name}</span> : null}
+          {showPhoneTargetButton && phoneExpanded && resolvedPhoneTarget ? (
+            <SettingButton
+              className="prompt-target-open"
+              data-action="open-phone-target"
+              aria-label={`Open ${resolvedPhoneTarget.name}`}
+              onMouseDown={event => { event.preventDefault() }}
+              onPointerDown={event => { event.preventDefault() }}
+              onClick={() => { onOpenPhoneTarget?.(resolvedPhoneTarget) }}
+            >
+              <AgentDot status={agentDotStatus} />
+              <span className="prompt-target-name">{resolvedPhoneTarget.name}</span>
+            </SettingButton>
+          ) : matchedAssistant ? <span className="prompt-recipient" aria-hidden={displayedText ? undefined : true} data-prompt-recipient={matchedAssistantName} data-tooltip={`Talking to ${matchedAssistantName}`} data-tooltip-overflow>{matchedAssistantName}</span> : desktopFloating && name ? <span className="prompt-recipient" data-prompt-recipient={name} data-tooltip={`Message ${name}`} data-tooltip-overflow>{name}</span> : null}
           {target.kind === "newRoom" ? <NewRoomPromptSettings assistantMode={firstDefaultAssistantMode} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} openNewRoom={openNewRoomSettings} navigator={navigator} preferred={target.kernelId ?? selectedMachine} selection={newRoomSelection} change={setNewRoomSelection} picked={onNewRoomPicked} /> : null}
           {agent ? <PromptSettings key={JSON.stringify(agent)} assistantMode={activeAssistant !== null} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} machineNote={machineNote} navigator={navigator} agent={agent} route={usage?.route} workspaceLocation={listedAgent?.location ?? undefined} working={reportedWorking} kernelName={listedKernel?.name ?? agent.kernelId} /> : null}
         </div>
         {unlockedTalkRunning && unlockedTalk ? (
-          <div className="prompt-unlocked-talk-lead">
-            <span className="prompt-unlocked-talk-status" role="status" data-unlocked-talk-status>
-              {stoppingUnlockedTalk ? (unlockedTalk.talk.state === "listening" ? "Understanding…" : "Stopping…") : unlockedTalkLabel(unlockedTalk.talk.state)}
-            </span>
-            {unlockedTalk.talk.words?.trim() ? (
-              <span
-                className="prompt-unlocked-talk-words"
-                data-unlocked-talk-words
-                ref={el => { if (el) el.scrollLeft = el.scrollWidth }}
+          <>
+            {showPhoneTargetButton && resolvedPhoneTarget ? (
+              <SettingButton
+                className="prompt-target-open"
+                data-action="open-phone-target"
+                aria-label={`Open ${unlockedTalkTargetName || resolvedPhoneTarget.name}`}
+                onMouseDown={event => { event.preventDefault() }}
+                onPointerDown={event => { event.preventDefault() }}
+                onClick={() => { onOpenPhoneTarget?.(resolvedPhoneTarget) }}
               >
-                {unlockedTalk.talk.words}
+                <AgentDot status={agentDotStatus} />
+                <span className="prompt-target-name">{unlockedTalkTargetName || resolvedPhoneTarget.name}</span>
+              </SettingButton>
+            ) : unlockedTalkTargetName ? (
+              <span className="prompt-unlocked-talk-target" data-unlocked-talk-target>
+                <AgentDot status={agentDotStatus} />
+                <span className="prompt-target-name">{unlockedTalkTargetName}</span>
               </span>
             ) : null}
-            {unlockedTalk.talk.state === "listening" ? <DictationWaveform phase="listening" levels={unlockedTalkWaveLevels} /> : null}
-          </div>
+            {unlockedTalk.talk.state === "listening"
+              ? <DictationWaveform phase="listening" levels={unlockedTalkWaveLevels} />
+              : <span className="prompt-unlocked-talk-spacer" aria-hidden="true" />}
+          </>
         ) : dictationLivePhase ? <DictationWaveform phase={dictationLivePhase} levels={dictation.levels} levelFeed={dictation.levelFeed} /> : null}
         <span className="prompt-toolbar">
           <PromptFileInput inputRef={fileInput} onFiles={onFileInput} />
@@ -3103,7 +3241,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             <button ref={microphone} type="button" className={`prompt-icon-button${dictationLive ? " active" : ""}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
           )}
           {unlockedTalkRunning ? (
-            <button type="button" className="send-button" data-action="unlocked-talk-stop" data-tooltip={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} aria-label={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} disabled={stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={stopUnlockedTalk}><Icon name="stop" /></button>
+            <button type="button" className="prompt-icon-button prompt-unlocked-talk-stop" data-action="unlocked-talk-stop" data-tooltip={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} aria-label={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} disabled={stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={stopUnlockedTalk}><Icon name="stop" /></button>
           ) : <>
             {phoneStopBesideSend ? (
               <button type="button" className="prompt-icon-button prompt-stop-button" data-action="stop-turn" data-tooltip={stopLabel} aria-label={stopLabel} aria-busy={stopTurn.stopping || undefined} disabled={targetRestarted} onClick={() => { if (targetRestarted) return; stopAsked.press() }}><Icon name="stop" /></button>

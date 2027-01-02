@@ -2603,7 +2603,7 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
         Some(crate::local::LockTalkAgent {
             follows_default: None,
             kernel_id: None,
-            name: None,
+            name: Some("Studio".to_string()),
             session_id: second.thread.session_id.clone(),
             agent_id: second.thread.agent_id.clone(),
         })
@@ -2634,7 +2634,7 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
         Some(crate::local::LockTalkAgent {
             follows_default: None,
             kernel_id: None,
-            name: None,
+            name: Some("Studio".to_string()),
             session_id: second.thread.session_id.clone(),
             agent_id: second.thread.agent_id.clone(),
         }),
@@ -2667,7 +2667,8 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
         "after kernel restart, double press must still go to the chosen second assistant"
     );
 
-    // While locked, LockState.talk_to is omitted from status, yet double press still goes to Studio.
+    // While locked, the device's own screen still receives LockState.talk_to so it can display
+    // who double press speaks to (row 3427); remote screens still receive None.
     device_screen(
         &restarted,
         serde_json::json!({ "Device": { "command": { "op": "lock", "action": "lock" } } }),
@@ -2677,7 +2678,7 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
     .expect("lock device");
     let LocalDaemonResponse::Device {
         result: crate::local::DeviceResult::Lock { lock: locked_state },
-    } = device_screen(&restarted, status_req, true)
+    } = device_screen(&restarted, status_req.clone(), true)
         .await
         .expect("locked status")
     else {
@@ -2685,8 +2686,29 @@ async fn row_2942_focused_assistant_survives_kernel_restart_for_double_press_and
     };
     assert!(locked_state.locked);
     assert_eq!(
-        locked_state.talk_to, None,
-        "talk_to is omitted while locked"
+        locked_state.talk_to,
+        Some(crate::local::LockTalkAgent {
+            follows_default: None,
+            kernel_id: None,
+            name: Some("Studio".to_string()),
+            session_id: second.thread.session_id.clone(),
+            agent_id: second.thread.agent_id.clone(),
+        }),
+        "device's own locked screen receives talk_to with local display name so it can display the target agent"
+    );
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock {
+            lock: remote_locked_state,
+        },
+    } = device_screen(&restarted, status_req, false)
+        .await
+        .expect("remote locked status")
+    else {
+        panic!("expected DeviceResult::Lock")
+    };
+    assert_eq!(
+        remote_locked_state.talk_to, None,
+        "remote screens must never receive talk_to while locked"
     );
     assert_eq!(
         restarted

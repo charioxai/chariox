@@ -120,15 +120,21 @@ export const materialStyles = materialThemes + materialSurfaces + `
 :root[data-theme="dark"] .terminal-os .desktop-app-icon > img:not(.app-icon-monochrome-raster) {
   filter: var(--icon-dark-outline);
 }
-/* The grid wraps over different parts of the landscape as tiles are added. */
+/* The grid wraps over different parts of the landscape as tiles are added; the light lock target shares the same soft backing over the wallpaper. */
+.terminal-os .shell .desktop-tile-caption strong,
+:root[data-theme="light"] .terminal-os .device-lock-screen .device-lock-talk-target {
+  background: var(--caption-wash);
+  border-radius: var(--density-radius);
+  box-shadow: var(--tile-caption-shadow);
+}
 .terminal-os .shell .desktop-tile-caption strong {
   font-weight: 600;
   color: color-mix(in srgb, var(--ink) 44%, light-dark(black, white));
   padding-inline: calc(6 * var(--px));
   margin-inline: calc(-6 * var(--px));
-  background: var(--caption-wash);
-  border-radius: var(--density-radius);
-  box-shadow: var(--tile-caption-shadow);
+}
+:root[data-theme="light"] .terminal-os .device-lock-screen .device-lock-talk-target {
+  padding: calc(4 * var(--px)) calc(10 * var(--px));
 }
 .terminal-os .shell :is(.desktop-tile,.dock-tile):focus-visible .desktop-icon-bubble { outline: calc(2 * var(--px)) solid var(--accent); }
 @media (hover: hover) {

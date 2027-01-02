@@ -94,6 +94,7 @@ function parseTalk(value: unknown): LockTalk | undefined {
     ...(typeof value.words === "string" ? { words: value.words } : {}),
     ...(typeof value.agent === "string" ? { agent: value.agent } : {}),
     ...(typeof value.answer === "string" ? { answer: value.answer } : {}),
+    ...(value.auto_ends === true ? { auto_ends: true } : {}),
     ...(Array.isArray(value.levels) ? { levels: value.levels.filter(level => typeof level === "number") } : {}),
   }
 }
@@ -109,6 +110,7 @@ function parseTalkAgent(value: unknown): LockTalkAgent | undefined {
     ...(typeof value.kernel_id === "string" ? { kernel_id: value.kernel_id } : {}),
     ...(typeof value.kernel_id === "string" && value.follows_default === true ? { follows_default: true } : {}),
     ...(typeof value.name === "string" ? { name: value.name } : {}),
+    ...(typeof value.room_title === "string" && value.room_title.trim() ? { room_title: value.room_title } : {}),
   }
 }
 

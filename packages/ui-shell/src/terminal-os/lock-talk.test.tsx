@@ -10,6 +10,12 @@ import { glassMarks } from "./glass-mark.js"
 import { notifyEmbeddedUserActivity } from "../embedded-user-activity.js"
 import { codexConfigured, FakeKernel, id, mount } from "./shell-test-support.js"
 
+const barLabel = (doc: Document) => {
+  const shortcut = doc.querySelector<HTMLElement>("[data-action='open-phone-target'] .prompt-target-name")?.textContent
+  if (shortcut) return shortcut
+  return doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder
+}
+
 const locked = {
   pin_configured: true,
   pin_length: 4,
@@ -498,7 +504,7 @@ for (const compact of [true, false]) {
           await act(async () => { work.click() })
           expected = second.thread
         } else if (retireDefault) {
-          assert.equal(input().placeholder, "Ask Assistant…")
+          assert.equal(barLabel(doc), "Assistant")
           // The kernel has marked the first remaining assistant in its new snapshot.
           kernel.assistants = [{ ...second, is_default: true, default_since_ms: 0 }, third]
           await act(async () => { kernel.emit({ event: "room_list_rows_changed" }) })
@@ -514,7 +520,7 @@ for (const compact of [true, false]) {
           } else if (scenario === "undo last delete") {
             await act(async () => { shell.navigator.prompts.deleteAgentWithUndo({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-1" }) })
             await refresh()
-            assert.equal(input().placeholder, "Ask Assistant…")
+            assert.equal(barLabel(doc), "Assistant")
             assert.equal(focus, undefined)
             await click("[data-action='undo-delete']")
           } else if (scenario.startsWith("close")) {
@@ -556,7 +562,13 @@ for (const compact of [true, false]) {
           await lockSnapshot(false)
         }
         await refresh()
-        assert.equal(input().placeholder, expected === roomAgent ? "Message reviewer…" : expected || retireDefault ? "Ask Work…" : empty ? "Ask an assistant…" : "Ask Assistant…")
+        const shortcut = doc.querySelector<HTMLElement>("[data-action='open-phone-target'] .prompt-target-name")?.textContent
+        if (shortcut) {
+          assert.equal(shortcut, expected === roomAgent ? "reviewer" : expected || retireDefault ? "Work" : "Assistant")
+          assert.equal(input().placeholder, "")
+        } else {
+          assert.equal(input().placeholder, expected === roomAgent ? "reviewer" : expected || retireDefault ? "Work" : empty ? "Ask an assistant…" : "Assistant")
+        }
         assert.deepEqual(focus, expected)
         if (!expected) assert.deepEqual(writes.at(-1), { op: "lock", action: "talk_to" })
         if (subject === "Work" && scenario === "close and reload") {
@@ -617,7 +629,7 @@ test("row 2942: creating, deleting and undoing a hide on another machine keep th
     phone.assistants = list
     await act(async () => { phone.emit({ event: "room_list_rows_changed" }) })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
-    assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "Ask Assistant…")
+    assert.equal(barLabel(shell.doc), "Assistant")
   }
 })
 
@@ -706,7 +718,7 @@ test("row 2942: a second page with empty storage takes the phone’s live focus 
   releasePhoneSnapshot()
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
   assert.deepEqual(asked, [])
-  assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "Ask Work…")
+  assert.equal(barLabel(shell.doc), "Work")
   assert.equal(remote.requests.some(request => "Device" in request && JSON.stringify(request).includes("talk_to")), false)
 })
 
@@ -772,7 +784,7 @@ test("row 2429 / tracker #1465: unlocked double-press shows one-line status and 
   assert.equal(promptBar.getAttribute("data-unlocked-talk"), "listening")
   assert.equal(promptBar.querySelector("[data-unlocked-talk-status]")?.textContent, "Listening")
   assert.ok(shell.doc.title.includes(glassMarks.listens), "kiosk listens glass mark stays active for kiosk_screen.py")
-  assert.ok(promptBar.querySelector(".prompt-unlocked-talk-lead .dictation-waveform"), "live waveform shown inside Prompt bar while listening")
+  assert.ok(promptBar.querySelector(".dictation-waveform"), "live waveform shown inside Prompt bar while listening")
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "tracker #1465: voice question turns the single speaker button ON")
   assert.equal(shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length, 0, "browser read_aloud stays suspended during unlocked double-press so there is no double audio")
 
@@ -1205,7 +1217,7 @@ test("row 2942: a remote assistant stays the lock target on close and page reloa
       await settle()
       writes.length = 0
     }
-    assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "Ask Work…")
+    assert.equal(barLabel(shell.doc), "Work")
     assert.deepEqual(focus, target)
     assert.deepEqual(writes, [])
     await shell.dispose()
@@ -1242,14 +1254,14 @@ test("row 2942: a remote default follows a new mark after reload without becomin
     } as never))
     const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 90)) })
     await settle()
-    const bar = () => shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder
-    assert.equal(bar(), "Ask Assistant…")
+    const bar = () => barLabel(shell.doc)
+    assert.equal(bar(), "Assistant")
     assert.deepEqual(target, { ...first.thread, kernel_id: "desk", name: "Assistant", follows_default: true })
     if (reload) {
       phone.assistants = [{ ...second, is_default: true, default_since_ms: 5000 }]
       await act(async () => { phone.emit({ event: "room_list_rows_changed" }) })
       await settle()
-      assert.equal(bar(), "Ask Work…")
+      assert.equal(bar(), "Work")
       assert.equal(target, undefined)
     }
     await shell.dispose()
@@ -1286,7 +1298,7 @@ test("row 2942: an offline default yields to a newly marked local assistant", as
   } as never))
   const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 90)) })
   await settle()
-  const bar = () => shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder
+  const bar = () => barLabel(shell.doc)
   assert.deepEqual(target, saved)
   phone.assistants = [{ ...second, is_default: true, default_since_ms: 0 }]
   await act(async () => { phone.emit({ event: "room_list_rows_changed" }) })
@@ -1295,7 +1307,7 @@ test("row 2942: an offline default yields to a newly marked local assistant", as
   phone.assistants = [{ ...second, is_default: true, default_since_ms: 5000 }]
   await act(async () => { phone.emit({ event: "room_list_rows_changed" }) })
   await settle()
-  assert.equal(bar(), "Ask Work…")
+  assert.equal(bar(), "Work")
   assert.equal(target, undefined)
   await shell.dispose()
 })

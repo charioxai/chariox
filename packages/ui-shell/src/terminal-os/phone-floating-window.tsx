@@ -55,6 +55,10 @@ interface Props {
   /** The content's class, and its identity: new content (another assistant) mounts afresh. */
   readonly contentClassName: string
   readonly contentKey: string
+  /** Optional observer for mini / full / edge-tab transitions. */
+  readonly onModeChange?: (mode: FloatingMode) => void
+  /** Initial floating mode when mounted (defaults to "mini"; auto-parked surfaces pass "right"). */
+  readonly initialMode?: FloatingMode
   /** Keep the content mounted, but tell it when it is hidden in a tab. */
   readonly children: (visible: boolean) => ReactNode
 }
@@ -67,9 +71,9 @@ const Back = memo(function Back({ dismiss }: { dismiss: () => void }) {
 })
 
 /** One floating phone window over everything: mini, full screen, or a tab on any edge (rows 1136, voice pill). */
-const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, className, label, openSequence, parkSequence = 0, onClose, labels, title, aside, dismissInner, innerOpen = false, contentClassName, contentKey, children }: Props) {
+const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, className, label, openSequence, parkSequence = 0, initialMode = "mini", onClose, labels, title, aside, dismissInner, innerOpen = false, contentClassName, contentKey, onModeChange, children }: Props) {
   const [dock, setDockState] = useState<FloatingDock>(() => storage.read(dockKey(name)) ?? "bottom")
-  const [mode, setMode] = useState<FloatingMode>("mini")
+  const [mode, setMode] = useState<FloatingMode>(initialMode)
   const tab = mode !== "mini" && mode !== "full"
   const full = mode === "full"
   const panel = useRef<HTMLElement>(null)
@@ -141,6 +145,9 @@ const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, c
     ensureHeadStyle(panel.current?.ownerDocument, "phone-floating", phoneFloatingStyles)
   }, [])
   useLayoutEffect(() => followPromptBar(panel.current), [])
+  useLayoutEffect(() => {
+    onModeChange?.(mode)
+  }, [mode, onModeChange])
   useLayoutEffect(() => {
     const shell = panel.current?.closest<HTMLElement>(".shell")
     if (!shell || mode !== "full") return

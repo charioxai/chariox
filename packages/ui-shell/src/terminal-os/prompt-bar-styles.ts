@@ -27,18 +27,36 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-controls-settings { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: var(--density-gap); container-type: inline-size; }
 .terminal-os .prompt-bar .prompt-controls-settings > .prompt-settings { width: auto; flex: 1 1000 auto; min-width: 0; }
 .terminal-os .prompt-bar .prompt-recipient { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 500; padding-inline-start: var(--density-pad-block); }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-box { gap: var(--size-4); padding: var(--size-8) var(--size-10) var(--size-6) var(--size-10); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: var(--lens, color-mix(in srgb, var(--panel) 88%, transparent)); backdrop-filter: var(--frost, none); }
+.terminal-os .prompt-bar .prompt-recipient[aria-hidden="true"] { visibility: hidden; }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-box, .terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { gap: var(--size-4); padding: var(--size-8) var(--size-10) var(--size-6) var(--size-10); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: var(--lens, color-mix(in srgb, var(--panel) 88%, transparent)); backdrop-filter: var(--frost, none); }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"] { display: none; }
 .terminal-os .prompt-plus-menu .prompt-context-ring { margin: 0; flex: 0 0 auto; }
 .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"] { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: calc(999 * var(--px)); margin-left: 0; }
 .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:hover:not(:disabled), .terminal-os .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"]:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
-.terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: var(--size-6); padding: calc(4 * var(--px)) calc(6 * var(--px)) calc(4 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
-.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: var(--size-6); width: 100%; min-width: 0; }
-.terminal-os .prompt-bar[data-unlocked-talk] :is(.prompt-composer, .prompt-plus, .prompt-controls-settings, .prompt-files, .skill-chips, .prompt-resize-handle, [data-action="toggle-voice-conversation"], [data-action="toggle-microphone"]) { display: none; }
-.terminal-os .prompt-bar .prompt-unlocked-talk-lead { display: flex; align-items: center; gap: var(--size-8); flex: 1 1 auto; min-width: 0; min-height: var(--density-row); }
-.terminal-os .prompt-bar .prompt-unlocked-talk-status { flex: 0 0 auto; font-weight: 500; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.terminal-os .prompt-bar .prompt-unlocked-talk-words { flex: 1 1 auto; min-width: 0; color: var(--ink); white-space: nowrap; overflow: hidden; }
-.terminal-os .prompt-bar .prompt-unlocked-talk-lead .dictation-waveform { flex: 0 1 72px; min-width: 0; }
+.terminal-os .prompt-bar .prompt-unlocked-talk-top { display: flex; align-items: center; min-width: 0; min-height: var(--prompt-composer-line-height); padding: var(--size-2) var(--size-4); }
+.terminal-os .prompt-bar .prompt-unlocked-talk-hint { flex: 1 1 auto; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: var(--prompt-composer-line-height); }
+.terminal-os .prompt-bar .prompt-unlocked-talk-spacer { flex: 1 1 auto; min-width: 0; }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: var(--size-4); width: 100%; min-width: 0; }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls > .prompt-target-open,
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls > .prompt-unlocked-talk-target { flex: 1 1 auto; min-width: 0; max-width: none; padding: 0 var(--size-4) 0 var(--size-2); border-radius: calc(999 * var(--px)); }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls > .dictation-waveform { flex: 0 1 72px; min-width: 36px; }
+.terminal-os .prompt-bar[data-unlocked-talk] :is(.prompt-composer, .prompt-plus, .prompt-controls-settings, .prompt-files, .skill-chips, .prompt-resize-handle, .prompt-box > .prompt-target-open, .prompt-box > .prompt-target-dot, [data-action="toggle-voice-conversation"], [data-action="toggle-microphone"]) { display: none; }
+.terminal-os .prompt-bar[data-unlocked-talk="listening"] [data-action="toggle-mute"] { display: none; }
+.terminal-os .prompt-bar[data-unlocked-talk="listening"] .prompt-unlocked-talk-status { display: none; }
+.terminal-os .prompt-bar .prompt-unlocked-talk-status { flex: 0 0 auto; font-weight: 500; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: var(--prompt-composer-line-height); }
+.terminal-os .prompt-bar .prompt-unlocked-talk-words { flex: 1 1 auto; min-width: 0; color: var(--ink); white-space: nowrap; overflow: hidden; line-height: var(--prompt-composer-line-height); }
+.terminal-os .prompt-bar .prompt-unlocked-talk-stop { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); border-radius: calc(999 * var(--px)); }
+.terminal-os .prompt-bar .prompt-unlocked-talk-stop:hover:not(:disabled), .terminal-os .prompt-bar .prompt-unlocked-talk-stop:active:not(:disabled) { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+.terminal-os .prompt-bar .prompt-target-open { flex: 0 1 auto; min-width: 0; gap: var(--size-6); overflow: hidden; }
+.terminal-os .prompt-bar .prompt-target-open > .agent-dot,
+.terminal-os .prompt-bar .prompt-target-dot > .agent-dot,
+.terminal-os .prompt-bar .prompt-unlocked-talk-target > .agent-dot { flex: 0 0 auto; }
+.terminal-os .prompt-bar .prompt-target-open > .agent-dot.idle,
+.terminal-os .prompt-bar .prompt-target-dot > .agent-dot.idle,
+.terminal-os .prompt-bar .prompt-unlocked-talk-target > .agent-dot.idle { display: inline-block; background: var(--status-idle); }
+.terminal-os .prompt-bar .prompt-target-dot { display: inline-flex; align-items: center; flex: 0 0 auto; padding-inline: var(--size-2) var(--size-4); }
+.terminal-os .prompt-bar .prompt-target-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .prompt-bar .prompt-unlocked-talk-target { display: inline-flex; align-items: center; gap: var(--size-6); flex: 0 1 auto; min-width: 0; overflow: hidden; font-weight: 500; color: var(--ink); }
 .terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { grid-column: auto; grid-row: auto; flex: 0 0 auto; gap: var(--size-2); }
 .terminal-os .prompt-bar .prompt-setting > :is(.icon, .provider-icon, .kernel-status-dot) { flex: 0 0 auto; }
 .terminal-os .prompt-bar .prompt-setting > .provider-icon:empty { display: none; }
@@ -105,20 +123,22 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar { padding: var(--size-4) var(--size-8) max(var(--size-8), env(safe-area-inset-bottom)); }
 .terminal-os .prompt-bar :is(.prompt-icon-button, .send-button) .icon { width: var(--size-20); height: var(--size-20); }
 .terminal-os .prompt-bar .prompt-icon-button, .terminal-os .prompt-bar .send-button { width: var(--touch-target); height: var(--touch-target); border-radius: calc(999 * var(--px)); flex: 0 0 auto; }
-.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: calc(2 * var(--px)); padding: calc(3 * var(--px)) calc(4 * var(--px)); border-radius: calc(26 * var(--px)); }
+.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: 0; padding: calc(3 * var(--px)) calc(2 * var(--px)); border-radius: calc(26 * var(--px)); }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls { display: contents; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-plus { order: -1; margin-left: 0; }
-.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-composer { flex: 1 1 0; align-self: center; min-height: var(--touch-target); padding: calc((var(--touch-target) - var(--prompt-composer-line-height)) / 2) calc(2 * var(--px)); white-space: nowrap; text-overflow: ellipsis; }
-.terminal-os .prompt-composer[data-composer-collapsed="true"]::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-box > .prompt-target-open { order: 0; flex: 0 1 auto; max-width: none; min-height: var(--touch-target); height: var(--touch-target); gap: var(--size-4); padding: 0 var(--size-4) 0 var(--size-2); border-radius: calc(999 * var(--px)); }
+.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-box > .prompt-composer { width: auto; flex: 1 1 24px; min-width: 24px; align-self: center; min-height: var(--touch-target); padding: calc((var(--touch-target) - var(--prompt-composer-line-height)) / 2) calc(2 * var(--px)); white-space: nowrap; text-overflow: ellipsis; }
+.terminal-os .prompt-bar .prompt-composer:placeholder-shown { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.terminal-os .prompt-composer[data-composer-collapsed="true"]::placeholder, .terminal-os .prompt-composer:placeholder-shown::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls-settings { display: none; }
-.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-toolbar { flex-wrap: nowrap; }
+.terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-toolbar { flex-wrap: nowrap; gap: 0; }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-box { display: flex; flex-direction: column; gap: var(--size-8); padding: var(--size-10) var(--size-8) var(--size-7) var(--size-12); border-radius: calc(var(--px) * 16); }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-box { display: flex; flex-direction: column; gap: var(--size-6); padding: var(--size-8) var(--size-8) var(--size-6) var(--size-10); border-radius: var(--size-16); }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls { display: flex; align-items: center; gap: var(--size-4); width: 100%; }
+.terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-controls-settings > .prompt-target-open { min-height: var(--touch-target); height: var(--touch-target); max-width: 45%; padding: 0 var(--size-8); border-radius: calc(999 * var(--px)); }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-box, .terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-direction: column; gap: var(--size-6); padding: var(--size-8) var(--size-8) var(--size-6) var(--size-10); border-radius: var(--size-16); }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls, .terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: var(--size-4); width: 100%; }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-composer { min-height: calc(var(--prompt-composer-line-height) + var(--size-4)); padding: var(--size-2) var(--size-4); white-space: pre-wrap; }
-.terminal-os .prompt-bar[data-unlocked-talk] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: calc(4 * var(--px)); padding: calc(3 * var(--px)) calc(4 * var(--px)) calc(3 * var(--px)) var(--size-12); border-radius: calc(26 * var(--px)); }
-.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls { display: flex; align-items: center; gap: calc(4 * var(--px)); width: 100%; min-width: 0; }
-.terminal-os .prompt-bar[data-unlocked-talk] .prompt-unlocked-talk-lead { min-height: var(--touch-target); }
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls > .prompt-target-open,
+.terminal-os .prompt-bar[data-unlocked-talk] .prompt-controls > .prompt-unlocked-talk-target { min-height: var(--touch-target); height: var(--touch-target); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-resize-handle { top: calc(-7 * var(--px)); height: calc(18 * var(--px)); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-plus { margin-left: -2px; }
 .terminal-os .prompt-bar .phone-model-trigger:has(.prompt-model-mode) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; align-content: center; column-gap: var(--density-gap); row-gap: 0; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); text-align: left; min-height: var(--touch-target); }
