@@ -25,6 +25,9 @@ import {
   type BrowserKeyboardTarget,
 } from "../kernel-browser/phone-keyboard-sink.js"
 import type { RoomBrowserClient, RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { useRoomTerminalCommands, type RoomTerminalResult } from "./room-terminal-commands.js"
@@ -364,27 +367,27 @@ const TerminalTabs = memo(function TerminalTabs({ host, offlineLine, visible, li
           const id = terminal.terminal_id
           const machine = terminal.host_agent ? machineOf(terminal.host_agent) : null
           return <div key={id} className={`window-tab${id === active?.terminal_id ? " active" : ""}`} role="presentation">
-            <ActionControl action="room.terminal"><button type="button" className="window-tab-main" role="tab" aria-selected={id === active?.terminal_id} data-terminal-tab={id} data-tooltip={machine ? `${terminal.title} · ${machine.name}` : terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={() => { setChosen(id); setChoosing(false) }}>
+            <ActionControl action="room.terminal"><OpenArea className="window-tab-main" role="tab" aria-selected={id === active?.terminal_id} data-terminal-tab={id} data-tooltip={machine ? `${terminal.title} · ${machine.name}` : terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span" onClick={() => { setChosen(id); setChoosing(false) }}>
               <Icon name="code" /><TabText label={terminal.title} agent={drivingAgent(terminal, agents)} agentLine={agentLine} />{machine ? <RoomRoute machine={machine} /> : null}
-            </button></ActionControl>
-            {terminals.length > 1 ? <ActionControl action="room.terminal"><button type="button" className="window-tab-action window-tab-close" data-terminal-close={id} aria-label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id) }}><Icon name="close" /></button></ActionControl> : null}
+            </OpenArea></ActionControl>
+            {terminals.length > 1 ? <ActionControl action="room.terminal"><ToolbarButton className="window-tab-action window-tab-close" data-terminal-close={id} label={`Close ${terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeTerminal(id) }}><Icon name="close" /></ToolbarButton></ActionControl> : null}
           </div>
         })}
       </div>
-      <span className="room-view-header-actions">{canOpen ? <ActionControl action="room.terminal"><button type="button" className="pane-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button></ActionControl> : null}</span>
+      <span className="room-view-header-actions">{canOpen ? <ActionControl action="room.terminal"><ToolbarButton className="pane-action" data-terminal-new label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></ToolbarButton></ActionControl> : null}</span>
     </header>
   const confirm = asked ? <div ref={confirmation} className="desk-delete-confirmation" role="alertdialog" aria-label={`Confirm closing ${asked.title}`}>
         <span><strong>Close {asked.title}?</strong><small>A program is still running.</small></span>
         <span className="dialog-actions">
-          <ActionControl action="room.terminal"><button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button></ActionControl>
-          <ActionControl action="room.terminal"><button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void closeTerminal(asked.terminal_id, false) }}>Close</button></ActionControl>
+          <ActionControl action="room.terminal"><ActionButton kind="secondary" onClick={() => setAsking(null)}>Cancel</ActionButton></ActionControl>
+          <ActionControl action="room.terminal"><ActionButton kind="danger" data-solid="true" onClick={() => { setAsking(null); void closeTerminal(asked.terminal_id, false) }}>Close</ActionButton></ActionControl>
         </span>
       </div> : null
   return <section ref={root} className="workspace-surface workspace-terminal" data-room-terminal aria-label="Room terminal">
     {phone ? <>
-      <ActionControl action="room.terminal"><button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.title ?? "Terminals"}</span></button></ActionControl>
-      <ActionControl action="room.terminal"><button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button></ActionControl>
-      <ActionControl action="room.terminal"><button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button></ActionControl>
+      <ActionControl action="room.terminal"><ToolbarButton className="phone-terminal-chooser" data-phone-service-menu label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.title ?? "Terminals"}</span></ToolbarButton></ActionControl>
+      <ActionControl action="room.terminal"><OpenArea hidden disabled={!back} data-phone-service-back onClick={back}>Back</OpenArea></ActionControl>
+      <ActionControl action="room.terminal"><OpenArea hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</OpenArea></ActionControl>
       {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" deferFocus="after-transition" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
     </> : sessions}
     <div ref={screens} className="room-terminal-screens">
@@ -404,11 +407,11 @@ const TerminalTabs = memo(function TerminalTabs({ host, offlineLine, visible, li
       <span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
     </article></section> : state.loadFailed ? <section className="agent-work-stack" aria-label="Terminals not loaded"><article className="agent-work-item">
       <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
-      <span className="work-actions"><ActionControl action="room.terminal"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void list.refresh()}><Icon name="return" /></button></ActionControl></span>
+      <span className="work-actions"><ActionControl action="room.terminal"><ToolbarButton className="work-icon-action" data-terminal-retry label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void list.refresh()}><Icon name="return" /></ToolbarButton></ActionControl></span>
     </article></section> : null}
     {active && active.status.state === "ended" ? <section className="agent-work-stack" aria-label="Terminal state"><article className="agent-work-item">
       <span className="work-kind">Ended</span><span className="work-copy" data-tooltip={active.status.description || undefined} data-tooltip-overflow={active.status.description === endedWord(active.status) ? "span" : undefined}><span>{endedWord(active.status)}</span></span>
-      <span className="work-actions">{canOpen ? <ActionControl action="room.terminal"><button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button></ActionControl> : null}</span>
+      <span className="work-actions">{canOpen ? <ActionControl action="room.terminal"><ToolbarButton className="work-icon-action" data-terminal-new label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></ToolbarButton></ActionControl> : null}</span>
     </article></section> : null}
   </section>
 })
@@ -843,34 +846,34 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
       {entries.map(entry => {
         const id = entry.terminal.terminal_id
         return <div key={entry.key} className={`window-tab${entry.key === active?.key ? " active" : ""}`} role="presentation">
-          <button type="button" className="window-tab-main" role="tab" aria-selected={entry.key === active?.key} data-terminal-tab={id} data-terminal-kernel={entry.kernel.id}
+          <OpenArea className="window-tab-main" role="tab" aria-selected={entry.key === active?.key} data-terminal-tab={id} data-terminal-kernel={entry.kernel.id}
             data-tooltip={entry.terminal.title} data-tooltip-placement="bottom" data-tooltip-overflow="span"
             onClick={() => { setChosen(entry.key); setChoosing(false) }}>
             <Icon name="code" /><TabText label={entry.terminal.title} agent={undefined} agentLine={undefined} />
-          </button>
-          {entries.length > 1 ? <button type="button" className="window-tab-action window-tab-close" data-terminal-close={entry.key} aria-label={`Close ${entry.terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeEntry(entry) }}><Icon name="close" /></button> : null}
+          </OpenArea>
+          {entries.length > 1 ? <ToolbarButton className="window-tab-action window-tab-close" data-terminal-close={entry.key} label={`Close ${entry.terminal.title} terminal`} data-tooltip="Close terminal" data-tooltip-placement="bottom" onClick={() => { void closeEntry(entry) }}><Icon name="close" /></ToolbarButton> : null}
         </div>
       })}
-      {openingTab ? <div className="window-tab active" data-opening-tab role="presentation"><button type="button" className="window-tab-main" role="tab" aria-selected aria-busy disabled><Icon name="code" /><TabText label="Terminal" agent={undefined} agentLine={undefined} /></button></div> : null}
+      {openingTab ? <div className="window-tab active" data-opening-tab role="presentation"><OpenArea className="window-tab-main" role="tab" aria-selected aria-busy disabled><Icon name="code" /><TabText label="Terminal" agent={undefined} agentLine={undefined} /></OpenArea></div> : null}
     </div>
     <span className="room-view-header-actions">
-      <button type="button" className="pane-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpen} onClick={() => { if (selected) openOnKernel(selected.id) }}><Icon name="plus" /></button>
+      <ToolbarButton className="pane-action" data-terminal-new label="New terminal" data-tooltip="New terminal" data-tooltip-placement="bottom" disabled={!canOpen} onClick={() => { if (selected) openOnKernel(selected.id) }}><Icon name="plus" /></ToolbarButton>
     </span>
   </header>
 
   const confirm = asked ? <div ref={confirmation} className="desk-delete-confirmation" role="alertdialog" aria-label={`Confirm closing ${asked.terminal.title}`}>
     <span><strong>Close {asked.terminal.title}?</strong><small>A program is still running.</small></span>
     <span className="dialog-actions">
-      <button type="button" className="button-secondary" onClick={() => setAsking(null)}>Cancel</button>
-      <button type="button" className="button-danger" data-solid="true" onClick={() => { setAsking(null); void closeEntry(asked, false) }}>Close</button>
+      <ActionButton kind="secondary" onClick={() => setAsking(null)}>Cancel</ActionButton>
+      <ActionButton kind="danger" data-solid="true" onClick={() => { setAsking(null); void closeEntry(asked, false) }}>Close</ActionButton>
     </span>
   </div> : null
 
   return <section className="workspace-surface workspace-terminal" data-room-terminal aria-label="Terminal">
     {phone ? <>
-      <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.terminal.title ?? "Terminals"}</span></button>
-      <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>
-      <button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button>
+      <ToolbarButton className="phone-terminal-chooser" data-phone-service-menu label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.terminal.title ?? "Terminals"}</span></ToolbarButton>
+      <OpenArea hidden disabled={!back} data-phone-service-back onClick={back}>Back</OpenArea>
+      <OpenArea hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</OpenArea>
       {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" deferFocus="after-transition" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
     </> : sessions}
     <div ref={screens} className="room-terminal-screens">
@@ -890,11 +893,11 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
       <span className="work-kind">{footerOutdated ? "Update" : "Offline"}</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
     </article></section> : pool?.list.state.loadFailed && entries.length === 0 ? <section className="agent-work-stack" aria-label="Terminals not loaded"><article className="agent-work-item">
       <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
-      <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void pool?.list.refresh()}><Icon name="return" /></button></span>
+      <span className="work-actions"><ToolbarButton className="work-icon-action" data-terminal-retry label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void pool?.list.refresh()}><Icon name="return" /></ToolbarButton></span>
     </article></section> : null}
     {active && active.terminal.status.state === "ended" ? <section className="agent-work-stack" aria-label="Terminal state"><article className="agent-work-item">
       <span className="work-kind">Ended</span><span className="work-copy" data-tooltip={active.terminal.status.description || undefined} data-tooltip-overflow={active.terminal.status.description === endedWord(active.terminal.status) ? "span" : undefined}><span>{endedWord(active.terminal.status)}</span></span>
-      <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" onClick={() => openOnKernel(active.kernel.id)}><Icon name="plus" /></button></span>
+      <span className="work-actions"><ToolbarButton className="work-icon-action" data-terminal-new label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" onClick={() => openOnKernel(active.kernel.id)}><Icon name="plus" /></ToolbarButton></span>
     </article></section> : null}
   </section>
 })
