@@ -70,7 +70,13 @@ impl ProviderStorageWaits {
         drop(waits);
         drop(jobs);
         if let Some(key) = key {
-            self.records.stop(key);
+            self.records.stop_if(key, || {
+                self.runs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(run)
+                    .is_some_and(|wait| wait.cancelled && wait.key == Some(key))
+            });
         }
         true
     }
@@ -116,17 +122,24 @@ impl KernelRuntimeState {
         &self,
         session_id: &str,
         run: &str,
+        expected_prompt_id: Option<&str>,
         jobs: Vec<FinishedProviderOutputPollJob>,
         finished: bool,
-    ) {
+    ) -> bool {
         let owned = &self.owned;
         let provider = owned.provider_store.get_run(run).ok();
         let agent = provider.as_ref().and_then(|r| r.agent_instance_id());
-        let prompt = agent.and_then(|id| {
-            owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&owned.session_store.get_session(session_id).ok()?, id)
-        });
+        // The run can already belong to a replacement turn after an awaited
+        // write. Keep the retry lane, but never give that turn a restart marker
+        // or a completion based on the previous prompt.
+        let current_prompt = || {
+            agent.and_then(|id| {
+                owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&owned.session_store.get_session(session_id).ok()?, id)
+            })
+        };
+        let prompt = current_prompt().filter(|p| Some(p.id()) == expected_prompt_id);
         let prompt_id = prompt.as_ref().map(|p| p.id().to_owned());
         let storage = &owned.provider_storage_waits;
         let key = agent
@@ -210,6 +223,7 @@ impl KernelRuntimeState {
         if first {
             owned.publish_storage_wait_change(session_id);
         }
+        key.is_some() && current_prompt().is_some_and(|p| Some(p.id()) == expected_prompt_id)
     }
 }
 

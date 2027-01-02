@@ -25,6 +25,17 @@ impl KernelRuntimeState {
             || self
                 .owned
                 .prompt_completion_settlement_pending(provider_run_id);
+        let settling_prompt = completed
+            .then(|| {
+                let run = self.owned.provider_store.get_run(provider_run_id).ok()?;
+                self.owned
+                    .active_prompt_transcript_metadata_for_agent(
+                        session_id,
+                        run.agent_instance_id(),
+                    )
+                    .prompt_id
+            })
+            .flatten();
         let settled = self
             .settle_owned_provider_prompt_once(
                 session_id,
@@ -46,9 +57,18 @@ impl KernelRuntimeState {
             // settlement so a refused durable write does not leave the agent
             // busy after the writer recovers.
             let full = matches!(&settled, Err(DaemonError::StorageFull { .. }));
-            if full {
-                self.defer_for_storage(session_id, provider_run_id, Vec::new(), true)
-                    .await;
+            if full
+                && !self
+                    .defer_for_storage(
+                        session_id,
+                        provider_run_id,
+                        settling_prompt.as_deref(),
+                        Vec::new(),
+                        true,
+                    )
+                    .await
+            {
+                return settled;
             }
             self.owned
                 .retry_failed_prompt_settlement(provider_run_id, full);

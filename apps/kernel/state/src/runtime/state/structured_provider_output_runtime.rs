@@ -80,8 +80,17 @@ impl KernelRuntimeState {
         if self.provider_history_appends.has_refusal(provider_run_id) {
             if let Err(error) = self.flush_provider_history(provider_run_id).await {
                 if matches!(error, DaemonError::StorageFull { .. }) {
-                    self.defer_for_storage(session_id, provider_run_id, pending, false)
-                        .await;
+                    let prompt = self
+                        .provider_history_appends
+                        .refused_prompt_id(provider_run_id);
+                    self.defer_for_storage(
+                        session_id,
+                        provider_run_id,
+                        prompt.as_deref(),
+                        pending,
+                        false,
+                    )
+                    .await;
                 }
                 return Err(error);
             }
@@ -433,6 +442,7 @@ impl KernelRuntimeState {
                         self.defer_for_storage(
                             &run_session_id,
                             &finished_run_id,
+                            polled_prompt_id.as_deref(),
                             std::iter::once(job).chain(pending).collect(),
                             false,
                         )
@@ -472,6 +482,7 @@ impl KernelRuntimeState {
                         self.defer_for_storage(
                             &run_session_id,
                             &finished_run_id,
+                            polled_prompt_id.as_deref(),
                             pending.collect(),
                             false,
                         )
@@ -1348,16 +1359,16 @@ impl KernelRuntimeState {
                             suppress_opencode_compaction_replay,
                         );
                     }
-                    self.defer_for_storage(
-                        session_id,
-                        provider_run_id,
-                        Vec::new(),
-                        prompt_completed && terminal_failure.is_none(),
-                    )
-                    .await;
-                    if prompt_completed
-                        || (terminal_failure.is_some() && prompt_metadata.prompt_id.is_some())
-                    {
+                    let current = self
+                        .defer_for_storage(
+                            session_id,
+                            provider_run_id,
+                            prompt_metadata.prompt_id.as_deref(),
+                            Vec::new(),
+                            prompt_completed && terminal_failure.is_none(),
+                        )
+                        .await;
+                    if current && (prompt_completed || terminal_failure.is_some()) {
                         owned.retry_failed_prompt_settlement(provider_run_id, true);
                     }
                     return Err(error);

@@ -126,6 +126,7 @@ impl KernelRuntimeState {
                     storage: None,
                 };
             }
+            crate::durable_state::storage_full::startup::replenish();
             let mut freed = 0;
             let mut storage = None;
             if trim {

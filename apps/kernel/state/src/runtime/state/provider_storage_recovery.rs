@@ -251,13 +251,14 @@ impl RestartRecords {
         }
     }
 
-    pub(super) fn stop(&self, key: Key) {
-        self.write(
+    pub(super) fn stop_if(&self, key: Key, current: impl FnOnce() -> bool) {
+        self.write_if(
             key,
             Some(&Recovery {
                 status: AnswerStatus::Stopped,
                 ..Default::default()
             }),
+            current,
         );
     }
 
@@ -533,7 +534,11 @@ impl KernelRuntimeState {
             recovered.entries.is_empty() && !recovered.settled(),
             "saved a previous prompt's reply"
         );
-        self.defer_for_storage(room, run, vec![late], false).await;
+        assert!(
+            !self
+                .defer_for_storage(room, run, Some("old-prompt"), vec![late], false)
+                .await
+        );
         let storage = &self.owned.provider_storage_waits;
         assert!(
             storage

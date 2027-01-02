@@ -392,7 +392,7 @@ async fn async_main(
     let bootstrap_started = Instant::now();
     let app = DaemonApp::bootstrap(config)?;
     // The state directory can first appear during initial setup.
-    chariox_kernel::durable_state::storage_full::startup::prepare();
+    chariox_kernel::durable_state::storage_full::startup::replenish();
     chariox_kernel::logging::info_with_fields(
         "daemon.startup",
         "daemon app bootstrapped",

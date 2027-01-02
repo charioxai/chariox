@@ -466,11 +466,11 @@ impl KernelRuntimeState {
             if let Some((since_ms, saved)) = waiting {
                 let stopped = self.owned.durable_state_store.writer_condition()
                     == crate::durable_state::storage_full::DurableWriterCondition::Stopped;
-                let detail = match (stopped,saved) {
-                    (true,true) => "Saving stopped, so restart Chariox to recover the answer.",
-                    (true,false) => "Saving stopped, so restart Chariox to continue, but the unsaved answer may be lost.",
-                    (false,true) => "",
-                    (false,false) => "This computer’s disk is full, so keep Chariox running until it saves the answer automatically when space is available.",
+                let detail = match (stopped, saved) {
+                    (true, true) => "Saving stopped, so restart Chariox to recover the answer.",
+                    (true, false) => "Saving stopped, so restart Chariox to continue, but the unsaved answer may be lost.",
+                    (false, true) => "",
+                    (false, false) => "This computer’s disk is full, so keep Chariox running until it saves the answer automatically when space is available.",
                 };
                 entry.liveness.waiting_on = Some(crate::runtime::projection::AgentWaitingOn {
                     kind: crate::runtime::projection::AgentWaitKind::Provider,
