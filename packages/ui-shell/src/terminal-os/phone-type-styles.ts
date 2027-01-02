@@ -29,7 +29,7 @@ export const phoneTypeStyles = `
   .terminal-os .shell .prompt-bar textarea { font-size: ${s.prompt} !important; }
   .terminal-os .shell :is(.app-tile-badge[data-tile-badge], .dock-start .dock-totals, .bar-button .phone-working-count, .nav-row-action .nav-row-count) { font-size: ${s.caption} !important; }
   .terminal-os .shell .phone-window-title strong { font-size: ${s.title} !important; line-height: 1.2; }
-  .terminal-os .shell h2:not(.incoming-call-screen-caller, :is(.agent-pane, .carry-panel, .center-talk) *) { font-size: ${s.titleLarge} !important; line-height: 1.2; }
+  .terminal-os .shell :is(h2:not(.incoming-call-screen-caller, :is(.agent-pane, .carry-panel, .center-talk) *), .settings-window:not(.customize-page) > h3.settings-window-section:first-of-type, .customize-page > .customize-title > h3.settings-window-section) { font-size: ${s.titleLarge} !important; line-height: 1.2; }
   .terminal-os .shell .prompt-bar :is(.prompt-box, .prompt-settings) button,
   .terminal-os .shell .dock :is(button, a) { min-width: ${s.target}; min-height: ${s.target}; }
 }

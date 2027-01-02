@@ -3,8 +3,10 @@
 // Shared Room and window rules from os-prototype-spec a697679c7 styles.css.
 // A workflow window waiting for its Room fills the window with its Room chip; workbench styles load lazily.
 export const workflowStyles = `
-.terminal-os .new-workflow-surface { position: absolute; inset: 0; display: grid; place-items: center; background: var(--panel); }
+.terminal-os .new-workflow-surface { position: absolute; inset: 0; display: grid; align-content: center; justify-items: center; gap: var(--density-gap); padding: var(--density-pad-inline); background: var(--panel); text-align: center; }
+.terminal-os .new-workflow-empty { margin: 0; color: var(--muted); }
 .terminal-os [data-new-workflow-room] { height: var(--density-row); padding: 0 var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font-weight: 500; }
+@media (max-width: 700px) { .terminal-os [data-new-workflow-room] { height: auto; min-height: var(--touch-target); } }
 .terminal-os [data-new-workflow-room]:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os [data-new-workflow-room]::after { content: "▾"; margin-left: var(--density-pad-block); color: var(--muted); }
 .terminal-os .workspace-workflow.room-view-surface { display: grid; grid-template-rows: minmax(0, 1fr); background: var(--desktop); }

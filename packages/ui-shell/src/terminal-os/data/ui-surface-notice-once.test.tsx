@@ -149,6 +149,7 @@ async function renderSurface(
     readonly snapshotRoomId?: string
     readonly principal?: string | null
     readonly componentUpdates?: Pick<ComponentUpdates, "view" | "machineIdForKernel" | "reportedForMachine" | "check"> | null
+    readonly onOlderMachinesChange?: (kernelIds: ReadonlySet<KernelId>) => void
   } = {},
 ) {
   const snapshot = opts.snapshotRoomId
@@ -173,6 +174,7 @@ async function renderSurface(
           context={null}
           snapshot={snapshot}
           presence={createStore<UiPresence>(noPresence)}
+          onOlderMachinesChange={opts.onOlderMachinesChange}
           onReloadPage={opts.onReloadPage ?? (() => {})}
         />
       </OpenSoftwareUpdateContext.Provider>,
@@ -772,4 +774,33 @@ test("Row 2572: ReloadNotice portals into .system-bar-notice-slot on desktop and
   assert.equal(phone.host.getAttribute("data-reload-notice"), null, "phone .shell must NOT receive data-reload-notice (windows must not move)")
   assert.ok(parseFloat(phoneNotice.style.getPropertyValue("--reload-notice-left")) >= 44, "phone notice left offset must clear the left menu button")
   assert.ok(parseFloat(phoneNotice.style.getPropertyValue("--reload-notice-right")) >= 36, "phone notice right offset must clear the right ... button")
+})
+
+test("Row 1600: UiSurface reports older-machine mismatches via onOlderMachinesChange from the same source as ReloadNotice and clears when updated", async t => {
+  const { dom, root, host } = createDomEnv(t)
+  const oldProtocol = LOCAL_DAEMON_PROTOCOL_VERSION - 1
+  const mac = createFakeKernel("mac-older-sync", "Studio Mac", oldProtocol)
+  const kernels = new Map<KernelId, FakeKernel>([[mac.id, mac]])
+  const navigator = makeNavigator(kernels)
+  let latestOlder: ReadonlySet<KernelId> = new Set()
+
+  await renderSurface(root, host, navigator, [makeOutlineKernel(mac.id, mac.name, "connected", oldProtocol)], {
+    onOlderMachinesChange: ids => { latestOlder = ids },
+  })
+  assert.ok(dom.window.document.querySelector("[data-reload-notice]"), "ReloadNotice is shown for older machine")
+  assert.deepEqual([...latestOlder], [mac.id], "onOlderMachinesChange exposes the same older machine id")
+
+  // Machine reconnects after upgrading to matching protocol -> both ReloadNotice and older-machine set clear together.
+  mac.protocol = LOCAL_DAEMON_PROTOCOL_VERSION
+  mac.rejectMismatch = false
+  mac.status = { state: "ready", protocol: LOCAL_DAEMON_PROTOCOL_VERSION }
+  await act(async () => {
+    for (const fn of mac.statusListeners) fn({ state: "connecting" })
+    for (const fn of mac.statusListeners) fn(mac.status)
+  })
+  await renderSurface(root, host, navigator, [makeOutlineKernel(mac.id, mac.name, "connected", LOCAL_DAEMON_PROTOCOL_VERSION)], {
+    onOlderMachinesChange: ids => { latestOlder = ids },
+  })
+  assert.equal(dom.window.document.querySelector("[data-reload-notice]"), null, "ReloadNotice clears after update")
+  assert.deepEqual([...latestOlder], [], "onOlderMachinesChange clears after update")
 })

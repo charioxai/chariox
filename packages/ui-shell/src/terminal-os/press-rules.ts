@@ -15,7 +15,7 @@ export const pressClasses: ReadonlySet<string> = new Set(`
   device-slider device-slider-head device-slider-row device-slider-value device-switch device-switch-row dock-tile-menu machine-settings-rows machine-setup-error mini-avatar
   model-chooser-empty model-chooser-input model-chooser-list model-chooser-menu model-chooser-mode-bar model-chooser-mode-btn model-chooser-mode-choices
   model-chooser-mode-label model-chooser-search model-chooser-section model-chooser-service new-room-actions new-room-retry new-room-scroll
-  new-room-status new-workflow-surface pane-find-count project-room-grid project-room-tile project-view prompt-file-capturing
+  new-room-status new-workflow-empty new-workflow-surface pane-find-count project-room-grid project-room-tile project-view prompt-file-capturing
   prompt-file-capturing-frame prompt-file-edit prompt-file-glyph prompt-file-name prompt-file-remove prompt-file-tile prompt-setting-machine
   provider-account provider-account-copy provider-account-list provider-account-name provider-account-usage provider-usage-track room-collaborators-actions room-collaborators-empty room-history-card room-history-list room-history-view room-invite-access
   room-settings-section room-setup-label room-setup-list room-setup-row room-window-settings-menu secret-key-field secret-key-icon-btn

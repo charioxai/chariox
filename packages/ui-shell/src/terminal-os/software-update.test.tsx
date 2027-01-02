@@ -8,7 +8,7 @@ import { createRoot } from "react-dom/client"
 
 import type { ComponentUpdateEntry, ComponentUpdateLine, KernelId } from "@chariox/terminal-domain"
 import type { ComponentUpdates } from "./data/use-component-updates.js"
-import { NotSavingContext } from "./kernel-status.js"
+import { NotSavingContext, OlderMachineUpdateContext } from "./kernel-status.js"
 import { SelectedMachineContext } from "./selected-machine.js"
 import { SoftwareUpdate } from "./software-update.js"
 
@@ -42,6 +42,7 @@ async function mountSoftwareUpdate(
   t: { after(fn: () => Promise<void>): void },
   lines: readonly ComponentUpdateLine[],
   applyCalls: Array<readonly ComponentUpdateLine[]> = [],
+  olderMachines: ReadonlySet<string> = new Set(),
 ) {
   const host = document.createElement("div")
   document.body.appendChild(host)
@@ -67,7 +68,9 @@ async function mountSoftwareUpdate(
     root.render(
       <SelectedMachineContext.Provider value={{ kernel: kernel as never, select: () => {} }}>
         <NotSavingContext.Provider value={new Set()}>
-          <SoftwareUpdate updates={updates} />
+          <OlderMachineUpdateContext.Provider value={olderMachines}>
+            <SoftwareUpdate updates={updates} />
+          </OlderMachineUpdateContext.Provider>
         </NotSavingContext.Provider>
       </SelectedMachineContext.Provider>,
     ),
@@ -168,4 +171,26 @@ test("row 2581 a manual Chariox update shows its manual instruction instead of c
   assert.ok(detail)
   assert.ok((detail.textContent ?? "").includes("chariox setup --upgrade"))
   assert.ok(system.querySelector("[data-action='copy-manual-update']"))
+})
+
+test("row 1600: when the selected machine is flagged older than the page by UiSurface, Software Update never contradicts ReloadNotice with 'Everything is up to date.'", async t => {
+  const host = await mountSoftwareUpdate(t, [], [], new Set(["k1"]))
+  assert.doesNotMatch(host.textContent ?? "", /Everything is up to date/, "must not claim up to date when ReloadNotice says the machine needs an update")
+  const notice = host.querySelector("[data-older-machine-update='true']")
+  assert.ok(notice, "must render older-machine update row from the same source as ReloadNotice")
+  assert.ok(notice.classList.contains("settings-row-wraps"), "must wrap cleanly on narrow phone widths without right-edge clipping")
+  assert.match(notice.textContent ?? "", /Update needed/)
+  assert.match(notice.textContent ?? "", /needs an update, and can’t be updated from here/)
+})
+
+test("row 1600: older-machine update row still appears alongside provider updates when no Chariox update is listed", async t => {
+  const host = await mountSoftwareUpdate(
+    t,
+    [makeLine("codex-1", "codex", { installedVersion: "0.177.3", availableVersion: "0.180.0", status: "available" })],
+    [],
+    new Set(["k1"]),
+  )
+  const notice = host.querySelector("[data-older-machine-update='true']")
+  assert.ok(notice, "must keep older-machine notice visible above provider updates")
+  assert.ok(host.querySelector("[data-update-line='codex-1']"), "provider updates remain listed below")
 })

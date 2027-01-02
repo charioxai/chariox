@@ -16,7 +16,7 @@ import { componentName, componentUpdateFailureText, kernelConnectivityLabel, mat
 
 import type { ComponentUpdates } from "./data/use-component-updates.js"
 import { Icon } from "./icon.js"
-import { NotSavingContext } from "./kernel-status.js"
+import { NotSavingContext, OlderMachineUpdateContext } from "./kernel-status.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { DelayedLoadingMark } from "./programs/files/delayed-loading-mark.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -140,6 +140,8 @@ function manualUpdateDetail(entry: ComponentUpdateLine["entry"]): ReactNode {
 
 /** The notice of a machine that can no longer save sends the person here to look for this one thing. */
 const noNewerChariox = "No newer Chariox yet. Look here again later."
+/** Matches ReloadNotice when this machine is older than the page and Software Update has no Chariox update for it. */
+const olderMachineCannotUpdateHere = "This machine needs an update, and can’t be updated from here."
 
 export const SoftwareUpdate = memo(function SoftwareUpdate({
   updates,
@@ -162,6 +164,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
   const machineReported = reportedForMachine(selectedMachineId)
   const pending = !machineReported && pendingForMachine(selectedMachineId)
   const notSaving = useContext(NotSavingContext).has(selectedKernelId ?? "")
+  const olderThanPage = useContext(OlderMachineUpdateContext).has(selectedKernelId ?? "")
 
   const charioxLine = lines.find(line => line.entry.componentId === "chariox") ?? null
   const providerLines = lines.filter(line => line.entry.componentId !== "chariox")
@@ -308,6 +311,15 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
       ) : lines.length === 0 ? (
         pending ? (
           <DelayedLoadingMark />
+        ) : olderThanPage ? (
+          <div className="settings-kernels">
+            <SettingsRow
+              label="Update needed"
+              detail={olderMachineCannotUpdateHere}
+              className="software-update-row settings-row-wraps"
+              data-older-machine-update="true"
+            />
+          </div>
         ) : (
           <div className="settings-kernels">
             <SettingsRow
@@ -382,7 +394,16 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
             </section>
           ) : null}
 
-          {notSaving && machineReported && !charioxLine ? (
+          {olderThanPage && !charioxLine ? (
+            <div className="settings-kernels">
+              <SettingsRow
+                label="Update needed"
+                detail={olderMachineCannotUpdateHere}
+                className="software-update-row settings-row-wraps"
+                data-older-machine-update="true"
+              />
+            </div>
+          ) : notSaving && machineReported && !charioxLine ? (
             <div className="settings-kernels">
               <SettingsRow label={noNewerChariox} className="software-update-row" data-update-empty />
             </div>

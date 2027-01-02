@@ -275,3 +275,155 @@ test("row 2240: failed switch from Home to Neighbour keeps wrong-password notice
     await h.cleanup()
   }
 })
+
+function coldHarness(
+  availability: { readonly state: "available"; readonly service: string } | { readonly state: "absent"; readonly reason: string } | null,
+  onRequest: (request: KernelRequest) => Promise<unknown>,
+) {
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const calls: KernelRequest[] = []
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: (_id: KernelId, request: KernelRequest) => {
+      calls.push(request)
+      return onRequest(request)
+    },
+  } as unknown as Navigator
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  const render = (active = true) => act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <WifiSettingsPage
+          navigator={navigator}
+          kernelId={KID}
+          kernelName="Studio"
+          availability={availability}
+          refreshAreas={async () => {}}
+          active={active}
+          openVault={() => {}}
+        />
+      </DataProvider>,
+    )
+  })
+  const cleanup = async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+  return { host, calls, render, cleanup }
+}
+
+test("row 1600: cold Wi-Fi panel on a machine with NetworkManager but no Wi-Fi radio resolves wifi_absent into one plain line instead of loading forever", async t => {
+  captureUiErrors(t)
+  const h = coldHarness({ state: "available", service: "NetworkManager" }, async () => {
+    throw new Error("This machine has no Wi-Fi adapter. (code=wifi_absent retryable=false)")
+  })
+  try {
+    await h.render()
+    await flush()
+    assert.equal(h.calls.length, 1, "cold Wi-Fi panel must ask for wifi status once")
+    const absent = h.host.querySelector("[data-wifi-absent='true']")
+    assert.ok(absent, "must render plain wifi-absent row instead of staying on loading mark")
+    assert.match(absent.textContent ?? "", /This machine has no Wi-Fi adapter\./)
+    assert.equal(h.host.querySelector(".loading-mark"), null, "must not stay stuck on loading mark")
+    assert.equal(h.host.querySelector("[data-wifi-read-error]"), null, "wifi_absent is not a transient read error")
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test("row 1600: cold Wi-Fi panel with Wi-Fi switched off shows Off state cleanly without error", async t => {
+  captureUiErrors(t)
+  const h = coldHarness({ state: "available", service: "NetworkManager" }, async () => ({
+    Device: {
+      result: {
+        op: "wifi",
+        wifi: { enabled: false, radio_available: true, networks: [] },
+      },
+    },
+  }))
+  try {
+    await h.render()
+    await flush()
+    assert.equal(h.host.querySelector("[data-wifi-absent]"), null)
+    assert.equal(h.host.querySelector("[data-wifi-read-error]"), null)
+    assert.equal(h.host.querySelector(".loading-mark"), null)
+    assert.match(h.host.textContent ?? "", /Off/)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test("row 1600: Wi-Fi panel without NetworkManager shows unavailable line without querying wifi.status", async t => {
+  captureUiErrors(t)
+  const h = coldHarness({ state: "absent", reason: "NetworkManager is not running." }, async () => {
+    throw new Error("unexpected request")
+  })
+  try {
+    await h.render()
+    await flush()
+    assert.equal(h.calls.length, 0, "absent network area must not query wifi.status")
+    const unavailable = h.host.querySelector("[data-wifi-unavailable]")
+    assert.ok(unavailable, "must render area-unavailable row")
+    assert.match(unavailable.textContent ?? "", /Wi-Fi isn't available on this machine\./)
+    assert.ok(unavailable.querySelector("[data-action='wifi-area-retry']"))
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test("row 1600: cold Wi-Fi panel when machine is offline shows Couldn't load with working Try again", async t => {
+  captureUiErrors(t)
+  let attempt = 0
+  const h = coldHarness({ state: "available", service: "NetworkManager" }, async () => {
+    attempt += 1
+    if (attempt === 1) throw new Error("Machine is offline. (code=kernel_offline retryable=true)")
+    return {
+      Device: {
+        result: {
+          op: "wifi",
+          wifi: { enabled: true, radio_available: true, networks: [] },
+        },
+      },
+    }
+  })
+  try {
+    await h.render()
+    await flush()
+    const readError = h.host.querySelector("[data-wifi-read-error]")
+    assert.ok(readError, "offline machine must surface Couldn't load Wi-Fi settings instead of loading forever")
+    assert.match(readError.textContent ?? "", /Couldn’t load Wi-Fi settings\./)
+    const retry = readError.querySelector<HTMLButtonElement>("[data-action='wifi-refresh']")
+    assert.ok(retry, "Try again button must be present")
+    await act(async () => { retry.click() })
+    await flush()
+    assert.equal(h.host.querySelector("[data-wifi-read-error]"), null, "Try again recovers when machine comes back")
+    assert.match(h.host.textContent ?? "", /On/)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test("row 1600: losing window focus keeps resolved wifi_absent state instead of reverting to loading spinner", async t => {
+  captureUiErrors(t)
+  const h = coldHarness({ state: "available", service: "NetworkManager" }, async () => {
+    throw new Error("This machine has no Wi-Fi adapter. (code=wifi_absent retryable=false)")
+  })
+  try {
+    await h.render(true)
+    await flush()
+    assert.ok(h.host.querySelector("[data-wifi-absent='true']"), "resolves wifi_absent while focused")
+    assert.equal(h.host.querySelector(".loading-mark"), null)
+
+    // Another desktop window (e.g. Vault) takes focus while Settings > Wi-Fi stays visible.
+    await h.render(false)
+    await flush()
+    const absentWhileUnfocused = h.host.querySelector("[data-wifi-absent='true']")
+    assert.ok(absentWhileUnfocused, "must keep wifi_absent state when active becomes false")
+    assert.match(absentWhileUnfocused.textContent ?? "", /This machine has no Wi-Fi adapter\./)
+    assert.equal(h.host.querySelector(".loading-mark"), null, "must not revert to loading spinner when unfocused")
+  } finally {
+    await h.cleanup()
+  }
+})
