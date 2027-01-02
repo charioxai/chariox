@@ -179,10 +179,12 @@ function ownProp<T>(record: Record<string, T>, key: string): T | undefined {
 export function sessionRuntimeTransitionState(
   options: SessionRuntimeTransitionOptions,
 ): SessionRuntimeTransitionState {
-  const previousAgentSignature = options.currentSession.agents
+  const currentAgents = Array.isArray(options.currentSession.agents) ? options.currentSession.agents : []
+  const nextAgents = Array.isArray(options.nextSession.agents) ? options.nextSession.agents : []
+  const previousAgentSignature = currentAgents
     .map((agent) => agent.id)
     .join(",")
-  const nextAgentSignature = options.nextSession.agents.map((agent) => agent.id).join(",")
+  const nextAgentSignature = nextAgents.map((agent) => agent.id).join(",")
   const nextFocusedAgentId = sessionFocusedAgentId(options.nextSession)
   const nextHasPromptWork = sessionHasPromptWork(options.nextSession)
   const nextHasTurnWork = sessionHasTurnWork(options.nextSession)
@@ -201,14 +203,14 @@ export function sessionRuntimeTransitionState(
   const nextStreamingAgentId = nextHasAgentActivityProjection
     ? projectedStreamingAgentId
     : resolveSessionStreamingAgentId(
-      options.nextSession.agents,
+      nextAgents,
       projectedStreamingAgentId,
       nextHasPromptWork,
       options.currentWorking,
       options.currentStreamingAgentId,
     )
   const nextAgentActivityLabels: Record<string, string | null> = {}
-  for (const agent of options.nextSession.agents) {
+  for (const agent of nextAgents) {
     nextAgentActivityLabels[agent.id] =
       agent.id === nextStreamingAgentId
         || sessionAgentHasTurnWork(options.nextSession, agent.id)

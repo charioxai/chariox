@@ -401,7 +401,7 @@ async function main() {
       "room-list imported external history",
       60_000,
     )
-    let waitingSession = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+    let waitingSession = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
     const waitingAgent = agentForExternal(waitingSession, waitingExternalSessionId)
     assert.ok(waitingAgent, "room-list imported session should include external-provider import metadata")
     evidence.push(path.relative(repoRoot, await renderTerminalScreenshot(artifactRoot, "02-tui-room-list-external-imported.png", "TUI External Imported As Session", [
@@ -419,7 +419,7 @@ async function main() {
       "attached agent through TUI slash command",
       60_000,
     )
-    waitingSession = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+    waitingSession = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
     const attachAgent = agentForExternal(waitingSession, attachExternalSessionId)
     assert.ok(attachAgent, "spawned unattached agent should attach to the existing Chariox session")
     evidence.push(path.relative(repoRoot, await renderTerminalScreenshot(artifactRoot, "03-tui-spawn-external-agent.png", "TUI Spawn External Agent", [
@@ -445,7 +445,7 @@ async function main() {
       "attached Claude agent through TUI slash command",
       60_000,
     )
-    waitingSession = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+    waitingSession = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
     const codexAgent = agentForExternal(waitingSession, codexExternalSessionId)
     const claudeAgent = agentForExternal(waitingSession, claudeExternalSessionId)
     assert.ok(codexAgent, "Codex unattached agent should attach to the existing Chariox session")
@@ -478,7 +478,7 @@ async function main() {
       30_000,
     )
     await waitForCondition(async () => {
-      const session = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+      const session = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
       const active = promptStateForAgent(session, attachAgent.id)?.active_prompt
       return active?.prompt_origin === "external" && String(active.id ?? "").includes(userTurn.providerTurnId)
         ? active
@@ -513,7 +513,7 @@ async function main() {
     )
     unwrap(await client.send(refreshExternalProviderSessionsRequest("opencode")), "ExternalProviderSessionsRefreshed")
     await waitForCondition(async () => {
-      const session = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+      const session = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
       const active = promptStateForAgent(session, attachAgent.id)?.active_prompt
       return active?.prompt_origin === "external" && String(active.id ?? "").includes(queuedGuardUserTurn.providerTurnId)
         ? active
@@ -550,7 +550,7 @@ async function main() {
     const openCodeCompletion = await appendOpenCodeCompletionMetadata(attachFile, "opencode-completion-3")
     unwrap(await client.send(refreshExternalProviderSessionsRequest("opencode")), "ExternalProviderSessionsRefreshed")
     await waitForCondition(async () => {
-      const session = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+      const session = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
       const state = promptStateForAgent(session, attachAgent.id)
       const active = state?.active_prompt
       const queued = Array.isArray(state?.queued_prompts) ? state.queued_prompts : []
@@ -616,7 +616,7 @@ async function main() {
     )
     unwrap(await client.send(refreshExternalProviderSessionsRequest("codex")), "ExternalProviderSessionsRefreshed")
     await waitForCondition(async () => {
-      const session = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+      const session = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
       const active = promptStateForAgent(session, codexAgent.id)?.active_prompt
       return active?.prompt_origin === "external" && String(active.id ?? "").includes(codexQueuedGuardUserTurn.providerTurnId)
         ? active
@@ -647,7 +647,7 @@ async function main() {
     const codexCompletion = await appendCodexCompletionMetadata(codexFile, marker)
     unwrap(await client.send(refreshExternalProviderSessionsRequest("codex")), "ExternalProviderSessionsRefreshed")
     await waitForCondition(async () => {
-      const session = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+      const session = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
       const state = promptStateForAgent(session, codexAgent.id)
       const active = state?.active_prompt
       const queued = Array.isArray(state?.queued_prompts) ? state.queued_prompts : []
@@ -718,7 +718,7 @@ async function main() {
     )
     unwrap(await client.send(refreshExternalProviderSessionsRequest("claude")), "ExternalProviderSessionsRefreshed")
     await waitForCondition(async () => {
-      const session = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+      const session = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
       const active = promptStateForAgent(session, claudeAgent.id)?.active_prompt
       return active?.prompt_origin === "external" && String(active.id ?? "").includes(claudeQueuedGuardUserTurn.providerTurnId)
         ? active
@@ -752,7 +752,7 @@ async function main() {
     // assistant observation to be stable across a subsequent scanner pass.
     unwrap(await client.send(refreshExternalProviderSessionsRequest("claude")), "ExternalProviderSessionsRefreshed")
     await waitForCondition(async () => {
-      const session = unwrap(await client.send(requests.resolveSessionRequest(waitingSessionId, workspace)), "SessionResolved").session
+      const session = unwrap(await client.send(requests.getSessionStateRequest(waitingSessionId)), "SessionState").session
       const state = promptStateForAgent(session, claudeAgent.id)
       const active = state?.active_prompt
       const queued = Array.isArray(state?.queued_prompts) ? state.queued_prompts : []

@@ -521,3 +521,52 @@ test("session state apply tolerates malformed room_workflows.workflows payload",
   const applied = harness.controller.apply(malformed)
   assert.equal(applied.id, "session-1")
 })
+
+test("session state apply merges compacted mutation receipt without agents into current session", () => {
+  const activePrompt = prompt("prompt-1", "agent-1", "running")
+  const initial = session({
+    alias: "before-rename",
+    focused_agent_id: "agent-1",
+    agents: [agent("agent-1"), agent("agent-2")],
+    queued_prompts: [activePrompt],
+    prompt_states: {
+      "agent-1": { active_prompt: activePrompt, queued_prompts: [] },
+    },
+    active_interactions: [{ id: "int-1" } as never],
+    workflows: [{ id: "wf-1" } as never],
+    workflow_runs: [{ id: "run-1", workflow_id: "wf-1" } as never],
+  })
+  const harness = createHarness({ session: initial })
+  // Wire-shaped SessionWireReceiptRef omits agents and runtime collections.
+  const receipt = {
+    id: "session-1",
+    alias: "after-rename",
+    workspace_id: "/workspace",
+    worktree_id: "/workspace",
+    created_at_ms: 1,
+    status: "Active",
+    active_provider_run_id: null,
+    focused_agent_id: "agent-1",
+    config_state: configState(null),
+  } as unknown as RuntimeSession
+
+  const applied = harness.controller.apply(receipt)
+  assert.equal(applied.alias, "after-rename")
+  assert.deepEqual(applied.agents.map((entry) => entry.id), ["agent-1", "agent-2"])
+  assert.equal(applied.queued_prompts.length, 1)
+  assert.equal(applied.active_interactions?.length, 1)
+  assert.equal(applied.workflows?.length, 1)
+  assert.equal(applied.workflow_runs?.length, 1)
+  assert.equal(applied.prompt_states?.["agent-1"]?.active_prompt?.id, "prompt-1")
+
+  // Also verify a receipt that already passed through session-api normalizeRuntimeSession preserves state.
+  const preNormalized = normalizeRuntimeSession({ ...receipt, alias: "after-alias-api" })
+  const appliedNormalized = harness.controller.apply(preNormalized)
+  assert.equal(appliedNormalized.alias, "after-alias-api")
+  assert.deepEqual(appliedNormalized.agents.map((entry) => entry.id), ["agent-1", "agent-2"])
+  assert.equal(appliedNormalized.queued_prompts.length, 1)
+  assert.equal(appliedNormalized.active_interactions?.length, 1)
+  assert.equal(appliedNormalized.workflows?.length, 1)
+  assert.equal(appliedNormalized.workflow_runs?.length, 1)
+  assert.equal(appliedNormalized.prompt_states?.["agent-1"]?.active_prompt?.id, "prompt-1")
+})

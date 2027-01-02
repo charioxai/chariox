@@ -300,9 +300,15 @@ export async function handleAgentPermissionsCommand(
     permissionLevel: normalizedValue === "inherit" ? null : parsePermissionLevel(normalizedValue),
     clearPermissionLevel: normalizedValue === "inherit",
   })
-  deps.applySessionState(payload.session)
-  await deps.refreshAgentPanes(payload.session)
-  const effective = effectiveAgentPermissionLevel(payload.session, payload.agent)
+  const nextSession = Array.isArray(payload.session.agents)
+    ? payload.session
+    : {
+      ...payload.session,
+      agents: deps.sessionState().agents.map((entry) => entry.id === payload.agent.id ? payload.agent : entry),
+    }
+  deps.applySessionState(nextSession)
+  await deps.refreshAgentPanes(deps.sessionState())
+  const effective = effectiveAgentPermissionLevel(deps.sessionState(), payload.agent)
   deps.flashFooter(
     `${deps.formatAgentLabel(payload.agent)} permissions: ${effective}${normalizedValue === "inherit" ? " (session)" : " (agent)"}`,
     "info",
