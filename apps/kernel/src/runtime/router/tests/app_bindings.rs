@@ -1464,11 +1464,65 @@ export default handlers;
     assert!(add.ok, "{add:?}");
     assert_eq!(add.payload, serde_json::json!({"meals":["Mango"]}));
 
+    // Replacing a lost Vault must not orphan the installation or its entries.
+    let first_identity = store
+        .active_app_release_trust_binding(owner, &installation)
+        .unwrap()
+        .0
+        .key_id()
+        .to_owned();
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    std::fs::rename(&vault, fixture.0.join("original-vault")).unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "new-personal-test",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
     let edit = "Change the heading in my Nutrition App.";
     {
         let mut app = app.lock().await;
         app.prompt_owner_complete_active_prompt_only(room.id(), agent.id())
             .unwrap();
+    }
+    let edit_request = serde_json::json!({"request":edit,"app_id":manifest.app_id});
+    assert!(
+        !matches!(build(edit_request.clone()).await, Ok(result) if result.ok),
+        "an agent without the person's turn cannot replace the identity"
+    );
+    let visitor_auth = {
+        let mut app = app.lock().await;
+        let mut guest = CreateAgentRequest::new(room.id(), "dev-stub").with_owner_user_id(owner);
+        guest.answers_visitor = true;
+        let guest = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(guest)
+            .unwrap();
+        let guest_run = launch_test_provider(
+            &mut app,
+            room.id(),
+            guest.id(),
+            "dev-stub",
+            "dev-stub",
+            "guest-app-test",
+        );
+        guest_run.runtime_mcp_auth_token().unwrap().to_owned()
+    };
+    assert!(
+        !matches!(state.dispatch_authenticated_runtime_tool_call(
+        &visitor_auth, "app_build", edit_request).await, Ok(result) if result.ok),
+        "an agent answering a guest cannot replace the identity"
+    );
+    assert_eq!(
+        store
+            .list_app_publishers(owner)
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.publisher_id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID)
+            .count(),
+        1
+    );
+    {
+        let mut app = app.lock().await;
         app.submit_prompt(
             room.id(),
             attachment.id(),
@@ -1494,6 +1548,11 @@ export default handlers;
     )
     .unwrap();
     let again = build(request.clone()).await.unwrap();
+    assert!(
+        again.ok,
+        "the owner can recover a local App after losing the Vault: {:?}",
+        again.payload
+    );
     wait(
         again.payload["AppInstallOperationStatus"]["operation"]["request_id"]
             .as_str()
@@ -1508,6 +1567,11 @@ export default handlers;
             .generation
             > installed.generation
     );
+    let current = store
+        .active_app_release_trust_binding(owner, &installation)
+        .unwrap()
+        .0;
+    assert_ne!(current.key_id(), first_identity);
     let list = state
         .dispatch_authenticated_runtime_tool_call(&reader, &tool("list"), serde_json::json!({}))
         .await
@@ -1538,7 +1602,7 @@ export default handlers;
     crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
     crate::secret::unlock_chariox_encrypted_vault(
         &vault,
-        "personal-install-test",
+        "new-personal-test",
         crate::secret::VaultUnlockLease::SingleUse,
     )
     .unwrap();
@@ -1576,6 +1640,31 @@ export default handlers;
             .unlocked,
         "successful signing must consume the single-use unlock"
     );
+    let history = app.lock().await.operational_history_store().clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            state.app_control().installs().pump(state).await;
+            let notices = history
+                .load_agent_notice_events_before(room.id(), agent.id(), None, 50)
+                .unwrap();
+            let text = notices
+                .iter()
+                .filter_map(|e| e.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.contains("New access") && text.contains("Read your clipboard") {
+                assert_eq!(
+                    text.matches("Your Apps and their data are still here")
+                        .count(),
+                    1
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the notice must name the access added by the update");
     assert!(!state.app_dev_push_available(&agent).unwrap());
     app.lock()
         .await

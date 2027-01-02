@@ -733,6 +733,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_2940_new_access_names_both_file_modes_and_each_action() {
+        let review = serde_json::json!({"capabilities":{
+            "externalFiles":["user_selected","user_folder"],
+            "clipboard":["read","write"], "agents":["create","update"],
+            "workflows":["read","activate"]
+        }});
+        let lines = capability_lines(&review);
+        for expected in [
+            "Open files you choose",
+            "Open a folder you choose",
+            "Read your clipboard",
+            "Write to your clipboard",
+            "Create agents",
+            "Change agents",
+            "Read workflows",
+            "Start workflows",
+        ] {
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "{expected} missing from {lines:?}"
+            );
+        }
+    }
+
+    #[test]
     fn row_2571_owner_agent_install_notice_names_sheets_version_agent_and_capabilities() {
         let review = serde_json::json!({
             "appId": "com.chariox.univer",

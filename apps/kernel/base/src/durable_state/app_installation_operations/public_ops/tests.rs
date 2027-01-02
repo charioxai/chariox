@@ -270,6 +270,39 @@ fn update_input(expected_generation: u64) -> InstallInput {
 }
 
 #[test]
+fn a_different_valid_package_cannot_replace_the_reserved_local_build() {
+    let f = Fixture::new();
+    let signed = release("1.1.0", 0, false, &f.store);
+    let swapped = release("1.2.0", 0, true, &f.store);
+    let mut local = update_input(1);
+    assert!(local.expected_upload_digest.is_none());
+    local.owner_turn_consent = Some(OwnerTurnConsent {
+        agent_id: "builder".into(),
+        agent_name: "Assistant".into(),
+        session_id: local.session_id.clone(),
+        turn_id: "owner-turn".into(),
+    });
+    let digest = &signed.release_metadata().package_digest;
+    f.store
+        .reserve_app_install("alice", "local-build", local, digest, budget())
+        .unwrap();
+    assert!(matches!(
+        f.store
+            .complete_app_install_preparation("alice", "local-build", swapped, budget()),
+        Err(InstallOperationError::Conflict)
+    ));
+    let op = f
+        .store
+        .first_app_install_status("alice", "local-build")
+        .unwrap();
+    assert_eq!(op.phase, InstallPhase::Preparing);
+    assert_eq!(&op.package_digest, digest);
+    f.store
+        .complete_app_install_preparation("alice", "local-build", signed, budget())
+        .unwrap();
+}
+
+#[test]
 fn an_update_stages_onto_the_active_installation_and_a_failed_start_keeps_it() {
     let f = Fixture::new();
     let next = release("1.1.0", 0, false, &f.store);
