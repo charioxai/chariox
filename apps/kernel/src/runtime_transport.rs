@@ -2863,9 +2863,6 @@ fn consume_boot_request(
     let mut request = [0_u8; MAX_BOOT_REQUEST_HEADER_BYTES];
     let mut consumed = 0;
     while consumed < request.len() {
-        if stopping.load(std::sync::atomic::Ordering::Acquire) {
-            break;
-        }
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
             break;
         };

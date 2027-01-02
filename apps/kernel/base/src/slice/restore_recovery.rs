@@ -44,24 +44,28 @@ pub fn roll_back_pending_backup_restore(
             // Keep the durable intent and rollback artifacts. The pending
             // transaction blocks this slice's operations, not other Rooms.
             let now_ms = crate::session::unix_epoch_ms();
-            slices.set_status(&slice.id, SliceStatus::Unhealthy, now_ms)?;
             let message = format!(
                 "interrupted backup restore rollback is pending; clear what blocks the slice (such as a taken port, archive, or Docker error), then start the slice to try the rollback again. Cause: {error}"
             );
-            let slice = slices.set_operation_diagnostics(
-                &slice.id,
-                "slice.backup.restore",
-                SliceOperationStatus::Failed,
-                Some(&message),
-                now_ms,
-            )?;
-            // Durable-store errors remain fatal; only backend recovery failures
-            // are isolated to their slice.
-            durable_state.append_event(
-                "slice.updated",
-                Some(slice.id.clone()),
-                serde_json::json!({ "slice": &slice }),
-            )?;
+            let slice =
+                durable_state.with_projection_transition_lock(|| -> Result<_, DaemonError> {
+                    slices.set_status(&slice.id, SliceStatus::Unhealthy, now_ms)?;
+                    let slice = slices.set_operation_diagnostics(
+                        &slice.id,
+                        "slice.backup.restore",
+                        SliceOperationStatus::Failed,
+                        Some(&message),
+                        now_ms,
+                    )?;
+                    // Durable-store errors remain fatal; only backend recovery failures
+                    // are isolated to their slice.
+                    durable_state.append_event(
+                        "slice.updated",
+                        Some(slice.id.clone()),
+                        serde_json::json!({ "slice": &slice }),
+                    )?;
+                    Ok(slice)
+                })?;
             crate::logging::warn_with_fields(
                 "slice.backup.restore",
                 "slice rollback remains pending",

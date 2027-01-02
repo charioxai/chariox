@@ -219,6 +219,60 @@ fn reconcile_slice_backup_restore_acknowledgements_with(
     .map(|_| ())
 }
 
+fn mark_pending_slice_restore_unhealthy_in_memory(
+    slices: &crate::slice::SliceStore,
+    slice_id: &str,
+    message: &str,
+) {
+    let now_ms = crate::session::unix_epoch_ms();
+    if let Err(error) = slices.set_status(slice_id, crate::slice::SliceStatus::Unhealthy, now_ms) {
+        tracing::warn!(slice_id = %slice_id, %error, "could not mark pending slice unhealthy in memory");
+        return;
+    }
+    if let Err(error) = slices.set_operation_diagnostics(
+        slice_id,
+        "slice.backup.restore",
+        crate::slice::SliceOperationStatus::Failed,
+        Some(message),
+        now_ms,
+    ) {
+        tracing::warn!(slice_id = %slice_id, %error, "could not record pending slice restore diagnostics in memory");
+    }
+}
+
+fn mark_still_pending_slices_unhealthy_in_memory(
+    slices: &crate::slice::SliceStore,
+    slice_ids: &[String],
+    message: &str,
+) {
+    let pending: BTreeSet<String> = slices
+        .list_pending_backup_restores()
+        .into_iter()
+        .map(|transaction| transaction.source_slice_id)
+        .collect();
+    for slice_id in slice_ids {
+        if pending.contains(slice_id) {
+            mark_pending_slice_restore_unhealthy_in_memory(slices, slice_id, message);
+        }
+    }
+}
+
+struct PendingSliceRestorePanicGuard {
+    slices: crate::slice::SliceStore,
+    slice_ids: Vec<String>,
+    completed: bool,
+}
+
+impl Drop for PendingSliceRestorePanicGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            let message = "interrupted backup restore rollback is pending; the recovery worker stopped unexpectedly; start the slice to try again.";
+            tracing::warn!("slice restore recovery worker stopped unexpectedly; marking pending slices unhealthy in memory");
+            mark_still_pending_slices_unhealthy_in_memory(&self.slices, &self.slice_ids, message);
+        }
+    }
+}
+
 impl DaemonApp {
     pub fn restore_durable_state(&mut self) -> Result<(), DaemonError> {
         let restore_started = Instant::now();
@@ -319,13 +373,23 @@ impl DaemonApp {
         if transactions.is_empty() {
             return Ok(());
         }
+        let pending_slice_ids: Vec<String> = transactions
+            .iter()
+            .map(|transaction| transaction.source_slice_id.clone())
+            .collect();
         let slices = self.slices.clone();
         let durable_state = self.durable_state.clone();
         let options = crate::slice::LocalDockerSliceOptions::from_config(&self.config);
+        let worker_slice_ids = pending_slice_ids.clone();
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
             .name("chariox-slice-restore-recovery".to_string())
             .spawn(move || {
+                let mut panic_guard = PendingSliceRestorePanicGuard {
+                    slices: slices.clone(),
+                    slice_ids: worker_slice_ids,
+                    completed: false,
+                };
                 let mut fatal_error = None;
                 for transaction in transactions {
                     if let Err(error) = crate::slice::roll_back_pending_backup_restore(
@@ -340,6 +404,14 @@ impl DaemonApp {
                             %error,
                             "pending slice restore rollback failed with a durable-state error"
                         );
+                        let message = format!(
+                            "interrupted backup restore rollback is pending; durable state could not be saved, start the slice to try again. Cause: {error}"
+                        );
+                        mark_pending_slice_restore_unhealthy_in_memory(
+                            &slices,
+                            &transaction.source_slice_id,
+                            &message,
+                        );
                         if fatal_error.is_none() {
                             fatal_error = Some(error);
                         }
@@ -353,6 +425,7 @@ impl DaemonApp {
                         tracing::warn!(%error, "deferred slice restore acknowledgement failed");
                     }
                 }
+                panic_guard.completed = true;
                 let _ = done_tx.send(fatal_error);
             });
         match spawned {
@@ -369,10 +442,27 @@ impl DaemonApp {
                     );
                     Ok(())
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let message = "interrupted backup restore rollback is pending; the recovery worker stopped unexpectedly, start the slice to try again.";
+                    tracing::warn!("slice restore recovery worker disconnected before reporting; marking pending slices unhealthy in memory");
+                    mark_still_pending_slices_unhealthy_in_memory(
+                        &self.slices,
+                        &pending_slice_ids,
+                        message,
+                    );
+                    Ok(())
+                }
             },
             Err(error) => {
-                tracing::warn!(%error, "could not spawn slice restore recovery thread; slice stays gated until next retry");
+                let message = format!(
+                    "interrupted backup restore rollback is pending; could not start the recovery worker, start the slice to try again. Cause: {error}"
+                );
+                tracing::warn!(%error, "could not spawn slice restore recovery thread; marking pending slices unhealthy in memory");
+                mark_still_pending_slices_unhealthy_in_memory(
+                    &self.slices,
+                    &pending_slice_ids,
+                    &message,
+                );
                 Ok(())
             }
         }
@@ -666,15 +756,25 @@ impl DaemonApp {
                 })
             })
             .collect::<Vec<_>>();
-        for slice in self
-            .slices
-            .attach_agents(attachments, crate::session::unix_epoch_ms())?
-        {
-            self.durable_state.append_event(
-                "slice.updated",
-                Some(slice.id.clone()),
-                serde_json::json!({ "slice": &slice }),
-            )?;
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        let updated =
+            self.durable_state
+                .with_projection_transition_lock(|| -> Result<_, DaemonError> {
+                    let updated = self
+                        .slices
+                        .attach_agents(attachments, crate::session::unix_epoch_ms())?;
+                    for slice in &updated {
+                        self.durable_state.append_event(
+                            "slice.updated",
+                            Some(slice.id.clone()),
+                            serde_json::json!({ "slice": slice }),
+                        )?;
+                    }
+                    Ok(updated)
+                })?;
+        for slice in updated {
             crate::logging::info_with_fields(
                 "durable_state.restore",
                 "restored missing slice agent attachment",

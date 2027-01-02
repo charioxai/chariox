@@ -3293,4 +3293,192 @@ async fn row2914_stuck_slice_restore_provisioner_does_not_block_kernel_startup()
     );
 }
 
+#[test]
+fn row2913_queued_handoff_client_and_two_part_request_read_clean_503_without_reset() {
+    use std::io::{Read, Write};
+
+    // Part A: A client whose full HTTP request is already queued in the socket backlog at
+    // handoff must have its request drained before the 503 response and close, so Linux
+    // sends a clean FIN rather than RST.
+    let boot_listener =
+        KernelBootListener::bind("127.0.0.1", 0).expect("boot listener should bind");
+    let addr = boot_listener.local_addr().unwrap();
+
+    // Hold the worker busy inside consume_boot_request on a silent connection so the
+    // queued client sits in the listen backlog until into_ready_parts() sets stopping.
+    let _blocker = std::net::TcpStream::connect(addr).expect("blocker should connect");
+    std::thread::sleep(Duration::from_millis(20));
+
+    let mut queued = std::net::TcpStream::connect(addr).expect("queued client should connect");
+    queued
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    queued.set_nodelay(true).expect("nodelay");
+    queued
+        .write_all(
+            b"GET /kernel HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .expect("write queued request");
+    queued.flush().expect("flush queued request");
+    std::thread::sleep(Duration::from_millis(10));
+
+    let parts = boot_listener
+        .into_ready_parts()
+        .expect("handoff should succeed");
+    drop(parts);
+
+    let mut response = String::new();
+    queued
+        .read_to_string(&mut response)
+        .expect("queued client at handoff must read full 503 with clean EOF, not connection reset");
+    assert!(
+        response.starts_with("HTTP/1.1 503"),
+        "expected HTTP 503, got: {response:?}"
+    );
+    assert!(
+        response.contains(r#""phase":"booting""#),
+        "expected full booting JSON body, got: {response:?}"
+    );
+
+    // Part B: A request sent in two parts with a pause under 100 ms must also receive
+    // the full 503 response and a clean EOF without reset.
+    let boot_listener_split =
+        KernelBootListener::bind("127.0.0.1", 0).expect("split boot listener should bind");
+    let split_addr = boot_listener_split.local_addr().unwrap();
+    let mut split_client =
+        std::net::TcpStream::connect(split_addr).expect("split client should connect");
+    split_client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    split_client.set_nodelay(true).expect("nodelay");
+    split_client
+        .write_all(b"GET /kernel ")
+        .expect("write first half");
+    split_client.flush().expect("flush first half");
+    std::thread::sleep(Duration::from_millis(60));
+    split_client
+        .write_all(b"HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .expect("write second half");
+    split_client.flush().expect("flush second half");
+
+    let mut split_response = String::new();
+    split_client
+        .read_to_string(&mut split_response)
+        .expect("two-part request under 100ms must read full 503 with clean EOF, not reset");
+    assert!(
+        split_response.starts_with("HTTP/1.1 503"),
+        "expected HTTP 503, got: {split_response:?}"
+    );
+    assert!(
+        split_response.contains(r#""phase":"booting""#),
+        "expected full booting JSON body, got: {split_response:?}"
+    );
+    drop(boot_listener_split);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn row2914_late_durable_state_error_marks_slice_unhealthy_in_memory() {
+    crate::test_support::isolated_env_test!();
+    use std::os::unix::fs::PermissionsExt;
+
+    let _environment = crate::env_lock::lock();
+    let root = RuntimeTransportTempDir::new("row2914-late-durable-error");
+    let bin = root.path().join("bin");
+    let provisioner = root.path().join("restore-provisioner");
+    let original_provisioner = root.path().join("restore-provisioner-real");
+    let release_marker = root.path().join("release-late-error");
+    let (config, slice) = seed_pending_backup_restore(root.path()).await;
+    std::fs::write(root.path().join("interruption-triggered"), b"").unwrap();
+
+    std::fs::rename(&provisioner, &original_provisioner).unwrap();
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         i=0\n\
+         while [ ! -f \"{}\" ] && [ \"$i\" -lt 150 ]; do\n\
+             sleep 0.1\n\
+             i=$((i + 1))\n\
+         done\n\
+         exec \"{}\" \"$@\"\n",
+        release_marker.display(),
+        original_provisioner.display()
+    );
+    std::fs::write(&provisioner, wrapper).unwrap();
+    let mut perms = std::fs::metadata(&provisioner).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&provisioner, perms).unwrap();
+
+    let _path_guard = RuntimeTransportPathGuard::prepend(bin);
+    let _root_guard =
+        RuntimeTransportEnvGuard::set("CHARIOX_RESTORE_INTERRUPTION_ROOT", root.path().as_os_str());
+    let _provisioner_guard =
+        RuntimeTransportEnvGuard::set("CHARIOX_SLICE_DOCKER_PROVISIONER", provisioner.as_os_str());
+
+    let app = DaemonApp::bootstrap(config.clone())
+        .expect("bootstrap must return while stuck slice restore continues off startup");
+
+    // Inject a durable-state write failure AFTER startup's 1000ms wait has elapsed.
+    let db = rusqlite::Connection::open(config.durable_state_path()).expect("open durable db");
+    db.execute_batch(
+        "CREATE TRIGGER fail_late_slice_rollback
+         BEFORE INSERT ON durable_state_events
+         WHEN NEW.kind = 'slice.backup.restore.rolled_back'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated durable storage failure');
+         END;",
+    )
+    .expect("install failure trigger");
+
+    std::fs::write(&release_marker, b"go").unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let record = app.slices().resolve(&slice.id).expect("slice exists");
+        if record.status == crate::slice::SliceStatus::Unhealthy
+            && record.last_operation.as_deref() == Some("slice.backup.restore")
+        {
+            assert_eq!(
+                record.last_operation_status,
+                Some(crate::slice::SliceOperationStatus::Failed)
+            );
+            let err = record.last_error.as_deref().unwrap_or_default();
+            assert!(
+                err.contains("start the slice to try"),
+                "late durable error must instruct user to start the slice to try again: {err}"
+            );
+            assert!(
+                err.contains("simulated durable storage failure"),
+                "late durable error must include cause: {err}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "late durable-state failure never marked slice Unhealthy in memory: {:?}",
+            record
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        app.slices().list_pending_backup_restores().len(),
+        1,
+        "slice must remain closed by its pending transaction after late durable error"
+    );
+
+    // Clearing the storage fault allows an explicit retry (slice start) to recover cleanly.
+    db.execute_batch("DROP TRIGGER fail_late_slice_rollback;")
+        .expect("drop failure trigger");
+    let pending_tx = app.slices().list_pending_backup_restores();
+    let options = crate::slice::LocalDockerSliceOptions::from_config(app.config());
+    let retry = crate::slice::roll_back_pending_backup_restore(
+        &app.slices(),
+        &app.durable_state_store(),
+        &options,
+        &pending_tx[0],
+    )
+    .expect("explicit retry after storage recovers must succeed");
+    assert_eq!(retry, None);
+    assert!(app.slices().list_pending_backup_restores().is_empty());
+}
+
 mod provider_account_portability;
