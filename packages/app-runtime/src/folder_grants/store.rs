@@ -308,6 +308,17 @@ pub(super) fn revoke_for_installation(
     Ok(changed)
 }
 
+pub(super) fn has_owner_grants(conn: &Connection, owner_id: &str) -> Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM app_folder_grants WHERE owner_id = ?1 LIMIT 1",
+            params![owner_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
 pub(super) fn enroll_owner(
     conn: &mut Connection,
     old_owner: &str,

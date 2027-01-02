@@ -11,8 +11,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chariox_app_runtime::folder_grants::{
     open_verified_root, CreateFolderGrant, FolderAccessMode, FolderGrantError, FolderGrantRecord,
@@ -29,6 +30,10 @@ use crate::local::{
 const MAX_REQUEST_REASON_BYTES: usize = 512;
 const MAX_PENDING_REQUESTS_PER_INSTALLATION: i64 = 16;
 const MAX_CAPABILITY_CACHE_ENTRIES: usize = 256;
+const STARTUP_ENROLL_LOCK_WAIT: Duration = Duration::from_millis(250);
+const RETRY_ENROLL_LOCK_WAIT: Duration = Duration::from_millis(50);
+
+pub const FOLDER_GRANTS_CLOSED_NOTICE: &str = "App folder access is closed because its saved data could not be read. Restore or unlock it, and access will return automatically.";
 
 #[derive(Debug, Clone)]
 pub struct PendingFolderRequestRecord {
@@ -60,6 +65,7 @@ struct Inner {
     requests_conn: Option<Connection>,
     harness_supervisor: Option<Arc<HarnessSupervisor>>,
     memory_staging_dir: Option<PathBuf>,
+    pending_enrollments: Vec<(String, String)>,
     #[cfg(any(test, feature = "test-support"))]
     fail_revoke: bool,
 }
@@ -91,6 +97,8 @@ pub struct AppFolderGrantsControl {
     /// `(owner_id, installation_id) -> (package_digest, has_user_folder)`.
     capability_cache: Arc<Mutex<UserFolderCapabilityCache>>,
     enrolling_owners: Arc<AtomicUsize>,
+    has_pending_enrollment: Arc<AtomicBool>,
+    store_unreadable: Arc<AtomicBool>,
     #[cfg(any(test, feature = "test-support"))]
     capability_verify_count: Arc<AtomicUsize>,
 }
@@ -104,11 +112,14 @@ impl AppFolderGrantsControl {
                 requests_conn: None,
                 harness_supervisor: None,
                 memory_staging_dir: None,
+                pending_enrollments: Vec::new(),
                 #[cfg(any(test, feature = "test-support"))]
                 fail_revoke: false,
             })),
             capability_cache: Arc::new(Mutex::new(HashMap::new())),
             enrolling_owners: Arc::new(AtomicUsize::new(0)),
+            has_pending_enrollment: Arc::new(AtomicBool::new(false)),
+            store_unreadable: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             capability_verify_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -121,6 +132,59 @@ impl AppFolderGrantsControl {
 
     pub fn is_enrollment_in_progress(&self) -> bool {
         self.enrolling_owners.load(Ordering::SeqCst) > 0
+            || self.has_pending_enrollment.load(Ordering::Acquire)
+    }
+
+    pub fn has_pending_enrollment(&self) -> bool {
+        self.has_pending_enrollment.load(Ordering::Acquire)
+    }
+
+    pub fn needs_recovery(&self) -> bool {
+        self.has_pending_enrollment.load(Ordering::Acquire)
+            || self.store_unreadable.load(Ordering::Acquire)
+    }
+
+    /// Plain user-facing notice when folder access is held closed for `owner`
+    /// (no paths, no internal names). Clears automatically once recovery succeeds.
+    pub fn blocked_notice_for(&self, owner: &str) -> Option<String> {
+        if self.store_unreadable.load(Ordering::Acquire) {
+            return Some(FOLDER_GRANTS_CLOSED_NOTICE.to_owned());
+        }
+        if self.has_pending_enrollment.load(Ordering::Acquire) {
+            if let Ok(inner) = self.inner.lock() {
+                if inner
+                    .pending_enrollments
+                    .iter()
+                    .any(|(_, new)| new == owner)
+                {
+                    return Some(FOLDER_GRANTS_CLOSED_NOTICE.to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    /// Retries any deferred folder-grant owner enrollments or previously unreadable
+    /// store opens without blocking callers.
+    pub fn retry_pending_enrollments(&self) {
+        let pending = self.has_pending_enrollment.load(Ordering::Acquire);
+        let unreadable = self.store_unreadable.load(Ordering::Acquire);
+        if !pending && !unreadable {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            if pending {
+                let _ = Self::try_drain_pending_enrollments(
+                    &mut inner,
+                    &self.has_pending_enrollment,
+                    &self.store_unreadable,
+                    &self.capability_cache,
+                    RETRY_ENROLL_LOCK_WAIT,
+                );
+            } else {
+                let _ = Self::open_store_raw(&mut inner, &self.store_unreadable);
+            }
+        }
     }
 
     pub fn cached_user_folder_capability(
@@ -175,65 +239,207 @@ impl AppFolderGrantsControl {
         }
     }
 
-    fn ensure_initialized(inner: &mut Inner) -> Result<(), AppRequestErrorCode> {
+    fn open_store_raw(
+        inner: &mut Inner,
+        store_unreadable: &AtomicBool,
+    ) -> Result<(), AppRequestErrorCode> {
         if inner.store.is_some()
             && inner.requests_conn.is_some()
             && inner.harness_supervisor.is_some()
         {
+            store_unreadable.store(false, Ordering::Release);
             return Ok(());
         }
-        let use_memory =
-            inner.db_path.as_os_str().is_empty() || inner.db_path.as_os_str() == ":memory:";
-        let (store, conn, staging_root, memory_staging_dir) = if use_memory {
-            let store = FolderGrantStore::open_in_memory()
-                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-            let conn = Connection::open_in_memory()
-                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-            let staging = std::env::temp_dir().join(format!(
-                "chariox-harness-staging-{}-{:016x}",
-                std::process::id(),
-                rand::random::<u64>()
-            ));
-            (store, conn, staging.clone(), Some(staging))
-        } else {
-            if let Some(parent) = inner.db_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let store = FolderGrantStore::open(&inner.db_path)
-                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-            let conn = Connection::open(&inner.db_path)
-                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-            let _ = conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = FULL;
-                 PRAGMA busy_timeout = 5000;",
-            );
-            let staging = inner.db_path.with_extension("harness-staging");
-            (store, conn, staging, None)
-        };
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_folder_requests (
-                operation_id TEXT PRIMARY KEY,
-                owner_id TEXT NOT NULL,
-                installation_id TEXT NOT NULL,
-                reason TEXT NOT NULL,
-                requested_mode TEXT NOT NULL CHECK (requested_mode IN ('read_only', 'read_write')),
-                status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'declined')),
-                grant_id TEXT,
-                requested_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_app_folder_requests_owner_inst
-                ON app_folder_requests (owner_id, installation_id, status);",
-        )
-        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        let supervisor = HarnessSupervisor::new(store.clone(), staging_root)
+        let use_memory = is_memory_db_path(&inner.db_path);
+        let existed_before = !use_memory && path_exists_or_unreadable(&inner.db_path);
+        let result = (|| -> Result<
+            (
+                FolderGrantStore,
+                Connection,
+                Arc<HarnessSupervisor>,
+                Option<PathBuf>,
+            ),
+            AppRequestErrorCode,
+        > {
+            let (store, conn, staging_root, memory_staging_dir) = if use_memory {
+                let store = FolderGrantStore::open_in_memory()
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                let conn = Connection::open_in_memory()
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                let staging = std::env::temp_dir().join(format!(
+                    "chariox-harness-staging-{}-{:016x}",
+                    std::process::id(),
+                    rand::random::<u64>()
+                ));
+                (store, conn, staging.clone(), Some(staging))
+            } else {
+                validate_existing_sqlite_file(&inner.db_path)
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                if let Some(parent) = inner.db_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let store = FolderGrantStore::open(&inner.db_path)
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                let conn = Connection::open(&inner.db_path)
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                let _ = conn.execute_batch(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = FULL;
+                     PRAGMA busy_timeout = 5000;",
+                );
+                let staging = inner.db_path.with_extension("harness-staging");
+                (store, conn, staging, None)
+            };
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS app_folder_requests (
+                    operation_id TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL,
+                    installation_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    requested_mode TEXT NOT NULL CHECK (requested_mode IN ('read_only', 'read_write')),
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'declined')),
+                    grant_id TEXT,
+                    requested_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_app_folder_requests_owner_inst
+                    ON app_folder_requests (owner_id, installation_id, status);",
+            )
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        inner.store = Some(store);
-        inner.requests_conn = Some(conn);
-        inner.harness_supervisor = Some(Arc::new(supervisor));
-        inner.memory_staging_dir = memory_staging_dir;
-        Ok(())
+            let supervisor = Arc::new(
+                HarnessSupervisor::new(store.clone(), staging_root)
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?,
+            );
+            Ok((store, conn, supervisor, memory_staging_dir))
+        })();
+        match result {
+            Ok((store, conn, supervisor, memory_staging_dir)) => {
+                inner.store = Some(store);
+                inner.requests_conn = Some(conn);
+                inner.harness_supervisor = Some(supervisor);
+                inner.memory_staging_dir = memory_staging_dir;
+                store_unreadable.store(false, Ordering::Release);
+                Ok(())
+            }
+            Err(code) => {
+                if !use_memory {
+                    cleanup_empty_new_sqlite_file(&inner.db_path, existed_before);
+                }
+                store_unreadable.store(true, Ordering::Release);
+                Err(code)
+            }
+        }
+    }
+
+    fn reset_handles_after_storage_error(inner: &mut Inner) {
+        if let Some(supervisor) = inner.harness_supervisor.take() {
+            let _ = supervisor.terminate_all();
+        }
+        inner.store = None;
+        inner.requests_conn = None;
+    }
+
+    fn try_drain_pending_enrollments(
+        inner: &mut Inner,
+        has_pending: &AtomicBool,
+        store_unreadable: &AtomicBool,
+        capability_cache: &Mutex<UserFolderCapabilityCache>,
+        max_wait: Duration,
+    ) -> Result<usize, AppRequestErrorCode> {
+        if inner.pending_enrollments.is_empty() {
+            has_pending.store(false, Ordering::Release);
+            return Ok(0);
+        }
+        if let Err(code) = Self::open_store_raw(inner, store_unreadable) {
+            Self::reset_handles_after_storage_error(inner);
+            return Err(code);
+        }
+        let mut total_moved = 0usize;
+        while let Some((old, new)) = inner.pending_enrollments.first().cloned() {
+            enum EnrollFail {
+                LockBusy,
+                Storage(AppRequestErrorCode),
+            }
+            let result = (|| -> Result<usize, EnrollFail> {
+                let Inner {
+                    store: Some(store),
+                    requests_conn: Some(conn),
+                    ..
+                } = &mut *inner
+                else {
+                    return Err(EnrollFail::Storage(AppRequestErrorCode::StorageUnavailable));
+                };
+                let mut moved =
+                    store
+                        .enroll_owner_bounded(&old, &new, max_wait)
+                        .map_err(|err| match err {
+                            FolderGrantError::LockBusy => EnrollFail::LockBusy,
+                            other => EnrollFail::Storage(map_folder_error(other)),
+                        })?;
+                let has_requests: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM app_folder_requests WHERE owner_id=?1 LIMIT 1",
+                        params![&old],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| EnrollFail::Storage(AppRequestErrorCode::StorageUnavailable))?;
+                if has_requests.is_some() {
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(|_| {
+                            EnrollFail::Storage(AppRequestErrorCode::StorageUnavailable)
+                        })?;
+                    moved += tx
+                        .execute(
+                            "UPDATE app_folder_requests SET owner_id=?1 WHERE owner_id=?2",
+                            params![&new, &old],
+                        )
+                        .map_err(|_| {
+                            EnrollFail::Storage(AppRequestErrorCode::StorageUnavailable)
+                        })?;
+                    tx.commit().map_err(|_| {
+                        EnrollFail::Storage(AppRequestErrorCode::StorageUnavailable)
+                    })?;
+                }
+                Ok(moved)
+            })();
+            match result {
+                Ok(moved) => {
+                    total_moved += moved;
+                    inner.pending_enrollments.remove(0);
+                    if let Ok(mut cache) = capability_cache.lock() {
+                        cache.retain(|(owner_id, _), _| owner_id != &old && owner_id != &new);
+                    }
+                }
+                Err(EnrollFail::LockBusy) => {
+                    // Keep the live store and supervisor intact so running helpers stay tracked
+                    // while the lock clears.
+                    return Err(AppRequestErrorCode::StorageUnavailable);
+                }
+                Err(EnrollFail::Storage(code)) => {
+                    Self::reset_handles_after_storage_error(inner);
+                    store_unreadable.store(true, Ordering::Release);
+                    return Err(code);
+                }
+            }
+        }
+        has_pending.store(false, Ordering::Release);
+        store_unreadable.store(false, Ordering::Release);
+        Ok(total_moved)
+    }
+
+    fn ensure_store_initialized(&self, inner: &mut Inner) -> Result<(), AppRequestErrorCode> {
+        if !inner.pending_enrollments.is_empty() {
+            Self::try_drain_pending_enrollments(
+                inner,
+                &self.has_pending_enrollment,
+                &self.store_unreadable,
+                &self.capability_cache,
+                RETRY_ENROLL_LOCK_WAIT,
+            )?;
+        }
+        Self::open_store_raw(inner, &self.store_unreadable)
     }
 
     /// Returns the shared brokered-harness supervisor bound to the same `FolderGrantStore`.
@@ -242,11 +448,16 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         inner
             .harness_supervisor
             .clone()
             .ok_or(AppRequestErrorCode::StorageUnavailable)
+    }
+
+    /// Returns the supervisor if already initialized without opening the store.
+    pub fn existing_harness_supervisor(&self) -> Option<Arc<HarnessSupervisor>> {
+        self.inner.lock().ok()?.harness_supervisor.clone()
     }
 
     fn folder_store(&self) -> Result<FolderGrantStore, FolderGrantError> {
@@ -254,7 +465,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| FolderGrantError::Io(std::io::Error::other("lock poisoned")))?;
-        Self::ensure_initialized(&mut inner)
+        self.ensure_store_initialized(&mut inner)
             .map_err(|_| FolderGrantError::Io(std::io::Error::other("storage unavailable")))?;
         inner
             .store
@@ -359,7 +570,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let store = inner
             .store
             .as_ref()
@@ -378,7 +589,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let conn = inner
             .requests_conn
             .as_ref()
@@ -441,7 +652,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let conn = inner
             .requests_conn
             .as_ref()
@@ -506,7 +717,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let conn = inner
             .requests_conn
             .as_ref()
@@ -558,7 +769,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let conn = inner
             .requests_conn
             .as_ref()
@@ -579,7 +790,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let conn = inner
             .requests_conn
             .as_ref()
@@ -597,45 +808,42 @@ impl AppFolderGrantsControl {
     /// (opening the SQLite sidecar even before lazy initialization when the file
     /// already exists on disk) and invalidates cached user-folder capabilities.
     /// Idempotent: a second pass finds nothing owned by `old`.
+    ///
+    /// If the database is unreadable or `.pub.lock` stays held past the bounded wait,
+    /// `(old, new)` stays queued in `pending_enrollments`, folder access remains closed,
+    /// the file on disk is left untouched, and subsequent calls or maintenance ticks
+    /// automatically retry until the file is healthy again.
     pub fn enroll_owner(&self, old: &str, new: &str) -> Result<usize, AppRequestErrorCode> {
         if old == new {
             return Ok(0);
         }
-        let mut moved = 0usize;
-        {
+        let moved = {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-            let use_memory =
-                inner.db_path.as_os_str().is_empty() || inner.db_path.as_os_str() == ":memory:";
+            let use_memory = is_memory_db_path(&inner.db_path);
             let has_state = inner.store.is_some()
                 || inner.requests_conn.is_some()
-                || (!use_memory && inner.db_path.exists());
+                || !inner.pending_enrollments.is_empty()
+                || (!use_memory && path_exists_or_unreadable(&inner.db_path));
             if has_state {
-                Self::ensure_initialized(&mut inner)?;
-                let Inner {
-                    store: Some(store),
-                    requests_conn: Some(conn),
-                    ..
-                } = &mut *inner
-                else {
-                    return Err(AppRequestErrorCode::StorageUnavailable);
-                };
-                moved += store.enroll_owner(old, new).map_err(map_folder_error)?;
-                let tx = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-                moved += tx
-                    .execute(
-                        "UPDATE app_folder_requests SET owner_id=?1 WHERE owner_id=?2",
-                        params![new, old],
-                    )
-                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-                tx.commit()
-                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                let pair = (old.to_owned(), new.to_owned());
+                if !inner.pending_enrollments.contains(&pair) {
+                    inner.pending_enrollments.push(pair);
+                }
+                self.has_pending_enrollment.store(true, Ordering::Release);
+                Self::try_drain_pending_enrollments(
+                    &mut inner,
+                    &self.has_pending_enrollment,
+                    &self.store_unreadable,
+                    &self.capability_cache,
+                    STARTUP_ENROLL_LOCK_WAIT,
+                )?
+            } else {
+                0
             }
-        }
+        };
         if let Ok(mut cache) = self.capability_cache.lock() {
             cache.retain(|(owner_id, _), _| owner_id != old && owner_id != new);
         }
@@ -648,7 +856,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let conn = inner
             .requests_conn
             .as_ref()
@@ -681,7 +889,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let store = inner
             .store
             .as_ref()
@@ -771,9 +979,16 @@ impl AppFolderGrantsControl {
             code: AppRequestErrorCode::StorageUnavailable,
             message: "Folder grant storage is temporarily unavailable. Try again.".into(),
         })?;
-        Self::ensure_initialized(&mut inner).map_err(|code| FolderGrantActionError {
-            code,
-            message: "Folder grant storage is temporarily unavailable. Try again.".into(),
+        self.ensure_store_initialized(&mut inner).map_err(|code| {
+            let message = if self.has_pending_enrollment() {
+                FOLDER_GRANTS_CLOSED_NOTICE
+            } else {
+                "Folder grant storage is temporarily unavailable. Try again."
+            };
+            FolderGrantActionError {
+                code,
+                message: message.into(),
+            }
         })?;
         let Inner {
             store: Some(store),
@@ -874,7 +1089,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let conn = inner
             .requests_conn
             .as_ref()
@@ -923,10 +1138,10 @@ impl AppFolderGrantsControl {
                 .inner
                 .lock()
                 .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-            Self::ensure_initialized(&mut inner)?;
+            self.ensure_store_initialized(&mut inner)?;
             let store = inner
                 .store
-                .as_ref()
+                .clone()
                 .ok_or(AppRequestErrorCode::StorageUnavailable)?;
             let record = store.get_record(grant_id).map_err(map_folder_error)?;
             if record.owner_id != owner_id || record.installation_id != installation_id {
@@ -958,14 +1173,14 @@ impl AppFolderGrantsControl {
                 .inner
                 .lock()
                 .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-            if self.is_enrollment_in_progress() {
+            if self.enrolling_owners.load(Ordering::SeqCst) > 0 {
                 return Err(AppRequestErrorCode::StorageUnavailable);
             }
             #[cfg(any(test, feature = "test-support"))]
             if inner.fail_revoke {
                 return Err(AppRequestErrorCode::StorageUnavailable);
             }
-            Self::ensure_initialized(&mut inner)?;
+            self.ensure_store_initialized(&mut inner)?;
             inner
                 .harness_supervisor
                 .clone()
@@ -978,14 +1193,14 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        if self.is_enrollment_in_progress() {
+        if self.enrolling_owners.load(Ordering::SeqCst) > 0 {
             return Err(AppRequestErrorCode::StorageUnavailable);
         }
         #[cfg(any(test, feature = "test-support"))]
         if inner.fail_revoke {
             return Err(AppRequestErrorCode::StorageUnavailable);
         }
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         let Inner {
             store: Some(store),
             requests_conn: Some(conn),
@@ -1024,7 +1239,7 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
-        Self::ensure_initialized(&mut inner)?;
+        self.ensure_store_initialized(&mut inner)?;
         inner
             .store
             .clone()
@@ -1190,7 +1405,72 @@ fn map_folder_error(err: FolderGrantError) -> AppRequestErrorCode {
         | FolderGrantError::UnsupportedAtomicCas(_)
         | FolderGrantError::PublishedSyncUncertain(_)
         | FolderGrantError::Database(_)
+        | FolderGrantError::LockBusy
         | FolderGrantError::Io(_) => AppRequestErrorCode::StorageUnavailable,
+    }
+}
+
+fn is_memory_db_path(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path.as_os_str() == ":memory:"
+}
+
+pub(crate) fn path_exists_or_unreadable(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// Refuses to open an existing path unless it is a regular file starting with a valid
+/// SQLite v3 header (>= 100 bytes), preventing SQLite from overwriting an existing 0-byte
+/// empty or truncated file on disk. A genuinely absent path returns `Ok(())`.
+pub(crate) fn validate_existing_sqlite_file(path: &Path) -> std::io::Result<()> {
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let meta = if lmeta.file_type().is_symlink() {
+        std::fs::metadata(path)?
+    } else {
+        lmeta
+    };
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "database path is not a regular file",
+        ));
+    }
+    if meta.len() < 100 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "database file is empty or truncated",
+        ));
+    }
+    let mut header = [0u8; 16];
+    let mut file = std::fs::File::open(path)?;
+    std::io::Read::read_exact(&mut file, &mut header)?;
+    if &header != b"SQLite format 3\0" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "database file header is invalid",
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a 0-byte file left behind only when the path did not exist before our own open
+/// attempt and initialization failed before SQLite wrote its first page. A pre-existing
+/// 0-byte file is never touched.
+pub(crate) fn cleanup_empty_new_sqlite_file(path: &Path, existed_before: bool) {
+    if existed_before {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_file() && meta.len() == 0 {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 

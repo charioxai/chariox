@@ -152,6 +152,13 @@ impl KernelRuntimeState {
         loop {
             self.owned.durable_state_store.wait_for_app_wake().await;
             let now_ms = crate::session::unix_epoch_ms();
+            if self.app_control().folder_grants().needs_recovery() {
+                let folder_grants = self.app_control().folder_grants().clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    folder_grants.retry_pending_enrollments();
+                })
+                .await;
+            }
             // Scheduled events share this lane: a stuck pass must not stop App wakes. Delivery is
             // durable and idempotent, so the next pass resumes whatever a timed-out one left.
             let _ = tokio::time::timeout(
@@ -213,6 +220,13 @@ impl KernelRuntimeState {
         tokio::spawn(async move {
             let mut now_ms = now_ms;
             loop {
+                if scope.runtime.app_control().folder_grants().needs_recovery() {
+                    let folder_grants = scope.runtime.app_control().folder_grants().clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        folder_grants.retry_pending_enrollments();
+                    })
+                    .await;
+                }
                 let _ = scope
                     .runtime
                     .poll_and_dispatch_scheduled_events(now_ms as i64)

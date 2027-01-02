@@ -697,7 +697,6 @@ pub struct HarnessSupervisor {
 
 impl HarnessSupervisor {
     pub fn new(grants: FolderGrantStore, staging_root: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&staging_root)?;
         Ok(Self {
             grants,
             staging_root,
@@ -1547,6 +1546,37 @@ impl HarnessSupervisor {
                 Err(err) => {
                     // Retain failed run registration so subsequent terminate_installation /
                     // revoke_grant retries teardown instead of losing track of the live domain.
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(terminated)
+    }
+
+    /// Terminates and reaps every active harness tracked by this supervisor before
+    /// replacing handles after a storage failure.
+    pub fn terminate_all(&self) -> Result<usize> {
+        let matching: Vec<Arc<ActiveRunState>> = {
+            let runs = self.runs.lock().expect("runs lock poisoned");
+            runs.values().cloned().collect()
+        };
+        let mut terminated = 0;
+        let mut first_error: Option<HarnessError> = None;
+        for run_state in matching {
+            match run_state.force_terminate_and_await_reap(false) {
+                Ok(TeardownOutcome::AlreadyReaped) => {
+                    self.remove_run_registration(&run_state.run_id, run_state.grant_id.as_deref());
+                }
+                Ok(_) => {
+                    terminated += 1;
+                    self.remove_run_registration(&run_state.run_id, run_state.grant_id.as_deref());
+                }
+                Err(err) => {
                     if first_error.is_none() {
                         first_error = Some(err);
                     }

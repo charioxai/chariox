@@ -75,7 +75,7 @@ impl AppHarnessBroker {
         let installation_id = self.installation_id.clone();
         let active_runs = self.active_runs.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(supervisor) = folder_grants.harness_supervisor() {
+            if let Some(supervisor) = folder_grants.existing_harness_supervisor() {
                 let _ = supervisor.terminate_installation(&owner, &installation_id);
             }
             if let Ok(mut runs) = active_runs.lock() {
