@@ -137,10 +137,18 @@ fn read_linux_cgroup_v2_ancestors() -> Vec<(u64, u64)> {
     let Ok(cgroup) = std::fs::read_to_string("/proc/self/cgroup") else {
         return Vec::new();
     };
-    let Some(rel) = parse_cgroup_v2_path(&cgroup) else {
+    read_linux_cgroup_v2_ancestors_in(std::path::Path::new("/sys/fs/cgroup"), &cgroup)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_linux_cgroup_v2_ancestors_in(
+    mount: &std::path::Path,
+    cgroup_contents: &str,
+) -> Vec<(u64, u64)> {
+    let Some(rel) = parse_cgroup_v2_path(cgroup_contents) else {
         return Vec::new();
     };
-    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+    let mut dir = mount.to_path_buf();
     let trimmed = rel.trim_start_matches('/');
     if !trimmed.is_empty() {
         dir.push(trimmed);
@@ -154,12 +162,16 @@ fn read_linux_cgroup_v2_ancestors() -> Vec<(u64, u64)> {
             if let Ok(limit) = raw_max.trim().parse::<u64>() {
                 if let Ok(raw_cur) = std::fs::read_to_string(cur.join("memory.current")) {
                     if let Ok(current) = raw_cur.trim().parse::<u64>() {
-                        ancestors.push((limit, current));
+                        let reclaimable = std::fs::read_to_string(cur.join("memory.stat"))
+                            .ok()
+                            .and_then(|stat| parse_inactive_file(&stat))
+                            .unwrap_or(0);
+                        ancestors.push((limit, current.saturating_sub(reclaimable)));
                     }
                 }
             }
         }
-        if cur == std::path::Path::new("/sys/fs/cgroup") {
+        if cur == mount {
             break;
         }
         match cur.parent() {
@@ -168,6 +180,17 @@ fn read_linux_cgroup_v2_ancestors() -> Vec<(u64, u64)> {
         }
     }
     ancestors
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_inactive_file(stat: &str) -> Option<u64> {
+    stat.lines().find_map(|line| {
+        line.strip_prefix("inactive_file")?
+            .strip_prefix(' ')?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -268,6 +291,65 @@ mod tests {
             (gib, 100 * mib),
             (4 * gib, gib),
         ]));
+    }
+
+    #[test]
+    fn file_cache_only_cgroup_pressure_is_not_real_shortage() {
+        let mib = 1024 * 1024_u64;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let write_level = |dir: &std::path::Path, max: u64, current: u64, inactive: u64| {
+            std::fs::write(dir.join("memory.max"), format!("{max}\n")).unwrap();
+            std::fs::write(dir.join("memory.current"), format!("{current}\n")).unwrap();
+            std::fs::write(
+                dir.join("memory.stat"),
+                format!("anon 1\ninactive_file {inactive}\n"),
+            )
+            .unwrap();
+        };
+        write_level(root, 1000 * mib, 950 * mib, 600 * mib);
+        write_level(&child, 500 * mib, 460 * mib, 300 * mib);
+        assert!(!any_cgroup_ancestor_under_pressure(
+            &read_linux_cgroup_v2_ancestors_in(root, "0::/child\n")
+        ));
+
+        // Reclaimable inactive_file larger than memory.current saturates at 0.
+        std::fs::write(
+            child.join("memory.stat"),
+            format!("inactive_file {}\n", 500 * mib),
+        )
+        .unwrap();
+        assert_eq!(
+            read_linux_cgroup_v2_ancestors_in(root, "0::/child\n"),
+            vec![(500 * mib, 0), (1000 * mib, 350 * mib)]
+        );
+        assert!(!any_cgroup_ancestor_under_pressure(
+            &read_linux_cgroup_v2_ancestors_in(root, "0::/child\n")
+        ));
+    }
+
+    #[test]
+    fn real_cgroup_shortage_with_low_file_cache_is_pressure() {
+        let mib = 1024 * 1024_u64;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(root.join("memory.max"), format!("{}\n", 1000 * mib)).unwrap();
+        std::fs::write(root.join("memory.current"), format!("{}\n", 950 * mib)).unwrap();
+        std::fs::write(
+            root.join("memory.stat"),
+            format!("inactive_file {}\n", 50 * mib),
+        )
+        .unwrap();
+        std::fs::write(child.join("memory.max"), format!("{}\n", 500 * mib)).unwrap();
+        std::fs::write(child.join("memory.current"), format!("{}\n", 100 * mib)).unwrap();
+        std::fs::write(child.join("memory.stat"), "inactive_file 0\n").unwrap();
+        assert!(any_cgroup_ancestor_under_pressure(
+            &read_linux_cgroup_v2_ancestors_in(root, "0::/child\n")
+        ));
     }
 
     #[test]
