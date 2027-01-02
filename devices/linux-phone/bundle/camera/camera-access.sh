@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: Chariox contributors
 # SPDX-License-Identifier: AGPL-3.0-only
-# camera-access.sh --user NAME [--dry-run] [--check [--pid N]] — provisioning step 2b (row 1157): the kernel's owner
-# can use the camera. The kernel runs as NAME's systemd --user service, and the cameras are PipeWire nodes backed by
-# libcamera over /dev/media* and /dev/video* (group video); the torch LED brightness file is writable by group
-# feedbackd. A user that is not in those groups gets "no camera detected" from the Camera App.
+# camera-access.sh --user NAME [--dry-run] [--check [--pid N]] — provisioning step 2b (rows 1157, 2899): the kernel's
+# owner can use the cameras, torch, and GPU render node. The kernel runs as NAME's systemd --user service: cameras use
+# /dev/media* and /dev/video* (group video), the torch LED brightness file uses group feedbackd, and the Browser's
+# private GPU screen uses /dev/dri/renderD* (group render). A user not in those groups gets no camera or stays on CPU.
 #   (no flag)   add NAME to each of those groups it exists for and NAME is not in yet (usermod -aG). Idempotent.
 #               A group that does not exist yet (feedbackd comes with its package) is skipped and said so.
 #   --check     read-only: exit 1 when NAME is missing a group, exit 3 when the group is in /etc/group but the running
@@ -12,7 +12,7 @@
 #               started with; the new group reaches it with the next start of NAME's user manager (reboot, or
 #               systemctl restart user@UID.service), which this script never does: it would end the phone's session.
 set -euo pipefail
-GROUPS_NEEDED=(video feedbackd)
+GROUPS_NEEDED=(video feedbackd render)
 DRY=0; CHECK=0; U=; PID=
 while [[ $# -gt 0 ]]; do
   case "$1" in
