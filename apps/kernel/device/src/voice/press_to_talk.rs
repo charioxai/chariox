@@ -336,6 +336,13 @@ impl Levels {
     }
 }
 
+/// Result of a `"Hey phone"` lock-screen listen pass.
+pub struct WakeListenOutcome {
+    pub talk: LockTalk,
+    /// True when continuous speech hit the 30 s `LONGEST` limit and was dropped silently.
+    pub dropped_at_limit: bool,
+}
+
 /// Follows one sentence from the microphone and shows it as it is understood. Returns what stays on the screen.
 pub async fn listen<S: AsyncRead + Unpin>(
     recorder: S,
@@ -370,6 +377,56 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
     initial_noise_floor_dbfs: Option<f32>,
     show: impl Fn(LockTalk),
 ) -> LockTalk {
+    listen_inner(
+        recorder,
+        transcriber,
+        owner,
+        owner_filter,
+        initial_noise_floor_dbfs,
+        false,
+        None,
+        show,
+    )
+    .await
+    .talk
+}
+
+/// Hands-free `"Hey phone"` listen pass: drops silently at the 30 s `LONGEST` limit without
+/// showing `Understanding`/`Heard` or sending room talk, unless `external_stop` was already
+/// triggered (e.g. a Done/Stop tap arriving before or on the 30 s boundary).
+pub async fn listen_hey_phone<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
+    initial_noise_floor_dbfs: Option<f32>,
+    external_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    show: impl Fn(LockTalk),
+) -> WakeListenOutcome {
+    listen_inner(
+        recorder,
+        transcriber,
+        owner,
+        owner_filter,
+        initial_noise_floor_dbfs,
+        true,
+        external_stop,
+        show,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn listen_inner<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
+    initial_noise_floor_dbfs: Option<f32>,
+    drop_at_longest: bool,
+    external_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    show: impl Fn(LockTalk),
+) -> WakeListenOutcome {
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
@@ -451,7 +508,12 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
                 continue;
             }
             () = tokio::time::sleep_until(started + limit) => {
-                hit_longest = speaking;
+                let stopped_by_button = external_stop
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+                if !stopped_by_button {
+                    hit_longest = speaking;
+                }
                 break speaking;
             }
         };
@@ -588,16 +650,30 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
             }),
         );
     };
+    if hit_longest && drop_at_longest {
+        // Row 3204 Part 1: after "Hey phone", hitting the 30 s limit without a pause or user press
+        // drops everything silently (no Understanding/Heard, no late words, nothing sent).
+        drop(decode);
+        drop(recognise);
+        measured(None, None);
+        return WakeListenOutcome {
+            talk: talk(NothingHeard, ""),
+            dropped_at_limit: true,
+        };
+    }
     if !spoke {
         measured(None, None);
-        return talk(
-            if microphone_works {
-                NothingHeard
-            } else {
-                NoMicrophone
-            },
-            "",
-        );
+        return WakeListenOutcome {
+            talk: talk(
+                if microphone_works {
+                    NothingHeard
+                } else {
+                    NoMicrophone
+                },
+                "",
+            ),
+            dropped_at_limit: false,
+        };
     }
     show(talk(Understanding, &words));
     let understand = async {
@@ -684,14 +760,17 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
         (Err(error), _) | (_, Err(error)) => {
             // The failure only: never the words.
             tracing::warn!(%error, "could not understand what was said to the locked phone");
-            return talk(Failed, "");
+            return WakeListenOutcome {
+                talk: talk(Failed, ""),
+                dropped_at_limit: false,
+            };
         }
     };
     measured(
         Some(words_ready),
         known_at.map(|at| at.saturating_duration_since(voiced_at)),
     );
-    if dropped_all_stranger {
+    let result = if dropped_all_stranger {
         talk(AnotherVoice, "")
     } else if words.is_empty() {
         talk(NothingHeard, "")
@@ -699,6 +778,10 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
         talk(AnotherVoice, "")
     } else {
         talk(Heard, &words)
+    };
+    WakeListenOutcome {
+        talk: result,
+        dropped_at_limit: false,
     }
 }
 

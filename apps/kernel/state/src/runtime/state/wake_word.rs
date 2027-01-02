@@ -420,6 +420,7 @@ impl KernelRuntimeState {
             let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
             let mut finish_tx = Some(finish_tx);
             let mut finished_by_button = false;
+            let external_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let listen_started = Instant::now();
             let stream = FinishableAudio::new(PreRollAudio::new(pre_roll, recorder), finish_rx);
             // Re-verify the whole spoken sentence ("Hey phone" + request, up to 5 s) at the
@@ -435,11 +436,12 @@ impl KernelRuntimeState {
             let sentence_voice =
                 Some(Arc::new(PrefixedVoiceCheck::new(trigger_pcm, inner))
                     as Arc<dyn CallerVoiceCheck>);
-            let listen = self.listen_on_lock_screen_from(
+            let listen = self.listen_hey_phone_on_lock_screen_from(
                 name,
                 stream,
                 sentence_voice,
                 room_noise_floor_dbfs,
+                Some(Arc::clone(&external_stop)),
             );
             tokio::pin!(listen);
             let talk_result = loop {
@@ -454,7 +456,23 @@ impl KernelRuntimeState {
                 )
                 .await
                 {
-                    PostWakeOutcome::Finished(heard) => {
+                    PostWakeOutcome::Finished(outcome) => {
+                        // Row 3204 Part 1: "Hey phone" reaching its 30 s LONGEST limit drops
+                        // silently without sending or speaking aloud (6 s nobody-spoke and
+                        // Done/Stop before 30 s keep their normal paths).
+                        if outcome.dropped_at_limit {
+                            log_talk_end(
+                                "listening",
+                                "hey_phone",
+                                "limit",
+                                listen_started.elapsed(),
+                            );
+                            if presses.borrow().is_none() {
+                                device.show_talk(None);
+                            }
+                            break None;
+                        }
+                        let heard = outcome.talk;
                         let reason = if finished_by_button {
                             "button"
                         } else {
@@ -479,6 +497,7 @@ impl KernelRuntimeState {
                     }
                     PostWakeOutcome::Stopped(TalkStopSource::Button) if !finished_by_button => {
                         finished_by_button = true;
+                        external_stop.store(true, Ordering::Release);
                         if let Some(tx) = finish_tx.take() {
                             let _ = tx.send(());
                         }
@@ -939,5 +958,106 @@ mod tests {
             assert_eq!(task.await.unwrap(), PostWakeOutcome::ManualPress);
             assert_eq!(display_overwritten.load(Ordering::SeqCst), 0);
         }
+    }
+
+    /// Row 3204 Part 1: when `"Hey phone"` hits the 30 s `LONGEST` limit (`dropped_at_limit == true`),
+    /// it drops silently without showing `Understanding`/`Heard` or sending to an agent, clears the
+    /// lock-screen Listening card, and does not clobber a newer manual Talk press arriving in second 29.
+    #[tokio::test(start_paused = true)]
+    async fn row_3204_part1_hey_phone_30s_limit_drops_silently_without_touching_new_press() {
+        use crate::calls::{CallFuture, CallTranscriber};
+        use crate::dictation::streaming::VAD_FRAME_BYTES;
+        use crate::local::{DeviceCommand, DevicePin, LockCommand, LockTalk, LockTalkState};
+        use crate::voice::press_to_talk::listen_hey_phone;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt as _;
+
+        struct CountingStt(Arc<AtomicUsize>);
+        impl CallTranscriber for CountingStt {
+            fn early_decode(&self) -> bool {
+                true
+            }
+            fn decodes_slowly(&self) -> bool {
+                false
+            }
+            fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok("background room talk".to_owned()) })
+            }
+        }
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r3204-p1-limit-drop");
+        let device = Arc::new(crate::device::DeviceServices::new(
+            crate::device::DeviceEnvironment::without_buses(dir.path()),
+        ));
+        device
+            .handle(DeviceCommand::Lock(LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("1234"),
+            }))
+            .await
+            .unwrap();
+        device
+            .handle(DeviceCommand::Lock(LockCommand::Lock))
+            .await
+            .unwrap();
+
+        // 1. Continuous room speech hits 30 s LONGEST while locked -> drops silently.
+        device.show_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (mut w, r) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            let mut frame = Vec::with_capacity(VAD_FRAME_BYTES);
+            for i in 0..(VAD_FRAME_BYTES / 2) {
+                let s = ((i as f32 * 0.25).sin() * 6_000.0) as i16;
+                frame.extend_from_slice(&s.to_le_bytes());
+            }
+            for _ in 0..1_800 {
+                if w.write_all(&frame).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let outcome = listen_hey_phone(
+            r,
+            Arc::new(CountingStt(Arc::clone(&calls))),
+            None,
+            None,
+            None,
+            None,
+            |_| {},
+        )
+        .await;
+        writer.abort();
+        assert!(outcome.dropped_at_limit);
+        assert_eq!(outcome.talk.state, LockTalkState::NothingHeard);
+        assert!(outcome.talk.words.is_empty());
+
+        let (press_tx, presses) = watch::channel(None::<u64>);
+        if outcome.dropped_at_limit && presses.borrow().is_none() {
+            device.show_talk(None);
+        }
+        assert!(
+            device.talk().is_none(),
+            "locked 30 s Limit must clear the Listening card completely"
+        );
+
+        // 2. If a newer manual double-press is already active in second 29, the old Hey phone
+        // 30 s limit drop must NOT clear the newer press's Listening card.
+        press_tx.send_replace(Some(200));
+        device.show_talk(Some(LockTalk {
+            words: "manual press words".into(),
+            ..LockTalk::new(LockTalkState::Listening)
+        }));
+        if outcome.dropped_at_limit && presses.borrow().is_none() {
+            device.show_talk(None);
+        }
+        assert_eq!(
+            device.talk().as_ref().map(|t| t.words.as_str()),
+            Some("manual press words"),
+            "old Hey phone 30 s limit drop must not clear a newer double-press Talk screen"
+        );
     }
 }
