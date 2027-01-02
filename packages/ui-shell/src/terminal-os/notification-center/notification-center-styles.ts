@@ -3,7 +3,8 @@
 // The Notification center lays out a tiled canvas of uniform-height cards (header / title / scrollable message / actions),
 // standard prototype tokens, two type sizes inherited from prototype-styles.ts, zero red anywhere, and one-row card buttons.
 export const notificationCenterStyles = `
-.terminal-os .center-view .machines-tabs .window-action { width:var(--density-row-compact); height:var(--density-row-compact); margin-bottom:var(--density-pad-block); border:var(--rule); border-color:transparent; border-radius:var(--density-radius); background:transparent; color:var(--muted); }
+.terminal-os .center-view .machines-tabs { box-sizing:content-box; min-height:var(--density-row-compact); }
+.terminal-os .center-view .machines-tabs .window-action { box-sizing:border-box; width:var(--density-row-compact); height:var(--density-row-compact); margin-bottom:0; border:var(--rule); border-color:transparent; border-radius:var(--density-radius); background:transparent; color:var(--muted); }
 .terminal-os .center-view .machines-tabs .window-action:hover { background:var(--surface-hover); color:var(--ink); }
 .terminal-os .center-view .machines-tabs .window-action .icon { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); }
 .terminal-os .center-view > .placeholder-view { flex:1 1 auto; min-height:0; background:transparent; }
@@ -213,6 +214,9 @@ export const notificationCenterStyles = `
   .terminal-os .center-card-grid > .center-card > button.center-card-title {
     min-height:var(--touch-target);
     box-sizing:border-box;
+  }
+  .terminal-os .center-view .machines-tabs {
+    min-height:var(--touch-target);
   }
   .terminal-os .center-view .center-card :is(.work-icon-action.work-choice, .button-danger),
   .terminal-os .center-card-reply input {
