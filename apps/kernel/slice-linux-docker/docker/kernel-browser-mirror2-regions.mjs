@@ -433,9 +433,7 @@ export class Mirror2Regions {
             verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=leaseMoved;
             return true;
           }
-          if(display?.isFullElementDirect&&!now.composited&&!measured.composited&&same(now.viewport,measured.viewport)&&
-            Math.abs(now.box[2]-measured.box[2])<=1+1e-6&&Math.abs(now.box[3]-measured.box[3])<=1+1e-6&&
-            now.rect.width>=2&&now.rect.height>=2){
+          if(display?.isFullElementDirect&&typeof display.syncFullElementBox==='function'&&same(now.viewport,measured.viewport)&&display.syncFullElementBox(now)){
             measured=now;
             verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=leaseMoved;
             return true;
@@ -554,13 +552,19 @@ export class Mirror2Regions {
           display=current; this.host.displays.set(current.subscription_id,current);
         },
         resolveInput:(input,caller,{signal:inputSignal}={})=>this.locked(stream,async()=>{
-          if(caller !== scope || input?._agent_input || !input || !['click','scroll'].includes(input.kind) || !Number.isFinite(input.x) || !Number.isFinite(input.y) ||
-            input.x < 0 || input.y < 0 || input.x >= measured.rect.width || input.y >= measured.rect.height) refuse('region_input');
+          if(caller !== scope || input?._agent_input || !input || !['click','scroll'].includes(input.kind) || !Number.isFinite(input.x) || !Number.isFinite(input.y)) refuse('region_input');
+          const toRect=()=>display?.isFullElementDirect
+            ? {rx:input.x-(measured.rect.x-measured.box[0]),ry:input.y-(measured.rect.y-measured.box[1])}
+            : {rx:input.x,ry:input.y};
+          let {rx,ry}=toRect();
+          if(rx < 0 || ry < 0 || rx >= measured.rect.width || ry >= measured.rect.height) refuse('region_input');
           if(!await validate()) refuse('region_retired');
+          ({rx,ry}=toRect());
+          if(rx < 0 || ry < 0 || rx >= measured.rect.width || ry >= measured.rect.height) refuse('region_input');
           const applied={...request,sequence:input.sequence}; this.check(applied,scope,stream);
           if(this.mirror.isLeaving?.(tab,stream.world)){
             if(input.kind === 'scroll' && (!Number.isInteger(input.delta_x) || !Number.isInteger(input.delta_y))) refuse('region_input');
-            const x = Math.floor(measured.rect.x + input.x), y = Math.floor(measured.rect.y + input.y);
+            const x = Math.floor(measured.rect.x + rx), y = Math.floor(measured.rect.y + ry);
             if(x < 0 || y < 0 || x >= measured.viewport.width || y >= measured.viewport.height) refuse('region_input');
             const resolvedInput = input.kind === 'scroll'
               ? { kind: 'scroll', x, y, delta_x: input.delta_x, delta_y: input.delta_y }
@@ -577,7 +581,7 @@ export class Mirror2Regions {
               },
             };
           }
-          const action={kind:input.kind,node_id:request.region_id,x:measured.rect.x+input.x-measured.box[0],y:measured.rect.y+input.y-measured.box[1]};
+          const action={kind:input.kind,node_id:request.region_id,x:measured.rect.x+rx-measured.box[0],y:measured.rect.y+ry-measured.box[1]};
           if(input.kind === 'scroll'){action.delta_x=input.delta_x;action.delta_y=input.delta_y;}
           const resolved=await this.mirror.resolveInput(stream,tab,{subscription_id:stream.id,sequence:input.sequence,action},scope,inputSignal);
           const guard=resolved.guard;
