@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useLayoutEffect, type RefObject } from "react"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "./page-screen-blank.js"
 import { windowPreview } from "./window-preview.js"
 
 const sourceWindowBody = (doc: Document, id: string) =>
@@ -47,11 +48,13 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
       }
     }
 
+    const pageUnseen = () => doc.hidden || pageScreenIsBlanked()
+
     const startPaintLoop = () => {
-      if (cancelled || paintFrame || doc.hidden) return
+      if (cancelled || paintFrame || pageUnseen()) return
       if (!previews.some(({ preview }) => preview.needsFrameSync())) return
       const paint = () => {
-        if (cancelled || doc.hidden) {
+        if (cancelled || pageUnseen()) {
           paintFrame = 0
           return
         }
@@ -68,10 +71,11 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
     }
 
     const onVisibilityChange = () => {
-      if (doc.hidden) stopPaintLoop()
+      if (pageUnseen()) stopPaintLoop()
       else startPaintLoop()
     }
     doc.addEventListener("visibilitychange", onVisibilityChange)
+    const stopBlanked = onPageScreenBlanked(onVisibilityChange)
 
     const buildOne = (surface: HTMLElement) => {
       if (built.has(surface)) return false
@@ -238,6 +242,7 @@ export function useWindowPreviews(grid: RefObject<HTMLElement | null>, state: un
     return () => {
       cancelled = true
       doc.removeEventListener("visibilitychange", onVisibilityChange)
+      stopBlanked()
       observer?.disconnect()
       observer = null
       transitionCleanup?.()
