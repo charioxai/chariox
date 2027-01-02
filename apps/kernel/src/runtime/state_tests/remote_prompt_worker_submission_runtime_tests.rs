@@ -2577,6 +2577,7 @@ async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some(CANCELLATION_GUARD_RELAY_URL.to_string());
     config.relay_token = Some("guest-peer-499-test-token".to_string());
+    let home_public_key = config.relay_public_key.clone();
     let worker_config = crate::config::DaemonConfig::for_tests();
 
     let mut app = DaemonApp::bootstrap(config).expect("home app should bootstrap");
@@ -2603,8 +2604,7 @@ async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_
         .attach(guest_attach_req)
         .expect("guest attachment should be created");
 
-    let peer_499 = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION - 1;
-    assert_eq!(peer_499, 499);
+    let peer_499 = 499_u32;
     app.agents
         .bind_remote_execution(
             agent.id(),
@@ -2640,8 +2640,33 @@ async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_
             worker_config.relay_public_key.clone(),
         );
     }
+    let worker_private_key = worker_config.relay_private_key.clone();
+    let answer_ping = |request_id: String, value: String, version: u32| {
+        let response = crate::transport::relay_peer::RelayPeerResponse::Pong {
+            value,
+            daemon_id: CANCELLATION_GUARD_WORKER_ID.to_string(),
+            relay_peer_protocol_version: Some(version),
+        };
+        let encrypted = crate::transport::relay_crypto::encrypt_payload_for_peer(
+            &worker_private_key,
+            &home_public_key,
+            &serde_json::to_vec(&response).unwrap(),
+        )
+        .unwrap();
+        let relay = Arc::clone(&relay_state);
+        async move {
+            crate::transport::relay_client::resolve_pending_peer_response_for_test(
+                &relay,
+                request_id,
+                CANCELLATION_GUARD_WORKER_ID.into(),
+                encrypted,
+            )
+            .await;
+        }
+    };
 
-    // 1. New guest turn on a leased worker at peer 499 must be refused before sending anything.
+    // 1. New guest turn on a worker reporting peer 499: only Ping format probe may be sent;
+    //    must refuse with worker_update_required and send no SubmitLeasedPrompt or preparatory call.
     let mut submission = runtime
         .owned
         .submit_remote_prepared_prompt(&KernelPreparedPromptSubmission {
@@ -2670,13 +2695,36 @@ async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_
         Vec::new(),
     );
     tokio::pin!(submit_fut);
-    let submit_err = tokio::select! {
-        result = &mut submit_fut => result.expect_err("guest turn on peer-499 worker must be refused"),
-        envelope = peer_requests.recv() => {
-            panic!("guest turn on peer-499 worker sent a relay request instead of refusing: {envelope:?}");
-        }
-        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-            panic!("guest turn on peer-499 worker neither refused nor sent a relay request");
+    let submit_err = loop {
+        tokio::select! {
+            result = &mut submit_fut => {
+                break result.expect_err("guest turn on peer-499 worker must be refused");
+            }
+            envelope = peer_requests.recv() => {
+                let RelayEnvelope::DaemonPeerRequest { request_id, encrypted_request, .. } =
+                    envelope.expect("relay channel open")
+                else {
+                    panic!("unexpected relay envelope");
+                };
+                let decrypted = crate::transport::relay_crypto::decrypt_payload_for_private_key(
+                    &worker_private_key,
+                    &encrypted_request,
+                )
+                .expect("decrypt peer request");
+                let request: crate::transport::relay_peer::RelayPeerRequest =
+                    serde_json::from_slice(&decrypted.plaintext).expect("decode peer request");
+                match request {
+                    crate::transport::relay_peer::RelayPeerRequest::Ping { value } => {
+                        answer_ping(request_id, value, peer_499).await;
+                    }
+                    other => panic!(
+                        "guest turn on peer-499 worker sent non-Ping request instead of refusing: {other:?}"
+                    ),
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                panic!("guest turn on peer-499 worker timed out");
+            }
         }
     };
     assert!(
@@ -2688,7 +2736,7 @@ async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_
     );
     assert!(
         peer_requests.try_recv().is_err(),
-        "refused guest turn must send nothing to the peer-499 worker"
+        "refused guest turn must leave no pending relay request"
     );
 
     // Clear the refused guest prompt and set up an active owner turn for steer testing.
@@ -2732,13 +2780,22 @@ async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_
         )
         .expect("record active worker run id for steer test");
 
-    // 2. Steered guest message into an active turn on a peer-499 worker must be refused before sending.
+    // 2. Steered guest message into an active turn on a peer-499 worker must be refused as a
+    //    definitive pre-send refusal (steer_was_refused() == true) so owner turn taint rolls back.
     let guest_steer = PromptQueueItem::new(
         "steer:guest-peer-499",
         &guest_attachment_id,
         &agent_id,
         "guest steer into peer 499 turn",
         PromptStatus::Queued,
+    );
+    let wrote = runtime.note_someone_writes(
+        &session_id,
+        &agent_id,
+        Ok((
+            crate::session::TurnWriter::Guest(crate::session::TurnGuest::named("guest-user-499")),
+            Some(active_owner_prompt_id.as_str()),
+        )),
     );
     let steer_fut = runtime.steer_remote_agent_message(
         &session_id,
@@ -2747,13 +2804,36 @@ async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_
         false,
     );
     tokio::pin!(steer_fut);
-    let steer_err = tokio::select! {
-        result = &mut steer_fut => result.expect_err("guest steer on peer-499 worker must be refused"),
-        envelope = peer_requests.recv() => {
-            panic!("guest steer on peer-499 worker sent a relay request instead of refusing: {envelope:?}");
-        }
-        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-            panic!("guest steer on peer-499 worker neither refused nor sent a relay request");
+    let steer_err = loop {
+        tokio::select! {
+            result = &mut steer_fut => {
+                break result.expect_err("guest steer on peer-499 worker must be refused");
+            }
+            envelope = peer_requests.recv() => {
+                let RelayEnvelope::DaemonPeerRequest { request_id, encrypted_request, .. } =
+                    envelope.expect("relay channel open")
+                else {
+                    panic!("unexpected relay envelope");
+                };
+                let decrypted = crate::transport::relay_crypto::decrypt_payload_for_private_key(
+                    &worker_private_key,
+                    &encrypted_request,
+                )
+                .expect("decrypt peer request");
+                let request: crate::transport::relay_peer::RelayPeerRequest =
+                    serde_json::from_slice(&decrypted.plaintext).expect("decode peer request");
+                match request {
+                    crate::transport::relay_peer::RelayPeerRequest::Ping { value } => {
+                        answer_ping(request_id, value, peer_499).await;
+                    }
+                    other => panic!(
+                        "guest steer on peer-499 worker sent non-Ping request instead of refusing: {other:?}"
+                    ),
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                panic!("guest steer on peer-499 worker timed out");
+            }
         }
     };
     assert!(
@@ -2764,7 +2844,82 @@ async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_
         "steer refusal must tell the user to update the worker machine, got: {steer_err}"
     );
     assert!(
+        steer_err.steer_was_refused(),
+        "worker_update_required must be classified as steer_was_refused() so callers roll back guest taint"
+    );
+    runtime.note_it_did_not_arrive(&session_id, &agent_id, wrote);
+    let active_after = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(
+            &runtime
+                .owned
+                .session_store
+                .get_session(&session_id)
+                .expect("session available"),
+            &agent_id,
+        )
+        .expect("active owner prompt remains");
+    assert!(
+        !active_after.a_guest_wrote(),
+        "rolling back a refused guest steer must leave the active owner turn un-tainted"
+    );
+    assert!(
         peer_requests.try_recv().is_err(),
-        "refused guest steer must send nothing to the peer-499 worker"
+        "refused guest steer must leave no pending relay request"
+    );
+
+    // 3. After the worker is updated to peer 500, refreshing the binding version via Ping
+    //    records 500 and lets leased_turn_is_for_a_guest succeed without rebinding.
+    let refresh_fut = runtime.confirm_remote_worker_format_at_least(&agent_id, 500);
+    tokio::pin!(refresh_fut);
+    loop {
+        tokio::select! {
+            result = &mut refresh_fut => {
+                result.expect("format refresh should succeed once worker answers Pong 500");
+                break;
+            }
+            envelope = peer_requests.recv() => {
+                let RelayEnvelope::DaemonPeerRequest { request_id, encrypted_request, .. } =
+                    envelope.expect("relay channel open")
+                else {
+                    panic!("unexpected relay envelope");
+                };
+                let decrypted = crate::transport::relay_crypto::decrypt_payload_for_private_key(
+                    &worker_private_key,
+                    &encrypted_request,
+                )
+                .expect("decrypt peer request");
+                let request: crate::transport::relay_peer::RelayPeerRequest =
+                    serde_json::from_slice(&decrypted.plaintext).expect("decode peer request");
+                match request {
+                    crate::transport::relay_peer::RelayPeerRequest::Ping { value } => {
+                        answer_ping(request_id, value, 500).await;
+                    }
+                    other => panic!("expected Ping during format refresh, got {other:?}"),
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                panic!("format refresh timed out");
+            }
+        }
+    }
+    let updated_agent = runtime
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("updated agent available");
+    assert_eq!(
+        updated_agent
+            .remote_execution()
+            .and_then(|binding| binding.relay_peer_protocol_version),
+        Some(500)
+    );
+    assert!(
+        runtime
+            .owned
+            .leased_turn_is_for_a_guest(&updated_agent, Some(&guest_steer))
+            .expect("updated peer-500 worker must admit guest turn"),
+        "updated peer-500 worker must mark guest turn as for_a_guest"
     );
 }

@@ -481,6 +481,14 @@ impl KernelRuntimeState {
             operation: "serialize remote agent message attachments",
             message: error.to_string(),
         })??;
+        let current_agent = owned.agent_store.get_agent(agent_id)?;
+        if owned.leased_turn_needs_guest_mark(&current_agent, Some(prompt)) {
+            self.confirm_remote_worker_format_at_least(
+                agent_id,
+                KernelRuntimeOwnedState::MINIMUM_LEASED_GUEST_TURN_PEER_VERSION,
+            )
+            .await?;
+        }
         let payload = RemoteQueuedPromptSteerPayload {
             steer_id: prompt.id().to_string(),
             target_home_prompt_id: active_prompt.id().to_string(),
@@ -1806,11 +1814,30 @@ impl KernelRuntimeState {
                 return Err(error);
             }
         };
-        let for_a_guest = match owned
+        let needs_guest_mark = owned
             .agent_store
             .get_agent(&target_agent_id)
-            .and_then(|agent| owned.leased_turn_is_for_a_guest(&agent, Some(&prepared.prompt)))
-        {
+            .map(|agent| owned.leased_turn_needs_guest_mark(&agent, Some(&prepared.prompt)));
+        let for_a_guest = match needs_guest_mark {
+            Ok(true) => match self
+                .confirm_remote_worker_format_at_least(
+                    &target_agent_id,
+                    KernelRuntimeOwnedState::MINIMUM_LEASED_GUEST_TURN_PEER_VERSION,
+                )
+                .await
+            {
+                Ok(()) => owned
+                    .agent_store
+                    .get_agent(&target_agent_id)
+                    .and_then(|agent| {
+                        owned.leased_turn_is_for_a_guest(&agent, Some(&prepared.prompt))
+                    }),
+                Err(error) => Err(error),
+            },
+            Ok(false) => Ok(false),
+            Err(error) => Err(error),
+        };
+        let for_a_guest = match for_a_guest {
             Ok(for_a_guest) => for_a_guest,
             Err(error) => {
                 self.release_failed_remote_steer_and_advance_if_idle(

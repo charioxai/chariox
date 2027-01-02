@@ -117,20 +117,36 @@ pub async fn submit_remote_prompt_to_worker_with_binding_refresh(
             &dispatch.prompt_id,
             "worker_attempt_started",
         );
-        let outcome = match state.confirm_remote_worker_format(&dispatch.agent_id).await {
+        let required_peer_version = {
+            let agent = state.owned.agent_store.get_agent(&dispatch.agent_id)?;
+            if state.owned.leased_turn_needs_guest_mark(&agent, None) {
+                KernelRuntimeOwnedState::MINIMUM_LEASED_GUEST_TURN_PEER_VERSION
+            } else {
+                crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION
+            }
+        };
+        let outcome = match state
+            .confirm_remote_worker_format_at_least(&dispatch.agent_id, required_peer_version)
+            .await
+        {
             Ok(()) => {
-                if account_waits_for_format && remote_worker_format_current(state, dispatch)? {
-                    account_waits_for_format = false;
-                    remote_prompt_account_if_needed(state, dispatch).await?;
+                let refreshed = state.owned.agent_store.get_agent(&dispatch.agent_id)?;
+                if let Err(error) = state.owned.leased_turn_is_for_a_guest(&refreshed, None) {
+                    RemotePromptSubmissionOutcome::DefinitelyPreSend(error)
+                } else {
+                    if account_waits_for_format && remote_worker_format_current(state, dispatch)? {
+                        account_waits_for_format = false;
+                        remote_prompt_account_if_needed(state, dispatch).await?;
+                    }
+                    state
+                        .submit_remote_prompt_attempt_with_outcome(
+                            dispatch,
+                            prompt.clone(),
+                            attachments.clone(),
+                            "unexpected remote prompt response",
+                        )
+                        .await
                 }
-                state
-                    .submit_remote_prompt_attempt_with_outcome(
-                        dispatch,
-                        prompt.clone(),
-                        attachments.clone(),
-                        "unexpected remote prompt response",
-                    )
-                    .await
             }
             Err(error) => RemotePromptSubmissionOutcome::DefinitelyPreSend(error),
         };
@@ -797,9 +813,16 @@ pub fn remote_worker_format_current(
     dispatch: &crate::app::KernelRemotePromptDispatch,
 ) -> Result<bool, DaemonError> {
     let agent = state.owned.agent_store.get_agent(&dispatch.agent_id)?;
-    Ok(agent
-        .remote_execution()
-        .is_none_or(|binding| binding.relay_peer_protocol_compatible()))
+    let minimum_version = if state.owned.leased_turn_needs_guest_mark(&agent, None) {
+        KernelRuntimeOwnedState::MINIMUM_LEASED_GUEST_TURN_PEER_VERSION
+    } else {
+        crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION
+    };
+    Ok(agent.remote_execution().is_none_or(|binding| {
+        binding
+            .relay_peer_protocol_version
+            .is_some_and(|version| version >= minimum_version)
+    }))
 }
 
 /// Row 577: a cold launch needs the worker to hold its own tracked copy of the account;

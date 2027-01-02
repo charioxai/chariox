@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An agent's binding names the connection format its worker spoke when the lease was made. After
 //! the person updated both machines the worker speaks the current one, and only the worker can say
 //! so: without asking it, every request for that agent is refused here for good (row 2087).
@@ -9,11 +12,26 @@ impl KernelRuntimeState {
     /// and records the answer. A worker that is still the older one stays refused by the caller's
     /// own check; one that does not answer is the error a request to it would have had.
     pub async fn confirm_remote_worker_format(&self, agent_id: &str) -> Result<(), DaemonError> {
+        self.confirm_remote_worker_format_at_least(
+            agent_id,
+            crate::transport::relay_peer::MINIMUM_RELAY_PEER_RUNTIME_VERSION,
+        )
+        .await
+    }
+
+    /// Asks the worker for its format when the binding records a version below `minimum_version`,
+    /// and records the answer on the binding if it changed.
+    pub async fn confirm_remote_worker_format_at_least(
+        &self,
+        agent_id: &str,
+        minimum_version: u32,
+    ) -> Result<(), DaemonError> {
         let agent = self.owned.agent_store.get_agent(agent_id)?;
-        let Some(binding) = agent
-            .remote_execution()
-            .filter(|binding| !binding.relay_peer_protocol_compatible())
-        else {
+        let Some(binding) = agent.remote_execution().filter(|binding| {
+            binding
+                .relay_peer_protocol_version
+                .is_none_or(|version| version < minimum_version)
+        }) else {
             return Ok(());
         };
         super::worker_lease_trust::ensure_worker_machine_trusted(binding)?;

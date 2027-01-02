@@ -154,15 +154,15 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    /// Minimum relay peer protocol version required on a worker before sending a guest's leased turn.
+    pub(crate) const MINIMUM_LEASED_GUEST_TURN_PEER_VERSION: u32 = 500;
+
     /// Whether a guest's words are in the turn of a leased agent, or come into it with `message`.
-    ///
-    /// Refuses before sending to the worker when the turn is for a guest and the worker's
-    /// recorded relay peer version is below `RELAY_PEER_PROTOCOL_VERSION` (500).
-    pub fn leased_turn_is_for_a_guest(
+    pub fn leased_turn_needs_guest_mark(
         &self,
         agent: &crate::agent::AgentInstance,
         message: Option<&crate::session::PromptQueueItem>,
-    ) -> Result<bool, DaemonError> {
+    ) -> bool {
         let theirs = |message| {
             guest_in_turn(message, &self.attachment_store, &self.config_projection).is_some()
         };
@@ -181,14 +181,24 @@ impl KernelRuntimeOwnedState {
                 &self.config_projection,
             )
         };
-        let for_a_guest = runs().is_some() || message.is_some_and(theirs);
+        runs().is_some() || message.is_some_and(theirs)
+    }
+
+    /// Whether a guest's words are in the turn of a leased agent, or come into it with `message`.
+    ///
+    /// Refuses before sending to the worker when the turn is for a guest and the worker's
+    /// recorded relay peer version is below `MINIMUM_LEASED_GUEST_TURN_PEER_VERSION` (500).
+    pub fn leased_turn_is_for_a_guest(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        message: Option<&crate::session::PromptQueueItem>,
+    ) -> Result<bool, DaemonError> {
+        let for_a_guest = self.leased_turn_needs_guest_mark(agent, message);
         if for_a_guest
             && !agent
                 .remote_execution()
                 .and_then(|remote| remote.relay_peer_protocol_version)
-                .is_some_and(|version| {
-                    version >= crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
-                })
+                .is_some_and(|version| version >= Self::MINIMUM_LEASED_GUEST_TURN_PEER_VERSION)
         {
             return Err(DaemonError::RelayTransport {
                 operation: "relay leased guest turn",
