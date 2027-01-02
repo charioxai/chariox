@@ -21,7 +21,7 @@ const COMPACT_ABOVE_WINDOW_PERCENT: u64 = 75;
 pub const COMPACT_TIMEOUT: Duration = Duration::from_secs(300);
 // Claude's documented /compact focus instructions keep the current task's
 // explicit records instead of letting the default summary choose what matters.
-const COMPACT_COMMAND: &str = "/compact Keep the latest explicit user goal, constraints, accepted decisions, completed and blocked items, next steps, named proposals, paths and exact tool results. Copy each recorded label and value verbatim. A later explicit revision replaces an earlier one; assistant recollections and progress lists do not revise user records, and proposals stay distinct from accepted decisions.";
+const COMPACT_COMMAND: &str = "/compact Keep the latest explicit user goal, constraints, accepted decisions, completed and blocked items, next steps, named proposals, paths and exact tool results. Copy each recorded label and value verbatim. A later explicit revision replaces an earlier one; assistant recollections and progress lists do not revise user records, and proposals stay distinct from accepted decisions. Full earlier turns stay stored; look up omitted details via chariox.history.search.";
 
 impl KernelRuntimeState {
     /// Compacts the agent's live Claude session with its current model when
