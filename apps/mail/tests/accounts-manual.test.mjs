@@ -134,6 +134,98 @@ test('row 3134 point 1: saving twice unchanged, display-name change, and retry a
     'vb-kept-1',
     'mailAccounts exposes current vaultBindingId so UI passes expectedBindingId on re-save',
   );
+
+  // (d) Calendar connected, then save with another display name: binding id, calendar endpoint,
+  //     cached mail, folder, and pending ops must all stay intact.
+  const calTcp = {
+    async connectAccount(input) {
+      const prev = storedBindings.get(input.account);
+      if (input.expectedBindingId && prev && prev.bindingId !== input.expectedBindingId) {
+        throw Object.assign(new Error('Label already in use.'), { code: 'LABEL_IN_USE' });
+      }
+      const mailEndpoints = (input.endpoints || []).filter((e) => e.port !== 443);
+      const prevMailEndpoints = (prev?.endpoints || []).filter((e) => e.port !== 443);
+      const sameEntry = prev && prev.cred === (input.credential || prev.cred);
+      if (sameEntry && JSON.stringify(prevMailEndpoints) === JSON.stringify(mailEndpoints)) {
+        return { bindingId: prev.bindingId };
+      }
+      drawCounter += 1;
+      const bindingId = `vb-kept-${drawCounter}`;
+      storedBindings.set(input.account, {
+        bindingId,
+        cred: input.credential || input.account,
+        endpoints: input.endpoints,
+        calendarHost: prev?.calendarHost || null,
+      });
+      return { bindingId };
+    },
+    async connectCalendar({ account, host }) {
+      drawCounter += 1;
+      const bindingId = `vb-cal-${drawCounter}`;
+      const prev = storedBindings.get(account);
+      storedBindings.set(account, {
+        ...prev,
+        bindingId,
+        calendarHost: host,
+        endpoints: [...(prev?.endpoints || []), { host, port: 443, starttls: false }],
+      });
+      return { bindingId };
+    },
+  };
+  storedBindings.set('work', {
+    bindingId: 'vb-kept-1',
+    cred: 'work',
+    endpoints: [
+      { host: SERVERS.imap.host, port: SERVERS.imap.port, starttls: false },
+      { host: SERVERS.smtp.host, port: SERVERS.smtp.port, starttls: false },
+    ],
+    calendarHost: null,
+  });
+  const calActions = new MailActions({
+    tcp: calTcp,
+    db,
+    sync: { stopIdle() {}, startIdle() {} },
+    outbox: {},
+    uiActions: [],
+  });
+  const calGrant = await calActions.mailConnectCalDav({ account: 'work', host: 'caldav.example.test' });
+  assert.equal(db.getAccount('work')?.vaultBindingId, calGrant.bindingId);
+  await calActions.mailAccountRegister({
+    id: 'work',
+    email: 'alice@example.test',
+    displayName: 'Alice With Calendar',
+    authKind: 'app_password',
+    vaultAccountLabel: 'work',
+    vaultBindingId: '',
+    ...SERVERS,
+  });
+  assert.equal(
+    db.getAccount('work')?.vaultBindingId,
+    calGrant.bindingId,
+    'display-name save with Calendar connected must keep Calendar bindingId',
+  );
+  assert.equal(storedBindings.get('work')?.calendarHost, 'caldav.example.test');
+  assert.equal(
+    db.db.prepare('SELECT subject FROM messages WHERE id = ?').get('msg-1')?.subject,
+    'Keep me cached',
+    'display-name save with Calendar connected must keep cached mail',
+  );
+  assert.equal(db.listPendingOps('work').length, 1, 'display-name save with Calendar connected must keep pending ops');
+
+  // (e) Remove account revokes binding and adding the same label again succeeds (even if an orphaned
+  //     row existed in kernel, Mail omits expectedBindingId when no live Mail DB row holds the label).
+  calActions.mailAccountRemove({ accountId: 'work' });
+  assert.equal(db.getAccount('work'), null);
+  const readded = await calActions.mailAccountRegister({
+    id: 'work',
+    email: 'alice@example.test',
+    displayName: 'Alice Again',
+    authKind: 'app_password',
+    vaultAccountLabel: 'work',
+    vaultBindingId: '',
+    ...SERVERS,
+  });
+  assert.equal(readded.account.displayName, 'Alice Again');
   db.close();
 });
 

@@ -64,7 +64,6 @@ test('row 3134: manual app_password registration binds its Vault entry before sa
   assert.equal(connectCalls.length, 2);
   assert.deepEqual(connectCalls[1], {
     account: 'standin-mail',
-    expectedBindingId: '',
     endpoints: [
       { host: '127.0.0.1', port: 993, starttls: false },
       { host: '127.0.0.1', port: 465, starttls: false },
@@ -89,7 +88,6 @@ test('row 3134: manual app_password registration binds its Vault entry before sa
   assert.deepEqual(connectCalls[2], {
     account: 'agent-mail',
     credential: ownerId,
-    expectedBindingId: '',
     endpoints: [
       { host: 'imap.example.test', port: 993, starttls: false },
       { host: 'smtp.example.test', port: 465, starttls: false },
@@ -369,7 +367,7 @@ test('row 3134 points 2 & 4: form blocks legacy acc-* vaultAccountLabel takeover
   await form.getByText(/Mail account me@icloud\.com was saved, but Calendar \(caldav\.icloud\.com\) was not connected/).waitFor({ timeout: 3000 });
   const saveCall = await page.evaluate(() => window.calls.find(([m]) => m === 'chariox.account.save_password'));
   assert.equal(saveCall[1].calendarHost, 'caldav.icloud.com');
-  assert.equal(saveCall[1].expectedBindingId, '');
+  assert.equal('expectedBindingId' in saveCall[1], false);
 
   // Pressing Save account again succeeds on the retry.
   await form.getByRole('button', { name: 'Save account' }).click();

@@ -281,8 +281,8 @@ export class MailActions {
     // During manual setup Mail registers the new account with this binding next.
     if (current) {
       this.db.updateCalendarBinding(account, current.vaultBindingId, grant.bindingId);
-      this.sync.stopIdle(account);
-      this.sync.startIdle(account);
+      this.sync?.stopIdle?.(account);
+      this.sync?.startIdle?.(account);
       this.recordChange('account_registered', { accountId: account });
     }
     return grant;
@@ -459,11 +459,13 @@ export class MailActions {
     }
     const authKind = input.authKind || 'app_password';
     let vaultBindingId = input.vaultBindingId || '';
+    let calendarDisconnected = false;
+    let disconnectedCalendarHost = '';
     if (authKind === 'app_password' && !vaultBindingId && typeof this.tcp?.connectAccount === 'function') {
       const sameOwnerLabel = prev && prev.vaultAccountLabel === input.vaultAccountLabel;
       const expectedBindingId = sameOwnerLabel
         ? prev.vaultBindingId || undefined
-        : '';
+        : undefined;
       const grant = await this.tcp.connectAccount({
         account: input.vaultAccountLabel,
         ...(input.vaultCredentialId ? { credential: String(input.vaultCredentialId).trim() } : {}),
@@ -474,6 +476,10 @@ export class MailActions {
         ],
       });
       vaultBindingId = String(grant?.bindingId || '');
+      if (grant?.calendarDisconnected) {
+        calendarDisconnected = true;
+        disconnectedCalendarHost = String(grant.disconnectedCalendarHost || '');
+      }
     }
     if (prev && prev.vaultBindingId && vaultBindingId && prev.vaultBindingId !== vaultBindingId) {
       this.sync?.stopIdle?.(input.id);
@@ -499,6 +505,12 @@ export class MailActions {
     }
     this.sync?.startIdle?.(account.id);
     this.sync?.startPeriodicPoll?.();
+    const extra = calendarDisconnected
+      ? {
+          calendarDisconnected: true,
+          ...(disconnectedCalendarHost ? { disconnectedCalendarHost } : {}),
+        }
+      : {};
     if (typeof this.sync?.syncAccount === 'function') {
       queueMicrotask(() => {
         syncWhole(this.sync, account.id).catch((err) => {
@@ -509,10 +521,10 @@ export class MailActions {
           );
         });
       });
-      return { account: this.db.getAccount(account.id) ?? account };
+      return { account: this.db.getAccount(account.id) ?? account, ...extra };
     }
     this.recordChange('account_registered', { accountId: account.id });
-    return { account };
+    return { account, ...extra };
   }
 
   mailAccountRemove({ accountId }) {

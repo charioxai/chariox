@@ -411,6 +411,7 @@ impl AppTcpBroker {
             "tcp.upgrade_tls" => self.handle_upgrade_tls(&policy, request.params).await,
             "tcp.calendar_accounts" => Ok(json!(self.calendar_accounts().await?)),
             "tcp.disconnect_calendar" => self.disconnect_calendar(request.params).await,
+            "tcp.revoke_account" => self.revoke_account(request.params).await,
             "tcp.bind_account" => self.handle_bind_account(request.params).await,
             "tcp.write" => self.handle_write(request.params).await,
             "tcp.read" => self.handle_read(request.params, request.cancellation).await,

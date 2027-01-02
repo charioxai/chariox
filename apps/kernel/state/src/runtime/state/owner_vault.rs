@@ -187,7 +187,7 @@ pub fn owner_credential(
 
 /// The entry with a new Kind and Use, same id and value. Fails with the reason the saved
 /// value cannot serve them.
-fn rekinded_credential(
+pub(super) fn rekinded_credential(
     previous: &UserCredentialConfig,
     label: &str,
     use_binding: VaultUseBinding,

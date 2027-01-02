@@ -1953,3 +1953,349 @@ async fn row_3134_resave_keeps_binding_label_guard_hostless_refusal_and_calendar
         );
     assert!(cal_ok["bindingId"].as_str().unwrap().starts_with("vb-"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3134_cal1_r2_calendar_resave_and_vault_dedup() {
+    use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+    use crate::local::{
+        KernelConnectionClass, LocalDaemonRequest, LocalDaemonResponse, OwnerVaultRequest,
+        OwnerVaultResult, VaultPassphrase,
+    };
+    use crate::runtime::command::KernelCommand;
+    crate::test_support::isolated_env_test!();
+
+    let mail_caps = json!({
+        "tcp": {
+            "allowedPorts": [143, 443, 465, 587, 993, 2525],
+            "allowDynamicHosts": true,
+            "requireTls": true,
+            "allowStartTls": true
+        }
+    });
+    let machine = Machine::with_app(mail_caps, true);
+    let state = machine.router.runtime_state();
+    let mail_id = install_builtin_mail_fixture(&machine.store);
+    let endpoints = json!([
+        { "host": "imap.mail.me.com", "port": 993, "starttls": false },
+        { "host": "smtp.mail.me.com", "port": 587, "starttls": true }
+    ]);
+
+    // 1. Connect Mail + Calendar under `icloud-keep`.
+    let saved = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-keep",
+                "password": "first-app-password",
+                "calendarHost": "caldav.icloud.com",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("initial save with calendarHost must succeed");
+    let initial_binding = saved["bindingId"].as_str().unwrap().to_owned();
+    let initial_cred_id = saved["vaultCredentialId"].as_str().unwrap().to_owned();
+    let cal_connected = state
+        .mail_calendar_host(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-keep",
+                "host": "caldav.icloud.com",
+                "expected": initial_binding,
+            }),
+        )
+        .await
+        .expect("connecting Calendar must succeed");
+    let cal_binding_id = cal_connected["bindingId"].as_str().unwrap().to_owned();
+
+    // 2. Re-saving unchanged IMAP/SMTP (e.g. display name or colour change via mail_manual_account)
+    //    MUST preserve bindingId, credential="mail-calendar", and the port-443 calendar endpoint.
+    let resave_manual = state
+        .mail_manual_account(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-keep",
+                "expectedBindingId": cal_binding_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("re-saving manual account with Calendar connected must succeed");
+    assert_eq!(
+        resave_manual["bindingId"].as_str(),
+        Some(cal_binding_id.as_str()),
+        "re-saving with unchanged Vault entry and IMAP/SMTP must keep bindingId (so Mail keeps cached mail and pending ops)"
+    );
+    let row_after_resave = machine
+        .store
+        .app_account(OWNER, &mail_id, "icloud-keep")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_after_resave.credential, "mail-calendar",
+        "re-saving must keep mail-calendar credential"
+    );
+    assert!(
+        row_after_resave
+            .tcp_endpoints
+            .iter()
+            .any(|ep| ep.host == "caldav.icloud.com" && ep.port == 443),
+        "re-saving must keep the Calendar 443 endpoint: {:?}",
+        row_after_resave.tcp_endpoints
+    );
+
+    // 3. Typing a new password with Calendar field empty updates the existing Vault entry in place
+    //    (no duplicate Vault entry with the same name) and preserves Calendar.
+    let rotated = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-keep",
+                "password": "second-app-password",
+                "expectedBindingId": cal_binding_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("typing a new password on an existing account must succeed");
+    assert_eq!(
+        rotated["vaultCredentialId"].as_str(),
+        Some(initial_cred_id.as_str()),
+        "typing a new password must update the account's Vault entry in place rather than leaving a duplicate named entry"
+    );
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let named_count = registry
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.description.as_deref().map(str::trim) == Some("icloud-keep"))
+        .count();
+    assert_eq!(
+        named_count, 1,
+        "must not leave duplicate Vault entries named icloud-keep"
+    );
+    let row_after_rotate = machine
+        .store
+        .app_account(OWNER, &mail_id, "icloud-keep")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_after_rotate.credential, "mail-calendar",
+        "typing a new password must keep Calendar connected"
+    );
+    assert!(
+        row_after_rotate
+            .tcp_endpoints
+            .iter()
+            .any(|ep| ep.host == "caldav.icloud.com" && ep.port == 443),
+        "typing a new password must keep the Calendar 443 endpoint"
+    );
+
+    // 4. Switching to a different Vault entry that does NOT cover caldav.icloud.com disconnects
+    //    Calendar and reports calendarDisconnected=true so Mail informs the person.
+    let create_req = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Create {
+        name: "mail-only-entry".into(),
+        kind: "Password".into(),
+        use_binding: VaultUseBinding {
+            target: VaultUseTarget::site("https://imap.mail.me.com").unwrap(),
+            extra_targets: vec![VaultUseTarget::site("https://smtp.mail.me.com").unwrap()],
+            value_kind: VaultValueKind::Secret,
+        },
+        value: VaultPassphrase::new("mail-only-secret"),
+    });
+    let mut create_cmd =
+        KernelCommand::from_local_request("r3134-mail-only-create", None, None, &create_req);
+    create_cmd.caller.connection_class = Some(KernelConnectionClass::Terminal);
+    let mail_only_id = match machine
+        .router
+        .dispatch(create_cmd, create_req)
+        .await
+        .expect("Vault creation must succeed")
+    {
+        LocalDaemonResponse::OwnerVault {
+            result: OwnerVaultResult::Saved { id },
+        } => id,
+        other => panic!("unexpected owner vault response: {other:?}"),
+    };
+    let switched = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-keep",
+                "vaultCredentialId": mail_only_id,
+                "expectedBindingId": row_after_rotate.vault_binding_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("switching to a mail-only Vault entry must succeed");
+    assert_eq!(switched["calendarDisconnected"], json!(true));
+    assert_eq!(
+        switched["disconnectedCalendarHost"],
+        json!("caldav.icloud.com")
+    );
+    let row_after_switch = machine
+        .store
+        .app_account(OWNER, &mail_id, "icloud-keep")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_after_switch.credential, "mail-account");
+    assert!(
+        !row_after_switch
+            .tcp_endpoints
+            .iter()
+            .any(|ep| ep.port == 443),
+        "Calendar endpoint must be removed when the new Vault entry does not cover it"
+    );
+
+    // 5. Fault 1a (add -> remove via RevokeChecked -> add again):
+    //    Wrong expected_binding_id is a safe no-op; matching expected_binding_id deletes the row
+    //    so adding the same label again succeeds (even with expectedBindingId="").
+    machine
+        .store
+        .app_account_command(
+            crate::durable_state::app_accounts::AccountCommand::RevokeChecked {
+                owner: OWNER.into(),
+                installation: mail_id.clone(),
+                account: "icloud-keep".into(),
+                expected_binding_id: "vb-wrong-generation".into(),
+            },
+        )
+        .expect("RevokeChecked with stale binding id must be a safe no-op");
+    assert!(
+        machine
+            .store
+            .app_account(OWNER, &mail_id, "icloud-keep")
+            .unwrap()
+            .is_some(),
+        "stale RevokeChecked must not delete a live account row"
+    );
+    machine
+        .store
+        .app_account_command(
+            crate::durable_state::app_accounts::AccountCommand::RevokeChecked {
+                owner: OWNER.into(),
+                installation: mail_id.clone(),
+                account: "icloud-keep".into(),
+                expected_binding_id: row_after_switch.vault_binding_id.clone(),
+            },
+        )
+        .expect("RevokeChecked with matching binding id must delete row");
+    assert!(
+        machine
+            .store
+            .app_account(OWNER, &mail_id, "icloud-keep")
+            .unwrap()
+            .is_none(),
+        "matching RevokeChecked must delete the kernel row"
+    );
+    let readded = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "icloud-keep",
+                "password": "readded-app-password",
+                "expectedBindingId": "",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("adding a removed account label again must succeed");
+    assert!(readded["bindingId"].as_str().unwrap().starts_with("vb-"));
+
+    // 6. Fault 1b (removed OAuth account left a kernel row behind -> app password under same label):
+    //    When Mail's DB has no live account holding the label, Mail omits expectedBindingId and
+    //    the kernel replaces the orphaned OAuth row with a fresh Secret binding.
+    machine
+        .store
+        .app_account_command(crate::durable_state::app_accounts::AccountCommand::Bind {
+            owner: OWNER.into(),
+            installation: mail_id.clone(),
+            binding: crate::durable_state::app_accounts::AccountBinding {
+                account: "orphaned-oauth".into(),
+                credential: "mail-account".into(),
+                vault_credential_id: "oauth-old-cred".into(),
+                vault_binding_id: "vb-old-oauth".into(),
+                auth_kind: crate::durable_state::app_accounts::AccountAuthKind::Oauth2,
+                tcp_endpoints: vec![crate::durable_state::app_accounts::AccountEndpoint {
+                    host: "imap.gmail.com".into(),
+                    port: 993,
+                    starttls: false,
+                }],
+                allow: chariox_app_package::RouteSafety::Write,
+                bound_at_ms: 1,
+            },
+        })
+        .unwrap();
+    let replaced_oauth = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "orphaned-oauth",
+                "password": "new-app-password-for-old-oauth",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("orphaned OAuth kernel row must not block adding an app-password account when label is free in Mail");
+    assert_ne!(
+        replaced_oauth["bindingId"].as_str(),
+        Some("vb-old-oauth"),
+        "replacing an orphaned OAuth row must mint a fresh binding id"
+    );
+    let oauth_after = machine
+        .store
+        .app_account(OWNER, &mail_id, "orphaned-oauth")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        oauth_after.auth_kind,
+        crate::durable_state::app_accounts::AccountAuthKind::Secret
+    );
+
+    // 7. Fault 1c (save_password succeeded, mail_account_register failed/lost -> Save again):
+    //    Second save_password without expectedBindingId succeeds and updates the same Vault entry
+    //    in place without leaving a duplicate entry in Vault.
+    let retry_first = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "retry-after-fail",
+                "password": "retry-pass-1",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("first save_password must succeed");
+    let retry_second = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "retry-after-fail",
+                "password": "retry-pass-2",
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("pressing Save again after a failed mail_account_register must succeed");
+    assert_eq!(
+        retry_second["vaultCredentialId"], retry_first["vaultCredentialId"],
+        "retry Save must update the existing Vault entry in place"
+    );
+    let retry_entries = registry
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.description.as_deref().map(str::trim) == Some("retry-after-fail"))
+        .count();
+    assert_eq!(retry_entries, 1);
+}

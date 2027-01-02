@@ -1675,6 +1675,10 @@ const tcp = Object.freeze({
     requireContract12('tcp');
     return brokerCall('tcp.disconnect_calendar', { account, expected });
   },
+  async revokeAccount(account, expected) {
+    requireContract12('tcp');
+    return brokerCall('tcp.revoke_account', { account, expected });
+  },
   async calendarAccounts() {
     requireContract12('tcp');
     return brokerCall('tcp.calendar_accounts', {});
@@ -2082,7 +2086,7 @@ const VIRTUAL_MODULES_1_2 = {
   'chariox:app/tcp@1.2.0': {
     prop: 'tcp',
     exports: [
-      'BrokerSocket', 'connect', 'upgradeTls', 'bindAccount', 'calendarAccounts', 'connectAccount', 'connectCalendar', 'disconnectCalendar',
+      'BrokerSocket', 'connect', 'upgradeTls', 'bindAccount', 'calendarAccounts', 'connectAccount', 'connectCalendar', 'disconnectCalendar', 'revokeAccount',
       'startSignIn', 'signInResult',
       'write', 'read', 'close', 'createConnection', 'connectTls',
     ],

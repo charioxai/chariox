@@ -278,7 +278,7 @@ impl KernelRuntimeState {
             .app_control()
             .try_admit()
             .map_err(|_| view_error("BUSY", "Try again in a moment."))?;
-        tokio::task::spawn_blocking(move || {
+        let (existing_secret_cred_id, existing_calendar_host) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let denied = || {
                 view_error(
@@ -310,19 +310,21 @@ impl KernelRuntimeState {
                     "Use a valid server hostname and supported mail port.",
                 ));
             }
+            let existing = store
+                .app_account(&check_owner, &check_installation, &check_account)
+                .map_err(|_| {
+                    view_error(
+                        "STORAGE_UNAVAILABLE",
+                        "Could not check existing Mail accounts. Try again.",
+                    )
+                })?;
             if let Some(expected) = check_expected.as_deref() {
-                let existing = store
-                    .app_account(&check_owner, &check_installation, &check_account)
-                    .map_err(|_| {
-                        view_error(
-                            "STORAGE_UNAVAILABLE",
-                            "Could not check existing Mail accounts. Try again.",
-                        )
-                    })?;
                 let conflict = if expected.is_empty() {
                     existing.is_some()
                 } else {
-                    existing.is_some_and(|row| row.vault_binding_id != expected)
+                    existing
+                        .as_ref()
+                        .is_some_and(|row| row.vault_binding_id != expected)
                 };
                 if conflict {
                     return Err(view_error(
@@ -333,7 +335,20 @@ impl KernelRuntimeState {
                     ));
                 }
             }
-            Ok(())
+            let existing_secret = existing
+                .as_ref()
+                .filter(|row| row.auth_kind == AccountAuthKind::Secret);
+            let existing_secret_cred_id =
+                existing_secret.map(|row| row.vault_credential_id.clone());
+            let existing_calendar_host = existing_secret
+                .filter(|row| row.credential == "mail-calendar")
+                .and_then(|row| {
+                    row.tcp_endpoints
+                        .iter()
+                        .find(|ep| ep.port == 443)
+                        .map(|ep| ep.host.trim().trim_end_matches('.').to_ascii_lowercase())
+                });
+            Ok((existing_secret_cred_id, existing_calendar_host))
         })
         .await
         .map_err(|_| view_error("BUSY", "Try saving the account again."))??;
@@ -345,7 +360,14 @@ impl KernelRuntimeState {
                 distinct_hosts.push(host);
             }
         }
-        if let Some(cal_host) = calendar_host.as_deref() {
+        let effective_calendar_host_for_password = calendar_host
+            .clone()
+            .or_else(|| existing_calendar_host.clone());
+        if let Some(cal_host) = if password.is_some() {
+            effective_calendar_host_for_password.as_deref()
+        } else {
+            calendar_host.as_deref()
+        } {
             let normalized = cal_host.trim_end_matches('.').to_ascii_lowercase();
             if !distinct_hosts.contains(&normalized) {
                 distinct_hosts.push(normalized);
@@ -360,6 +382,8 @@ impl KernelRuntimeState {
         }
 
         // 2. Create or adapt the owner Vault entry (never holding app_control or history locks).
+        let mut preserved_calendar_host: Option<String> = None;
+        let mut disconnected_calendar_host: Option<String> = None;
         let resolved_credential_id = if let Some(pw) = password {
             self.require_unlocked_vault().map_err(map_vault_error)?;
             let _guard = self.vault_observation_mutation_guard().await;
@@ -383,21 +407,57 @@ impl KernelRuntimeState {
                 .map_err(map_vault_error)?;
             let registry =
                 crate::credential::CharioxCredentialRegistry::user().map_err(map_vault_error)?;
-            let mut entry =
-                owner_credential(owner.clone(), account.clone(), "Password", use_binding)
-                    .map_err(map_vault_error)?;
-            let value = owner_value(&mut entry, pw.expose_secret()).map_err(map_vault_error)?;
-            let id = entry.id.clone();
-            commit_entry(
-                &service,
-                &registry,
-                None,
-                entry,
-                Some(value.as_str()),
-                "Saved for Mail account",
-                BindingChange::Keep,
-            )
-            .map_err(map_vault_error)?;
+            // Update this account's own Vault password entry in place when re-typing a password,
+            // avoiding duplicate Vault entries with the same name.
+            let reusable_prev = existing_secret_cred_id
+                .as_deref()
+                .and_then(|id| registry.get(id).ok().flatten())
+                .filter(|prev| {
+                    prev.description.as_deref().map(str::trim) == Some(account.as_str())
+                        && crate::config::vault_kind::VaultKind::made_by_owner(prev)
+                        && crate::config::vault_kind::VaultKind::of(prev)
+                            == Some(crate::config::vault_kind::VaultKind::Password)
+                        && usable_mail_vault_entry(prev)
+                });
+            let id = if let Some(prev_entry) = reusable_prev {
+                let mut updated =
+                    super::owner_vault::rekinded_credential(&prev_entry, "Password", use_binding)
+                        .map_err(map_vault_error)?;
+                let value =
+                    owner_value(&mut updated, pw.expose_secret()).map_err(map_vault_error)?;
+                let id = updated.id.clone();
+                commit_entry(
+                    &service,
+                    &registry,
+                    Some(prev_entry),
+                    updated,
+                    Some(value.as_str()),
+                    "Updated password for Mail account",
+                    BindingChange::Rebind,
+                )
+                .map_err(map_vault_error)?;
+                id
+            } else {
+                let mut entry =
+                    owner_credential(owner.clone(), account.clone(), "Password", use_binding)
+                        .map_err(map_vault_error)?;
+                let value = owner_value(&mut entry, pw.expose_secret()).map_err(map_vault_error)?;
+                let id = entry.id.clone();
+                commit_entry(
+                    &service,
+                    &registry,
+                    None,
+                    entry,
+                    Some(value.as_str()),
+                    "Saved for Mail account",
+                    BindingChange::Keep,
+                )
+                .map_err(map_vault_error)?;
+                id
+            };
+            if calendar_host.is_none() {
+                preserved_calendar_host = existing_calendar_host.clone();
+            }
             id
         } else {
             let chosen_ref = vault_credential_id.expect("checked above");
@@ -454,6 +514,20 @@ impl KernelRuntimeState {
                 self.allow_mail_hosts_on_vault_entry(&id, &distinct_hosts)
                     .await?;
             }
+            if calendar_host.is_none() {
+                if let Some(prev_cal) = existing_calendar_host.as_deref() {
+                    let same_entry = existing_secret_cred_id.as_deref() == Some(id.as_str());
+                    if same_entry
+                        || service
+                            .validate_app_tcp_account(&id, &[(prev_cal.to_owned(), 443)])
+                            .is_ok()
+                    {
+                        preserved_calendar_host = Some(prev_cal.to_owned());
+                    } else {
+                        disconnected_calendar_host = Some(prev_cal.to_owned());
+                    }
+                }
+            }
             id
         };
 
@@ -464,21 +538,32 @@ impl KernelRuntimeState {
             .try_admit()
             .map_err(|_| view_error("BUSY", "Try again in a moment."))?;
         let revision = format!("vb-{:016x}", rand::random::<u64>());
+        let mut bound_endpoints: Vec<AccountEndpoint> = endpoints
+            .into_iter()
+            .map(|ep| AccountEndpoint {
+                host: ep.host.trim().to_ascii_lowercase(),
+                port: ep.port,
+                starttls: ep.starttls,
+            })
+            .collect();
+        let credential = if let Some(cal_host) = preserved_calendar_host.as_deref() {
+            bound_endpoints.push(AccountEndpoint {
+                host: cal_host.to_owned(),
+                port: 443,
+                starttls: false,
+            });
+            "mail-calendar"
+        } else {
+            "mail-account"
+        };
         let binding = AccountBinding {
             account: account.clone(),
-            credential: "mail-account".into(),
+            credential: credential.into(),
             vault_credential_id: resolved_credential_id.clone(),
             vault_binding_id: revision.clone(),
             allow: chariox_app_package::RouteSafety::Write,
             auth_kind: AccountAuthKind::Secret,
-            tcp_endpoints: endpoints
-                .into_iter()
-                .map(|ep| AccountEndpoint {
-                    host: ep.host.trim().to_ascii_lowercase(),
-                    port: ep.port,
-                    starttls: ep.starttls,
-                })
-                .collect(),
+            tcp_endpoints: bound_endpoints,
             bound_at_ms: crate::session::unix_epoch_ms(),
         };
         let bind_owner = owner.clone();
@@ -529,10 +614,15 @@ impl KernelRuntimeState {
         })
         .await
         .map_err(|_| view_error("BUSY", "Try saving the account again."))??;
-        Ok(serde_json::json!({
+        let mut response = serde_json::json!({
             "bindingId": kept_binding_id,
             "vaultCredentialId": resolved_credential_id,
-        }))
+        });
+        if let Some(cal_host) = disconnected_calendar_host {
+            response["calendarDisconnected"] = serde_json::json!(true);
+            response["disconnectedCalendarHost"] = serde_json::json!(cal_host);
+        }
+        Ok(response)
     }
 
     async fn allow_mail_hosts_on_vault_entry(
@@ -676,7 +766,13 @@ impl KernelRuntimeState {
         let resolve_account = account.clone();
         let resolve_expected = expected_binding_id.clone();
         let resolve_endpoints = endpoints.clone();
-        let (resolved_id, needs_hosts, distinct_hosts) = tokio::task::spawn_blocking(move || {
+        let (
+            resolved_id,
+            needs_hosts,
+            distinct_hosts,
+            preserved_calendar_host,
+            disconnected_calendar_host,
+        ) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let denied = || {
                 view_error(
@@ -708,19 +804,19 @@ impl KernelRuntimeState {
                     "Use a valid server hostname and supported mail port.",
                 ));
             }
+            let existing_row = store
+                .app_account(&resolve_owner, &resolve_installation, &resolve_account)
+                .map_err(|_| {
+                    view_error(
+                        "STORAGE_UNAVAILABLE",
+                        "Could not check existing Mail accounts. Try again.",
+                    )
+                })?;
             if let Some(expected) = resolve_expected.as_deref() {
-                let existing = store
-                    .app_account(&resolve_owner, &resolve_installation, &resolve_account)
-                    .map_err(|_| {
-                        view_error(
-                            "STORAGE_UNAVAILABLE",
-                            "Could not check existing Mail accounts. Try again.",
-                        )
-                    })?;
                 let taken = if expected.is_empty() {
-                    existing.is_some()
+                    existing_row.is_some()
                 } else {
-                    existing
+                    existing_row
                         .as_ref()
                         .is_some_and(|row| row.vault_binding_id != expected)
                 };
@@ -733,6 +829,17 @@ impl KernelRuntimeState {
                     ));
                 }
             }
+            let existing_secret = existing_row
+                .as_ref()
+                .filter(|row| row.auth_kind == AccountAuthKind::Secret);
+            let existing_calendar_host = existing_secret
+                .filter(|row| row.credential == "mail-calendar")
+                .and_then(|row| {
+                    row.tcp_endpoints
+                        .iter()
+                        .find(|ep| ep.port == 443)
+                        .map(|ep| ep.host.trim().trim_end_matches('.').to_ascii_lowercase())
+                });
             let all_endpoints: Vec<(String, u16)> = resolve_endpoints
                 .iter()
                 .map(|ep| (ep.host.trim().to_ascii_lowercase(), ep.port))
@@ -745,11 +852,7 @@ impl KernelRuntimeState {
                     let existing = if has_explicit_credential {
                         None
                     } else {
-                        store
-                            .app_account(&resolve_owner, &resolve_installation, &resolve_account)
-                            .ok()
-                            .flatten()
-                            .filter(|grant| grant.auth_kind == AccountAuthKind::Secret)
+                        existing_secret.cloned()
                     };
                     match existing.and_then(|grant| {
                         vault
@@ -778,10 +881,28 @@ impl KernelRuntimeState {
                     distinct_hosts.push(host.clone());
                 }
             }
+            let mut preserved_calendar_host = None;
+            let mut disconnected_calendar_host = None;
+            if let Some(prev_cal) = existing_calendar_host {
+                let same_entry = existing_secret
+                    .is_some_and(|row| row.vault_credential_id == resolved.id);
+                if same_entry
+                    || (!resolved.allowed_hosts.is_empty()
+                        && vault
+                            .validate_app_tcp_account(&resolved.id, &[(prev_cal.clone(), 443)])
+                            .is_ok())
+                {
+                    preserved_calendar_host = Some(prev_cal);
+                } else {
+                    disconnected_calendar_host = Some(prev_cal);
+                }
+            }
             Ok((
                 resolved.id.clone(),
                 resolved.allowed_hosts.is_empty(),
                 distinct_hosts,
+                preserved_calendar_host,
+                disconnected_calendar_host,
             ))
         })
         .await
@@ -802,21 +923,32 @@ impl KernelRuntimeState {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let revision = format!("vb-{:016x}", rand::random::<u64>());
+            let mut bound_endpoints: Vec<AccountEndpoint> = endpoints
+                .into_iter()
+                .map(|ep| AccountEndpoint {
+                    host: ep.host.trim().to_ascii_lowercase(),
+                    port: ep.port,
+                    starttls: ep.starttls,
+                })
+                .collect();
+            let credential = if let Some(cal_host) = preserved_calendar_host.as_deref() {
+                bound_endpoints.push(AccountEndpoint {
+                    host: cal_host.to_owned(),
+                    port: 443,
+                    starttls: false,
+                });
+                "mail-calendar"
+            } else {
+                "mail-account"
+            };
             let binding = AccountBinding {
                 account: account.clone(),
-                credential: "mail-account".into(),
+                credential: credential.into(),
                 vault_credential_id: resolved_id,
                 vault_binding_id: revision.clone(),
                 allow: chariox_app_package::RouteSafety::Write,
                 auth_kind: AccountAuthKind::Secret,
-                tcp_endpoints: endpoints
-                    .into_iter()
-                    .map(|ep| AccountEndpoint {
-                        host: ep.host.trim().to_ascii_lowercase(),
-                        port: ep.port,
-                        starttls: ep.starttls,
-                    })
-                    .collect(),
+                tcp_endpoints: bound_endpoints,
                 bound_at_ms: crate::session::unix_epoch_ms(),
             };
             store
@@ -854,7 +986,12 @@ impl KernelRuntimeState {
                 .filter(|id| !id.is_empty())
                 .unwrap_or(revision);
             crate::runtime::app_tcp::fence_account_streams(&owner, &installation, &account);
-            Ok(serde_json::json!({"bindingId": actual_binding_id}))
+            let mut response = serde_json::json!({"bindingId": actual_binding_id});
+            if let Some(cal_host) = disconnected_calendar_host {
+                response["calendarDisconnected"] = serde_json::json!(true);
+                response["disconnectedCalendarHost"] = serde_json::json!(cal_host);
+            }
+            Ok(response)
         })
         .await
         .map_err(|_| view_error("BUSY", "Try saving the account again."))?
@@ -1089,6 +1226,12 @@ impl KernelRuntimeState {
                 owner,
                 installation,
                 account,
+            })
+            | Some(AccountCommand::RevokeChecked {
+                owner,
+                installation,
+                account,
+                ..
             }) => Some((owner.clone(), installation.clone(), account.clone())),
             Some(AccountCommand::Bind {
                 owner,

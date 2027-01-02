@@ -216,6 +216,36 @@ impl AppTcpBroker {
         .await
         .map_err(|_| unavailable())?
     }
+
+    pub async fn revoke_account(&self, params: Value) -> Result<Value, RemoteError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            account: String,
+            expected: String,
+        }
+        let Params { account, expected } = super::parse_params(params)?;
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            this.require_builtin(crate::local::BUILTIN_MAIL_APP_ID)?;
+            let inner = &this.inner;
+            inner
+                .store
+                .app_account_command(
+                    crate::durable_state::app_accounts::AccountCommand::RevokeChecked {
+                        owner: inner.owner.clone(),
+                        installation: inner.installation.clone(),
+                        account: account.clone(),
+                        expected_binding_id: expected,
+                    },
+                )
+                .map_err(|_| unavailable())?;
+            super::fence_account_streams(&inner.owner, &inner.installation, &account);
+            Ok(json!({}))
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
 }
 
 #[cfg(test)]

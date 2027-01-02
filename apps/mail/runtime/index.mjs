@@ -105,7 +105,11 @@ export default {
     mail_account_remove: async (input) => {
       const account = db.getAccount(input.accountId);
       if (account?.vaultBindingId) {
-        await tcp.disconnectCalendar(account.vaultAccountLabel, account.vaultBindingId);
+        if (typeof tcp.revokeAccount === 'function') {
+          await tcp.revokeAccount(account.vaultAccountLabel, account.vaultBindingId);
+        } else {
+          await tcp.disconnectCalendar(account.vaultAccountLabel, account.vaultBindingId);
+        }
       }
       return actions.mailAccountRemove(input);
     },

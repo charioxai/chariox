@@ -473,6 +473,7 @@ export function createSettingsController({
         starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
         username: email,
       };
+      let disconnectedCalendarHost = '';
       if (authSel.value === 'app_password' && !vaultBindingIdOverride) {
         const typedPassword = appPassword.inp.value;
         const chosenVaultId = vaultEntrySel.value;
@@ -480,7 +481,7 @@ export function createSettingsController({
           const sameOwnerLabel = existing && existing.vaultAccountLabel === vaultAccountLabel;
           const expectedBindingId = sameOwnerLabel
             ? existing.vaultBindingId || undefined
-            : '';
+            : undefined;
           try {
             const saved = await callBackend('chariox.account.save_password', {
               account: vaultAccountLabel,
@@ -493,6 +494,9 @@ export function createSettingsController({
               ],
             });
             vaultBindingIdOverride = String(saved?.bindingId || '');
+            if (saved?.calendarDisconnected) {
+              disconnectedCalendarHost = String(saved.disconnectedCalendarHost || '');
+            }
             appPassword.inp.value = '';
             vaultEntriesLoaded = false;
           } catch (err) {
@@ -506,7 +510,7 @@ export function createSettingsController({
           }
         }
       }
-      await callBackend('mail_account_register', {
+      const registered = await callBackend('mail_account_register', {
         id,
         email,
         displayName: displayName.inp.value.trim() || existing?.displayName || '',
@@ -519,6 +523,9 @@ export function createSettingsController({
         imap,
         smtp,
       });
+      if (!disconnectedCalendarHost && registered?.calendarDisconnected) {
+        disconnectedCalendarHost = String(registered.disconnectedCalendarHost || '');
+      }
       if (davHost) {
         try {
           await callBackend('mail_connect_caldav', { account: id, host: davHost });
@@ -533,6 +540,8 @@ export function createSettingsController({
             { code: calErr?.code || 'CALENDAR_CONNECT_FAILED', accountSaved: true, accountId: id },
           );
         }
+      } else if (disconnectedCalendarHost) {
+        statusMsg.textContent = `Mail account ${email} was saved. Calendar (${disconnectedCalendarHost}) was disconnected because the new Vault entry does not authorize it.`;
       }
       return id;
     };
