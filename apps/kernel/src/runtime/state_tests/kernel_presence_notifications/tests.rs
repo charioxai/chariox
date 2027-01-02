@@ -45,10 +45,11 @@ impl Rig {
     /// The source id the agent's own listing offers under "Kernel presence".
     async fn listed_presence_source(&self) -> Option<String> {
         let sources = self.tool("chariox.notification_sources", json!({})).await;
-        sources["workflows"]
+        sources["machines"]
             .as_array()
             .unwrap()
             .iter()
+            .flat_map(|machine| machine["sources"].as_array().into_iter().flatten())
             .find(|source| source["display_name"] == "Kernel presence")
             .map(|source| {
                 source["source"]["workflow"]["source_id"]

@@ -66,7 +66,7 @@ export const PromptPlusMenu = memo(function PromptPlusMenu({
   if (!shell) return null
   return (
     <>
-      {createPortal(<div ref={menuRef} className="provider-menu prompt-plus-menu" data-prompt-owned="true" data-desktop-floating-menu={desktopFloating ? "true" : undefined} role="menu" aria-label="Add to the prompt">
+      {createPortal(<div ref={menuRef} className="provider-menu prompt-plus-menu" data-prompt-owned="true" data-desktop-floating-menu={desktopFloating ? "true" : undefined} data-submenu-open={phoneActive && triggerMenu ? "true" : undefined} role="menu" aria-label="Add to the prompt">
         <PhoneSheet opener={anchor} back={onClose} deferFocus={phoneActive} />
         {phoneActive ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="hide-prompt" onClick={onHidePrompt}>Hide prompt</button> : null}
         {desktopFloating ? <>

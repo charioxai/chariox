@@ -712,6 +712,9 @@ mod tests {
                     display_name: "peer".into(),
                     available: true,
                     options: Vec::new(),
+                    machine_name: None,
+                    room_title: None,
+                    icon: None,
                 }],
             })
             .unwrap();

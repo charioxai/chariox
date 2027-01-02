@@ -26,6 +26,9 @@ impl KernelRuntimeState {
                 .into_iter()
                 .filter(|source| source.available),
         );
+        for source in &mut sources {
+            source.room_title = None;
+        }
         Ok(sources)
     }
 

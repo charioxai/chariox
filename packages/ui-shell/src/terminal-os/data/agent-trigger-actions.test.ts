@@ -67,6 +67,7 @@ test("agent trigger creation rejects unconfirmed machine replies", async () => {
   const source: NotificationSource = {
     id: "wf-1",
     source: { workflow: { source_id: "wf-1" } },
+    kind: "workflow_exit",
     group: "Workflows",
     name: "Daily brief",
     kernelId: "kernel-1",

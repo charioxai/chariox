@@ -8,7 +8,8 @@ export interface WorkflowNotificationSource {
 export interface WorkflowNotificationSourceSummary {
   kind: "workflow_exit" | "owner_action" | "workflow_run" | "app_event" | "watcher" | "device" | "kernel_presence" | "person_cards";
   source_id: string; kernel_id: string; session_id: string; workflow_id: string;
-  exit_node_id: string; exit_ordinal: number; name: string; display_name: string; available: boolean
+  exit_node_id: string; exit_ordinal: number; name: string; display_name: string; available: boolean;
+  machine_name?: string; room_title?: string; icon?: string
 }
 export interface WorkflowNotificationSubscription {
   subscription_id: string; source_id: string; owner_user_id: string; created_by_user_id: string;

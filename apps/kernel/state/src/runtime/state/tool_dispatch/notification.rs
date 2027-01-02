@@ -8,6 +8,43 @@ use crate::transport::runtime_tools::{
     WATCHER_STATUS,
 };
 
+/// Canonical human-readable name for an installed App, shared by agent and person lists.
+pub fn installed_app_display_name(
+    installed: &chariox_app_runtime::installation::Installation,
+) -> String {
+    installed
+        .data_release()
+        .and_then(|data| data.release.display_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&installed.app_id)
+        .to_owned()
+}
+
+/// Shapes the `chariox.notification_sources` response so `Feeds` stands first when a feed
+/// exists and is omitted when there are none, matching the person's picker.
+pub fn notification_sources_payload(
+    feeds: Vec<serde_json::Value>,
+    apps: Vec<serde_json::Value>,
+    workflows: Vec<serde_json::Value>,
+    machines: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let mut groups = Vec::with_capacity(4);
+    if !feeds.is_empty() {
+        groups.push("Feeds");
+    }
+    groups.extend(["Apps", "Workflows", "Machines"]);
+    let mut map = serde_json::Map::new();
+    map.insert("groups".into(), serde_json::json!(groups));
+    if !feeds.is_empty() {
+        map.insert("feeds".into(), serde_json::Value::Array(feeds));
+    }
+    map.insert("apps".into(), serde_json::Value::Array(apps));
+    map.insert("workflows".into(), serde_json::Value::Array(workflows));
+    map.insert("machines".into(), serde_json::Value::Array(machines));
+    serde_json::Value::Object(map)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Subscribe {
@@ -130,15 +167,21 @@ impl KernelRuntimeState {
                         &stored,
                     )?;
                 }
-                let (sources, _, _) = self
+                let (mut sources, _, _) = self
                     .owned
                     .durable_state_store
                     .notification_inventory(session.owner_user_id())?;
-                // App, watcher, device and presence events belong to the owner.
-                let sources = sources
-                    .into_iter()
-                    .filter(|s| {
+                let home_kernel = self.owned.config_projection.snapshot().daemon_id;
+                let machine_names = self.notification_machine_names();
+                let home_machine_name = machine_names.get(&home_kernel).cloned();
+                let mut summaries = {
+                    let sessions = self.owned.session_store.read();
+                    // App, watcher, device and presence events belong to the owner.
+                    sources.retain(|s| {
                         s.enabled
+                            && super::super::workflow_notification_router::is_live_room_source(
+                                &sessions, s,
+                            )
                             && (s.session_id == session.id()
                                 || (!guest
                                     && matches!(
@@ -149,24 +192,36 @@ impl KernelRuntimeState {
                                             | crate::local::NotificationSourceKind::KernelPresence
                                             | crate::local::NotificationSourceKind::PersonCards
                                     )))
-                    })
-                    .collect::<Vec<_>>();
-                let mut workflows = super::super::workflow_notification_router::summaries(
-                    &self.owned.session_store.read(),
-                    &sources,
-                );
+                    });
+                    for source in &mut sources {
+                        source.available =
+                            super::super::workflow_notification_router::source_available(
+                                &sessions, source,
+                            );
+                    }
+                    super::super::workflow_notification_router::summaries(&sessions, &sources)
+                };
                 // The owner's agent sees the owner's sources of the other kernels, as the owner's
                 // list does; a collaborator's agent sees this Room's only.
                 if !guest {
                     self.refresh_peer_notification_sources(session.owner_user_id())
                         .await?;
-                    workflows.extend(
+                    summaries.extend(
                         self.owned
                             .durable_state_store
-                            .notification_cached_sources(session.owner_user_id())?,
+                            .notification_cached_sources(session.owner_user_id())?
+                            .into_iter()
+                            .filter(|s| s.kernel_id != home_kernel),
                     );
                 }
+                self.enrich_source_summaries(session.owner_user_id(), &mut summaries);
+                super::super::workflow_notification_router::sort_source_summaries(
+                    &home_kernel,
+                    &mut summaries,
+                );
+
                 let mut apps = Vec::new();
+                let mut seen_app_events = std::collections::BTreeSet::<(String, String)>::new();
                 for installation in self.room_notification_apps(session.id()) {
                     let catalog = self
                         .app_catalog(session.owner_user_id(), &installation)
@@ -177,14 +232,124 @@ impl KernelRuntimeState {
                         .durable_state_store
                         .get_app_installation(session.owner_user_id(), &installation)
                         .map_err(invalid)?;
+                    let app_name = installed_app_display_name(&installed);
                     for (event, label) in catalog.outgoing_events() {
-                        apps.push(serde_json::json!({"source":{"app":{"installation_id":installation,"event_name":event}},"display_name":format!("{} · {}",installed.app_id,label.unwrap_or(event)),"kernel_id":self.owned.config_projection.snapshot().daemon_id,"session_id":session.id(),"available":true}));
+                        seen_app_events.insert((installation.clone(), event.to_owned()));
+                        let event_label = label.unwrap_or(event);
+                        apps.push(serde_json::json!({
+                            "source": {"app": {"installation_id": installation, "event_name": event}},
+                            "kind": "app",
+                            "app_name": app_name,
+                            "event_label": event_label,
+                            "display_name": format!("{app_name} · {event_label}"),
+                            "kernel_id": home_kernel,
+                            "machine_name": home_machine_name,
+                            "session_id": session.id(),
+                            "available": true,
+                        }));
                     }
                 }
+
+                let mut workflows = Vec::new();
+                let mut machine_order = Vec::<String>::new();
+                let mut machine_groups = std::collections::BTreeMap::<
+                    String,
+                    (Option<String>, bool, Vec<serde_json::Value>),
+                >::new();
+
+                for source in summaries {
+                    match source.kind {
+                        crate::local::NotificationSourceKind::AppEvent => {
+                            if source.kernel_id == home_kernel
+                                && seen_app_events.contains(&(
+                                    source.session_id.clone(),
+                                    source.exit_node_id.clone(),
+                                ))
+                            {
+                                continue;
+                            }
+                            apps.push(serde_json::json!({
+                                "source": {"workflow": {"source_id": source.source_id}},
+                                "kind": source.kind,
+                                "display_name": source.display_name,
+                                "kernel_id": source.kernel_id,
+                                "machine_name": source.machine_name,
+                                "session_id": source.session_id,
+                                "available": source.available,
+                                "options": source.options,
+                            }));
+                        }
+                        crate::local::NotificationSourceKind::Device
+                        | crate::local::NotificationSourceKind::PersonCards
+                        | crate::local::NotificationSourceKind::KernelPresence => {
+                            if !machine_groups.contains_key(&source.kernel_id) {
+                                machine_order.push(source.kernel_id.clone());
+                            }
+                            let entry = machine_groups
+                                .entry(source.kernel_id.clone())
+                                .or_insert_with(|| {
+                                    (source.machine_name.clone(), false, Vec::new())
+                                });
+                            if entry.0.is_none() && source.machine_name.is_some() {
+                                entry.0 = source.machine_name.clone();
+                            }
+                            if source.available {
+                                entry.1 = true;
+                            }
+                            entry.2.push(serde_json::json!({
+                                "source": {"workflow": {"source_id": source.source_id}},
+                                "kind": source.kind,
+                                "display_name": source.display_name,
+                                "available": source.available,
+                                "options": source.options,
+                            }));
+                        }
+                        crate::local::NotificationSourceKind::WorkflowExit
+                        | crate::local::NotificationSourceKind::WorkflowRun
+                        | crate::local::NotificationSourceKind::Watcher
+                        | crate::local::NotificationSourceKind::OwnerAction => {
+                            workflows.push(serde_json::json!({
+                                "source": {"workflow": {"source_id": source.source_id}},
+                                "kind": source.kind,
+                                "display_name": source.display_name,
+                                "room_title": source.room_title,
+                                "kernel_id": source.kernel_id,
+                                "machine_name": source.machine_name,
+                                "session_id": source.session_id,
+                                "available": source.available,
+                                "options": source.options,
+                            }));
+                        }
+                    }
+                }
+                apps.sort_by(|a, b| {
+                    let a_avail = a["available"].as_bool().unwrap_or(false);
+                    let b_avail = b["available"].as_bool().unwrap_or(false);
+                    (!a_avail).cmp(&(!b_avail)).then_with(|| {
+                        a["display_name"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .cmp(&b["display_name"].as_str().unwrap_or("").to_lowercase())
+                    })
+                });
+                let machines = machine_order
+                    .into_iter()
+                    .filter_map(|kernel_id| {
+                        let (machine_name, available, sources) = machine_groups.remove(&kernel_id)?;
+                        Some(serde_json::json!({
+                            "kernel_id": kernel_id,
+                            "machine_name": machine_name.unwrap_or_else(|| "Unnamed machine".to_owned()),
+                            "available": available,
+                            "sources": sources,
+                        }))
+                    })
+                    .collect::<Vec<_>>();
+
                 self.authorize_current_external_response()?;
                 return Ok(RuntimeToolResult {
                     ok: true,
-                    payload: serde_json::json!({"workflows":workflows.into_iter().map(|source| serde_json::json!({"source":{"workflow":{"source_id":source.source_id}},"display_name":source.display_name,"kernel_id":source.kernel_id,"session_id":source.session_id,"available":source.available,"options":source.options})).collect::<Vec<_>>(),"apps":apps}),
+                    payload: notification_sources_payload(Vec::new(), apps, workflows, machines),
                 });
             }
             NOTIFICATION_SUBSCRIBE => {

@@ -333,6 +333,9 @@ impl KernelRuntimeState {
                 display_name: format!("{} · {event_name}", installed.app_id),
                 available: true,
                 options: Vec::new(),
+                machine_name: None,
+                room_title: None,
+                icon: None,
             });
         let subscriber_name = self
             .owned

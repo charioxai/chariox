@@ -61,6 +61,140 @@ pub fn source_available(sessions: &SessionService, source: &WorkflowNotification
         }
     }
 }
+fn room_title_of(sessions: &SessionService, session_id: &str) -> Option<String> {
+    sessions.get_session(session_id).ok().and_then(|session| {
+        session
+            .alias()
+            .map(str::trim)
+            .filter(|title| !title.is_empty() && *title != session_id)
+            .map(str::to_owned)
+            .or_else(|| {
+                std::path::Path::new(session.workspace_id())
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty() && *title != session_id)
+                    .map(str::to_owned)
+            })
+    })
+}
+
+pub fn is_live_room_source(sessions: &SessionService, source: &WorkflowNotificationSource) -> bool {
+    match source.kind {
+        NotificationSourceKind::WorkflowExit
+        | NotificationSourceKind::WorkflowRun
+        | NotificationSourceKind::OwnerAction => sessions
+            .get_session(&source.session_id)
+            .is_ok_and(|session| session.status() != crate::session::SessionStatus::Ended),
+        NotificationSourceKind::AppEvent
+        | NotificationSourceKind::Watcher
+        | NotificationSourceKind::Device
+        | NotificationSourceKind::KernelPresence
+        | NotificationSourceKind::PersonCards => true,
+    }
+}
+
+pub fn is_machine_source_kind(kind: NotificationSourceKind) -> bool {
+    matches!(
+        kind,
+        NotificationSourceKind::Device
+            | NotificationSourceKind::PersonCards
+            | NotificationSourceKind::KernelPresence
+    )
+}
+
+fn source_group_rank(kind: NotificationSourceKind) -> u8 {
+    match kind {
+        NotificationSourceKind::AppEvent => 0,
+        NotificationSourceKind::WorkflowExit
+        | NotificationSourceKind::WorkflowRun
+        | NotificationSourceKind::Watcher
+        | NotificationSourceKind::OwnerAction => 1,
+        NotificationSourceKind::Device
+        | NotificationSourceKind::PersonCards
+        | NotificationSourceKind::KernelPresence => 2,
+    }
+}
+
+fn machine_kind_rank(kind: NotificationSourceKind) -> u8 {
+    match kind {
+        NotificationSourceKind::Device => 0,
+        NotificationSourceKind::PersonCards => 1,
+        NotificationSourceKind::KernelPresence => 2,
+        _ => 3,
+    }
+}
+
+/// Canonical picker and agent ordering: Apps, Workflows, Machines; online before offline;
+/// within Machines, home first then named machines alphabetically, with Device / Cards / Presence order.
+pub fn sort_source_summaries(home_kernel: &str, sources: &mut [WorkflowNotificationSourceSummary]) {
+    let mut machine_online = std::collections::BTreeMap::<String, bool>::new();
+    for source in sources.iter() {
+        if is_machine_source_kind(source.kind) {
+            let entry = machine_online
+                .entry(source.kernel_id.clone())
+                .or_insert(false);
+            if source.available {
+                *entry = true;
+            }
+        }
+    }
+    sources.sort_by(|a, b| {
+        let ga = source_group_rank(a.kind);
+        let gb = source_group_rank(b.kind);
+        if ga != gb {
+            return ga.cmp(&gb);
+        }
+        if ga == 2 {
+            let a_online = machine_online
+                .get(&a.kernel_id)
+                .copied()
+                .unwrap_or(a.available);
+            let b_online = machine_online
+                .get(&b.kernel_id)
+                .copied()
+                .unwrap_or(b.available);
+            let a_home = a.kernel_id == home_kernel;
+            let b_home = b.kernel_id == home_kernel;
+            let a_name = a.machine_name.as_deref().map(str::to_lowercase);
+            let b_name = b.machine_name.as_deref().map(str::to_lowercase);
+            return (!a_online)
+                .cmp(&(!b_online))
+                .then_with(|| (!a_home).cmp(&(!b_home)))
+                .then_with(|| a_name.is_none().cmp(&b_name.is_none()))
+                .then_with(|| a_name.cmp(&b_name))
+                .then_with(|| a.kernel_id.cmp(&b.kernel_id))
+                .then_with(|| machine_kind_rank(a.kind).cmp(&machine_kind_rank(b.kind)))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
+                .then_with(|| a.source_id.cmp(&b.source_id));
+        }
+        (!a.available)
+            .cmp(&(!b.available))
+            .then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
+            .then_with(|| {
+                a.room_title
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .cmp(&b.room_title.as_deref().map(str::to_lowercase))
+            })
+            .then_with(|| {
+                a.machine_name
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .cmp(&b.machine_name.as_deref().map(str::to_lowercase))
+            })
+            .then_with(|| a.source_id.cmp(&b.source_id))
+    });
+}
+
 /// Summaries name each source from its workflow's current definition: the
 /// alias, followed by the exit's ordinal when more than one exit of the
 /// workflow notifies.
@@ -92,6 +226,9 @@ pub fn summaries(
                     display_name: source.display_name.clone(),
                     available: source.available,
                     options: source.options.clone(),
+                    machine_name: None,
+                    room_title: None,
+                    icon: None,
                 };
             }
             let notifying = sources
@@ -130,6 +267,9 @@ pub fn summaries(
                 name,
                 available: source.available,
                 options: source.options.clone(),
+                machine_name: None,
+                room_title: room_title_of(sessions, &source.session_id),
+                icon: None,
             }
         })
         .collect()
@@ -359,6 +499,9 @@ impl KernelRuntimeState {
                             self.owned
                                 .durable_state_store
                                 .notification_cached_sources(owner)?
+                                .into_iter()
+                                .filter(|s| s.kernel_id != home)
+                                .collect()
                         };
                         for sub in &mut subscriptions {
                             sub.source_available = sources
@@ -386,8 +529,28 @@ impl KernelRuntimeState {
                         subscriptions.retain(|s| {
                             s.session_id == request.session_id && s.target_kernel_id == home
                         });
-                        let mut sources = summaries(&sessions, &sources);
+                        let subscribed_source_ids: BTreeSet<&str> = subscriptions
+                            .iter()
+                            .map(|subscription| subscription.source_id.as_str())
+                            .collect();
+                        let listed_sources: Vec<_> = sources
+                            .into_iter()
+                            .filter(|s| {
+                                is_live_room_source(&sessions, s)
+                                    || subscribed_source_ids.contains(s.source_id.as_str())
+                            })
+                            .collect();
+                        let mut sources = summaries(&sessions, &listed_sources);
                         sources.extend(cached);
+                        self.enrich_source_summaries(&inventory_owner, &mut sources);
+                        if shared_access || room_member {
+                            for source in &mut sources {
+                                if source.session_id != request.session_id {
+                                    source.room_title = None;
+                                }
+                            }
+                        }
+                        sort_source_summaries(&home, &mut sources);
                         Ok(LocalDaemonResponse::WorkflowNotifications {
                             sources,
                             subscriptions,
@@ -398,6 +561,68 @@ impl KernelRuntimeState {
                     _ => Err(store::error("unsupported notification request")),
                 }
             })
+    }
+
+    /// Human-readable machine display names keyed by `kernel_id`, including this kernel's own
+    /// name and never returning a raw `kernel_id`.
+    pub fn notification_machine_names(&self) -> std::collections::BTreeMap<String, String> {
+        let mut names = self
+            .owned
+            .notification_inventory_projection
+            .kernel_display_names();
+        let config = self.owned.config_projection.snapshot();
+        if let Some(name) = config
+            .machine_name()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty() && name != &config.daemon_id)
+        {
+            names.entry(config.daemon_id).or_insert(name);
+        }
+        names
+    }
+
+    /// Attaches fresh human-readable machine names (preserving cached names for offline peers)
+    /// and signed App icons for local `AppEvent` sources.
+    pub fn enrich_source_summaries(
+        &self,
+        owner: &str,
+        sources: &mut [WorkflowNotificationSourceSummary],
+    ) {
+        let names = self.notification_machine_names();
+        let home = self.owned.config_projection.snapshot().daemon_id;
+        let mut app_icons = std::collections::BTreeMap::<String, Option<String>>::new();
+        for source in sources {
+            if let Some(name) = names.get(&source.kernel_id) {
+                source.machine_name = Some(name.clone());
+            } else if source
+                .machine_name
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty() || name == source.kernel_id)
+            {
+                source.machine_name = None;
+            }
+            if source.kind == NotificationSourceKind::AppEvent
+                && source.kernel_id == home
+                && source.icon.is_none()
+            {
+                let icon = app_icons
+                    .entry(source.session_id.clone())
+                    .or_insert_with(|| {
+                        self.owned
+                            .durable_state_store
+                            .get_app_installation(owner, &source.session_id)
+                            .ok()
+                            .and_then(|installed| {
+                                installed
+                                    .data_release()
+                                    .and_then(|data| data.release.icon.clone())
+                            })
+                            .filter(|url| url.starts_with("data:") && url.len() <= 65_536)
+                    })
+                    .clone();
+                source.icon = icon;
+            }
+        }
     }
 
     /// A room member or room agent listing the room's notifications; the owner's profile does not apply.
