@@ -6,28 +6,36 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, W
 
 use tokio::sync::oneshot;
 
-/// Only a different agent's provider permission can be delegated to an Assistant.
-/// A paired kernel's Assistant is never the local agent that raised the permission.
+/// Who answers a card for the person. An agent that acts in the owner's place also decides another
+/// agent's provider permission, although that is a critical card; nothing else is opened to it.
 #[derive(Default)]
-pub(crate) enum CardDelegate {
+pub(crate) enum CardDelegate<'a> {
     #[default]
     Ordinary,
-    LocalAssistant(String),
-    RemoteAssistant,
+    /// It works on what a guest wrote, so it answers no card.
+    ForAGuest,
+    /// An outside agent accepted by the owner: may decide provider permissions,
+    /// never lets a new machine join the owner's account.
+    AcceptedOutsideAgent,
+    /// Says for which agents it may decide one: never for itself.
+    InTheOwnersPlace(Box<dyn Fn(&str) -> bool + 'a>),
 }
 
-impl CardDelegate {
+impl CardDelegate<'_> {
     fn can_decide_permission(&self, interaction: &crate::session::RuntimeInteraction) -> bool {
         let Some(agent) = interaction.agent_id() else {
             return false;
         };
-        match self {
-            Self::Ordinary => return false,
-            Self::LocalAssistant(id) if agent == id => return false,
-            _ => {}
+        if interaction.native_origin().is_none()
+            || !super::sudo::operation::is_native_permission(interaction)
+        {
+            return false;
         }
-        interaction.native_origin().is_some()
-            && super::sudo::operation::is_native_permission(interaction)
+        match self {
+            Self::AcceptedOutsideAgent => true,
+            Self::InTheOwnersPlace(decides_for) => decides_for(agent),
+            Self::Ordinary | Self::ForAGuest => false,
+        }
     }
 }
 
@@ -339,11 +347,13 @@ impl PendingInteraction {
     pub(crate) fn person_only_for(
         &self,
         interaction: &crate::session::RuntimeInteraction,
-        delegate: &CardDelegate,
+        delegate: &CardDelegate<'_>,
     ) -> Option<&'static str> {
         use crate::session::{RuntimeInteractionChoice, RuntimeInteractionInputKind};
         let operation = interaction.kernel_operation_id().unwrap_or_default();
-        if self.terminal_credential_owner.is_some()
+        if matches!(delegate, CardDelegate::ForAGuest) {
+            Some("a guest wrote in the turn of the agent that answers")
+        } else if self.terminal_credential_owner.is_some()
             || interaction.handoff().is_some()
             || super::is_handoff_interaction_id(interaction.id())
             || interaction
@@ -357,8 +367,16 @@ impl PendingInteraction {
             .any(|choice| choice.vault_unlock().is_some())
         {
             Some("it unlocks the Vault")
-        } else if super::vault_use::is_vault_payment_decision(interaction.id()) {
+        } else if super::vault_use::is_vault_payment_decision(interaction.id())
+            || super::is_machine_acquisition_decision(interaction.id())
+        {
             Some("it approves a payment")
+        } else if super::is_kernel_enrollment_decision(interaction.id())
+            && matches!(delegate, CardDelegate::AcceptedOutsideAgent)
+        {
+            // Letting a new machine join stays with the owner and their own Chariox agents
+            // (never an outside agent, a guest's agent, or a turn with a guest's words).
+            Some("an outside agent cannot let a new machine join")
         } else if interaction.app_confirmation().is_some() {
             // A person-confirmed App action runs on the person's Confirm alone (row 1177), as on
             // the Room-command path (`decision_holder::UserOnly::AppConfirmation`).

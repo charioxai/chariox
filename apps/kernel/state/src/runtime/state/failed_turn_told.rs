@@ -83,6 +83,9 @@ impl KernelRuntimeState {
             && !active_call_failed;
         let failed_at_ms = crate::session::unix_epoch_ms();
         let occurrence = format!("turn-failed-{}", prompt.id());
+        let mark_for_a_guest = task.for_a_guest
+            || agent.works_for_a_guest()
+            || !self.acts_for_kernel_owner(agent.owner_user_id());
         let mut told_waiters: Vec<(String, String)> = Vec::new();
         // Row 3053: when a resumable provider error stops a turn that owes a reply, tell every
         // waiting requester once (even when the stopped agent has a parent) with one plain
@@ -129,6 +132,9 @@ impl KernelRuntimeState {
                         "summary": note,
                     }),
                 );
+                if mark_for_a_guest {
+                    event.payload["for_a_guest"] = true.into();
+                }
                 event.urgent = true;
                 self.owned
                     .durable_state_store
@@ -207,6 +213,9 @@ impl KernelRuntimeState {
                     ),
                 }),
             );
+            if mark_for_a_guest {
+                event.payload["for_a_guest"] = true.into();
+            }
             event.urgent = true;
             self.owned
                 .durable_state_store

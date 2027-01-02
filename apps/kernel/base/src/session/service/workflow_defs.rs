@@ -118,12 +118,81 @@ impl SessionService {
         Ok(workflow.add_node(node))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_workflow_node_owned_with_origin(
+        &mut self,
+        session_id: &str,
+        workflow_ref: &str,
+        agent_id: &str,
+        owner_user_id: String,
+        created_by_user_id: String,
+        public_label: String,
+        for_a_guest: bool,
+    ) -> Result<WorkflowNodeDefinition, DaemonError> {
+        let added = self.add_workflow_node_owned(
+            session_id,
+            workflow_ref,
+            agent_id,
+            owner_user_id,
+            created_by_user_id,
+            public_label,
+        )?;
+        let workflow_id = self
+            .resolve_workflow_ref(session_id, workflow_ref)?
+            .id()
+            .to_string();
+        if let Some(node) = self
+            .store
+            .get_mut(session_id)
+            .and_then(|session| session.workflow_mut(&workflow_id))
+            .and_then(|workflow| workflow.node_mut(added.id()))
+        {
+            node.set_instructions_for_a_guest(Some(for_a_guest));
+            return Ok(node.clone());
+        }
+        Ok(added)
+    }
+
     pub fn update_workflow_node_instructions(
         &mut self,
         session_id: &str,
         workflow_ref: &str,
         node_id: &str,
         instructions: Option<String>,
+    ) -> Result<WorkflowNodeDefinition, DaemonError> {
+        self.update_workflow_node_instructions_inner(
+            session_id,
+            workflow_ref,
+            node_id,
+            instructions,
+            None,
+        )
+    }
+
+    pub fn update_workflow_node_instructions_with_origin(
+        &mut self,
+        session_id: &str,
+        workflow_ref: &str,
+        node_id: &str,
+        instructions: Option<String>,
+        for_a_guest: bool,
+    ) -> Result<WorkflowNodeDefinition, DaemonError> {
+        self.update_workflow_node_instructions_inner(
+            session_id,
+            workflow_ref,
+            node_id,
+            instructions,
+            Some(for_a_guest),
+        )
+    }
+
+    fn update_workflow_node_instructions_inner(
+        &mut self,
+        session_id: &str,
+        workflow_ref: &str,
+        node_id: &str,
+        instructions: Option<String>,
+        for_a_guest: Option<bool>,
     ) -> Result<WorkflowNodeDefinition, DaemonError> {
         let workflow_id = self
             .resolve_workflow_ref(session_id, workflow_ref)?
@@ -149,7 +218,11 @@ impl SessionService {
                 workflow_id: workflow_id.clone(),
                 node_id: node_id.to_string(),
             })?;
-        node.set_instructions(instructions);
+        if let Some(for_a_guest) = for_a_guest {
+            node.set_instructions_with_origin(instructions, for_a_guest);
+        } else {
+            node.set_instructions(instructions);
+        }
         let node = node.clone();
         workflow.bump_revision();
         Ok(node)

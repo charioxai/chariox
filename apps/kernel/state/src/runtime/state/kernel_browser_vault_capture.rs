@@ -119,6 +119,8 @@ impl KernelRuntimeState {
         admission: KernelBrowserAdmission,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let turn = self.vault_agent_context(token)?;
+        self.require_owners_consent_of_agent(&turn.agent_id)
+            .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
         let args: CaptureArgs = serde_json::from_value(arguments)
             .map_err(|_| host_error("VAUDIT: invalid Vault capture arguments".into()))?;
         if args.request_id.trim().is_empty() || args.request_id.len() > 128 {

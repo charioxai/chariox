@@ -41,8 +41,8 @@ const JOB_MARKER_ENV: &str = "CHARIOX_KERNEL_JOB";
 
 impl KernelRuntimeState {
     /// The kernel endpoint and credential a job's process gets. A job an agent
-    /// started uses the credential of the run that started it, so it stops working
-    /// when that run ends, exactly like the agent's shell; a job that starts after
+    /// started uses a credential of the run that started it, which names the job too. It stops
+    /// working when that run ends, exactly like the agent's shell; a job that starts after
     /// that run ended gets none, even while the agent has a newer run. A job no agent
     /// of this kernel started (another kernel placed it here) gets a credential of its
     /// own exec, valid while the exec runs and only in its Room.
@@ -64,7 +64,12 @@ impl KernelRuntimeState {
                             && run.agent_instance_id() == Some(agent)
                     });
                 if let Some(run) = started_by {
-                    run.add_agent_cli_credential(&mut environment);
+                    // A job that does not say whose words started it acts as the run itself does.
+                    let work = intent.for_a_guest.map(|_| intent.exec_id.as_str());
+                    run.add_agent_cli_credential(&mut environment, work);
+                    if work.is_none() {
+                        self.count_work_of_unknown_start();
+                    }
                     // Like the agent's shell, the job also reaches the local access socket,
                     // which `chariox access` uses.
                     if environment.contains_key("CHARIOX_AGENT_CLI_TOKEN") {
@@ -89,6 +94,30 @@ impl KernelRuntimeState {
             }
         }
         environment
+    }
+
+    /// Jobs and watched processes from before the kernel recorded whose words start them, or from
+    /// an older home kernel, act on the words the agent has now. The line stops when none of them
+    /// runs any more.
+    pub fn count_work_of_unknown_start(&self) {
+        let jobs = self.owned.room_execs.running_jobs_of_unknown_start();
+        let processes = self.watched_processes_of_unknown_start();
+        if jobs + processes > 0 {
+            crate::logging::info_with_fields(
+                "jobs.start_unknown",
+                "Running jobs or watched processes do not say whose words started them",
+                serde_json::json!({ "jobs": jobs, "processes": processes }),
+            );
+        }
+    }
+
+    pub fn watched_processes_of_unknown_start(&self) -> usize {
+        let running = self.owned.agent_wakes.processes.ids();
+        running
+            .iter()
+            .filter_map(|id| self.wake_of_work_here(id).ok().flatten())
+            .filter(|wake| !wake.detail["for_a_guest"].is_boolean())
+            .count()
     }
 
     /// A job whose process this kernel started and has not seen end.

@@ -12,6 +12,45 @@ pub struct WorkflowRuntimeInstanceProvisionCandidate {
 }
 
 impl SessionService {
+    pub fn set_workflow_watchdog_for_a_guest(
+        &mut self,
+        session_id: &str,
+        watchdog_id: &str,
+        for_a_guest: Option<bool>,
+    ) -> Option<WorkflowWatchdogDefinition> {
+        self.store
+            .get_mut(session_id)?
+            .set_workflow_watchdog_for_a_guest(watchdog_id, for_a_guest)
+    }
+
+    pub fn set_queued_workflow_prompt_for_a_guest(
+        &mut self,
+        session_id: &str,
+        queue_item_id: &str,
+        for_a_guest: Option<bool>,
+    ) -> Option<WorkflowQueuedPrompt> {
+        self.store
+            .get_mut(session_id)?
+            .set_queued_workflow_prompt_for_a_guest(queue_item_id, for_a_guest)
+    }
+
+    pub fn mark_workflow_run_for_a_guest(
+        &mut self,
+        session_id: &str,
+        workflow_run_id: &str,
+    ) -> bool {
+        let Some(session) = self.store.get_mut(session_id) else {
+            return false;
+        };
+        let Some(run) = session.workflow_run_mut(workflow_run_id) else {
+            return false;
+        };
+        if run.for_a_guest() == Some(true) {
+            return false;
+        }
+        run.mark_for_a_guest();
+        true
+    }
     pub fn invoke_workflow_endpoint(
         &mut self,
         session_id: &str,
@@ -192,6 +231,14 @@ impl SessionService {
                 .and_then(|p| p.created_by_agent_id())
                 .map(str::to_string),
         );
+        let entry_for_a_guest = queued_prompt.and_then(WorkflowQueuedPrompt::for_a_guest);
+        let run_for_a_guest =
+            if entry_for_a_guest == Some(true) || workflow.prompt_is_marked_for_a_guest(false) {
+                Some(true)
+            } else {
+                entry_for_a_guest
+            };
+        workflow_run = workflow_run.with_for_a_guest(run_for_a_guest);
         workflow_run.set_invocation_context(
             workflow.revision(),
             queued_prompt
@@ -694,6 +741,40 @@ impl SessionService {
         prompt: Option<String>,
         queue_ref: Option<&str>,
     ) -> Result<WorkflowQueuedPrompt, DaemonError> {
+        self.update_queued_workflow_prompt_inner(
+            session_id,
+            queue_item_ref,
+            prompt,
+            queue_ref,
+            None,
+        )
+    }
+
+    pub fn update_queued_workflow_prompt_with_origin(
+        &mut self,
+        session_id: &str,
+        queue_item_ref: &str,
+        prompt: Option<String>,
+        queue_ref: Option<&str>,
+        for_a_guest: bool,
+    ) -> Result<WorkflowQueuedPrompt, DaemonError> {
+        self.update_queued_workflow_prompt_inner(
+            session_id,
+            queue_item_ref,
+            prompt,
+            queue_ref,
+            Some(for_a_guest),
+        )
+    }
+
+    fn update_queued_workflow_prompt_inner(
+        &mut self,
+        session_id: &str,
+        queue_item_ref: &str,
+        prompt: Option<String>,
+        queue_ref: Option<&str>,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowQueuedPrompt, DaemonError> {
         let queue_item_id = self.resolve_queued_workflow_prompt_ref(session_id, queue_item_ref)?;
         let queued = self
             .get_session(session_id)?
@@ -722,7 +803,12 @@ impl SessionService {
                     session_id: session_id.to_string(),
                 })?;
         session
-            .update_queued_workflow_prompt(&queue_item_id, prompt, queue_id)
+            .update_queued_workflow_prompt_with_origin(
+                &queue_item_id,
+                prompt,
+                queue_id,
+                for_a_guest,
+            )
             .ok_or_else(|| DaemonError::InvalidWorkflowGraphReference {
                 session_id: session_id.to_string(),
                 workflow_id: "workflow".to_string(),

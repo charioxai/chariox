@@ -38,6 +38,7 @@ pub(crate) async fn forward_audited(
             request,
         ),
         harness: caller.harness.clone(),
+        background_work: caller.background_work.clone(),
     };
     // A text's receipt is read under the window it was sent under, which may have ended since. The
     // caller's own access is what must be live.
@@ -51,6 +52,8 @@ pub(crate) async fn forward_audited(
     }
     if matches!(request, LocalDaemonRequest::RequestKernelSudo(_))
         || matches!(request, LocalDaemonRequest::RunCommand(command) if matches!(command.operation, crate::local::RunCommandOperation::ExecOpen { .. }))
+        || (crate::runtime::state::ends_with_the_acceptance(request)
+            && router.runtime_state().is_accepted_grant(&origin.grant_id))
     {
         gateway.watch_requester_grant(kernel, origin);
     }

@@ -362,6 +362,7 @@ impl KernelRuntimeState {
         let retained = Origin {
             grant_id: format!("{}{}", super::reach::OWNER_GRANT_PREFIX, owner),
             harness: harness.into(),
+            background_work: None,
         };
         let router = self.job_router.as_ref().ok_or_else(|| {
             acquisition_error("job_router_unavailable", "The job gateway is unavailable")
@@ -385,6 +386,7 @@ impl KernelRuntimeState {
                 self.owned.config_projection.local_owner_user_id()
             ),
             harness: harness.into(),
+            background_work: None,
         };
         let response = self
             .job_control_plane(

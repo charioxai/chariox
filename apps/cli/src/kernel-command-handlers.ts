@@ -81,6 +81,8 @@ export async function handleKernelSlashCommand(
       // The kernel gives the shell of the owner's own terminal a grant of its own (id `shell-…`); it ends with that shell.
       const lines = grants.map((g) => g.grant_id.startsWith("shell-")
         ? `${g.grant_id}: your own terminal shell ${JSON.stringify(g.holder_executable)} (pid ${g.holder_pid}), local kernel, until that shell exits${covered(g)}`
+        : g.holder_pid === 0
+        ? `${g.grant_id}: ${JSON.stringify(g.holder_executable)}, accepted on another machine. Revoke: /kernel access revoke ${g.grant_id}`
         : `${g.grant_id}: ${JSON.stringify(g.holder_executable)} (pid ${g.holder_pid}), local kernel, ${g.durable_identity_id ? `durable (${g.durable_identity_id}), until revoked` : g.term === "until_holder_exits" ? "until the agent exits" : `expires ${formatSafeIsoTimestamp(g.expires_at_ms)}`}${covered(g)}`)
       lines.push(...durable_identities.map((d) => `${d.identity_id}: durable re-attach for ${JSON.stringify(d.holder_executable)}${d.holder_harness ? ` (${d.holder_harness})` : ""}, approved ${formatSafeIsoTimestamp(d.approved_at_ms)}. Revoke: /kernel access revoke ${d.identity_id}`))
       lines.push(...sudo_turns.map((t) => `${t.entry_id}: sudo ${t.expires_at_ms ? `window until ${formatSafeIsoTimestamp(t.expires_at_ms)}` : "pending authorization"}, agent ${t.agent_id}, session ${t.session_id}. Revoke: /kernel access revoke ${t.entry_id}`))

@@ -494,7 +494,7 @@ impl KernelRuntimeState {
             waiting_tool_call,
         )?;
         // A person-only decision is projected to terminals, never dispatched to an agent's prompt
-        // or Meta delegation tools. One an agent may hold, such as a machine acquisition, tells its holder.
+        // or Meta delegation tools. One an agent may hold, such as a stalled turn's, tells its holder.
         // The card is registered and answers whoever holds it. Telling its holding agent is a notice
         // the holder's next delivery repeats: the child-decision event is already stored. A holder whose
         // turn cannot start yet (publication preparation pending, account not signed in) must not fail

@@ -59,15 +59,16 @@ async fn a_card_is_created_when_its_holder_cannot_be_told_yet() {
         t.runtime.owned.require_publication_activation().is_err(),
         "the barrier is up: no holder turn starts"
     );
-    let id = "machine-acquisition-row717";
+    // A stalled turn's card: a kernel decision that the parent may hold.
+    let id = "provider-stall-row717";
     let card = RuntimeInteraction::for_kernel_operation(
         id,
         id,
-        "Acquire a machine",
-        "Acquire a build machine?",
+        "Agent stalled",
+        "c has been waiting for its provider for 10 minutes without progress.",
         vec![
-            RuntimeInteractionChoice::new("approve", "Approve", "approve", None),
-            RuntimeInteractionChoice::new("deny", "Deny", "deny", None),
+            RuntimeInteractionChoice::new("resume", "Resume", "resume", None),
+            RuntimeInteractionChoice::new("cancel", "Cancel", "cancel", None),
         ],
     )
     .with_related_agent_id(t.c.clone());
@@ -122,7 +123,7 @@ async fn a_card_is_created_when_its_holder_cannot_be_told_yet() {
     assert_ne!(after[0].state, "expired", "{after:?}");
     let status = t
         .runtime
-        .answer_owner_room_card(&t.g, &t.room, id, "approve")
+        .answer_owner_room_card(&t.g, &t.room, id, "resume")
         .unwrap();
     assert_eq!(
         status,

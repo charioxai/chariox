@@ -222,7 +222,7 @@ impl AssistantAppRig {
     }
 
     /// Row 1176: every Assistant keeps main's open-view right (`uses_app`, `bound_user_view`,
-    /// `invoke_person_view_as_assistant`, and `app_view_runtime::invoke_app_view_tool`).
+    /// `invoke_person_view_as_agent`, and `app_view_runtime::invoke_app_view_tool`).
     fn assert_open_view_right_as_on_main(
         &self,
         label: &str,
@@ -233,18 +233,18 @@ impl AssistantAppRig {
             self.router.runtime_state.uses_app(agent, "installed"),
             "{label}: row-1176 uses_app must remain true as on main"
         );
-        let lease =
-            self.runtime
-                .block_on(self.router.runtime_state.invoke_person_view_as_assistant(
-                    &self.assistant_run_id,
-                    agent,
-                    view_id,
-                    "chariox.lease",
-                    serde_json::json!({}),
-                ));
+        let lease = self
+            .runtime
+            .block_on(self.router.runtime_state.invoke_person_view_as_agent(
+                &self.assistant_run_id,
+                agent,
+                view_id,
+                "chariox.lease",
+                serde_json::json!({}),
+            ));
         assert!(
             lease.is_ok(),
-            "{label}: row-1176 bound_user_view / invoke_person_view_as_assistant must succeed as on main: {lease:?}"
+            "{label}: row-1176 bound_user_view / invoke_person_view_as_agent must succeed as on main: {lease:?}"
         );
         let ctx = self
             .runtime

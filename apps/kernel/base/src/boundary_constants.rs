@@ -17,6 +17,10 @@ pub const RELAY_PEER_RESPONSE_TIMED_OUT: &str = "timed out waiting for relay pee
 pub const LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(240);
 
+/// `runtime::state::remote_prompt_worker_submission_runtime`
+/// The other machine did not answer what comes before a message, so nothing of the message was sent.
+pub const UNREACHED_BEFORE_SEND_OPERATION: &str = "reach the worker before sending";
+
 /// `transport::relay_client::peer_replay`
 pub const PEER_ANSWER_DROPPED_CODE: &str = "peer_answer_no_longer_kept";
 

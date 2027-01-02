@@ -11,6 +11,8 @@ pub enum AgentInteractionAnswer<'a> {
     Owner(&'a str),
 }
 
+const ON_A_GUESTS_WORDS: &str = "a guest wrote in your turn, so the owner must answer this card";
+
 impl KernelRuntimeOwnedState {
     pub fn authorize_owner_room(
         &self,
@@ -45,7 +47,6 @@ impl KernelRuntimeOwnedState {
         interaction: &RuntimeInteraction,
     ) -> Result<(), DaemonError> {
         self.authorize_owner_room(source, caller, target)?;
-        self.refuse_self_approval(interaction, caller)?;
         if super::agent_deadline_status::is_deadline_status(interaction.id()) {
             return Err(denied("This card is owner-only. Authorized agents can extend the limit with agent deadline."));
         }
@@ -173,6 +174,7 @@ impl KernelRuntimeState {
         let source = self.owned.session_store.get_session(caller.session_id())?;
         let target = self.owned.session_store.get_session(room)?;
         self.owned.authorize_owner_room(&source, &caller, &target)?;
+        let on_a_guests_words = self.sends_for_a_guest(&source, &caller);
         let rooms = self.owned.session_store.read();
         let pending = self.owned.pending_interactions.write();
         let mut open = target
@@ -197,7 +199,8 @@ impl KernelRuntimeState {
             let refusal = self
                 .owned
                 .authorize_owner_card(&rooms, &source, &caller, &target, p, card)
-                .err();
+                .err()
+                .or_else(|| on_a_guests_words.then(|| denied(ON_A_GUESTS_WORDS)));
             let mut row = serde_json::json!({
                 "id": card.id(),
                 "agent_id": card.agent_id().or_else(|| card.related_agent_id()),
@@ -413,6 +416,9 @@ impl KernelRuntimeState {
         let source = self.owned.session_store.get_session(caller.session_id())?;
         let target = self.owned.session_store.get_session(room)?;
         self.owned.authorize_owner_room(&source, &caller, &target)?;
+        if self.sends_for_a_guest(&source, &caller) {
+            return Err(denied(ON_A_GUESTS_WORDS));
+        }
         let Some(interaction) = target
             .active_interactions()
             .iter()

@@ -216,11 +216,17 @@ impl RemoteBindingSetup {
     }
 
     async fn create_lease(&self, link: &WorkerLink) -> Result<(String, u32), DaemonError> {
+        let works_for_a_guest = self.agent.works_for_a_guest()
+            || !crate::runtime::projection::is_the_kernel_owners_login(
+                &self.route.config,
+                self.agent.owner_user_id(),
+            );
         let request = match &self.move_identity {
             Some(identity) => RelayPeerRequest::AgentMove {
                 request: crate::agent_move::peer::AgentMovePeerRequest::CreateLease {
                     identity: identity.clone(),
                     home_agent_metaagent: self.agent.is_metaagent(),
+                    works_for_a_guest,
                 },
             },
             None => RelayPeerRequest::CreateExecutionLease {
@@ -228,6 +234,7 @@ impl RemoteBindingSetup {
                 home_session_id: self.agent.session_id().to_string(),
                 home_agent_id: self.agent.id().to_string(),
                 home_agent_metaagent: self.agent.is_metaagent(),
+                works_for_a_guest,
                 owner_user_id: self.agent.owner_user_id().to_string(),
             },
         };

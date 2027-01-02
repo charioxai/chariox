@@ -388,10 +388,7 @@ impl KernelRuntimeState {
         )
         .with_attachments(original.attachments().to_vec())
         .with_hidden_system_context(context);
-        if original.a_guest_wrote() {
-            let guest = crate::session::PromptWriter::Guest;
-            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
-        }
+        prompt.keep_other_writers_of(original, crate::session::unix_epoch_ms());
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: room.into(),
             prompt,
@@ -461,10 +458,7 @@ impl KernelRuntimeState {
                 "Continue the interrupted request. The previous provider process stopped unexpectedly mid-turn; check the current state first and do not repeat any steps, commands, or actions already completed.",
             )
         };
-        if original.a_guest_wrote() {
-            let guest = crate::session::PromptWriter::Guest;
-            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
-        }
+        prompt.keep_other_writers_of(original, crate::session::unix_epoch_ms());
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: room.into(),
             prompt,

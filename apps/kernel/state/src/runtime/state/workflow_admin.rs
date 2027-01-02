@@ -36,6 +36,21 @@ impl KernelRuntimeOwnedState {
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.workflow_apply_design_op_with_origin(
+            request,
+            caller_user_id,
+            caller_metaagent_id,
+            None,
+        )
+    }
+
+    pub fn workflow_apply_design_op_with_origin(
+        &self,
+        request: crate::local::ApplyWorkflowDesignOpRequest,
+        caller_user_id: &str,
+        caller_metaagent_id: Option<&str>,
+        for_a_guest: Option<bool>,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
         let reconciles_runtime_instances =
             workflow_design_op_reconciles_runtime_instances(&request.op);
         let removes_pending_work = matches!(
@@ -52,12 +67,13 @@ impl KernelRuntimeOwnedState {
             removes_pending_work.then(|| self.begin_managed_activity_mutation());
         self.session_store
             .write()
-            .apply_workflow_design_op_with_authority(
+            .apply_workflow_design_op_with_origin(
                 &request.session_id,
                 request.op,
                 caller_user_id.to_string(),
                 node_owner_user_id,
                 caller_metaagent_id.map(str::to_string),
+                for_a_guest,
             )?;
         if let Some(activity_mutation) = activity_mutation {
             self.persist_workflow_runtime_session_with_activity_mutation(

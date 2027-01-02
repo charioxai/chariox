@@ -404,6 +404,7 @@ fn mp08_mp10_mp11_leased_reused_run_preserves_unmeasured_rejection() {
                 Vec::new(),
                 Default::default(),
                 None,
+                false,
             )
             .unwrap();
         let PromptSubmissionOutcome::Started {
@@ -423,6 +424,7 @@ fn mp08_mp10_mp11_leased_reused_run_preserves_unmeasured_rejection() {
             home_turn_id: home_prompt.into(),
             source_attachment_id: None,
             workspace_live_sync_mode: None,
+            for_a_guest: None,
             prompt_origin: None,
             external_provider: None,
             external_provider_session_id: None,
@@ -557,6 +559,7 @@ fn mp08_mp10_mp11_replay_accepted_receipt_binds_worker_prompt_usage() {
         home_turn_id: home_prompt.into(),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: None,
         external_provider: None,
         external_provider_session_id: None,
@@ -718,6 +721,7 @@ fn acknowledged_accounting_failure_repairs_settled_home_usage_without_output_or_
             Vec::new(),
             Default::default(),
             None,
+            false,
         )
         .unwrap();
     let PromptSubmissionOutcome::Started {
@@ -734,6 +738,7 @@ fn acknowledged_accounting_failure_repairs_settled_home_usage_without_output_or_
         home_turn_id: home_prompt_id.clone(),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: None,
         external_provider: None,
         external_provider_session_id: None,
@@ -1173,6 +1178,7 @@ fn a_ready_later_settled_home_turn_repairs_while_the_earlier_turn_stays_unavaila
             Vec::new(),
             Default::default(),
             None,
+            false,
         )
         .unwrap();
     let PromptSubmissionOutcome::Started {
@@ -1189,6 +1195,7 @@ fn a_ready_later_settled_home_turn_repairs_while_the_earlier_turn_stays_unavaila
         home_turn_id: home_prompt_id.clone(),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: None,
         external_provider: None,
         external_provider_session_id: None,
@@ -1348,6 +1355,7 @@ fn a_ready_later_settled_home_turn_repairs_while_the_earlier_turn_stays_unavaila
             Vec::new(),
             Default::default(),
             None,
+            false,
         )
         .unwrap();
     let PromptSubmissionOutcome::Started {
@@ -1363,6 +1371,7 @@ fn a_ready_later_settled_home_turn_repairs_while_the_earlier_turn_stays_unavaila
         home_turn_id: second_home.id().into(),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: None,
         external_provider: None,
         external_provider_session_id: None,

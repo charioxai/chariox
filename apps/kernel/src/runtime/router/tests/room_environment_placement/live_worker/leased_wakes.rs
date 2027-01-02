@@ -2636,6 +2636,7 @@ async fn leased_process_after_lease_removal(cancel: bool) {
                     home_session_id: room.clone(),
                     home_agent_id: agent.clone(),
                     home_agent_metaagent: false,
+                    works_for_a_guest: false,
                     owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
                 },
             )
@@ -3193,3 +3194,5 @@ async fn leased_provider_error_keeps_reply_wait_alive_and_delivers_once_after_re
         "resumed worker findings"
     );
 }
+
+mod whose_words;

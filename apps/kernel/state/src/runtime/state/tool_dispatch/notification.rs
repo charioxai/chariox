@@ -298,16 +298,23 @@ impl KernelRuntimeState {
             }
             WATCHER_STATUS => {
                 let args: Status = serde_json::from_value(arguments).map_err(invalid)?;
+                let guest_turn = self.agent_is_in_guest_turn(agent.id());
                 let Some(watcher_id) = args.watcher_id else {
-                    let watchers = self
+                    let mut watchers = self
                         .owned
                         .durable_state_store
                         .watchers(Some(session.owner_user_id()))?;
+                    if guest_turn {
+                        watchers.retain(|record| record.session_id == session.id());
+                    }
                     return Ok(serde_json::json!({
                         "watchers": watchers.iter().map(|record| record.summary()).collect::<Vec<_>>(),
                     }));
                 };
                 let record = self.caller_watcher(&watcher_id, caller)?;
+                if guest_turn && record.session_id != session.id() {
+                    return Err(super::super::kernel_access::guest_turn_gate::guest_turn_refusal());
+                }
                 return Ok(super::super::watchers::watcher_status(&record));
             }
             WATCHER_REMOVE => {

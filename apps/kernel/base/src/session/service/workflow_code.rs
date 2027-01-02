@@ -25,13 +25,39 @@ impl SessionService {
             &WorkflowCodeApplyReport,
         ) -> Result<(), DaemonError>,
     ) -> Result<(WorkflowCodeApplyReport, crate::session::RuntimeSession), DaemonError> {
-        let session_before_rebuild = self.get_session(session_id)?;
-        let result = self.rebuild_workflow_code_definition(
+        self.rebuild_workflow_code_definition_with_commit_and_origin(
             session_id,
             workflow_ref,
             expected_workflow_revision,
             definition,
             source,
+            None,
+            commit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_workflow_code_definition_with_commit_and_origin(
+        &mut self,
+        session_id: &str,
+        workflow_ref: &str,
+        expected_workflow_revision: u64,
+        definition: &WorkflowCodeDefinition,
+        source: crate::session::WorkflowCodeSourceDescriptor,
+        for_a_guest: Option<bool>,
+        commit: impl FnOnce(
+            &crate::session::RuntimeSession,
+            &WorkflowCodeApplyReport,
+        ) -> Result<(), DaemonError>,
+    ) -> Result<(WorkflowCodeApplyReport, crate::session::RuntimeSession), DaemonError> {
+        let session_before_rebuild = self.get_session(session_id)?;
+        let result = self.rebuild_workflow_code_definition_with_origin(
+            session_id,
+            workflow_ref,
+            expected_workflow_revision,
+            definition,
+            source,
+            for_a_guest,
         )?;
         let rebuilt_session = self.get_session(session_id)?;
         if let Err(error) = commit(&rebuilt_session, &result) {
@@ -48,6 +74,25 @@ impl SessionService {
         expected_workflow_revision: u64,
         definition: &WorkflowCodeDefinition,
         source: crate::session::WorkflowCodeSourceDescriptor,
+    ) -> Result<WorkflowCodeApplyReport, DaemonError> {
+        self.rebuild_workflow_code_definition_with_origin(
+            session_id,
+            workflow_ref,
+            expected_workflow_revision,
+            definition,
+            source,
+            None,
+        )
+    }
+
+    pub fn rebuild_workflow_code_definition_with_origin(
+        &mut self,
+        session_id: &str,
+        workflow_ref: &str,
+        expected_workflow_revision: u64,
+        definition: &WorkflowCodeDefinition,
+        source: crate::session::WorkflowCodeSourceDescriptor,
+        for_a_guest: Option<bool>,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
         let current = self.resolve_workflow_ref(session_id, workflow_ref)?;
         if current.revision() != expected_workflow_revision {
@@ -173,12 +218,32 @@ impl SessionService {
             .schemas
             .iter()
             .map(|source| {
-                crate::session::WorkflowSchemaDefinition::new(
-                    report.schema_refs[&source.handle].clone(),
+                let schema_id = report.schema_refs[&source.handle].clone();
+                let previous = current.schema(&schema_id);
+                let mut schema = crate::session::WorkflowSchemaDefinition::new(
+                    schema_id,
                     source.alias.clone(),
                     source.description.clone(),
                     source.schema.clone(),
-                )
+                );
+                let next_mark = match for_a_guest {
+                    Some(true) => Some(true),
+                    Some(false) => {
+                        let changed = previous.is_none_or(|prev| {
+                            prev.alias() != source.alias.as_deref()
+                                || prev.description() != source.description.as_deref()
+                                || prev.schema() != &source.schema
+                        });
+                        if changed {
+                            Some(false)
+                        } else {
+                            previous.and_then(|prev| prev.for_a_guest())
+                        }
+                    }
+                    None => previous.and_then(|prev| prev.for_a_guest()),
+                };
+                schema.set_for_a_guest(next_mark);
+                schema
             })
             .collect::<Vec<_>>();
         let nodes = definition
@@ -198,6 +263,21 @@ impl SessionService {
                 );
                 node.set_public_label(source.public_label.clone().unwrap_or(agent_id));
                 node.set_instructions(source.instructions.clone());
+                let next_node_mark = match for_a_guest {
+                    Some(true) => Some(true),
+                    Some(false) => {
+                        let changed = previous.is_none_or(|prev| {
+                            prev.instructions() != source.instructions.as_deref()
+                        });
+                        if changed || source.instructions.is_none() {
+                            Some(false)
+                        } else {
+                            previous.and_then(|prev| prev.instructions_for_a_guest())
+                        }
+                    }
+                    None => previous.and_then(|prev| prev.instructions_for_a_guest()),
+                };
+                node.set_instructions_for_a_guest(next_node_mark);
                 node.set_can_complete_workflow_run(
                     source.can_complete_workflow_run.unwrap_or(false),
                 );
@@ -339,10 +419,30 @@ impl SessionService {
             if definition.workflow.gate.is_some() && workflow.origin().is_some() {
                 return Err(DaemonError::LocalTransport { operation: "workflow_code.rebuild", message: "entry gates require an explicit workflow; generated agent workflows are not supported".into() });
             }
+            let next_prompt = definition
+                .workflow
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let next_prompt_for_a_guest = match for_a_guest {
+                Some(true) => Some(true),
+                Some(false) => {
+                    let changed = workflow.prompt() != next_prompt.as_deref();
+                    if changed || next_prompt.is_none() {
+                        Some(false)
+                    } else {
+                        workflow.prompt_for_a_guest()
+                    }
+                }
+                None => workflow.prompt_for_a_guest(),
+            };
             workflow.replace_code_structure(crate::session::WorkflowCodeStructureReplacement {
                 gate: definition.workflow.gate.clone(),
                 alias: definition.workflow.alias.clone(),
-                prompt: definition.workflow.prompt.clone(),
+                prompt: next_prompt,
+                prompt_for_a_guest: next_prompt_for_a_guest,
                 flush_agent_context_before_run: definition
                     .workflow
                     .flush_agent_context_before_run
@@ -414,7 +514,7 @@ impl SessionService {
                 .iter_mut()
                 .find(|schedule| schedule.id() == schedule_id)
             {
-                schedule.reconfigure(crate::session::WorkflowScheduleReconfiguration {
+                let reconfig = crate::session::WorkflowScheduleReconfiguration {
                     endpoint_id,
                     queue_id,
                     trigger: source.trigger.clone(),
@@ -422,7 +522,12 @@ impl SessionService {
                     overlap_policy: source.overlap_policy,
                     max_runs: source.max_runs,
                     enabled: source.enabled.unwrap_or(true),
-                });
+                };
+                if let Some(for_a_guest) = for_a_guest {
+                    schedule.reconfigure_with_origin(reconfig, for_a_guest);
+                } else {
+                    schedule.reconfigure(reconfig);
+                }
             } else {
                 let mut schedule = crate::session::WorkflowScheduleDefinition::new_with_trigger(
                     schedule_id,
@@ -435,6 +540,7 @@ impl SessionService {
                 );
                 schedule.set_queue_id(queue_id);
                 schedule.set_enabled(source.enabled.unwrap_or(true));
+                schedule.set_for_a_guest(for_a_guest);
                 session.add_workflow_schedule(schedule);
             }
         }
@@ -525,6 +631,35 @@ impl SessionService {
         alias_base: Option<&str>,
         registry_source: Option<crate::session::WorkflowRegistrySource>,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
+        self.apply_workflow_code_definition_with_options_and_origin(
+            session_id,
+            definition,
+            node_agent_ids,
+            limits,
+            created_by_user_id,
+            controlled_by_metaagent_id,
+            alias_base,
+            registry_source,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Internal workflow-code apply entry point with optional alias base, catalog provenance, and turn origin"
+    )]
+    pub fn apply_workflow_code_definition_with_options_and_origin(
+        &mut self,
+        session_id: &str,
+        definition: &WorkflowCodeDefinition,
+        node_agent_ids: &BTreeMap<String, String>,
+        limits: &WorkflowCodeLimitsConfig,
+        created_by_user_id: String,
+        controlled_by_metaagent_id: Option<String>,
+        alias_base: Option<&str>,
+        registry_source: Option<crate::session::WorkflowRegistrySource>,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowCodeApplyReport, DaemonError> {
         let mut effective_limits = limits.clone();
         effective_limits.max_queues = effective_limits
             .max_queues
@@ -575,7 +710,8 @@ impl SessionService {
             })?;
             workflow.set_registry_source(Some(registry_source));
         }
-        let schema_refs = self.apply_workflow_code_schemas(session_id, &workflow_id, definition)?;
+        let schema_refs =
+            self.apply_workflow_code_schemas(session_id, &workflow_id, definition, for_a_guest)?;
         let mut report = WorkflowCodeApplyReport {
             workflow_id: workflow_id.clone(),
             schema_refs: schema_refs.clone(),
@@ -594,6 +730,7 @@ impl SessionService {
             &workflow_id,
             definition,
             &schema_refs,
+            for_a_guest,
         )?;
 
         for node in &definition.nodes {
@@ -611,14 +748,26 @@ impl SessionService {
                 .public_label
                 .clone()
                 .unwrap_or_else(|| agent_id.to_string());
-            let created = self.add_workflow_node_owned(
-                session_id,
-                &workflow_id,
-                agent_id,
-                created_by_user_id.clone(),
-                created_by_user_id.clone(),
-                public_label,
-            )?;
+            let created = if let Some(for_a_guest) = for_a_guest {
+                self.add_workflow_node_owned_with_origin(
+                    session_id,
+                    &workflow_id,
+                    agent_id,
+                    created_by_user_id.clone(),
+                    created_by_user_id.clone(),
+                    public_label,
+                    for_a_guest,
+                )?
+            } else {
+                self.add_workflow_node_owned(
+                    session_id,
+                    &workflow_id,
+                    agent_id,
+                    created_by_user_id.clone(),
+                    created_by_user_id.clone(),
+                    public_label,
+                )?
+            };
             report
                 .node_ids
                 .insert(node.handle.clone(), created.id().to_string());
@@ -631,6 +780,7 @@ impl SessionService {
                 created.id(),
                 node,
                 &schema_refs,
+                for_a_guest,
             )?;
         }
 
@@ -730,7 +880,7 @@ impl SessionService {
                     ),
                 }
             })?;
-            let created = self.create_workflow_schedule(
+            let created = self.create_workflow_schedule_with_origin(
                 session_id,
                 &workflow_id,
                 endpoint_id,
@@ -742,6 +892,7 @@ impl SessionService {
                 schedule.invocation_prompt.clone(),
                 schedule.overlap_policy,
                 Some(schedule.max_runs),
+                for_a_guest,
             )?;
             let created = if let Some(enabled) = schedule.enabled {
                 self.set_workflow_schedule_enabled(session_id, created.id(), enabled)?
@@ -775,6 +926,7 @@ impl SessionService {
         session_id: &str,
         workflow_id: &str,
         definition: &WorkflowCodeDefinition,
+        for_a_guest: Option<bool>,
     ) -> Result<BTreeMap<String, String>, DaemonError> {
         let mut schema_refs = BTreeMap::new();
         for schema in &definition.schemas {
@@ -792,12 +944,15 @@ impl SessionService {
                         session_id: session_id.to_string(),
                         workflow_id: workflow_id.to_string(),
                     })?;
-            workflow.add_schema(WorkflowSchemaDefinition::new(
-                schema_id.clone(),
-                schema.alias.clone(),
-                schema.description.clone(),
-                schema.schema.clone(),
-            ));
+            workflow.add_schema(
+                WorkflowSchemaDefinition::new(
+                    schema_id.clone(),
+                    schema.alias.clone(),
+                    schema.description.clone(),
+                    schema.schema.clone(),
+                )
+                .with_for_a_guest(for_a_guest),
+            );
             schema_refs.insert(schema.handle.clone(), schema_id);
         }
         Ok(schema_refs)
@@ -883,6 +1038,7 @@ impl SessionService {
         workflow_id: &str,
         definition: &WorkflowCodeDefinition,
         schema_refs: &BTreeMap<String, String>,
+        for_a_guest: Option<bool>,
     ) -> Result<(), DaemonError> {
         let session =
             self.store
@@ -898,7 +1054,14 @@ impl SessionService {
                     workflow_id: workflow_id.to_string(),
                 })?;
         workflow.set_gate(definition.workflow.gate.clone());
-        workflow.set_prompt(definition.workflow.prompt.clone());
+        if let Some(for_a_guest) = for_a_guest {
+            workflow.set_prompt_with_origin(definition.workflow.prompt.clone(), for_a_guest);
+            if workflow.prompt_for_a_guest().is_none() {
+                workflow.set_prompt_for_a_guest(Some(for_a_guest));
+            }
+        } else {
+            workflow.set_prompt(definition.workflow.prompt.clone());
+        }
         if let Some(value) = definition.workflow.flush_agent_context_before_run {
             workflow.set_flush_agent_context_before_run(value);
         }
@@ -919,14 +1082,25 @@ impl SessionService {
         node_id: &str,
         node: &crate::workflow_code::WorkflowCodeNodeDefinition,
         schema_refs: &BTreeMap<String, String>,
+        for_a_guest: Option<bool>,
     ) -> Result<(), DaemonError> {
         if node.instructions.is_some() {
-            self.update_workflow_node_instructions(
-                session_id,
-                workflow_id,
-                node_id,
-                node.instructions.clone(),
-            )?;
+            if let Some(for_a_guest) = for_a_guest {
+                self.update_workflow_node_instructions_with_origin(
+                    session_id,
+                    workflow_id,
+                    node_id,
+                    node.instructions.clone(),
+                    for_a_guest,
+                )?;
+            } else {
+                self.update_workflow_node_instructions(
+                    session_id,
+                    workflow_id,
+                    node_id,
+                    node.instructions.clone(),
+                )?;
+            }
         }
         if let Some(value) = node.can_complete_workflow_run {
             self.set_workflow_node_can_complete_run(session_id, workflow_id, node_id, value)?;

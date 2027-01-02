@@ -111,6 +111,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
                 home_session_id: home_session_id.clone(),
                 home_agent_id: home_agent_id.clone(),
                 home_agent_metaagent: false,
+                works_for_a_guest: false,
                 owner_user_id: "user-home".to_string(),
             },
         )
@@ -128,6 +129,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
             home_session_id: home_session_id.clone(),
             home_agent_id,
             home_agent_metaagent: false,
+            works_for_a_guest: false,
             owner_user_id: "user-home".to_string(),
         },
     )
@@ -182,6 +184,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
                     home_turn_id: "home-turn-before-worker-restart".to_string(),
                     source_attachment_id: None,
                     workspace_live_sync_mode: None,
+                    for_a_guest: None,
                     prompt_origin: None,
                     external_provider: None,
                     external_provider_session_id: None,
@@ -218,6 +221,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
                 prompt: "accepted queued steer\n".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: None,
             },
         )
         .await
@@ -344,6 +348,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
                 prompt: "untrusted steer must not be accepted".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: None,
             },
         )
         .await,
@@ -454,6 +459,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
                 prompt: "different encryption key must not steer".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: None,
             },
         )
         .await,

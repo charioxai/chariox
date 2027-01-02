@@ -62,11 +62,20 @@ impl KernelRuntimeState {
             }
             Request::CreateLease {
                 home_agent_metaagent,
+                works_for_a_guest,
                 ..
             } => {
                 let lease = self
                     .with_app_side_effect(|app| {
-                        app.create_agent_move_lease(&identity, home_agent_metaagent, caller)
+                        let lease =
+                            app.create_agent_move_lease(&identity, home_agent_metaagent, caller)?;
+                        if works_for_a_guest {
+                            Ok(crate::app::RemoteLeaseRuntime::new(app)
+                                .mark_execution_lease_works_for_a_guest(&lease.id, true)
+                                .unwrap_or(lease))
+                        } else {
+                            Ok(lease)
+                        }
                     })
                     .await?;
                 Ok(Response::LeaseCreated {

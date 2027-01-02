@@ -110,6 +110,9 @@ fn registration_authority(
     _resource: &url::Url,
 ) -> Result<RegistrationAuthority, DaemonError> {
     let turn = state.vault_agent_context(token)?;
+    state
+        .require_owners_consent_of_agent(&turn.agent_id)
+        .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
     Ok(RegistrationAuthority {
         context: turn.clone(),
         actor: RegistrationActor {

@@ -392,6 +392,8 @@ pub struct RunIdentity {
     workflow_fresh_context_node_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     settings_stale: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    took_guest_words_since_owner_turn: bool,
 }
 
 impl RunIdentity {
@@ -403,6 +405,7 @@ impl RunIdentity {
                 .workflow_fresh_context_node_run_id()
                 .map(str::to_string),
             settings_stale: run.settings_stale(),
+            took_guest_words_since_owner_turn: run.took_guest_words_since_owner_turn(),
         }
     }
 
@@ -416,6 +419,9 @@ impl RunIdentity {
         }
         if self.settings_stale {
             run.mark_settings_stale();
+        }
+        if self.took_guest_words_since_owner_turn {
+            run.set_took_guest_words_since_owner_turn(true);
         }
         run
     }
@@ -1114,6 +1120,34 @@ pub fn unclaimed_runs_for_token(token: &str) -> Vec<crate::provider::RuntimeProv
     runs
 }
 
+/// The handed-over run `run_id` before a recovered prompt claims it: its process, shell, jobs
+/// and watched processes are alive and keep presenting its credential.
+pub fn unclaimed_run(run_id: &str) -> Option<crate::provider::RuntimeProviderRun> {
+    lock(&UNCLAIMED_RUNS).get(run_id).cloned().or_else(|| {
+        lock(&LEASED_RUNS)
+            .get(run_id)
+            .filter(|leased| leased.process.is_some())
+            .map(|leased| leased.run.clone())
+    })
+}
+
+/// Updates `took_guest_words_since_owner_turn` on any handed-over run of `agent_id` that has not
+/// been claimed yet, so a fresh owner turn starting across a hot reload never inherits an earlier
+/// guest mark.
+pub fn set_unclaimed_run_took_guest_words(session_id: &str, agent_id: &str, value: bool) {
+    for run in lock(&UNCLAIMED_RUNS).values_mut() {
+        if run.session_id() == session_id && run.agent_instance_id() == Some(agent_id) {
+            run.set_took_guest_words_since_owner_turn(value);
+        }
+    }
+    for leased in lock(&LEASED_RUNS).values_mut() {
+        if leased.run.session_id() == session_id && leased.run.agent_instance_id() == Some(agent_id)
+        {
+            leased.run.set_took_guest_words_since_owner_turn(value);
+        }
+    }
+}
+
 /// The handed-over run of an agent that no recovered prompt has claimed yet: until then it is the
 /// agent's current run, the one its event tools (timers, waits, inbox) name.
 pub fn unclaimed_run_for_agent(
@@ -1209,7 +1243,7 @@ pub fn claim_provider_run(
     session_id: &str,
     agent_id: Option<&str>,
     adapter_key: &str,
-) -> Option<(String, Option<String>, bool)> {
+) -> Option<(String, Option<String>, bool, bool)> {
     let matches = |p: &ProviderHandover| {
         p.session_id == session_id
             && p.agent_id.as_deref() == agent_id
@@ -1240,11 +1274,15 @@ pub fn claim_provider_run(
     let settings_stale = unclaimed_run
         .as_ref()
         .is_some_and(crate::provider::RuntimeProviderRun::settings_stale);
+    let took_guest_words_since_owner_turn = unclaimed_run
+        .as_ref()
+        .is_some_and(crate::provider::RuntimeProviderRun::took_guest_words_since_owner_turn);
     lock(&ADOPTING).insert(provider.run_id.clone(), provider.process);
     Some((
         provider.run_id,
         provider.runtime_mcp_auth_token,
         settings_stale,
+        took_guest_words_since_owner_turn,
     ))
 }
 

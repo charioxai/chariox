@@ -84,6 +84,7 @@ impl KernelRuntimeState {
                 urgent,
                 reply_requested,
                 caller_authority,
+                owners_consent,
             } => {
                 let target = match self.peer_agent_target(owner, &target) {
                     Ok(target) => target,
@@ -94,8 +95,12 @@ impl KernelRuntimeState {
                         return Ok(refused(refusal));
                     }
                 }
+                let same_owner = self
+                    .owned
+                    .config_projection
+                    .is_the_kernel_owners_login(owner);
                 let result = self
-                    .admit_peer_agent_message(
+                    .admit_peer_agent_message_with_origin(
                         kernel,
                         &request_id,
                         &sender,
@@ -103,6 +108,8 @@ impl KernelRuntimeState {
                         message,
                         urgent,
                         reply_requested,
+                        same_owner,
+                        owners_consent,
                     )
                     .await;
                 match result {
@@ -365,6 +372,7 @@ impl KernelRuntimeState {
     /// A message event with a kernel-stamped sender, never a prompt. One `request_id` of one
     /// sending kernel is one delivery. A requested reply goes back as a message to the stamped
     /// sender on its kernel; nothing here waits for it.
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_arguments)]
     pub async fn admit_peer_agent_message(
         &self,
@@ -375,6 +383,33 @@ impl KernelRuntimeState {
         message: String,
         urgent: bool,
         reply_requested: bool,
+    ) -> Result<RelayPeerResponse, DaemonError> {
+        self.admit_peer_agent_message_with_origin(
+            kernel,
+            request_id,
+            sender,
+            target,
+            message,
+            urgent,
+            reply_requested,
+            true,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_peer_agent_message_with_origin(
+        &self,
+        kernel: &str,
+        request_id: &str,
+        sender: &PeerAgentStamp,
+        target: &crate::agent::AgentInstance,
+        message: String,
+        urgent: bool,
+        reply_requested: bool,
+        same_owner: bool,
+        owners_consent: Option<bool>,
     ) -> Result<RelayPeerResponse, DaemonError> {
         if request_id.trim().is_empty() || request_id.len() > 128 {
             return Err(ledger::error("invalid message occurrence"));
@@ -402,14 +437,23 @@ impl KernelRuntimeState {
             return Err(ledger::error("message is empty"));
         }
         let duplicate = first.is_some();
-        let mut event = ledger::occurrence(
-            room,
-            target.id(),
-            &source,
-            &occurrence,
-            "message",
-            serde_json::json!({"message":message,"sender_agent_id":sender.agent_id,"sender_room_id":sender.room_id,"sender_kernel_id":kernel,"no_reply":!reply_requested,"attachments":[]}),
-        );
+        let mut payload = serde_json::json!({
+            "message": message,
+            "sender_agent_id": sender.agent_id,
+            "sender_room_id": sender.room_id,
+            "sender_kernel_id": kernel,
+            "no_reply": !reply_requested,
+            "attachments": [],
+        });
+        if !same_owner || owners_consent == Some(false) {
+            payload["for_a_guest"] = true.into();
+        } else if owners_consent == Some(true) {
+            payload["peer_owners_consent"] = true.into();
+        } else {
+            payload["same_owner_peer"] = true.into();
+        }
+        let mut event =
+            ledger::occurrence(room, target.id(), &source, &occurrence, "message", payload);
         event.urgent = urgent;
         let Outcome::Event(event) = self
             .owned

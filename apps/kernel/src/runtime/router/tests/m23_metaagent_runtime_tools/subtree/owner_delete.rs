@@ -539,6 +539,7 @@ async fn finished_cleanup_preserves_scheduled_wake() {
                 last_delivered_at_ms: None,
                 last_acknowledged_at_ms: None,
                 alerted_sequence: None,
+                for_a_guest: false,
             },
         })
         .unwrap();

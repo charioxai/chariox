@@ -69,6 +69,7 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     .map_err(sql)?;
     // Tables made before outcomes carried the followed agent's answer to its creator.
     add_column(db, "peer_agent_outbox", "public_answer", "TEXT")?;
+    add_column(db, "peer_agent_outbox", "owners_consent", "INTEGER")?;
     add_column(
         db,
         "peer_agent_followers",
@@ -104,6 +105,7 @@ pub struct PeerOutboxRow {
     pub occurrence_id: String,
     pub event: crate::transport::relay_peer_agents::PeerEventKind,
     pub public_answer: Option<serde_json::Value>,
+    pub owners_consent: Option<bool>,
     pub attempts: u32,
 }
 
@@ -179,6 +181,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     &occurrence,
                     crate::transport::relay_peer_agents::PeerEventKind::SourceLost,
                     None,
+                    Some(true),
                     now,
                 )?;
                 tx.execute(
@@ -217,7 +220,13 @@ pub(super) fn follower_answer(answer: &serde_json::Value) -> Option<serde_json::
         return None;
     }
     let mut result = serde_json::json!({"excerpt": excerpt});
-    for key in ["agent_id", "prompt_id", "task_id", "missing_chars"] {
+    for key in [
+        "agent_id",
+        "prompt_id",
+        "task_id",
+        "missing_chars",
+        "for_a_guest",
+    ] {
         if let Some(value) = answer.get(key) {
             result[key] = value.clone();
         }
@@ -236,14 +245,17 @@ pub fn turn_ended(
     public_answer: Option<&serde_json::Value>,
     now: u64,
 ) -> Result<(), DaemonError> {
-    if !occurrence.starts_with("task-terminal-") {
+    let Some(task_id) = occurrence.strip_prefix("task-terminal-") else {
         return Ok(());
-    }
+    };
     let event = if success {
         crate::transport::relay_peer_agents::PeerEventKind::TurnEnded
     } else {
         crate::transport::relay_peer_agents::PeerEventKind::TurnFailed
     };
+    let task_for_a_guest = load(tx, task_id).ok().is_some_and(|t| t.for_a_guest);
+    let answer_for_a_guest = public_answer.is_some_and(|a| a["for_a_guest"] == true);
+    let owners_consent = Some(!(task_for_a_guest || answer_for_a_guest));
     let creators = creator_kernels(tx, room, agent)?;
     let excerpt = public_answer.and_then(follower_answer);
     for follower in live_followers(tx, room, agent)? {
@@ -252,7 +264,15 @@ pub fn turn_ended(
         } else {
             excerpt.as_ref()
         };
-        owe(tx, &follower, occurrence, event, answer, now)?;
+        owe(
+            tx,
+            &follower,
+            occurrence,
+            event,
+            answer,
+            owners_consent,
+            now,
+        )?;
     }
     Ok(())
 }
@@ -312,6 +332,7 @@ fn owe(
     occurrence: &str,
     event: crate::transport::relay_peer_agents::PeerEventKind,
     public_answer: Option<&serde_json::Value>,
+    owners_consent: Option<bool>,
     now: u64,
 ) -> Result<(), DaemonError> {
     let event = serde_json::to_value(event)
@@ -319,7 +340,7 @@ fn owe(
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| error("peer event kind"))?;
     tx.execute(
-        "INSERT INTO peer_agent_outbox(delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,next_attempt_at_ms,expires_at_ms,public_answer) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?11) ON CONFLICT(delivery_id) DO NOTHING",
+        "INSERT INTO peer_agent_outbox(delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,next_attempt_at_ms,expires_at_ms,public_answer,owners_consent) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?11,?12) ON CONFLICT(delivery_id) DO NOTHING",
         params![
             format!("{}:{occurrence}", follower.subscription),
             follower.subscription,
@@ -332,6 +353,7 @@ fn owe(
             sql_integer(now)?,
             i64::MAX,
             public_answer.map(encode).transpose()?,
+            owners_consent.map(i64::from),
         ],
     )
     .map_err(sql)?;
@@ -343,7 +365,7 @@ impl DurableKernelStateStore {
     pub fn peer_agent_outbox_due(&self, due_by: u64) -> Result<Vec<PeerOutboxRow>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.peer_outbox")?;
         let mut q = db
-            .prepare("SELECT delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,public_answer FROM peer_agent_outbox WHERE next_attempt_at_ms<=?1 ORDER BY sequence LIMIT 256")
+            .prepare("SELECT delivery_id,subscription_id,subscriber_kernel_id,owner,target_room,target_agent,occurrence_id,event,attempts,public_answer,owners_consent FROM peer_agent_outbox WHERE next_attempt_at_ms<=?1 ORDER BY sequence LIMIT 256")
             .map_err(sql)?;
         let rows = q
             .query_map([sql_integer(due_by)?], |r| {
@@ -358,6 +380,7 @@ impl DurableKernelStateStore {
                         occurrence_id: r.get(6)?,
                         event: crate::transport::relay_peer_agents::PeerEventKind::TurnEnded,
                         public_answer: None,
+                        owners_consent: r.get::<_, Option<i64>>(10)?.map(|v| v != 0),
                         attempts: r.get::<_, i64>(8)?.try_into().unwrap_or(u32::MAX),
                     },
                     r.get::<_, String>(7)?,

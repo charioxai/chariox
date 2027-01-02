@@ -759,6 +759,25 @@ pub async fn execute(
             access_reason.get_or_insert_with(|| "kernel_target_unverified".into());
         }
     }
+    // Point 12: on a guest turn, a machine list only reveals allocations rented for the caller's Room.
+    if matches!(request, ControlPlaneRequest::List {})
+        && !state.owner_consent(command).carries_owners_consent()
+    {
+        if let ControlPlaneResponse::Machines {
+            machines,
+            saved_states,
+        } = &mut result
+        {
+            let room = state
+                .guest_caller_agent_and_room(&command.caller)
+                .map(|(_, room)| room);
+            machines.retain(|m| {
+                room.as_deref()
+                    .is_some_and(|r| state.allocation_belongs_to_room(&m.allocation_ref, r))
+            });
+            saved_states.clear();
+        }
+    }
     Ok(LocalDaemonResponse::ControlPlane { result })
 }
 

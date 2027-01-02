@@ -437,33 +437,46 @@ impl KernelRuntimeState {
         )
     }
 
-    /// Row 1176: whether `agent` uses the App `installation`: its own App grant, or, for an
-    /// assistant, the person's App permissions (it acts as the person).
+    /// Whether `agent` uses the App `installation`: its own App grant, or the person's App
+    /// permissions.
     pub fn uses_app(&self, agent: &crate::agent::AgentInstance, installation: &str) -> bool {
         agent.has_extension_grant(ExtensionKind::App, installation)
-            || self.owned.is_assistant_agent(agent)
+            || self.uses_app_for_the_owner(agent, installation)
     }
 
-    /// Row 1176: an assistant calls an action in the person's open App view `view_id` (from
+    /// Whether `agent` uses the App `installation` with the person's App permissions: their
+    /// assistant (row 1176), and any agent of theirs without a grant of its own while it acts for
+    /// them (row 2823).
+    pub fn uses_app_for_the_owner(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        installation: &str,
+    ) -> bool {
+        self.owned.is_assistant_agent(agent)
+            || (!agent.has_extension_grant(ExtensionKind::App, installation)
+                && self.agent_acts_in_the_owners_place(agent.id()))
+    }
+
+    /// Rows 1176, 2823: an agent calls an action in the person's open App view `view_id` (from
     /// `OpenUserAppView`). The person's switches hold as for any agent; the
-    /// call runs with the assistant's attribution.
-    pub async fn invoke_person_view_as_assistant(
+    /// call runs with the agent's attribution.
+    pub async fn invoke_person_view_as_agent(
         &self,
         run_id: &str,
-        assistant: &crate::agent::AgentInstance,
+        agent: &crate::agent::AgentInstance,
         view_id: &str,
         name: &str,
         input: Value,
     ) -> Result<Value, ViewError> {
-        let context = self
-            .bound_user_view(assistant, view_id)
-            .await?
-            .ok_or_else(|| {
-                failure(
-                    "unknown_view",
-                    "no open App view of the person has that id; open it with OpenUserAppView",
-                )
-            })?;
+        let mut context = self.bound_user_view(agent, view_id).await?.ok_or_else(|| {
+            failure(
+                "unknown_view",
+                "no open App view of the person has that id; open it with OpenUserAppView",
+            )
+        })?;
+        // CallUserAppView invokes a signed declared action on the person's open view (matching
+        // `remote_assistant::invoke_for_remote`), not a backend-registered `view_actions` tool.
+        context.registered = false;
         if let Some(uv) = &context.user_view {
             self.app_control().user_views().renew(
                 &uv.owner,
@@ -488,7 +501,7 @@ impl KernelRuntimeState {
                 &rules,
             ));
         }
-        self.invoke_declared(run_id, assistant, &context, name, input)
+        self.invoke_declared(run_id, agent, &context, name, input)
             .await
             .map_err(with_methods_discovery_hint)
     }
@@ -674,12 +687,12 @@ impl KernelRuntimeState {
                         "The App view binding changed; reopen it before using App actions",
                     ));
                 }
-                // An assistant holds no App grant: it acts in the person's view with the person's
-                // App permissions, so no grant of its own is retained (row 1176).
-                let assistant = self.owned.is_assistant_agent(agent);
+                // Whoever acts with the person's App permissions holds no grant that could be
+                // retained.
+                let for_the_owner = self.uses_app_for_the_owner(agent, &binding.installation);
                 let authority = AppViewAuthority::new(
                     self.owned.agent_store.clone(),
-                    (!assistant).then_some(agent),
+                    (!for_the_owner).then_some(agent),
                     &binding.installation,
                     None,
                     Some(self.app_binding_epoch(agent.id(), &binding.installation)),

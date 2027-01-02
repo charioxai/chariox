@@ -17,7 +17,7 @@
 ## 2. The Person's Switches
 
 - **Risk:** An agent reaching an App action by another way than the one the person was asked about.
-- **Enforcement:** one gate (`apps/kernel/src/runtime/state/tool_dispatch/app/view_agent/gate.rs`) decides every call of an agent by the group the action stands in (`agentActions` in the signed `app.json`) and the person's switch for it: direct tool calls, view actions, batches, assistants and agents on another machine. Off refuses, Ask raises the kernel-owned `app-confirm-*` card with the rows of the action's `confirmationView` tool, and only the person can answer it. The App decides nothing of this and an agent may only make a switch stricter (`docs/APPS_V2_CONTRACTS.md` §8 and §9).
+- **Enforcement:** one gate (`apps/kernel/src/runtime/state/tool_dispatch/app/view_agent/gate.rs`) decides every call of an agent by the group the action stands in (`agentActions` in the signed `app.json`) and the person's switch for it: direct tool calls, view actions, batches, assistants and agents on another machine. Off refuses, Ask raises the kernel-owned `app-confirm-*` card with the rows of the action's `confirmationView` tool, and only the person can answer it. The App decides nothing of this and only the person lets what costs money run without asking (`docs/APPS_V2_CONTRACTS.md` §8 and §9).
 - **Coverage:** `view_agent/tests.rs`, `view_agent/tests/{confirmation,rules,remote_assistant}.rs` and `router/tests/app_tools.rs`.
 
 ## 3. Vault Secret Boundary & Model-Observation Masking

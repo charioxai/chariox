@@ -40,6 +40,7 @@ pub fn new_wake(task: &AgentTaskExecution, kind: &str, label: String, now: u64) 
         interval_ms: None,
         summary: String::new(),
         detail: serde_json::Value::Null,
+        for_a_guest: task.for_a_guest,
         command: vec![],
         match_text: None,
         matched_at_ms: None,
@@ -121,6 +122,8 @@ impl KernelRuntimeState {
                     ) == confinement
                     && w.detail.get("vault") == vault.as_ref()
                     && w.detail["disposable_home"].as_bool().unwrap_or(false) == disposable_home
+                    && (w.for_a_guest || w.detail["for_a_guest"] == true)
+                        == self.starts_work_for_a_guest(&task.agent_id)
             }))
     }
 
@@ -286,8 +289,11 @@ impl KernelRuntimeState {
                     return Ok(reply);
                 }
                 let make_detail = |cwd: Option<&str>, confinement: ProcessConfinement| {
-                    let mut detail =
-                        serde_json::json!({"cwd": cwd, "confinement": confinement.as_str()});
+                    let mut detail = serde_json::json!({
+                        "cwd": cwd,
+                        "confinement": confinement.as_str(),
+                        "for_a_guest": self.starts_work_for_a_guest(&task.agent_id),
+                    });
                     if let Some(spec) = &vault_spec {
                         detail["vault"] = spec.to_wake_detail();
                     }

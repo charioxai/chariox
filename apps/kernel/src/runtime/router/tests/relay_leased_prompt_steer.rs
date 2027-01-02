@@ -8,6 +8,7 @@ fn remote_git_context(home_prompt_id: &str) -> crate::transport::relay_peer::Rem
         home_turn_id: home_prompt_id.to_string(),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: Some(PromptOrigin::Chariox),
         external_provider: None,
         external_provider_session_id: None,
@@ -67,6 +68,7 @@ async fn leased_prompt_steer_delivers_once_and_resets_for_the_next_turn() {
             "REMOTE_STEER_ONCE",
             "",
             Vec::new(),
+            Some(false),
         )
         .await
         .expect("first remote steer should deliver");
@@ -81,6 +83,7 @@ async fn leased_prompt_steer_delivers_once_and_resets_for_the_next_turn() {
             "REMOTE_STEER_ONCE",
             "",
             Vec::new(),
+            Some(false),
         )
         .await
         .expect("duplicate remote steer should replay its acknowledgement");
@@ -114,6 +117,7 @@ async fn leased_prompt_steer_delivers_once_and_resets_for_the_next_turn() {
             "REMOTE_STEER_ONCE",
             "",
             Vec::new(),
+            Some(false),
         )
         .await
         .expect("the next turn should accept a fresh steer namespace");
@@ -130,6 +134,94 @@ async fn leased_prompt_steer_delivers_once_and_resets_for_the_next_turn() {
         deliveries, 2,
         "each active turn should receive one delivery"
     );
+}
+
+/// Row 2775: the home says whose words a borrowed agent's turn and each message into it are. As at
+/// home, a turn that a guest wrote in stays the guest's when the owner joins it. An older home says
+/// nothing: the turn then acts as before.
+#[tokio::test]
+async fn a_borrowed_agents_turn_acts_on_the_words_its_home_names() {
+    for (turn, message, begins_as_owners, ends_as_owners) in [
+        (Some(false), Some(false), true, true),
+        (Some(false), Some(true), true, false),
+        (Some(true), Some(false), false, false),
+        (None, None, true, true),
+    ] {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+        let lease = crate::app::RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel-steer",
+                "home-session-steer",
+                "home-agent-steer",
+                false,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+            )
+            .expect("execution lease should create");
+        let leased_agent = crate::app::RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                Some("default".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("leased agent should create");
+        crate::app::RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt_with_workflow_context(
+                &leased_agent.id,
+                "begins the turn",
+                Vec::new(),
+                None,
+                Some(crate::transport::relay_peer::RemoteGitTurnContext {
+                    for_a_guest: turn,
+                    ..remote_git_context("home-prompt-1")
+                }),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .expect("leased prompt should submit");
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+        let acts_as_owners = || {
+            router
+                .runtime_state()
+                .require_owners_consent_of_agent(&leased_agent.backing_agent_id)
+                .is_ok()
+        };
+        assert_eq!(acts_as_owners(), begins_as_owners, "{turn:?}");
+        router
+            .relay_steer_leased_prompt(
+                &leased_agent.id,
+                "home-queued-prompt-0",
+                "home-prompt-0",
+                "belongs to an earlier turn",
+                "",
+                Vec::new(),
+                Some(true),
+            )
+            .await
+            .expect_err("that turn is over");
+        assert_eq!(acts_as_owners(), begins_as_owners, "{turn:?}");
+        router
+            .relay_steer_leased_prompt(
+                &leased_agent.id,
+                "home-queued-prompt-1",
+                "home-prompt-1",
+                "joins the turn",
+                "",
+                Vec::new(),
+                message,
+            )
+            .await
+            .expect("the message arrives");
+        assert_eq!(acts_as_owners(), ends_as_owners, "{turn:?} {message:?}");
+    }
 }
 
 #[tokio::test]

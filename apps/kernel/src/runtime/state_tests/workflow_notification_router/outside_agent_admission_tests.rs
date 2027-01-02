@@ -161,6 +161,7 @@ async fn a_kernel_that_refuses_the_installation_takes_back_the_whole_request() {
     let origin = crate::runtime::kernel_gateway::Origin {
         grant_id: grant.clone(),
         harness: "test".into(),
+        background_work: None,
     };
     let remote_kernel = "remote".to_string();
     router

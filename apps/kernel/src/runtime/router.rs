@@ -36,7 +36,7 @@ mod composition;
 mod dispatch;
 pub(crate) mod event_connection_lifecycle;
 mod kernel_access;
-pub(crate) use kernel_access::{is_assistant_frontend_request, is_human_frontend_request};
+pub(crate) use kernel_access::is_human_frontend_request;
 mod local_page_sign_in;
 pub(crate) mod local_ui_state;
 mod managed_context_bridge;
@@ -170,6 +170,7 @@ impl CommandRouter {
 #[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
+    mod accepted_outside_agent;
     mod agent_deadline_owner;
     mod agent_parent_owner;
     mod agent_utility_owner;
@@ -289,6 +290,7 @@ mod tests {
                 public_key_thumbprint: Some("thumbprint-remote".to_string()),
                 metaagent_id: None,
                 connection_class: None,
+                background_work: None,
             },
             None,
             None,
@@ -383,6 +385,7 @@ mod tests {
     mod status_projection;
     mod terminal_output_projection;
     mod terminal_tools;
+    mod vault_guest_consent;
     mod voice;
     mod voice_conversation;
     mod voice_slices;

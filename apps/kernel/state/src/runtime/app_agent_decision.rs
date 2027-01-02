@@ -252,6 +252,7 @@ mod tests {
                 id: "e1".into(),
                 group: "send".into(),
                 agent_id: "agent-1".into(),
+                agent_label: None,
                 scope: [("account".to_owned(), Some("work".to_owned()))].into(),
                 created_at_ms: 1,
                 uses: 0,

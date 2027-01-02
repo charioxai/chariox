@@ -258,6 +258,7 @@ fn relay_peer_remote_workspace_live_sync_mode_projection_shape_is_versioned() {
             home_turn_id: "prompt-1".to_string(),
             source_attachment_id: Some("attachment-1".to_string()),
             workspace_live_sync_mode: Some(crate::config::WorkspaceLiveSyncMode::Tracked),
+            for_a_guest: None,
             prompt_origin: Some(PromptOrigin::External),
             external_provider: Some("codex".to_string()),
             external_provider_session_id: Some("codex-thread-1".to_string()),
@@ -478,6 +479,7 @@ fn relay_peer_queued_prompt_steer_shape_is_versioned() {
             filename: Some("steer.txt".to_string()),
             contents_base64: Some("c3RlZXI=".to_string()),
         }],
+        for_a_guest: None,
     };
     let response = RelayPeerResponse::LeasedPromptSteered {
         provider_run_id: "worker-provider-run-1".to_string(),

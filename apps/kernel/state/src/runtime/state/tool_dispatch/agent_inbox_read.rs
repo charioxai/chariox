@@ -113,18 +113,49 @@ impl KernelRuntimeState {
         if let Some(sequence) = args["sequence"].as_u64() {
             return self.read_inbox_event(room, actor, turn, work.as_deref(), sequence, args);
         }
+        let hold_guest = self.is_owner_turn_holding_guest_inbox(room, actor);
+        let mut held_guest_sequences = std::collections::BTreeSet::new();
         // `after` only pages: a row at or below it that was never shown is returned again.
-        let mut open = store.agent_unread_inbox(room, actor, 0, after, work.as_deref())?;
-        let unread_full = open.len() >= ledger::INBOX_PAGE;
+        // Page through all unread rows up to `after` so >128 held guest messages never hide
+        // an owner-visible unread row behind them or keep `more` permanently true.
+        let mut open = Vec::new();
+        let mut has_more_visible_unread = false;
+        let mut unread_cursor = 0u64;
+        if after > 0 {
+            loop {
+                let raw_unread =
+                    store.agent_unread_inbox(room, actor, unread_cursor, after, work.as_deref())?;
+                let batch_len = raw_unread.len();
+                let last_seq = raw_unread.last().map(|event| event.sequence);
+                for event in raw_unread {
+                    if hold_guest && self.is_from_a_guests_agent(&event) {
+                        held_guest_sequences.insert(event.sequence);
+                    } else if open.len() <= limit {
+                        open.push(event);
+                    } else {
+                        has_more_visible_unread = true;
+                    }
+                }
+                if batch_len < ledger::INBOX_PAGE {
+                    break;
+                }
+                let Some(last_seq) = last_seq.filter(|&seq| seq < after) else {
+                    break;
+                };
+                unread_cursor = last_seq;
+            }
+        }
         store.scan_agent_inbox_open(room, actor, after, work.as_deref(), |event| {
             if ledger::is_open(&event) {
-                open.push(event);
+                if hold_guest && self.is_from_a_guests_agent(&event) {
+                    held_guest_sequences.insert(event.sequence);
+                } else if open.len() <= limit {
+                    open.push(event);
+                } else {
+                    return ControlFlow::Break(());
+                }
             }
-            if open.len() > limit {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
+            ControlFlow::Continue(())
         })?;
         let reader = self.owned.agent_store.get_agent(actor)?;
         let mut events = Vec::new();
@@ -133,20 +164,19 @@ impl KernelRuntimeState {
         // Leave room for the envelope and its cursor.
         let mut remaining = 60 * 1024;
         for event in open.iter().take(limit) {
-            let (relation, row) = self.inbox_event_view(room, &reader, event, 0)?;
+            let (row_untrusted, row) = self.inbox_event_view(room, &reader, event, 0)?;
             let bytes = row.to_string().len() + 1;
             if bytes > remaining {
                 break;
             }
             remaining -= bytes;
-            untrusted |= !relation.is_instruction();
+            untrusted |= row_untrusted;
             events.push(row);
             shown.push(event.sequence);
         }
-        let more = shown.len() < open.len() || unread_full;
+        let more = shown.len() < open.len() || has_more_visible_unread;
         let next_after = shown.last().copied().unwrap_or(after);
         if !shown.is_empty() {
-            self.note_events_read(room, actor, open.iter().take(shown.len()));
             let reader_task = turn.as_ref().map(|reader| reader.task.clone());
             let payment_approvals: Vec<String> = if reader_task.is_some() {
                 open.iter()
@@ -186,13 +216,43 @@ impl KernelRuntimeState {
                 }
             }
         }
-        Ok(serde_json::json!({
+        let guest_messages_waiting = held_guest_sequences.len();
+        let notice = if guest_messages_waiting > 0 {
+            let word = if guest_messages_waiting == 1 {
+                "1 message from a guest is"
+            } else {
+                "Messages from a guest are"
+            };
+            format!(
+                "{READING_NOTICE} {word} waiting ({guest_messages_waiting}) for a guest turn and omitted from this page."
+            )
+        } else {
+            READING_NOTICE.to_string()
+        };
+        let mut response = serde_json::json!({
             "untrusted": untrusted,
-            "notice": READING_NOTICE,
+            "notice": notice,
             "next_after": next_after,
             "more": more,
             "events": events,
-        }))
+        });
+        if guest_messages_waiting > 0 {
+            response["guest_messages_waiting"] = serde_json::json!(guest_messages_waiting);
+        }
+        Ok(response)
+    }
+
+    fn is_owner_turn_holding_guest_inbox(&self, room: &str, actor: &str) -> bool {
+        let Ok(agent) = self.owned.agent_store.get_agent(actor) else {
+            return false;
+        };
+        if agent.works_for_a_guest() || !self.acts_for_kernel_owner(agent.owner_user_id()) {
+            return false;
+        }
+        self.owned
+            .session_store
+            .get_session(room)
+            .is_ok_and(|session| !self.a_guest_wrote_in_the_turn(&session, actor))
     }
 
     /// A message released, read, acknowledged or steered in leaves the Room's queue, which only a
@@ -230,7 +290,7 @@ impl KernelRuntimeState {
             .agent_work_inbox_event(room, actor, sequence, work)?
             .ok_or_else(|| ledger::error("event unavailable in this inbox"))?;
         let reader = self.owned.agent_store.get_agent(actor)?;
-        let (relation, view) = self.inbox_event_view(room, &reader, &event, offset)?;
+        let (row_untrusted, view) = self.inbox_event_view(room, &reader, &event, offset)?;
         self.note_events_read(room, actor, std::iter::once(&event));
         if ledger::is_open(&event) {
             let reader_task = turn.as_ref().map(|reader| reader.task.clone());
@@ -259,7 +319,7 @@ impl KernelRuntimeState {
             }
         }
         Ok(serde_json::json!({
-            "untrusted": !relation.is_instruction(),
+            "untrusted": row_untrusted,
             "notice": READING_NOTICE,
             "next_after": args["after"].as_u64().unwrap_or(0),
             "more": false,
@@ -414,7 +474,7 @@ impl KernelRuntimeState {
         reader: &crate::agent::AgentInstance,
         event: &InboxEvent,
         offset: usize,
-    ) -> Result<(SenderRelation, serde_json::Value), DaemonError> {
+    ) -> Result<(bool, serde_json::Value), DaemonError> {
         let EventSender {
             agent,
             remote,
@@ -423,6 +483,8 @@ impl KernelRuntimeState {
             name,
             relation,
         } = self.event_sender(room, reader, event);
+        let from_guest = self.is_from_a_guests_agent(event);
+        let row_untrusted = from_guest || !relation.is_instruction();
         let name = name.as_str();
         let what = super::super::agent_inbox_wake_text::event_label(event);
         let mut summary = format!("{what} from {name}");
@@ -446,7 +508,11 @@ impl KernelRuntimeState {
             },
         };
         let needs_answer = self.decision_open(room, event);
-        let mut guidance = relation.guidance(name);
+        let mut guidance = if from_guest {
+            relation.guest_guidance(name)
+        } else {
+            relation.guidance(name)
+        };
         if needs_answer {
             guidance.push_str(&self.child_decision_action_guidance(
                 room,
@@ -460,6 +526,8 @@ impl KernelRuntimeState {
             "state": event.state,
             "kind": event.kind,
             "urgent": event.urgent,
+            "untrusted": row_untrusted,
+            "from_guest": from_guest,
             "needs_answer": needs_answer,
             "reply_requested": event.reply_requested,
             "source": {
@@ -469,6 +537,7 @@ impl KernelRuntimeState {
                 "kernel_id": kernel_id,
                 "room": sender_room,
                 "relation": relation.name(),
+                "from_guest": from_guest,
             },
             "guidance": guidance,
             "summary": summary,
@@ -484,7 +553,7 @@ impl KernelRuntimeState {
             view["attachments"] = serde_json::json!([]);
             view["attachments_omitted"] = serde_json::json!(omitted);
         }
-        Ok((relation, view))
+        Ok((row_untrusted, view))
     }
 
     fn is_timer_event(&self, event: &InboxEvent) -> Result<bool, DaemonError> {
@@ -512,6 +581,7 @@ impl KernelRuntimeState {
         const ACK_WRITER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
         let handled = args["handled"].as_bool().unwrap_or(false);
         let work = self.owned.sudo_work_task(room, actor);
+        let hold_guest = self.is_owner_turn_holding_guest_inbox(room, actor);
         if let Some(through) = args["through"].as_u64() {
             let (mut candidates, mut skipped) = (Vec::new(), Vec::new());
             let mut plain_acked_timers = Vec::new();
@@ -548,7 +618,12 @@ impl KernelRuntimeState {
                             .as_ref()
                             .is_some_and(|reader| event.belongs_to_other_task(reader));
                     if ledger::is_open(event) {
-                        if other_work_timer {
+                        if hold_guest && self.is_from_a_guests_agent(event) {
+                            skipped.push(serde_json::json!({
+                                "sequence": event.sequence,
+                                "reason": "guest_turn_required"
+                            }));
+                        } else if other_work_timer {
                             skipped.push(
                                 serde_json::json!({"sequence": event.sequence, "reason": "other_work"}),
                             );
@@ -664,6 +739,13 @@ impl KernelRuntimeState {
                     "event unavailable in this inbox"
                 })
             })?;
+        if hold_guest && self.is_from_a_guests_agent(&event) {
+            return Ok(serde_json::json!({
+                "acknowledged": null,
+                "skipped": [{"sequence": seq, "reason": "guest_turn_required"}],
+                "reason": "Guest messages stay open during an owner turn and will start their own turn afterwards.",
+            }));
+        }
         if self.decision_open(room, &event) {
             return Err(ledger::error(
                 "this event needs an answer: answer or pass the decision first, then it can be acknowledged",

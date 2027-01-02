@@ -139,7 +139,7 @@ impl KernelRuntimeState {
             return;
         };
         let card = wake.detail["interaction_id"].as_str().unwrap_or_default();
-        let event = crate::durable_state::agent_lifecycle::occurrence(
+        let mut event = crate::durable_state::agent_lifecycle::occurrence(
             &wake.room_id,
             &wake.agent_id,
             &wake.id,
@@ -155,6 +155,9 @@ impl KernelRuntimeState {
                 ),
             }),
         );
+        if wake.for_a_guest || wake.detail["for_a_guest"] == true {
+            event.payload["for_a_guest"] = true.into();
+        }
         if let Err(error) = self
             .owned
             .durable_state_store

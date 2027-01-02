@@ -38,6 +38,7 @@ fn except(store: &DurableKernelStateStore, id: &str, group: &str, account: &str)
         id: id.into(),
         group: group.into(),
         agent_id: "agent-1".into(),
+        agent_label: None,
         scope: [("account".to_owned(), Some(account.to_owned()))].into(),
         created_at_ms: 1,
         uses: 0,
@@ -201,8 +202,8 @@ fn rules_end_with_the_active_release() {
     let (store, _root) = store();
     let groups = [group("send", &["send"], &[])];
     store.app_agent_rules(OWNER, APP, &groups).unwrap();
-    set(&store, "send", AgentSwitch::Off);
     except(&store, "e1", "send", "work");
+    set(&store, "send", AgentSwitch::Off);
     let connection = rusqlite::Connection::open(store.path()).unwrap();
     forget_inactive(&connection, OWNER, APP).unwrap();
     let rules = store.app_agent_rules(OWNER, APP, &groups).unwrap();
@@ -352,4 +353,51 @@ fn card_276_v010_mail_with_nothing_disabled_starts_at_allow() {
             group.id
         );
     }
+}
+
+#[test]
+fn agent_label_persists_and_older_table_migrates() {
+    let root = crate::test_support::TestTempDir::new("app-agent-rules-label-migrate");
+    let db_path = root.path().join("kernel.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE app_agent_exceptions (
+                    owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, exception_id TEXT NOT NULL,
+                    group_id TEXT NOT NULL, agent_id TEXT NOT NULL, scope_json TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0, last_used_ms INTEGER,
+                    PRIMARY KEY(owner_id, installation_id, exception_id),
+                    UNIQUE(owner_id, installation_id, group_id, agent_id, scope_json));
+                 INSERT INTO app_agent_exceptions
+                   (owner_id, installation_id, exception_id, group_id, agent_id, scope_json, created_at_ms)
+                 VALUES ('alice', 'mail', 'legacy-1', 'send', 'assistant@laptop', '{}', 1);",
+            )
+            .unwrap();
+    }
+    let store = DurableKernelStateStore::open_owned(db_path).unwrap();
+    let groups = [group("send", &["send"], &["reaches_people"])];
+    let exception = AgentException {
+        id: "remote-1".into(),
+        group: "send".into(),
+        agent_id: "assistant@laptop:agent-1".into(),
+        agent_label: Some("Work on Laptop".into()),
+        scope: BTreeMap::new(),
+        created_at_ms: 2,
+        uses: 0,
+        last_used_ms: None,
+    };
+    store
+        .app_agent_rule_command(OWNER, APP, AgentRuleCommand::AddException(exception))
+        .unwrap();
+
+    let rules = store.app_agent_rules(OWNER, APP, &groups).unwrap();
+    assert_eq!(rules.exceptions.len(), 2);
+    assert_eq!(rules.exceptions[0].id, "legacy-1");
+    assert_eq!(rules.exceptions[0].agent_label, None);
+    assert_eq!(rules.exceptions[1].id, "remote-1");
+    assert_eq!(
+        rules.exceptions[1].agent_label.as_deref(),
+        Some("Work on Laptop")
+    );
 }

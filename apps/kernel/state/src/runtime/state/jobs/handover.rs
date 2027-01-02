@@ -213,7 +213,10 @@ impl JobHandoverExt for JobHandover {
             }
         };
         match (self.exec, state.buffer) {
-            (Some(exec), Some(buffer)) => runtime.owned.room_execs.restore_job(exec, buffer)?,
+            (Some(exec), Some(buffer)) => {
+                runtime.owned.room_execs.restore_job(exec, buffer)?;
+                runtime.count_work_of_unknown_start();
+            }
             (None, None) => {}
             (exec, _) => {
                 if let Some(exec) = exec {

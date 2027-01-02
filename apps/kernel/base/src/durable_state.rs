@@ -177,6 +177,8 @@ pub struct DurableKernelStateStore {
     app_request_changed: Arc<tokio::sync::Notify>,
     #[cfg(any(test, feature = "test-support"))]
     app_wake_poll_count: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub after_app_agent_rules_read: crate::test_support::AfterRead,
     agent_lifecycle_committed: Arc<tokio::sync::Notify>,
     event_writes: Arc<DurableEventWriteTracker>,
     deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
@@ -935,6 +937,8 @@ impl DurableKernelStateStore {
             app_request_changed: Arc::new(tokio::sync::Notify::new()),
             #[cfg(any(test, feature = "test-support"))]
             app_wake_poll_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            after_app_agent_rules_read: Default::default(),
             agent_lifecycle_committed: Arc::new(tokio::sync::Notify::new()),
             event_writes,
             deadline_clock,

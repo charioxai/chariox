@@ -54,12 +54,14 @@ impl SessionRuntimeCommandExecutor {
     pub fn with_interaction_answerer(
         &self,
         caller: &crate::runtime::command::KernelCaller,
-        forwarded_assistant_origin: Option<String>,
+        answers_from_elsewhere: Option<
+            crate::runtime::state::kernel_access::delegate::AnswersFromElsewhere,
+        >,
     ) -> Self {
         let mut executor = self.clone();
         executor.store = self
             .store
-            .with_interaction_answerer(caller, forwarded_assistant_origin);
+            .with_interaction_answerer(caller, answers_from_elsewhere);
         executor
     }
 

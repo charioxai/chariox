@@ -58,6 +58,7 @@ pub(super) fn remote_record(source: &Path, script: &str, outputs: &[&str]) -> Re
         memory_mib: None,
         remote: RemoteStage::Idle,
         cancel_cause: None,
+        for_a_guest: None,
     }
 }
 

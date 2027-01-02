@@ -11,14 +11,15 @@ use crate::local::{
 };
 use crate::runtime::state::tool_dispatch::app::view_agent::backend::test_backend;
 use chariox_app_package::RouteSafety;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct Fixture {
-    rig: Rig,
-    context: ViewContext,
+pub(super) struct Fixture {
+    pub(super) rig: Rig,
+    pub(super) context: ViewContext,
 }
 
 /// An App whose release is really installed, with a backend that answers its functions.
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     fixture_with(declared()).await
 }
 
@@ -47,14 +48,23 @@ async fn fixture_of(app_id: &str, declared: Vec<UiActionDeclaration>) -> Fixture
 }
 
 /// What a call came to, and whether a card was shown on the way.
-struct Outcome {
-    code: Option<String>,
-    message: String,
-    asked: bool,
+pub(super) struct Outcome {
+    pub(super) code: Option<String>,
+    pub(super) message: String,
+    pub(super) asked: bool,
 }
 
 impl Fixture {
-    async fn call(&self, name: &str, input: Value, answer: &str) -> Outcome {
+    fn agent_is_the_assistant(&self, is_it: bool) {
+        let mut sessions = self.rig.runtime.owned.session_store.write();
+        let mut room = sessions.get_session(&self.rig.session).unwrap();
+        room.set_assistant(
+            is_it.then(|| crate::session::SessionAssistant::new("Assistant".into())),
+        );
+        sessions.restore_session(room);
+    }
+
+    pub(super) async fn call(&self, name: &str, input: Value, answer: &str) -> Outcome {
         let rig = &self.rig;
         let invoke =
             rig.runtime
@@ -88,7 +98,7 @@ impl Fixture {
 
     async fn request(
         &self,
-        by_agent: bool,
+        setter: RuleSetter,
         change: Option<AppAgentRuleChange>,
     ) -> Result<LocalDaemonResponse, AppRequestErrorCode> {
         let request = match change {
@@ -102,7 +112,7 @@ impl Fixture {
         };
         self.rig
             .runtime
-            .app_agent_rule_request("alice".into(), APP.into(), by_agent, false, request)
+            .app_agent_rule_request("alice".into(), APP.into(), setter, request)
             .await
     }
 
@@ -135,14 +145,41 @@ impl Fixture {
         .await
     }
 
-    async fn set(&self, group: &str, value: AgentSwitch) {
-        self.request(false, Some(switch(group, value)))
+    pub(super) async fn set(&self, group: &str, value: AgentSwitch) {
+        self.request(RuleSetter::Person, Some(switch(group, value)))
             .await
             .unwrap();
     }
 
-    fn runs(&self, name: &str) -> usize {
+    /// The next look at the person's rules still finds what is stored now; then they turn `group`
+    /// off. Ends with the answer.
+    fn the_person_turns_it_off_after_the_next_look(&self, group: &str) -> TurnsOff {
+        let store = self.rig.runtime.owned.durable_state_store.clone();
+        let mut off = Some(AgentRuleCommand::SetSwitch {
+            group: group.into(),
+            value: AgentSwitch::Off,
+        });
+        store.after_app_agent_rules_read.set(Some(Box::new({
+            let store = store.clone();
+            move || {
+                if let Some(off) = off.take() {
+                    store.app_agent_rule_command("alice", APP, off).unwrap();
+                }
+            }
+        })));
+        TurnsOff(store)
+    }
+
+    pub(super) fn runs(&self, name: &str) -> usize {
         test_backend::asked(&self.rig.session, name).len()
+    }
+}
+
+struct TurnsOff(crate::durable_state::DurableKernelStateStore);
+
+impl Drop for TurnsOff {
+    fn drop(&mut self) {
+        self.0.after_app_agent_rules_read.set(None);
     }
 }
 
@@ -250,7 +287,7 @@ async fn always_covers_this_agent_and_this_list_until_the_person_ends_it() {
         "a call that names no list asks"
     );
     let LocalDaemonResponse::AppAgentRules { exceptions, .. } =
-        app.request(false, None).await.unwrap()
+        app.request(RuleSetter::Person, None).await.unwrap()
     else {
         panic!("expected the rules");
     };
@@ -265,7 +302,7 @@ async fn always_covers_this_agent_and_this_list_until_the_person_ends_it() {
     assert_eq!(off.code.as_deref(), Some("TURNED_OFF"));
     app.set("clear", AgentSwitch::Ask).await;
     app.request(
-        false,
+        RuleSetter::Person,
         Some(AppAgentRuleChange::EndException {
             exception_id: exception.exception_id,
         }),
@@ -447,7 +484,7 @@ async fn an_exception_is_not_another_agents() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agent_may_only_make_a_switch_stricter() {
+async fn an_agent_that_does_not_act_for_the_owner_only_makes_a_switch_stricter() {
     let app = fixture().await;
     for (group, value, answer) in [
         (
@@ -473,12 +510,15 @@ async fn an_agent_may_only_make_a_switch_stricter() {
             Err(AppRequestErrorCode::NotFound),
         ),
     ] {
-        let said = app.request(true, Some(switch(group, value))).await;
+        let said = app
+            .request(RuleSetter::AnotherAgent, Some(switch(group, value)))
+            .await;
         assert_eq!(said.map(|_| ()), answer, "{group} {value:?}");
     }
     // Saying Allow where it already runs leaves no trace of a person's word.
     app.set("add", AgentSwitch::Allow).await;
-    let LocalDaemonResponse::AppAgentRules { groups, .. } = app.request(false, None).await.unwrap()
+    let LocalDaemonResponse::AppAgentRules { groups, .. } =
+        app.request(RuleSetter::Person, None).await.unwrap()
     else {
         panic!("expected the rules");
     };
@@ -495,7 +535,140 @@ async fn an_agent_may_only_make_a_switch_stricter() {
     );
 }
 
-/// Grants of agents on another machine: a Room agent's run, one under `/sudo`, an outside agent's.
+/// Row 2776: the owner's agent and an outside one they accepted change a switch as the owner does, also
+/// from another machine that vouches for them, and so does the Assistant. What costs money goes on
+/// asking the person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_that_acts_for_the_owner_loosens_a_switch_but_never_lets_payments_run() {
+    use crate::local::KernelConnectionClass::{ExternalAgent, KernelAgent};
+    use crate::runtime::command::{ForwardedAgent, KernelCallerKind, KernelCommand};
+    let app = fixture().await;
+    let state = &app.rig.runtime;
+    let accepted = state.insert_access_grant_for_test(&app.rig.session);
+    let ask = |class, id: String, vouched: Option<bool>, group: &str, value| {
+        let request = LocalDaemonRequest::SetAppAgentRule(SetAppAgentRuleRequest {
+            installation_id: APP.into(),
+            change: switch(group, value),
+        });
+        let mut command = KernelCommand::from_local_request(
+            format!("loosen-{:016x}", rand::random::<u64>()),
+            None,
+            None,
+            &request,
+        );
+        command.caller.connection_class = Some(class);
+        command.caller.caller_id = id.clone();
+        command.caller.user_id = Some("alice".into());
+        if vouched.is_some() {
+            command.caller.caller_kind = KernelCallerKind::RemoteClient;
+            command.forwarded_for_agent = Some(ForwardedAgent::of(&crate::local::OnBehalfOf {
+                origin_kernel: "laptop".into(),
+                origin_name: None,
+                grant_id: id,
+                harness: "claude".into(),
+                assistant: false,
+                person_asked: false,
+                owners_consent: vouched,
+                agent_id: None,
+            }));
+        }
+        let router = &app.rig.router;
+        async move {
+            match router.dispatch(command, request).await.unwrap() {
+                LocalDaemonResponse::AppAgentRules { .. } => Ok(()),
+                LocalDaemonResponse::AppRequestFailed { code } => Err(code),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let here = format!("reach:{}", app.rig.run.id());
+    for (class, id, vouched) in [
+        (KernelAgent, here.clone(), None),
+        (ExternalAgent, accepted, None),
+        (ExternalAgent, "reach:run-1".into(), Some(true)),
+        (ExternalAgent, "outside-grant".into(), Some(true)),
+    ] {
+        app.set("add", AgentSwitch::Off).await;
+        app.set("clear", AgentSwitch::Off).await;
+        let set = |group, value| ask(class, id.clone(), vouched, group, value);
+        assert_eq!(set("add", AgentSwitch::Allow).await, Ok(()), "{id}");
+        assert!(app
+            .call("add_todo", json!({}), "cancel")
+            .await
+            .code
+            .is_none());
+        assert_eq!(
+            set("clear", AgentSwitch::Allow).await,
+            Err(AppRequestErrorCode::PersonOnly),
+            "{id}"
+        );
+        assert_eq!(set("clear", AgentSwitch::Ask).await, Ok(()), "{id}");
+        assert!(app.call("wipe", json!({"list": "a"}), "cancel").await.asked);
+    }
+
+    app.set("add", AgentSwitch::Off).await;
+    app.agent_is_the_assistant(true);
+    let assistant = |group, value| ask(KernelAgent, here.clone(), None, group, value);
+    assert_eq!(assistant("add", AgentSwitch::Allow).await, Ok(()));
+    assert_eq!(
+        assistant("clear", AgentSwitch::Allow).await,
+        Err(AppRequestErrorCode::PersonOnly),
+        "the Assistant lets no payment run either"
+    );
+    app.set("clear", AgentSwitch::Ask).await;
+    assert!(
+        app.call("wipe", json!({"list": "b"}), "always").await.asked,
+        "the person's own hand"
+    );
+    app.set("clear", AgentSwitch::Off).await;
+    assert_eq!(
+        assistant("clear", AgentSwitch::Ask).await,
+        Err(AppRequestErrorCode::PersonOnly),
+        "nor does it wake the Always the person turned off"
+    );
+    app.agent_is_the_assistant(false);
+
+    app.set("add", AgentSwitch::Off).await;
+    let session = state
+        .owned
+        .session_store
+        .get_session(&app.rig.session)
+        .unwrap();
+    let prompts = &state.owned.prompt_state_owner;
+    prompts.complete_active_prompt_only(&session, app.rig.agent.id());
+    prompts
+        .submit_prompt_of_stopped_start(
+            &session,
+            crate::session::PromptQueueItem::new(
+                "owner-asks",
+                "owner-terminal-attachment",
+                app.rig.agent.id(),
+                "tidy my lists",
+                crate::session::PromptStatus::Running,
+            ),
+        )
+        .unwrap();
+    state
+        .note_someone_writes(
+            &app.rig.session,
+            app.rig.agent.id(),
+            Ok((crate::session::PromptWriter::Guest, None)),
+        )
+        .expect("the turn runs");
+    for (class, id, vouched) in [
+        (KernelAgent, here, None),
+        (ExternalAgent, "reach:run-1".into(), Some(false)),
+        (ExternalAgent, "outside-grant".into(), Some(false)),
+    ] {
+        assert_eq!(
+            ask(class, id.clone(), vouched, "add", AgentSwitch::Allow).await,
+            Err(AppRequestErrorCode::PersonOnly),
+            "{id} on a guest's words"
+        );
+    }
+}
+
+/// Grants of agents on another machine that does not say whose words they work on: a Room agent's run, one under `/sudo`, an outside agent's.
 const FORWARDED_FOR_AGENTS: [&str; 3] = ["reach:run-1", "sudo:window-1", "outside-grant"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -544,7 +717,7 @@ async fn the_cameras_switch_has_only_allow_and_off_and_stored_ask_reads_off() {
             },
         )
         .unwrap();
-    let listed = app.request(false, None).await.unwrap();
+    let listed = app.request(RuleSetter::Person, None).await.unwrap();
     let LocalDaemonResponse::AppAgentRules { groups, .. } = listed else {
         panic!("expected AppAgentRules: {listed:?}");
     };
@@ -555,7 +728,7 @@ async fn the_cameras_switch_has_only_allow_and_off_and_stored_ask_reads_off() {
         "stored Ask on Camera must read as Off, never Allow"
     );
     assert_eq!(
-        app.request(false, Some(switch("add", AgentSwitch::Ask)))
+        app.request(RuleSetter::Person, Some(switch("add", AgentSwitch::Ask)))
             .await
             .unwrap_err(),
         AppRequestErrorCode::InvalidRequest,
@@ -638,8 +811,7 @@ async fn the_cameras_switch_has_only_allow_and_off_and_stored_ask_reads_off() {
         .app_agent_rule_request(
             "guest-user".into(),
             "com.chariox.camera".into(),
-            true,
-            false,
+            RuleSetter::AnotherAgent,
             enable_camera.clone(),
         )
         .await;
@@ -702,7 +874,7 @@ async fn camera_set_access_forwards_person_asked_across_kernels_and_works_for_lo
         kernel_alias: None,
         available_providers: vec![],
         provider_accounts: vec![],
-        capabilities: vec![crate::local::PERSON_ASKED_CAPABILITY.into()],
+        capabilities: vec![],
         accepting_remote_leases: false,
         leased_agent_count: 0,
         local_session_count: 0,
@@ -713,11 +885,13 @@ async fn camera_set_access_forwards_person_asked_across_kernels_and_works_for_lo
     let origin = crate::runtime::kernel_gateway::Origin {
         grant_id: grant_id.clone(),
         harness: "claude".into(),
+        background_work: None,
     };
     let own = app.rig.runtime.owned.config_projection.snapshot();
 
     // 1. Without an active owner prompt in the turn, the origin gateway sets person_asked=false
-    //    for SetAppAgentRule, and both cross-kernel and local callers are refused with person_only.
+    //    for SetAppAgentRule. Another machine that says no more than that is refused with
+    //    person_only; here the kernel knows that no guest wrote, and the agent acts for the owner.
     let session = app
         .rig
         .runtime
@@ -766,10 +940,9 @@ async fn camera_set_access_forwards_person_asked_across_kernels_and_works_for_lo
             .dispatch(local_unasked, enable_camera.clone())
             .await
             .unwrap(),
-        LocalDaemonResponse::AppRequestFailed {
-            code: AppRequestErrorCode::PersonOnly
-        }
+        LocalDaemonResponse::AppAgentRules { .. }
     ));
+    app.set("add", AgentSwitch::Off).await;
 
     // 2. Once the owner writes in the agent's current turn, origin gateway sets person_asked=true
     //    on SetAppAgentRule, and BOTH cross-kernel forwarding and a local KernelAgent caller
@@ -836,7 +1009,8 @@ async fn camera_set_access_forwards_person_asked_across_kernels_and_works_for_lo
         LocalDaemonResponse::AppAgentRules { .. }
     ));
 
-    // 3. If a guest writes into the turn, person_asked drops back to false on the origin gateway.
+    // 3. If a guest writes into the turn, person_asked drops back to false on the origin gateway,
+    //    and the agent no longer switches the camera on here either.
     let _ = app.rig.runtime.note_someone_writes(
         &app.rig.session,
         app.rig.agent.id(),
@@ -853,6 +1027,26 @@ async fn camera_set_access_forwards_person_asked_across_kernels_and_works_for_lo
         !obo_guest_joined.person_asked,
         "origin gateway must set person_asked=false once a guest wrote in the turn"
     );
+    app.set("add", AgentSwitch::Off).await;
+    let mut for_a_guest = crate::runtime::command::KernelCommand::from_local_request(
+        "camera-for-a-guest",
+        None,
+        None,
+        &enable_camera,
+    );
+    for_a_guest.caller.caller_id = grant_id;
+    for_a_guest.caller.connection_class = Some(crate::local::KernelConnectionClass::KernelAgent);
+    for_a_guest.caller.user_id = Some("alice".into());
+    assert!(matches!(
+        app.rig
+            .router
+            .dispatch(for_a_guest, enable_camera)
+            .await
+            .unwrap(),
+        LocalDaemonResponse::AppRequestFailed {
+            code: AppRequestErrorCode::PersonOnly
+        }
+    ));
 }
 
 /// The first machine knows who wrote in the turn, so it tells the second: for a device request and
@@ -869,7 +1063,7 @@ async fn a_passed_on_device_request_says_whether_the_owner_or_a_guest_asked() {
         kernel_alias: None,
         available_providers: vec![],
         provider_accounts: vec![],
-        capabilities: vec![crate::local::PERSON_ASKED_CAPABILITY.into()],
+        capabilities: vec![],
         accepting_remote_leases: false,
         leased_agent_count: 0,
         local_session_count: 0,
@@ -880,6 +1074,7 @@ async fn a_passed_on_device_request_says_whether_the_owner_or_a_guest_asked() {
     let origin = crate::runtime::kernel_gateway::Origin {
         grant_id: format!("reach:{}", app.rig.run.id()),
         harness: "claude".into(),
+        background_work: None,
     };
     let own = runtime.owned.config_projection.snapshot();
     let requests = [
@@ -976,7 +1171,7 @@ async fn a_switch_sends_an_agent_on_another_machine_its_new_list() {
             .remote_extension_manifest_sync()
             .is_some()
     };
-    app.request(false, None).await.unwrap();
+    app.request(RuleSetter::Person, None).await.unwrap();
     assert!(!sent(), "reading the switches sends nothing");
     app.set("clear", AgentSwitch::Off).await;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1078,8 +1273,11 @@ async fn card_276_non_spends_runs_without_card_while_spends_and_stored_rules_hol
         (Some("TURNED_OFF"), false)
     );
     assert_eq!(
-        app.request(true, Some(switch("erase", AgentSwitch::Allow)))
-            .await,
+        app.request(
+            RuleSetter::AnotherAgent,
+            Some(switch("erase", AgentSwitch::Allow))
+        )
+        .await,
         Err(AppRequestErrorCode::PersonOnly)
     );
 }
@@ -1365,4 +1563,196 @@ async fn remote_mail_waits_for_the_phone_even_on_an_unlocked_computer() {
     assert!(outcome.is_ok(), "{outcome:?}");
     assert_eq!(test_backend::asked(&rig.session, "send_mail").len(), 1);
     assert!(open_card(&rig).is_none());
+}
+
+/// Row 2776: an agent finds a payment on Allow and sets it to Allow again, and the person changes it between the agent's
+/// look and its write. What the person set stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_never_writes_over_the_payment_that_the_person_just_changed() {
+    let app = fixture().await;
+    let store = &app.rig.runtime.owned.durable_state_store;
+    for persons in [AgentSwitch::Off, AgentSwitch::Ask] {
+        app.set("clear", AgentSwitch::Allow).await;
+        let looks = Arc::new(AtomicUsize::new(0));
+        store.after_app_agent_rules_read.set(Some(Box::new({
+            let (looks, store) = (Arc::clone(&looks), store.clone());
+            move || {
+                if looks.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let change = AgentRuleCommand::SetSwitch {
+                        group: "clear".into(),
+                        value: persons,
+                    };
+                    store.app_agent_rule_command("alice", APP, change).unwrap();
+                }
+            }
+        })));
+        let agents = app
+            .request(
+                RuleSetter::AgentForTheOwner,
+                Some(switch("clear", AgentSwitch::Allow)),
+            )
+            .await;
+        store.after_app_agent_rules_read.set(None);
+        agents.unwrap();
+        assert!(looks.load(Ordering::Relaxed) > 0, "the agent looked");
+        assert_eq!(switches(&app).await["clear"], persons);
+    }
+}
+
+/// Row 2776: "Always for this agent" sleeps while the person has the payment on Off. An agent does not wake it by asking for
+/// Ask; the person does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_wakes_no_always_for_a_payment_the_person_turned_off() {
+    let app = fixture().await;
+    let list = || json!({"list": "a"});
+    let agent_asks = || {
+        app.request(
+            RuleSetter::AgentForTheOwner,
+            Some(switch("clear", AgentSwitch::Ask)),
+        )
+    };
+    assert!(app.call("wipe", list(), "always").await.asked);
+    app.set("clear", AgentSwitch::Off).await;
+    assert_eq!(
+        agent_asks().await.err(),
+        Some(AppRequestErrorCode::PersonOnly)
+    );
+    let off = app.call("wipe", list(), "cancel").await;
+    assert_eq!(
+        (off.code.as_deref(), off.asked),
+        (Some("TURNED_OFF"), false)
+    );
+    assert_eq!(app.runs("wipe"), 1, "only the call the person said yes to");
+
+    // What the next start of the kernel reads.
+    let path = app.rig.runtime.owned.durable_state_store.path();
+    let stored = crate::durable_state::DurableKernelStateStore::open(path.to_path_buf())
+        .unwrap()
+        .app_agent_rules("alice", APP, &app.context.facts.groups)
+        .unwrap();
+    assert_eq!(stored.switches["clear"], AgentSwitch::Off);
+    let [always] = stored.exceptions.try_into().unwrap();
+
+    // The person's own Ask wakes it.
+    app.set("clear", AgentSwitch::Ask).await;
+    let woken = app.call("wipe", list(), "cancel").await;
+    assert_eq!((woken.code.as_deref(), woken.asked), (None, false));
+
+    // Without one an agent may set Ask again: every payment asks the person.
+    app.set("clear", AgentSwitch::Off).await;
+    let end = AppAgentRuleChange::EndException {
+        exception_id: always.id,
+    };
+    app.request(RuleSetter::Person, Some(end)).await.unwrap();
+    agent_asks().await.unwrap();
+    assert!(app.call("wipe", list(), "cancel").await.asked);
+    assert_eq!(app.runs("wipe"), 2);
+}
+
+/// Row 2776: the same when the person turns it off between the agent's look and its write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_wakes_no_always_that_the_person_turns_off_meanwhile() {
+    let app = fixture().await;
+    assert!(app.call("wipe", json!({"list": "a"}), "always").await.asked);
+    app.set("clear", AgentSwitch::Allow).await;
+    let agents = {
+        let _off = app.the_person_turns_it_off_after_the_next_look("clear");
+        app.request(
+            RuleSetter::AgentForTheOwner,
+            Some(switch("clear", AgentSwitch::Ask)),
+        )
+        .await
+    };
+    assert_eq!(agents.err(), Some(AppRequestErrorCode::PersonOnly));
+    assert_eq!(switches(&app).await["clear"], AgentSwitch::Off);
+    let off = app.call("wipe", json!({"list": "a"}), "cancel").await;
+    assert_eq!(off.code.as_deref(), Some("TURNED_OFF"));
+    assert_eq!(app.runs("wipe"), 1, "only the call the person said yes to");
+}
+
+/// Row 2776: a call that an "Always" covers looked at the person's rules, and they turn the group off before it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_persons_off_stops_a_call_that_an_always_was_about_to_let_through() {
+    let app = fixture().await;
+    let list = || json!({"list": "a"});
+    assert!(app.call("wipe", list(), "always").await.asked);
+    let stopped = {
+        let _off = app.the_person_turns_it_off_after_the_next_look("clear");
+        app.call("wipe", list(), "cancel").await
+    };
+    assert_eq!(
+        (stopped.code.as_deref(), stopped.asked),
+        (Some("TURNED_OFF"), false)
+    );
+    assert_eq!(app.runs("wipe"), 1, "only the call the person said yes to");
+
+    app.set("clear", AgentSwitch::Ask).await;
+    let woken = app.call("wipe", list(), "cancel").await;
+    assert_eq!((woken.code.as_deref(), woken.asked), (None, false));
+    assert_eq!(app.runs("wipe"), 2, "the person's own Ask wakes it");
+}
+
+/// Row 2776: the person answers "Always" and turns the group off before that is kept. Nothing runs, and nothing is left
+/// that a later Ask would wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_persons_off_leaves_no_always_of_a_card_answered_just_before() {
+    let app = fixture().await;
+    let rig = &app.rig;
+    let list = || json!({"list": "a"});
+    let invoke =
+        rig.runtime
+            .invoke_declared(rig.run.id(), &rig.agent, &app.context, "wipe", list());
+    let (outcome, off) = tokio::join!(invoke, async {
+        let card = pending_card(rig).await.expect("the person is asked");
+        let off = app.the_person_turns_it_off_after_the_next_look("clear");
+        rig.runtime
+            .resolve_runtime_interaction(&rig.session, card.id(), "always", None)
+            .await
+            .unwrap();
+        off
+    });
+    assert_eq!(outcome.unwrap_err().code, "TURNED_OFF");
+    assert_eq!(app.runs("wipe"), 0);
+    drop(off);
+
+    app.set("clear", AgentSwitch::Ask).await;
+    let next = app.call("wipe", list(), "always").await;
+    assert!(next.asked, "the person is asked again");
+    let kept = app.call("wipe", list(), "cancel").await;
+    assert_eq!((kept.code.as_deref(), kept.asked), (None, false));
+    assert_eq!(app.runs("wipe"), 2);
+}
+
+/// Row 2776: all switches at once, a payment among them. The agent is refused, and none has changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_change_of_all_switches_changes_none() {
+    let app = fixture_of(
+        "com.chariox.camera",
+        vec![action("camera_capture_photo"), action("pay")],
+    )
+    .await;
+    app.set("*", AgentSwitch::Off).await;
+    assert_eq!(
+        app.request(
+            RuleSetter::AgentForTheOwner,
+            Some(switch("*", AgentSwitch::Allow))
+        )
+        .await
+        .unwrap_err(),
+        AppRequestErrorCode::PersonOnly
+    );
+    for (group, value) in switches(&app).await {
+        assert_eq!(value, AgentSwitch::Off, "{group}");
+    }
+}
+
+async fn switches(app: &Fixture) -> std::collections::BTreeMap<String, AgentSwitch> {
+    let listed = app.request(RuleSetter::Person, None).await.unwrap();
+    let LocalDaemonResponse::AppAgentRules { groups, .. } = listed else {
+        panic!("expected AppAgentRules: {listed:?}");
+    };
+    groups
+        .into_iter()
+        .map(|group| (group.id, group.value))
+        .collect()
 }

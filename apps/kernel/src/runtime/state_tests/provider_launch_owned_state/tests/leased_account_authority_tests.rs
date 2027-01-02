@@ -87,6 +87,7 @@ async fn leased_account_authority_preserves_prompt_admission_and_queue() {
             vec![],
             Default::default(),
             None,
+            false,
         );
     let _ = admitted.expect("leased prompt admission must keep the account");
     let agent = runtime

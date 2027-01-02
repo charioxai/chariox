@@ -83,9 +83,11 @@ impl KernelRuntimeState {
         )
     }
 
+    /// `for_a_guest`: `job_acts_for_a_guest` of the command, kept with a job it opens.
     pub async fn run_command_for_client(
         &self,
         caller: &KernelCaller,
+        for_a_guest: Option<bool>,
         request: RunCommandRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         self.authorize_current_external_command()?;
@@ -136,6 +138,7 @@ impl KernelRuntimeState {
                     owner,
                     None,
                     actor,
+                    None,
                     false,
                     request.operation,
                 )
@@ -165,6 +168,7 @@ impl KernelRuntimeState {
                     session.owner_user_id(),
                     Some(directory),
                     actor,
+                    for_a_guest,
                     owner_gateway_reach,
                     request.operation,
                 )
@@ -190,6 +194,7 @@ impl KernelRuntimeState {
                         session.owner_user_id(),
                         Some(directory),
                         actor,
+                        None,
                         false,
                         request.operation,
                     )
@@ -208,6 +213,7 @@ impl KernelRuntimeState {
         owner: &str,
         root: Option<&Path>,
         actor: TerminalActor,
+        for_a_guest: Option<bool>,
         owner_gateway_reach: bool,
         operation: Operation,
     ) -> Result<ResultData, DaemonError> {
@@ -260,6 +266,7 @@ impl KernelRuntimeState {
                     &command,
                     std::sync::Arc::new(self.clone()),
                     actor,
+                    for_a_guest,
                     timeout_ms,
                     deadline_unix_ms,
                     stdin_file.as_deref(),
@@ -290,6 +297,7 @@ impl KernelRuntimeState {
                     Some(std::sync::Arc::new(self.clone())),
                     actor,
                     agent_run_id,
+                    for_a_guest,
                     owner_gateway_reach,
                 )?;
                 return opened(id);
@@ -417,12 +425,17 @@ impl KernelRuntimeState {
             .await?;
         let session = self.owned.session_store.get_session(&session_id)?;
         let scope = agent_scope(&session_id, leased_agent_id);
+        let for_a_guest = match &actor {
+            TerminalActor::Agent(id) => Some(self.starts_work_for_a_guest(id)),
+            TerminalActor::User => Some(false),
+        };
         self.run_command_operation(
             &session_id,
             &scope,
             session.owner_user_id(),
             Some(&directory),
             actor,
+            for_a_guest,
             false,
             operation,
         )

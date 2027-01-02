@@ -1389,7 +1389,7 @@ impl KernelRuntimeState {
         let op = params["op"].as_str().unwrap_or_default().to_owned();
         let acting_tab = params["tab_id"].as_str().map(str::to_owned);
         params["_download_session"] = serde_json::json!(agent.session_id());
-        apply_assistant_browser_scope(&mut params, &op, run.is_assistant());
+        apply_assistant_browser_scope(&mut params, &op, self.uses_the_persons_tabs(run));
         let mut payload = if params["op"] == "wait" {
             self.kernel_browser_wait(&user, admission, params).await?
         } else {
@@ -1407,6 +1407,16 @@ impl KernelRuntimeState {
         );
         image_for_mcp(&mut payload);
         Ok(RuntimeToolResult { ok: true, payload })
+    }
+
+    /// The person's tabs are an Assistant's own while no guest wrote in its turn. Another agent opens
+    /// a page there for the person (`open_page_for_person`).
+    pub fn uses_the_persons_tabs(&self, run: &crate::provider::RuntimeProviderRun) -> bool {
+        self.opens_the_persons_page
+            || run.is_assistant()
+                && run
+                    .agent_instance_id()
+                    .is_some_and(|agent| self.agent_acts_in_the_owners_place(agent))
     }
 }
 /// The host puts a screenshot's PNG under `data_base64`; MCP delivery turns `image_base64` into one
@@ -1455,7 +1465,8 @@ impl KernelRuntimeState {
 
 /// Row 1373: an Assistant works directly for the person, so tabs it opens belong to the
 /// person's Browser scope (`owner_room_id: null`) and come to front rather than hiding
-/// behind the person's current tab. Regular Room agents stay Room-scoped and backgrounded.
+/// behind the person's current tab. Regular Room agents stay Room-scoped and backgrounded, except
+/// for a page they open for the person (`open_page_for_person`).
 pub fn apply_assistant_browser_scope(params: &mut serde_json::Value, op: &str, is_assistant: bool) {
     if let Some(object) = params.as_object_mut() {
         object.remove("_person_tab");

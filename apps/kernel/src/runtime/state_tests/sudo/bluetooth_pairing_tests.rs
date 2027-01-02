@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1079 & Row 2248: the owner and the owner's own agents pair Bluetooth devices without a
 //! pre-pair confirmation card, and the owner's own agents can answer a device-initiated code or
-//! confirmation card. Outside agents and guests still wait for the owner's yes and cannot answer
-//! pairing cards. Nothing is trusted before pairing finishes.
+//! confirmation card. So can an outside agent while the owner accepts it (row 2776). Other outside
+//! agents and guests still wait for the owner's yes and cannot answer pairing cards. Nothing is
+//! trusted before pairing finishes.
 use super::tests::fixture;
 use crate::device::bluetooth_tests::{comparing_phone, entering_phone, just_works_phone, Phone};
 use crate::local::{
@@ -275,7 +276,7 @@ async fn an_owners_agent_can_answer_a_bluetooth_devices_code_and_confirmation_ca
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_external_agents_pairing_still_waits_for_the_owners_card_and_cannot_answer_codes() {
+async fn an_unaccepted_external_agents_pairing_waits_for_the_owners_card_and_cannot_answer_codes() {
     crate::test_support::isolated_env_test!();
     let f = fixture();
     let state = &f.state;
@@ -345,11 +346,16 @@ async fn an_external_agents_pairing_still_waits_for_the_owners_card_and_cannot_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_callers_pairing_still_waits_for_the_owners_card_and_cannot_answer_codes() {
     crate::test_support::isolated_env_test!();
+    a_guests_pairing_waits(KernelConnectionClass::KernelAgent).await;
+    a_guests_pairing_waits(KernelConnectionClass::ExternalAgent).await;
+}
+
+async fn a_guests_pairing_waits(class: KernelConnectionClass) {
     let f = fixture();
     let state = &f.state;
     let phone = just_works_phone().await;
     let owner = state.owned.config_projection.local_owner_user_id();
-    let guest = guest_caller(KernelConnectionClass::KernelAgent);
+    let guest = guest_caller(class);
 
     let answer = async {
         let open = card(state, &owner).await;
@@ -370,7 +376,7 @@ async fn a_guest_callers_pairing_still_waits_for_the_owners_card_and_cannot_answ
         });
         let mut guest_answer =
             KernelCommand::from_local_request("guest-answer", None, None, &answer_req);
-        guest_answer.caller.connection_class = Some(KernelConnectionClass::KernelAgent);
+        guest_answer.caller.connection_class = Some(class);
         guest_answer.caller.caller_id = "reach:fake-guest-run".into();
         guest_answer.caller.user_id = Some("room-guest-user".into());
         assert!(
@@ -452,8 +458,9 @@ async fn forwarded_outside_agent_with_terminal_class_waits_for_owners_card_and_p
     let owner = state.owned.config_projection.local_owner_user_id();
     let mut forwarded_outside = caller(KernelConnectionClass::Terminal);
     forwarded_outside.caller.user_id = Some(owner.clone());
-    forwarded_outside.forwarded_for_agent =
-        Some(crate::runtime::command::ForwardedAgent::OutsideChariox);
+    forwarded_outside.forwarded_for_agent = Some(crate::runtime::command::ForwardedAgent::of(
+        &crate::local::test_support::outside_agent_there(None),
+    ));
 
     let answer = async {
         let open = card(state, &owner).await;
@@ -505,6 +512,7 @@ async fn forwarded_owners_own_agent_pairs_without_card_and_can_answer_device_cod
         kernel: "kernel-laptop".into(),
         grant_id: "reach:run-1".into(),
         person_asked: true,
+        owners_consent: None,
     });
 
     // 1. Just Works pairing succeeds with no card.
@@ -543,6 +551,7 @@ async fn forwarded_owners_own_agent_pairs_without_card_and_can_answer_device_cod
             kernel: "kernel-laptop".into(),
             grant_id: "reach:run-1".into(),
             person_asked: true,
+            owners_consent: None,
         });
         f.router.dispatch(cmd, answer_req).await.unwrap();
     };
@@ -575,6 +584,7 @@ async fn a_forwarded_agent_without_the_owners_words_pairs_with_no_card_but_answe
             kernel: "kernel-laptop".into(),
             grant_id: "reach:run-1".into(),
             person_asked: false,
+            owners_consent: None,
         });
         command
     };
@@ -641,4 +651,189 @@ async fn a_forwarded_agent_without_the_owners_words_pairs_with_no_card_but_answe
         .unwrap();
     assert!(!keyboard.paired);
     assert!(!trusted(&phone));
+}
+
+/// An outside agent that the owner accepted, by the grant it came in with.
+fn accepted_caller(
+    f: &super::tests::Fixture,
+    request: &LocalDaemonRequest,
+) -> (String, KernelCommand) {
+    let grant = f.state.insert_access_grant_for_test(&f.request.session_id);
+    (grant.clone(), outside_caller(f, &grant, request))
+}
+
+fn outside_caller(
+    f: &super::tests::Fixture,
+    grant: &str,
+    request: &LocalDaemonRequest,
+) -> KernelCommand {
+    let mut caller = KernelCommand::from_local_request("bluetooth-outside", None, None, request);
+    caller.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+    caller.caller.caller_id = grant.into();
+    caller.caller.user_id = Some(f.state.owned.config_projection.local_owner_user_id());
+    caller
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_outside_agent_pairs_without_a_card_and_answers_the_devices_code() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let state = &f.state;
+    let owner = state.owned.config_projection.local_owner_user_id();
+    let (grant, caller) = accepted_caller(
+        &f,
+        &LocalDaemonRequest::Device(DeviceRequest { command: pair() }),
+    );
+
+    let phone = just_works_phone().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state.device_request_for_caller(&phone.services, &caller, pair()),
+    )
+    .await
+    .expect("no card waits for the owner")
+    .unwrap();
+    assert!(trusted(&phone));
+
+    let phone = entering_phone().await;
+    let answer = async {
+        let open = card(state, &owner).await;
+        let request = LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+            session_id: ACCESS_INTERACTION_SCOPE.into(),
+            interaction_id: open.id().into(),
+            choice_id: "code".into(),
+            custom_reply: Some("004321".into()),
+            username: None,
+            passkey: None,
+            passkey_remember_minutes: None,
+            files: None,
+        });
+        let not_accepted = outside_caller(&f, "no-such-grant", &request);
+        assert!(f
+            .router
+            .dispatch(not_accepted, request.clone())
+            .await
+            .is_err());
+        f.router
+            .dispatch(outside_caller(&f, &grant, &request), request)
+            .await
+            .expect("it answers the code of the device it pairs");
+    };
+    let (result, ()) = tokio::join!(
+        state.device_request_for_caller(&phone.services, &caller, pair()),
+        answer
+    );
+    result.unwrap();
+    assert!(trusted(&phone));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_that_waits_for_an_answer_ends_when_the_owner_takes_the_acceptance_back() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let state = &f.state;
+    let owner = state.owned.config_projection.local_owner_user_id();
+    let (grant, caller) = accepted_caller(
+        &f,
+        &LocalDaemonRequest::Device(DeviceRequest { command: pair() }),
+    );
+    let phone = comparing_phone().await;
+    let taken_back = async {
+        card(state, &owner).await;
+        state
+            .revoke_kernel_access(Some(&owner), Some(&grant), "test_done")
+            .unwrap();
+    };
+    let (_, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            state.device_request_for_caller(&phone.services, &caller, pair()),
+            taken_back
+        )
+    })
+    .await
+    .expect("the question ends with the acceptance");
+    assert!(!trusted(&phone));
+    assert!(state.open_kernel_wide_inbox_interactions(&owner).is_empty());
+
+    // From now on it asks the owner first, like any agent the owner did not accept.
+    let phone = just_works_phone().await;
+    let answer = async {
+        let open = card(state, &owner).await;
+        state
+            .resolve_terminal_runtime_interaction(
+                ACCESS_INTERACTION_SCOPE,
+                open.id(),
+                "do_not_pair",
+                None,
+                Some(&owner),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        state.device_request_for_caller(&phone.services, &caller, pair()),
+        answer
+    );
+    result.unwrap_err();
+    assert!(!trusted(&phone));
+}
+
+/// The same for an outside agent on another machine: that machine tells this one that the acceptance
+/// ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_begun_from_another_machine_ends_with_the_acceptance_there() {
+    crate::test_support::isolated_env_test!();
+    let f = fixture();
+    let state = &f.state;
+    let owner = state.owned.config_projection.local_owner_user_id();
+    let sender = crate::local::test_support::outside_agent_there(Some(true));
+    let request = LocalDaemonRequest::Device(DeviceRequest { command: pair() });
+    let taken_back = async {
+        card(state, &owner).await;
+        crate::transport::relay_client::forwarded_answer_to(
+            &f.router,
+            &owner,
+            &sender,
+            "taken-back",
+            LocalDaemonRequest::RevokeKernelAccessGrant(
+                crate::local::RevokeKernelAccessGrantRequest {
+                    grant_id: Some(sender.grant_id.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    };
+    let phone = comparing_phone().await;
+    // What the forwarded request leaves here (`keep_remote_requester`).
+    state
+        .owned
+        .kernel_access
+        .lock()
+        .unwrap()
+        .remote_requesters
+        .insert(
+            "laptop:grant-there".into(),
+            crate::runtime::kernel_access::RemoteRequester {
+                origin_name: "laptop".into(),
+                harness: sender.harness.clone(),
+                lease_until: std::time::Instant::now() + std::time::Duration::from_secs(45),
+                accepted: true,
+                silent: false,
+            },
+        );
+    let mut caller = KernelCommand::from_local_request("from-the-laptop", None, None, &request);
+    caller.caller.connection_class = Some(KernelConnectionClass::Terminal);
+    caller.caller.user_id = Some(owner.clone());
+    caller.forwarded_for_agent = Some(crate::runtime::command::ForwardedAgent::of(&sender));
+    let (_, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            state.device_request_for_caller(&phone.services, &caller, pair()),
+            taken_back
+        )
+    })
+    .await
+    .expect("the question ends with the acceptance");
+    assert!(!trusted(&phone));
+    assert!(state.open_kernel_wide_inbox_interactions(&owner).is_empty());
 }

@@ -142,6 +142,8 @@ impl KernelRuntimeState {
                 })
             }
             ENVIRONMENT_UPDATE => {
+                self.require_owners_consent_of_agent(&context.agent_id)
+                    .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
                 let entries = arguments
                     .get("entries")
                     .map(|entries| {
@@ -216,6 +218,8 @@ impl KernelRuntimeState {
                 serde_json::json!({ "stored": stored })
             }
             ENVIRONMENT_USE_VAULT_ENTRY => {
+                self.require_owners_consent_of_agent(&context.agent_id)
+                    .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
                 let text = |key: &str| {
                     arguments
                         .get(key)

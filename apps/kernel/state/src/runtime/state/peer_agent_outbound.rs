@@ -363,16 +363,17 @@ impl KernelRuntimeState {
                 message,
                 urgent,
                 reply_requested,
-            } => RelayPeerRequest::PeerAgentMessage {
-                protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+            } => RelayPeerRequest::peer_agent_message(
                 request_id,
-                sender: caller.stamp,
+                caller.stamp,
                 target,
                 message,
                 urgent,
                 reply_requested,
-                caller_authority: caller.authority,
-            },
+                caller.authority,
+                self.owner_consent_of_agent(sender.id())
+                    .carries_owners_consent(),
+            ),
             PeerAgentCall::Cancel => RelayPeerRequest::PeerAgentCancel {
                 protocol_version: PEER_AGENT_PROTOCOL_VERSION,
                 request_id,

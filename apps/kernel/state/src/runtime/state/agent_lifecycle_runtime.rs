@@ -248,7 +248,9 @@ impl KernelRuntimeOwnedState {
                     .map_err(|_| ledger::error("task cancellation context encoding failed"))?;
                 context.push_str(&format!("\n<chariox-owner-cancellations>The work and waits below were cancelled. Keep that work cancelled. After handling each notice, use chariox.events.ack with its sequence and handled:true; do not restart that work or send a courtesy reply.\n{notices}\n</chariox-owner-cancellations>"));
             }
-            if let Some(queued) = self.queued_messages_notice(room, agent)? {
+            if let Some(queued) =
+                self.queued_messages_notice_for_turn(room, agent, task.for_a_guest)?
+            {
                 context.push('\n');
                 context.push_str(&queued);
             }

@@ -488,6 +488,9 @@ impl KernelRuntimeState {
             hidden_system_context: owned
                 .hidden_context_with_instructions(agent_id, prompt.hidden_system_context())?,
             attachments,
+            for_a_guest: (self.is_a_guests_message(prompt)
+                || self.starts_work_for_a_guest(agent_id))
+            .then_some(true),
         };
         let prepared = self
             .with_app_side_effect(|app| {
@@ -1745,6 +1748,9 @@ impl KernelRuntimeState {
                 operation: "serialize remote steering prompt attachments",
                 message: error.to_string(),
             })??;
+            let for_a_guest = (self.is_a_guests_message(&prepared.prompt)
+                || self.starts_work_for_a_guest(&target_agent_id))
+            .then_some(true);
             self.with_app_side_effect(|app| {
                 self.authorize_prompt_command(authority)?;
                 let current = owned
@@ -1784,12 +1790,18 @@ impl KernelRuntimeState {
                     remote_execution.leased_agent_id.clone(),
                 )?;
                 let relay_config = app.relay_config_for_remote_execution(&remote_execution);
-                Ok((prepared, attachments, remote_execution, relay_config))
+                Ok((
+                    prepared,
+                    attachments,
+                    for_a_guest,
+                    remote_execution,
+                    relay_config,
+                ))
             })
             .await
         }
         .await;
-        let (prepared, attachments, remote_execution, relay_config) = match ready {
+        let (prepared, attachments, for_a_guest, remote_execution, relay_config) = match ready {
             Ok(ready) => ready,
             Err(error) => {
                 // Nothing was sent. The turn may have ended while the message waited for its place.
@@ -1811,6 +1823,7 @@ impl KernelRuntimeState {
                 prepared.prompt.hidden_system_context(),
             )?,
             attachments,
+            for_a_guest,
         };
 
         self.authorize_prompt_command(authority)?;
@@ -2403,6 +2416,7 @@ struct RemoteQueuedPromptSteerPayload {
     prompt: String,
     hidden_system_context: String,
     attachments: Vec<crate::transport::relay_peer::RelayPromptAttachment>,
+    for_a_guest: Option<bool>,
 }
 
 fn remote_queued_steer_failure_is_definitely_unaccepted(error: &DaemonError) -> bool {
@@ -2479,6 +2493,7 @@ async fn send_remote_queued_prompt_steer(
                 prompt: payload.prompt.clone(),
                 hidden_system_context: payload.hidden_system_context.clone(),
                 attachments: payload.attachments.clone(),
+                for_a_guest: payload.for_a_guest,
             },
             crate::transport::relay_ports::PeerRequestTimeout::Fixed(
                 crate::boundary_constants::LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT,

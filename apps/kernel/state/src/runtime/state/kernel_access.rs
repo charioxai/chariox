@@ -297,7 +297,16 @@ impl KernelRuntimeState {
         id: Option<&str>,
         reason: &str,
     ) -> Result<usize, DaemonError> {
-        self.revoke_access(owner, id, reason, false)
+        let revoked = self.revoke_access(owner, id, reason, false)?;
+        // Another machine names the grant it knew. The agent may have been attached again since,
+        // under a new grant of the same approved identity.
+        let Some(ended) = id.filter(|_| revoked == 0) else {
+            return Ok(revoked);
+        };
+        match recorded_identity_behind(&self.owned.durable_state_store, ended)? {
+            Some(identity) => self.revoke_access(owner, Some(&identity), reason, false),
+            None => Ok(0),
+        }
     }
 
     /// The kernel stops. Holders waiting on events receive a shutdown
@@ -346,6 +355,9 @@ impl KernelRuntimeState {
     /// identities reload so restarted holders can re-attach after a reboot.
     pub fn restore_kernel_access_grants(&self) -> Result<usize, DaemonError> {
         let durable_identities = recorded_durable_identities(&self.owned.durable_state_store)?;
+        let taken_back = taken_back::recorded(&self.owned.durable_state_store)?;
+        let known =
+            taken_back::known_before_the_stop(&self.owned.durable_state_store, &taken_back)?;
         {
             let mut state = self
                 .owned
@@ -353,6 +365,8 @@ impl KernelRuntimeState {
                 .lock()
                 .expect("access state poisoned");
             state.durable_identities = durable_identities;
+            state.taken_back = taken_back;
+            state.remote_requesters = known;
         }
         let mut restored = 0;
         for recorded in recorded_access_grants(&self.owned.durable_state_store)? {
@@ -574,6 +588,7 @@ impl KernelRuntimeState {
         for grant in revoked {
             job_cover::remove_job_files(&grant.covered_jobs);
             self.retire_notification_grants(Some(&grant.summary.grant_id));
+            self.end_work_of_grant(&grant.summary.grant_id);
             if let Err(error) = self.end_grant(OwedEnd {
                 grant: grant.summary,
                 covered: grant.covered,
@@ -632,6 +647,7 @@ impl KernelRuntimeState {
 
     pub fn sweep_kernel_access_at(&self, now: Instant) {
         self.sweep_sudo();
+        self.sweep_silent_machines(now);
         self.sweep_reach_covered_jobs();
         // A job's grant ends with the run that started the job, whether or not a wait is
         // pending: its inbox then holds the ending receipt and follows nothing more.
@@ -654,7 +670,6 @@ impl KernelRuntimeState {
             .kernel_access
             .lock()
             .expect("access state poisoned");
-        state.remote_requesters.retain(|_, remote| remote.live(now));
         let expired = state
             .grants
             .iter()
@@ -697,6 +712,7 @@ impl KernelRuntimeState {
         for (grant, reason) in removed {
             job_cover::remove_job_files(&grant.covered_jobs);
             self.retire_notification_grants(Some(&grant.summary.grant_id));
+            self.end_work_of_grant(&grant.summary.grant_id);
             self.cancel_access_prompt(&grant.summary, "extension");
             let _ = self.end_grant(OwedEnd {
                 grant: grant.summary,
@@ -1850,14 +1866,18 @@ pub fn access_request_error(code: &str, message: String) -> DaemonError {
 
 pub mod cover;
 pub mod delegate;
+pub mod guest_turn_gate;
 pub mod job_cover;
+pub mod outside_agent;
 #[cfg(test)]
 pub mod owner_authority_tests;
 pub mod policy;
 pub use policy::{
-    is_agent_messages_write, is_decided_by_agent_switches, is_sms_send, restricted_request,
+    ends_with_the_acceptance, is_agent_messages_write, is_decided_by_agent_switches, is_sms_send,
+    puts_the_call_agent_on, restricted_request,
 };
 pub mod reach;
+pub mod taken_back;
 
 /// The last durable grant state: a live until-exit grant, or covered-process
 /// ends still owed after a recorded grant end.
@@ -2000,6 +2020,22 @@ pub fn recorded_durable_identities(
         }
     }
     Ok(recorded)
+}
+
+/// The durable identity that grant `id` stood on, also when the grant has ended.
+fn recorded_identity_behind(
+    store: &crate::durable_state::DurableKernelStateStore,
+    id: &str,
+) -> Result<Option<String>, DaemonError> {
+    Ok(store
+        .load_events_by_kind("kernel_access.grant")?
+        .into_iter()
+        .filter(|event| event.subject_id.as_deref() == Some(id))
+        .find_map(|event| {
+            event.payload["grant"]["durable_identity_id"]
+                .as_str()
+                .map(str::to_owned)
+        }))
 }
 
 /// Ids of the grants whose holder has not been confirmed gone (the same rule as

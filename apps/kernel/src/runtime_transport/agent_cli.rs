@@ -17,13 +17,21 @@ pub(crate) use crate::runtime::state::job_kernel_access::{job_authenticator, JOB
 /// Who an admitted credential speaks for.
 #[derive(Clone)]
 pub(super) enum Holder {
-    Run(String),
+    /// `work`: the job or watched process of the run's agent that the credential names. One of the
+    /// run itself, or from before jobs were named, names none.
+    Run {
+        id: String,
+        work: Option<String>,
+    },
     Job(String),
 }
 
 /// A holder whose run or job is still running. Both payloads are boxed to keep the enum compact.
 pub(super) enum Live {
-    Run(Box<RuntimeProviderRun>),
+    Run {
+        run: Box<RuntimeProviderRun>,
+        work: Option<String>,
+    },
     Job {
         job: Box<LaunchIntent>,
         agent: String,
@@ -42,14 +50,21 @@ pub(super) fn admit(router: &CommandRouter, authorization: &str) -> Option<Holde
         state.job_room_agent(&job.session_id)?;
         return Some(Holder::Job(exec_id.to_string()));
     }
-    let (run_id, signature) = signed(presented.strip_prefix(PREFIX)?)?;
+    let (named, signature) = signed(presented.strip_prefix(PREFIX)?)?;
+    let (run_id, work) = match named.split_once('.') {
+        Some((run_id, work)) => (run_id, Some(work)),
+        None => (named, None),
+    };
     let run = router.active_agent_cli_run(run_id)?;
-    authenticator(&run)?.verify_slice(&signature).ok()?;
-    Some(Holder::Run(run_id.to_string()))
+    authenticator(&run, work)?.verify_slice(&signature).ok()?;
+    Some(Holder::Run {
+        id: run_id.to_string(),
+        work: work.map(str::to_string),
+    })
 }
 
 fn signed(credential: &str) -> Option<(&str, Vec<u8>)> {
-    let (id, signature) = credential.split_once('.')?;
+    let (id, signature) = credential.rsplit_once('.')?;
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(signature)
         .ok()?;
@@ -59,9 +74,10 @@ fn signed(credential: &str) -> Option<(&str, Vec<u8>)> {
 impl Holder {
     pub(super) fn live(&self, router: &CommandRouter) -> Option<Live> {
         match self {
-            Self::Run(run_id) => router
-                .active_agent_cli_run(run_id)
-                .map(|run| Live::Run(Box::new(run))),
+            Self::Run { id, work } => router.active_agent_cli_run(id).map(|run| Live::Run {
+                run: Box::new(run),
+                work: work.clone(),
+            }),
             Self::Job(exec_id) => {
                 let state = router.runtime_state();
                 let job = state.running_job(exec_id)?;
@@ -79,7 +95,7 @@ impl Live {
     /// The one Room the credential speaks in.
     pub(super) fn session_id(&self) -> &str {
         match self {
-            Self::Run(run) => run.session_id(),
+            Self::Run { run, .. } => run.session_id(),
             Self::Job { job, .. } => &job.session_id,
         }
     }
@@ -121,22 +137,30 @@ impl Live {
 
     pub(super) fn run(&self) -> Option<&RuntimeProviderRun> {
         match self {
-            Self::Run(run) => Some(run.as_ref()),
+            Self::Run { run, .. } => Some(run.as_ref()),
             Self::Job { .. } => None,
+        }
+    }
+
+    /// The job or watched process that speaks, when it says whose words started it.
+    fn work(&self) -> Option<String> {
+        match self {
+            Self::Run { work, .. } => work.clone(),
+            Self::Job { job, .. } => job.for_a_guest.map(|_| job.exec_id.clone()),
         }
     }
 
     /// Separates the command ids of different holders in the receipt cache.
     pub(super) fn cache_scope(&self) -> String {
         match self {
-            Self::Run(run) => format!("agent:{}", run.id()),
+            Self::Run { run, .. } => format!("agent:{}", run.id()),
             Self::Job { job, .. } => format!("job:{}", job.exec_id),
         }
     }
 
     pub(super) fn caller(&self) -> KernelCaller {
         match self {
-            Self::Run(run) => caller(run),
+            Self::Run { run, .. } => caller(run, self.work()),
             // The Room's owner placed the job here (through the owner's gateway). It acts
             // for the owner as its Room's agent, so the same fences keep it in that Room.
             Self::Job { job, agent } => {
@@ -146,6 +170,7 @@ impl Live {
                 caller.caller_kind = KernelCallerKind::Metaagent;
                 caller.user_id = Some(job.owner_user_id.clone());
                 caller.metaagent_id = Some(agent.clone());
+                caller.background_work = self.work();
                 caller
             }
         }
@@ -162,7 +187,7 @@ impl Live {
     ) -> Result<KernelCaller, KernelTransportError> {
         let state = router.runtime_state();
         let reach = match self {
-            Self::Run(run) => state.reach_caller_for_run(run.id()),
+            Self::Run { run, .. } => state.reach_caller_for_run(run.id()),
             Self::Job { job, .. } => {
                 if !job.owner_gateway_reach {
                     return Err(KernelTransportError {
@@ -191,12 +216,18 @@ impl Live {
                 }
             }
         })?;
+        let work = self.work();
         if let Some(request) = request {
             state
-                .authorize_gateway_request(&reach.id, request)
+                .authorize_gateway_request_for_work(&reach.id, work.as_deref(), request)
                 .map_err(|error| {
                     crate::runtime::kernel_access::Refusal::of(&error).transport_error()
                 })?;
+        } else if !state
+            .consent_of_reach_for_work(&reach.id, work.as_deref())
+            .carries_owners_consent()
+        {
+            return Err(crate::runtime::kernel_access::Refusal::GuestAsked.transport_error());
         }
         let mut caller = router
             .local_command_caller(
@@ -206,19 +237,21 @@ impl Live {
             .await;
         caller.caller_id = reach.id;
         caller.user_id = Some(reach.owner_user_id);
+        caller.background_work = work;
         Ok(caller)
     }
 }
 
 use chariox_kernel_base::boundary_helpers::agent_cli_authenticator as authenticator;
 
-fn caller(run: &RuntimeProviderRun) -> KernelCaller {
+fn caller(run: &RuntimeProviderRun, work: Option<String>) -> KernelCaller {
     let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)
         .with_connection_class(KernelConnectionClass::KernelAgent);
     caller.caller_id = format!("agent-cli:{}", run.id());
     caller.caller_kind = KernelCallerKind::Metaagent;
     caller.user_id = Some(run.owner_user_id().to_string());
     caller.metaagent_id = run.agent_instance_id().map(str::to_string);
+    caller.background_work = work;
     caller
 }
 

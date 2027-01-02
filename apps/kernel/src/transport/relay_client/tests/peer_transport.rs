@@ -477,6 +477,7 @@ fn execution_lease_created_response_advertises_relay_peer_protocol_version() {
         home_session_id: "session-1".to_string(),
         home_agent_id: "agent-1".to_string(),
         home_agent_metaagent: false,
+        works_for_a_guest: false,
         owner_user_id: "user-1".to_string(),
         worker_kernel_id: "worker".to_string(),
         machine_id: "machine-worker".to_string(),
@@ -1331,6 +1332,7 @@ async fn execution_leases_are_managed_through_peer_transport() {
             home_session_id: "session-remote-1".to_string(),
             home_agent_id: "agent-remote-1".to_string(),
             home_agent_metaagent: false,
+            works_for_a_guest: false,
             owner_user_id: "user-home".to_string(),
         },
     )
@@ -1478,6 +1480,7 @@ async fn leased_agents_are_spawned_and_destroyed_through_peer_transport() {
             home_session_id: home_session_id.clone(),
             home_agent_id: home_agent_id.clone(),
             home_agent_metaagent: false,
+            works_for_a_guest: false,
             owner_user_id: "user-home".to_string(),
         },
     )

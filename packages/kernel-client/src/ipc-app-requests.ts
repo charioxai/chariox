@@ -224,7 +224,7 @@ export function listAppAgentRulesRequest(installationId: string) {
   return { ListAppAgentRules: { installation_id: installationId } }
 }
 
-/** Sets one group's switch for every agent. An agent's own request may only make it stricter. */
+/** Sets one group's switch for every agent. Only the person lets what costs money run without asking. */
 export function setAppAgentSwitchRequest(installationId: string, group: string, value: AppAgentSwitch) {
   return { SetAppAgentRule: { installation_id: installationId, change: { switch: { group, value } } } }
 }

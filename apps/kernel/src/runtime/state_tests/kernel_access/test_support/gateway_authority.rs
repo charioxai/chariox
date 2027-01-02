@@ -80,13 +80,6 @@ fn refused_shapes() -> Vec<LocalDaemonRequest> {
         LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Reveal {
             id: "cred-1".into(),
         }),
-        // The person's own answer about an App, like the card it stands in for.
-        LocalDaemonRequest::SetAppAgentPermission(crate::local::SetAppAgentPermissionRequest {
-            installation_id: "todo".into(),
-            agent_id: "agent-planner".into(),
-            decision: crate::local::AppAgentPromptDecision::Always,
-            machine: None,
-        }),
     ]
 }
 
@@ -127,6 +120,8 @@ async fn the_target_refuses_the_human_only_set_without_knowing_the_origin_grant(
         harness: "claude".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
     state
         .authorize_on_behalf_of_request(&on_behalf_of, &answer(false))
@@ -153,6 +148,8 @@ fn gateway_origin(grant: String) -> crate::local::OnBehalfOf {
         harness: "test".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     }
 }
 

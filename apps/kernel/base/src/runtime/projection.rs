@@ -33,7 +33,9 @@ pub use agent_liveness::{
     AgentWaitingOn, SilentAgentHealth,
 };
 pub use agent_runtime_projection::{AgentRuntimeProjection, AgentRuntimeProjectionStore};
-pub use config_projection::{same_cloud_enrollment, DaemonConfigProjectionStore};
+pub use config_projection::{
+    is_the_kernel_owners_login, same_cloud_enrollment, DaemonConfigProjectionStore,
+};
 pub use daemon_health_model::{
     ActorQueueSnapshot, AgentRuntimeProjectionHealthSnapshot, DaemonHealthProjection,
     ProjectionInvariantHealthSnapshot, ProjectionInvariantMismatch, ProviderCatalogHealthSnapshot,

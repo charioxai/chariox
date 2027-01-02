@@ -93,6 +93,7 @@ async fn session_snapshot_omits_active_card_owner_wait_from_client_wakes() {
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
         detail: serde_json::json!({ "interaction_id": card_id }),
         summary: String::new(),
     };
@@ -123,6 +124,7 @@ async fn session_snapshot_omits_active_card_owner_wait_from_client_wakes() {
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
         detail: serde_json::json!({}),
         summary: String::new(),
     };
@@ -269,6 +271,7 @@ async fn active_card_outliving_turn_keeps_agent_waiting_and_not_unread_after_omi
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
         detail: serde_json::json!({ "interaction_id": card_id }),
         summary: String::new(),
     };

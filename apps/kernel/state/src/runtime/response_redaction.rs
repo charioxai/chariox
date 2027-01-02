@@ -7,8 +7,10 @@ use crate::runtime::provider_process_control::provider_processes_visible_to_user
 use crate::runtime::session_projection_refresh::redact_agent_activity_for_session;
 use crate::session::RuntimeSession;
 
+mod guest_turn_response;
+
 /// Who reads an answer, beside the user it is for.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct AnswerReader<'a> {
     /// An agent asked. It has its owner's sight, but the key in the address of an HTTP trigger
     /// does not go into a model's context (row 2000); `chariox.vault.generate` stores the address
@@ -18,6 +20,9 @@ pub struct AnswerReader<'a> {
     /// when it is the enrolled owner. An answer to a request that names no single room, a fork or
     /// an archived project, finds the caller's identity in each of its rooms with it.
     pub room_members: Option<&'a DaemonConfigProjectionStore>,
+    /// Set to the caller's own Room when an agent reads on a guest's words: strips email/plan
+    /// identity fields and filters cross-Room usage attribution to this Room only.
+    pub guest_room_scope: Option<String>,
 }
 
 /// `caller_user_id` is the identity the room stores for the caller (what the caller may see);
@@ -67,7 +72,7 @@ pub fn redact_response_for_caller(
         Ok(session)
     };
     let redact_session = |session: RuntimeSession| redact_session_for(session, caller_user_id);
-    Ok(match response {
+    let redacted = match response {
         LocalDaemonResponse::AgentTriggerCreated { trigger, session } => {
             LocalDaemonResponse::AgentTriggerCreated {
                 trigger: redact_trigger(trigger, &session),
@@ -689,7 +694,12 @@ pub fn redact_response_for_caller(
             }
             other
         }
-    })
+    };
+    if let Some(caller_room) = reader.guest_room_scope.as_deref() {
+        guest_turn_response::redact_guest_turn_response(redacted, caller_room)
+    } else {
+        Ok(redacted)
+    }
 }
 
 /// The Rooms in the answers that need nothing but `redact_session`. Every answer that carries a
@@ -1189,6 +1199,7 @@ mod tests {
                     AnswerReader {
                         for_agent,
                         room_members: None,
+                        guest_room_scope: None,
                     },
                     &ProviderRunProjectionStore::default(),
                     None,
@@ -1248,6 +1259,7 @@ mod tests {
         let reader = |for_agent, room_members| AnswerReader {
             for_agent,
             room_members,
+            guest_room_scope: None,
         };
         assert_eq!(
             seen("kernel-owner", reader(false, room_members)),

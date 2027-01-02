@@ -2222,3 +2222,67 @@ fn voice_conversation_captions_do_not_echo_onto_agent_reply_stream() {
         "voice captions must never be echoed back onto voice.replies() (would cause a speech feedback loop)"
     );
 }
+
+/// Row 2776: an outside agent talks through the owner's microphone while the owner accepts it. What
+/// it started ends with that; a conversation the owner started goes on.
+#[test]
+fn a_conversation_of_an_accepted_outside_agent_ends_when_the_owner_takes_the_acceptance_back() {
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-conversation-outside-agent");
+    let harness = unlocked_vault_harness(&temp);
+    let (session_id, agent_id) = owners_room(&harness);
+    let state = harness.runtime_state();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let outside = |grant: &str, user: &str| {
+        let mut caller = crate::runtime::command::KernelCaller::default()
+            .with_connection_class(crate::local::KernelConnectionClass::ExternalAgent);
+        caller.caller_id = grant.to_owned();
+        caller.user_id = Some(user.to_owned());
+        let response = harness.dispatch_with_caller(
+            LocalDaemonRequest::VoiceConversation(VoiceConversationRequest {
+                command: start(&session_id, &agent_id),
+            }),
+            caller,
+        )?;
+        let LocalDaemonResponse::VoiceConversation {
+            result: VoiceConversationResult::Conversation { conversation },
+        } = response
+        else {
+            panic!("expected its conversation");
+        };
+        Ok::<_, DaemonError>(conversation.conversation_id)
+    };
+    let take_back = |grant: &str| {
+        harness.block_on_test_task(async {
+            state
+                .revoke_kernel_access(Some(owner), Some(grant), "test_done")
+                .unwrap()
+        });
+    };
+    let open = || state.voice_conversations().list(owner);
+
+    let grant = state.insert_access_grant_for_test(&session_id);
+    assert!(outside("no-such-grant", owner).is_err());
+    assert!(outside(&grant, "a-guest").is_err());
+    let its = outside(&grant, owner).unwrap();
+    let _its_device = watched(&harness, &its);
+    assert_eq!(open().len(), 1);
+    take_back(&grant);
+    wait_until("its conversation ends with the acceptance", || {
+        open().is_empty().then_some(())
+    });
+    assert!(outside(&grant, owner).is_err());
+
+    // The next one had ended before, and the owner talks when that agent's acceptance ends.
+    let grant = state.insert_access_grant_for_test(&session_id);
+    let its = outside(&grant, owner).unwrap();
+    conversation_ended(&harness, &its);
+    let VoiceConversationResult::Conversation { conversation: own } =
+        conversation(&harness, None, start(&session_id, &agent_id)).unwrap()
+    else {
+        panic!("expected the owner's conversation");
+    };
+    let _own_device = watched(&harness, &own.conversation_id);
+    take_back(&grant);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(open().len(), 1, "the owner's own conversation goes on");
+}

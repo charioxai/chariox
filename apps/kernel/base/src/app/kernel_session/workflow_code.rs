@@ -3,7 +3,7 @@ use super::*;
 impl<'a> KernelSessionService<'a> {
     #[allow(
         clippy::too_many_arguments,
-        reason = "Preserve the existing workflow-code apply arguments while carrying optional catalog provenance"
+        reason = "Preserve the existing workflow-code apply arguments while carrying optional catalog provenance and turn origin"
     )]
     pub(super) fn apply_workflow_code_definition_with_rebindings_alias_base_and_registry_source(
         &mut self,
@@ -16,6 +16,7 @@ impl<'a> KernelSessionService<'a> {
         agent_rebindings: &[crate::workflow_code::WorkflowCodeAgentRebinding],
         alias_base: Option<&str>,
         registry_source: Option<crate::session::WorkflowRegistrySource>,
+        for_a_guest: Option<bool>,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
         self.authorize()?;
         if self.app.config().room_agent_tools
@@ -175,7 +176,7 @@ impl<'a> KernelSessionService<'a> {
         self.authorize()?;
         let session_store = self.app.session_state_store();
         let mut sessions = session_store.write();
-        let report = sessions.apply_workflow_code_definition_with_options(
+        let report = sessions.apply_workflow_code_definition_with_options_and_origin(
             session_id,
             &definition,
             &node_agent_ids,
@@ -184,6 +185,7 @@ impl<'a> KernelSessionService<'a> {
             controlled_by_metaagent_id.clone(),
             alias_base,
             registry_source,
+            for_a_guest,
         )?;
         drop(sessions);
 

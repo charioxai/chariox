@@ -613,6 +613,7 @@ impl KernelRuntimeOwnedState {
         };
         let started_next =
             self.add_pending_wakes_to_notification(&session, agent_id, started_next)?;
+        self.note_provider_run_turn_started(session_id, agent_id, &started_next);
         let waiting = self.waits_before_promotion(session_id, agent_id, &started_next);
         self.mirror_prompt_owner_agent_state_with_activity_mutation(
             session_id,
@@ -826,6 +827,20 @@ impl KernelRuntimeOwnedState {
         provider_termination: Option<crate::provider::ProviderRunTermination>,
         failure: Option<crate::provider::TurnOutcome>,
     ) {
+        let guest_turn = self.agent_store.get_agent(agent_id).is_ok_and(|agent| {
+            agent.works_for_a_guest()
+                || !self
+                    .config_projection
+                    .is_the_kernel_owners_login(agent.owner_user_id())
+        }) || crate::boundary_helpers::a_guest_wrote(
+            completed_prompt,
+            &self.attachment_store,
+            &self.config_projection,
+        );
+        self.provider_store
+            .write()
+            .set_agent_took_guest_words_since_owner_turn(session_id, agent_id, guest_turn);
+        crate::hot_reload::set_unclaimed_run_took_guest_words(session_id, agent_id, guest_turn);
         if let Some(run) = provider_run_id.and_then(|id| self.provider_store.get_run(id).ok()) {
             crate::app::clear_claude_context_delivery_for_settled_prompt(
                 &run,

@@ -35,6 +35,7 @@ impl ReachCaller {
         crate::runtime::kernel_gateway::Origin {
             grant_id: self.id.clone(),
             harness: self.harness.clone(),
+            background_work: None,
         }
     }
 }
@@ -167,20 +168,31 @@ impl KernelRuntimeState {
             }
             return self.reach_caller(run_id, &agent);
         }
-        let run = self
-            .owned
-            .provider_store
-            .get_run(run_id)
-            .map_err(|_| reach_error("this provider run has ended"))?;
+        let (run, unclaimed) = match self.owned.provider_store.get_run(run_id) {
+            Ok(run) => (run, false),
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(run) = crate::hot_reload::unclaimed_run(run_id) {
+                    (run, true)
+                } else {
+                    return Err(reach_error("this provider run has ended"));
+                }
+                #[cfg(not(unix))]
+                return Err(reach_error("this provider run has ended"));
+            }
+        };
         let agent_id = run
             .agent_instance_id()
             .ok_or_else(|| reach_error("this provider run has no agent"))?;
         let current = run.state() == crate::provider::ProviderRunState::Running
-            && self
+            && match self
                 .owned
                 .provider_store
                 .get_run_for_agent(run.session_id(), agent_id)
-                .is_some_and(|current| current.id() == run_id);
+            {
+                Some(current) => current.id() == run_id,
+                None => unclaimed,
+            };
         if live && !current {
             return Err(reach_error("this provider run has ended"));
         }
@@ -305,22 +317,33 @@ impl KernelRuntimeState {
             .then_some((reach, agent))
     }
 
-    pub(crate) fn is_assistant_for_owner(&self, agent: &crate::agent::AgentInstance) -> bool {
+    pub(crate) fn is_owner_assistant_agent(&self, agent: &crate::agent::AgentInstance) -> bool {
         !agent.is_sub_agent()
             && self
                 .owned
                 .session_store
                 .get_session(agent.session_id())
                 .is_ok_and(|session| {
-                    session.assistant().is_some() && !self.sends_for_a_guest(&session, agent)
+                    session.assistant().is_some()
+                        && self.acts_for_kernel_owner(session.owner_user_id())
                 })
+    }
+
+    pub(crate) fn is_assistant_for_owner(&self, agent: &crate::agent::AgentInstance) -> bool {
+        self.is_owner_assistant_agent(agent)
+            && self
+                .owned
+                .session_store
+                .get_session(agent.session_id())
+                .is_ok_and(|session| !self.sends_for_a_guest(&session, agent))
     }
 
     /// Makes `command` act as the owner's agent `reach`, whichever way the agent sent it: its
     /// `chariox_kernel_request` tool, or the `chariox` CLI in its shell (over the Unix socket or
     /// with its run's CLI credential). One caller, so one rule judges them all: the reach refusal
     /// list (checked before), then Room admission for the agent's own spawns, agent changes and
-    /// workflows. An assistant's commands are the person's own.
+    /// workflows. An assistant's commands are the person's own, and so is what an agent does beyond
+    /// its Room in the owner's place (row 2823).
     pub fn act_as_owner_agent(
         &self,
         reach: &ReachCaller,
@@ -335,26 +358,34 @@ impl KernelRuntimeState {
             command.session_id = self.reach_agent_session_id(&reach.agent_id);
             command.agent_id = Some(reach.agent_id.clone());
         }
+        let background_work = command.caller.background_work.take();
         command.caller = crate::runtime::command::KernelCaller::for_source(
             &crate::runtime::command::KernelCommandSource::LocalIpc,
         )
         .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
         command.provider_run_id = Some(reach.run_id.clone());
         command.caller.caller_id = reach.id.clone();
+        command.caller.background_work = background_work;
         command.caller.user_id = Some(reach.owner_user_id.clone());
         // MP-08/MP-10/MP-11: an agent's spawns and workflows stay its own (spawn parent,
         // child_finished, the workflow's controlling agent). An assistant acts as the person
         // (row 1162): its commands carry no agent of their own, as the owner's client's do not.
-        let assistant = self
-            .owned
-            .agent_store
-            .get_agent(&reach.agent_id)
-            .is_ok_and(|agent| self.owned.is_assistant_agent(&agent));
-        if !assistant
-            && (command.command_type.starts_with("agent.")
-                || matches!(request, LocalDaemonRequest::SpawnAgents(_))
-                || crate::runtime::workflow_actor::is_workflow_command(request))
-        {
+        // Neither does so on a guest's words.
+        let assistant = || {
+            self.owned
+                .agent_store
+                .get_agent(&reach.agent_id)
+                .is_ok_and(|agent| self.owned.is_assistant_agent(&agent))
+        };
+        let own_work = command.command_type.starts_with("agent.")
+            || matches!(request, LocalDaemonRequest::SpawnAgents(_))
+            || crate::runtime::workflow_actor::is_workflow_command(request);
+        let for_the_owner = || {
+            !self.is_work_for_a_guest(command.caller.background_work.as_deref())
+                && self.reach_acts_in_the_owners_place(&reach.id)
+                && (assistant() || self.reaches_beyond_its_room(&reach.agent_id, request))
+        };
+        if own_work && !for_the_owner() {
             command.caller.caller_kind = crate::runtime::command::KernelCallerKind::Metaagent;
             command.caller.metaagent_id = Some(reach.agent_id.clone());
         }

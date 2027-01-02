@@ -271,6 +271,17 @@ impl KernelRuntimeState {
         self.owned.agent_store.get_agent(agent_id)
     }
 
+    /// Point 15: returns the Room file-fence roots when `agent` is acting on a guest turn.
+    fn guest_file_fence_roots_for_agent(
+        &self,
+        agent: &crate::agent::AgentInstance,
+    ) -> Option<Vec<std::path::PathBuf>> {
+        if !self.agent_is_in_guest_turn(agent.id()) {
+            return None;
+        }
+        Some(self.room_file_fence_roots(agent.session_id(), Some(agent.id())))
+    }
+
     /// The machine `reference` names, which may only be another kernel of the agent's owner.
     async fn files_machine(
         &self,
@@ -335,28 +346,41 @@ impl KernelRuntimeState {
         let (entries, truncated) = match self.files_machine(agent, args.machine.as_deref()).await? {
             Target::Here => {
                 let guard = self.machine_state_guard();
+                let guest_roots = self.guest_file_fence_roots_for_agent(agent);
                 let (path, offset) = (args.path.clone(), args.offset);
                 tokio::task::spawn_blocking(move || {
+                    if let Some(roots) = guest_roots.as_deref() {
+                        if !super::guest_turn_gate::path_in_room_file_fence(&path, roots) {
+                            return Err(super::owner_consent::A_GUEST_ASKED.to_owned());
+                        }
+                    }
                     crate::machine_files::list_path(&guard, &path, offset)
                 })
                 .await
                 .map_err(|_| "the listing stopped unexpectedly".to_owned())??
             }
-            Target::There { kernel, name } => match self
-                .ask_machine(
-                    agent,
-                    &kernel,
-                    &name,
-                    RelayPeerRequest::ListMachineDirectory {
-                        path: args.path.clone(),
-                        offset: args.offset,
-                    },
-                )
-                .await?
-            {
-                RelayPeerResponse::MachineDirectory { entries, truncated } => (entries, truncated),
-                _ => return Err("the machine answered with something unexpected".into()),
-            },
+            Target::There { kernel, name } => {
+                if self.agent_is_in_guest_turn(agent.id()) {
+                    return Err(super::owner_consent::A_GUEST_ASKED.to_owned());
+                }
+                match self
+                    .ask_machine(
+                        agent,
+                        &kernel,
+                        &name,
+                        RelayPeerRequest::ListMachineDirectory {
+                            path: args.path.clone(),
+                            offset: args.offset,
+                        },
+                    )
+                    .await?
+                {
+                    RelayPeerResponse::MachineDirectory { entries, truncated } => {
+                        (entries, truncated)
+                    }
+                    _ => return Err("the machine answered with something unexpected".into()),
+                }
+            }
         };
         Ok(success(serde_json::json!({
             "path": args.path,
@@ -377,35 +401,46 @@ impl KernelRuntimeState {
         let (bytes, size) = match self.files_machine(agent, args.machine.as_deref()).await? {
             Target::Here => {
                 let (machine, path, offset) = (self.this_machine(), args.path.clone(), args.offset);
+                let guest_roots = self.guest_file_fence_roots_for_agent(agent);
                 let slice = tokio::task::spawn_blocking(move || {
+                    if let Some(roots) = guest_roots.as_deref() {
+                        if !super::guest_turn_gate::path_in_room_file_fence(&path, roots) {
+                            return Err(super::owner_consent::A_GUEST_ASKED.to_owned());
+                        }
+                    }
                     crate::agent_file_copy::read_slice(&machine, &path, offset)
                 })
                 .await
                 .map_err(|_| "the read stopped unexpectedly".to_owned())??;
                 (slice.bytes.to_vec(), slice.size_bytes)
             }
-            Target::There { kernel, name } => match self
-                .ask_machine(
-                    agent,
-                    &kernel,
-                    &name,
-                    RelayPeerRequest::ReadMachineFile {
-                        path: args.path.clone(),
-                        offset: args.offset,
-                    },
-                )
-                .await?
-            {
-                RelayPeerResponse::FileSliceRead {
-                    size_bytes,
-                    content,
-                    ..
-                } => (
-                    content.decode().ok_or("a page arrived damaged")?.to_vec(),
-                    size_bytes,
-                ),
-                _ => return Err("the machine answered with something unexpected".into()),
-            },
+            Target::There { kernel, name } => {
+                if self.agent_is_in_guest_turn(agent.id()) {
+                    return Err(super::owner_consent::A_GUEST_ASKED.to_owned());
+                }
+                match self
+                    .ask_machine(
+                        agent,
+                        &kernel,
+                        &name,
+                        RelayPeerRequest::ReadMachineFile {
+                            path: args.path.clone(),
+                            offset: args.offset,
+                        },
+                    )
+                    .await?
+                {
+                    RelayPeerResponse::FileSliceRead {
+                        size_bytes,
+                        content,
+                        ..
+                    } => (
+                        content.decode().ok_or("a page arrived damaged")?.to_vec(),
+                        size_bytes,
+                    ),
+                    _ => return Err("the machine answered with something unexpected".into()),
+                }
+            }
         };
         let page = &bytes[..bytes.len().min(length as usize)];
         let eof = args.offset.saturating_add(page.len() as u64) >= size;
@@ -430,8 +465,16 @@ impl KernelRuntimeState {
         let (trashed, failed) = match self.files_machine(agent, args.machine.as_deref()).await? {
             Target::Here => {
                 let guard = self.machine_state_guard();
+                let guest_roots = self.guest_file_fence_roots_for_agent(agent);
                 let request = crate::local::TrashKernelFilesRequest { paths: args.paths };
                 match tokio::task::spawn_blocking(move || {
+                    if let Some(roots) = guest_roots.as_deref() {
+                        for p in &request.paths {
+                            if !super::guest_turn_gate::path_in_room_file_fence(p, roots) {
+                                return Err(super::guest_turn_gate::guest_turn_refusal());
+                            }
+                        }
+                    }
                     crate::runtime::kernel_trash::trash(&request, &guard)
                 })
                 .await
@@ -444,18 +487,23 @@ impl KernelRuntimeState {
                     _ => return Err("the kernel answered with something unexpected".into()),
                 }
             }
-            Target::There { kernel, name } => match self
-                .ask_machine(
-                    agent,
-                    &kernel,
-                    &name,
-                    RelayPeerRequest::TrashMachineFiles { paths: args.paths },
-                )
-                .await?
-            {
-                RelayPeerResponse::MachineFilesTrashed { trashed, failed } => (trashed, failed),
-                _ => return Err("the machine answered with something unexpected".into()),
-            },
+            Target::There { kernel, name } => {
+                if self.agent_is_in_guest_turn(agent.id()) {
+                    return Err(super::owner_consent::A_GUEST_ASKED.to_owned());
+                }
+                match self
+                    .ask_machine(
+                        agent,
+                        &kernel,
+                        &name,
+                        RelayPeerRequest::TrashMachineFiles { paths: args.paths },
+                    )
+                    .await?
+                {
+                    RelayPeerResponse::MachineFilesTrashed { trashed, failed } => (trashed, failed),
+                    _ => return Err("the machine answered with something unexpected".into()),
+                }
+            }
         };
         Ok(success(
             serde_json::json!({"trashed": trashed, "failed": failed}),
@@ -470,8 +518,16 @@ impl KernelRuntimeState {
         let (restored, failed) = match self.files_machine(agent, args.machine.as_deref()).await? {
             Target::Here => {
                 let guard = self.machine_state_guard();
+                let guest_roots = self.guest_file_fence_roots_for_agent(agent);
                 let request = crate::local::RestoreKernelTrashRequest { items: args.items };
                 match tokio::task::spawn_blocking(move || {
+                    if let Some(roots) = guest_roots.as_deref() {
+                        for item in &request.items {
+                            if !super::guest_turn_gate::path_in_room_file_fence(&item.path, roots) {
+                                return Err(super::guest_turn_gate::guest_turn_refusal());
+                            }
+                        }
+                    }
                     crate::runtime::kernel_trash::restore(&request, &guard)
                 })
                 .await
@@ -484,18 +540,25 @@ impl KernelRuntimeState {
                     _ => return Err("the kernel answered with something unexpected".into()),
                 }
             }
-            Target::There { kernel, name } => match self
-                .ask_machine(
-                    agent,
-                    &kernel,
-                    &name,
-                    RelayPeerRequest::RestoreMachineTrash { items: args.items },
-                )
-                .await?
-            {
-                RelayPeerResponse::MachineTrashRestored { restored, failed } => (restored, failed),
-                _ => return Err("the machine answered with something unexpected".into()),
-            },
+            Target::There { kernel, name } => {
+                if self.agent_is_in_guest_turn(agent.id()) {
+                    return Err(super::owner_consent::A_GUEST_ASKED.to_owned());
+                }
+                match self
+                    .ask_machine(
+                        agent,
+                        &kernel,
+                        &name,
+                        RelayPeerRequest::RestoreMachineTrash { items: args.items },
+                    )
+                    .await?
+                {
+                    RelayPeerResponse::MachineTrashRestored { restored, failed } => {
+                        (restored, failed)
+                    }
+                    _ => return Err("the machine answered with something unexpected".into()),
+                }
+            }
         };
         Ok(success(
             serde_json::json!({"restored": restored, "failed": failed}),
@@ -564,6 +627,17 @@ impl KernelRuntimeState {
         let destination = self
             .files_machine(agent, args.destination.machine.as_deref())
             .await?;
+        if let Some(roots) = self.guest_file_fence_roots_for_agent(agent) {
+            if !matches!((&source, &destination), (Target::Here, Target::Here))
+                || !super::guest_turn_gate::path_in_room_file_fence(&args.source.path, &roots)
+                || !super::guest_turn_gate::path_in_room_file_fence(
+                    &args.destination.folder,
+                    &roots,
+                )
+            {
+                return Err(super::owner_consent::A_GUEST_ASKED.to_owned());
+            }
+        }
         let source_kernel = match &source {
             Target::Here => self.owned.config_projection.snapshot().daemon_id,
             Target::There { kernel, .. } => kernel.clone(),

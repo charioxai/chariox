@@ -4,8 +4,8 @@
     "MP-10",
     "MP-11"
   ],
-  "local_protocol": 1144,
-  "peer_protocol": 494,
+  "local_protocol": 1169,
+  "peer_protocol": 511,
   "allocation": "coordinator-authorized additive unreleased539/147",
   "reset": {
     "font_failures": [],

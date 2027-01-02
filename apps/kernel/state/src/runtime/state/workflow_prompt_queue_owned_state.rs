@@ -728,16 +728,18 @@ impl KernelRuntimeOwnedState {
                 .with_workflow_runtime_transition_lock(|| {
                     let mut sessions = self.session_store.write();
                     let session = sessions.get_session(&plan.session_id)?;
-                    let queued = sessions.prepare_workflow_prompt_with_publication_invocation(
-                        &plan.session_id,
-                        &plan.workflow_id,
-                        &plan.endpoint_id,
-                        Some(plan.invocation_prompt.clone()),
-                        plan.queue_id.as_deref(),
-                        crate::session::WorkflowQueuedPromptSource::Scheduled,
-                        None,
-                        None,
-                    )?;
+                    let queued = sessions
+                        .prepare_workflow_prompt_with_publication_invocation(
+                            &plan.session_id,
+                            &plan.workflow_id,
+                            &plan.endpoint_id,
+                            Some(plan.invocation_prompt.clone()),
+                            plan.queue_id.as_deref(),
+                            crate::session::WorkflowQueuedPromptSource::Scheduled,
+                            None,
+                            None,
+                        )?
+                        .with_for_a_guest(plan.for_a_guest);
                     let schedule = session
                         .workflow_watchdogs()
                         .iter()
@@ -818,6 +820,13 @@ impl KernelRuntimeOwnedState {
                         crate::session::WorkflowQueuedPromptSource::Scheduled,
                         Some(plan.watchdog_id.clone()),
                     )?;
+                    if plan.for_a_guest.is_some() {
+                        sessions.set_queued_workflow_prompt_for_a_guest(
+                            &plan.session_id,
+                            queued.id(),
+                            plan.for_a_guest,
+                        );
+                    }
                     sessions.mark_workflow_watchdog_queued(&plan.session_id, &plan.watchdog_id)?;
                     // MP-08/MP-10/MP-11: the endpoint owner is captured at admission,
                     // not inferred from a mutable workflow when the run is read.
@@ -1074,6 +1083,47 @@ impl KernelRuntimeOwnedState {
         ),
         DaemonError,
     > {
+        self.workflow_enqueue_prompt_by_agent_and_maybe_start_with_dedupe_and_origin(
+            session_id,
+            workflow_ref,
+            endpoint_ref,
+            prompt,
+            queue_ref,
+            publication_invocation,
+            creator,
+            invoking_user,
+            obligation,
+            new_workflow_code,
+            peer_start_key,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve workflow_enqueue_prompt_by_agent_and_maybe_start with optional atomic peer start dedupe key and guest origin"
+    )]
+    pub fn workflow_enqueue_prompt_by_agent_and_maybe_start_with_dedupe_and_origin(
+        &self,
+        session_id: &str,
+        workflow_ref: &str,
+        endpoint_ref: &str,
+        prompt: Option<String>,
+        queue_ref: Option<&str>,
+        publication_invocation: Option<crate::session::WorkflowPublicationInvocationEnvelope>,
+        creator: Option<&str>,
+        invoking_user: Option<&str>,
+        obligation: Option<&str>,
+        new_workflow_code: Option<&crate::workflow_code::WorkflowCodeCompileAndApplyResult>,
+        peer_start_key: Option<&str>,
+        for_a_guest: Option<bool>,
+    ) -> Result<
+        (
+            crate::app::workflow_runtime::WorkflowLaunchOutcome,
+            WorkflowPromptDispatches,
+        ),
+        DaemonError,
+    > {
         let rollback_before_admission =
             |error| self.workflow_code_dispatch_refusal(session_id, new_workflow_code, error);
         let publication_invocation = self
@@ -1122,7 +1172,8 @@ impl KernelRuntimeOwnedState {
                             None,
                             publication_invocation.clone(),
                         )?
-                        .with_creator(creator.map(str::to_string));
+                        .with_creator(creator.map(str::to_string))
+                        .with_for_a_guest(for_a_guest);
                     // Only a publication call binds the gate to its publication. An agent's
                     // start carries its notification lineage in an envelope of its own: that
                     // start is manual, and the queued template keeps the lineage.
@@ -1190,7 +1241,7 @@ impl KernelRuntimeOwnedState {
             session_id,
             "workflow_prompt_enqueued",
             |sessions| {
-                let queued = sessions.enqueue_workflow_prompt_by_agent(
+                let mut queued = sessions.enqueue_workflow_prompt_by_agent(
                     session_id,
                     &workflow_id,
                     &endpoint_id,
@@ -1201,6 +1252,15 @@ impl KernelRuntimeOwnedState {
                     publication_invocation,
                     creator,
                 )?;
+                if for_a_guest.is_some() {
+                    if let Some(updated) = sessions.set_queued_workflow_prompt_for_a_guest(
+                        session_id,
+                        queued.id(),
+                        for_a_guest,
+                    ) {
+                        queued = updated;
+                    }
+                }
                 resource_id = Some(queued.id().to_string());
                 let peer_start = peer_start_key.map(|key| {
                     (

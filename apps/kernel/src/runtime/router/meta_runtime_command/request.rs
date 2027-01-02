@@ -1338,6 +1338,7 @@ pub(super) fn meta_kernel_command_without_request(
             // The metaagent reached the kernel through its run's runtime MCP
             // bearer (forwarded by its worker kernel when it runs remotely).
             connection_class: Some(KernelConnectionClass::KernelAgent),
+            background_work: None,
         },
         None,
         Some(metaagent.id().to_string()),

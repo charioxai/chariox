@@ -120,12 +120,14 @@ impl WorkerSpy {
                                 RelayPeerRequest::DrainLeasedRuntimeProjection { .. } => RelayPeerResponse::LeasedRuntimeProjectionDrained { event: None, projection_sequence: None },
                                 RelayPeerRequest::DestroyLeasedAgent { leased_agent_id } => RelayPeerResponse::LeasedAgentDestroyed { leased_agent_id },
                                 RelayPeerRequest::DestroyExecutionLease { lease_id } => RelayPeerResponse::ExecutionLeaseDestroyed { lease_id },
-                                RelayPeerRequest::CreateExecutionLease { home_kernel_id, home_session_id, home_agent_id, home_agent_metaagent, owner_user_id } => {
+                                RelayPeerRequest::CreateExecutionLease { home_kernel_id, home_session_id, home_agent_id, home_agent_metaagent, works_for_a_guest, owner_user_id } => {
                                     home_agent = home_agent_id.clone();
-                                    RelayPeerResponse::ExecutionLeaseCreated { lease: crate::execution_lease::ExecutionLease::new(
+                                    let mut lease = crate::execution_lease::ExecutionLease::new(
                                         "lease".into(), home_kernel_id, home_session_id, home_agent_id, home_agent_metaagent, owner_user_id,
                                         worker_id.clone(), "fixture-machine".into(),
-                                    ), relay_peer_protocol_version: crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION }
+                                    );
+                                    lease.works_for_a_guest = works_for_a_guest;
+                                    RelayPeerResponse::ExecutionLeaseCreated { lease, relay_peer_protocol_version: crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION }
                                 }
                                 RelayPeerRequest::SpawnLeasedAgent { lease_id, provider, account_profile, model, effort, execution_mode, permission_level, .. } => {
                                     RelayPeerResponse::LeasedAgentSpawned { leased_agent: serde_json::from_value(serde_json::json!({

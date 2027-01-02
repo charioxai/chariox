@@ -134,6 +134,7 @@ async fn only_an_access_grant_lists_notification_sources() {
     let reach = crate::runtime::kernel_gateway::Origin {
         grant_id: "reach:run-1".into(),
         harness: "test".into(),
+        background_work: None,
     };
     assert!(router
         .kernel_gateway()

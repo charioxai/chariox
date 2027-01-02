@@ -1309,17 +1309,16 @@ async fn address_keys_of_another_room() {
         answers.push(answer.payload.to_string());
     }
     assert!(answers[0].contains(trigger.id()), "it may renew the key");
-    let refused = router
+    // Row 2823: what the owner may do in the other Room, the owner's agent does too.
+    let hidden = router
         .dispatch_authenticated_runtime_tool_call(
             &token,
             "chariox_kernel_request",
             serde_json::json!({ "request": hide }),
         )
-        .await;
-    assert!(
-        !refused.is_ok_and(|answer| answer.ok),
-        "it may not hide an agent of another Room"
-    );
+        .await
+        .unwrap();
+    assert!(hidden.ok, "{}", hidden.payload);
 
     let request: LocalDaemonRequest = serde_json::from_value(state).unwrap();
     let mut command = KernelCommand::from_local_request("owner-reads", None, None, &request);

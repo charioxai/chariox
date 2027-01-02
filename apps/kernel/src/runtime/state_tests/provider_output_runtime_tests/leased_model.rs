@@ -20,7 +20,7 @@ async fn a_leased_agent_runs_a_model_the_worker_serves() {
     let runtime = owned_runtime_state(&app).await;
     let owner = crate::session::DEFAULT_LOCAL_USER_ID;
     let lease = runtime
-        .create_relay_execution_lease("home", "room", "agent-home-1", false, owner)
+        .create_relay_execution_lease("home", "room", "agent-home-1", false, false, owner)
         .await
         .unwrap();
     let spawn = |model: Option<&str>| {
@@ -72,7 +72,7 @@ async fn a_leased_agent_drops_inherited_unsupported_service_tier_and_rejects_nam
     let runtime = owned_runtime_state(&app).await;
     let owner = crate::session::DEFAULT_LOCAL_USER_ID;
     let lease = runtime
-        .create_relay_execution_lease("home", "room", "agent-home-1", false, owner)
+        .create_relay_execution_lease("home", "room", "agent-home-1", false, false, owner)
         .await
         .unwrap();
 

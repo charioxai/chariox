@@ -81,16 +81,18 @@ impl PreparedAppEvent {
         let publication = sessions
             .resolve_workflow_publication_ref(session.id(), &configuration.target.publication_id)?;
         let envelope = envelope(&candidate, &invocation)?;
-        let queued = sessions.prepare_workflow_prompt_with_publication_invocation(
-            session.id(),
-            publication.workflow_id(),
-            &configuration.target.endpoint_id,
-            Some(invocation.prompt),
-            Some(&configuration.target.queue_id),
-            WorkflowQueuedPromptSource::Event,
-            None,
-            Some(envelope),
-        )?;
+        let queued = sessions
+            .prepare_workflow_prompt_with_publication_invocation(
+                session.id(),
+                publication.workflow_id(),
+                &configuration.target.endpoint_id,
+                Some(invocation.prompt),
+                Some(&configuration.target.queue_id),
+                WorkflowQueuedPromptSource::Event,
+                None,
+                Some(envelope),
+            )?
+            .with_for_a_guest(Some(false));
         let workflow = sessions.resolve_workflow_ref(session.id(), publication.workflow_id())?;
         if workflow.gate().is_none()
             && session

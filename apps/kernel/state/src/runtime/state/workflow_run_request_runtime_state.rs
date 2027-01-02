@@ -77,8 +77,10 @@ impl KernelRuntimeState {
                     Ok(id) => id.flatten(),
                     Err(error) => return (Err(before_admission_error(error)), None),
                 };
+                let for_a_guest =
+                    self.workflow_caller_withholds_user_scope(caller_user_id, caller_agent_id);
                 let (outcome, dispatches) = match owned
-                    .workflow_enqueue_prompt_by_agent_and_maybe_start_with_dedupe(
+                    .workflow_enqueue_prompt_by_agent_and_maybe_start_with_dedupe_and_origin(
                         &request.session_id,
                         &request.workflow_ref,
                         &request.endpoint_ref,
@@ -90,6 +92,7 @@ impl KernelRuntimeState {
                         obligation.as_deref(),
                         new_workflow_code,
                         peer_start_key,
+                        Some(for_a_guest),
                     ) {
                     Ok(outcome) => outcome,
                     Err(error) => return (Err(error), None),

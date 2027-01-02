@@ -10,7 +10,24 @@ impl KernelRuntimeOwnedState {
     ) -> Result<(), DaemonError> {
         if self.config_projection.snapshot().room_agent_tools {
             let actor = self.agent_store.get_agent(metaagent_id)?;
-            if self.is_assistant_agent(&actor) {
+            let on_a_guests_words = actor.works_for_a_guest()
+                || self
+                    .session_store
+                    .get_session(actor.session_id())
+                    .is_ok_and(|room| {
+                        self.drives_as_room_guest(&room, &actor)
+                            || self
+                                .prompt_state_owner
+                                .active_prompt_for_agent(&room, actor.id())
+                                .is_some_and(|turn| {
+                                    super::call_texts::a_guest_wrote(
+                                        &turn,
+                                        &self.attachment_store,
+                                        &self.config_projection,
+                                    )
+                                })
+                    });
+            if self.is_assistant_agent(&actor) && !on_a_guests_words {
                 return Ok(());
             }
             if let Some(

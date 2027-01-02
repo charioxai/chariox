@@ -98,6 +98,7 @@ impl KernelRuntimeState {
         request: crate::local::ApplyWorkflowCodeRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
@@ -137,12 +138,13 @@ impl KernelRuntimeState {
                 let apply = crate::app::KernelSessionService::with_authorization(app, &|| {
                     self.authorize_current_external_command()
                 })
-                .apply_workflow_code_definition(
+                .apply_workflow_code_definition_with_origin(
                     &request.session_id,
                     &compile.definition,
                     &limits,
                     caller_user_id.clone(),
                     controlled_by_metaagent_id.clone(),
+                    Some(for_a_guest),
                 )?;
                 let result =
                     crate::workflow_code::WorkflowCodeCompileAndApplyResult { compile, apply };
@@ -157,7 +159,7 @@ impl KernelRuntimeState {
                     controlled_by_metaagent_id.as_deref(),
                 );
                 let artifact = if registry.get(&artifact_name)?.is_some() {
-                    registry.update(
+                    registry.update_with_origin(
                         &artifact_name,
                         language,
                         request.source,
@@ -165,9 +167,10 @@ impl KernelRuntimeState {
                         result.compile.validation.clone(),
                         actor,
                         crate::workflow_code::WorkflowCodeArtifactHistoryAction::Updated,
+                        Some(for_a_guest),
                     )?
                 } else {
-                    registry.save(
+                    registry.save_with_origin(
                         &artifact_name,
                         language,
                         request.source,
@@ -175,6 +178,7 @@ impl KernelRuntimeState {
                         result.compile.validation.clone(),
                         actor,
                         crate::workflow_code::WorkflowCodeArtifactHistoryAction::Created,
+                        Some(for_a_guest),
                     )?
                 };
                 app.sessions_mut().bind_workflow_code_source(
@@ -209,6 +213,7 @@ impl KernelRuntimeState {
         request: crate::local::ApplyWorkflowCodeArtifactRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
@@ -217,6 +222,11 @@ impl KernelRuntimeState {
         let controlled_by_metaagent_id = caller_metaagent_id.map(str::to_string);
         let session_id = request.session_id.clone();
         let wake_session_id = session_id.clone();
+        let legacy_guest = self
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .is_ok_and(|session| self.owned.room_counts_unmarked_workflow_as_guest(&session));
         let result = self
             .with_authorized_app_side_effect(move |app| {
                 let result = workflow_code_artifact_apply_result(
@@ -232,6 +242,9 @@ impl KernelRuntimeState {
                         operation: "workflow_code_artifact.apply",
                         run_endpoint: None,
                         run_queue: None,
+                        withhold_user_scope: false,
+                        for_a_guest,
+                        legacy_guest,
                         authorize: &|| self.authorize_current_external_command(),
                     },
                 )?;
@@ -255,6 +268,7 @@ impl KernelRuntimeState {
         request: crate::local::RunWorkflowCodeRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
@@ -317,12 +331,13 @@ impl KernelRuntimeState {
                     let apply = crate::app::KernelSessionService::with_authorization(app, &|| {
                         self.authorize_current_external_command()
                     })
-                    .apply_workflow_code_definition(
+                    .apply_workflow_code_definition_with_origin(
                         &session_id,
                         &compile.definition,
                         &limits,
                         caller_user_id,
                         controlled_by_metaagent_id,
+                        Some(for_a_guest),
                     )?;
                     Ok(crate::workflow_code::WorkflowCodeCompileAndApplyResult { compile, apply })
                 }
@@ -440,6 +455,7 @@ impl KernelRuntimeState {
         request: crate::local::RunWorkflowCodeArtifactRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
@@ -447,6 +463,11 @@ impl KernelRuntimeState {
         let caller_user_id = caller_user_id.to_string();
         let controlled_by_metaagent_id = caller_metaagent_id.map(str::to_string);
         let session_id = request.session_id.clone();
+        let legacy_guest = self
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .is_ok_and(|session| self.owned.room_counts_unmarked_workflow_as_guest(&session));
         let apply_result = match self
             .with_authorized_app_side_effect({
                 let session_id = session_id.clone();
@@ -470,6 +491,9 @@ impl KernelRuntimeState {
                             operation: "workflow_code_artifact.run",
                             run_endpoint: Some(endpoint.as_deref()),
                             run_queue: queue_ref.as_deref(),
+                            withhold_user_scope: false,
+                            for_a_guest,
+                            legacy_guest,
                             authorize: &|| self.authorize_current_external_command(),
                         },
                     )

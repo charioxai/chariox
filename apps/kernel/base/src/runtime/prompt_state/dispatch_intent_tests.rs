@@ -112,6 +112,10 @@ fn row_1936_a_message_in_doubt_counts_for_a_guest_and_for_the_person_only_when_i
             source: Box::new(relay("timeout")),
         },
         DaemonError::OpenCodeSteerConflict,
+        DaemonError::LocalTransport {
+            operation: "reach the worker before sending",
+            message: "no answer".into(),
+        },
     ] {
         assert!(
             !stays(Person, Err(&refused)) && !stays(Guest, Err(&refused)),

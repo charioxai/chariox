@@ -759,6 +759,7 @@ fn a12_check_preserves_an_earlier_registered_timer_deadline() {
             last_delivered_at_ms: None,
             last_acknowledged_at_ms: None,
             alerted_sequence: None,
+            for_a_guest: false,
         },
     });
     f.apply(Operation::VerifyWakes { now: 3 });

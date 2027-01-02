@@ -589,18 +589,31 @@ impl KernelRuntimeState {
         command: CallCommand,
     ) -> Result<CallResult, DaemonError> {
         let owner = self.owned.config_projection.local_owner_user_id();
-        if !self.owned.kernel_decision_owner_matches(caller, &owner) {
+        if !self.owned.kernel_decision_owner_matches(caller, &owner)
+            || self.owner_consent(command_context)
+                == crate::runtime::state::owner_consent::OwnerConsent::Guest
+            || (command_context.caller.connection_class
+                == Some(crate::local::KernelConnectionClass::ExternalAgent)
+                && !self.is_accepted_outside_agent(command_context))
+        {
             return Err(call_error(
                 "call_not_owner",
                 "Only the owner of this phone uses its calls.",
             ));
         }
-        let actor = CallActor::Person {
-            client: command_context
-                .caller
-                .client_id
-                .clone()
-                .unwrap_or_else(|| command_context.caller.caller_id.clone()),
+        let outside_agent = self.is_accepted_outside_agent(command_context).then(|| {
+            self.asking_agent(&command_context.caller)
+                .unwrap_or_else(|| "An external agent".into())
+        });
+        let actor = match outside_agent {
+            Some(agent_id) => CallActor::Agent { agent_id },
+            None => CallActor::Person {
+                client: command_context
+                    .caller
+                    .client_id
+                    .clone()
+                    .unwrap_or_else(|| command_context.caller.caller_id.clone()),
+            },
         };
         let calls = &self.owned.calls;
         let mut reconcile_after_ok = false;
@@ -640,6 +653,13 @@ impl KernelRuntimeState {
                 number,
                 handler: CallHandlerChoice::Person,
             } => {
+                if command_context.is_from_an_agent() {
+                    let dial = crate::calls::emergency::normalize_dial_number(&number)
+                        .map_err(|error| call_error("call_invalid_number", &format!("{error}.")))?;
+                    if calls.is_emergency_number(&dial) {
+                        return Ok(CallResult::EmergencyNumber { number: dial });
+                    }
+                }
                 let source = self.dial_source_for_number(&number).await;
                 let placed = calls.place_with_source(&number, source, actor).await?;
                 self.mark_missed_calls_handled_for_callback(&number);
@@ -1976,6 +1996,40 @@ impl KernelRuntimeState {
             self.reconcile_calls(ModemSignal::Calls).await;
         }
         outcome
+    }
+
+    /// Whether the call goes on and the call agent still has it.
+    pub(super) fn call_agent_has(&self, call_id: &str) -> bool {
+        self.owned
+            .calls
+            .open_call(call_id)
+            .is_some_and(|call| matches!(call.handler, crate::local::CallHandler::Agent { .. }))
+    }
+
+    /// Hangs up a call that the call agent still has; a call the person took over is theirs.
+    pub(super) async fn end_outside_agent_call(&self, call_id: &str) {
+        if self.call_agent_has(call_id) {
+            let ended = self.owned.calls.hangup(call_id, CallActor::Policy).await;
+            self.publish_ended_action(ended).await;
+        }
+    }
+
+    pub(super) async fn return_call_audio_to_phone(&self, call_id: &str, stream_id: &str) {
+        let returned = self
+            .owned
+            .calls
+            .detach_remote_audio(call_id, stream_id, true)
+            .await;
+        self.publish_ended_action(returned).await;
+    }
+
+    async fn publish_ended_action(&self, outcome: Result<CallSnapshot, DaemonError>) {
+        if let Ok(call) = self.reconcile_on_err(outcome).await {
+            self.publish_calls(vec![call]).await;
+            if self.owned.calls.needs_reconcile() {
+                self.spawn_reconcile_calls();
+            }
+        }
     }
 
     /// Reads the modem's calls in the background after an action succeeds and its own snapshot has

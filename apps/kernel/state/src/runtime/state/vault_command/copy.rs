@@ -75,6 +75,10 @@ impl KernelRuntimeState {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let context = self.vault_leased_context(token).await?;
         self.recheck_vault_command_context(&context)?;
+        if context.home.is_none() {
+            self.require_owners_consent_of_agent(&context.agent_id)
+                .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
+        }
         let args = parse_copy_args(arguments.clone())?;
         if let Some(home) = context.home.clone() {
             // The destination is a place in this workspace; the home keeps the Vault.

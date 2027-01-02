@@ -17,14 +17,20 @@ fn denied(message: &str) -> DaemonError {
 }
 
 impl CommandRouter {
-    pub(crate) fn assistant_frontend_request(
+    /// A frontend request that an agent of the owner, or an outside agent they accepted, makes for
+    /// them (row 2823).
+    pub(crate) fn frontend_request_for_the_owner(
         &self,
         command: &KernelCommand,
         request: &LocalDaemonRequest,
     ) -> bool {
-        (is_assistant_frontend_request(request)
+        ((is_agent_frontend_request(request)
             || matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_)))
-            && self.runtime_state.is_owner_assistant(command)
+            && (self.runtime_state.acts_in_the_owners_place(command)
+                || self.runtime_state.is_owner_assistant(command)))
+            || self
+                .runtime_state
+                .accepted_outside_agent_may(command, request)
     }
 
     pub(super) fn authorize_external_request(
@@ -40,9 +46,9 @@ impl CommandRouter {
             && !(matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
                 && command.caller.connection_class == Some(KernelConnectionClass::ExternalAgent))
             && is_human_frontend_request(request)
-            && !self.assistant_frontend_request(command, request)
-            // Ordinary owner agents can change only non-secret voice settings, and the live voice
-            // only when no guest wrote in the turn.
+            && !self.frontend_request_for_the_owner(command, request)
+            // On a guest's words an agent of the owner still changes non-secret voice settings, but
+            // not the live voice.
             && !(voice_settings_open_to_agents(request)
                 && self.is_owner_agent_reach(command)
                 && (!chooses_live_voice(request)
@@ -54,20 +60,22 @@ impl CommandRouter {
         }
         if self.runtime_state.room_agent_tools_enabled()
             && !command.is_terminal_caller()
-            && self.runtime_state.assistant_caller(command).is_none()
+            && !self.runtime_state.acts_in_the_owners_place(command)
             && (matches!(
                 request,
                 LocalDaemonRequest::FocusAgent(_) | LocalDaemonRequest::CycleAgentFocus(_)
             ) || matches!(request, LocalDaemonRequest::GrantAgentExtension(grant) if grant.kind == crate::local::ExtensionKind::App))
         {
             return Err(crate::runtime::room_tool_admission::denied(
-                "owner focus and App acquisition require a terminal decision; agents use approved resource tools",
+                "the focus and which agent has an App are the owner's and those of agents that act for them",
             ));
         }
         if let Some(authority) = command.external_grant_id() {
             self.runtime_state
                 .authorize_external_request(&authority, request)?;
         }
+        self.runtime_state
+            .authorize_guest_turn_command(command, request)?;
         self.runtime_state
             .authorize_prompt_attachment_role(command, request)
     }
@@ -356,9 +364,9 @@ impl CommandRouter {
         Ok(LocalDaemonResponse::AttachmentsHeartbeated { lapsed })
     }
 
-    /// Pairing the gateway with a kernel is open to the owner at a Chariox terminal or an
-    /// Assistant acting for the person (row 1628 / tracker #388), while staying refused to
-    /// ordinary Room agents and external agents. Forgetting one only reduces reach.
+    /// Pairing the gateway with a kernel is open to the owner at a Chariox terminal and to every
+    /// agent of the owner that acts for them (rows 1628, 2823), and refused to outside agents and on
+    /// a guest's words. Forgetting one only reduces reach.
     async fn machine_pairing(
         &self,
         command: &KernelCommand,
@@ -366,20 +374,20 @@ impl CommandRouter {
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let as_owner =
             command_caller_user_id(command) == self.config_projection.local_owner_user_id();
-        let assistant_origin = self.runtime_state.assistant_approval_origin(command);
+        let agents_origin = self.runtime_state.agent_approval_origin(command);
         let owner = as_owner
             && (command.is_terminal_caller()
-                || assistant_origin.is_some()
+                || agents_origin.is_some()
                 || matches!(request, LocalDaemonRequest::ForgetGatewayKernel(_)));
         if !owner {
             return Err(denied(
-                "only the kernel's owner at a Chariox terminal or an Assistant can pair a kernel",
+                "only the kernel's owner or an agent of theirs can pair a kernel",
             ));
         }
         let outcome = match request {
             LocalDaemonRequest::JoinKernelLink(join) => self
                 .kernel_gateway
-                .join(join.clone(), assistant_origin)
+                .join(join.clone(), agents_origin)
                 .await
                 .map(|kernel| LocalDaemonResponse::GatewayKernelJoined { kernel }),
             LocalDaemonRequest::ForgetGatewayKernel(forget) => self
@@ -510,22 +518,60 @@ impl CommandRouter {
         }
         let operation = state.begin_file_operation()?;
         let guard = state.machine_state_guard();
+        // Point 15: re-check the Room file fence right before opening on a guest turn.
+        let guest_fence_roots = if !state.owner_consent(command).carries_owners_consent() {
+            let (agent_id, room) = state
+                .guest_caller_agent_and_room(&command.caller)
+                .ok_or_else(crate::runtime::state::guest_turn_gate::guest_turn_refusal)?;
+            Some(state.room_file_fence_roots(&room, Some(&agent_id)))
+        } else {
+            None
+        };
         let request = request.clone();
         // Hashing and copying a large file must not stall the request loop.
-        let outcome = tokio::task::spawn_blocking(move || match &request {
-            LocalDaemonRequest::StatKernelFile(r) => files::stat(r, &guard),
-            LocalDaemonRequest::ListKernelDirectory(r) => files::list(r, &guard),
-            LocalDaemonRequest::ReadKernelFile(r) => files::read(r, &guard),
-            LocalDaemonRequest::WriteKernelFile(r) => {
-                let result = files::write(r, &guard)?;
-                if let LocalDaemonResponse::KernelFileWritten { complete, .. } = &result {
-                    operation.record_upload(r.upload_id, *complete);
+        let outcome = tokio::task::spawn_blocking(move || {
+            if let Some(roots) = guest_fence_roots.as_deref() {
+                let check = |path: &str| {
+                    if crate::runtime::state::guest_turn_gate::path_in_room_file_fence(path, roots)
+                    {
+                        Ok(())
+                    } else {
+                        Err(crate::runtime::state::guest_turn_gate::guest_turn_refusal())
+                    }
+                };
+                match &request {
+                    LocalDaemonRequest::StatKernelFile(r) => check(&r.path)?,
+                    LocalDaemonRequest::ListKernelDirectory(r) => check(&r.path)?,
+                    LocalDaemonRequest::ReadKernelFile(r) => check(&r.path)?,
+                    LocalDaemonRequest::WriteKernelFile(r) => check(&r.path)?,
+                    LocalDaemonRequest::TrashKernelFiles(r) => {
+                        for p in &r.paths {
+                            check(p)?;
+                        }
+                    }
+                    LocalDaemonRequest::RestoreKernelTrash(r) => {
+                        for item in &r.items {
+                            check(&item.path)?;
+                        }
+                    }
+                    _ => {}
                 }
-                Ok(result)
             }
-            LocalDaemonRequest::TrashKernelFiles(r) => trash::trash(r, &guard),
-            LocalDaemonRequest::RestoreKernelTrash(r) => trash::restore(r, &guard),
-            _ => unreachable!("filtered above"),
+            match &request {
+                LocalDaemonRequest::StatKernelFile(r) => files::stat(r, &guard),
+                LocalDaemonRequest::ListKernelDirectory(r) => files::list(r, &guard),
+                LocalDaemonRequest::ReadKernelFile(r) => files::read(r, &guard),
+                LocalDaemonRequest::WriteKernelFile(r) => {
+                    let result = files::write(r, &guard)?;
+                    if let LocalDaemonResponse::KernelFileWritten { complete, .. } = &result {
+                        operation.record_upload(r.upload_id, *complete);
+                    }
+                    Ok(result)
+                }
+                LocalDaemonRequest::TrashKernelFiles(r) => trash::trash(r, &guard),
+                LocalDaemonRequest::RestoreKernelTrash(r) => trash::restore(r, &guard),
+                _ => unreachable!("filtered above"),
+            }
         })
         .await;
         outcome.unwrap_or_else(|join| Err(error(format!("kernel file task failed: {join}"))))
@@ -568,8 +614,10 @@ impl CommandRouter {
         let owner = command_caller_user_id(command);
         Ok(Some(match request {
             LocalDaemonRequest::ListKernelAccessGrants(_) => {
+                let mut grants = self.runtime_state.list_kernel_access(&owner);
+                grants.extend(self.runtime_state.list_agents_of_other_machines(&owner));
                 LocalDaemonResponse::KernelAccessGrantsListed {
-                    grants: self.runtime_state.list_kernel_access(&owner),
+                    grants,
                     sudo_turns: self.runtime_state.list_sudo_turns(&owner),
                     durable_identities: self
                         .runtime_state
@@ -584,12 +632,19 @@ impl CommandRouter {
                 }
             }
             LocalDaemonRequest::RevokeKernelAccessGrant(request) => {
+                let id = request.grant_id.as_deref();
+                let (elsewhere, stored) =
+                    self.runtime_state.take_back_from_other_machines(&owner, id);
+                let taken_back = elsewhere.len();
+                for agent in elsewhere {
+                    self.kernel_gateway.pass_on_taken_back(agent);
+                }
+                let revoked =
+                    self.runtime_state
+                        .revoke_kernel_access(Some(&owner), id, "explicit_revoke")?;
+                stored?;
                 LocalDaemonResponse::KernelAccessRevoked {
-                    revoked: self.runtime_state.revoke_kernel_access(
-                        Some(&owner),
-                        request.grant_id.as_deref(),
-                        "explicit_revoke",
-                    )?,
+                    revoked: revoked + taken_back,
                 }
             }
             _ => unreachable!(),
@@ -705,11 +760,10 @@ fn chooses_live_voice(request: &LocalDaemonRequest) -> bool {
     )
 }
 
-/// The person's frontend channels that their Assistant uses too, and no other agent of another
-/// machine.
-pub(crate) fn is_assistant_frontend_request(request: &LocalDaemonRequest) -> bool {
+/// The person's frontend channels that their agents use for them too, except on a guest's words.
+pub(crate) fn is_agent_frontend_request(request: &LocalDaemonRequest) -> bool {
     use LocalDaemonRequest as R;
-    crate::runtime::state::assistant_app_view_request(request)
+    crate::runtime::state::agent_app_view_request(request)
         || crate::runtime::state::kernel_access::policy::is_messages_set_rules(request)
         || matches!(
             request,
@@ -833,6 +887,8 @@ mod user_domain_admission_tests {
             harness: "codex".into(),
             assistant: false,
             person_asked: false,
+            owners_consent: None,
+            agent_id: None,
         };
         let answer = router
             .dispatch_remote_sudo(&command, &origin, &request)

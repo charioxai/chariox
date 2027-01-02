@@ -153,11 +153,8 @@ fn assert_no_persisted_coordinates(command_cache_path: &Path) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn location_current_transport_reply_never_persists_across_off_and_restart() {
-    let root = TestTempDir::new("location-transport-receipt");
-    let bus = PrivateBus::start(root.path(), "system");
-    let flags = Arc::new(AtomicU32::new(1));
+/// How often it was asked for a fix, and its connection, which has to stay open.
+async fn serve_modem(bus: &PrivateBus) -> (Arc<AtomicU32>, zbus::Connection) {
     let fixes = Arc::new(AtomicU32::new(0));
     let modem = bus.serve("org.freedesktop.ModemManager1").await;
     modem
@@ -165,7 +162,7 @@ async fn location_current_transport_reply_never_persists_across_off_and_restart(
         .at(
             "/org/freedesktop/ModemManager1/Modem/0",
             LocationReceiptModem {
-                flags: Arc::clone(&flags),
+                flags: Arc::new(AtomicU32::new(1)),
                 fixes: Arc::clone(&fixes),
             },
         )
@@ -176,27 +173,124 @@ async fn location_current_transport_reply_never_persists_across_off_and_restart(
         .at("/org/freedesktop/ModemManager1", zbus::fdo::ObjectManager)
         .await
         .unwrap();
+    (fixes, modem)
+}
+
+fn boot(
+    config: &DaemonConfig,
+    bus: &PrivateBus,
+    root: &Path,
+) -> (Arc<CommandRouter>, Arc<KernelTransportRuntime>) {
+    let mut daemon = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+    daemon.set_device_services(Arc::new(DeviceServices::new(bus.environment(root))));
+    let app = Arc::new(Mutex::new(daemon));
+    let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
+        app,
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    ));
+    let event_counter_path = root.join("transport/event-counter.json");
+    let runtime = Arc::new(
+        KernelTransportRuntime::new_with_persistent_event_ids(
+            router.transport_health_store(),
+            event_counter_path,
+        )
+        .expect("transport runtime should initialize"),
+    );
+    (router, runtime)
+}
+
+/// Row 2776: an outside agent that the owner accepted tracks the location under the owner's switch
+/// for agents, and only until the owner takes the acceptance back. Tracking that the owner began
+/// goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracking_by_an_accepted_outside_agent_ends_with_the_acceptance() {
+    let root = TestTempDir::new("location-outside-agent");
+    let bus = PrivateBus::start(root.path(), "system");
+    let (_fixes, _modem) = serve_modem(&bus).await;
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = root.path().join("config/chariox.toml");
+    let (router, runtime) = boot(&config, &bus, root.path());
+    let state = router.runtime_state();
+    let folder = root.path().join("room").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&folder).unwrap();
+    let room = state
+        .owned
+        .session_store
+        .write()
+        .create_session(crate::session::CreateSessionRequest::new(
+            folder.clone(),
+            folder,
+        ))
+        .unwrap();
+    let ask = |outside: Option<&str>, command: LocationCommand| {
+        let request = location_request(command);
+        let id = format!("track-{:016x}", rand::random::<u64>());
+        let mut command =
+            crate::runtime::command::KernelCommand::from_local_request(id, None, None, &request);
+        command.caller.connection_class = Some(match outside {
+            Some(_) => KernelConnectionClass::ExternalAgent,
+            None => KernelConnectionClass::Terminal,
+        });
+        command.caller.caller_id = outside.unwrap_or("local-terminal:1").into();
+        command.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+        let router = Arc::clone(&router);
+        async move {
+            match router.dispatch(command, request).await {
+                Ok(LocalDaemonResponse::Device {
+                    result: DeviceResult::Location { location },
+                }) => Ok(location.tracking),
+                Ok(other) => panic!("{other:?}"),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+    };
+    let start = || LocationCommand::Start { interval_s: 60 };
+    ask(None, LocationCommand::SetEnabled { enabled: true })
+        .await
+        .unwrap();
+    ask(None, LocationCommand::SetAgents { allowed: true })
+        .await
+        .unwrap();
+
+    for begun_by_the_owner in [false, true] {
+        let accepted = state.insert_access_grant_for_test(room.id());
+        assert!(ask(Some(&accepted), start()).await.unwrap());
+        if begun_by_the_owner {
+            ask(None, LocationCommand::Stop {}).await.unwrap();
+            ask(None, start()).await.unwrap();
+        }
+        state
+            .revoke_kernel_access(
+                Some(crate::session::DEFAULT_LOCAL_USER_ID),
+                Some(&accepted),
+                "test_done",
+            )
+            .unwrap();
+        let goes_on = tokio::time::timeout(Duration::from_secs(5), async {
+            while ask(None, LocationCommand::Status {}).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_err();
+        assert_eq!(goes_on, begun_by_the_owner);
+        ask(Some(&accepted), start())
+            .await
+            .expect_err("the owner took the acceptance back");
+    }
+    ask(None, LocationCommand::Stop {}).await.unwrap();
+    state.shutdown_cleanup().await.unwrap();
+    drop(runtime);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn location_current_transport_reply_never_persists_across_off_and_restart() {
+    let root = TestTempDir::new("location-transport-receipt");
+    let bus = PrivateBus::start(root.path(), "system");
+    let (fixes, _modem) = serve_modem(&bus).await;
 
     let mut config = DaemonConfig::for_tests();
     config.user_config_path = root.path().join("config/chariox.toml");
-    let boot = |config: &DaemonConfig, bus: &PrivateBus, root: &Path| {
-        let mut daemon = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
-        daemon.set_device_services(Arc::new(DeviceServices::new(bus.environment(root))));
-        let app = Arc::new(Mutex::new(daemon));
-        let router = Arc::new(CommandRouter::with_interactive_capacity_from_app(
-            app,
-            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
-        ));
-        let event_counter_path = root.join("transport/event-counter.json");
-        let runtime = Arc::new(
-            KernelTransportRuntime::new_with_persistent_event_ids(
-                router.transport_health_store(),
-                event_counter_path,
-            )
-            .expect("transport runtime should initialize"),
-        );
-        (router, runtime)
-    };
 
     let command_cache_path = root.path().join("transport/command-results.jsonl");
     let (router, runtime) = boot(&config, &bus, root.path());
@@ -293,4 +387,308 @@ async fn location_current_transport_reply_never_persists_across_off_and_restart(
         .shutdown_cleanup()
         .await
         .unwrap();
+}
+
+/// An accepted outside agent starting remote location tracking through the gateway starts the
+/// requester lease watcher: the origin renews the target requester past its initial 45-second
+/// lease while the grant stays live, and revoking the grant on the origin ends tracking on the
+/// target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_location_tracking_by_accepted_outside_agent_renews_past_lease_and_stops_on_revocation(
+) {
+    use crate::transport::{framed_plaintext, relay_crypto};
+    use chariox_relay::protocol::{RelayEnvelope, RelayError, RelayKernelPresence};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let start_request = location_request(LocationCommand::Start { interval_s: 60 });
+    assert!(
+        crate::runtime::state::ends_with_the_acceptance(&start_request),
+        "remote Location Start must trigger requester_watch on the gateway"
+    );
+
+    let root = TestTempDir::new("location-remote-outside-renewal");
+    let bus = PrivateBus::start(root.path(), "system");
+    let (_fixes, _modem) = serve_modem(&bus).await;
+
+    let target_dir = root.path().join("target");
+    let origin_dir = root.path().join("origin");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::create_dir_all(&origin_dir).unwrap();
+
+    let mut target_config = DaemonConfig::for_tests();
+    target_config.user_config_path = target_dir.join("config/chariox.toml");
+    let (target_router, _target_runtime) = boot(&target_config, &bus, &target_dir);
+    let target_state = target_router.runtime_state();
+
+    let target_ask = |command: LocationCommand| {
+        let request = location_request(command);
+        let id = format!("target-loc-{:016x}", rand::random::<u64>());
+        let mut command =
+            crate::runtime::command::KernelCommand::from_local_request(id, None, None, &request);
+        command.caller.connection_class = Some(KernelConnectionClass::Terminal);
+        command.caller.caller_id = "local-terminal:1".into();
+        command.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+        let router = Arc::clone(&target_router);
+        async move {
+            match router.dispatch(command, request).await {
+                Ok(LocalDaemonResponse::Device {
+                    result: DeviceResult::Location { location },
+                }) => Ok(location.tracking),
+                Ok(other) => panic!("unexpected response: {other:?}"),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+    };
+    target_ask(LocationCommand::SetEnabled { enabled: true })
+        .await
+        .unwrap();
+    target_ask(LocationCommand::SetAgents { allowed: true })
+        .await
+        .unwrap();
+
+    // Stand-in loopback relay bridging the origin gateway's E2EE requests into target_router.
+    let phone_private_key = relay_crypto::generate_private_key_base64();
+    let phone_public_key =
+        relay_crypto::public_key_from_private_key_base64(&phone_private_key).unwrap();
+    let renewals = Arc::new(AtomicU32::new(0));
+    let renewals_for_relay = Arc::clone(&renewals);
+    let target_for_relay = Arc::clone(&target_router);
+    let key_for_relay = phone_private_key.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}/", listener.local_addr().unwrap());
+    let relay_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let target_router = Arc::clone(&target_for_relay);
+            let private_key = key_for_relay.clone();
+            let renewals = Arc::clone(&renewals_for_relay);
+            tokio::spawn(async move {
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let Some(Ok(Message::Text(connect))) = socket.next().await else {
+                    return;
+                };
+                let Ok(RelayEnvelope::ClientConnect { target, .. }) =
+                    serde_json::from_str(&connect)
+                else {
+                    return;
+                };
+                let daemon_public_key =
+                    relay_crypto::public_key_from_private_key_base64(&private_key).unwrap();
+                let connected = RelayEnvelope::ClientConnected {
+                    target,
+                    daemon_public_key,
+                    ice_servers: Vec::new(),
+                };
+                if socket
+                    .send(Message::Text(
+                        serde_json::to_string(&connected).unwrap().into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                while let Some(Ok(Message::Text(raw))) = socket.next().await {
+                    let Ok(RelayEnvelope::ClientRequest {
+                        request_id,
+                        encrypted_request,
+                        ..
+                    }) = serde_json::from_str(&raw)
+                    else {
+                        continue;
+                    };
+                    let decrypted = relay_crypto::decrypt_payload_for_private_key(
+                        &private_key,
+                        &encrypted_request,
+                    )
+                    .unwrap();
+                    let (json_bytes, _) = framed_plaintext::open(&decrypted.plaintext).unwrap();
+                    let envelope: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+                    let command_id = envelope["command_id"].as_str().unwrap().to_owned();
+                    let request: LocalDaemonRequest =
+                        serde_json::from_value(envelope["request"].clone()).unwrap();
+                    let sender: crate::local::OnBehalfOf =
+                        serde_json::from_value(envelope["on_behalf_of"].clone()).unwrap();
+                    if matches!(request, LocalDaemonRequest::RenewKernelSudoRequester(_)) {
+                        renewals.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let outcome = crate::transport::relay_client::forwarded_answer_to(
+                        &target_router,
+                        crate::session::DEFAULT_LOCAL_USER_ID,
+                        &sender,
+                        &command_id,
+                        request,
+                    )
+                    .await;
+                    let response = match outcome {
+                        Ok(value) => {
+                            let bytes =
+                                framed_plaintext::frame(&serde_json::to_vec(&value).unwrap());
+                            RelayEnvelope::ClientResponse {
+                                request_id,
+                                encrypted_response: Some(
+                                    relay_crypto::encrypt_payload_for_peer(
+                                        &private_key,
+                                        &decrypted.sender_public_key,
+                                        &bytes,
+                                    )
+                                    .unwrap(),
+                                ),
+                                error: None,
+                            }
+                        }
+                        Err(code) => RelayEnvelope::ClientResponse {
+                            request_id,
+                            encrypted_response: None,
+                            error: Some(RelayError {
+                                code: code.clone(),
+                                message: code,
+                                retryable: false,
+                            }),
+                        },
+                    };
+                    if socket
+                        .send(Message::Text(
+                            serde_json::to_string(&response).unwrap().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut origin_config = DaemonConfig::for_tests();
+    origin_config.user_config_path = origin_dir.join("config/chariox.toml");
+    origin_config.relay_url = Some(relay_url);
+    origin_config.relay_token = Some("test-relay-token".into());
+    origin_config.cloud_relay = None;
+    let (origin_router, _origin_runtime) = boot(&origin_config, &bus, &origin_dir);
+    let origin_state = origin_router.runtime_state();
+    let origin_kernel_id = origin_state.owned.config_projection.snapshot().daemon_id;
+
+    let phone_presence = RelayKernelPresence {
+        kernel_id: "phone".into(),
+        machine_id: "phone-machine".into(),
+        public_key: phone_public_key.clone(),
+        machine_alias: None,
+        relay_alias: None,
+        kernel_alias: None,
+        capabilities: vec!["kernel_gateway_v1".into(), "run_command_v1".into()],
+        available_providers: vec![],
+        provider_accounts: vec![],
+        accepting_remote_leases: false,
+        leased_agent_count: 0,
+        local_session_count: 0,
+        local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+        kernel_started_at_ms: None,
+    };
+    origin_router
+        .kernel_gateway()
+        .job_targets
+        .bind(&crate::local::ControlPlaneMachineTarget {
+            kernel_id: "phone".into(),
+            machine_id: "phone-machine".into(),
+            relay_realm_id: "realm".into(),
+            key_thumbprint: crate::runtime::terminal_pairings::public_key_thumbprint(
+                &phone_public_key,
+            ),
+            presence: Some(phone_presence),
+        })
+        .unwrap();
+
+    let origin_folder = origin_dir.join("room").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&origin_folder).unwrap();
+    let origin_room = origin_state
+        .owned
+        .session_store
+        .write()
+        .create_session(crate::session::CreateSessionRequest::new(
+            origin_folder.clone(),
+            origin_folder,
+        ))
+        .unwrap();
+    let accepted = origin_state.insert_access_grant_for_test(origin_room.id());
+    let origin = origin_state
+        .gateway_origin(&accepted)
+        .expect("accepted outside agent origin");
+
+    // Start remote location tracking through the real gateway forwarding path.
+    crate::runtime::kernel_gateway::forward_audited(
+        &origin_router,
+        &origin,
+        &origin,
+        "loc-remote-start-1",
+        "phone",
+        &start_request,
+    )
+    .await
+    .expect("accepted outside agent can start remote location tracking");
+    assert!(target_ask(LocationCommand::Status {}).await.unwrap());
+
+    let remote_key = format!("{origin_kernel_id}:{accepted}");
+    let initial_lease = target_state
+        .owned
+        .kernel_access
+        .lock()
+        .unwrap()
+        .remote_requesters
+        .get(&remote_key)
+        .expect("target recorded remote requester")
+        .lease_until;
+
+    // Wait for the origin's requester_watch to renew the lease past initial_lease (fires every 10s).
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let current_lease = target_state
+                .owned
+                .kernel_access
+                .lock()
+                .unwrap()
+                .remote_requesters
+                .get(&remote_key)
+                .map(|r| r.lease_until);
+            if current_lease.is_some_and(|lease| lease > initial_lease)
+                && renewals.load(Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("requester_watch must renew remote location tracking's lease while the grant is live");
+
+    // Sweeping strictly past the original 45-second lease must keep tracking running because
+    // requester_watch renewed it.
+    target_state.sweep_silent_machines(initial_lease + Duration::from_secs(1));
+    assert!(
+        target_ask(LocationCommand::Status {}).await.unwrap(),
+        "tracking must stay alive beyond the original lease while the grant is live"
+    );
+
+    // Revoking the acceptance on the origin tells the target and ends tracking at once.
+    origin_state
+        .revoke_kernel_access(
+            Some(crate::session::DEFAULT_LOCAL_USER_ID),
+            Some(&accepted),
+            "test_done",
+        )
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while target_ask(LocationCommand::Status {}).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("revoking access on origin must stop remote location tracking on target");
+
+    relay_task.abort();
+    origin_state.shutdown_cleanup().await.unwrap();
+    target_state.shutdown_cleanup().await.unwrap();
 }

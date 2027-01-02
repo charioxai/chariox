@@ -322,6 +322,7 @@ fn live_leased_agent_wakes_returns_only_active_bound_wakes_and_ignores_history()
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
     };
 
     {

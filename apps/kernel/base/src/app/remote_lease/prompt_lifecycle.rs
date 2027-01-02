@@ -1056,6 +1056,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .as_ref()
             .and_then(|context| context.prompt_origin)
             .unwrap_or_default();
+        let for_a_guest = git_context.as_ref().and_then(|context| context.for_a_guest);
+        if for_a_guest.is_none() {
+            crate::logging::info_with_fields(
+                "leased.turn_writer_unknown",
+                "An older home kernel does not say whether a guest wrote in this turn",
+                serde_json::json!({ "turns": 1 }),
+            );
+        }
         let skill_context = home_prompt_id.as_ref().and_then(|home_prompt_id| {
             let session = self
                 .app
@@ -1081,7 +1089,26 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 materialized_attachments,
                 native_skill_selections,
                 skill_context,
+                for_a_guest == Some(true),
             )?;
+        if matches!(
+            outcome,
+            crate::session::PromptSubmissionOutcome::Started { .. }
+        ) {
+            let guest_turn = for_a_guest == Some(true)
+                || self
+                    .app
+                    .agents
+                    .get_agent(&leased_agent.backing_agent_id)
+                    .is_ok_and(|agent| agent.works_for_a_guest());
+            self.app
+                .providers
+                .set_agent_took_guest_words_since_owner_turn(
+                    &leased_agent.backing_session_id,
+                    &leased_agent.backing_agent_id,
+                    guest_turn,
+                );
+        }
         if home_prompt_id
             .as_deref()
             .is_some_and(|id| id.starts_with(super::TURN_REPEAT_PREFIX))
@@ -2257,6 +2284,7 @@ mod receipt_tests {
             home_turn_id: format!("home-turn-{suffix}"),
             source_attachment_id: None,
             workspace_live_sync_mode: None,
+            for_a_guest: None,
             prompt_origin: None,
             external_provider: None,
             external_provider_session_id: None,
@@ -3422,6 +3450,7 @@ mod receipt_tests {
             home_turn_id: "home-turn-receipt-test".to_string(),
             source_attachment_id: None,
             workspace_live_sync_mode: None,
+            for_a_guest: None,
             prompt_origin: None,
             external_provider: None,
             external_provider_session_id: None,

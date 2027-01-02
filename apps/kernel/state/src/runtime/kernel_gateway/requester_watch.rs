@@ -9,14 +9,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{KernelGateway, Origin};
+use crate::device_shared::call_policy::MAX_CALL_DURATION_SECS;
 use crate::local::{
     LocalDaemonRequest, RenewKernelSudoRequesterRequest, RevokeKernelAccessGrantRequest,
 };
 use crate::runtime::kernel_access::REMOTE_REQUESTER_RENEW_EVERY;
 
 const GRANT_POLL: Duration = Duration::from_millis(500);
-const REPORT_ATTEMPTS: u32 = 4;
+const FIRST_REPORTS: u32 = 4;
 const REPORT_RETRY: Duration = Duration::from_secs(3);
+/// A call that the target's own agent leads goes on there without a word from here, so the report
+/// is repeated for as long as a call can last.
+const REPORT_FOR: Duration = Duration::from_secs(MAX_CALL_DURATION_SECS as u64);
 static REPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
@@ -40,13 +44,14 @@ impl KernelGateway {
         let origin = Origin {
             grant_id: origin.grant_id.clone(),
             harness: origin.harness.clone(),
+            background_work: origin.background_work.clone(),
         };
         tokio::spawn(Arc::clone(self).report_grant_end(pair.0, origin));
     }
 
     /// Keeps the target's lease on the requester fresh while the grant lives, then tells it
-    /// the grant ended. A renewal or the end report that never arrives (this kernel killed,
-    /// a partition) is covered by the target's own lease, which lapses without renewals.
+    /// the grant ended. While neither arrives (this kernel killed, a partition), the target's own
+    /// lease lapses: it accepts nothing new and ends what needs this machine.
     async fn report_grant_end(self: Arc<Self>, target: String, origin: Origin) {
         let mut next_renewal = tokio::time::Instant::now() + REMOTE_REQUESTER_RENEW_EVERY;
         let mut unknown_answers = 0_u32;
@@ -78,17 +83,20 @@ impl KernelGateway {
         let request = LocalDaemonRequest::RevokeKernelAccessGrant(RevokeKernelAccessGrantRequest {
             grant_id: Some(origin.grant_id.clone()),
         });
-        for attempt in 1..=REPORT_ATTEMPTS {
+        let since = tokio::time::Instant::now();
+        for attempt in 1_u32.. {
             let command_id = next_command_id("gw-grant-ended");
             match self
                 .forward_grant_ended(&target, &origin, &command_id, &request)
                 .await
             {
                 Ok(_) => break,
-                Err(error) if attempt == REPORT_ATTEMPTS => {
+                Err(error) if since.elapsed() >= REPORT_FOR => {
                     tracing::warn!(code = error.code(), detail = %error.message(), target = %target, "could not tell the kernel a requester's grant ended; its lease lapses without renewals");
+                    break;
                 }
-                Err(_) => tokio::time::sleep(REPORT_RETRY).await,
+                Err(_) if attempt < FIRST_REPORTS => tokio::time::sleep(REPORT_RETRY).await,
+                Err(_) => tokio::time::sleep(REMOTE_REQUESTER_RENEW_EVERY).await,
             }
         }
         self.unwatch(&target, &origin);

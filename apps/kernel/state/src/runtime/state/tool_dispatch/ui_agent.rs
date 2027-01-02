@@ -504,8 +504,8 @@ impl KernelRuntimeState {
     }
 
     /// Row 1372: `app.open` with a `url` asks for a page, not just the Browser window. The screen's `app.open`
-    /// opens the window only, so the kernel browser opens the page (in front, for the Assistant, which also shows
-    /// the Browser) and the answer is the tab it opened, or why it did not: never a window that only looks right.
+    /// opens the window only, so the kernel browser opens the page in front and shows the Browser. The answer is the
+    /// tab it opened, or why it did not: never a window that only looks right.
     async fn open_page_for_person(
         &self,
         auth_token: &str,
@@ -533,18 +533,26 @@ impl KernelRuntimeState {
             ));
         }
         self.acting_turn(turn)?;
+        if !self.agent_acts_in_the_owners_place(&turn.agent.id) {
+            return Err(refusal(
+                "invalid_input",
+                "only an agent that works for the kernel's owner opens a page in their Browser; browse with chariox.kernel_browser in your Room",
+            ));
+        }
         let assistant = self
             .owned
             .provider_store
             .get_runs_by_runtime_mcp_auth_token(auth_token)
             .iter()
             .any(|run| run.is_assistant());
+        // The person's tabs are an Assistant's own. A Room agent keeps the tab it works in and
+        // opens the person's page beside it.
+        let mut open = json!({"op": "open", "url": url});
         if !assistant {
-            return Err(refusal(
-                "invalid_input",
-                "only the person's Assistant opens a page in their Browser; a Room agent browses with chariox.kernel_browser in its Room",
-            ));
+            open["new_tab"] = true.into();
         }
+        let mut for_the_person = self.clone();
+        for_the_person.opens_the_persons_page = true;
         let not_opened = |reason: String| {
             refusal(
                 "page_not_opened",
@@ -563,10 +571,10 @@ impl KernelRuntimeState {
         }
         let surface_rx = self.ui_surfaces.subscribe_registered();
         let lock_rx = self.device_services().subscribe_lock_changes();
-        let opened = Box::pin(self.dispatch_authenticated_runtime_tool_call(
+        let opened = Box::pin(for_the_person.dispatch_authenticated_runtime_tool_call(
             auth_token,
             "chariox.kernel_browser",
-            json!({"command": {"op": "open", "url": url}}),
+            json!({"command": open}),
         ))
         .await
         .map_err(|error| not_opened(error.to_string()))?;
@@ -755,9 +763,9 @@ impl KernelRuntimeState {
     }
 
     /// The person's Assistant opened a page in the Browser: the page loads in a background tab, so the same turn
-    /// shows the Browser on the screen the prompt came from, once per turn. `None` when the caller is no
-    /// Assistant (a Room agent's browser belongs to its Room and never opens a window). `Some(false)` when
-    /// the turn has no open screen to show it on: the open itself is never refused for that.
+    /// shows the Browser on the screen the prompt came from, once per turn. A Room agent's page for the person
+    /// does the same. `None` for a Room agent's own page: it belongs to its Room and never opens a window.
+    /// `Some(false)` when the turn has no open screen to show it on: the open itself is never refused for that.
     pub async fn show_browser_for_assistant_open(&self, auth_token: &str) -> Option<bool> {
         let runs = self
             .owned
@@ -766,7 +774,7 @@ impl KernelRuntimeState {
         let [run] = runs.as_slice() else {
             return None;
         };
-        if !run.is_assistant() {
+        if !self.uses_the_persons_tabs(run) {
             return None;
         }
         let Ok(turn) = self.ui_turn(auth_token) else {

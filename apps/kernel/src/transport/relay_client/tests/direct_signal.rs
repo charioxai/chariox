@@ -70,6 +70,7 @@ fn direct_signal_paired_machines_exchange_a_real_webrtc_ping_without_relay() {
             home_session_id: "direct-session".into(),
             home_agent_id: "direct-agent".into(),
             home_agent_metaagent: false,
+            works_for_a_guest: false,
             owner_user_id: "direct-owner".into(),
         };
         let created = connections

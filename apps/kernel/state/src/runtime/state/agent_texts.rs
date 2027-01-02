@@ -133,7 +133,7 @@ impl KernelRuntimeState {
     }
 }
 
-/// The person's switch, set as `SetAppAgentRule` from their own terminal stores it.
+/// The person's switch, set as their `SetAppAgentRule` stores it.
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_for_test(state: &KernelRuntimeState, value: AgentSwitch) {
     state

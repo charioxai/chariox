@@ -171,6 +171,7 @@ impl KernelRuntimeState {
             harness: self
                 .agent_harness_name(&record.room_id, &record.agent_id)
                 .unwrap_or_else(|| "Chariox".into()),
+            background_work: None,
         };
         let resolve = async {
             match target {
@@ -237,6 +238,7 @@ impl KernelRuntimeState {
             harness: self
                 .agent_harness_name(&record.room_id, &record.agent_id)
                 .unwrap_or_else(|| "Chariox".into()),
+            background_work: None,
         }
     }
 

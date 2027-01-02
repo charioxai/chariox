@@ -242,6 +242,73 @@ async fn watched_command_uses_the_starting_runs_cli_without_inheriting_host_stat
     assert_eq!(answer["exit_code"], 0, "{answer}");
 }
 
+/// Row 2775: a watched process acts on the words that started it, like a job, and its credential
+/// names it.
+#[tokio::test]
+async fn a_watched_process_keeps_acting_on_the_words_that_started_it() {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+    use crate::session::PromptWriter;
+    if !crate::test_support::has_user_namespaces() {
+        return;
+    }
+    for (starts, writes_later, expected) in [
+        (
+            PromptWriter::Person,
+            PromptWriter::Guest,
+            OwnerConsent::OwnerAgentAutonomous,
+        ),
+        (
+            PromptWriter::Guest,
+            PromptWriter::Person,
+            OwnerConsent::Guest,
+        ),
+    ] {
+        let f = confinement_fixture(FixtureOptions {
+            agent_cli: true,
+            ..FixtureOptions::default()
+        })
+        .await;
+        let wrote = |writer| {
+            f.state
+                .note_someone_writes(&f.task.room_id, &f.task.agent_id, Ok((writer, None)))
+                .expect("the turn runs")
+        };
+        wrote(starts);
+        let reply = f
+            .state
+            .dispatch_agent_wake_tool(
+                Some(&f.run),
+                "chariox.events.process",
+                &serde_json::json!({
+                    "label": "whose words",
+                    "argv": ["/bin/sh", "-c", "case \"$CHARIOX_AGENT_CLI_TOKEN\" in *.wake-*.*) ;; *) exit 3;; esac"],
+                }),
+                &f.task,
+            )
+            .await
+            .unwrap();
+        let wake = reply["wake_id"].as_str().unwrap();
+        wrote(writes_later);
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            "from-the-process",
+            None,
+            None,
+            &crate::local::LocalDaemonRequest::GetDaemonHealth(
+                crate::local::GetDaemonHealthRequest,
+            ),
+        );
+        command.caller.background_work = Some(wake.into());
+        assert_eq!(f.state.owner_consent(&command), expected);
+        let registration = reply["registration_id"].as_str().unwrap().to_string();
+        yield_and_settle(&f.state, &f.task, f.run.id(), vec![registration]);
+        let (answer, _) = wait_for_wake_answer(&f.state, &f.task, wake).await;
+        f.state.owned.agent_wakes.processes.shutdown();
+        assert_eq!(answer["exit_code"], 0, "{answer}");
+        // What it left running speaks for nobody any more, though the agent works on.
+        assert_eq!(f.state.owner_consent(&command), OwnerConsent::Unverified);
+    }
+}
+
 #[tokio::test]
 async fn default_watched_process_reports_confined_and_keeps_confinement_active() {
     if !crate::test_support::has_user_namespaces() {

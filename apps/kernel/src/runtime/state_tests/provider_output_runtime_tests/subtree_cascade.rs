@@ -294,6 +294,7 @@ async fn a_due_wake_fires_beside_a_held_registry(process_wait: bool) {
                 last_delivered_at_ms: None,
                 last_acknowledged_at_ms: None,
                 alerted_sequence: None,
+                for_a_guest: false,
             },
         })
         .unwrap();

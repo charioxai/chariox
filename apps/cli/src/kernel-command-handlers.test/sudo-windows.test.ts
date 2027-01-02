@@ -113,6 +113,22 @@ test("550 /kernel access list names the owner's own terminal shell and says it l
   assert.match(notices[0]!, /access-2: "\/opt\/codex" \(pid 42\), local kernel, until the agent exits/)
 })
 
+test("2776 /kernel access list names an agent that was accepted on another machine and how to take it back", async () => {
+  const notices: string[] = []
+  const deps = {
+    isAttached: () => true,
+    sessionState: () => makeSession(),
+    appendNotice: (message: string) => { notices.push(message) },
+    flashFooter: () => {},
+    transitionToNoSession: () => {},
+    listKernelAccessGrants: async () => ({ grants: [
+      { grant_id: "laptop:access-1", owner_user_id: "local", holder_pid: 0, holder_executable: "codex on laptop", term: "until_holder_exits" as const },
+    ] }),
+  }
+  await handleKernelSlashCommand(deps, { kind: "kernel", raw: "/kernel access list", args: ["access", "list"] })
+  assert.equal(notices[0], 'laptop:access-1: "codex on laptop", accepted on another machine. Revoke: /kernel access revoke laptop:access-1')
+})
+
 test("C1030-3 /kernel access list shows durable grants and durable re-attach identities even without live grants", async () => {
   const notices: string[] = []
   const footers: string[] = []

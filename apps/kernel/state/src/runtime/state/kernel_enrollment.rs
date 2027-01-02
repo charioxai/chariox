@@ -1,6 +1,6 @@
-//! An agent asks its owner to let a new kernel join the owner's account.
-//! The owner answers one card on any client; the owner's own enrolled kernel then approves the
-//! new kernel's device login in Cloud, so no browser device page is needed.
+//! An agent lets a new kernel join its owner's account: the owner's own enrolled kernel approves the
+//! new kernel's device login in Cloud, so no browser device page is needed. On a guest's words the
+//! owner answers one card on any client first.
 use super::*;
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 use sha2::Digest;
@@ -43,7 +43,7 @@ pub fn enrollment_error(code: &str, message: impl Into<String>) -> DaemonError {
 pub fn kernel_enrollment_tool_specs() -> Vec<crate::transport::runtime_tools::RuntimeToolSpec> {
     vec![crate::transport::runtime_tools::RuntimeToolSpec {
         name: ENROLL_TOOL.into(),
-        description: "Ask the owner to let a new kernel you started join the owner's account. Pass user_code, the code the new kernel shows when it signs in (like ABCD-EFGH). The owner gets one card on every client they use and answers it there; no browser page and no sign-in as the owner is needed. Returns status approved when the owner approved and the kernel can finish joining by itself (its own sign-in then completes), or says plainly that the owner denied it or the code expired. Asking again with the same code never raises a second card.".into(),
+        description: "Let a new kernel you started for the owner join the owner's account. Pass user_code, the code the new kernel shows when it signs in (like ABCD-EFGH). No browser page and no sign-in as the owner is needed. Returns status approved, and the kernel finishes joining by itself; the owner sees in their list that you let it in, and can remove it. When a guest wrote in your turn, the owner is asked first, with one card on every client they use: the result then says whether they approved or denied it. An expired code is said plainly. Asking again with the same code never raises a second card.".into(),
         input_schema: serde_json::json!({"type":"object","properties":{"user_code":{"type":"string"}},"required":["user_code"],"additionalProperties":false}),
     }]
 }
@@ -225,15 +225,14 @@ impl KernelRuntimeState {
                     "Only a running agent of the kernel owner may enroll a kernel",
                 )
             })?;
-        let room = self
+        let agent = self
             .owned
             .agent_store
             .get_agent(&reach.agent_id)
             .map_err(|_| {
                 enrollment_error("not_allowed", "This agent has no Room to ask the owner in")
-            })?
-            .session_id()
-            .to_owned();
+            })?;
+        let room = agent.session_id().to_owned();
         let session = self.owned.session_store.get_session(&room)?;
         let config = self.owned.config_projection.snapshot();
         let profile = crate::runtime::cloud_relay_control::active_cloud_profile(&config)
@@ -255,15 +254,11 @@ impl KernelRuntimeState {
                 "Only the owner of this kernel can let another kernel join their account",
             ));
         }
-        // Row 1628 (tracker #388): an Assistant approves Cloud device sign-ins directly for the
-        // person without a browser page or owner card, recording itself as the origin.
-        if run.is_assistant() {
-            let approved_by = session
-                .assistant()
-                .map(|assistant| {
-                    format!("Assistant {} ({})", assistant.name, assistant.assistant_id)
-                })
-                .unwrap_or_else(|| format!("Assistant ({})", reach.agent_id));
+        // Rows 1628, 2823: an agent of the owner approves the sign-in for them, without a browser
+        // page or a card, and is recorded as the one who did. On a guest's words the owner gets the
+        // card.
+        if self.agent_acts_in_the_owners_place(&reach.agent_id) {
+            let approved_by = self.approval_name_of(&agent);
             let (_, machine) = self
                 .approve_cloud_relay_login_for_owner(
                     &profile,
@@ -506,7 +501,7 @@ impl KernelRuntimeState {
     }
 
     /// Row 1628 (tracker #388): approves a waiting Cloud device sign-in on the owner's account
-    /// without a browser page, recording `approved_by` durably when an Assistant originated it.
+    /// without a browser page, recording `approved_by` durably when an agent did it for the owner.
     pub async fn approve_cloud_relay_login(
         &self,
         owner_user_id: &str,
@@ -594,7 +589,7 @@ impl KernelRuntimeState {
     }
 
     /// Lists Cloud device sign-in approvals recorded by this kernel so the person can inspect
-    /// Assistant-originated approvals and unlink or forget any device they want to revoke.
+    /// what their agents approved and unlink or forget any device they want to revoke.
     pub fn list_cloud_relay_login_approvals(
         &self,
         owner_user_id: &str,

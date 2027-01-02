@@ -43,6 +43,7 @@ fn remote_git_turn_context_for_prompt(
         workspace_live_sync_mode: remote_workspace_live_sync_mode_for_agent(
             app, session_id, agent_id,
         ),
+        for_a_guest: None,
         prompt_origin: Some(prompt.prompt_origin()),
         external_provider: prompt.external_provider().map(str::to_string),
         external_provider_session_id: prompt.external_provider_session_id().map(str::to_string),

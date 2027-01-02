@@ -1459,6 +1459,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     home_session_id,
                     home_agent_id,
                     home_agent_metaagent,
+                    works_for_a_guest,
                     owner_user_id,
                 } => {
                     let lease = if let Some(caller) = lease_worker_caller {
@@ -1468,6 +1469,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                                 &home_session_id,
                                 &home_agent_id,
                                 home_agent_metaagent,
+                                works_for_a_guest,
                                 &owner_user_id,
                                 caller,
                             )
@@ -1479,6 +1481,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                                 &home_session_id,
                                 &home_agent_id,
                                 home_agent_metaagent,
+                                works_for_a_guest,
                                 &owner_user_id,
                             )
                             .await
@@ -1739,6 +1742,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     provider_run_id,
                     attachment_id,
                     data_base64,
+                    for_a_guest,
                 } => {
                     let sent = router
                         .relay_send_leased_native_provider_input(
@@ -1746,6 +1750,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                             &provider_run_id,
                             &attachment_id,
                             &data_base64,
+                            for_a_guest,
                         )
                         .await;
                     match sent {
@@ -1995,6 +2000,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     prompt,
                     hidden_system_context,
                     attachments,
+                    for_a_guest,
                 } => {
                     let steered = router
                         .relay_steer_leased_prompt(
@@ -2004,6 +2010,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                             &prompt,
                             &hidden_system_context,
                             attachments,
+                            for_a_guest,
                         )
                         .await;
                     match steered {
@@ -3771,6 +3778,7 @@ mod tests {
                 home_session_id: "home-session".to_string(),
                 home_agent_id: "home-agent".to_string(),
                 home_agent_metaagent: false,
+                works_for_a_guest: false,
                 owner_user_id: "user-1".to_string(),
             }
         ));
@@ -4778,6 +4786,7 @@ mod tests {
             home_turn_id: "home-turn-handler-exact".to_string(),
             source_attachment_id: None,
             workspace_live_sync_mode: None,
+            for_a_guest: None,
             prompt_origin: None,
             external_provider: None,
             external_provider_session_id: None,
@@ -4920,6 +4929,7 @@ mod tests {
                 prompt: "late original steer must not reach provider input\n".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: None,
             },
         )
         .await;
@@ -5015,6 +5025,7 @@ mod tests {
                     home_session_id: "session-1".to_string(),
                     home_agent_id: "agent-1".to_string(),
                     home_agent_metaagent: false,
+                    works_for_a_guest: false,
                     owner_user_id: "user-1".to_string(),
                 },
             )
@@ -5063,6 +5074,7 @@ mod tests {
                 home_session_id: "session-1".to_string(),
                 home_agent_id: "agent-1".to_string(),
                 home_agent_metaagent: false,
+                works_for_a_guest: false,
                 owner_user_id: owner_user_id.to_string(),
             };
 
@@ -7440,6 +7452,7 @@ mod peer_agent_stamp_tests {
                 mode: crate::provider::AgentExecutionMode::Build,
                 permission_level: crate::provider::AgentPermissionLevel::Required,
             },
+            owners_consent: None,
         }
     }
 

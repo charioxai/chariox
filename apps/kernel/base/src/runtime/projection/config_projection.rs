@@ -150,8 +150,10 @@ impl DaemonConfigProjectionStore {
 
     /// Whether this login is the person's whose kernel this is, not a guest's.
     pub fn is_the_kernel_owners_login(&self, user_id: &str) -> bool {
-        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
-        self.room_member_user_id_in(owner, user_id) == owner
+        is_the_kernel_owners_login(
+            &self.config.lock().expect("daemon config projection lock"),
+            user_id,
+        )
     }
 
     pub fn workflow_invoker_matches(
@@ -357,6 +359,12 @@ impl DaemonConfigProjectionStore {
             .entry(generator_id.to_string())
             .or_insert(resolved);
     }
+}
+
+/// Whether `user_id` is the person's whose kernel this is, not a guest's.
+pub fn is_the_kernel_owners_login(config: &DaemonConfig, user_id: &str) -> bool {
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    room_member_user_id_in(config, owner, user_id) == owner
 }
 
 fn room_member_user_id_in(config: &DaemonConfig, room_owner: &str, user_id: &str) -> String {

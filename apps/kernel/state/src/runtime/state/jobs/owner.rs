@@ -138,5 +138,6 @@ pub fn handle(job_id: &str, command: Vec<String>, created_at_ms: u64) -> AgentWa
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
     }
 }

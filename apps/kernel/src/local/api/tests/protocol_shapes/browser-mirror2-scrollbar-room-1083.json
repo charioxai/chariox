@@ -3,8 +3,8 @@
     "MP-08",
     "MP-10"
   ],
-  "local_protocol": 1144,
-  "peer_protocol": 494,
+  "local_protocol": 1169,
+  "peer_protocol": 511,
   "allocation": "Local 1083 (relay peer unchanged): additive `gutter` op of a mirror v2 document: the CSS px its own scrollbar takes, measured, and the axes whose bar the page hides",
   "subscribe": {
     "KernelBrowser": {

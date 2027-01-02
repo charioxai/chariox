@@ -45,6 +45,35 @@ impl SessionService {
         overlap_policy: WorkflowScheduleOverlapPolicy,
         max_runs: Option<Option<u64>>,
     ) -> Result<WorkflowScheduleDefinition, DaemonError> {
+        self.create_workflow_schedule_with_origin(
+            session_id,
+            workflow_ref,
+            endpoint_ref,
+            queue_ref,
+            trigger,
+            invocation_prompt,
+            overlap_policy,
+            max_runs,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing create_workflow_schedule operation signature while carrying turn origin"
+    )]
+    pub fn create_workflow_schedule_with_origin(
+        &mut self,
+        session_id: &str,
+        workflow_ref: &str,
+        endpoint_ref: &str,
+        queue_ref: Option<&str>,
+        trigger: WorkflowScheduleTrigger,
+        invocation_prompt: String,
+        overlap_policy: WorkflowScheduleOverlapPolicy,
+        max_runs: Option<Option<u64>>,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowScheduleDefinition, DaemonError> {
         let workflow_id = self
             .resolve_workflow_ref(session_id, workflow_ref)?
             .id()
@@ -76,6 +105,7 @@ impl SessionService {
             max_runs.unwrap_or(Some(crate::session::DEFAULT_WORKFLOW_SCHEDULE_MAX_RUNS)),
         );
         schedule.set_queue_id(queue_id);
+        schedule.set_for_a_guest(for_a_guest);
         let session =
             self.store
                 .get_mut(session_id)
@@ -398,6 +428,7 @@ impl SessionService {
                             endpoint_id: watchdog.endpoint_id().to_string(),
                             queue_id: watchdog.queue_id().map(str::to_string),
                             invocation_prompt: watchdog.invocation_prompt().to_string(),
+                            for_a_guest: watchdog.for_a_guest(),
                             enqueue_prompt: !queued_watchdog_ids.contains(watchdog.id()),
                             enqueue_only: false,
                         });
@@ -452,6 +483,7 @@ impl SessionService {
                                         endpoint_id: watchdog.endpoint_id().to_string(),
                                         queue_id: watchdog.queue_id().map(str::to_string),
                                         invocation_prompt: watchdog.invocation_prompt().to_string(),
+                                        for_a_guest: watchdog.for_a_guest(),
                                         enqueue_prompt: true,
                                         enqueue_only: true,
                                     });
@@ -475,6 +507,7 @@ impl SessionService {
                         endpoint_id: watchdog.endpoint_id().to_string(),
                         queue_id: watchdog.queue_id().map(str::to_string),
                         invocation_prompt: watchdog.invocation_prompt().to_string(),
+                        for_a_guest: watchdog.for_a_guest(),
                         enqueue_prompt: !queued_watchdog_ids.contains(watchdog.id()),
                         enqueue_only: false,
                     });

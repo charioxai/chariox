@@ -690,22 +690,29 @@ impl KernelRuntimeState {
         if let Some((operation_id, fingerprint)) = durable_identity.as_ref() {
             prompt = prompt.with_durable_operation(operation_id, fingerprint);
         }
-        let from_a_guests_agent = self.sends_for_a_guest(session, sender);
+        let writer = if self.sends_for_a_guest(session, sender) {
+            crate::session::PromptWriter::Guest
+        } else {
+            crate::session::PromptWriter::Agent
+        };
         let comes_into_the_turn = || {
-            let guest = crate::session::PromptWriter::Guest;
-            from_a_guests_agent
-                .then(|| self.note_someone_writes(session.id(), target.id(), Ok((guest, None))))
+            (writer != crate::session::PromptWriter::Guest)
+                .then(|| self.note_someone_writes(session.id(), target.id(), Ok((writer, None))))
                 .flatten()
         };
-        if from_a_guests_agent {
-            let guest = crate::session::PromptWriter::Guest;
-            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
-        }
+        prompt.mark_written_by(writer, crate::session::unix_epoch_ms());
         let prepared = self.prepare_local_active_prompt_steer_dispatch(session.id(), &prompt)?;
         let active = prepared
             .as_ref()
             .and_then(|dispatch| dispatch.target_active_prompt_id.as_deref());
-        let defer = !self.bind_phone_message(sender_prompt_id, &prompt_id, active)?;
+        let owner_turn_running = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(session, target.id())
+            .is_some()
+            && !self.a_guest_wrote_in_the_turn(session, target.id());
+        let defer = (writer == crate::session::PromptWriter::Guest && owner_turn_running)
+            || !self.bind_phone_message(sender_prompt_id, &prompt_id, active)?;
         let told = if defer {
             &prompt_id
         } else {
@@ -803,34 +810,36 @@ impl KernelRuntimeState {
         {
             return Ok(agent_message_failure(refusal));
         }
-        let wrote = target
-            .remote_execution()
-            .and_then(|_| comes_into_the_turn());
-        let steered = self
-            .steer_remote_agent_message(session.id(), &prompt, None, false)
-            .await;
-        let arrived = steered.as_ref().map(Option::is_some);
-        self.note_how_it_ended(session.id(), target.id(), wrote, arrived);
-        if let Some(provider_run_id) = steered? {
-            let result = crate::transport::runtime_tools::RuntimeToolResult {
-                ok: true,
-                payload: serde_json::json!({
-                    "status": "steered",
-                    "prompt_id": prompt_id,
-                    "source_agent_id": sender.id(),
-                    "source_agent_alias": sender_label,
-                    "target_agent_id": target.id(),
-                    "target_agent_alias": target_label,
-                    "attachment_count": attachment_count,
-                    "provider_run_id": provider_run_id,
-                }),
-            };
-            if let (Some(store), Some((operation_id, fingerprint))) =
-                (idempotency_store.as_mut(), durable_identity)
-            {
-                store.record(operation_id, fingerprint, result.clone());
+        if !defer {
+            let wrote = target
+                .remote_execution()
+                .and_then(|_| comes_into_the_turn());
+            let steered = self
+                .steer_remote_agent_message(session.id(), &prompt, None, false)
+                .await;
+            let arrived = steered.as_ref().map(Option::is_some);
+            self.note_how_it_ended(session.id(), target.id(), wrote, arrived);
+            if let Some(provider_run_id) = steered? {
+                let result = crate::transport::runtime_tools::RuntimeToolResult {
+                    ok: true,
+                    payload: serde_json::json!({
+                        "status": "steered",
+                        "prompt_id": prompt_id,
+                        "source_agent_id": sender.id(),
+                        "source_agent_alias": sender_label,
+                        "target_agent_id": target.id(),
+                        "target_agent_alias": target_label,
+                        "attachment_count": attachment_count,
+                        "provider_run_id": provider_run_id,
+                    }),
+                };
+                if let (Some(store), Some((operation_id, fingerprint))) =
+                    (idempotency_store.as_mut(), durable_identity)
+                {
+                    store.record(operation_id, fingerprint, result.clone());
+                }
+                return Ok(result);
             }
-            return Ok(result);
         }
         if let Some(refusal) =
             self.stale_agent_message_sender(session.id(), sender.id(), sender_prompt_id)?

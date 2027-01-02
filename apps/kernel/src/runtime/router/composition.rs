@@ -381,6 +381,7 @@ pub(super) fn compose_command_router(
         );
     }
     kernel_gateway.resume_event_parts();
+    kernel_gateway.resume_taken_back();
     CommandRouter {
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         _routing_host: routing_host,

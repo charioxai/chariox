@@ -89,13 +89,22 @@ impl SessionRuntimeStore {
         self.state.authorize_room_provider_epoch(actor, run)
     }
 
+    pub fn who_answers_from_elsewhere(
+        &self,
+        command: &crate::runtime::command::KernelCommand,
+    ) -> Option<crate::runtime::state::kernel_access::delegate::AnswersFromElsewhere> {
+        self.state.who_answers_from_elsewhere(command)
+    }
+
     pub fn with_interaction_answerer(
         &self,
         caller: &crate::runtime::command::KernelCaller,
-        forwarded_assistant_origin: Option<String>,
+        answers_from_elsewhere: Option<
+            crate::runtime::state::kernel_access::delegate::AnswersFromElsewhere,
+        >,
     ) -> Self {
         let mut state = self.state.with_interaction_answerer(caller);
-        state.forwarded_answering_assistant = forwarded_assistant_origin;
+        state.answers_from_elsewhere = answers_from_elsewhere;
         Self::new(state)
     }
 
@@ -836,6 +845,16 @@ impl SessionRuntimeStore {
             .await
             .map(|session| LocalDaemonResponse::SessionRestored { session });
         (result, None)
+    }
+
+    pub fn admitted_attachment_level(
+        &self,
+        command: &crate::runtime::command::KernelCommand,
+        terminal_caller: bool,
+        asked: crate::attachment::ClientCapabilityLevel,
+    ) -> crate::attachment::ClientCapabilityLevel {
+        self.state
+            .admitted_attachment_level(command, terminal_caller, asked)
     }
 
     pub async fn attach_to_session(

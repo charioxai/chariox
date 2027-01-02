@@ -57,6 +57,35 @@ impl KernelRuntimeState {
         self.owned.workflow_preview_schedule(request)
     }
 
+    /// Whether the current workflow-registry caller must not see owner-wide `~/.chariox/workflows`
+    /// entries. Honors a background job's saved start origin over its parent agent's later turn.
+    pub(super) fn workflow_caller_withholds_user_scope(
+        &self,
+        caller_user_id: &str,
+        caller_metaagent_id: Option<&str>,
+    ) -> bool {
+        if !self.acts_for_kernel_owner(caller_user_id) {
+            return true;
+        }
+        if let Some(caller) = self.interaction_answerer.as_ref() {
+            if caller.background_work.is_some() {
+                return self.is_background_work_for_a_guest(caller);
+            }
+            if let Some(agent_id) = self.agent_of_grant(&caller.caller_id) {
+                if self.agent_sends_for_a_guest(&agent_id) {
+                    return true;
+                }
+            }
+        }
+        if self.is_carried_out_beside_a_guests_turn() {
+            return true;
+        }
+        caller_metaagent_id.is_some_and(|id| {
+            self.agent_sends_for_a_guest(id)
+                || !self.owner_consent_of_agent(id).carries_owners_consent()
+        })
+    }
+
     #[inline(never)]
     fn boxed_admitted_workflow_request(
         self,
@@ -103,6 +132,8 @@ impl KernelRuntimeState {
             request,
             LocalDaemonRequest::RegisterWorkflowNotificationSource(_)
         );
+        let for_a_guest = self
+            .workflow_caller_withholds_user_scope(&caller_user_id, caller_metaagent_id.as_deref());
         let known_workflows = caller_metaagent_id
             .as_deref()
             .and_then(|_| self.workflow_ids_in_request_room(&request));
@@ -122,7 +153,8 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::CreateAgentWorkflow(request) => {
-                let result = owned.workflow_create_from_agent(request, &caller_user_id);
+                let result =
+                    owned.workflow_create_from_agent(request, &caller_user_id, for_a_guest);
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -139,6 +171,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await
             }
@@ -147,6 +180,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await
             }
@@ -155,6 +189,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await
             }
@@ -163,15 +198,30 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await
             }
             LocalDaemonRequest::ListWorkflowRegistry(request) => (
-                self.execute_workflow_registry_list_request(request).await,
+                self.execute_workflow_registry_list_request(
+                    request,
+                    self.workflow_caller_withholds_user_scope(
+                        &caller_user_id,
+                        caller_metaagent_id.as_deref(),
+                    ),
+                )
+                .await,
                 None,
             ),
             LocalDaemonRequest::GetWorkflowRegistryEntry(request) => (
-                self.execute_workflow_registry_get_request(request).await,
+                self.execute_workflow_registry_get_request(
+                    request,
+                    self.workflow_caller_withholds_user_scope(
+                        &caller_user_id,
+                        caller_metaagent_id.as_deref(),
+                    ),
+                )
+                .await,
                 None,
             ),
             LocalDaemonRequest::AddWorkflowRegistryEntry(request) => (
@@ -192,18 +242,28 @@ impl KernelRuntimeState {
                 None,
             ),
             LocalDaemonRequest::LoadWorkflowRegistryEntry(request) => {
+                let withhold_user_scope = self.workflow_caller_withholds_user_scope(
+                    &caller_user_id,
+                    caller_metaagent_id.as_deref(),
+                );
                 self.execute_workflow_registry_load_request(
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    withhold_user_scope,
                 )
                 .await
             }
             LocalDaemonRequest::RunWorkflowRegistryEntry(request) => {
+                let withhold_user_scope = self.workflow_caller_withholds_user_scope(
+                    &caller_user_id,
+                    caller_metaagent_id.as_deref(),
+                );
                 self.execute_workflow_registry_run_request(
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    withhold_user_scope,
                 )
                 .await
             }
@@ -212,6 +272,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await,
                 None,
@@ -221,6 +282,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await,
                 None,
@@ -235,7 +297,7 @@ impl KernelRuntimeState {
             LocalDaemonRequest::RebuildWorkflowCodeSource(request) => {
                 let session_id = request.session_id.clone();
                 let result = self
-                    .execute_workflow_code_source_rebuild_request(request)
+                    .execute_workflow_code_source_rebuild_request(request, for_a_guest)
                     .await;
                 if matches!(
                     result,
@@ -254,6 +316,7 @@ impl KernelRuntimeState {
                         request,
                         &caller_user_id,
                         caller_metaagent_id.as_deref(),
+                        for_a_guest,
                     )
                     .await;
                 let session = result.as_ref().ok().and_then(workflow_response_session);
@@ -284,6 +347,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await,
                 None,
@@ -298,6 +362,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await,
                 None,
@@ -323,10 +388,11 @@ impl KernelRuntimeState {
                 );
                 let event_store = owned.workflow_design_events.clone();
                 let result = owned
-                    .workflow_apply_design_op(
+                    .workflow_apply_design_op_with_origin(
                         request,
                         &caller_user_id,
                         caller_metaagent_id.as_deref(),
+                        Some(for_a_guest),
                     )
                     .map(|session| {
                         let event =
@@ -458,10 +524,11 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::AddWorkflowNode(request) => {
-                let result = owned.workflow_add_node(
+                let result = owned.workflow_add_node_with_origin(
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    Some(for_a_guest),
                 );
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
@@ -472,7 +539,11 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::UpdateWorkflowNodeInstructions(request) => {
-                let result = owned.workflow_update_node_instructions(request, &caller_user_id);
+                let result = owned.workflow_update_node_instructions_with_origin(
+                    request,
+                    &caller_user_id,
+                    Some(for_a_guest),
+                );
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -534,7 +605,7 @@ impl KernelRuntimeState {
             ),
             LocalDaemonRequest::GetWorkflowRun(request) => (owned.workflow_get_run(request), None),
             LocalDaemonRequest::CreateWorkflowWatchdog(request) => {
-                let result = owned.workflow_create_watchdog(request);
+                let result = owned.workflow_create_watchdog_with_origin(request, Some(for_a_guest));
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -552,7 +623,7 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::CreateWorkflowSchedule(request) => {
-                let result = owned.workflow_create_schedule(request);
+                let result = owned.workflow_create_schedule_with_origin(request, Some(for_a_guest));
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -599,7 +670,8 @@ impl KernelRuntimeState {
             }
             LocalDaemonRequest::UpdateQueuedWorkflowPrompt(request) => {
                 let session_id = request.session_id.clone();
-                let result = owned.workflow_update_queued_prompt(request);
+                let result =
+                    owned.workflow_update_queued_prompt_with_origin(request, Some(for_a_guest));
                 // A raised invocation may now be the one that starts next.
                 if result.is_ok() {
                     self.spawn_workflow_prompt_dispatches(

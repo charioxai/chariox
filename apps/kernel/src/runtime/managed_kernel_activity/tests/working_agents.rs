@@ -78,6 +78,7 @@ fn arm_timer(store: &crate::durable_state::DurableKernelStateStore, task: &str) 
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
     };
     store
         .agent_lifecycle(Operation::CreateWake {

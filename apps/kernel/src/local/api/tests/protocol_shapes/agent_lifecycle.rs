@@ -173,6 +173,7 @@ fn agent_wake_projection_shape_is_bound_to_protocol459() {
         last_delivered_at_ms: Some(5),
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
     };
     let mut session = room_session();
     session.set_agent_wakes(vec![wake.clone()]);
@@ -305,7 +306,7 @@ fn owner_agent_cancellation_987_snapshot_and_hash() {
     let bytes = include_bytes!("owner-agent-cancellation-987.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "1dff708762f4a61d5a1157b1bddca987a8b7bcdc169289c863e87ad770c7876c"
+        "9bb0cfcd99e0def6dfabc05d3bc40b57ecb4d96ffd33c69ba7dd080f68fdd322"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -324,7 +325,7 @@ fn stop_scope_1024_snapshot_and_hash() {
     let bytes = include_bytes!("stop-scope-1024.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "7f5269296ff7bce4b9a0531a92cbc20ac47f3feb5f87b725d65793052662dfa8"
+        "7f446561209a312235b3db2c76194f23bad02a8f4e82c21687d420e67b1f692b"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

@@ -471,7 +471,26 @@ impl<'a> KernelSessionService<'a> {
         created_by_user_id: String,
         controlled_by_metaagent_id: Option<String>,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
-        self.apply_workflow_code_definition_with_rebindings(
+        self.apply_workflow_code_definition_with_origin(
+            session_id,
+            definition,
+            limits,
+            created_by_user_id,
+            controlled_by_metaagent_id,
+            None,
+        )
+    }
+
+    pub fn apply_workflow_code_definition_with_origin(
+        &mut self,
+        session_id: &str,
+        definition: &WorkflowCodeDefinition,
+        limits: &WorkflowCodeLimitsConfig,
+        created_by_user_id: String,
+        controlled_by_metaagent_id: Option<String>,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowCodeApplyReport, DaemonError> {
+        self.apply_workflow_code_definition_with_rebindings_alias_base_and_registry_source(
             session_id,
             definition,
             limits,
@@ -479,6 +498,9 @@ impl<'a> KernelSessionService<'a> {
             controlled_by_metaagent_id,
             &[],
             &[],
+            None,
+            None,
+            for_a_guest,
         )
     }
 
@@ -496,6 +518,33 @@ impl<'a> KernelSessionService<'a> {
         alias_base: &str,
         registry_source: crate::session::WorkflowRegistrySource,
     ) -> Result<WorkflowCodeApplyReport, DaemonError> {
+        self.apply_workflow_code_definition_for_registry_with_origin(
+            session_id,
+            definition,
+            limits,
+            created_by_user_id,
+            controlled_by_metaagent_id,
+            alias_base,
+            registry_source,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Catalog workflow install passes alias base, catalog provenance, and turn origin together"
+    )]
+    pub fn apply_workflow_code_definition_for_registry_with_origin(
+        &mut self,
+        session_id: &str,
+        definition: &WorkflowCodeDefinition,
+        limits: &WorkflowCodeLimitsConfig,
+        created_by_user_id: String,
+        controlled_by_metaagent_id: Option<String>,
+        alias_base: &str,
+        registry_source: crate::session::WorkflowRegistrySource,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowCodeApplyReport, DaemonError> {
         self.apply_workflow_code_definition_with_rebindings_alias_base_and_registry_source(
             session_id,
             definition,
@@ -506,6 +555,7 @@ impl<'a> KernelSessionService<'a> {
             &[],
             Some(alias_base),
             Some(registry_source),
+            for_a_guest,
         )
     }
 
@@ -531,6 +581,7 @@ impl<'a> KernelSessionService<'a> {
             controlled_by_metaagent_id,
             provider_rebindings,
             agent_rebindings,
+            None,
             None,
             None,
         )

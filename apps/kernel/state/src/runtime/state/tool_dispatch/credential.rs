@@ -73,6 +73,10 @@ impl KernelRuntimeState {
             }
             crate::transport::runtime_tools::REQUEST_CREDENTIAL_SECRET_TOOL => {
                 self.ensure_agent_can_manage_user_vault(provider_run)?;
+                if let Some(agent_id) = provider_run.agent_instance_id() {
+                    self.require_owners_consent_of_agent(agent_id)
+                        .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
+                }
                 let mut vault_unlock = self
                     .ensure_vault_unlocked_for_provider_run(
                         provider_run,
@@ -589,6 +593,13 @@ impl KernelRuntimeState {
                 ) {
                     self.ensure_agent_can_manage_user_vault(provider_run)?;
                 }
+                if action == "change_passphrase" {
+                    if let Some(agent_id) = provider_run.agent_instance_id() {
+                        self.require_owners_consent_of_agent(agent_id).map_err(
+                            crate::runtime::state::vault_owner_gate::vault_change_refusal,
+                        )?;
+                    }
+                }
                 let user_config = self.owned.config_projection.snapshot().user_config;
                 let vault_path = user_config.credential_vault.path.clone();
                 match action {
@@ -790,6 +801,10 @@ impl KernelRuntimeState {
                         &context.home_session_id,
                         &agent,
                     )?;
+                }
+                if action == "change_passphrase" {
+                    self.require_owners_consent_of_agent(agent.id())
+                        .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
                 }
                 let user_config = self.owned.config_projection.snapshot().user_config;
                 let vault_path = user_config.credential_vault.path.clone();
@@ -1000,6 +1015,8 @@ impl KernelRuntimeState {
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
         self.ensure_agent_can_manage_user_vault_for_agent(&context.home_session_id, agent)?;
+        self.require_owners_consent_of_agent(agent.id())
+            .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
         let _vault_unlock = self
             .ensure_vault_unlocked_for_agent(
                 &context.home_session_id,

@@ -8,6 +8,7 @@ impl KernelRuntimeState {
         session_id: &str,
         name: &str,
         parameters: &std::collections::BTreeMap<String, serde_json::Value>,
+        withhold_user_scope: bool,
     ) -> Result<
         (
             crate::workflow_code::WorkflowRegistryResolvedEntry,
@@ -20,7 +21,8 @@ impl KernelRuntimeState {
         let (entry, limits) = self
             .with_authorized_app_side_effect(move |app| {
                 Ok((
-                    workflow_registry_for_session(app, &session_id)?.resolve(&name)?,
+                    workflow_registry_for_session_scoped(app, &session_id, withhold_user_scope)?
+                        .resolve(&name)?,
                     app.config().workflow_code_limits(),
                 ))
             })
@@ -38,11 +40,16 @@ impl KernelRuntimeState {
     pub async fn execute_workflow_registry_list_request(
         &self,
         request: crate::local::ListWorkflowRegistryRequest,
+        withhold_user_scope: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let (registry, limits) = self
             .with_authorized_app_side_effect(move |app| {
                 Ok((
-                    workflow_registry_for_session(app, &request.session_id)?,
+                    workflow_registry_for_session_scoped(
+                        app,
+                        &request.session_id,
+                        withhold_user_scope,
+                    )?,
                     app.config().workflow_code_limits(),
                 ))
             })
@@ -78,12 +85,17 @@ impl KernelRuntimeState {
     pub async fn execute_workflow_registry_get_request(
         &self,
         request: crate::local::GetWorkflowRegistryEntryRequest,
+        withhold_user_scope: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let name = request.name.clone();
         let (registry, limits) = self
             .with_authorized_app_side_effect(move |app| {
                 Ok((
-                    workflow_registry_for_session(app, &request.session_id)?,
+                    workflow_registry_for_session_scoped(
+                        app,
+                        &request.session_id,
+                        withhold_user_scope,
+                    )?,
                     app.config().workflow_code_limits(),
                 ))
             })
@@ -217,12 +229,18 @@ impl KernelRuntimeState {
         request: crate::local::LoadWorkflowRegistryEntryRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        withhold_user_scope: bool,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
     ) {
         let (entry, compile) = match self
-            .prepare_registry_compile(&request.session_id, &request.name, &request.parameters)
+            .prepare_registry_compile(
+                &request.session_id,
+                &request.name,
+                &request.parameters,
+                withhold_user_scope,
+            )
             .await
         {
             Ok(prepared) => prepared,
@@ -247,6 +265,9 @@ impl KernelRuntimeState {
                         operation: "workflow_registry.load",
                         run_endpoint: None,
                         run_queue: None,
+                        withhold_user_scope,
+                        for_a_guest: withhold_user_scope,
+                        legacy_guest: false,
                         authorize: &|| self.authorize_current_external_command(),
                     },
                 )?;
@@ -268,12 +289,18 @@ impl KernelRuntimeState {
         request: crate::local::RunWorkflowRegistryEntryRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        withhold_user_scope: bool,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
     ) {
         let (entry, compile) = match self
-            .prepare_registry_compile(&request.session_id, &request.name, &request.parameters)
+            .prepare_registry_compile(
+                &request.session_id,
+                &request.name,
+                &request.parameters,
+                withhold_user_scope,
+            )
             .await
         {
             Ok(prepared) => prepared,
@@ -306,6 +333,9 @@ impl KernelRuntimeState {
                             operation: "workflow_registry.run",
                             run_endpoint: Some(endpoint.as_deref()),
                             run_queue: queue_ref.as_deref(),
+                            withhold_user_scope,
+                            for_a_guest: withhold_user_scope,
+                            legacy_guest: false,
                             authorize: &|| self.authorize_current_external_command(),
                         },
                     )

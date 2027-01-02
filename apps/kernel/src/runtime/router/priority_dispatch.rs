@@ -109,10 +109,17 @@ impl CommandRouter {
                     .runtime_state
                     .call_texts_for_request(&command, &request.command);
                 texts.admit(&request.command)?;
+                let for_the_call_agent =
+                    crate::runtime::state::puts_the_call_agent_on(&request.command);
                 let mut result = self
                     .runtime_state
                     .call_request(&command, &command_caller_user_id(&command), request.command)
                     .await?;
+                if let Some(work) = running_after(&result, for_the_call_agent) {
+                    self.runtime_state
+                        .end_with_acceptance(&command, work)
+                        .await?;
+                }
                 if locked_screen {
                     redact_call_result_for_lock(&mut result);
                 }
@@ -263,10 +270,16 @@ impl CommandRouter {
                 Ok(LocalDaemonResponse::VoiceConversation { result })
             }),
             LocalDaemonRequest::SetAgentParent(request) => boxed_handler(|| async move {
+                // An agent that moves another one for the owner carries only its reach.
+                let moved_by = command.caller.metaagent_id.clone().or_else(|| {
+                    self.runtime_state
+                        .reach_for_id(&command.caller.caller_id)
+                        .map(|reach| reach.agent_id)
+                });
                 self.runtime_state
                     .set_agent_parent(
                         &command_caller_user_id(&command),
-                        command.caller.metaagent_id.as_deref(),
+                        moved_by.as_deref(),
                         request,
                     )
                     .await
@@ -369,7 +382,7 @@ impl CommandRouter {
                     .await
             }),
             LocalDaemonRequest::RunCommand(request) => {
-                boxed_handler(|| async move { self.run_command(&command.caller, request).await })
+                boxed_handler(|| async move { self.run_command(&command, request).await })
             }
             LocalDaemonRequest::KernelTerminal(request) => boxed_handler(|| async move {
                 self.runtime_state
@@ -1053,7 +1066,7 @@ impl CommandRouter {
             | LocalDaemonRequest::ListPairedClients(_)
             | LocalDaemonRequest::RecordPairedClient(_)
             | LocalDaemonRequest::RevokePairedClient(_)) => boxed_handler(|| async move {
-                let approved_by = self.runtime_state.assistant_approval_origin(&command);
+                let approved_by = self.runtime_state.agent_approval_origin(&command);
                 execute_pairing_request(
                     &self.runtime_state,
                     &self.config_projection,
@@ -1369,3 +1382,29 @@ impl CommandRouter {
 }
 
 pub(crate) use crate::runtime::state::call_texts::redact_call_result_for_lock;
+
+/// What goes on after the answer to a call request: the call audio its sender now holds, or a call
+/// that the phone's call agent makes for it.
+fn running_after(
+    result: &crate::local::CallResult,
+    for_the_call_agent: bool,
+) -> Option<crate::runtime::kernel_access::RunningForOutside> {
+    use crate::local::CallResult;
+    use crate::runtime::kernel_access::RunningForOutside;
+    match result {
+        CallResult::AudioAttached {
+            call_id, stream_id, ..
+        } => Some(RunningForOutside::CallAudio {
+            call_id: call_id.clone(),
+            stream_id: stream_id.clone(),
+        }),
+        CallResult::Call { call, .. } | CallResult::CallRequested { call, .. }
+            if for_the_call_agent =>
+        {
+            Some(RunningForOutside::Call {
+                call_id: call.call_id.clone(),
+            })
+        }
+        _ => None,
+    }
+}

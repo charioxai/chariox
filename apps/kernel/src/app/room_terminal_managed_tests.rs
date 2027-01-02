@@ -100,6 +100,7 @@ impl Fixture {
             .runtime
             .run_command_for_client(
                 &KernelCaller::for_source(&KernelCommandSource::LocalCli),
+                None,
                 RunCommandRequest {
                     target: CommandTarget::RoomWorkspace {
                         session_id: self.session_id.clone(),

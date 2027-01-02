@@ -1431,3 +1431,69 @@ async fn row3053_error_recipient_without_blocked_reply_task_retires_reply_wait()
     f.runtime.shutdown_cleanup().await.unwrap();
     drop(f.router);
 }
+
+#[tokio::test]
+async fn row3053_guest_marked_recipient_failure_marks_message_turn_failed_for_a_guest() {
+    crate::test_support::isolated_env_test!();
+    let _environment = crate::env_lock::lock();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let f = PeerReplyFixture::start("row3053-guest-failed-turn", &config).await;
+    let (_, prompt_id) = f.send_reply_request().await;
+
+    // A guest writes into the recipient's task while the recipient itself is an owner's agent.
+    f.runtime
+        .note_someone_writes(
+            &f.room,
+            &f.recipient,
+            Ok((crate::session::PromptWriter::Guest, None)),
+        )
+        .expect("mark recipient turn for a guest");
+    let run = f
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&f.room, &f.recipient)
+        .expect("recipient run");
+    let reason = "Usage limit reached";
+    let failure = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::UsageLimit,
+        true,
+        reason,
+    );
+    let ended = f
+        .runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &f.room,
+            run.id(),
+            reason,
+            false,
+            Some(&prompt_id),
+            None,
+            Some(failure),
+        )
+        .await
+        .unwrap();
+    assert!(ended, "recipient turn must fail cleanly");
+
+    let asker_events = inbox_of(&f.runtime, &f.room, &f.asker);
+    let failed = asker_events
+        .iter()
+        .find(|event| event.kind == "message_turn_failed" && event.source_id == f.recipient)
+        .expect("asker must receive message_turn_failed from unsettled_reply_waiters loop");
+    assert_eq!(
+        failed.payload["for_a_guest"], true,
+        "row 3053 message_turn_failed must carry for_a_guest=true: {failed:?}"
+    );
+    assert!(
+        f.runtime.is_from_a_guests_agent(failed),
+        "message_turn_failed must be recognized as guest-originated"
+    );
+    assert_eq!(
+        failed.state, "pending",
+        "guest-marked message_turn_failed must not steer asker's running owner turn: {failed:?}"
+    );
+
+    f.runtime.shutdown_cleanup().await.unwrap();
+    drop(f.router);
+}

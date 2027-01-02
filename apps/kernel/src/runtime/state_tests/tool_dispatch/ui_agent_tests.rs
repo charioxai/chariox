@@ -2449,8 +2449,18 @@ async fn assistant_asks_for_a_page(world: &World) -> (bool, Value) {
 
 #[test]
 fn the_assistants_page_opens_in_front_and_the_answer_is_the_tab_it_opened() {
-    run_in_large_stack(async {
-        let world = world_of(true);
+    a_page_for_the_person_opens_in_front(true);
+}
+
+/// Row 2823: every agent of the owner opens a page in the person's Browser, not only the Assistant.
+#[test]
+fn a_room_agents_page_for_the_person_opens_in_front_too() {
+    a_page_for_the_person_opens_in_front(false);
+}
+
+fn a_page_for_the_person_opens_in_front(assistant: bool) {
+    run_in_large_stack(async move {
+        let world = world_of(assistant);
         let (mut screen, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
         world.person_prompts("relay-client-7").await;
         let root = person_browser(&world);
@@ -2542,11 +2552,21 @@ fn only_a_web_address_opens_as_a_page() {
 }
 
 #[test]
-fn a_room_agent_cannot_open_a_page_in_the_persons_browser() {
+fn a_room_agent_opens_no_page_in_the_persons_browser_on_a_guests_words() {
     run_in_large_stack(async {
         let world = world_of(false);
         let (mut screen, _) = world.surface("sub-mine", "relay-client-7", "Mac · Chrome");
         world.person_prompts("relay-client-7").await;
+        let root = person_browser(&world);
+        world
+            .router
+            .runtime_state()
+            .note_someone_writes(
+                &world.room,
+                &world.agent,
+                Ok((crate::session::PromptWriter::Guest, None)),
+            )
+            .expect("the agent has a turn to write into");
 
         let (ok, payload) = assistant_asks_for_a_page(&world).await;
         assert!(!ok, "{payload}");
@@ -2554,10 +2574,38 @@ fn a_room_agent_cannot_open_a_page_in_the_persons_browser() {
             payload["message"]
                 .as_str()
                 .unwrap()
-                .contains("only the person's Assistant"),
+                .contains("only an agent that works for the kernel's owner"),
             "{payload}"
         );
+        assert!(!root.join("opened").exists(), "no page was opened");
         assert!(screen.events.try_recv().is_err());
+    });
+}
+
+/// The person's tabs are an Assistant's own only while it works for the person.
+#[test]
+fn an_assistant_leaves_the_persons_tabs_alone_on_a_guests_words() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        world.person_prompts("relay-client-7").await;
+        let state = world.router.runtime_state();
+        assert_eq!(
+            state.show_browser_for_assistant_open(BEARER).await,
+            Some(false),
+            "its page is the person's, and no screen is open"
+        );
+        state
+            .note_someone_writes(
+                &world.room,
+                &world.agent,
+                Ok((crate::session::PromptWriter::Guest, None)),
+            )
+            .expect("the agent has a turn to write into");
+        assert_eq!(
+            state.show_browser_for_assistant_open(BEARER).await,
+            None,
+            "its page belongs to its Room"
+        );
     });
 }
 

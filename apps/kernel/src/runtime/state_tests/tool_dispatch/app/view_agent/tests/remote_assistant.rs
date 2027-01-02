@@ -3,7 +3,7 @@
 //! person's Inbox. Only the person's answer from a terminal settles it.
 use super::*;
 use crate::local::KernelConnectionClass;
-use crate::runtime::client_app_view_confirm::REMOTE_ASSISTANT_OPERATION;
+use crate::runtime::client_app_view_confirm::{Asker, REMOTE_ASSISTANT_OPERATION};
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
 use crate::runtime::state::room_cards::AgentInteractionAnswer;
 use crate::runtime::state::tool_dispatch::app::view_agent::remote_assistant::{
@@ -33,7 +33,7 @@ fn frame(preview: bool) -> crate::local::AppConfirmationFrame {
     }
 }
 
-fn owner(rig: &Rig) -> String {
+pub(super) fn owner(rig: &Rig) -> String {
     rig.runtime
         .owned
         .config_projection
@@ -42,7 +42,11 @@ fn owner(rig: &Rig) -> String {
 }
 
 fn card() -> RuntimeInteraction {
-    person_card(&json!({"update": {"theme": "dark"}}), frame(true), "laptop")
+    person_card(
+        &json!({"update": {"theme": "dark"}}),
+        frame(true),
+        Asker::AssistantOn("laptop"),
+    )
 }
 
 fn call<'a>(owner: &'a str, view_id: &'a str) -> RemoteCall<'a> {
@@ -50,12 +54,14 @@ fn call<'a>(owner: &'a str, view_id: &'a str) -> RemoteCall<'a> {
         owner,
         view_id,
         actor: "assistant@laptop",
-        origin_machine: "laptop",
+        actor_label: "Assistant on laptop",
+        asker: Asker::AssistantOn("laptop"),
+        not_the_owners: None,
     }
 }
 
 /// The person's one open kernel-wide card, as their Inbox reads it.
-async fn in_the_inbox(rig: &Rig, owner: &str) -> RuntimeInteraction {
+pub(super) async fn in_the_inbox(rig: &Rig, owner: &str) -> RuntimeInteraction {
     for _ in 0..400 {
         if let Some((scope, _, card)) = rig
             .runtime
@@ -71,7 +77,7 @@ async fn in_the_inbox(rig: &Rig, owner: &str) -> RuntimeInteraction {
     panic!("the person's Inbox shows no card");
 }
 
-async fn person_answers(rig: &Rig, owner: &str, id: &str, choice: &str) {
+pub(super) async fn person_answers(rig: &Rig, owner: &str, id: &str, choice: &str) {
     rig.runtime
         .answer_terminal_runtime_interaction(
             ACCESS_INTERACTION_SCOPE,
@@ -318,7 +324,7 @@ async fn row1384_remote_assistant_mail_send_uses_plain_send_cancel_card_without_
             value: "Want to grab lunch at 1pm?".into(),
         },
     ]);
-    let asked = person_card(&input, frame, "laptop");
+    let asked = person_card(&input, frame, Asker::AssistantOn("laptop"));
     assert_eq!(asked.title(), Some("Send email to bob@example.com?"));
     assert!(
         !asked.message().contains("identityId")

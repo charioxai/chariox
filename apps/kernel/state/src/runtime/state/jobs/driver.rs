@@ -308,7 +308,7 @@ impl KernelRuntimeState {
                 .into_iter()
                 .filter(|id| !super::owner::is_handle(id))
             {
-                match self.job_wake_for_recovery(&id) {
+                match self.wake_of_work_here(&id) {
                     Ok(Some(wake))
                         if wake.kind == KIND
                             && matches!(

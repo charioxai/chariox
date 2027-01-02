@@ -14,6 +14,8 @@ pub struct ExecutionLease {
     pub home_agent_id: String,
     #[serde(default)]
     pub home_agent_metaagent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub works_for_a_guest: bool,
     #[serde(default = "default_lease_owner_user_id")]
     pub owner_user_id: String,
     pub worker_kernel_id: String,
@@ -44,6 +46,7 @@ impl ExecutionLease {
             home_session_id,
             home_agent_id,
             home_agent_metaagent,
+            works_for_a_guest: false,
             owner_user_id,
             worker_kernel_id,
             machine_id,

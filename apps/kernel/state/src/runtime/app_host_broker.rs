@@ -277,9 +277,7 @@ pub(crate) fn authorize_host_callers(callers: &[Value], method: &str) -> Result<
 }
 
 /// What an App does on the owner's computer needs the owner's consent, and a guest's words do not
-/// carry it: an agent working on what a guest wrote gets this refusal instead of the action. So
-/// does an Assistant on another machine whose kernel does not look for a guest's words, after the
-/// machine list was read again (`assistant_word_refusal`).
+/// carry it: an agent working on what a guest wrote gets this refusal instead of the action.
 pub(crate) async fn refuse_for_a_guest(
     state: &super::state::KernelRuntimeState,
     callers: &[Value],
@@ -297,17 +295,9 @@ pub(crate) async fn refuse_for_a_guest(
     for agent in &agents {
         if state.agent_sends_for_a_guest(agent) {
             return Err(refusal(
-                "A guest asked for this. It is done as soon as the owner asks for it in this Room.",
+                "A guest asked for this. Only the owner can have it done.",
                 false,
             ));
-        }
-    }
-    for agent in agents {
-        let Some(kernel) = agent.strip_prefix("assistant@") else {
-            continue;
-        };
-        if let Some((message, retryable)) = state.assistant_word_refusal(kernel).await {
-            return Err(refusal(message, retryable));
         }
     }
     Ok(())

@@ -54,8 +54,8 @@ and its current provider run; reading and committing/pushing changes in the
 session workspace. These operations
 reuse task consent, including changed parameters, with no additional popup.
 Every use still checks the live task, run, creator rules and original deadline.
-Owner focus remains a human terminal decision: `FocusAgent` and
-`CycleAgentFocus` cannot grant resource authority to a provider, even under sudo.
+`FocusAgent` and `CycleAgentFocus` need no sudo: an agent of the owner changes the
+focus unless a guest wrote in its turn (`docs/KERNEL_ACCESS.md`), under sudo too.
 Watched commands, provider command/file/tool permission gates and workspace
 live-sync mutations reuse this task consent, including Required-mode runs.
 The provider sandbox and live-sync filesystem fences still apply. A worker

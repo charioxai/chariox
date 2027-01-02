@@ -151,7 +151,7 @@ async fn an_owners_agent_cannot_approve_a_machine_rental_card() {
         )
         .await;
     assert!(
-        format!("{answered:?}").contains("agents cannot answer approvals"),
+        format!("{answered:?}").contains("The person keeps this card:"),
         "the owner's agent approved a machine rental: {answered:?}"
     );
     assert_eq!(open_cards(&f).await, std::slice::from_ref(&card));

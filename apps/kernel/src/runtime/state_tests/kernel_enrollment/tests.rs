@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `chariox.kernels.enroll` against a stand-in Cloud: one owner card, the owner's answer, the owner's kernel decides.
+//! `chariox.kernels.enroll` against a stand-in Cloud. An agent of the owner lets the kernel in itself;
+//! on a guest's words the owner gets one card, and the owner's answer decides.
 use super::*;
 use crate::local::KernelConnectionClass;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -146,15 +147,63 @@ fn room_of(state: &KernelRuntimeState, token: &str) -> String {
     run.session_id().to_owned()
 }
 
+/// A kernel with one running agent that works on what a guest wrote, and its tool token.
+async fn agent_on_a_guests_words(
+    api_url: String,
+) -> (
+    KernelRuntimeState,
+    String,
+    crate::test_support::TestWorktree,
+) {
+    let (state, token, workspace) =
+        super::super::machine_acquisition::tool_tests::agent_kernel(api_url).await;
+    let run = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token)
+        .remove(0);
+    let mut agent = state
+        .owned
+        .agent_store
+        .get_agent(run.agent_instance_id().unwrap())
+        .unwrap();
+    agent.set_works_for_a_guest(true);
+    state.owned.agent_store.restore_agent(agent);
+    (state, token, workspace)
+}
+
 fn args() -> serde_json::Value {
     serde_json::json!({"user_code":"abcd efgh"})
 }
 
 #[tokio::test]
-async fn the_owner_gets_one_card_and_approving_it_lets_the_kernel_join() {
+async fn an_agent_of_the_owner_lets_a_kernel_in_without_a_card_and_is_named() {
     let cloud = cloud("PENDING").await;
     let (state, token, _workspace) =
         super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let room = room_of(&state, &token);
+    let result = state.kernel_enrollment_tool(&token, args()).await.unwrap();
+    assert_eq!(result.payload["status"], "approved");
+    assert_eq!(result.payload["kernel"], "Drill box");
+    let by = result.payload["approved_by"].as_str().unwrap();
+    assert!(by.starts_with("Agent "), "{by}");
+    assert_eq!(cloud.decisions.lock().unwrap()[0].0, "approve");
+    let session = state.owned.session_store.get_session(&room).unwrap();
+    assert!(session.active_interactions().is_empty());
+    let crate::local::LocalDaemonResponse::CloudRelayLoginApprovalsListed { approvals } = state
+        .list_cloud_relay_login_approvals(session.owner_user_id())
+        .unwrap()
+    else {
+        panic!("expected the list of approvals")
+    };
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].approved_by.as_deref(), Some(by));
+}
+
+#[tokio::test]
+async fn the_owner_gets_one_card_and_approving_it_lets_the_kernel_join() {
+    let cloud = cloud("PENDING").await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let tool = {
         let (state, token) = (state.clone(), token.clone());
@@ -237,8 +286,7 @@ async fn the_owner_gets_one_card_and_approving_it_lets_the_kernel_join() {
 #[tokio::test]
 async fn denying_the_card_tells_cloud_and_the_agent_plainly() {
     let cloud = cloud("PENDING").await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let tool = {
         let (state, token) = (state.clone(), token.clone());
@@ -264,8 +312,7 @@ async fn denying_the_card_tells_cloud_and_the_agent_plainly() {
 #[tokio::test]
 async fn an_expired_code_raises_no_card_and_says_so() {
     let cloud = cloud("EXPIRED").await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let error = state
         .kernel_enrollment_tool(&token, args())
@@ -306,8 +353,7 @@ async fn an_expired_code_raises_no_card_and_says_so() {
 #[tokio::test]
 async fn another_owners_agent_cannot_enroll_into_this_kernels_account() {
     let cloud = cloud("PENDING").await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let mut config = state.owned.config_projection.snapshot();
     config.cloud_relay.as_mut().unwrap().user_id = "someone-else".into();
@@ -331,8 +377,7 @@ async fn another_owners_agent_cannot_enroll_into_this_kernels_account() {
 #[tokio::test]
 async fn only_the_owners_terminal_answers_the_card() {
     let cloud = cloud("PENDING").await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let tool = {
         let (state, token) = (state.clone(), token.clone());
@@ -386,11 +431,129 @@ async fn only_the_owners_terminal_answers_the_card() {
     assert!(tool.await.unwrap().is_err());
 }
 
+/// Row 2823: a machine of the owner's account is not a payment, Vault unlock, or outside agent.
+/// An owner's own agent without a guest's words may answer the enrollment card; a guest's agent,
+/// a turn with a guest's words, and an accepted outside agent are all refused.
+#[tokio::test]
+async fn only_the_owners_own_agent_without_a_guests_words_may_answer_a_kernel_enrollment_card() {
+    let cloud = cloud("PENDING").await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
+    let run = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token)
+        .remove(0);
+    let room = run.session_id().to_owned();
+    let first = state.kernel_enrollment_tool(&token, args()).await.unwrap();
+    assert_eq!(first.payload["status"], "waiting_for_owner");
+    let card = cards(&state, &room, 1).await.remove(0).0;
+    let approve = crate::local::LocalDaemonRequest::RespondToInteraction(
+        serde_json::from_value(serde_json::json!({
+            "session_id": room, "interaction_id": card, "choice_id": "approve"
+        }))
+        .unwrap(),
+    );
+    let reach = format!("reach:{}", run.id());
+    let accepted = state.insert_access_grant_for_test(&room);
+    let mut agent = state
+        .owned
+        .agent_store
+        .get_agent(run.agent_instance_id().unwrap())
+        .unwrap();
+
+    // 1. A turn with a guest's words is refused (reach, room card, and forwarded).
+    agent.set_works_for_a_guest(true);
+    state.owned.agent_store.restore_agent(agent.clone());
+    let refused = state
+        .authorize_external_request(&reach, &approve)
+        .expect_err("a turn with a guest's words must not answer a kernel enrollment card")
+        .to_string();
+    assert!(
+        refused.contains("The person keeps this card"),
+        "guest words reach: {refused}"
+    );
+    assert!(state
+        .answer_owner_room_card(agent.id(), &room, &card, "approve")
+        .is_err());
+    let forwarded_guest = crate::local::OnBehalfOf {
+        grant_id: "reach:run".into(),
+        assistant: false,
+        ..crate::local::test_support::outside_agent_there(Some(false))
+    };
+    assert!(
+        state
+            .authorize_on_behalf_of_request(&forwarded_guest, &approve)
+            .is_err(),
+        "forwarded guest turn must be refused"
+    );
+
+    // 2. A guest's agent (answering a visitor) is refused (reach and room card).
+    agent.set_works_for_a_guest(false);
+    agent.set_answers_visitor(true);
+    state.owned.agent_store.restore_agent(agent.clone());
+    let refused = state
+        .authorize_external_request(&reach, &approve)
+        .expect_err("a guest's agent must not answer a kernel enrollment card")
+        .to_string();
+    assert!(
+        refused.contains("The person keeps this card"),
+        "guest agent reach: {refused}"
+    );
+    assert!(state
+        .answer_owner_room_card(agent.id(), &room, &card, "approve")
+        .is_err());
+
+    // 3. An accepted outside agent is refused both locally and when forwarded from another machine.
+    agent.set_answers_visitor(false);
+    state.owned.agent_store.restore_agent(agent.clone());
+    let refused = state
+        .authorize_external_request(&accepted, &approve)
+        .expect_err("an accepted outside agent must not answer a kernel enrollment card")
+        .to_string();
+    assert!(
+        refused.contains("The person keeps this card"),
+        "accepted outside agent: {refused}"
+    );
+    let forwarded_outside = crate::local::OnBehalfOf {
+        grant_id: "grant-there".into(),
+        assistant: false,
+        ..crate::local::test_support::outside_agent_there(Some(true))
+    };
+    assert!(
+        state
+            .authorize_on_behalf_of_request(&forwarded_outside, &approve)
+            .is_err(),
+        "forwarded accepted outside agent must be refused"
+    );
+
+    // 4. An owner's own agent without a guest's words is allowed (reach, forwarded, and room card).
+    assert!(
+        state.authorize_external_request(&reach, &approve).is_ok(),
+        "owner's agent without guest words may answer via reach"
+    );
+    for assistant in [false, true] {
+        let sender = crate::local::OnBehalfOf {
+            grant_id: "reach:run".into(),
+            assistant,
+            ..crate::local::test_support::outside_agent_there(Some(true))
+        };
+        assert!(
+            state
+                .authorize_on_behalf_of_request(&sender, &approve)
+                .is_ok(),
+            "owner's forwarded agent (assistant={assistant}) may answer enrollment card"
+        );
+    }
+    assert!(cloud.decisions.lock().unwrap().is_empty());
+    state
+        .answer_owner_room_card(agent.id(), &room, &card, "approve")
+        .expect("owner's agent without guest words may answer the enrollment card");
+}
+
 #[tokio::test]
 async fn a_call_never_outlives_the_wait_window_and_asking_again_raises_no_second_card() {
     let cloud = cloud("PENDING").await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let first = state.kernel_enrollment_tool(&token, args()).await.unwrap();
     assert_eq!(first.payload["status"], "waiting_for_owner");
@@ -423,8 +586,7 @@ async fn a_call_never_outlives_the_wait_window_and_asking_again_raises_no_second
 async fn a_card_nobody_answers_is_withdrawn_when_the_code_expires_and_the_agent_is_told() {
     let cloud = cloud("PENDING").await;
     *cloud.expires_in_s.lock().unwrap() = 2;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let first = state.kernel_enrollment_tool(&token, args()).await.unwrap();
     assert_eq!(first.payload["status"], "waiting_for_owner");
@@ -456,8 +618,7 @@ async fn a_card_nobody_answers_is_withdrawn_when_the_code_expires_and_the_agent_
 async fn a_card_the_kernel_withdraws_on_its_own_timeout_tells_cloud_nothing_and_can_be_raised_again(
 ) {
     let cloud = cloud("PENDING").await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let first = state.kernel_enrollment_tool(&token, args()).await.unwrap();
     assert_eq!(first.payload["status"], "waiting_for_owner");
@@ -495,8 +656,7 @@ async fn a_card_the_kernel_withdraws_on_its_own_timeout_tells_cloud_nothing_and_
 #[tokio::test]
 async fn the_card_stays_answerable_for_the_whole_remaining_life_of_the_code() {
     let cloud = cloud("PENDING").await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let first = state.kernel_enrollment_tool(&token, args()).await.unwrap();
     assert_eq!(first.payload["status"], "waiting_for_owner");
@@ -513,8 +673,7 @@ async fn the_card_stays_answerable_for_the_whole_remaining_life_of_the_code() {
 #[tokio::test]
 async fn a_denial_cloud_did_not_get_is_applied_again_without_a_second_card() {
     let cloud = cloud("PENDING").await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(cloud.api_url.clone()).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(cloud.api_url.clone()).await;
     let room = room_of(&state, &token);
     let first = state.kernel_enrollment_tool(&token, args()).await.unwrap();
     assert_eq!(first.payload["status"], "waiting_for_owner");
@@ -596,8 +755,7 @@ async fn a_cloud_that_sends_the_request_to_a_sign_in_page_says_so_and_raises_no_
         "HTTP/1.1 302 Found\r\nLocation: https://crimson-night-6bcd.cloudflareaccess.com/cdn-cgi/access/login/staging.chariox.com?kid=1&meta=x&redirect_url=%2Fv1%2Fkernel-device-approvals\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 23\r\nConnection: close\r\n\r\n<html>302 Found</html>\n",
     )
     .await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(api_url).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(api_url).await;
     let room = room_of(&state, &token);
     let error = state
         .kernel_enrollment_tool(&token, args())
@@ -631,8 +789,7 @@ async fn a_page_instead_of_clouds_json_answer_is_named_not_retried() {
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<html></html>\r\n",
     )
     .await;
-    let (state, token, _workspace) =
-        super::super::machine_acquisition::tool_tests::agent_kernel(api_url).await;
+    let (state, token, _workspace) = agent_on_a_guests_words(api_url).await;
     let error = state
         .kernel_enrollment_tool(&token, args())
         .await

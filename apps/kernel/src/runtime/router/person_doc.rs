@@ -33,7 +33,12 @@ impl CommandRouter {
         &self,
         command: &KernelCommand,
     ) -> Result<(), DaemonError> {
-        if command_caller_user_id(command) != self.config_projection.local_owner_user_id() {
+        if command_caller_user_id(command) != self.config_projection.local_owner_user_id()
+            || !self
+                .runtime_state
+                .owner_consent(command)
+                .carries_owners_consent()
+        {
             return Err(not_owner());
         }
         Ok(())

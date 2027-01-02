@@ -1326,8 +1326,8 @@ pub fn woken_task<'a>(
 /// Row 2775: once an owner's own agent on another
 /// machine counts as the owner's, update this check to match that rule.
 pub fn row_for_a_guest(event: &InboxEvent) -> bool {
-    event.kind == "message"
-        && (event.payload["for_a_guest"] == true || !event.payload["sender_kernel_id"].is_null())
+    event.payload["for_a_guest"] == true
+        || (event.kind == "message" && !event.payload["sender_kernel_id"].is_null())
 }
 
 /// Whether `e` is for `t`'s wait: a row other than a message that names it by `task_id` or

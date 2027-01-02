@@ -138,6 +138,7 @@ impl KernelRuntimeState {
                 }
             }
         }
+        self.count_work_of_unknown_start();
         Ok(())
     }
 

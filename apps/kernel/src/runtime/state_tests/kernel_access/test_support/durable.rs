@@ -363,7 +363,44 @@ async fn revoking_durable_grant_or_identity_or_passkey_rotation_stops_reattach()
         .list_durable_kernel_access_identities("local")
         .is_empty());
 
-    // 3. Passkey rotation revokes both live grants and durable identities.
+    // 3. Another machine names the grant it knew: taken back too, although the agent has been
+    // re-attached under a new one since.
+    let known_elsewhere = approve_durable(
+        &state,
+        &DurableHolder::start(&root, "h3", approved_bin.to_str().unwrap()),
+        None,
+    )
+    .await
+    .grant_id;
+    state.sweep_kernel_access();
+    let back = DurableHolder::start(&root, "h4", approved_bin.to_str().unwrap());
+    let reattached = state
+        .request_kernel_access(
+            back.requester_identity(),
+            RequestKernelAccessRequest {
+                reason: None,
+                holder_pid: Some(back.holder),
+                no_wait: false,
+                term: Some(KernelAccessTerm::UntilHolderExits),
+                durable: true,
+                reattach_only: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(reattached.grant_id, known_elsewhere);
+    assert_eq!(
+        state
+            .revoke_kernel_access(Some("local"), Some(&known_elsewhere), "explicit_revoke")
+            .unwrap(),
+        2
+    );
+    assert!(state.list_kernel_access("local").is_empty());
+    assert!(state
+        .list_durable_kernel_access_identities("local")
+        .is_empty());
+
+    // 4. Passkey rotation revokes both live grants and durable identities.
     let holder2 = DurableHolder::start(&root, "h2", approved_bin.to_str().unwrap());
     let _grant3 = approve_durable(&state, &holder2, None).await;
     assert_eq!(

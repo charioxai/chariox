@@ -50,12 +50,17 @@ async fn local_job_drill(kernel: &Kernel, record: &Path) {
     let (room, task) = open_job_room(&mut socket, &project, record).await;
     let started = job_tool(record, "start", "chariox.jobs.run", json!({
         "work_id": task, "origin_prompt_id": task, "timeout_s": 150, "wait_s": 1,
-        "command": ["/bin/sh", "-c", "printf 'before\\npartial-'; echo $$ > started; while [ ! -f finish ]; do sleep 0.05; done; printf 'line\\nafter\\n'; exit 7"],
+        "command": ["/bin/sh", "-c", "printf 'before\\npartial-'; printf %s \"$CHARIOX_AGENT_CLI_TOKEN\" > credential; echo $$ > started; while [ ! -f finish ]; do sleep 0.05; done; printf 'line\\nafter\\n'; exit 7"],
     })).await;
     assert_eq!(started["placement"], "local", "{started}");
     let job = started["job_id"].as_str().unwrap();
     wait_for("the local job starts", || project.join("started").exists()).await;
     let runner_pid = std::fs::read_to_string(project.join("started")).unwrap();
+    // Row 2775: the job signs in with a credential that names it, before and after a reload.
+    let credential = std::fs::read_to_string(project.join("credential")).unwrap();
+    std::fs::remove_file(project.join("credential")).unwrap();
+    assert_eq!(credential.split('.').count(), 3, "run, job and signature");
+    assert!(signs_in(kernel, &credential).await, "before the reload");
     let args = json!({ "work_id": task, "origin_prompt_id": task, "job_id": job });
     let running = job_tool(record, "before", "chariox.jobs.status", args.clone()).await;
     assert_eq!(running["state"], "running", "{running}");
@@ -84,6 +89,10 @@ async fn local_job_drill(kernel: &Kernel, record: &Path) {
         unsafe { libc::kill(pid, libc::SIGUSR2) };
         closed_by_the_old_program(socket).await;
         socket = connect(kernel, Duration::from_secs(60)).await;
+        assert!(
+            signs_in(kernel, &credential).await,
+            "after reload {round} the job keeps its own sign-in"
+        );
         let after = job_tool(
             record,
             &format!("after-{round}"),
@@ -152,6 +161,17 @@ async fn local_job_drill(kernel: &Kernel, record: &Path) {
     assert_eq!(obligations[0]["kind"], "job", "{task}");
     assert_eq!(obligations[0]["status"], "failed", "{task}");
     std::fs::write(record.join("go"), "").unwrap();
+}
+
+async fn signs_in(kernel: &Kernel, credential: &str) -> bool {
+    let mut request = format!("ws://127.0.0.1:{}/kernel", kernel.port)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {credential}").parse().unwrap(),
+    );
+    connect_async(request).await.is_ok()
 }
 
 pub(super) async fn open_job_room(

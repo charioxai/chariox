@@ -127,10 +127,12 @@ impl AgentRuntime {
     ) -> Result<LocalDaemonResponse, DaemonError> {
         if !skill_selections.is_empty()
             && !command.is_terminal_caller()
-            && self.store.state.assistant_caller(command).is_none()
+            && !self.store.state.acts_in_the_owners_place(command)
         {
-            return Err(DaemonError::LocalTransport {operation:"skills.v2.submit",
-                message:"explicit skill selections require an authenticated user terminal; agents use Auto discovery and load_skill".into()});
+            return Err(DaemonError::LocalTransport {
+                operation: "skills.v2.submit",
+                message: "only the owner and agents that act for them name skills in a prompt; send it without, and the agent finds them with load_skill".into(),
+            });
         }
         let caller_user_id = command_agent_actor_user_id(command);
         let alias_route = parse_prompt_agent_alias_route(&request.prompt)

@@ -519,12 +519,11 @@ impl KernelRuntimeOwnedState {
         {
             return Err(interaction_error(super::decision_holder::HOLDER_CHANGED));
         }
-        // The parent that holds a blocked task's card, a stalled turn's card or a machine acquisition decision
-        // answers it for the owner; the holder was checked above and its authority is checked again below.
+        // The parent that holds a blocked task's card or a stalled turn's card answers it for the
+        // owner; the holder was checked above and its authority is checked again below.
         let task_owner_answer = (as_holder.is_some()
             && (super::agent_task_owner_interactions::is_blocked_task_decision(interaction_id)
-                || super::provider_stall::is_provider_stall_decision_id(interaction_id)
-                || super::machine_acquisition::is_machine_acquisition_decision(interaction_id)))
+                || super::provider_stall::is_provider_stall_decision_id(interaction_id)))
             || self.may_answer_blocked_task_decision(session_id, interaction_id, caller_user_id);
         if pending
             .kernel_operation_owner
@@ -973,6 +972,33 @@ impl KernelRuntimeOwnedState {
             return Err(interaction_error("Kernel operation decision expired"));
         }
         self.record_task_question_answer(session_id, &interaction, choice_id, &resolved_reply)?;
+        if let (Some(session_ref), Some(agent_id)) = (session.as_ref(), interaction.agent_id()) {
+            if caller_user_id
+                .is_some_and(|uid| !self.config_projection.is_the_kernel_owners_login(uid))
+            {
+                let now = crate::session::unix_epoch_ms();
+                let _ = self.prompt_state_owner.mark_turn_written_by(
+                    session_ref,
+                    agent_id,
+                    Ok((crate::session::PromptWriter::Guest, None)),
+                    now,
+                );
+                self.provider_store
+                    .write()
+                    .set_agent_took_guest_words_since_owner_turn(session_id, agent_id, true);
+                if let Some(active) = self
+                    .prompt_state_owner
+                    .active_prompt_for_agent(session_ref, agent_id)
+                {
+                    if let Ok(Some(task)) =
+                        self.durable_state_store
+                            .agent_turn_task(session_id, agent_id, active.id())
+                    {
+                        let _ = self.keep_guest_mark(&task, &active);
+                    }
+                }
+            }
+        }
         let final_site_login = stored_has_username.unwrap_or(site_login_submitted);
         self.record_async_question_resolution(
             &interaction,

@@ -29,6 +29,8 @@ pub struct WorkflowRun {
     created_before_ownership_tracking: bool,
     #[serde(default)]
     created_by_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    for_a_guest: Option<bool>,
     workflow_id: String,
     #[serde(default)]
     workflow_revision: u64,
@@ -89,6 +91,16 @@ impl WorkflowRun {
         self.created_by_agent_id = creator;
         self
     }
+    pub fn for_a_guest(&self) -> Option<bool> {
+        self.for_a_guest
+    }
+    pub fn with_for_a_guest(mut self, value: Option<bool>) -> Self {
+        self.for_a_guest = value;
+        self
+    }
+    pub fn mark_for_a_guest(&mut self) {
+        self.for_a_guest = Some(true);
+    }
 
     #[allow(
         clippy::too_many_arguments,
@@ -115,6 +127,7 @@ impl WorkflowRun {
             attention_cleared: None,
             created_before_ownership_tracking: false,
             created_by_agent_id: None,
+            for_a_guest: None,
             workflow_id: workflow_id.into(),
             workflow_revision: 0,
             registry_source: None,

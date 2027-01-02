@@ -749,6 +749,11 @@ fn cancel_settle_because(
     retire_fires(tx, wake)
 }
 
+/// Whether `wake` (or the task that armed it) carries a guest's words.
+fn wake_for_a_guest(wake: &AgentWake, task: Option<&AgentTaskExecution>) -> bool {
+    wake.for_a_guest || wake.detail["for_a_guest"] == true || task.is_some_and(|t| t.for_a_guest)
+}
+
 fn fire_one(
     tx: &Transaction<'_>,
     mut wake: AgentWake,
@@ -803,6 +808,9 @@ fn fire_one(
     let missed = wake.interval_ms.map_or(0, |i| (now - due) / i.max(1));
     let occurrence_id = format!("{}-fire-{}", wake.id, wake.fire_count + 1);
     let mut payload = serde_json::json!({"task_id":t.task_id,"wake_id":wake.id,"kind":"timer","label":wake.label,"due_at_ms":due,"fired_at_ms":now,"late_ms":now-due,"missed_fires":missed,"fire":wake.fire_count+1});
+    if wake_for_a_guest(&wake, Some(&t)) {
+        payload["for_a_guest"] = true.into();
+    }
     // The durable delivery outlives the bounded wake/receipt history. Only
     // this kernel-owned source detail can supply its origin, never its label.
     if wake.detail["kernel_origin"] == "stated_wait_backstop" {
@@ -909,6 +917,7 @@ fn arm(
     if exists {
         return Err(error("wake identity conflict"));
     }
+    wake.for_a_guest |= t.for_a_guest || wake.detail["for_a_guest"] == true;
     wake.verified_at_ms = None;
     t.obligations.push(AgentObligation {
         id: wake.id.clone(),
@@ -1128,8 +1137,12 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 "process_output_matched",
                 serde_json::json!({"task_id":wake.task_id,"wake_id":wake.id,"kind":"process","label":wake.label,"match_text":wake.match_text,"line":line,"confinement":confinement}),
             );
-            if load(tx, &wake.task_id)?.state == ExecutionState::Done {
+            let arming_task = load(tx, &wake.task_id)?;
+            if arming_task.state == ExecutionState::Done {
                 matched.payload["after_turn"] = true.into();
+            }
+            if wake_for_a_guest(&wake, Some(&arming_task)) {
+                matched.payload["for_a_guest"] = true.into();
             }
             let e = event(tx, matched)?;
             record_fire(tx, &mut wake, &e, now)?;
@@ -1192,6 +1205,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             payload.insert("wake_id".into(), wake.id.clone().into());
             payload.insert("kind".into(), wake.kind.clone().into());
             payload.insert("label".into(), wake.label.clone().into());
+            if wake_for_a_guest(&wake, load(tx, &wake.task_id).ok().as_ref()) {
+                payload.insert("for_a_guest".into(), true.into());
+            }
             let payload = serde_json::Value::Object(payload);
             let Some(end) = end else {
                 // A replayed occurrence is one admission.
@@ -1819,6 +1835,9 @@ fn settle_process_exit(
     });
     if timed_out {
         answer["timed_out"] = serde_json::Value::Bool(true);
+    }
+    if wake_for_a_guest(&wake, load(tx, &wake.task_id).ok().as_ref()) {
+        answer["for_a_guest"] = true.into();
     }
     settle_source(
         tx,

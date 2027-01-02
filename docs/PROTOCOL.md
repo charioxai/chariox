@@ -1969,14 +1969,11 @@ See [the terminal transport drill](drills/MP08_TRANSPORT_TERMINAL_BYTES.md).
     projection. Only the authenticated terminal user who owns a kernel operation
     may answer its decision. Provider, agent-tool and remote-kernel paths cannot
     approve it; the subject is assigned by the kernel, not accepted from an App.
-    The one exception is a rental decision (`chariox.machines.acquire`, a job's
-    VM): it is an ordinary pending decision that the person or an agent acting for
-    them answers, the holder above the requester with `agent answer <interaction>
-    approve|deny`, or an agent of the same owner in another Room with `agent answer
-    <interaction> approve|deny --room <room>`. The requester and its own
-    sub-agents are refused by the answering agent's identity, so an agent never
-    approves its own rental. After an OK the requesting agent runs the rental
-    itself.
+    A rental decision (`chariox.machines.acquire`, a job's VM) is a payment: the
+    person alone answers it, whichever agent asked. No parent holds it, and
+    `agent answer`, with or without `--room`, is refused, as is an outside agent.
+    After an OK the requesting agent runs the rental itself. Within the person's
+    limits for renting without asking there is no decision.
   - kernel decisions have explicit choices, no custom reply and no automatic
     choice. Timeout, abandoned operation and shutdown cancel the pending decision.
     The same monotonic deadline applies when resolving after a queued session lock.
@@ -3320,8 +3317,24 @@ Rules:
   `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
   `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers
   `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
-  the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
-  `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
+  the summary. A forwarded `Call`, pairing, Vault, Cloud sign-in, or Inbox request says that the person asked in the optional
+  `on_behalf_of.person_asked`; absent means not asked.
+  Every forwarded request of an agent also says whether the owner stands behind it, in the optional
+  `on_behalf_of.owners_consent`: `true` for the owner's
+  agent, also on a timer or an event, for a job the owner started and for an outside agent the owner accepted;
+  `false` for an agent that works on a guest's words. Absent means unverified, and then what
+  needs the owner's consent is refused. A change to a Vault or a Cloud sign-in on
+  a guest's words does not leave the agent's own machine (`owners_consent_required`). With
+  it goes the optional `on_behalf_of.agent_id`, the Room agent's id there, the same in every run: the person's "Always
+  for this agent" is kept under it, so it holds for that one Assistant or agent and for no other one on that machine.
+  A job and a watched process keep acting on the words that started them, whoever writes to their agent later, also
+  after a restart: their CLI credential names them (`chx_act_<run>.<job>.<signature>`; one of the run itself has no
+  middle part) and ends with the run. A client passes a credential on as it is and reads nothing from it. A job whose
+  record has no writer stored speaks as its agent does now, and the kernel's log counts such jobs
+  (`jobs.start_unknown`). A process that an agent leaves running in its shell, without a job, also speaks as its agent.
+  All this holds for an agent that runs on another machine too. Its home kernel, the only one that knows who wrote,
+  says it with the turn (`git_context.for_a_guest` of `submit_leased_prompt`), with a guest's message into it
+  (`for_a_guest` of `steer_leased_prompt`), and with each job or watched process (`for_a_guest` in the wake's `detail`).
   The agent that sent a `request_call` may `read` that one call once it ended, without the person asking again and
   under the same lock, but not in a turn that a guest wrote in; for a call on another kernel its own kernel refuses that
   read before it is sent. The kernel goes by who sent the request, not by its `requester`, and forgets it when it restarts.
@@ -4021,11 +4034,13 @@ Workflow trigger and deployment direction:
   `ListAppAgentRules {installation_id}` and `SetAppAgentRule {installation_id, change: {switch: {group, value:
   allow|ask|off}} | {end_exception: {exception_id}}}` answer `AppAgentRules {installation_id, groups: [{id, name, does:
   read|change, labels?, start, value}], exceptions: [{exception_id, group, agent_id, agent_name, scope?, created_at_ms,
-  uses, last_used_ms?}]}`. Only the owner reads them; an agent's own request may make a switch stricter and nothing else
-  (`person_only`). `AppInstallationSummary.agent_groups` carries the same groups (absent when the App says nothing).
+  uses, last_used_ms?}]}`. Only the owner reads them. An agent that acts for the owner
+  sets a switch too, except Allow for a group with `spends`, and Off to Ask there while the person keeps an exception in
+  it; any other agent may only make one stricter (`person_only`). `AppInstallationSummary.agent_groups` carries the same groups (absent when the App says nothing).
   `app_confirmation` gains the required `group_name` and the optional `labels`
   (`private|reaches_people|spends|permanent|security`), and its card has three answers: `confirm`, `always` and
-  `cancel`. An action the person turned off answers `TURNED_OFF`. `GrantAppStanding`, `RevokeAppStanding`,
+  `cancel`. An action the person turned off answers `TURNED_OFF`; one that costs money or whose
+  group stands on Ask answers `OWNER_HAS_TO_ASK` on a guest's words. `GrantAppStanding`, `RevokeAppStanding`,
   `ListAppStanding`, `standing_permissions`, `AppViewAction.effect` and the camera's `policy` with `set_policy` are gone:
   the camera's commands follow the switches of the Camera App.
   The reserved `installation_id` `chariox:texts` carries one group, `send`: whether agents may send texts from this
@@ -6452,7 +6467,11 @@ authority for its own sessions, agents, terminals and files.
   every 10 s while its grant lives with `RenewKernelSudoRequester {}` (only with `on_behalf_of`, no `command_id`, answered
   `KernelSudoRequesterRenewed { renewed }`; `false` means the target no longer knows the requester). A lease that lapses
   (origin killed, restarted, partitioned) ends the pending popup and the running window on the target without any report,
-  and a lapsed lease is never revived by a later renewal. Both shapes were added to the provisional 569/177.
+  and neither comes back with a later renewal. The target still knows an accepted outside agent for a day after its
+  machine fell silent, and renews its lease (row 2776). The owner's `ListKernelAccessGrants` on the target lists it under
+  `<origin_kernel>:<grant_id>` with `holder_pid` 0, and `RevokeKernelAccessGrant` with that id takes it back there: its
+  requests are refused with `kernel_access_ended`, a renewal is answered `false`, and the target forwards the
+  revoke as the owner, with that id to the owner's other kernels and with the grant's own id to the origin. Both shapes were added to the provisional 569/177.
 - The gateway on the target: a request carrying `on_behalf_of` records its sender, keyed by the relay's
   authenticated client key (`gateway-origins.json`), and `ListPairedClients` lists it as `Agent gateway of <origin
   kernel>` with client id `agent-gateway:<thumbprint>`. `RevokePairedClient` on that id refuses the key from then on,

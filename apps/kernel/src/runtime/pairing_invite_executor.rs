@@ -147,19 +147,44 @@ pub(crate) async fn execute_pairing_request(
                 client: gateway_client_record(origin),
             })
         }
+        LocalDaemonRequest::RecordPairedClient(request)
+            if super::self_host_terminal_grants::required(&config_projection.snapshot()) =>
+        {
+            let paired_at_ms = request.paired_at_ms.unwrap_or_else(unix_epoch_ms);
+            let client = super::self_host_terminal_grants::record(
+                &config_projection.snapshot(),
+                crate::config::PersistedClientPairing {
+                    client_id: request.client_id.clone(),
+                    public_key_thumbprint: request.public_key_thumbprint.clone(),
+                    alias: request.alias.clone(),
+                    paired_at_ms,
+                    terminal_type: request
+                        .terminal_type
+                        .unwrap_or(TerminalType::Cli)
+                        .as_str()
+                        .to_string(),
+                    revoked: false,
+                    approved_by: approved_by.clone(),
+                },
+            )?;
+            let _ = execute_record_paired_client_request(request, approved_by, unix_epoch_ms)?;
+            Ok(LocalDaemonResponse::PairedClientRecorded {
+                client: super::terminal_pairings::paired_client_record(client),
+            })
+        }
         LocalDaemonRequest::RecordPairedClient(request) => {
             execute_record_paired_client_request(request, approved_by, unix_epoch_ms)
         }
         LocalDaemonRequest::RevokePairedClient(request)
             if super::self_host_terminal_grants::required(&config_projection.snapshot()) =>
         {
+            let revoked = super::self_host_terminal_grants::revoke(
+                &config_projection.snapshot(),
+                &request.client_id,
+            )?;
+            let _ = crate::config::DaemonConfig::revoke_paired_client(&request.client_id);
             Ok(LocalDaemonResponse::PairedClientRevoked {
-                client: super::terminal_pairings::paired_client_record(
-                    super::self_host_terminal_grants::revoke(
-                        &config_projection.snapshot(),
-                        &request.client_id,
-                    )?,
-                ),
+                client: super::terminal_pairings::paired_client_record(revoked),
             })
         }
         LocalDaemonRequest::RevokePairedClient(request) => {

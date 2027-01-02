@@ -501,6 +501,168 @@ fn owner_runtime_requests_keep_cross_room_management_and_spawn_parentage() {
     });
 }
 
+/// Row 2823: beyond its Room an owner's agent does what the owner can, up to its own authority. One
+/// with a limit neither moves a stronger agent nor starts agents without one through a workflow, and
+/// another owner's Room stays closed to every one of them.
+#[test]
+fn row_2823_an_owners_agent_works_in_another_room_up_to_its_own_authority() {
+    run_peer_test("row-2823-other-room-authority", || async {
+        for level in [AgentPermissionLevel::Yolo, AgentPermissionLevel::Required] {
+            let rooms = Rooms::new(level, AgentPermissionLevel::Yolo);
+            let rooms = &rooms;
+            let call = |request: serde_json::Value| async move {
+                rooms
+                    .router
+                    .dispatch_authenticated_runtime_tool_call(
+                        &rooms.sender_token,
+                        "chariox_kernel_request",
+                        serde_json::json!({ "request": request }),
+                    )
+                    .await
+                    .is_ok_and(|result| result.ok)
+            };
+            let hide = |room: &str, agent: &str| serde_json::json!({ "HideAgent": { "session_id": room, "agent_id": agent, "hidden": true } });
+            let flow = |room: &str| serde_json::json!({ "CreateWorkflow": { "session_id": room } });
+            let focus = |room: &str, agent: &str| serde_json::json!({ "FocusAgent": { "session_id": room, "agent_id": agent } });
+            assert!(
+                call(focus(&rooms.peer_room, rooms.peer.id())).await,
+                "{level:?}: the focus of the owner's other Room"
+            );
+            let unlimited = level == AgentPermissionLevel::Yolo;
+            assert_eq!(
+                call(hide(&rooms.peer_room, rooms.peer.id())).await,
+                unlimited,
+                "{level:?}: hiding an agent without a limit"
+            );
+            assert!(
+                call(flow(&rooms.peer_room)).await,
+                "{level:?}: a workflow of the owner's other Room"
+            );
+            let app: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+                "GrantAgentExtension": {
+                    "workspace_id": null, "agent_ref": rooms.peer.id(), "kind": "app", "name": "an-app"
+                }
+            }))
+            .unwrap();
+            assert_eq!(
+                rooms
+                    .router
+                    .runtime_state
+                    .reaches_beyond_its_room(rooms.sender.id(), &app),
+                unlimited,
+                "{level:?}: an App for an agent without a limit"
+            );
+            for (request, room) in [
+                (
+                    focus(&rooms.foreign_room, rooms.foreign.id()),
+                    &rooms.foreign_room,
+                ),
+                (flow(&rooms.foreign_room), &rooms.foreign_room),
+                (
+                    hide(&rooms.foreign_room, rooms.foreign.id()),
+                    &rooms.foreign_room,
+                ),
+            ] {
+                assert!(
+                    !call(request).await,
+                    "{level:?}: another owner's Room {room}"
+                );
+            }
+            let code: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+                "RunWorkflowRegistryEntry": { "session_id": rooms.peer_room, "name": "any", "prompt": "go" }
+            }))
+            .unwrap();
+            assert_eq!(
+                rooms
+                    .router
+                    .runtime_state
+                    .reaches_beyond_its_room(rooms.sender.id(), &code),
+                unlimited,
+                "{level:?}: a workflow that starts agents"
+            );
+        }
+    });
+}
+
+/// Row 2823: a new parent can take the limit off an agent, so an agent with a limit places none in
+/// another Room, not even one that has the same limit now because of its parent.
+#[test]
+fn row_2823_an_agent_with_a_limit_lifts_no_limit_in_another_room() {
+    run_peer_test("row-2823-other-room-parent", || async {
+        for level in [AgentPermissionLevel::Yolo, AgentPermissionLevel::Required] {
+            let rooms = Rooms::new(level, AgentPermissionLevel::Required);
+            let hidden = rooms.hidden.id();
+            let free = {
+                let mut app = rooms.app.lock().await;
+                app.agents()
+                    .update_agent_config(
+                        hidden,
+                        None,
+                        Some(Some(AgentPermissionLevel::Yolo)),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                spawn_with_level(
+                    &mut app,
+                    &rooms.peer_room,
+                    "free",
+                    AgentPermissionLevel::Yolo,
+                )
+            };
+            let hide: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+                "HideAgent": { "session_id": rooms.peer_room, "agent_id": hidden, "hidden": true }
+            }))
+            .unwrap();
+            assert!(
+                rooms
+                    .router
+                    .runtime_state
+                    .reaches_beyond_its_room(rooms.sender.id(), &hide),
+                "{level:?}: its parent limits the agent, so the sender's authority covers it now"
+            );
+            for parent in [Some(free.id()), None] {
+                let placed = rooms
+                    .router
+                    .dispatch_authenticated_runtime_tool_call(
+                        &rooms.sender_token,
+                        "chariox_kernel_request",
+                        serde_json::json!({ "request": { "SetAgentParent": {
+                            "session_id": rooms.peer_room,
+                            "agent_id": hidden,
+                            "parent_agent_id": parent,
+                        }}}),
+                    )
+                    .await
+                    .is_ok_and(|result| result.ok);
+                let app = rooms.app.lock().await;
+                let now = app.agents().get_agent(hidden).unwrap();
+                if level == AgentPermissionLevel::Yolo {
+                    assert!(placed, "an agent without a limit, under {parent:?}");
+                    assert_eq!(now.parent_agent_id(), parent);
+                    let moves = app
+                        .durable_state_store()
+                        .load_events_by_kind("agent.updated")
+                        .unwrap();
+                    let last = moves
+                        .iter()
+                        .rev()
+                        .find(|event| event.payload["agent"]["id"] == hidden)
+                        .unwrap();
+                    assert_eq!(
+                        last.payload["moved_by"],
+                        rooms.sender.id(),
+                        "the history names the agent that moved it"
+                    );
+                } else {
+                    assert!(!placed, "an agent with a limit, under {parent:?}");
+                    assert_eq!(now.parent_agent_id(), Some(rooms.peer.id()));
+                }
+            }
+        }
+    });
+}
+
 /// Row 1189: an owner's agent reads what another of the owner's agents did in another Room,
 /// through its kernel request entry, so a coordinator can read a stuck lane's last output
 /// before it cancels the turn. Another owner's Room stays closed.

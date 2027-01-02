@@ -1546,6 +1546,7 @@ async fn a_remote_occurrence_is_admitted_for_the_agent_and_refused_without_its_t
         output: WorkflowOutputPayload::new(message, vec![]),
         ancestry: vec!["[\"remote-kernel\",\"room\",\"wf\"]".into()],
         deadline_ms: crate::session::unix_epoch_ms() + 86_400_000,
+        for_a_guest: false,
     };
     let deliver = |occurrence: &str, message: &str| {
         rig.runtime.receive_workflow_notification_peer(
@@ -4354,6 +4355,7 @@ async fn accepting_agent_notifications_while_the_session_store_is_written_never_
         output: WorkflowOutputPayload::new("release approved", vec![]),
         ancestry: vec![],
         deadline_ms: crate::session::unix_epoch_ms() + 3_600_000,
+        for_a_guest: false,
     };
     let owned = rig.runtime.owned.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

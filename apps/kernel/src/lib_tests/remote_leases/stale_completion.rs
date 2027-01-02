@@ -8,6 +8,7 @@ fn submit_home_prompt(app: &mut DaemonApp, leased_agent_id: &str, home_prompt_id
         home_turn_id: format!("turn-{home_prompt_id}"),
         source_attachment_id: None,
         workspace_live_sync_mode: None,
+        for_a_guest: None,
         prompt_origin: None,
         external_provider: None,
         external_provider_session_id: None,

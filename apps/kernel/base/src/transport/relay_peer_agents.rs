@@ -86,6 +86,8 @@ pub enum PeerAgentOutcome {
         event: PeerEventKind,
         /// The followed agent's final answer, as a follower on its own kernel gets it.
         public_answer: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owners_consent: Option<bool>,
     },
     /// The answer to a message the receiving kernel's agent sent with a reply requested.
     Reply {
@@ -94,7 +96,49 @@ pub enum PeerAgentOutcome {
         occurrence_id: String,
         success: bool,
         public_answer: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owners_consent: Option<bool>,
     },
+}
+
+impl PeerAgentOutcome {
+    /// Builds a peer agent event outcome with an explicit owner-consent decision.
+    pub fn event(
+        subscription_id: String,
+        source: PeerAgentStamp,
+        occurrence_id: String,
+        event: PeerEventKind,
+        public_answer: Option<serde_json::Value>,
+        owners_consent: bool,
+    ) -> Self {
+        Self::Event {
+            subscription_id,
+            source,
+            occurrence_id,
+            event,
+            public_answer,
+            owners_consent: Some(owners_consent),
+        }
+    }
+
+    /// Builds a peer agent reply outcome with an explicit owner-consent decision.
+    pub fn reply(
+        request_id: String,
+        source: PeerAgentStamp,
+        occurrence_id: String,
+        success: bool,
+        public_answer: Option<serde_json::Value>,
+        owners_consent: bool,
+    ) -> Self {
+        Self::Reply {
+            request_id,
+            source,
+            occurrence_id,
+            success,
+            public_answer,
+            owners_consent: Some(owners_consent),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +221,7 @@ mod shapes {
                 urgent: true,
                 reply_requested: false,
                 caller_authority: authority,
+                owners_consent: None,
             },
             RelayPeerRequest::PeerAppMessage {
                 protocol_version: v,
@@ -253,6 +298,7 @@ mod shapes {
                     occurrence_id: "turn-7".into(),
                     event: PeerEventKind::TurnEnded,
                     public_answer: Some(serde_json::json!({"excerpt": "done"})),
+                    owners_consent: None,
                 },
             },
             RelayPeerRequest::DeliverPeerAgentOutcome {
@@ -264,6 +310,7 @@ mod shapes {
                     occurrence_id: "turn-8".into(),
                     success: true,
                     public_answer: Some(serde_json::json!({"text": "done"})),
+                    owners_consent: None,
                 },
             },
         ];

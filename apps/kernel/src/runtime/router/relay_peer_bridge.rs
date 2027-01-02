@@ -483,12 +483,14 @@ impl CommandRouter {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn relay_create_execution_lease(
         &self,
         home_kernel_id: &str,
         home_session_id: &str,
         home_agent_id: &str,
         home_agent_metaagent: bool,
+        works_for_a_guest: bool,
         owner_user_id: &str,
     ) -> Result<crate::execution_lease::ExecutionLease, DaemonError> {
         relay_peer_runtime::create_relay_execution_lease(
@@ -497,17 +499,20 @@ impl CommandRouter {
             home_session_id,
             home_agent_id,
             home_agent_metaagent,
+            works_for_a_guest,
             owner_user_id,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn relay_create_bound_execution_lease(
         &self,
         home_kernel_id: &str,
         home_session_id: &str,
         home_agent_id: &str,
         home_agent_metaagent: bool,
+        works_for_a_guest: bool,
         owner_user_id: &str,
         caller: crate::app::LeaseCallerBinding,
     ) -> Result<crate::execution_lease::ExecutionLease, DaemonError> {
@@ -517,6 +522,7 @@ impl CommandRouter {
                 home_session_id,
                 home_agent_id,
                 home_agent_metaagent,
+                works_for_a_guest,
                 owner_user_id,
                 caller,
             )
@@ -683,6 +689,7 @@ impl CommandRouter {
         provider_run_id: &str,
         attachment_id: &str,
         data_base64: &str,
+        for_a_guest: bool,
     ) -> Result<usize, DaemonError> {
         relay_peer_runtime::send_relay_leased_native_provider_input(
             &self.runtime_state,
@@ -690,6 +697,7 @@ impl CommandRouter {
             provider_run_id,
             attachment_id,
             data_base64,
+            for_a_guest,
         )
         .await
     }
@@ -831,6 +839,7 @@ impl CommandRouter {
         prompt: &str,
         hidden_system_context: &str,
         attachments: Vec<crate::transport::relay_peer::RelayPromptAttachment>,
+        for_a_guest: Option<bool>,
     ) -> Result<(String, bool), DaemonError> {
         relay_peer_runtime::steer_relay_leased_prompt(
             &self.runtime_state,
@@ -840,6 +849,7 @@ impl CommandRouter {
             prompt,
             hidden_system_context,
             attachments,
+            for_a_guest,
         )
         .await
     }

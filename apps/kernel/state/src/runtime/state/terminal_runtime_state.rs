@@ -100,6 +100,37 @@ impl KernelRuntimeState {
                 })?
                 .to_string(),
         };
+        let is_guest_attachment = self
+            .owned
+            .attachment_store
+            .get_attachment(&attachment_id)
+            .ok()
+            .is_some_and(|att| !self.acts_for_kernel_owner(att.owner_user_id()));
+        if is_guest_attachment {
+            let target_agent_id = self
+                .owned
+                .provider_store
+                .get_run(&provider_run_id)
+                .ok()
+                .and_then(|run| run.agent_instance_id().map(str::to_string))
+                .or_else(|| {
+                    self.owned
+                        .provider_run_projection
+                        .get(&provider_run_id)
+                        .and_then(|run| run.agent_instance_id().map(str::to_string))
+                });
+            if let Some(agent_id) = target_agent_id {
+                let _ = self.note_someone_writes(
+                    &session_id,
+                    &agent_id,
+                    Ok((crate::session::PromptWriter::Guest, None)),
+                );
+                self.owned
+                    .provider_store
+                    .write()
+                    .set_agent_took_guest_words_since_owner_turn(&session_id, &agent_id, true);
+            }
+        }
         if self.owned.provider_store.get_run(&provider_run_id).is_err() {
             if let Some(projected_run) = self
                 .owned
@@ -145,6 +176,7 @@ impl KernelRuntimeState {
                                     provider_run_id: worker_provider_run_id,
                                     attachment_id: attachment_id.clone(),
                                     data_base64: data_base64.to_string(),
+                                    for_a_guest: is_guest_attachment,
                                 },
                                 crate::transport::relay_ports::PeerRequestTimeout::ConfigDefault,
                                 Some(&authorize),

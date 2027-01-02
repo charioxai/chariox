@@ -160,7 +160,12 @@ impl CommandRouter {
             return self
                 .runtime_state
                 .acts_for_kernel_owner(&reach.owner_user_id)
-                && !self.runtime_state.agent_sends_for_a_guest(&reach.agent_id);
+                && match &command.caller.background_work {
+                    Some(_) => !self
+                        .runtime_state
+                        .is_background_work_for_a_guest(&command.caller),
+                    None => !self.runtime_state.agent_sends_for_a_guest(&reach.agent_id),
+                };
         }
         if command.caller.caller_id.starts_with("sudo:") {
             let Ok(turn) = self

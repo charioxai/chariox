@@ -412,17 +412,27 @@ impl KernelRuntimeOwnedState {
         agent: &crate::agent::AgentInstance,
     ) -> bool {
         agent.answers_visitor()
+            || agent.works_for_a_guest()
             || !self.acts_for_owner_in(
                 session.owner_user_id(),
                 agent.owner_user_id(),
                 session.owner_user_id(),
             )
-            || self
+            || match self
                 .prompt_state_owner
                 .active_prompt_for_agent(session, agent.id())
-                .and_then(|prompt| prompt.source_user_id().map(str::to_owned))
-                .is_some_and(|user| {
-                    !self.acts_for_owner_in(session.owner_user_id(), &user, session.owner_user_id())
-                })
+            {
+                Some(prompt) => {
+                    prompt.a_guest_wrote()
+                        || prompt.source_user_id().is_some_and(|user| {
+                            !self.acts_for_owner_in(
+                                session.owner_user_id(),
+                                user,
+                                session.owner_user_id(),
+                            )
+                        })
+                }
+                None => self.provider_run_took_guest_words(session.id(), agent.id()),
+            }
     }
 }

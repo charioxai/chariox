@@ -10,7 +10,15 @@ impl KernelRuntimeOwnedState {
         &self,
         request: crate::local::CreateWorkflowWatchdogRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let watchdog = self.session_store.write().create_workflow_watchdog(
+        self.workflow_create_watchdog_with_origin(request, None)
+    }
+
+    pub fn workflow_create_watchdog_with_origin(
+        &self,
+        request: crate::local::CreateWorkflowWatchdogRequest,
+        for_a_guest: Option<bool>,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let mut watchdog = self.session_store.write().create_workflow_watchdog(
             &request.session_id,
             &request.workflow_ref,
             &request.endpoint_ref,
@@ -24,6 +32,19 @@ impl KernelRuntimeOwnedState {
                 None
             },
         )?;
+        if let Some(for_a_guest) = for_a_guest {
+            if let Some(updated) = self
+                .session_store
+                .write()
+                .set_workflow_watchdog_for_a_guest(
+                    &request.session_id,
+                    watchdog.id(),
+                    Some(for_a_guest),
+                )
+            {
+                watchdog = updated;
+            }
+        }
         let workflow = self
             .session_store
             .read()
@@ -58,7 +79,15 @@ impl KernelRuntimeOwnedState {
         &self,
         request: crate::local::CreateWorkflowScheduleRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let schedule = self.session_store.write().create_workflow_schedule(
+        self.workflow_create_schedule_with_origin(request, None)
+    }
+
+    pub fn workflow_create_schedule_with_origin(
+        &self,
+        request: crate::local::CreateWorkflowScheduleRequest,
+        for_a_guest: Option<bool>,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let mut schedule = self.session_store.write().create_workflow_schedule(
             &request.session_id,
             &request.workflow_ref,
             &request.endpoint_ref,
@@ -72,6 +101,19 @@ impl KernelRuntimeOwnedState {
                 None
             },
         )?;
+        if let Some(for_a_guest) = for_a_guest {
+            if let Some(updated) = self
+                .session_store
+                .write()
+                .set_workflow_watchdog_for_a_guest(
+                    &request.session_id,
+                    schedule.id(),
+                    Some(for_a_guest),
+                )
+            {
+                schedule = updated;
+            }
+        }
         let workflow = self
             .session_store
             .read()
@@ -254,13 +296,33 @@ impl KernelRuntimeOwnedState {
         &self,
         request: crate::local::UpdateQueuedWorkflowPromptRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.workflow_update_queued_prompt_with_origin(request, None)
+    }
+
+    pub fn workflow_update_queued_prompt_with_origin(
+        &self,
+        request: crate::local::UpdateQueuedWorkflowPromptRequest,
+        for_a_guest: Option<bool>,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         let activity_mutation = self.begin_managed_activity_mutation();
-        let queued_prompt = self.session_store.write().update_queued_workflow_prompt(
-            &request.session_id,
-            &request.queue_item_ref,
-            request.prompt,
-            request.queue_ref.as_deref(),
-        )?;
+        let queued_prompt = if let Some(for_a_guest) = for_a_guest {
+            self.session_store
+                .write()
+                .update_queued_workflow_prompt_with_origin(
+                    &request.session_id,
+                    &request.queue_item_ref,
+                    request.prompt,
+                    request.queue_ref.as_deref(),
+                    for_a_guest,
+                )?
+        } else {
+            self.session_store.write().update_queued_workflow_prompt(
+                &request.session_id,
+                &request.queue_item_ref,
+                request.prompt,
+                request.queue_ref.as_deref(),
+            )?
+        };
         self.persist_workflow_runtime_session_with_activity_mutation(
             &request.session_id,
             "workflow_queued_prompt_updated",

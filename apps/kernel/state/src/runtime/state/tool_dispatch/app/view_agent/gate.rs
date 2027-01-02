@@ -47,8 +47,13 @@ pub type Account = (String, String);
 /// What to do with a call after the person's rules were read.
 pub enum Door {
     Open(Admitted),
-    Ask { group: AgentActionGroup, call: Call },
+    Ask {
+        group: AgentActionGroup,
+        call: Call,
+    },
     Off(AgentActionGroup),
+    /// Nobody is asked: it waits until the owner asks for it. The sentence says so.
+    OwnerHasToAsk(String),
 }
 
 pub fn turned_off(group: &AgentActionGroup) -> ViewError {
@@ -56,6 +61,10 @@ pub fn turned_off(group: &AgentActionGroup) -> ViewError {
         "TURNED_OFF",
         crate::runtime::state::app_agent_rules_runtime::turned_off_text(&group.name),
     )
+}
+
+pub fn owner_has_to_ask(why: String) -> ViewError {
+    failure("OWNER_HAS_TO_ASK", why)
 }
 
 pub fn unanswered(group: &str, minutes: u64) -> ViewError {
@@ -114,8 +123,12 @@ impl KernelRuntimeState {
             .map_err(|_| "STORAGE_UNAVAILABLE")?
     }
 
-    /// The person's rules for this call. An exception is counted where it is used; one the
-    /// person ended in the same moment covers nothing any more, so the rules are read again.
+    /// The person's rules for this call. An exception is counted where it is used; one that the
+    /// person ended or turned off in the same moment covers nothing any more, so the rules are read
+    /// again.
+    ///
+    /// `not_the_owners` says why the call is not on the owner's words, if it is not. Such a call
+    /// runs only where every agent's runs unasked, and never costs the owner money.
     pub async fn door(
         &self,
         binding: &AppViewBinding,
@@ -123,10 +136,22 @@ impl KernelRuntimeState {
         agent_id: &str,
         name: &str,
         call: Call,
+        not_the_owners: Option<&str>,
     ) -> Result<Door, ViewError> {
         loop {
             let rules = self.agent_rules_for(binding, facts).await?;
-            let by_person = match facts.decide(&rules, agent_id, name, &call.about) {
+            let decision = facts.decide(&rules, agent_id, name, &call.about);
+            let only_for_the_owner = match &decision {
+                Decision::Off(_) => false,
+                Decision::Ask(_) | Decision::Run(Because::Exception(_)) => true,
+                Decision::Run(Because::StartsAllowed | Because::Allowed) => {
+                    facts.action_facts(name).spends
+                }
+            };
+            if let Some(why) = not_the_owners.filter(|_| only_for_the_owner) {
+                return Ok(Door::OwnerHasToAsk(why.to_owned()));
+            }
+            let by_person = match decision {
                 Decision::Off(group) => return Ok(Door::Off(group.clone())),
                 Decision::Ask(group) => {
                     return Ok(Door::Ask {
@@ -153,18 +178,21 @@ impl KernelRuntimeState {
         }
     }
 
-    /// `Always for this agent`: later calls about the same thing need no card.
+    /// `Always for this agent`: later calls about the same thing need no card. `TURNED_OFF` when the
+    /// person turned the group off after their answer.
     pub async fn except_agent(
         &self,
         binding: &AppViewBinding,
         group: &AgentActionGroup,
         agent_id: &str,
+        agent_label: Option<String>,
         call: &Call,
     ) -> Result<(), ViewError> {
         let exception = AgentException {
             id: format!("exception-{:016x}", rand::random::<u64>()),
             group: group.id.clone(),
             agent_id: agent_id.to_owned(),
+            agent_label,
             scope: scope_of(group, &call.about),
             created_at_ms: crate::session::unix_epoch_ms(),
             uses: 0,
@@ -172,7 +200,10 @@ impl KernelRuntimeState {
         };
         self.agent_rule_command(binding, AgentRuleCommand::AddException(exception))
             .await
-            .map_err(|_| storage_unavailable())
+            .map_err(|error| match error {
+                "TURNED_OFF" => turned_off(group),
+                _ => storage_unavailable(),
+            })
     }
 
     /// Lets the call through, or asks the person first. `input` comes back with the account the
@@ -188,6 +219,7 @@ impl KernelRuntimeState {
         match self.agent_door(agent, context, name, input).await? {
             Door::Open(admitted) => Ok(admitted),
             Door::Off(group) => Err(turned_off(&group)),
+            Door::OwnerHasToAsk(why) => Err(owner_has_to_ask(why)),
             Door::Ask { group, call } => {
                 let always = self
                     .ask_person(run_id, agent, context, &group, name, &call)
@@ -197,7 +229,7 @@ impl KernelRuntimeState {
                     return Err(turned_off(&group));
                 }
                 if always {
-                    self.except_agent(&context.binding, &group, agent.id(), &call)
+                    self.except_agent(&context.binding, &group, agent.id(), None, &call)
                         .await?;
                 }
                 Ok(Admitted {
@@ -248,6 +280,7 @@ impl KernelRuntimeState {
             Door::Open(admitted) => Ok(Some(admitted)),
             Door::Ask { .. } => Ok(None),
             Door::Off(group) => Err(turned_off(&group)),
+            Door::OwnerHasToAsk(why) => Err(owner_has_to_ask(why)),
         }
     }
 
@@ -262,8 +295,18 @@ impl KernelRuntimeState {
             .await?;
         context.authority.check()?;
         let (binding, facts) = (&context.binding, &context.facts);
+        // Read anew for each look at the rules: a guest may have written meanwhile.
+        let not_the_owners = || self.why_not_the_owners(&binding.owner, agent.id());
+        let why = not_the_owners();
         let door = match self
-            .door(binding, facts, agent.id(), name, input.into())
+            .door(
+                binding,
+                facts,
+                agent.id(),
+                name,
+                input.into(),
+                why.as_deref(),
+            )
             .await?
         {
             Door::Ask { group, call } => {
@@ -271,7 +314,9 @@ impl KernelRuntimeState {
                 match self.account_of(context, &group, &call.input).await {
                     Some(account) => {
                         let call = call.with_account(facts, name, account);
-                        self.door(binding, facts, agent.id(), name, call).await?
+                        let why = not_the_owners();
+                        self.door(binding, facts, agent.id(), name, call, why.as_deref())
+                            .await?
                     }
                     None => Door::Ask { group, call },
                 }

@@ -44,7 +44,9 @@ mod connection_state;
 mod connector;
 mod daemon_requests;
 #[cfg(test)]
-pub(crate) use daemon_requests::{forwarded_answer, forwarded_answer_asked, MAX_REPLY_BYTES};
+pub(crate) use daemon_requests::{
+    forwarded_answer, forwarded_answer_asked, forwarded_answer_to, MAX_REPLY_BYTES,
+};
 mod direct_signal;
 mod display_admission;
 mod display_delivery;

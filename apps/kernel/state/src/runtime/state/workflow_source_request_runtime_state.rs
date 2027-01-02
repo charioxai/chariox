@@ -6,6 +6,7 @@ impl KernelRuntimeState {
     pub async fn execute_workflow_code_source_rebuild_request(
         &self,
         request: crate::local::RebuildWorkflowCodeSourceRequest,
+        caller_for_a_guest: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let session_id = request.session_id.clone();
         let workflow_ref = request.workflow_ref.clone();
@@ -143,11 +144,12 @@ impl KernelRuntimeState {
                             source_sha256: artifact.metadata.source_sha256,
                             origin,
                         },
+                        artifact.metadata.for_a_guest,
                     )),
                 ))
             })
             .await?;
-        let Some((definition, source)) = confirmed_rebuild else {
+        let Some((definition, source, artifact_for_a_guest)) = confirmed_rebuild else {
             return Ok(LocalDaemonResponse::WorkflowCodeRebuildPreview { preview });
         };
 
@@ -157,15 +159,27 @@ impl KernelRuntimeState {
         self.authorize_current_external_command()?;
         let activity_mutation = self.owned.begin_managed_activity_mutation();
         let durable_state_store = self.owned.durable_state_store.clone();
+        let legacy_guest = self
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .is_ok_and(|session| self.owned.room_counts_unmarked_workflow_as_guest(&session));
+        let effective_for_a_guest = caller_for_a_guest
+            || match artifact_for_a_guest {
+                Some(true) => true,
+                Some(false) => false,
+                None => legacy_guest,
+            };
         let rebuilt = durable_state_store.with_workflow_runtime_transition_lock(|| {
             self.authorize_current_external_command()?;
             let mut sessions = self.owned.session_store.write();
-            sessions.rebuild_workflow_code_definition_with_commit(
+            sessions.rebuild_workflow_code_definition_with_commit_and_origin(
                 &session_id,
                 &workflow_ref,
                 expected_workflow_revision,
                 &definition,
                 source,
+                Some(effective_for_a_guest),
                 |session, _result| {
                     let mut durable_session = session.clone();
                     durable_session
@@ -202,6 +216,7 @@ impl KernelRuntimeState {
         request: crate::local::UpdateWorkflowCodeSourceFromWorkflowRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        caller_for_a_guest: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let actor = workflow_code_artifact_actor(caller_user_id, caller_metaagent_id);
         let (workflow, artifact, session, export, preview) = self.with_authorized_app_side_effect({
@@ -311,7 +326,14 @@ impl KernelRuntimeState {
                 &compile.definition,
             )?;
             self.authorize_current_external_command()?;
-            let artifact = registry.update(
+            let legacy_guest = self
+                .owned
+                .session_store
+                .get_session(&request.session_id)
+                .is_ok_and(|session| self.owned.room_counts_unmarked_workflow_as_guest(&session));
+            let effective_for_a_guest =
+                caller_for_a_guest || workflow.is_marked_for_a_guest(legacy_guest);
+            let artifact = registry.update_with_origin(
                 &artifact_name,
                 export.language,
                 export.source,
@@ -319,6 +341,7 @@ impl KernelRuntimeState {
                 compile.validation,
                 actor,
                 crate::workflow_code::WorkflowCodeArtifactHistoryAction::Updated,
+                Some(effective_for_a_guest),
             )?;
             let workflow = app.sessions_mut().bind_workflow_code_source(
                 &request.session_id,

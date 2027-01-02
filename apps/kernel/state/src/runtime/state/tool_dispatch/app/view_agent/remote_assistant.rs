@@ -1,14 +1,17 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! An assistant of the owner on another machine calls a declared action in the person's open
-//! App view on this machine (rows 1176, 1182). Its kernel vouched for it (`OnBehalfOf.assistant`);
-//! the call runs attributed to `assistant@<origin kernel>`, never as the person. The person's
-//! switches hold for it as for any agent. No agent or Room of this machine holds the call, so a
-//! call they have to be asked about asks on their own kernel-wide card here, the same card a Room
-//! shows, in their Inbox on every client. The forwarded call waits on it.
+//! An agent for the owner that is in no Room of this machine calls a declared action in the
+//! person's open App view here: their assistant on another machine, whose kernel vouched for it
+//! (`OnBehalfOf.assistant`, rows 1176, 1182), or an outside agent they accepted, here or on another
+//! machine (row 2776). The call runs attributed to `assistant@<origin kernel>:<agent>` or
+//! `outside@<grant>`, never as the person. The person's switches hold for it as for any agent. No agent or Room of this
+//! machine holds the call, so a call they have to be asked about asks on their own kernel-wide card
+//! here, the same card a Room shows, in their Inbox on every client. The call waits on it.
 
-use super::gate::{named_account, refused, turned_off, unanswered, unnamed_account, Call, Door};
+use super::gate::{
+    named_account, owner_has_to_ask, refused, turned_off, unanswered, unnamed_account, Call, Door,
+};
 use super::*;
 use crate::runtime::client_app_view_confirm::{
     card_parts, format_confirmation_input, validate_confirmation_preview_for_installation, Asker,
@@ -20,31 +23,46 @@ use crate::runtime::state::app_view_runtime::ViewCaller;
 use crate::runtime::state::runtime_vault_unlock_state::CloseInteractionOnDrop;
 use chariox_app_package::v2::AgentActionGroup;
 
-/// The assistant's call, as this machine knows it.
+/// The call, as this machine knows it.
 #[derive(Clone, Copy)]
 pub struct RemoteCall<'a> {
     pub owner: &'a str,
     pub view_id: &'a str,
     pub actor: &'a str,
-    pub origin_machine: &'a str,
+    pub actor_label: &'a str,
+    pub asker: Asker<'a>,
+    /// Why it is not on the owner's words, if it is not.
+    pub not_the_owners: Option<&'a str>,
 }
 
 impl KernelRuntimeState {
-    pub async fn invoke_person_view_for_remote_assistant(
+    /// Ends with the acceptance when an outside agent makes the call.
+    pub async fn invoke_person_view_from_no_room(
         &self,
-        owner: &str,
-        view_id: &str,
+        command: &crate::runtime::command::KernelCommand,
+        call: RemoteCall<'_>,
         name: &str,
         input: Value,
-        actor: &str,
-        origin_machine: &str,
     ) -> Result<Value, ViewError> {
-        let call = RemoteCall {
-            owner,
-            view_id,
-            actor,
-            origin_machine,
-        };
+        if !call.actor.starts_with("outside@") {
+            return self.invoke_for_remote(call, name, input).await;
+        }
+        tokio::select! {
+            result = self.invoke_for_remote(call, name, input) => result,
+            () = self.acceptance_ended(command) => Err(failure(
+                "access_ended",
+                "The owner of this computer took back the access this call ran under.",
+            )),
+        }
+    }
+
+    async fn invoke_for_remote(
+        &self,
+        call: RemoteCall<'_>,
+        name: &str,
+        input: Value,
+    ) -> Result<Value, ViewError> {
+        let RemoteCall { owner, view_id, .. } = call;
         let binding = self.persons_view(owner, view_id)?;
         let (_, facts) = self
             .check_inspected_release(None, &binding)
@@ -75,6 +93,7 @@ impl KernelRuntimeState {
         {
             Door::Open(admitted) => (admitted.input, admitted.by_person),
             Door::Off(group) => return Err(turned_off(&group)),
+            Door::OwnerHasToAsk(why) => return Err(owner_has_to_ask(why)),
             Door::Ask { group, call: asked } => {
                 let always = self
                     .ask_the_person_here(call, &binding, &facts, &group, name, &asked.input)
@@ -88,8 +107,14 @@ impl KernelRuntimeState {
                     return Err(turned_off(&group));
                 }
                 if always {
-                    self.except_agent(&binding, &group, call.actor, &asked)
-                        .await?;
+                    self.except_agent(
+                        &binding,
+                        &group,
+                        call.actor,
+                        Some(call.actor_label.to_owned()),
+                        &asked,
+                    )
+                    .await?;
                 }
                 (asked.input, true)
             }
@@ -112,7 +137,10 @@ impl KernelRuntimeState {
         name: &str,
         asked: Call,
     ) -> Result<Door, ViewError> {
-        let door = self.door(binding, facts, call.actor, name, asked).await?;
+        let why = call.not_the_owners;
+        let door = self
+            .door(binding, facts, call.actor, name, asked, why)
+            .await?;
         let Door::Ask { group, call: asked } = &door else {
             return Ok(door);
         };
@@ -126,10 +154,11 @@ impl KernelRuntimeState {
             return Ok(door);
         };
         let asked = asked.clone().with_account(facts, name, account);
-        self.door(binding, facts, call.actor, name, asked).await
+        self.door(binding, facts, call.actor, name, asked, why)
+            .await
     }
 
-    /// Runs a function of the App through the person's own view, as the assistant's call.
+    /// Runs a function of the App through the person's own view, as the agent's call.
     async fn run_for_remote(
         &self,
         call: RemoteCall<'_>,
@@ -153,7 +182,7 @@ impl KernelRuntimeState {
             tool,
             input,
             &mut tracked,
-            ViewCaller::RemoteAssistant {
+            ViewCaller::InNoRoom {
                 actor: call.actor,
                 approved,
             },
@@ -203,7 +232,7 @@ impl KernelRuntimeState {
             );
             frame.preview = Some(rows.map_err(|error| failure(error.code(), error.to_string()))?);
         }
-        let card = person_card(input, frame, call.origin_machine);
+        let card = person_card(input, frame, call.asker);
         match self
             .wait_for_the_person(call, card, input)
             .await?
@@ -272,16 +301,15 @@ impl KernelRuntimeState {
     }
 }
 
-/// The person's card for a remote assistant's call: the Room's card, with no agent, naming the
-/// machine the assistant asks from.
+/// The person's card for a call from no Room: the Room's card, with no agent, naming who asks.
 pub fn person_card(
     input: &Value,
     mut frame: crate::local::AppConfirmationFrame,
-    origin_machine: &str,
+    asker: Asker<'_>,
 ) -> RuntimeInteraction {
     let id = format!("app-confirm-{:032x}", rand::random::<u128>());
     frame.input = format_confirmation_input(input, None, None);
-    let (title, message, choices) = card_parts(&frame, Asker::AssistantOn(origin_machine));
+    let (title, message, choices) = card_parts(&frame, asker);
     RuntimeInteraction::for_kernel_operation(
         &id,
         format!("{REMOTE_ASSISTANT_OPERATION}{id}"),

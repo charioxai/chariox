@@ -1,5 +1,6 @@
 //! Grant holders request authorization; only the host terminal can supply it.
 use super::*;
+use crate::runtime::command::ForwardedAgent;
 use crate::runtime::kernel_access::{RemoteRequester, REMOTE_REQUESTER_LEASE};
 
 impl KernelRuntimeState {
@@ -85,54 +86,84 @@ impl KernelRuntimeState {
             .to_owned();
         let owner = self.owned.config_projection.local_owner_user_id();
         let requester = remote_requester_grant(on_behalf_of, &owner);
+        self.keep_remote_requester(on_behalf_of);
+        self.raise_sudo_request(session_id, request, &owner, requester)
+            .await
+    }
+
+    /// Keeps what `on_behalf_of` began here until its kernel says that the grant ended. After
+    /// `REMOTE_REQUESTER_LEASE` without a word from it see `sweep_silent_machines`.
+    pub fn keep_remote_requester(&self, on_behalf_of: &OnBehalfOf) {
+        let requester = on_behalf_of.requester();
+        let mut state = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned");
+        // The owner took it back while this request was on its way in.
+        if state.taken_back.contains_key(&requester) {
+            return;
+        }
+        let remote = RemoteRequester {
+            origin_name: on_behalf_of
+                .origin_name
+                .clone()
+                .unwrap_or_else(|| on_behalf_of.origin_kernel.clone()),
+            harness: on_behalf_of.harness.clone(),
+            lease_until: std::time::Instant::now() + REMOTE_REQUESTER_LEASE,
+            accepted: ForwardedAgent::of(on_behalf_of).is_accepted_outside_agent(),
+            silent: false,
+        };
+        let before = state
+            .remote_requesters
+            .insert(requester.clone(), remote.clone());
+        // Under the lock, so that the records keep the order in which this changed.
+        match (
+            before.is_some_and(|before| before.accepted),
+            remote.accepted,
+        ) {
+            (false, true) => self.record_known(&requester, &remote),
+            (true, false) => self.record_forgotten(&requester),
+            _ => {}
+        }
+    }
+
+    pub fn renew_remote_kernel_sudo(&self, on_behalf_of: &OnBehalfOf) -> bool {
+        // What the silence before this word ended does not come back.
+        self.sweep_sudo();
+        let now = std::time::Instant::now();
+        self.sweep_silent_machines(now);
         self.owned
             .kernel_access
             .lock()
             .expect("access state poisoned")
             .remote_requesters
-            .insert(
-                requester.grant_id.clone(),
-                RemoteRequester {
-                    origin_name: on_behalf_of
-                        .origin_name
-                        .clone()
-                        .unwrap_or_else(|| on_behalf_of.origin_kernel.clone()),
-                    harness: on_behalf_of.harness.clone(),
-                    lease_until: std::time::Instant::now() + REMOTE_REQUESTER_LEASE,
-                },
-            );
-        self.raise_sudo_request(session_id, request, &owner, requester)
-            .await
+            .get_mut(&on_behalf_of.requester())
+            .map(|remote| {
+                remote.lease_until = now + REMOTE_REQUESTER_LEASE;
+                remote.silent = false;
+            })
+            .is_some()
     }
 
     /// The origin kernel's grant ended: its pending requests and running windows end
-    /// here through the same sweep a local grant's end takes.
-    pub fn renew_remote_kernel_sudo(&self, on_behalf_of: &OnBehalfOf) -> bool {
-        let now = std::time::Instant::now();
-        let renewed = self
-            .owned
-            .kernel_access
-            .lock()
-            .expect("access state poisoned")
-            .remote_requesters
-            .get_mut(&remote_requester_id(on_behalf_of))
-            .filter(|remote| remote.live(now))
-            .map(|remote| remote.lease_until = now + REMOTE_REQUESTER_LEASE)
-            .is_some();
-        self.sweep_sudo();
-        renewed
-    }
-
+    /// here through the same sweep a local grant's end takes, and what else it has running here too.
     pub fn end_remote_kernel_sudo(&self, on_behalf_of: &OnBehalfOf) -> usize {
-        let ended = self
-            .owned
-            .kernel_access
-            .lock()
-            .expect("access state poisoned")
-            .remote_requesters
-            .remove(&remote_requester_id(on_behalf_of))
-            .is_some();
+        let requester = on_behalf_of.requester();
+        let ended = {
+            let mut state = self
+                .owned
+                .kernel_access
+                .lock()
+                .expect("access state poisoned");
+            let ended = state.remote_requesters.remove(&requester);
+            if ended.as_ref().is_some_and(|remote| remote.accepted) {
+                self.record_forgotten(&requester);
+            }
+            ended.is_some()
+        };
         self.sweep_sudo();
+        self.end_work_of_grant(&requester);
         usize::from(ended)
     }
 
@@ -268,17 +299,13 @@ impl Drop for ExternalSudoAttachment {
     }
 }
 
-fn remote_requester_id(on_behalf_of: &OnBehalfOf) -> String {
-    format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id)
-}
-
 /// The requester a sudo entry carries for a request from another kernel: no OS
 /// process here, so the holder facts are empty and the id names origin and grant.
 fn remote_requester_grant(on_behalf_of: &OnBehalfOf, owner: &str) -> KernelAccessGrant {
     KernelAccessGrant {
         covered: Vec::new(),
         covered_jobs: Vec::new(),
-        grant_id: remote_requester_id(on_behalf_of),
+        grant_id: on_behalf_of.requester(),
         owner_user_id: owner.into(),
         holder_pid: 0,
         holder_executable: on_behalf_of.harness.clone(),
@@ -314,6 +341,8 @@ mod tests {
                 origin_name: "peer".into(),
                 harness: format!("Remote {}", id.to_ascii_uppercase()),
                 lease_until: std::time::Instant::now() + REMOTE_REQUESTER_LEASE,
+                accepted: false,
+                silent: false,
             };
             assert_eq!(
                 remote_requester_projection(&remote)
@@ -326,6 +355,8 @@ mod tests {
             origin_name: "peer".into(),
             harness: "vim".into(),
             lease_until: std::time::Instant::now() + REMOTE_REQUESTER_LEASE,
+            accepted: false,
+            silent: false,
         };
         assert_eq!(remote_requester_projection(&unknown).provider_harness, None);
     }

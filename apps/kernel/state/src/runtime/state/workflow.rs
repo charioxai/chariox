@@ -470,13 +470,105 @@ impl KernelRuntimeOwnedState {
         self.workflow_start_prompt(session_id, prompt)
     }
 
+    pub fn room_counts_unmarked_workflow_as_guest(
+        &self,
+        session: &crate::session::RuntimeSession,
+    ) -> bool {
+        let owner = session.owner_user_id();
+        if session
+            .members()
+            .iter()
+            .any(|member| member.user_id() != owner)
+        {
+            return true;
+        }
+        self.agent_store
+            .get_session_agents(session.id())
+            .into_iter()
+            .any(|agent| {
+                agent.works_for_a_guest()
+                    || agent.answers_visitor()
+                    || agent.owner_user_id() != owner
+            })
+    }
+
+    pub fn workflow_run_is_for_a_guest(
+        &self,
+        session: &crate::session::RuntimeSession,
+        workflow_run_id: &str,
+    ) -> bool {
+        let legacy_guest = self.room_counts_unmarked_workflow_as_guest(session);
+        let Some(run) = session.workflow_run(workflow_run_id) else {
+            return false;
+        };
+        if match run.for_a_guest() {
+            Some(true) => true,
+            Some(false) => false,
+            None => legacy_guest,
+        } {
+            return true;
+        }
+        session
+            .workflows()
+            .iter()
+            .find(|wf| wf.id() == run.workflow_id())
+            .is_some_and(|wf| wf.prompt_is_marked_for_a_guest(legacy_guest))
+    }
+
+    pub fn workflow_step_is_for_a_guest(
+        &self,
+        session: &crate::session::RuntimeSession,
+        workflow_run_id: &str,
+        workflow_node_run_id: &str,
+    ) -> bool {
+        let legacy_guest = self.room_counts_unmarked_workflow_as_guest(session);
+        let Some(run) = session.workflow_run(workflow_run_id) else {
+            return false;
+        };
+        if match run.for_a_guest() {
+            Some(true) => true,
+            Some(false) => false,
+            None => legacy_guest,
+        } {
+            return true;
+        }
+        let Some(wf) = session
+            .workflows()
+            .iter()
+            .find(|wf| wf.id() == run.workflow_id())
+        else {
+            return false;
+        };
+        if let Some(node_run) = run
+            .node_runs()
+            .iter()
+            .find(|nr| nr.id() == workflow_node_run_id)
+        {
+            wf.step_is_marked_for_a_guest(node_run.node_id(), legacy_guest)
+        } else {
+            wf.prompt_is_marked_for_a_guest(legacy_guest)
+        }
+    }
+
     pub fn workflow_submit_prepared_prompt(
         &self,
         prepared: crate::app::KernelPreparedPromptSubmission,
         _workflow_run_id: &str,
         workflow_node_run_id: &str,
     ) -> Result<WorkflowPromptDispatches, DaemonError> {
-        let prepared = normalize_workflow_prepared_prompt(prepared);
+        let mut prepared = normalize_workflow_prepared_prompt(prepared);
+        if let Ok(session) = self.session_store.get_session(&prepared.session_id) {
+            if self.workflow_step_is_for_a_guest(&session, _workflow_run_id, workflow_node_run_id) {
+                prepared.prompt.mark_written_by(
+                    crate::session::PromptWriter::Guest,
+                    crate::session::unix_epoch_ms(),
+                );
+                let _ = self
+                    .session_store
+                    .write()
+                    .mark_workflow_run_for_a_guest(&prepared.session_id, _workflow_run_id);
+            }
+        }
         let admitted = self.admit_agent_task(&prepared)?;
         let result =
             self.workflow_submit_admitted_prompt(&prepared, _workflow_run_id, workflow_node_run_id);

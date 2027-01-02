@@ -7,7 +7,7 @@ use super::request_errors::map_relay_error;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
-pub(crate) use app_tests::{forwarded_answer, forwarded_answer_asked};
+pub(crate) use app_tests::{forwarded_answer, forwarded_answer_asked, forwarded_answer_to};
 #[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod call_tests;
@@ -1101,61 +1101,6 @@ async fn dispatch_on_behalf_of(
     use crate::runtime::kernel_gateway::ledger::{
         self, is_repeatable, reads_calls, Failure, Settled,
     };
-    // An older kernel vouches for its Assistant also while the Assistant works on a guest's words,
-    // and this kernel cannot see that. So it is taken for an Assistant only where that kernel's own
-    // version allowed one; everything else is judged as any agent's.
-    let state = router.runtime_state();
-    let mut on_behalf_of = std::borrow::Cow::Borrowed(on_behalf_of);
-    // Row 2782: an owner's agent on another kernel may export a debug bundle only when that
-    // origin kernel enforces the guest-in-turn check; older or unknown kernels stay refused.
-    if matches!(request, LocalDaemonRequest::ExportDebugBundle(_))
-        && on_behalf_of
-            .grant_id
-            .starts_with(crate::runtime::state::reach::REACH_PREFIX)
-        && !state.kernel_checks_for_guests(&on_behalf_of.origin_kernel)
-    {
-        if let Some((reason, retryable)) = state
-            .assistant_word_refusal(&on_behalf_of.origin_kernel)
-            .await
-        {
-            return RelayDispatchOutcome::RelayError(relay_error(
-                crate::runtime::kernel_access::Refusal::HumanOnly.code(),
-                reason,
-                retryable,
-            ));
-        }
-    }
-    if on_behalf_of.is_owner_assistant()
-        && !crate::runtime::state::kernel_access::policy::assistant_allowed_without_guest_check(
-            &request,
-        )
-        && !state.kernel_checks_for_guests(&on_behalf_of.origin_kernel)
-    {
-        let mut as_agent = on_behalf_of.clone().into_owned();
-        as_agent.assistant = false;
-        // Only a request that is refused to an agent and allowed to an Assistant waits here.
-        let only_for_an_assistant =
-            (crate::runtime::router::is_assistant_frontend_request(&request)
-                || state
-                    .authorize_on_behalf_of_request(&as_agent, &request)
-                    .is_err())
-                && state
-                    .authorize_on_behalf_of_request(&on_behalf_of, &request)
-                    .is_ok();
-        if !only_for_an_assistant {
-            on_behalf_of = std::borrow::Cow::Owned(as_agent);
-        } else if let Some((reason, retryable)) = state
-            .assistant_word_refusal(&on_behalf_of.origin_kernel)
-            .await
-        {
-            return RelayDispatchOutcome::RelayError(relay_error(
-                crate::runtime::kernel_access::Refusal::HumanOnly.code(),
-                reason,
-                retryable,
-            ));
-        }
-    }
-    let on_behalf_of = &*on_behalf_of;
     // A decision answered through the paired gateway is the external agent's, not a person's.
     // So is any of the person's own frontend channels (their views, browser, notes, App views),
     // Messages requests or requests the person's switches for agents decide, when an agent forwards
@@ -1198,6 +1143,15 @@ async fn dispatch_on_behalf_of(
             refusal.message(),
             false,
         ));
+    }
+    // Known here from its first request on, so that the owner finds it in the list on this machine.
+    if ForwardedAgent::of(on_behalf_of).is_accepted_outside_agent()
+        && !crate::runtime::state::kernel_access::taken_back::is_word_about_the_grant(
+            on_behalf_of,
+            &request,
+        )
+    {
+        router.runtime_state().keep_remote_requester(on_behalf_of);
     }
     if let LocalDaemonRequest::GetGatewayCommandStatus(status) = &request {
         if status.command_id.trim().is_empty() {
@@ -1254,16 +1208,23 @@ async fn dispatch_on_behalf_of(
             Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
         };
     }
-    // Row 1176: the person's App views for an assistant of the owner, as its kernel vouched.
-    // A change among them (open, close, call) runs in the receipt ledger like any other.
-    let for_assistant = on_behalf_of.is_owner_assistant()
-        && crate::runtime::state::assistant_app_view_request(&request);
+    // The person's App views for an agent of the owner (rows 1176, 2823) or an outside agent they
+    // accepted (row 2776), as its kernel vouched. Forwarded Assistants also enter here on guest
+    // turns so `door()` answers `OWNER_HAS_TO_ASK` on spends/Ask/Always while keeping non-money
+    // Allow actions working (row 2852). A change among them (open, close, call) runs in the
+    // receipt ledger like any other.
+    let in_persons_views = crate::runtime::state::agent_app_view_request(&request)
+        && (on_behalf_of.is_owner_assistant()
+            || router
+                .runtime_state()
+                .sender_acts_in_the_owners_place(on_behalf_of));
     // The origin telling this kernel its grant ended or still lives is idempotent and
     // only removes or keeps authority this kernel already gave, so it needs neither a
     // command id nor a ledger entry.
-    if ends_remote_sudo(on_behalf_of, &request)
-        || matches!(request, LocalDaemonRequest::RenewKernelSudoRequester(_))
-    {
+    if crate::runtime::state::kernel_access::taken_back::is_word_about_the_grant(
+        on_behalf_of,
+        &request,
+    ) {
         let command = KernelCommand::from_local_request_with_caller(
             command_id.unwrap_or_else(|| format!("gw-end-{}", crate::session::unix_epoch_ms())),
             KernelCommandSource::RelayClient,
@@ -1277,7 +1238,7 @@ async fn dispatch_on_behalf_of(
     router
         .runtime_state()
         .audit_gateway_request(on_behalf_of, &request);
-    if is_repeatable(&request) && for_assistant {
+    if is_repeatable(&request) && in_persons_views {
         let command = KernelCommand::from_local_request_with_caller(
             command_id
                 .unwrap_or_else(|| format!("gw-assistant-{}", crate::session::unix_epoch_ms())),
@@ -1287,7 +1248,7 @@ async fn dispatch_on_behalf_of(
             None,
             &request,
         );
-        return remote_assistant_outcome(router, &command, &request, on_behalf_of).await;
+        return remote_app_view_outcome(router, &command, &request, on_behalf_of).await;
     }
     let forwarded_assistant_origin = on_behalf_of.is_owner_assistant().then(|| {
         let origin_label = on_behalf_of
@@ -1343,8 +1304,8 @@ async fn dispatch_on_behalf_of(
         .run(&key, fingerprint, async {
             let outcome = if matches!(request, LocalDaemonRequest::RequestKernelSudo(_)) {
                 remote_sudo_outcome(router, &command, on_behalf_of, &request).await
-            } else if for_assistant {
-                remote_assistant_outcome(router, &command, &request, on_behalf_of).await
+            } else if in_persons_views {
+                remote_app_view_outcome(router, &command, &request, on_behalf_of).await
             } else if matches!(&request, LocalDaemonRequest::RunCommand(command) if matches!(command.operation, crate::local::RunCommandOperation::ExecOpen { .. })) {
                 match router.dispatch_gateway_exec(command.clone(), request, on_behalf_of, gateway_public_key).await {
                     Ok(response) => RelayDispatchOutcome::Response(serde_json::to_value(response).expect("typed exec response serializes")),
@@ -1440,7 +1401,7 @@ async fn approved_agent_text_outcome(
     }
 }
 
-async fn remote_assistant_outcome(
+async fn remote_app_view_outcome(
     router: &CommandRouter,
     command: &KernelCommand,
     request: &LocalDaemonRequest,
@@ -1448,7 +1409,7 @@ async fn remote_assistant_outcome(
 ) -> RelayDispatchOutcome {
     match router
         .runtime_state()
-        .remote_assistant_app_view_request(command, request, on_behalf_of)
+        .remote_agent_app_view_request(command, request, on_behalf_of)
         .await
     {
         Ok(response) => RelayDispatchOutcome::Response(
@@ -1456,12 +1417,6 @@ async fn remote_assistant_outcome(
         ),
         Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
     }
-}
-
-/// The origin's grant id as the grant to revoke: the one revoke a forwarded request may make.
-fn ends_remote_sudo(on_behalf_of: &crate::local::OnBehalfOf, request: &LocalDaemonRequest) -> bool {
-    matches!(request, LocalDaemonRequest::RevokeKernelAccessGrant(revoke)
-        if revoke.grant_id.as_deref() == Some(on_behalf_of.grant_id.as_str()))
 }
 
 async fn remote_sudo_outcome(
@@ -1561,7 +1516,7 @@ async fn dispatch_forwarded_request(
             | LocalDaemonRequest::RespondToHandoff(_)
     ) || matches!(&request, LocalDaemonRequest::Call(call) if !call.open_to_agents()))
         && !command.is_terminal_caller()
-        && !router.assistant_frontend_request(&command, &request)
+        && !router.frontend_request_for_the_owner(&command, &request)
     {
         return RelayDispatchOutcome::RelayError(relay_error(
             "unauthorized",

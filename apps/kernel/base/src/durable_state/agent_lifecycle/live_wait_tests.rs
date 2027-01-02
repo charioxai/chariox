@@ -559,6 +559,7 @@ fn row1854_a_turn_that_ends_on_its_question_ends_the_wait_it_handled() {
             last_delivered_at_ms: None,
             last_acknowledged_at_ms: None,
             alerted_sequence: None,
+            for_a_guest: false,
         }),
     });
     f.settle("event-turn", true);

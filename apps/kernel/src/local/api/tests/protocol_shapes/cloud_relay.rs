@@ -43,7 +43,6 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "agent_deadline_v1",
             "outside_steer_events_v1",
             "framed_plaintext_v1",
-            "person_asked_v1",
             "provider_account_copy_v1",
             "provider_account_copy_pull_v1",
             "provider_account_copy_opencode_v1",
@@ -60,7 +59,7 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(serde_json::to_string(&response).unwrap().as_bytes())
         ),
-        "849c4d3a8b978d8e33a61a72743ab02895023d4c81f6e041fe28fd3437876480"
+        "e4d9f76371b687b1a2e16c58ff52304b6fcc87b74e23ea8512386c84d22f512b"
     );
 }
 

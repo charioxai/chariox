@@ -2867,6 +2867,8 @@ async fn row1295_concurrent_question_cards_from_one_agent_stay_independent_and_d
         harness: "coordinator".into(),
         assistant: false,
         person_asked: false,
+        owners_consent: None,
+        agent_id: None,
     };
     f.runtime
         .authorize_on_behalf_of_request(&on_behalf_of, &first_request)

@@ -55,6 +55,7 @@ async fn check_lease_release(fixture: &LiveWorker) {
                 home_session_id: fixture.rooms[0].clone(),
                 home_agent_id: home_agent_id.to_string(),
                 home_agent_metaagent: false,
+                works_for_a_guest: false,
                 owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
             },
         )
@@ -187,6 +188,7 @@ async fn check_lease_release(fixture: &LiveWorker) {
             provider_run_id: runs[2].id().to_string(),
             attachment_id: "lease-release-drill".to_string(),
             data_base64: "b2sK".to_string(),
+            for_a_guest: false,
         },
     )
     .await;

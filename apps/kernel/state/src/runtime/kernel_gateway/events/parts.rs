@@ -70,6 +70,7 @@ impl KernelGateway {
                     self.start_event_parts(&Origin {
                         grant_id: part.id,
                         harness,
+                        background_work: None,
                     });
                 }
             }
@@ -111,6 +112,7 @@ impl KernelGateway {
             let origin = Origin {
                 grant_id: origin.grant_id.clone(),
                 harness: origin.harness.clone(),
+                background_work: origin.background_work.clone(),
             };
             let mut directory = event_directory(&self.config.snapshot());
             let inventory = self

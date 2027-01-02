@@ -48,12 +48,14 @@ pub(crate) async fn watch_relay_subscription_state(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_relay_execution_lease(
     runtime_state: &KernelRuntimeState,
     home_kernel_id: &str,
     home_session_id: &str,
     home_agent_id: &str,
     home_agent_metaagent: bool,
+    works_for_a_guest: bool,
     owner_user_id: &str,
 ) -> Result<ExecutionLease, DaemonError> {
     runtime_state
@@ -62,6 +64,7 @@ pub(crate) async fn create_relay_execution_lease(
             home_session_id,
             home_agent_id,
             home_agent_metaagent,
+            works_for_a_guest,
             owner_user_id,
         )
         .await
@@ -219,6 +222,7 @@ pub(crate) async fn send_relay_leased_native_provider_input(
     provider_run_id: &str,
     attachment_id: &str,
     data_base64: &str,
+    for_a_guest: bool,
 ) -> Result<usize, DaemonError> {
     runtime_state
         .send_relay_leased_native_provider_input(
@@ -226,6 +230,7 @@ pub(crate) async fn send_relay_leased_native_provider_input(
             provider_run_id,
             attachment_id,
             data_base64,
+            for_a_guest,
         )
         .await
 }
@@ -323,6 +328,7 @@ pub(crate) async fn steer_relay_leased_prompt(
     prompt: &str,
     hidden_system_context: &str,
     attachments: Vec<RelayPromptAttachment>,
+    for_a_guest: Option<bool>,
 ) -> Result<(String, bool), DaemonError> {
     runtime_state
         .steer_relay_leased_prompt(
@@ -332,6 +338,7 @@ pub(crate) async fn steer_relay_leased_prompt(
             prompt,
             hidden_system_context,
             attachments,
+            for_a_guest,
         )
         .await
 }

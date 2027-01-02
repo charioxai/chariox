@@ -10,7 +10,7 @@ use crate::local::{
 };
 use crate::room_exec::origin_grant::OriginGrant;
 use crate::room_exec::{destinations, offer_placement, ExecState};
-use crate::runtime::command::KernelCaller;
+use crate::runtime::command::{KernelCaller, KernelCommand};
 
 /// A list never waits longer than this for the kernels a launch could move to.
 const OFFER_WAIT: Duration = Duration::from_secs(2);
@@ -18,10 +18,11 @@ const OFFER_WAIT: Duration = Duration::from_secs(2);
 impl CommandRouter {
     pub(super) async fn run_command(
         &self,
-        caller: &KernelCaller,
+        command: &KernelCommand,
         request: RunCommandRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let state = &self.runtime_state;
+        let caller = &command.caller;
         match (&request.operation, &request.target) {
             (RunCommandOperation::ExecPlace { kernel, .. }, _) => {
                 let placer = state.authorize_exec_place(caller, &request)?;
@@ -38,12 +39,17 @@ impl CommandRouter {
             }
             (RunCommandOperation::ExecList, CommandTarget::RoomWorkspace { session_id }) => {
                 let session_id = session_id.clone();
-                let mut response = state.run_command_for_client(caller, request).await?;
+                let mut response = state.run_command_for_client(caller, None, request).await?;
                 self.offer_placement(caller, &session_id, &mut response)
                     .await;
                 Ok(response)
             }
-            _ => state.run_command_for_client(caller, request).await,
+            _ => {
+                let for_a_guest = state.job_acts_for_a_guest(command);
+                state
+                    .run_command_for_client(caller, for_a_guest, request)
+                    .await
+            }
         }
     }
 

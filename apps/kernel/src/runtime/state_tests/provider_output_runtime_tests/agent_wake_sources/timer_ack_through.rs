@@ -38,6 +38,7 @@ fn create_timer(
         last_delivered_at_ms: None,
         last_acknowledged_at_ms: None,
         alerted_sequence: None,
+        for_a_guest: false,
     };
     let Outcome::Wakes(mut wakes) = f
         .store()

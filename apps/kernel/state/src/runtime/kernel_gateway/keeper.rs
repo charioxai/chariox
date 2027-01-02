@@ -125,6 +125,7 @@ impl KernelGateway {
             let origin = Origin {
                 grant_id: held.grant_id.clone(),
                 harness,
+                background_work: None,
             };
             let command_id = format!(
                 "gw-heartbeat-{}",

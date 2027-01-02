@@ -439,6 +439,7 @@ async fn start_now_preserves_written_job_environment_envelope() {
             Some("agent".into()),
             None,
             None,
+            None,
         )
         .unwrap();
     queued(&service, &id).await;
@@ -613,6 +614,7 @@ async fn start_now_and_read_before_envelope_write_do_not_close_enveloped_job_std
             },
             None,
             Some("agent".into()),
+            None,
             None,
             Some(envelope.into_bytes()),
         )
@@ -802,6 +804,7 @@ async fn row1283_direct_and_enveloped_jobs_get_dev_null_eof_instead_of_hanging_o
             },
             None,
             Some("agent".into()),
+            None,
             None,
             None,
         )

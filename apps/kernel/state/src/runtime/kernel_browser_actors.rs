@@ -960,15 +960,28 @@ impl KernelBrowserActors {
     /// Row 755: an agent's own live tab (not held by or pending human takeover, and not reserved
     /// by an owner hand-off) to reuse when the agent calls `open` without `new_tab: true`. Never
     /// selects the person's or another agent's tab.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reusable_agent_tab(&mut self, actor_id: &str) -> Option<(String, u64)> {
+        self.reusable_agent_tab_for(actor_id, &Value::Null)
+    }
+    /// The tab `params` of an agent's `open` may take over. A Room agent's own work never takes the
+    /// page it opened for the person (row 2823).
+    pub fn reusable_agent_tab_for(
+        &mut self,
+        actor_id: &str,
+        params: &Value,
+    ) -> Option<(String, u64)> {
+        let in_its_room = params["_download_session"].is_string() && params["_person_tab"] != true;
         if self.generation == 0 {
             return None;
         }
         self.reclaim_idle_takeovers(Instant::now());
         let held = self.person_reserved_tabs();
-        let tab = self
-            .tab_activity
-            .reusable_tab(actor_id, |tab| self.tab(tab).is_ok() && !held.contains(tab))?;
+        let tab = self.tab_activity.reusable_tab(actor_id, |tab| {
+            self.tab(tab).is_ok()
+                && !held.contains(tab)
+                && (!in_its_room || self.tab_activity.owner_room(tab).is_some())
+        })?;
         Some((tab, self.generation))
     }
     pub fn set_attention(&mut self, tabs: std::collections::BTreeSet<String>) {
@@ -1976,6 +1989,32 @@ mod visible_tab_tests {
             "generation": 3,
             "input": { "kind": "key", "key": "Enter" }
         })));
+    }
+
+    /// Row 2823: a Room agent's next own `open` takes its Room's tab again, not the page it opened
+    /// for the person; an Assistant works in the person's tabs and takes that one.
+    #[test]
+    fn a_room_agents_own_work_does_not_take_the_page_it_opened_for_the_person() {
+        let mut model = KernelBrowserActors::default();
+        model
+            .reconcile(&json!({"generation":1,"tabs":[{"tab_id":"own","document_id":"a"},{"tab_id":"persons","document_id":"b"}]}))
+            .unwrap();
+        let agent = EnvironmentActor::new("agent:a", EnvironmentActorKind::Agent, "Mara");
+        let own_work = json!({"op":"open","_download_session":"room"});
+        let for_the_person = json!({"op":"open","_download_session":"room","_person_tab":true});
+
+        model.opened_tab_in_room(agent.clone(), "persons", None);
+        assert_eq!(model.reusable_agent_tab_for("agent:a", &own_work), None);
+        model.opened_tab_in_room(agent.clone(), "own", Some("room"));
+        model.opened_tab_in_room(agent, "persons", None);
+        assert_eq!(
+            model.reusable_agent_tab_for("agent:a", &own_work),
+            Some(("own".into(), 1))
+        );
+        assert_eq!(
+            model.reusable_agent_tab_for("agent:a", &for_the_person),
+            Some(("persons".into(), 1))
+        );
     }
 
     #[test]

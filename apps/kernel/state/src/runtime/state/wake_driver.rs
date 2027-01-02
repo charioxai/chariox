@@ -159,12 +159,15 @@ impl KernelRuntimeOwnedState {
     ) -> Result<(), DaemonError> {
         let store = &self.durable_state_store;
         let driver = self.agent_wakes.drivers.get(&wake.kind)?;
+        let mut wake = wake.clone();
+        wake.for_a_guest |=
+            task.for_a_guest || self.agent_starts_work_for_a_guest(&task.room_id, &task.agent_id);
         store.agent_lifecycle(Operation::ArmWake {
             task: task.task_id.clone(),
             prompt: task.prompt_id.clone(),
             wake: Box::new(wake.clone()),
         })?;
-        if let Err(error) = driver.arm(wake) {
+        if let Err(error) = driver.arm(&wake) {
             // The driver started nothing. While the turn runs, its cancel withdraws the wake and
             // the caller reports the refusal; a turn that ended meanwhile hears it from the wake,
             // which ends with it once, so it never stays starting (row 234).

@@ -6,6 +6,7 @@
 //! confirmation cards, and secret scrubbing.
 use super::*;
 use crate::runtime::app_agent_decision::without_field;
+use crate::runtime::state::app_agent_rules_runtime::RuleSetter;
 use crate::{
     agent::CreateAgentRequest, extension::ExtensionGrant, provider::LaunchProviderRequest,
     runtime::router::CommandRouter, session::CreateSessionRequest, DaemonApp, DaemonConfig,
@@ -15,6 +16,9 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 mod confirmation;
+mod guest_words;
+mod outside_agent;
+mod owners_agent;
 mod remote_assistant;
 mod rules;
 
@@ -872,8 +876,7 @@ async fn row_2528_assistant_user_app_view_discovers_method_schemas_and_keeps_lea
         .app_agent_rule_request(
             "alice".into(),
             APP.into(),
-            false,
-            false,
+            RuleSetter::Person,
             LocalDaemonRequest::SetAppAgentRule(SetAppAgentRuleRequest {
                 installation_id: APP.into(),
                 change: AppAgentRuleChange::Switch {
@@ -991,6 +994,8 @@ async fn row_2528_assistant_user_app_view_discovers_method_schemas_and_keeps_lea
         harness: "codex".into(),
         assistant: true,
         person_asked: false,
+        owners_consent: Some(true),
+        agent_id: None,
     };
     let remote_cmd = |req: &LocalDaemonRequest| {
         let caller = KernelCaller {
@@ -1015,7 +1020,7 @@ async fn row_2528_assistant_user_app_view_discovers_method_schemas_and_keeps_lea
         view: remote_view, ..
     } = rig
         .runtime
-        .remote_assistant_app_view_request(&remote_cmd(&open_req), &open_req, &on_behalf)
+        .remote_agent_app_view_request(&remote_cmd(&open_req), &open_req, &on_behalf)
         .await
         .unwrap()
     else {
@@ -1037,7 +1042,7 @@ async fn row_2528_assistant_user_app_view_discovers_method_schemas_and_keeps_lea
         error: None,
     } = rig
         .runtime
-        .remote_assistant_app_view_request(
+        .remote_agent_app_view_request(
             &remote_cmd(&remote_methods_req),
             &remote_methods_req,
             &on_behalf,
@@ -1060,7 +1065,7 @@ async fn row_2528_assistant_user_app_view_discovers_method_schemas_and_keeps_lea
         ..
     } = rig
         .runtime
-        .remote_assistant_app_view_request(
+        .remote_agent_app_view_request(
             &remote_cmd(&remote_inspect_req),
             &remote_inspect_req,
             &on_behalf,
@@ -1088,7 +1093,7 @@ async fn row_2528_assistant_user_app_view_discovers_method_schemas_and_keeps_lea
         error: None,
     } = rig
         .runtime
-        .remote_assistant_app_view_request(
+        .remote_agent_app_view_request(
             &remote_cmd(&remote_lease_req),
             &remote_lease_req,
             &on_behalf,

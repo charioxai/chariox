@@ -34,7 +34,8 @@ struct SessionCommandEnvelope {
     telemetry: LaneCommandTrace,
     caller_user_id: String,
     answerer: crate::runtime::command::KernelCaller,
-    forwarded_assistant_origin: Option<String>,
+    answers_from_elsewhere:
+        Option<crate::runtime::state::kernel_access::delegate::AnswersFromElsewhere>,
     caller_metaagent_id: Option<String>,
     provider_run_id: Option<String>,
     terminal_caller: bool,
@@ -102,9 +103,10 @@ impl SessionRuntime {
     pub async fn dispatch_session_command(
         &self,
         command: KernelCommand,
-        request: LocalDaemonRequest,
+        mut request: LocalDaemonRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let sudo_binding = self.store.sudo_binding(&command, &request);
+        let answers_from_elsewhere = self.store.who_answers_from_elsewhere(&command);
         let session_id = self.resolve_session_lane_key(&request).await?;
         let lane_id = session_command_lane_id(&request, &session_id);
         let lane = self.session_lane(&lane_id, &session_id).await;
@@ -123,6 +125,13 @@ impl SessionRuntime {
             .verified_metaagent_caller_id(&command, &request, &session_id, &caller_user_id)
             .await?;
         let terminal_caller = command.is_terminal_caller() && caller_metaagent_id.is_none();
+        if let LocalDaemonRequest::AttachToSession(attach) = &mut request {
+            attach.capability_level = self.store.admitted_attachment_level(
+                &command,
+                terminal_caller,
+                attach.capability_level,
+            );
+        }
         let connection_class = command.caller.connection_class;
         let external_grant_id = command.external_grant_id();
         let provider_run_id = command.provider_run_id.clone();
@@ -135,7 +144,7 @@ impl SessionRuntime {
             command_type,
             caller_user_id,
             answerer: command.caller.clone(),
-            forwarded_assistant_origin: command.forwarded_assistant_origin,
+            answers_from_elsewhere,
             caller_metaagent_id,
             provider_run_id,
             terminal_caller,
@@ -283,7 +292,7 @@ impl SessionRuntime {
             ),
             caller_user_id: DEFAULT_LOCAL_USER_ID.to_string(),
             answerer: crate::runtime::command::KernelCaller::default(),
-            forwarded_assistant_origin: None,
+            answers_from_elsewhere: None,
             caller_metaagent_id: None,
             provider_run_id: None,
             terminal_caller: false,
@@ -389,7 +398,7 @@ async fn run_session_command_lane(
                         )
                         .with_interaction_answerer(
                             &envelope.answerer,
-                            envelope.forwarded_assistant_origin,
+                            envelope.answers_from_elsewhere,
                         )
                         .execute(
                             envelope.request,

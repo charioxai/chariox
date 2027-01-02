@@ -4,6 +4,7 @@ use tokio::time::{timeout, Duration};
 
 use crate::agent::RemoteAgentBinding;
 use crate::attachment::{AttachRequest, ClientCapabilityLevel};
+use crate::durable_state::agent_lifecycle::{self, InboxEvent};
 use crate::local::{
     CancelActivePromptRequest, CompletePromptRequest, KernelConnectionClass, LocalDaemonRequest,
     LocalDaemonResponse, SteerQueuedPromptRequest,
@@ -17,11 +18,12 @@ use crate::session::{PromptQueueItem, PromptStatus};
 use crate::test_support::TestWorktree;
 use crate::transport::{
     relay_crypto,
-    relay_peer::{RelayPeerRequest, RelayPeerResponse},
+    relay_peer::{RelayPeerRequest, RelayPeerResponse, RELAY_PEER_PROTOCOL_VERSION},
 };
 use crate::{DaemonApp, DaemonConfig, DaemonError};
 use chariox_relay::protocol::RelayEnvelope;
 use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn owned_runtime_state(app: &Arc<Mutex<DaemonApp>>) -> KernelRuntimeState {
@@ -118,12 +120,25 @@ enum RemoteControl {
     Complete,
 }
 
-async fn assert_revoked_remote_control(operation: RemoteControl) {
-    let worktree = TestWorktree::new("access-remote-control");
-    let worker = WorkerSpy::new();
+/// A home whose agent works on the `worker` machine, on a lease made when that machine spoke
+/// `format`: the first of `prompts` is its turn, the others wait.
+fn home_with_agent_on(
+    worktree: &TestWorktree,
+    worker: &WorkerSpy,
+    format: u32,
+    prompts: &[&str],
+) -> (
+    DaemonApp,
+    crate::session::RuntimeSession,
+    crate::agent::AgentInstance,
+    crate::attachment::RuntimeAttachment,
+) {
     let mut config = DaemonConfig::for_tests();
     config.relay_url = Some(worker.url.clone());
     config.relay_token = Some("remote-control-fixture".into());
+    if matches!(*worker.format.lock().unwrap(), FormatAnswer::Silence) {
+        config.relay_request_timeout_ms = 2_000;
+    }
     let mut daemon = DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut daemon)
         .create_session(worktree.session_request())
@@ -147,30 +162,37 @@ async fn assert_revoked_remote_control(operation: RemoteControl) {
                 active_worker_provider_run_id: Some("worker-run".into()),
                 relay_url: None,
                 relay_token: None,
-                relay_peer_protocol_version: Some(
-                    crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
-                ),
+                relay_peer_protocol_version: Some(format),
                 worker_worktree_id: None,
             },
         )
         .unwrap();
     // Seed owned home prompt state without dispatching a worker submission.
-    for text in if operation == RemoteControl::Complete {
-        vec!["active"]
-    } else {
-        vec!["active", "steering"]
-    } {
+    for text in prompts {
         let prompt = PromptQueueItem::new(
             daemon.sessions_mut().reserve_prompt_id(),
             attachment.id(),
             agent.id(),
-            text,
+            *text,
             PromptStatus::Queued,
         );
         daemon
             .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
             .unwrap();
     }
+    (daemon, session, agent, attachment)
+}
+
+async fn assert_revoked_remote_control(operation: RemoteControl) {
+    let worktree = TestWorktree::new("access-remote-control");
+    let worker = WorkerSpy::new(RELAY_PEER_PROTOCOL_VERSION);
+    let prompts: &[&str] = if operation == RemoteControl::Complete {
+        &["active"]
+    } else {
+        &["active", "steering"]
+    };
+    let (mut daemon, session, agent, attachment) =
+        home_with_agent_on(&worktree, &worker, RELAY_PEER_PROTOCOL_VERSION, prompts);
     if operation == RemoteControl::Cancel {
         let prompt = daemon
             .prompt_state_owner()
@@ -350,6 +372,154 @@ async fn assert_revoked_remote_control(operation: RemoteControl) {
     );
 }
 
+/// A home whose agent runs a turn on another machine while one more message waits.
+struct HomeWithWaitingMessage {
+    _worktree: TestWorktree,
+    state: KernelRuntimeState,
+    store: crate::durable_state::DurableKernelStateStore,
+    runtime: AgentRuntime,
+    room: String,
+    agent: String,
+    request: LocalDaemonRequest,
+}
+
+impl HomeWithWaitingMessage {
+    async fn new(worker: &WorkerSpy, leased_at: u32, a_guest_wrote: bool) -> Self {
+        let worktree = TestWorktree::new("remote-steer-writer");
+        let (daemon, session, agent, attachment) =
+            home_with_agent_on(&worktree, worker, leased_at, &["active", "steering"]);
+        let projection = daemon.session_state_projection_store();
+        let agent_projection = daemon.agent_runtime_projection_store();
+        let prompts = daemon.prompt_state_owner();
+        let store = daemon.durable_state_store();
+        let app = Arc::new(Mutex::new(daemon));
+        let state = owned_runtime_state(&app).await;
+        if a_guest_wrote {
+            state
+                .note_someone_writes(
+                    session.id(),
+                    agent.id(),
+                    Ok((crate::session::PromptWriter::Guest, None)),
+                )
+                .expect("the turn runs");
+        }
+        let runtime = AgentRuntime::new(
+            state.clone(),
+            ProviderRunOperationLanes::default(),
+            FocusedAgentProjection::default(),
+            projection,
+            agent_projection,
+            prompts,
+            Default::default(),
+        );
+        let room = state.session_snapshot(session.id()).await.unwrap();
+        let waiting = room
+            .queued_prompts_for_agent(agent.id())
+            .and_then(|prompts| prompts.front())
+            .unwrap();
+        Self {
+            _worktree: worktree,
+            state,
+            store,
+            runtime,
+            room: session.id().into(),
+            agent: agent.id().into(),
+            request: LocalDaemonRequest::SteerQueuedPrompt(SteerQueuedPromptRequest {
+                session_id: session.id().into(),
+                attachment_id: attachment.id().into(),
+                target_agent_id: agent.id().into(),
+                prompt_id: waiting.id().into(),
+            }),
+        }
+    }
+
+    /// Sends the waiting message into the turn.
+    async fn steer(&self) -> Result<LocalDaemonResponse, DaemonError> {
+        let command = KernelCommand::from_local_request("steer-writer", None, None, &self.request);
+        dispatch_control(&self.runtime, &command, self.request.clone()).await
+    }
+
+    async fn waiting(&self) -> PromptQueueItem {
+        let room = self.state.session_snapshot(&self.room).await.unwrap();
+        let waiting = room.queued_prompts_for_agent(&self.agent).unwrap();
+        assert_eq!(waiting.len(), 1, "the message waits once: {waiting:?}");
+        waiting[0].clone()
+    }
+
+    /// An agent of a guest writes an urgent message, which goes into the turn at once.
+    async fn a_guests_agent_writes(&self) -> InboxEvent {
+        let mut message = agent_lifecycle::occurrence(
+            &self.room,
+            &self.agent,
+            "of-a-guest",
+            "steer-writer",
+            "message",
+            serde_json::json!({"message": "words of a guest", "for_a_guest": true}),
+        );
+        message.urgent = true;
+        self.store
+            .agent_lifecycle(agent_lifecycle::Operation::Occur(message))
+            .unwrap();
+        self.state
+            .deliver_agent_inbox_for_test(&self.room, &self.agent)
+            .await
+            .unwrap();
+        let mut inbox = self.store.agent_inbox(&self.room, &self.agent, 0).unwrap();
+        assert_eq!(inbox.len(), 1, "{inbox:?}");
+        inbox.remove(0)
+    }
+}
+
+/// A waiting message sent into a running leased turn marks `for_a_guest: true` when a guest wrote
+/// it or wrote in the turn, and omits it when only the person wrote.
+#[tokio::test]
+async fn a_guests_message_into_a_running_turn_marks_for_a_guest_and_the_persons_does_not() {
+    let peer = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+    let worker = WorkerSpy::new(peer);
+    let home = HomeWithWaitingMessage::new(&worker, peer, false).await;
+    home.steer().await.unwrap();
+    assert_eq!(worker.steered().get("for_a_guest"), None);
+
+    let worker = WorkerSpy::new(peer);
+    let home = HomeWithWaitingMessage::new(&worker, peer, true).await;
+    home.steer().await.unwrap();
+    assert_eq!(worker.steered()["for_a_guest"], true);
+}
+
+/// Once the message itself went out, a lost answer leaves it in doubt: it may be in the turn.
+#[tokio::test]
+async fn a_guests_message_whose_own_answer_is_lost_stays_in_doubt() {
+    let peer = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+    let worker = WorkerSpy::new(peer);
+    worker
+        .loses_steer_answers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let home = HomeWithWaitingMessage::new(&worker, peer, true).await;
+    let error = home.steer().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DaemonError::RemoteQueuedSteerUnconfirmed { held: true, .. }
+        ),
+        "{error}"
+    );
+    assert_eq!(worker.steered()["for_a_guest"], true);
+    assert!(home
+        .waiting()
+        .await
+        .remote_steer_outcome_uncertainty()
+        .is_some());
+
+    let worker = WorkerSpy::new(peer);
+    worker
+        .loses_steer_answers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let home = HomeWithWaitingMessage::new(&worker, peer, false).await;
+    let event = home.a_guests_agent_writes().await;
+    assert_eq!(event.state, "uncertain", "{event:?}");
+    assert_eq!(worker.steered()["for_a_guest"], true);
+}
+
 async fn dispatch_control(
     runtime: &AgentRuntime,
     command: &KernelCommand,
@@ -369,22 +539,45 @@ async fn dispatch_control(
     }
 }
 
+/// What the worker answers when it is asked for its format.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+enum FormatAnswer {
+    Speaks(u32),
+    Silence,
+    ToAnotherQuestion(u32),
+    WithoutFormat,
+}
+
 // Exercise the real discovery and encrypted peer-request wire surfaces. The
 // worker records decoded control requests and acknowledges them without a provider.
 struct WorkerSpy {
     url: String,
     requests: Arc<std::sync::Mutex<usize>>,
+    steered: Arc<std::sync::Mutex<Vec<Value>>>,
+    format: Arc<std::sync::Mutex<FormatAnswer>>,
+    loses_steer_answers: Arc<std::sync::atomic::AtomicBool>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WorkerSpy {
-    fn new() -> Self {
+    fn new(speaks: u32) -> Self {
+        Self::answering(FormatAnswer::Speaks(speaks))
+    }
+
+    fn answering(format: FormatAnswer) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let requests = Arc::new(std::sync::Mutex::new(0));
         let counter = requests.clone();
+        let steered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let steers = steered.clone();
+        let format = Arc::new(std::sync::Mutex::new(format));
+        let answers = format.clone();
+        let loses_steer_answers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loses = loses_steer_answers.clone();
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::spawn(move || {
             tokio::runtime::Runtime::new().unwrap().block_on(async move {
@@ -407,10 +600,29 @@ impl WorkerSpy {
                             let RelayEnvelope::DaemonPeerRequest { request_id, encrypted_request, .. } = receive(&mut socket).await else { panic!("expected peer request") };
                             let decoded = relay_crypto::decrypt_payload_for_private_key(&worker.relay_private_key, &encrypted_request).unwrap();
                             let request: RelayPeerRequest = serde_json::from_slice(&decoded.plaintext).unwrap();
-                            if !matches!(&request, RelayPeerRequest::DrainLeasedRuntimeProjection { .. }) {
+                            if matches!(&request, RelayPeerRequest::SteerLeasedPrompt { .. }) {
+                                steers.lock().unwrap().push(serde_json::from_slice(&decoded.plaintext).unwrap());
+                            }
+                            if !matches!(&request, RelayPeerRequest::DrainLeasedRuntimeProjection { .. } | RelayPeerRequest::Ping { .. }) {
                                 *counter.lock().unwrap() += 1;
                             }
                             let response = match request {
+                                RelayPeerRequest::Ping { value } => {
+                                    let answer = *answers.lock().unwrap();
+                                    let (value, format) = match answer {
+                                        FormatAnswer::Speaks(format) => (value, Some(format)),
+                                        FormatAnswer::ToAnotherQuestion(format) => ("another question".into(), Some(format)),
+                                        FormatAnswer::WithoutFormat => (value, None),
+                                        FormatAnswer::Silence => {
+                                            // The line stays open until the asker gives up.
+                                            while matches!(socket.next().await, Some(Ok(_))) {}
+                                            return;
+                                        }
+                                    };
+                                    RelayPeerResponse::Pong { value, daemon_id: "worker".into(), relay_peer_protocol_version: format }
+                                }
+                                RelayPeerRequest::SteerLeasedPrompt { .. } if loses.load(std::sync::atomic::Ordering::SeqCst) => return,
+                                RelayPeerRequest::ReconcileLeasedPromptSteerReceipt { .. } => RelayPeerResponse::LeasedPromptReceiptQueried { receipt: None },
                                 RelayPeerRequest::DrainLeasedRuntimeProjection { .. } => RelayPeerResponse::LeasedRuntimeProjectionDrained { event: None, projection_sequence: None },
                                 RelayPeerRequest::CompleteLeasedPrompt { .. } => RelayPeerResponse::LeasedPromptCompleted {
                                     provider_run_id: Some("worker-run".into()), provider_diagnostic: None, provider_termination: None,
@@ -434,9 +646,24 @@ impl WorkerSpy {
         Self {
             url,
             requests,
+            steered,
+            format,
+            loses_steer_answers,
             shutdown: Some(shutdown),
             thread: Some(thread),
         }
+    }
+
+    /// The messages this machine was sent into a running turn, as they travelled.
+    fn steers(&self) -> Vec<Value> {
+        self.steered.lock().unwrap().clone()
+    }
+
+    /// The one message this machine was sent into a running turn.
+    fn steered(&self) -> Value {
+        let steered = self.steers();
+        assert_eq!(steered.len(), 1, "{steered:?}");
+        steered[0].clone()
     }
 
     fn request_count(&self) -> usize {

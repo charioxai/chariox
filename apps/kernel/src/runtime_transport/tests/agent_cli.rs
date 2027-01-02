@@ -135,6 +135,17 @@ impl AgentCliKernel {
     /// an agent's job (`started_by`: the agent and the run that accepted the job) and
     /// a target kernel opens a job another kernel placed on it (no agent of this kernel).
     fn open_job(&self, room: &AgentRoom, started_by: Option<(&str, &str)>, script: &str) -> String {
+        self.open_job_for(room, started_by, None, script)
+    }
+
+    /// `open_job` for a job that says whose words started it (`for_a_guest`).
+    fn open_job_for(
+        &self,
+        room: &AgentRoom,
+        started_by: Option<(&str, &str)>,
+        for_a_guest: Option<bool>,
+        script: &str,
+    ) -> String {
         let state = self.router.runtime_state();
         let execs = state.room_execs();
         let argv = vec!["/bin/sh".to_string(), "-c".into(), script.into()];
@@ -151,9 +162,37 @@ impl AgentCliKernel {
                 Some(std::sync::Arc::new(state.clone())),
                 started_by.map(|(agent, _)| agent.to_string()),
                 started_by.map(|(_, run)| run.to_string()),
+                for_a_guest,
                 Some(input.into_bytes()),
             )
             .unwrap()
+    }
+
+    /// The Room's agent starts a turn on a message that `writer` wrote.
+    fn works_on_words_of(&self, room: &AgentRoom, writer: crate::session::PromptWriter) {
+        let state = self.router.runtime_state();
+        let session = state
+            .owned
+            .session_store
+            .get_session(&room.session_id)
+            .unwrap();
+        state
+            .owned
+            .prompt_state_owner
+            .submit_prompt_of_stopped_start(
+                &session,
+                crate::session::PromptQueueItem::new(
+                    "turn-beside-the-job",
+                    "owner-terminal-attachment",
+                    &room.agent_id,
+                    "look at the job",
+                    crate::session::PromptStatus::Running,
+                ),
+            )
+            .unwrap();
+        state
+            .note_someone_writes(&room.session_id, &room.agent_id, Ok((writer, None)))
+            .expect("the turn runs");
     }
 
     /// What the job printed before `JOB_ENV_END`, read as `env` output, and the
@@ -398,6 +437,161 @@ async fn a_job_the_agent_starts_reaches_the_kernel_with_its_runs_credential() {
             .await
             .expect_err("the job's credential must end with its agent's run"),
     );
+    kernel.stop().await;
+}
+
+/// Row 2775: a job acts on the words that started it, whoever writes to its agent meanwhile. Its
+/// credential names the job, so the kernel knows which of the agent's processes speaks.
+#[tokio::test]
+async fn an_agents_job_keeps_acting_on_the_words_that_started_it() {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+    use crate::session::PromptWriter;
+    for (for_a_guest, writes_later, job, agent) in [
+        (
+            true,
+            PromptWriter::Person,
+            OwnerConsent::Guest,
+            OwnerConsent::OwnerAgentInTurn,
+        ),
+        (
+            false,
+            PromptWriter::Guest,
+            OwnerConsent::OwnerAgentAutonomous,
+            OwnerConsent::Guest,
+        ),
+    ] {
+        let kernel = AgentCliKernel::start();
+        let room = &kernel.rooms[0];
+        let state = kernel.router.runtime_state();
+        let exec_id = kernel.open_job_for(
+            room,
+            Some((room.agent_id.as_str(), room.run_id.as_str())),
+            Some(for_a_guest),
+            "env; echo JOB_ENV_END; exec sleep 60",
+        );
+        let (environment, _) = kernel.job_environment(room, &exec_id).await;
+        let credential = &environment["CHARIOX_AGENT_CLI_TOKEN"];
+        assert!(
+            credential.starts_with(&format!("chx_act_{}.{exec_id}.", room.run_id)),
+            "the credential must name the run and the job"
+        );
+        kernel.works_on_words_of(room, writes_later);
+        assert_eq!(state.owner_consent_of_agent(&room.agent_id), agent);
+
+        let live = |credential: &str| {
+            crate::runtime_transport::agent_cli::admit(
+                &kernel.router,
+                &format!("Bearer {credential}"),
+            )
+            .expect("the credential is admitted")
+            .live(&kernel.router)
+            .expect("the run is live")
+        };
+        let consent = |caller: crate::runtime::command::KernelCaller| {
+            let mut command = crate::runtime::command::KernelCommand::from_local_request(
+                "from-the-job",
+                None,
+                None,
+                &crate::local::LocalDaemonRequest::GetDaemonHealth(
+                    crate::local::GetDaemonHealthRequest,
+                ),
+            );
+            command.caller = caller;
+            // What a job that this caller opens in turn is stored with.
+            (
+                state.owner_consent(&command),
+                state.job_acts_for_a_guest(&command),
+            )
+        };
+        assert_eq!(
+            consent(live(credential).caller()),
+            (job, Some(for_a_guest)),
+            "the job"
+        );
+        assert_eq!(
+            consent(live(&room.credential).caller()).0,
+            agent,
+            "its agent's own shell"
+        );
+        // The way to another machine: a job started on a guest's words is refused at the
+        // gateway (`owners_consent_required`), while a job started on the owner's words still
+        // reaches other machines even if a guest later writes to the agent.
+        let gateway_result = live(credential)
+            .gateway_caller(
+                &kernel.router,
+                Some(&crate::local::LocalDaemonRequest::GetDaemonHealth(
+                    crate::local::GetDaemonHealthRequest,
+                )),
+            )
+            .await;
+        if for_a_guest {
+            let error =
+                gateway_result.expect_err("a guest-started job cannot reach other machines");
+            assert_eq!(error.code, "owners_consent_required", "{error:?}");
+            assert!(
+                !state.owners_consent_of(&crate::runtime::kernel_gateway::Origin {
+                    grant_id: format!("reach:{}", room.run_id),
+                    harness: "claude".into(),
+                    background_work: Some(exec_id.clone()),
+                })
+            );
+        } else {
+            let forwarded = gateway_result.expect("an owner-started job reaches other machines");
+            assert_eq!(consent(forwarded.clone()).0, job, "the job, passed on");
+            assert!(
+                state.owners_consent_of(&crate::runtime::kernel_gateway::Origin {
+                    grant_id: forwarded.caller_id,
+                    harness: "claude".into(),
+                    background_work: forwarded.background_work,
+                })
+            );
+        }
+
+        // Nobody can take the name off or put another job's there.
+        let signature = credential.rsplit_once('.').unwrap().1;
+        for forged in [
+            format!("chx_act_{}.{signature}", room.run_id),
+            format!("chx_act_{}.exec-of-somebody-else.{signature}", room.run_id),
+        ] {
+            assert_unauthorized(
+                connect_async(kernel.upgrade_with(&forged))
+                    .await
+                    .expect_err("a changed name must be refused"),
+            );
+        }
+        kernel
+            .app
+            .lock()
+            .await
+            .end_agent_provider_run(&room.session_id, &room.agent_id)
+            .unwrap();
+        assert_unauthorized(
+            connect_async(kernel.upgrade_with(credential))
+                .await
+                .expect_err("the job's credential must end with its agent's run"),
+        );
+        kernel.stop().await;
+    }
+}
+
+/// Row 2775: a job from before the kernel stored whose words started it keeps today's behaviour:
+/// it speaks as its agent, and the kernel counts it.
+#[tokio::test]
+async fn a_job_without_a_stored_start_speaks_as_its_agent_and_is_counted() {
+    let kernel = AgentCliKernel::start();
+    let room = &kernel.rooms[0];
+    let started_by = Some((room.agent_id.as_str(), room.run_id.as_str()));
+    let script = "env; echo JOB_ENV_END; exec sleep 60";
+    let execs = kernel.router.runtime_state().room_execs().clone();
+    let named = kernel.open_job_for(room, started_by, Some(true), script);
+    kernel.job_environment(room, &named).await;
+    assert_eq!(execs.running_jobs_of_unknown_start(), 0);
+    let unnamed = kernel.open_job(room, started_by, script);
+    let (environment, _) = kernel.job_environment(room, &unnamed).await;
+    assert!(environment["CHARIOX_AGENT_CLI_TOKEN"] == room.credential);
+    assert_eq!(execs.running_jobs_of_unknown_start(), 1);
+    execs.close(&room.session_id, &unnamed).unwrap();
+    assert_eq!(execs.running_jobs_of_unknown_start(), 0);
     kernel.stop().await;
 }
 
@@ -2169,6 +2363,7 @@ async fn row994_placed_job_and_non_owner_agent_cli_cannot_route_to_remote_kernel
             cwd: room.workspace.clone(),
             command: vec!["/bin/true".into()],
             timeout_ms: Some(5_000),
+            for_a_guest: None,
         }),
         agent: room.agent_id.clone(),
     };
@@ -2192,6 +2387,7 @@ async fn row994_placed_job_and_non_owner_agent_cli_cannot_route_to_remote_kernel
         .runtime_state()
         .run_command_for_client(
             &job_live.caller(),
+            None,
             crate::local::RunCommandRequest {
                 target: crate::local::CommandTarget::Kernel,
                 operation: crate::local::RunCommandOperation::ExecOpen {
@@ -2321,6 +2517,7 @@ async fn row994_owner_room_background_job_with_inherited_identity_reaches_remote
         .runtime_state()
         .run_command_for_client(
             &owner_caller,
+            Some(false),
             crate::local::RunCommandRequest {
                 target: crate::local::CommandTarget::RoomWorkspace {
                     session_id: room.session_id.clone(),
@@ -2412,6 +2609,40 @@ async fn row994_owner_room_background_job_with_inherited_identity_reaches_remote
         .expect("owner Room job must be admitted to subscribe to peer kernel");
     assert_eq!(sub_caller.caller_id, format!("reach:job:{exec_id}"));
 
+    // Row 2775: the job stays the owner's while a guest writes to the Room's agent. The agent
+    // itself then works on the guest's words.
+    let state = kernel.router.runtime_state();
+    kernel.works_on_words_of(room, crate::session::PromptWriter::Guest);
+    use crate::runtime::state::owner_consent::OwnerConsent;
+    assert_eq!(
+        state.owner_consent_of_agent(&room.agent_id),
+        OwnerConsent::Guest
+    );
+    for caller in [live.caller(), health_caller.clone()] {
+        let mut command = crate::runtime::command::KernelCommand::from_local_request(
+            "from-the-job",
+            None,
+            None,
+            &crate::local::LocalDaemonRequest::GetDaemonHealth(
+                crate::local::GetDaemonHealthRequest,
+            ),
+        );
+        command.caller = caller;
+        assert_eq!(
+            state.owner_consent(&command),
+            OwnerConsent::OwnerAgentAutonomous,
+            "{}",
+            command.caller.caller_id
+        );
+    }
+    assert!(
+        state.owners_consent_of(&crate::runtime::kernel_gateway::Origin {
+            grant_id: health_caller.caller_id.clone(),
+            harness: "job".into(),
+            background_work: health_caller.background_work.clone(),
+        })
+    );
+
     // 3. Human-only requests remain refused for the job identity.
     let human_only_request: crate::local::LocalDaemonRequest =
         serde_json::from_value(serde_json::json!({
@@ -2459,6 +2690,7 @@ async fn row994_owner_room_background_job_with_inherited_identity_reaches_remote
         .runtime_state()
         .run_command_for_client(
             &owner_caller,
+            None,
             crate::local::RunCommandRequest {
                 target: crate::local::CommandTarget::RoomWorkspace {
                     session_id: room.session_id.clone(),
@@ -2495,6 +2727,7 @@ async fn row994_owner_room_background_job_with_inherited_identity_reaches_remote
         .runtime_state()
         .run_command_for_client(
             &owner_caller,
+            None,
             crate::local::RunCommandRequest {
                 target: crate::local::CommandTarget::RoomWorkspace {
                     session_id: room.session_id.clone(),
@@ -2511,6 +2744,7 @@ async fn row994_owner_room_background_job_with_inherited_identity_reaches_remote
         .runtime_state()
         .run_command_for_client(
             &owner_caller,
+            None,
             crate::local::RunCommandRequest {
                 target: crate::local::CommandTarget::RoomWorkspace {
                     session_id: room.session_id.clone(),

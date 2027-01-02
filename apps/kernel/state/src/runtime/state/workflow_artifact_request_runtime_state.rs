@@ -7,6 +7,7 @@ impl KernelRuntimeState {
         request: crate::local::CreateWorkflowCodeArtifactRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let compile = self
             .compile_workflow_request_source(&request.session_id, &request.source, request.language)
@@ -19,7 +20,7 @@ impl KernelRuntimeState {
             )?;
             let registry = workflow_code_registry_for_session(app, &request.session_id)?;
             self.authorize_current_external_command()?;
-            let artifact = registry.save(
+            let artifact = registry.save_with_origin(
                 &request.name,
                 request.language,
                 request.source,
@@ -27,6 +28,7 @@ impl KernelRuntimeState {
                 compile.validation,
                 actor,
                 crate::workflow_code::WorkflowCodeArtifactHistoryAction::Created,
+                Some(for_a_guest),
             )?;
             app.durable_state_store().append_event(
                 "workflow_code_artifact.created",
@@ -45,6 +47,7 @@ impl KernelRuntimeState {
         request: crate::local::UpdateWorkflowCodeArtifactRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let previous = self
             .with_authorized_app_side_effect({
@@ -83,7 +86,7 @@ impl KernelRuntimeState {
                 });
             }
             self.authorize_current_external_command()?;
-            let artifact = registry.update(
+            let artifact = registry.update_with_origin(
                 &request.name,
                 request.language,
                 request.source,
@@ -91,6 +94,7 @@ impl KernelRuntimeState {
                 compile.validation,
                 actor,
                 crate::workflow_code::WorkflowCodeArtifactHistoryAction::Updated,
+                Some(for_a_guest),
             )?;
             app.durable_state_store().append_event(
                 "workflow_code_artifact.updated",
@@ -288,11 +292,13 @@ impl KernelRuntimeState {
         request: crate::local::ImportWorkflowCodeArtifactRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         self.import_workflow_code_package_response(
             request,
             caller_user_id,
             caller_metaagent_id,
+            for_a_guest,
             "workflow_code_artifact.imported",
             true,
         )
@@ -304,11 +310,13 @@ impl KernelRuntimeState {
         request: crate::local::ImportWorkflowCodePackageRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         self.import_workflow_code_package_response(
             request,
             caller_user_id,
             caller_metaagent_id,
+            for_a_guest,
             "workflow_code_package.imported",
             false,
         )
@@ -320,6 +328,7 @@ impl KernelRuntimeState {
         request: crate::local::ImportWorkflowCodePackageRequest,
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
+        for_a_guest: bool,
         event_kind: &'static str,
         legacy_response: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -334,13 +343,14 @@ impl KernelRuntimeState {
             )?;
             let definition = request.package.definition.clone();
             let registry = workflow_code_registry_for_session(app, &request.session_id)?;
-            let artifact = registry.import_package(
+            let artifact = registry.import_package_with_origin(
                 request.name.as_deref(),
                 request.package,
                 definition,
                 validation,
                 actor,
                 request.overwrite,
+                Some(for_a_guest),
             )?;
             app.durable_state_store().append_event(
                 event_kind,

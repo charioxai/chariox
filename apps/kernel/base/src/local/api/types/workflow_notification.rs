@@ -116,6 +116,8 @@ pub struct WorkflowNotificationEnvelope {
     /// Kernel-derived causal workflow IDs; client requests cannot supply these.
     pub ancestry: Vec<String>,
     pub deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_a_guest: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

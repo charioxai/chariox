@@ -304,7 +304,8 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
+/// Peer 506 (local 1169, rows 2773, 2775, 2776, 2823, 2852, 2853): `for_a_guest` on leased prompt submission and steering, and `works_for_a_guest` on execution lease creation.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 511;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -865,6 +866,10 @@ pub struct RemoteGitTurnContext {
     pub source_attachment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_live_sync_mode: Option<crate::config::WorkspaceLiveSyncMode>,
+    /// Whether the turn acts on a guest's words, which only the home knows. `None`: an older home
+    /// does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_a_guest: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_origin: Option<PromptOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1124,6 +1129,8 @@ pub enum RelayPeerRequest {
         urgent: bool,
         reply_requested: bool,
         caller_authority: PeerCallerAuthority,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owners_consent: Option<bool>,
     },
     /// An App on the sending kernel prompts an ordinary agent of a room here. The person allowed
     /// that App and agent on the sending kernel; one `request_id` is one prompt.
@@ -1290,6 +1297,8 @@ pub enum RelayPeerRequest {
         home_agent_id: String,
         #[serde(default)]
         home_agent_metaagent: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        works_for_a_guest: bool,
         owner_user_id: String,
     },
     DestroyExecutionLease {
@@ -1483,6 +1492,8 @@ pub enum RelayPeerRequest {
         provider_run_id: String,
         attachment_id: String,
         data_base64: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_a_guest: bool,
     },
     ResizeLeasedProviderTerminal {
         leased_agent_id: String,
@@ -1577,6 +1588,9 @@ pub enum RelayPeerRequest {
         hidden_system_context: String,
         #[serde(default)]
         attachments: Vec<RelayPromptAttachment>,
+        /// `true`: a guest wrote this message, or in the turn it goes into. Otherwise it is left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        for_a_guest: Option<bool>,
     },
     DrainLeasedRuntimeProjection {
         leased_agent_id: String,
@@ -1811,6 +1825,40 @@ impl RelayPeerRequest {
     pub fn rebase_decision_budget(&mut self) {
         if let Self::ForwardNativeTurnInteraction { interaction, .. } = self {
             interaction.rebase_decision_budget();
+        }
+    }
+
+    /// Builds a peer agent message request with an explicit owner-consent decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peer_agent_message(
+        request_id: String,
+        sender: PeerAgentStamp,
+        target: PeerAgentAddress,
+        message: String,
+        urgent: bool,
+        reply_requested: bool,
+        caller_authority: PeerCallerAuthority,
+        owners_consent: bool,
+    ) -> Self {
+        Self::PeerAgentMessage {
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+            request_id,
+            sender,
+            target,
+            message,
+            urgent,
+            reply_requested,
+            caller_authority,
+            owners_consent: Some(owners_consent),
+        }
+    }
+
+    /// Wraps a peer agent outcome for delivery on the current protocol version.
+    pub fn deliver_peer_agent_outcome(delivery_id: String, outcome: PeerAgentOutcome) -> Self {
+        Self::DeliverPeerAgentOutcome {
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+            delivery_id,
+            outcome,
         }
     }
 }
@@ -2699,7 +2747,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
+            "f95219cae010e429b45c44ef0702db0fc1f631cd5cee7c9f2ef07a9b8b5d67b1",
         );
     }
 
@@ -3348,6 +3396,7 @@ mod workflow_notification_shapes {
             output: crate::session::WorkflowOutputPayload::new("approved", vec![]),
             ancestry: vec!["source-workflow".into()],
             deadline_ms: 604800000,
+            for_a_guest: false,
         };
         let requests = vec![
             RelayPeerRequest::ListWorkflowNotificationSources {
@@ -3718,5 +3767,68 @@ mod run_agent_command_shapes {
             "actor":{"kind":"agent","agent_id":"agent-2"},"operation":{"operation":"exec_list"}})
         )
         .is_err());
+    }
+
+    #[test]
+    fn send_leased_native_provider_input_pins_for_a_guest_bool() {
+        use sha2::{Digest, Sha256};
+
+        let main_shape = serde_json::json!({
+            "kind": "send_leased_native_provider_input",
+            "leased_agent_id": "leased-1",
+            "provider_run_id": "run-1",
+            "attachment_id": "att-1",
+            "data_base64": "b2sK",
+        });
+        let decoded_main: RelayPeerRequest = serde_json::from_value(main_shape.clone()).unwrap();
+        assert_eq!(
+            decoded_main,
+            RelayPeerRequest::SendLeasedNativeProviderInput {
+                leased_agent_id: "leased-1".into(),
+                provider_run_id: "run-1".into(),
+                attachment_id: "att-1".into(),
+                data_base64: "b2sK".into(),
+                for_a_guest: false,
+            }
+        );
+        let owner_val = serde_json::to_value(&decoded_main).unwrap();
+        assert_eq!(
+            owner_val, main_shape,
+            "for_a_guest: false must omit the field and equal main's wire shape"
+        );
+
+        let guest_shape = serde_json::json!({
+            "kind": "send_leased_native_provider_input",
+            "leased_agent_id": "leased-1",
+            "provider_run_id": "run-1",
+            "attachment_id": "att-1",
+            "data_base64": "b2sK",
+            "for_a_guest": true,
+        });
+        let decoded_guest: RelayPeerRequest = serde_json::from_value(guest_shape.clone()).unwrap();
+        assert_eq!(
+            decoded_guest,
+            RelayPeerRequest::SendLeasedNativeProviderInput {
+                leased_agent_id: "leased-1".into(),
+                provider_run_id: "run-1".into(),
+                attachment_id: "att-1".into(),
+                data_base64: "b2sK".into(),
+                for_a_guest: true,
+            }
+        );
+        let guest_val = serde_json::to_value(&decoded_guest).unwrap();
+        assert_eq!(guest_val, guest_shape);
+
+        let wire = serde_json::json!({
+            "relay_peer_protocol_version": RELAY_PEER_PROTOCOL_VERSION,
+            "owner": owner_val,
+            "guest": guest_val,
+        });
+        let serialized = serde_json::to_string(&wire).unwrap();
+        let hash = Sha256::digest(serialized.as_bytes());
+        assert_eq!(
+            format!("{hash:x}"),
+            "927f3582d4964de7865ac603e5c5917c8e020b3b52d215bdc31888182c4e1da2",
+        );
     }
 }

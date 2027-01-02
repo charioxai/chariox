@@ -19,6 +19,7 @@ pub fn command(tokens: &[String]) -> Result<(), DaemonError> {
                         | "ls"
                         | "status"
                         | "spawn"
+                        | "focus"
                         | "move"
                         | "alias"
                         | "name"

@@ -276,6 +276,9 @@ pub struct DurablePromptPrivateState {
     /// When a guest of the Room wrote this message, changed it or wrote into its turn, in the same way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     guest_wrote_at_ms: Vec<u64>,
+    /// When another agent wrote this message, changed it or wrote into its turn, in the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_wrote_at_ms: Vec<u64>,
     /// The goal this queued `/goal` prompt starts when its turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_goal: Option<PendingGoal>,
@@ -315,18 +318,21 @@ struct PromptPrivateMetadata {
     not_the_persons: bool,
     person_joined_at_ms: Vec<u64>,
     guest_wrote_at_ms: Vec<u64>,
+    agent_wrote_at_ms: Vec<u64>,
     pending_goal: Option<PendingGoal>,
     /// Never stored: see [`PromptQueueItem::with_text_for_provider`].
     text_for_provider: Option<String>,
 }
 
-/// Who wrote in a turn, as far as the words of a call are concerned.
+/// Who wrote in a turn, as far as the words of a call and a pairing are concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptWriter {
     /// The person whose kernel this is.
     Person,
     /// A guest of the Room, or an agent of theirs.
     Guest,
+    /// Another agent, of the person or one they accepted.
+    Agent,
 }
 
 impl PromptPrivateMetadata {
@@ -334,6 +340,7 @@ impl PromptPrivateMetadata {
         match writer {
             PromptWriter::Person => &mut self.person_joined_at_ms,
             PromptWriter::Guest => &mut self.guest_wrote_at_ms,
+            PromptWriter::Agent => &mut self.agent_wrote_at_ms,
         }
     }
 }
@@ -421,6 +428,7 @@ impl DurablePromptPrivateState {
             not_the_persons: metadata.not_the_persons,
             person_joined_at_ms: metadata.person_joined_at_ms,
             guest_wrote_at_ms: metadata.guest_wrote_at_ms,
+            agent_wrote_at_ms: metadata.agent_wrote_at_ms,
             pending_goal: metadata.pending_goal,
         })
     }
@@ -671,6 +679,7 @@ impl PromptQueueItem {
                     && !metadata.not_the_persons
                     && metadata.person_joined_at_ms.is_empty()
                     && metadata.guest_wrote_at_ms.is_empty()
+                    && metadata.agent_wrote_at_ms.is_empty()
                 {
                     self.private_metadata = None;
                 }
@@ -1395,6 +1404,7 @@ impl PromptQueueItem {
             && !private.not_the_persons
             && private.person_joined_at_ms.is_empty()
             && private.guest_wrote_at_ms.is_empty()
+            && private.agent_wrote_at_ms.is_empty()
             && private.pending_goal.is_none()
         {
             self.private_metadata = None;
@@ -1434,6 +1444,7 @@ impl PromptQueueItem {
             not_the_persons: private.not_the_persons,
             person_joined_at_ms: private.person_joined_at_ms.clone(),
             guest_wrote_at_ms: private.guest_wrote_at_ms.clone(),
+            agent_wrote_at_ms: private.agent_wrote_at_ms.clone(),
             pending_goal: private.pending_goal.clone(),
             // Never written to a file, so nothing comes back.
             text_for_provider: None,
@@ -1494,7 +1505,7 @@ impl PromptQueueItem {
             .not_the_persons = true;
     }
 
-    /// Someone writes into the turn this prompt began, or a guest writes or changes the prompt itself.
+    /// Someone writes into the turn this prompt began, or a guest or an agent writes or changes the prompt itself.
     pub fn mark_written_by(&mut self, writer: PromptWriter, at_ms: u64) {
         self.private_metadata
             .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
@@ -1512,10 +1523,22 @@ impl PromptQueueItem {
         }
     }
 
-    /// Whose message this is: `None` for an agent's, an event's or the kernel's own.
+    /// This prompt sends the words of `original` once more: whoever else wrote there wrote here.
+    pub fn keep_other_writers_of(&mut self, original: &Self, at_ms: u64) {
+        if original.a_guest_wrote() {
+            self.mark_written_by(PromptWriter::Guest, at_ms);
+        }
+        if original.another_agent_wrote() {
+            self.mark_written_by(PromptWriter::Agent, at_ms);
+        }
+    }
+
+    /// Whose message this is: `None` for an event's or the kernel's own.
     pub fn writer(&self) -> Option<PromptWriter> {
         if self.a_guest_wrote() {
             Some(PromptWriter::Guest)
+        } else if self.another_agent_wrote() {
+            Some(PromptWriter::Agent)
         } else {
             self.is_the_persons_own().then_some(PromptWriter::Person)
         }
@@ -1525,6 +1548,13 @@ impl PromptQueueItem {
         self.private_metadata
             .as_deref()
             .is_some_and(|metadata| !metadata.guest_wrote_at_ms.is_empty())
+    }
+
+    /// Whether another agent began the turn of this prompt with a message, or wrote into it.
+    pub fn another_agent_wrote(&self) -> bool {
+        self.private_metadata
+            .as_deref()
+            .is_some_and(|metadata| !metadata.agent_wrote_at_ms.is_empty())
     }
 
     pub fn person_joined_at_ms(&self) -> Option<u64> {
@@ -1608,6 +1638,10 @@ impl PromptQueueItem {
 
 /// The client a Room's kernel-made prompts come from: schedules, phone calls and Apps. No person's client has it.
 pub const KERNEL_PROMPT_CLIENT_PREFIX: &str = "agent-schedules:";
+
+/// The seat under which another kernel sends the turns of an agent it runs here. Who wrote in them only that kernel
+/// knows.
+pub const LEASED_AGENT_CLIENT_PREFIX: &str = "leased-agent:";
 
 /// The seats of agents and of the kernel itself: what comes through them is nobody's own word, whoever owns them.
 pub fn is_not_a_persons_client(client_id: &str) -> bool {
@@ -1742,6 +1776,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Row 2823: another agent's words pair nothing. A call's words stay open to the turn, as before.
+    #[test]
+    fn row_2823_another_agents_words_stay_in_the_turn_also_after_a_restart() {
+        let turn = || {
+            PromptQueueItem::new(
+                "prompt-1",
+                "attachment",
+                "agent",
+                "text",
+                PromptStatus::Running,
+            )
+        };
+        let restarted = |turn: &PromptQueueItem| {
+            let private = DurablePromptPrivateState::from_prompt("room", turn);
+            let mut restored = turn.clone();
+            restored.private_metadata = None;
+            if let Some(private) = private {
+                restored.restore_durable_private_state(&private);
+            }
+            restored
+        };
+        let mut persons = turn();
+        assert!(!restarted(&persons).another_agent_wrote());
+        persons.mark_written_by(PromptWriter::Agent, 77);
+        persons.mark_written_by(PromptWriter::Agent, 78);
+        persons.take_back_written_by(PromptWriter::Agent, 78);
+        for turn in [&persons, &restarted(&persons)] {
+            assert!(turn.another_agent_wrote());
+            assert_eq!(turn.person_asked_at_ms(), Some(turn.created_at_ms));
+            assert_eq!(turn.writer(), Some(PromptWriter::Agent));
+        }
+        let mut again = turn();
+        again.keep_other_writers_of(&persons, 79);
+        assert!(again.another_agent_wrote() && !again.a_guest_wrote());
+
+        persons.take_back_written_by(PromptWriter::Agent, 77);
+        assert!(!restarted(&persons).another_agent_wrote());
     }
 
     #[test]

@@ -27,6 +27,26 @@ impl WorkflowCodeArtifactRegistry {
         actor: WorkflowCodeArtifactActor,
         action: WorkflowCodeArtifactHistoryAction,
     ) -> Result<WorkflowCodeArtifact, crate::DaemonError> {
+        self.save_with_origin(
+            name, language, source, definition, validation, actor, action, None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing save operation signature and explicit context arguments"
+    )]
+    pub fn save_with_origin(
+        &self,
+        name: &str,
+        language: WorkflowCodeLanguage,
+        source: impl Into<String>,
+        definition: WorkflowCodeDefinition,
+        validation: WorkflowCodeValidationReport,
+        actor: WorkflowCodeArtifactActor,
+        action: WorkflowCodeArtifactHistoryAction,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowCodeArtifact, crate::DaemonError> {
         validate_registry_name(name, "workflow-code artifact name")?;
         if self.find_path(name)?.is_some() {
             return Err(crate::DaemonError::LocalTransport {
@@ -59,6 +79,7 @@ impl WorkflowCodeArtifactRegistry {
             validation,
             provenance,
             history,
+            for_a_guest,
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -84,6 +105,26 @@ impl WorkflowCodeArtifactRegistry {
         actor: WorkflowCodeArtifactActor,
         action: WorkflowCodeArtifactHistoryAction,
     ) -> Result<WorkflowCodeArtifact, crate::DaemonError> {
+        self.update_with_origin(
+            name, language, source, definition, validation, actor, action, None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing update operation signature and explicit context arguments"
+    )]
+    pub fn update_with_origin(
+        &self,
+        name: &str,
+        language: WorkflowCodeLanguage,
+        source: impl Into<String>,
+        definition: WorkflowCodeDefinition,
+        validation: WorkflowCodeValidationReport,
+        actor: WorkflowCodeArtifactActor,
+        action: WorkflowCodeArtifactHistoryAction,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowCodeArtifact, crate::DaemonError> {
         validate_registry_name(name, "workflow-code artifact name")?;
         let path = self
             .find_path(name)?
@@ -95,6 +136,17 @@ impl WorkflowCodeArtifactRegistry {
         let source = source.into();
         let now = crate::session::unix_epoch_ms();
         let source_sha256 = sha256_hex(source.as_bytes());
+        let next_for_a_guest = match for_a_guest {
+            Some(true) => Some(true),
+            Some(false) => {
+                if source_sha256 != previous.source_sha256 {
+                    Some(false)
+                } else {
+                    previous.for_a_guest
+                }
+            }
+            None => previous.for_a_guest,
+        };
         let mut provenance = previous.provenance.clone();
         provenance.updated_by = actor.clone();
         let mut history = previous.history.clone();
@@ -116,6 +168,7 @@ impl WorkflowCodeArtifactRegistry {
             validation,
             provenance,
             history: workflow_code_artifact_history(history),
+            for_a_guest: next_for_a_guest,
             created_at_ms: previous.created_at_ms,
             updated_at_ms: now,
         };
@@ -199,12 +252,37 @@ impl WorkflowCodeArtifactRegistry {
         actor: WorkflowCodeArtifactActor,
         overwrite: bool,
     ) -> Result<WorkflowCodeArtifact, crate::DaemonError> {
+        self.import_package_with_origin(
+            name_override,
+            package,
+            definition,
+            validation,
+            actor,
+            overwrite,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing import_package signature while carrying turn origin"
+    )]
+    pub fn import_package_with_origin(
+        &self,
+        name_override: Option<&str>,
+        package: WorkflowCodeArtifactPackage,
+        definition: WorkflowCodeDefinition,
+        validation: WorkflowCodeValidationReport,
+        actor: WorkflowCodeArtifactActor,
+        overwrite: bool,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowCodeArtifact, crate::DaemonError> {
         package.validate_integrity()?;
         let name = name_override.unwrap_or(package.name.as_str());
         validate_registry_name(name, "workflow-code artifact name")?;
         let existing = self.get(name)?.is_some();
         if overwrite && existing {
-            self.update(
+            self.update_with_origin(
                 name,
                 package.language,
                 package.source,
@@ -212,9 +290,10 @@ impl WorkflowCodeArtifactRegistry {
                 validation,
                 actor,
                 WorkflowCodeArtifactHistoryAction::Imported,
+                for_a_guest,
             )
         } else {
-            self.save(
+            self.save_with_origin(
                 name,
                 package.language,
                 package.source,
@@ -222,6 +301,7 @@ impl WorkflowCodeArtifactRegistry {
                 validation,
                 actor,
                 WorkflowCodeArtifactHistoryAction::Imported,
+                for_a_guest,
             )
         }
     }
@@ -379,6 +459,7 @@ impl StoredWorkflowCodeArtifact {
                 validation: self.validation,
                 provenance: self.provenance,
                 history: self.history,
+                for_a_guest: self.for_a_guest,
                 created_at_ms: self.created_at_ms,
                 updated_at_ms: self.updated_at_ms,
             },

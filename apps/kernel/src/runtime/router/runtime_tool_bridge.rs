@@ -174,6 +174,8 @@ impl CommandRouter {
                 == Some(crate::transport::runtime_tools::REQUEST_POPUP_TOOL)
                 && arguments.get("action").is_some()
             {
+                self.runtime_state
+                    .authorize_runtime_tool_for_guest_turn(auth_token, tool_name, &arguments)?;
                 let run = self.runtime_mcp_catalog_run(auth_token).ok_or_else(|| {
                     DaemonError::LocalTransport {
                         operation: "runtime_tool_request_popup",
@@ -183,6 +185,8 @@ impl CommandRouter {
                 return self.dispatch_action_card(run, arguments).await;
             }
             if crate::transport::runtime_tools::cloud_account::is_tool_name(tool_name) {
+                self.runtime_state
+                    .authorize_runtime_tool_for_guest_turn(auth_token, tool_name, &arguments)?;
                 return self
                     .dispatch_cloud_account_tool(auth_token, arguments)
                     .await;
@@ -222,6 +226,19 @@ impl CommandRouter {
             if crate::transport::runtime_tools::canonical_meta_tool_name(tool_name)
                 == Some(crate::transport::runtime_tools::META_RUN_COMMAND_TOOL)
             {
+                if let Err(error) = self
+                    .runtime_state
+                    .authorize_runtime_tool_for_guest_turn(auth_token, tool_name, &arguments)
+                {
+                    return Ok(crate::transport::runtime_tools::RuntimeToolResult {
+                        ok: false,
+                        payload: serde_json::json!({
+                            "ok": false,
+                            "code": "owners_consent_required",
+                            "error": error.to_string(),
+                        }),
+                    });
+                }
                 let mut router = self.clone();
                 if let Some(run) = self.runtime_mcp_catalog_run(auth_token) {
                     router.runtime_state = self
@@ -583,6 +600,12 @@ impl CommandRouter {
         ),
         DaemonError,
     > {
+        self.runtime_state.authorize_guest_tool_for_agent(
+            &context.home_agent_id,
+            &context.home_session_id,
+            &tool_name,
+            &arguments,
+        )?;
         self.runtime_state
             .dispatch_forwarded_capability_runtime_tool_call(context, tool_name, arguments)
             .await
@@ -631,6 +654,12 @@ impl CommandRouter {
                 .dispatch_forwarded_kernel_request(&context, arguments)
                 .await;
         }
+        self.runtime_state.authorize_guest_tool_for_agent(
+            &context.home_agent_id,
+            &context.home_session_id,
+            &tool_name,
+            &arguments,
+        )?;
         if crate::transport::runtime_tools::canonical_meta_tool_name(&tool_name)
             == Some(crate::transport::runtime_tools::META_RUN_COMMAND_TOOL)
         {

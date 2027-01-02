@@ -281,6 +281,7 @@ async fn a_grant_follows_only_the_owners_sources_of_this_kernel() {
     let reach = crate::runtime::kernel_gateway::Origin {
         grant_id: "reach:run-1".into(),
         harness: "test".into(),
+        background_work: None,
     };
     let request = LocalDaemonRequest::SubscribeEvents(SubscribeEventsRequest {
         targets: Vec::new(),

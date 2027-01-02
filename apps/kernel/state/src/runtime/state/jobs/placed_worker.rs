@@ -73,6 +73,8 @@ impl KernelRuntimeState {
         record.room_id = room.clone();
         record.agent_id = agent.clone();
         record.agent_run_id = Some(run.id().to_string());
+        // An older home kernel does not say it: the job then acts as its agent and is counted.
+        record.for_a_guest = wake.detail["for_a_guest"].as_bool();
         record.machine_label = Some(binding.worker_machine_id.clone());
         // Resolve named entries before committing the launch. The executor resolves
         // them again when it builds the command's environment.
@@ -163,7 +165,9 @@ impl KernelRuntimeState {
         Ok(receipt)
     }
 
-    pub fn job_wake_for_recovery(&self, id: &str) -> Result<Option<AgentWake>, DaemonError> {
+    /// The wake of work on this machine: of an agent of this kernel, or of one that another kernel
+    /// placed here.
+    pub fn wake_of_work_here(&self, id: &str) -> Result<Option<AgentWake>, DaemonError> {
         let store = &self.owned.durable_state_store;
         if let Some(wake) = store.agent_wake(id)? {
             return Ok(Some(wake));

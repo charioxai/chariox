@@ -118,6 +118,10 @@ impl KernelRuntimeState {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let context = self.vault_leased_context(token).await?;
         self.recheck_vault_command_context(&context)?;
+        if context.home.is_none() {
+            self.require_owners_consent_of_agent(&context.agent_id)
+                .map_err(crate::runtime::state::vault_owner_gate::vault_change_refusal)?;
+        }
         let args: CaptureFileArgs = serde_json::from_value(arguments)
             .map_err(|e| error(format!("invalid Vault capture arguments: {e}")))?;
         check_capture_request(&args.request_id, args.label.as_deref())?;
