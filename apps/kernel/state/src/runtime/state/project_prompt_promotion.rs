@@ -505,15 +505,20 @@ impl KernelRuntimeState {
                                 .mark_noticed(session_id, agent_id, prompt_id)
                         });
                         if should_notice {
-                            self.owned.record_notice_for_agent(
-                                session_id,
-                                None,
-                                Some(agent_id),
-                                self.owned
-                                    .attachment_store
-                                    .list_session_attachment_ids(session_id),
-                                notice,
-                            );
+                            if let Some(handle) =
+                                self.owned.record_notice_for_agent_nonblocking_history(
+                                    session_id,
+                                    None,
+                                    Some(agent_id),
+                                    self.owned
+                                        .attachment_store
+                                        .list_session_attachment_ids(session_id),
+                                    notice,
+                                )
+                            {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(200), handle).await;
+                            }
                         }
                         if !self.is_shutting_down()
                             && self

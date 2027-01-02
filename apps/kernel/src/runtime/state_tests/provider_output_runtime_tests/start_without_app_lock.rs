@@ -2174,3 +2174,351 @@ async fn row2784_catalog_cache_invalidation_waits_when_free_and_defers_when_held
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// Row 2784 live-try regression (Extra Case a): when `operational.db` is stalled beyond the
+/// pre-start flush limit, `prompt.submit` must still return promptly at the timeout (without
+/// blocking on operational history writes), history writes must commit once the disk clears,
+/// and pressing Resume must send the user's exact original words and attached files whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_stalled_history_disk_submit_returns_at_timeout_and_resume_keeps_words_and_attachments(
+) {
+    use crate::durable_state::agent_lifecycle::ExecutionState;
+
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let room = Room::with_config(1, config);
+    let agent = &room.agents[0];
+
+    let initial = room
+        .submit(agent, "warm up", false)
+        .await
+        .unwrap()
+        .expect("initial turn starts");
+    assert!(matches!(
+        initial.outcome,
+        PromptSubmissionOutcome::Started { .. }
+    ));
+    let old_run = room
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&room.session, agent)
+        .expect("initial run exists");
+    room.runtime
+        .settle_owned_provider_prompt(&room.session, old_run.id(), true, false, true)
+        .await
+        .unwrap();
+
+    {
+        let mut agents = room.runtime.owned.agent_store.write();
+        let mut updated = agents.get_agent(agent).unwrap();
+        updated.set_model(Some("row2784-updated-model".into()));
+        agents.restore_agent(updated);
+    }
+    room.runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(old_run.id())
+        .unwrap();
+
+    let probe = room
+        .runtime
+        .observe_provider_history_write_for_test(old_run.id());
+    struct ReleaseWrite(Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release_probe = ReleaseWrite(Arc::clone(&probe.resume));
+    room.runtime
+        .apply_owned_structured_output_batch(
+            &room.session,
+            old_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("row2784-stalled-disk".into()),
+                    bytes: b"still saving".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(PROMPT_ANSWER, probe.reached.notified())
+        .await
+        .expect("old run history write must reach hold probe");
+
+    // Simulate `operational.db` stalled (as under `dmsetup suspend`): hold the transcript history
+    // append lock on a background thread while the pre-start timeout fires and settles.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    struct ReleaseHistoryGuard {
+        tx: Option<std::sync::mpsc::Sender<()>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl ReleaseHistoryGuard {
+        fn release(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    impl Drop for ReleaseHistoryGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+    let owned_for_hold = room.runtime.owned.clone();
+    let hold_thread = std::thread::spawn(move || {
+        let _guard = owned_for_hold.transcript_history_append_guard();
+        let _ = held_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(6));
+    });
+    held_rx
+        .recv_timeout(PROMPT_ANSWER)
+        .expect("history append lock acquired");
+    let mut history_hold = ReleaseHistoryGuard {
+        tx: Some(release_tx),
+        handle: Some(hold_thread),
+    };
+
+    let attachment = crate::session::PromptAttachment::new(
+        "file:///tmp/r2784-sample.txt",
+        "text/plain",
+        Some("r2784-sample.txt".to_string()),
+    )
+    .with_contents_base64(
+        "UjI3ODRfQVRUQUNIRURfRklMRV9XSE9MRV9MSU5FMQpSMjc4NF9BVFRBQ0hFRF9GSUxFX1dIT0xFX0xJTkUyCg==",
+    );
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: room.session.clone(),
+        prompt: crate::session::PromptQueueItem::new(
+            "row2784-case-a-prompt",
+            &room.attachment,
+            agent,
+            "R2784_CASE_A_WORDS_VIOLET_ORCHARD_42",
+            crate::session::PromptStatus::Queued,
+        )
+        .with_attachments(vec![attachment.clone()]),
+        force_queue: false,
+        refresh_projection: true,
+    };
+
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_history_flush_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let submitted = tokio::time::timeout(
+        Duration::from_secs(2),
+        room.runtime.submit_prepared_prompt(prepared),
+    )
+    .await
+    .expect("timed-out pre-start must return promptly even while operational.db writes are stalled")
+    .expect("timed-out pre-start settles as an ended resumable turn");
+    drop(timeout_guard);
+
+    assert!(submitted.dispatch.is_none());
+    let PromptSubmissionOutcome::Started { prompt } = &submitted.outcome else {
+        panic!("expected settled turn outcome, got {:?}", submitted.outcome);
+    };
+    assert_eq!(room.active(agent), None);
+    let task = room
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("timed-out pre-start keeps its resumable blocked task");
+    assert_eq!(task.state, ExecutionState::Blocked);
+
+    // Unfreeze history disk and old run write; nothing should send unsolicited, and deferred
+    // history writes for the failed turn must commit cleanly.
+    history_hold.release();
+    probe.resume.notify_one();
+    room.runtime
+        .flush_provider_history(old_run.id())
+        .await
+        .unwrap();
+    until(
+        "deferred failed settlement commits to operational history",
+        || {
+            room.runtime
+                .owned
+                .operational_history_store
+                .load_prompt_settlement_event(&room.session, agent, prompt.id())
+                .ok()
+                .flatten()
+                .is_some()
+        },
+    )
+    .await;
+    assert_eq!(
+        settled_as(&room.runtime, &room.session, agent, prompt.id()).await,
+        "failed"
+    );
+    assert_eq!(room.active(agent), None);
+    assert!(room.queued(agent).is_empty());
+
+    // Pressing Resume must send the user's original message words AND attached file whole, once.
+    let agent_instance = room.runtime.owned.agent_store.get_agent(agent).unwrap();
+    room.runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("resumed prompt becomes active", || {
+        room.active(agent).is_some()
+    })
+    .await;
+    let session = room
+        .runtime
+        .owned
+        .session_store
+        .get_session(&room.session)
+        .unwrap();
+    let resumed_prompt = room
+        .runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, agent)
+        .expect("resumed prompt active");
+    assert!(
+        resumed_prompt
+            .prompt()
+            .contains("R2784_CASE_A_WORDS_VIOLET_ORCHARD_42"),
+        "Resume must send original user message words, got: {:?}",
+        resumed_prompt.prompt()
+    );
+    assert_eq!(
+        resumed_prompt.attachments(),
+        std::slice::from_ref(&attachment),
+        "Resume must preserve attached files whole"
+    );
+    assert!(room.queued(agent).is_empty(), "Resume must send once");
+}
+
+/// Row 2784 live-try regression (Extra Case b): a queued prompt hitting a stalled history disk
+/// must not block inside its wait notice, and must start once by itself once the disk clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_stalled_history_disk_queued_prompt_notice_does_not_block_retry() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let room = Room::with_config(1, config);
+    let agent = &room.agents[0];
+
+    room.submit(agent, "warm up", false)
+        .await
+        .unwrap()
+        .expect("initial turn starts");
+    let old_run = room
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&room.session, agent)
+        .expect("initial run exists");
+    room.runtime
+        .settle_owned_provider_prompt(&room.session, old_run.id(), true, false, true)
+        .await
+        .unwrap();
+
+    {
+        let mut agents = room.runtime.owned.agent_store.write();
+        let mut updated = agents.get_agent(agent).unwrap();
+        updated.set_model(Some("row2784-queued-updated-model".into()));
+        agents.restore_agent(updated);
+    }
+    room.runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(old_run.id())
+        .unwrap();
+
+    let probe = room
+        .runtime
+        .observe_provider_history_write_for_test(old_run.id());
+    struct ReleaseWrite(Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release_probe = ReleaseWrite(Arc::clone(&probe.resume));
+    room.runtime
+        .apply_owned_structured_output_batch(
+            &room.session,
+            old_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("row2784-queued-stalled-disk".into()),
+                    bytes: b"still saving".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(PROMPT_ANSWER, probe.reached.notified())
+        .await
+        .expect("old run history write must reach hold probe");
+
+    room.submit(agent, "R2784_CASE_B_QUEUED_PROMPT", true)
+        .await
+        .unwrap()
+        .expect("prompt queues");
+    assert_eq!(room.queued(agent).len(), 1);
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let owned_for_hold = room.runtime.owned.clone();
+    let hold_thread = std::thread::spawn(move || {
+        let _guard = owned_for_hold.transcript_history_append_guard();
+        let _ = held_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(6));
+    });
+    held_rx
+        .recv_timeout(PROMPT_ANSWER)
+        .expect("history append lock acquired");
+
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_history_flush_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let promoted = tokio::time::timeout(
+        Duration::from_secs(2),
+        room.runtime
+            .advance_project_queued_prompt_after_settlement(&room.session, agent),
+    )
+    .await;
+    drop(timeout_guard);
+    let _ = release_tx.send(());
+    let _ = hold_thread.join();
+
+    assert!(
+        promoted.is_ok(),
+        "queued prompt timeout notice must not hang while operational.db writes are stalled"
+    );
+    assert!(promoted.unwrap().is_none());
+
+    // Once the disk hold clears, the scheduled retry promotes and starts the queued prompt once.
+    probe.resume.notify_one();
+    room.runtime
+        .flush_provider_history(old_run.id())
+        .await
+        .unwrap();
+    until("queued prompt starts by itself once hold clears", || {
+        room.active(agent).is_some()
+    })
+    .await;
+    assert!(room.queued(agent).is_empty(), "queued prompt runs once");
+}

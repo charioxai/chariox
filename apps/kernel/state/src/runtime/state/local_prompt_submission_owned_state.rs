@@ -56,6 +56,27 @@ impl KernelRuntimeOwnedState {
         &self,
         prepared: &crate::app::KernelPreparedPromptSubmission,
     ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
+        let (submission, started_at_ms) =
+            self.admit_prompt_of_stopped_start_without_history(prepared)?;
+        if let (crate::session::PromptSubmissionOutcome::Started { prompt }, Some(started_at_ms)) =
+            (&submission.outcome, started_at_ms)
+        {
+            self.append_started_user_prompt_history(
+                prepared.session_id.as_str(),
+                prompt.source_attachment_id(),
+                prompt,
+                started_at_ms,
+            )?;
+        }
+        Ok(submission)
+    }
+
+    /// Admits a stopped/timed-out start into durable prompt state without blocking on operational
+    /// history writes, returning the start timestamp so callers can persist history asynchronously.
+    pub fn admit_prompt_of_stopped_start_without_history(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+    ) -> Result<(crate::app::KernelPromptSubmission, Option<u64>), DaemonError> {
         let session_id = prepared.session_id.as_str();
         let session = self.session_store.get_session(session_id)?;
         let mut prompt = prepared.prompt.clone();
@@ -70,24 +91,23 @@ impl KernelRuntimeOwnedState {
         let outcome = self
             .prompt_state_owner
             .submit_prompt_of_stopped_start(&session, prompt)?;
+        let mut started_at = None;
         if let crate::session::PromptSubmissionOutcome::Started { prompt } = &outcome {
             let started_at_ms = crate::session::unix_epoch_ms();
             let agent_id = prompt.target_agent_id();
             self.note_started_prompt_sent_at(session_id, agent_id, started_at_ms)?;
             self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
-            self.append_started_user_prompt_history(
-                session_id,
-                prompt.source_attachment_id(),
-                prompt,
-                started_at_ms,
-            )?;
+            started_at = Some(started_at_ms);
         }
-        Ok(crate::app::KernelPromptSubmission {
-            outcome,
-            session: self.session_snapshot(session_id)?,
-            dispatch: None,
-            remote_dispatch: None,
-        })
+        Ok((
+            crate::app::KernelPromptSubmission {
+                outcome,
+                session: self.session_snapshot(session_id)?,
+                dispatch: None,
+                remote_dispatch: None,
+            },
+            started_at,
+        ))
     }
 
     /// Kernel-owned wake and correction turns keep the id their receipts name.

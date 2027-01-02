@@ -40,6 +40,15 @@ pub struct TaskUnblock {
     pub cancel_command: String,
 }
 
+/// Original user prompt text and attachments saved when pre-start preparation timed out before
+/// the prompt ever reached a provider, so Resume sends the message and its files whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentTaskPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::session::PromptAttachment>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTaskExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -864,6 +873,13 @@ pub enum Operation {
         task: String,
         prompt: String,
         reason: String,
+    },
+    /// Stores the original prompt text and attachments for a blocked pre-start timeout task that
+    /// never reached a provider, so Resume delivers the exact message and attached files whole.
+    RecordUnsentTaskPrompt {
+        task: String,
+        blocked_revision: u64,
+        prompt: UnsentTaskPrompt,
     },
     /// A provider turn failed or vanished: a plain task is cancelled, a task with
     /// ledger work is blocked for the owner.

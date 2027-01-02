@@ -124,7 +124,7 @@ use transitions::apply;
 pub use types::Request;
 pub use types::{
     AgentObligation, AgentTaskExecution, AgentWait, AgentWake, AgentWork, ExecutionState,
-    QuestionReply, TaskOwnerAction, TaskUnblock,
+    QuestionReply, TaskOwnerAction, TaskUnblock, UnsentTaskPrompt,
 };
 use types::{REQUEST_GATE_CANCELLED, REQUEST_GATE_RUNNING, REQUEST_GATE_WAITING};
 mod wake_receipts;
@@ -198,6 +198,7 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_wait_takeover_ends_task ON agent_wait_takeover_ends(task_id);
     CREATE TABLE IF NOT EXISTS agent_moved_delegates(delegate_id TEXT PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS agent_interrupted_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_unsent_prompts(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL,payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_working_questions(task_id TEXT PRIMARY KEY,reason TEXT NOT NULL,reply TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_question_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_lifecycle_quarantine(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(kind,id));
@@ -727,6 +728,21 @@ impl DurableKernelStateStore {
             "SELECT EXISTS(SELECT 1 FROM agent_interrupted_blocks WHERE task_id=?1 AND blocked_revision=?2)",
             params![task, sql_integer(revision)?], |row| row.get(0)
         ).map_err(sql)
+    }
+
+    /// Original prompt text and attachments saved for a pre-start timeout task that never reached
+    /// a provider, so Resume sends the exact user words and files whole.
+    pub fn unsent_task_prompt(&self, task: &str) -> Result<Option<UnsentTaskPrompt>, DaemonError> {
+        let payload = self
+            .lock_connection("agent.lifecycle.unsent_task_prompt")?
+            .query_row(
+                "SELECT payload FROM agent_unsent_prompts WHERE task_id=?1",
+                [task],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        payload.as_deref().map(decode).transpose()
     }
 
     /// The question a task of `agent` asked its owner while it keeps working, with the turn that
@@ -2619,6 +2635,11 @@ fn write_task(
     tx.execute("INSERT INTO agent_tasks(task_id,room_id,agent_id,prompt_id,payload) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(task_id) DO UPDATE SET prompt_id=excluded.prompt_id,payload=excluded.payload",params![task.task_id,task.room_id,task.agent_id,task.prompt_id,encode(task)?]).map_err(sql)?;
     outside::publish_task(tx, task, previous)?;
     if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
+        tx.execute(
+            "DELETE FROM agent_unsent_prompts WHERE task_id=?1",
+            [&task.task_id],
+        )
+        .map_err(sql)?;
         // Peer follows and work that continues after a normal turn remain available for adoption.
         let retained: Vec<_> = task
             .obligations

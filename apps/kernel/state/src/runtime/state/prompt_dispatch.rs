@@ -1385,7 +1385,16 @@ impl KernelRuntimeState {
                         match authorize() {
                             Ok(()) => {
                                 match self.settle_prompt_of_timed_out_start(&prepared, &reason) {
-                                    Ok(settled) => Ok(settled),
+                                    Ok((settled, history_persist)) => {
+                                        if let Some(handle) = history_persist {
+                                            let _ = tokio::time::timeout(
+                                                std::time::Duration::from_millis(200),
+                                                handle,
+                                            )
+                                            .await;
+                                        }
+                                        Ok(settled)
+                                    }
                                     Err(_) => Err(error),
                                 }
                             }

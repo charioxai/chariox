@@ -803,6 +803,18 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             super::working_questions::record_block(tx, &t, may_keep_working)?;
             Ok(Outcome::Task(t))
         }
+        Operation::RecordUnsentTaskPrompt {
+            task,
+            blocked_revision,
+            prompt,
+        } => {
+            tx.execute(
+                "INSERT INTO agent_unsent_prompts(task_id,blocked_revision,payload) VALUES(?1,?2,?3) ON CONFLICT(task_id) DO UPDATE SET blocked_revision=excluded.blocked_revision,payload=excluded.payload",
+                params![task, sql_integer(blocked_revision)?, encode(&prompt)?],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
+        }
         Operation::EndFailedTurn {
             task,
             prompt,
