@@ -28,6 +28,7 @@ test('Row 1449: LinuxOwnedDesktop readiness fails fast on already-exited child o
   const root = await mkdtemp(path.join(os.tmpdir(), 'chariox-desktop-ready-'));
   try {
     const desktop = new LinuxOwnedDesktop(root, {
+      screen: { offer: () => ({ kind: 'software', reason: 'no_render_node' }), log: () => {} },
       commands: Object.fromEntries(['bwrap', 'Xvfb', 'dbus-daemon', 'openbox', 'setxkbmap'].map(n => [n, process.execPath])),
     });
     desktop.uid = 1000;

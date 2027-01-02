@@ -103,10 +103,20 @@ test('MP-08/MP-10 relaunch after an unclean stop shows no crash-restore bubble',
 
 // Chromium 137+ gives WebGL no software fallback on a host without a usable GPU
 // unless SwiftShader is opted in; without it getContext("webgl") returns null.
-test('kernel browser renders WebGL in software on hosts without a GPU',async()=>{
- const {launchArguments}=await import('./kernel-browser-process.mjs');
- for(const [headless,display] of [[false,false],[false,true],[true,false]])
-  assert(launchArguments('/private',headless,display).includes('--enable-unsafe-swiftshader'));
+test('kernel browser renders WebGL in software on hosts without a GPU and uses GPU rasterization on a verified chip screen',async()=>{
+ const {launchArguments,launchFlagVisibility}=await import('./kernel-browser-process.mjs');
+ for(const [headless,display] of [[false,false],[false,true],[true,false]]){
+  const args=launchArguments('/private',headless,display);
+  assert(args.includes('--enable-unsafe-swiftshader'));
+  assert(!args.includes('--enable-gpu-rasterization'));
+ }
+ const chipArgs=launchArguments('/private',false,true,1,[],[],true,[],null,true);
+ assert(chipArgs.includes('--enable-gpu-rasterization'),'verified chip screen enables GPU rasterization');
+ assert(!chipArgs.includes('--enable-unsafe-swiftshader'),'verified chip screen omits SwiftShader');
+ assert(Object.hasOwn(launchFlagVisibility,'--enable-gpu-rasterization'),'--enable-gpu-rasterization is documented in launchFlagVisibility');
+ const headlessChipArgs=launchArguments('/private',true,true,1,[],[],false,[],null,true);
+ assert(headlessChipArgs.includes('--enable-unsafe-swiftshader'),'headless still keeps SwiftShader');
+ assert(!headlessChipArgs.includes('--enable-gpu-rasterization'));
 });
 
 // MP-08/MP-10: LCD stripes are tied to a physical panel, whereas these
@@ -235,8 +245,8 @@ test('MP-08/10/11 every launch flag states what a page can observe of it',async(
  const {headlessIdentityArguments}=await import('./kernel-browser-identity.mjs');
  const macos=await import('./kernel-browser-macos.mjs');
  const used=new Set();
- for(const headless of [false,true])for(const display of [false,true])for(const extraDisable of [[],macos.disableFeatures()])
-  for(const arg of launchArguments('/p',headless,display,2,['--enable-features=AcceleratedVideoDecodeLinuxGL'],headlessIdentityArguments('linux',155),!headless,extraDisable))used.add(arg.split('=')[0]);
+ for(const headless of [false,true])for(const display of [false,true])for(const extraDisable of [[],macos.disableFeatures()])for(const chipScreen of [false,true])
+  for(const arg of launchArguments('/p',headless,display,2,['--enable-features=AcceleratedVideoDecodeLinuxGL'],headlessIdentityArguments('linux',155),!headless,extraDisable,null,chipScreen))used.add(arg.split('=')[0]);
  used.delete('about:blank');
  const unlisted=[...used].filter(flag=>!(flag in launchFlagVisibility));
  assert.deepEqual(unlisted,[],'a new launch flag must say what pages can observe of it (launchFlagVisibility) and be covered by the signal test');
@@ -722,4 +732,82 @@ test('row 2406: launchArguments passes saved windowLayout to --window-size and k
  assert(headlessSaved.includes('--window-size=900,600'), `expected headless saved --window-size in ${JSON.stringify(headlessSaved)}`);
  const defaultArgs = launchArguments('/private', false, true, 1, [], [], true, [], null);
  assert(defaultArgs.includes(`--window-size=${displayGeometry.width},${displayGeometry.height + chromeBandHeight}`));
+});
+
+test('row 2899: Chromium startup failure on live chip screen refuses chip screen and retries automatically on software', async () => {
+ const { writeFile, chmod, readFile } = await import('node:fs/promises');
+ const { descendants, processIdentity } = await import('./linux-owned-process.mjs');
+ const { root, bin, storage, remove } = await launchFolders('row2899-browser-fallback');
+ const getuid = process.getuid;
+ const geteuid = process.geteuid;
+ const browser = path.join(bin, 'chip-fallback-browser');
+ const seenLog = path.join(root, 'seen-argv.jsonl');
+ await writeFile(browser, `#!${process.execPath}
+const fs = require('node:fs');
+if (process.argv.includes('--version')) { console.log('Google Chrome 156.0.8078.159'); process.exit(0); }
+const gpuRaster = process.argv.includes('--enable-gpu-rasterization');
+const swiftshader = process.argv.includes('--enable-unsafe-swiftshader');
+fs.appendFileSync(${JSON.stringify(seenLog)}, JSON.stringify({ gpuRaster, swiftshader }) + '\\n');
+if (gpuRaster) { process.stderr.write('gpu raster init failed\\n'); process.exit(1); }
+const out = fs.createWriteStream(null, { fd: 4 }); let buffer = '';
+fs.createReadStream(null, { fd: 3 }).on('data', chunk => {
+ buffer += chunk; let end;
+ while ((end = buffer.indexOf('\\0')) >= 0) {
+  const { id, method } = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+  if (method === 'Browser.close') { process.exit(0); }
+  const result = method === 'SystemInfo.getProcessInfo'
+   ? { processInfo: [{ type: 'browser', id: process.pid }] }
+   : { product: 'Chrome/156.0.8078.159' };
+  out.write(JSON.stringify({ id, result }) + '\\0');
+ }
+});
+setInterval(() => {}, 1000);
+`);
+ await chmod(browser, 0o755);
+ await chmod(bin, 0o755);
+ process.getuid = () => 1000;
+ process.geteuid = () => 1000;
+ let currentScreen = null;
+ let refusedReason = null;
+ let stops = 0;
+ let ownedRoot = null;
+ const fakeDesktop = {
+  runtime: root,
+  browserUser: null,
+  isLive: () => Boolean(currentScreen),
+  binding: () => currentScreen ? { screen: currentScreen, environment: { ...process.env, CHARIOX_KERNEL_BROWSER_EXECUTABLE: browser } } : null,
+  start: async () => {
+   currentScreen = refusedReason ? 'software' : 'chip';
+   return fakeDesktop.binding();
+  },
+  stop: async () => { stops += 1; currentScreen = null; ownedRoot = null; },
+  close: async () => fakeDesktop.stop(),
+  refuseChipScreen: reason => { refusedReason = reason; },
+  recordOwned: async child => { ownedRoot = await processIdentity(child.pid); },
+  browserProcesses: async () => ownedRoot ? descendants([ownedRoot]) : [],
+  retireBrowser: async () => {},
+ };
+ let host;
+ try {
+  host = new HostChromium(root, {
+   appStorageRoot: storage,
+   environment: { ...process.env, CHARIOX_KERNEL_BROWSER_EXECUTABLE: browser },
+   desktop: fakeDesktop,
+  });
+  const conn = await host.start();
+  assert.ok(conn.isOpen(), 'fallback software launch succeeds automatically');
+  assert.equal(refusedReason, 'browser_start_failed');
+  assert.equal(currentScreen, 'software');
+  assert.ok(stops >= 1, 'chip desktop was stopped before software retry');
+  const attempts = (await readFile(seenLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], { gpuRaster: true, swiftshader: false });
+  assert.deepEqual(attempts[1], { gpuRaster: false, swiftshader: true });
+  await host.stop(conn);
+ } finally {
+  process.getuid = getuid;
+  process.geteuid = geteuid;
+  await host?.stop().catch(() => {});
+  await remove();
+ }
 });

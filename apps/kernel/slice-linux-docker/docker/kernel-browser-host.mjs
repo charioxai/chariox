@@ -308,8 +308,14 @@ export function navigationUrl(raw) {
 }
 
 export class KernelBrowserHost {
-  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS, phoneShownIdleMs = Math.min(shownIdleMs, PHONE_SHOWN_IDLE_MS), phoneUnwatchedMediaPauseMs = Math.min(unwatchedMediaPauseMs, PHONE_UNWATCHED_MEDIA_PAUSE_MS), phoneBackgroundFreezeMs = Math.min(backgroundFreezeMs, PHONE_BACKGROUND_FREEZE_MS), silentMediaMs = SILENT_MEDIA_MS } = {}) {
+  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = null, browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS, phoneShownIdleMs = Math.min(shownIdleMs, PHONE_SHOWN_IDLE_MS), phoneUnwatchedMediaPauseMs = Math.min(unwatchedMediaPauseMs, PHONE_UNWATCHED_MEDIA_PAUSE_MS), phoneBackgroundFreezeMs = Math.min(backgroundFreezeMs, PHONE_BACKGROUND_FREEZE_MS), silentMediaMs = SILENT_MEDIA_MS } = {}) {
     this.root = root;
+    this.chipScreenRefused = null;
+    const makeChromium = () => new HostChromium(root, {
+      appStorageRoot,
+      screen: { refused: this.chipScreenRefused, onRefuse: reason => { this.chipScreenRefused = reason; } },
+    });
+    const ownChromium = chromium ?? makeChromium();
     this.personIdleMs = personIdleMs; this.backgroundIdleMs = backgroundIdleMs;
     this.shownIdleMs = shownIdleMs; this.unwatchedMediaPauseMs = unwatchedMediaPauseMs;
     this.backgroundFreezeMs = backgroundFreezeMs;
@@ -331,7 +337,7 @@ export class KernelBrowserHost {
     this.leavingProbes = new WeakMap();
     this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), away: command => Boolean(this.leavingFrame(command)), sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
     this.retiredEpochs = new Map();
-    this.chromium = chromium;
+    this.chromium = ownChromium;
     // MP-08/MP-10/MP-11 (§2b): the native Chrome window binding and its input arbiter.
     this.chromeWindows = new ChromeWindows(this,{inventory:(display,pid,isCurrent)=>nativeWindowInventory({display,pid,isCurrent})});
     this.arbiter = new InputArbiter(this, this.chromeWindows);
@@ -343,7 +349,7 @@ export class KernelBrowserHost {
     this.launchFailures = 0;
     this.startRefusal = null;
     // Row 548: only a host that built its own Chromium can build another.
-    this.chromiumFactory = chromiumFactory ?? (arguments[1]?.chromium ? null : () => new HostChromium(root, { appStorageRoot }));
+    this.chromiumFactory = chromiumFactory ?? (arguments[1]?.chromium ? null : makeChromium);
     this.recovery = new BrowserRecovery(this);
     this.savedGroups = [];
     this.generation = 0;
@@ -1367,10 +1373,17 @@ export class KernelBrowserHost {
     if (!this.chromiumFactory) return null;
     lifecycleLog('chromium_rebuild after repeated launch failures');
     return this.serial(async () => {
+      const refused = this.chipScreenRefused ?? this.chromium?.desktop?.refused ?? null;
+      if (refused) this.chipScreenRefused = refused;
       await this.stopNow({ recovering: true }).catch(() => {});
       this.stopped = false;
       this.chromium = this.chromiumFactory();
-      if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
+      if (this.chromium.desktop) {
+        if (this.chipScreenRefused && !this.chromium.desktop.refused) {
+          this.chromium.desktop.refuseChipScreen?.(this.chipScreenRefused);
+        }
+        this.chromium.desktop.browser = () => this.browser;
+      }
     }).catch(() => {});
   }
   // Row 691: Chrome restores saved popups by URL without window.opener (postMessage and window.close()

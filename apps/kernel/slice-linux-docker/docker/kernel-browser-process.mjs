@@ -60,7 +60,8 @@ export const launchFlagVisibility = {
   '--enable-unsafe-extension-debugging': 'none (the tab-groups component extension is not reachable from a page)',
   '--allowlisted-extension-id': 'none (allowlists only the kernel tab-groups component extension for chrome.tabCapture; unreachable from pages)',
   '--disable-blink-features': 'navigator.webdriver is false like a Chrome a person starts',
-  '--enable-unsafe-swiftshader': 'WebGL exists on a host without a GPU (SwiftShader); a real GPU still wins (listed: webgl)',
+  '--enable-unsafe-swiftshader': 'WebGL exists on a host without a GPU (SwiftShader); omitted on a verified chip screen (listed: webgl)',
+  '--enable-gpu-rasterization': 'GPU rasterization on a verified chip-backed private desktop (listed: webgl)',
   '--enable-features': 'media capabilities: hardware video decode where VA-API exists; overlay scrollbars (a page sees no scrollbar gutter, as on a Mac)',
   '--window-size': 'window and screen geometry (listed: screen, window.size)',
   '--headless': 'headless Chrome: HeadlessChrome User-Agent and no pointer; countered by --user-agent and --blink-settings',
@@ -73,7 +74,7 @@ export const launchFlagVisibility = {
 
 // MP-08/MP-10: a private owned window renders at the viewer's device scale
 // natively (emulated view scaling renders text differently from CDP).
-export function launchArguments(profile, headless, display = false, scale = 1, videoDecode = [], identity = [], ownedDesktop = false, platformDisableFeatures = [], windowLayout = null) {
+export function launchArguments(profile, headless, display = false, scale = 1, videoDecode = [], identity = [], ownedDesktop = false, platformDisableFeatures = [], windowLayout = null, chipScreen = false) {
   const initialSize = windowLayout ?? geometry;
   // Chrome takes the last --enable-features, so the decode features and the overlay scrollbars travel in one flag. Overlay scrollbars
   // take no room: a page sized to 100vw (a banner, an ad) fits the window instead of scrolling sideways, as it does in the Chrome of
@@ -100,8 +101,8 @@ export function launchArguments(profile, headless, display = false, scale = 1, v
     // The pipe marks the browser as automation-controlled (navigator.webdriver true), which sites such as Google
     // sign-in answer with "This browser or app may not be secure". The person drives this browser like any Chrome.
     "--disable-blink-features=AutomationControlled",
-    // Without a usable GPU Chromium refuses WebGL unless software GL is opted in; real GPUs still win.
-    "--enable-unsafe-swiftshader", `--enable-features=${features.join(",")}`,
+    // On a verified chip-backed desktop use GPU rasterization without SwiftShader; on software/headless keep SwiftShader for WebGL.
+    ...(chipScreen && !headless ? ["--enable-gpu-rasterization"] : ["--enable-unsafe-swiftshader"]), `--enable-features=${features.join(",")}`,
     `--window-size=${initialSize.width},${initialSize.height+(display?chromeBandHeight:0)}`, ...(headless ? ["--headless=new"] : []),
     // Ordinary hidden tabs use Chrome's native background throttling; watched and agent-active tabs stay unthrottled per-tab via holdBackground().
     // MP-08/MP-10: remote panels have no shared physical LCD subpixel order.
@@ -133,7 +134,7 @@ export function ownedBrowserPid(processInfo, owned) {
 }
 
 export class HostChromium {
-  constructor(root, { environment = process.env, appStorageRoot } = {}) {
+  constructor(root, { environment = process.env, appStorageRoot, desktop, screen } = {}) {
     this.root = root;
     this.appStorageRoot = appStorageRoot;
     this.environment = environment;
@@ -145,8 +146,10 @@ export class HostChromium {
     // A resized browser window must remain inside its owned screen. Its page
     // renders at native density; screenshot DPR does not enlarge this desktop.
     // Headless Linux has no owned X11 desktop and keeps native displayGeometry.dpr (2x).
-    this.desktop = process.platform === "linux" && environment.CHARIOX_KERNEL_BROWSER_HEADLESS !== "1" ? new LinuxOwnedDesktop(root, { environment,
-      size:{width:pageBound.headed.side,height:pageBound.headed.side+chromeBandHeight} }) : null;
+    this.desktop = desktop !== undefined
+      ? desktop
+      : (process.platform === "linux" && environment.CHARIOX_KERNEL_BROWSER_HEADLESS !== "1" ? new LinuxOwnedDesktop(root, { environment,
+        size:{width:pageBound.headed.side,height:pageBound.headed.side+chromeBandHeight}, screen }) : null);
     // MP-08/MP-10: on the shared owned desktop Chromium is one window at the
     // desktop's scale; only a private owned display may rescale it.
     this.scale = this.desktop ? 1 : geometry.dpr;
@@ -239,6 +242,7 @@ export class HostChromium {
       catch(error){await this.display.close();this.display=null;throw error;}
     }
     let child;
+    let chipScreen = false;
     try {
       const temporary = this.desktop?.runtime ?? (this.browserUser ? await this.browserUser.directory('temporary') : this.root);
       if (process.platform === 'linux' && !this.browserUser) {
@@ -248,6 +252,7 @@ export class HostChromium {
       const headless = headlessLaunch(process.platform, environment);
       const identity = headless ? headlessIdentityArguments(process.platform, await readBrowserMajor(binary, environment)) : [];
       const ownedDesktop = Boolean(this.desktop?.binding());
+      chipScreen = this.desktop?.binding()?.screen === 'chip';
       const headed = Boolean(ownedDesktop || this.display);
       const initialWindow = Number.isSafeInteger(windowLayout?.width) && Number.isSafeInteger(windowLayout?.height)
         && windowLayout.width >= 320 && windowLayout.height >= 200
@@ -256,7 +261,7 @@ export class HostChromium {
       this.launchWindowSize = initialWindow;
       const args = launchArguments(profile,
         headless, featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY",environment) || featureOn("CHARIOX_KERNEL_BROWSER_MIRROR",environment), ownedDesktop ? 1 : this.scale,
-        platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures(), initialWindow);
+        platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures(), initialWindow, chipScreen);
       this.policy = (this.browserUser || process.platform === "linux" && linux.policyNamespaceAvailable()) ? "managed" : "unavailable";
       if (process.platform === "linux" && this.appStorageRoot && this.policy !== "managed") throw new Error("MP-11: browser isolation unavailable; run Chariox browser Setup to enable private namespaces");
       if (this.policy === "managed") linux.requirePivotRoot();
@@ -401,6 +406,11 @@ export class HostChromium {
     }
     catch(startupError){
       launchState.stopping = true;
+      if (chipScreen && this.desktop) {
+        this.desktop.refuseChipScreen?.('browser_start_failed');
+        await this.stop(this.connection, { preserveDesktop: false });
+        return this.start({ preserveDesktop: false, windowLayout });
+      }
       await this.stop(this.connection, { preserveDesktop: keepDesktop });
       const code=browserLaunchFailureReason(startupStderr,spawnCode,startupError?.code);startupStderr='';
       // Once per failed launch, class only: the startup text itself is never logged.
