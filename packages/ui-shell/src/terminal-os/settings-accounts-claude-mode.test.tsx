@@ -8,6 +8,8 @@ import { createRoot } from "react-dom/client"
 import { clearProviderRegistry, createStore, setProviderRegistry, type OutlineKernel } from "@chariox/terminal-domain"
 import { providerAccountsResource, ProviderAccountsRegistry } from "@chariox/terminal-domain/provider-accounts"
 import { Accounts } from "./settings-accounts.js"
+import { designSystemStyles } from "../styles/design-system.js"
+import { phoneServiceStyles } from "./phone-service-styles.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 const kernel = { id: "k1", name: "Machine", connectivity: { state: "connected", protocol: 1177 } } as unknown as OutlineKernel
@@ -113,4 +115,17 @@ test("Row 3419: Claude accounts show Standard/Interactive choice with exact info
   })
   assert.ok(claudeGroup.querySelector('[data-account-claude-mode="interactive"]'))
   assert.equal(interactiveRadio.checked, true)
+})
+
+test("Row 3419 phone: .ds-radio stays 16x16 circular and phone-service-styles excludes radio inputs from 44px min-height", () => {
+  assert.match(
+    designSystemStyles,
+    /\.ds-radio\s*\{[^}]*width:\s*calc\(var\(--px\)\*16\);[^}]*height:\s*calc\(var\(--px\)\*16\);[^}]*min-width:\s*calc\(var\(--px\)\*16\);[^}]*min-height:\s*calc\(var\(--px\)\*16\);/,
+  )
+  assert.doesNotMatch(
+    phoneServiceStyles,
+    /input:not\(\[type=checkbox\]\)/,
+    "phone touch-target rules must exclude [type=radio] alongside [type=checkbox] so radios do not stretch into 16x44 ovals",
+  )
+  assert.match(phoneServiceStyles, /input:not\(\[type=checkbox\],\[type=radio\]\)/)
 })

@@ -118,7 +118,7 @@ to   { opacity: 1; }}
 @media (max-width: 700px) {
   .ds-info-trigger {min-width: var(--touch-target);min-height: var(--touch-target);}
 }
-.ds-radio {appearance: none;-webkit-appearance: none;display: inline-block;flex: none;width: calc(var(--px)*16);height: calc(var(--px)*16);margin: 0;border: calc(var(--px)*1.5) solid color-mix(in srgb, var(--line) 82%, var(--ink));border-radius: 50%;background: transparent;cursor: var(--cursor-pointer);transition: border-color var(--desk-slide-duration), background var(--desk-slide-duration), box-shadow var(--desk-slide-duration);}
+.ds-radio {appearance: none;-webkit-appearance: none;display: inline-block;flex: none;width: calc(var(--px)*16);height: calc(var(--px)*16);min-width: calc(var(--px)*16);min-height: calc(var(--px)*16);margin: 0;border: calc(var(--px)*1.5) solid color-mix(in srgb, var(--line) 82%, var(--ink));border-radius: 50%;background: transparent;cursor: var(--cursor-pointer);transition: border-color var(--desk-slide-duration), background var(--desk-slide-duration), box-shadow var(--desk-slide-duration);}
 .ds-radio:hover:not(:disabled) {border-color: var(--ink, var(--text));}
 .ds-radio:checked {border-color: var(--accent);background: var(--accent);box-shadow: inset 0 0 0 calc(var(--px)*3) var(--paper, var(--panel));}
 .ds-radio:focus-visible {outline: calc(var(--px)*2) solid var(--accent);outline-offset: calc(var(--px)*2);}
