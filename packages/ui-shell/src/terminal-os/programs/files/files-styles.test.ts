@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { filesStyles } from "./files-styles.js"
+import { filesStyles, phoneFilesStyles } from "./files-styles.js"
 
 function containerBlock(css: string, query: string): string {
   const start = css.indexOf(query)
@@ -35,4 +35,15 @@ test("Row 1661: narrow Files drawer wraps toolbar buttons without sideways scrol
   const previewRule = /\.files-column\.files-preview\s*\{([^}]*)\}/.exec(narrow)
   assert.ok(previewRule, "narrow files-window container must size the preview column")
   assert.match(previewRule[1]!, /max-width:\s*100%/, "narrow preview column must stay inside the drawer")
+})
+
+test("row 2714: phone Files Sync, Transfers, and Trash Undo controls meet 44px touch targets without :has()", () => {
+  const phone = containerBlock(phoneFilesStyles, "@media (max-width: 700px)")
+  assert.match(phone, /\.files-trashed\s+\[data-files-undo\]/, "covers Trash Undo button")
+  assert.match(phone, /\.files-sync-panel\s+\.files-sync-conflict-name/, "covers Sync conflict name button")
+  assert.match(phone, /\.files-sync-panel\s+\.files-sync-list-item/, "covers Sync list item button")
+  assert.match(phone, /\.files-sync-panel\s+\.files-sync-field\s+:is\(input,\s*select\)/, "covers Sync form inputs/selects")
+  assert.match(phone, /\.files-sync-panel\s+:is\(\.files-sync-conflict-actions,\s*\.files-sync-actions\)/, "covers Sync action buttons")
+  assert.match(phone, /\.files-transfers\s+:is\(/, "covers Transfers Cancel button")
+  assert.doesNotMatch(phone, /:has\(/, "phoneFilesStyles uses no :has()")
 })
