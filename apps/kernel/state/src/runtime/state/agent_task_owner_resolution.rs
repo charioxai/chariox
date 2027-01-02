@@ -114,7 +114,7 @@ impl KernelRuntimeState {
                     let (mut context, attachments) = match self
                         .owned
                         .durable_state_store
-                        .unsent_task_prompt(&next.task_id)?
+                        .unsent_task_prompt(&next.task_id, task.blocked_revision)?
                     {
                         Some(unsent) => (unsent.text, unsent.attachments),
                         None => (

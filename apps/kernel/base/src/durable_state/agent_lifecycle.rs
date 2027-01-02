@@ -731,13 +731,18 @@ impl DurableKernelStateStore {
     }
 
     /// Original prompt text and attachments saved for a pre-start timeout task that never reached
-    /// a provider, so Resume sends the exact user words and files whole.
-    pub fn unsent_task_prompt(&self, task: &str) -> Result<Option<UnsentTaskPrompt>, DaemonError> {
+    /// a provider at `revision`, so Resume sends the exact user words and files whole only for
+    /// that blocked revision.
+    pub fn unsent_task_prompt(
+        &self,
+        task: &str,
+        revision: u64,
+    ) -> Result<Option<UnsentTaskPrompt>, DaemonError> {
         let payload = self
             .lock_connection("agent.lifecycle.unsent_task_prompt")?
             .query_row(
-                "SELECT payload FROM agent_unsent_prompts WHERE task_id=?1",
-                [task],
+                "SELECT payload FROM agent_unsent_prompts WHERE task_id=?1 AND blocked_revision=?2",
+                params![task, sql_integer(revision)?],
                 |row| row.get::<_, String>(0),
             )
             .optional()

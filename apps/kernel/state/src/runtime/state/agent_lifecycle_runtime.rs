@@ -287,7 +287,7 @@ impl KernelRuntimeOwnedState {
                 })
                 .or_else(|| {
                     self.durable_state_store
-                        .unsent_task_prompt(&task.task_id)
+                        .unsent_task_prompt(&task.task_id, task.blocked_revision)
                         .ok()
                         .flatten()
                         .map(|unsent| unsent.text)

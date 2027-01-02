@@ -2522,3 +2522,504 @@ async fn row2784_stalled_history_disk_queued_prompt_notice_does_not_block_retry(
     .await;
     assert!(room.queued(agent).is_empty(), "queued prompt runs once");
 }
+
+/// Row 2784: once a pre-start-timeout task has been resumed and reached a provider, a later block
+/// at a higher `blocked_revision` must resume with normal continuation text rather than re-sending
+/// the stale original prompt words and attachments from the earlier pre-start timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_resume_after_later_block_revision_does_not_resend_stale_unsent_prompt() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let room = Room::with_config(1, config);
+    let agent = &room.agents[0];
+
+    room.submit(agent, "warm up", false)
+        .await
+        .unwrap()
+        .expect("initial turn starts");
+    let old_run = room
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&room.session, agent)
+        .expect("initial run exists");
+    room.runtime
+        .settle_owned_provider_prompt(&room.session, old_run.id(), true, false, true)
+        .await
+        .unwrap();
+
+    {
+        let mut agents = room.runtime.owned.agent_store.write();
+        let mut updated = agents.get_agent(agent).unwrap();
+        updated.set_model(Some("row2784-revision-updated-model".into()));
+        agents.restore_agent(updated);
+    }
+    room.runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(old_run.id())
+        .unwrap();
+
+    let probe = room
+        .runtime
+        .observe_provider_history_write_for_test(old_run.id());
+    struct ReleaseWrite(Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release_probe = ReleaseWrite(Arc::clone(&probe.resume));
+    room.runtime
+        .apply_owned_structured_output_batch(
+            &room.session,
+            old_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("row2784-revision-hold".into()),
+                    bytes: b"still saving".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(PROMPT_ANSWER, probe.reached.notified())
+        .await
+        .expect("old run history write must reach hold probe");
+
+    let attachment = crate::session::PromptAttachment::new(
+        "file:///tmp/r2784-revision.txt",
+        "text/plain",
+        Some("r2784-revision.txt".to_string()),
+    )
+    .with_contents_base64("UjI3ODRfT05DRV9PTkxZCg==");
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: room.session.clone(),
+        prompt: crate::session::PromptQueueItem::new(
+            "row2784-revision-prompt",
+            &room.attachment,
+            agent,
+            "R2784_ORIGINAL_WORDS_SEND_ONCE_ONLY",
+            crate::session::PromptStatus::Queued,
+        )
+        .with_attachments(vec![attachment.clone()]),
+        force_queue: false,
+        refresh_projection: true,
+    };
+
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_history_flush_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let submitted = tokio::time::timeout(
+        Duration::from_secs(2),
+        room.runtime.submit_prepared_prompt(prepared),
+    )
+    .await
+    .expect("timed-out pre-start returns")
+    .expect("timed-out pre-start settles as blocked task");
+    drop(timeout_guard);
+    let PromptSubmissionOutcome::Started { prompt } = &submitted.outcome else {
+        panic!("expected settled turn outcome, got {:?}", submitted.outcome);
+    };
+
+    // Clear the hold and Resume once: the original prompt words and attachment are delivered.
+    probe.resume.notify_one();
+    room.runtime
+        .flush_provider_history(old_run.id())
+        .await
+        .unwrap();
+    let agent_instance = room.runtime.owned.agent_store.get_agent(agent).unwrap();
+    room.runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("first resumed turn becomes active", || {
+        room.active(agent).is_some()
+    })
+    .await;
+    let first_resumed = {
+        let session = room
+            .runtime
+            .owned
+            .session_store
+            .get_session(&room.session)
+            .unwrap();
+        room.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .expect("first resumed prompt active")
+    };
+    assert!(
+        first_resumed
+            .prompt()
+            .contains("R2784_ORIGINAL_WORDS_SEND_ONCE_ONLY"),
+        "first Resume must deliver original words: {:?}",
+        first_resumed.prompt()
+    );
+    assert_eq!(
+        first_resumed.attachments(),
+        std::slice::from_ref(&attachment),
+        "first Resume must deliver original attachment"
+    );
+
+    // The resumed turn ran on the provider and then blocked again at blocked_revision = 2
+    // (for example via `chariox.events.blocked`) before the provider turn ended.
+    let task_before_second_block = room
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("task still exists");
+    room.runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Block {
+            task: task_before_second_block.task_id.clone(),
+            prompt: task_before_second_block.prompt_id.clone(),
+            reason: "later block after provider ran".into(),
+        })
+        .unwrap();
+    let active_run = room
+        .runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&room.session, agent)
+        .expect("resumed run exists");
+    room.runtime
+        .settle_owned_provider_prompt(&room.session, active_run.id(), true, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        room.active(agent),
+        None,
+        "first resumed turn must finish before the second Resume"
+    );
+    let reblocked = room
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("reblocked task exists");
+    assert_eq!(reblocked.state, ExecutionState::Blocked);
+    assert!(
+        reblocked.blocked_revision > task_before_second_block.blocked_revision,
+        "second block must advance blocked_revision"
+    );
+    assert!(
+        room.runtime
+            .owned
+            .durable_state_store
+            .unsent_task_prompt(&reblocked.task_id, reblocked.blocked_revision)
+            .unwrap()
+            .is_none(),
+        "stale unsent prompt from earlier revision must not match new blocked_revision"
+    );
+
+    // Pressing Resume at the later blocked_revision must NOT re-send the stale original prompt
+    // words or attachment from blocked_revision = 1.
+    room.runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("second resumed turn becomes active", || {
+        room.active(agent).is_some()
+    })
+    .await;
+    let second_resumed = {
+        let session = room
+            .runtime
+            .owned
+            .session_store
+            .get_session(&room.session)
+            .unwrap();
+        room.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .expect("second resumed prompt active")
+    };
+    assert_ne!(
+        second_resumed.id(),
+        first_resumed.id(),
+        "second Resume must dispatch a new continuation turn"
+    );
+    assert!(
+        second_resumed
+            .prompt()
+            .contains("later block after provider ran"),
+        "later Resume must use task_resume_text, got: {:?}",
+        second_resumed.prompt()
+    );
+    assert!(
+        !second_resumed
+            .prompt()
+            .contains("R2784_ORIGINAL_WORDS_SEND_ONCE_ONLY"),
+        "later Resume must not re-send stale original user words: {:?}",
+        second_resumed.prompt()
+    );
+    assert!(
+        second_resumed.attachments().is_empty(),
+        "later Resume must not re-send stale attachments: {:?}",
+        second_resumed.attachments()
+    );
+}
+
+/// Row 2784: if a goal task's first Resume hits a second pre-start timeout, `agent_unsent_prompts`
+/// carries forward the clean original prompt text and attachments without saving appended
+/// `goal_continuation_context` back into the stored unsent prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2784_repeat_pre_start_timeout_keeps_clean_unsent_prompt_without_doubling_goal_context()
+{
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, UnsentTaskPrompt};
+    let workspace = crate::test_support::TestWorktree::new("row2784-repeat-goal");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "dev-stub".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment_rec = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2784-repeat-goal",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::clone(&app),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let runtime = router.runtime_state();
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment_rec.id().to_string();
+
+    let attachment = crate::session::PromptAttachment::new(
+        "file:///tmp/r2784-repeat-goal.txt",
+        "text/plain",
+        Some("r2784-repeat-goal.txt".to_string()),
+    )
+    .with_contents_base64("UjI3ODRfR09BTF9DT05URU5UCg==");
+    let original_text = "R2784_REPEAT_GOAL_ORIGINAL_WORDS";
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: session_id.clone(),
+        prompt: crate::session::PromptQueueItem::new(
+            "row2784-repeat-goal-prompt",
+            &attachment_id,
+            &agent_id,
+            format!("/goal {original_text}"),
+            crate::session::PromptStatus::Queued,
+        )
+        .with_attachments(vec![attachment.clone()]),
+        force_queue: false,
+        refresh_projection: true,
+    };
+    let submitted = runtime
+        .submit_prepared_prompt(prepared)
+        .await
+        .expect("initial goal prompt starts");
+    let PromptSubmissionOutcome::Started { prompt } = &submitted.outcome else {
+        panic!("expected started outcome, got {:?}", submitted.outcome);
+    };
+    let old_run = runtime
+        .owned
+        .provider_store
+        .get_run_for_agent(&session_id, &agent_id)
+        .expect("initial run exists");
+    // Place the admitted goal task in Blocked with a clean unsent prompt at its current
+    // blocked_revision, settle the active turn so the agent is idle, and mark the run stale
+    // so Resume must start a fresh run.
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Block {
+            task: prompt.id().to_string(),
+            prompt: prompt.id().to_string(),
+            reason: "pre-start timeout".into(),
+        })
+        .unwrap();
+    runtime
+        .settle_owned_provider_prompt(&session_id, old_run.id(), false, false, true)
+        .await
+        .unwrap();
+    let first_task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("first blocked goal task exists");
+    assert!(
+        first_task.goal.is_some(),
+        "goal must be admitted before repeat pre-start timeout"
+    );
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(Operation::RecordUnsentTaskPrompt {
+            task: first_task.task_id.clone(),
+            blocked_revision: first_task.blocked_revision,
+            prompt: UnsentTaskPrompt {
+                text: original_text.to_string(),
+                attachments: vec![attachment.clone()],
+            },
+        })
+        .unwrap();
+    {
+        let mut agents = runtime.owned.agent_store.write();
+        let mut updated = agents.get_agent(&agent_id).unwrap();
+        updated.set_model(Some("row2784-repeat-goal-model".into()));
+        agents.restore_agent(updated);
+    }
+    runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(old_run.id())
+        .unwrap();
+
+    // Hold old_run's provider history flush so Resume hits a second pre-start timeout
+    // without holding `app.lock()` in the same task.
+    let probe = runtime.observe_provider_history_write_for_test(old_run.id());
+    struct ReleaseWrite(Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release_probe = ReleaseWrite(Arc::clone(&probe.resume));
+    runtime
+        .apply_owned_structured_output_batch(
+            &session_id,
+            old_run.id(),
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("row2784-repeat-goal-hold".into()),
+                    bytes: b"still saving".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(PROMPT_ANSWER, probe.reached.notified())
+        .await
+        .expect("old run history write must reach hold probe");
+
+    let timeout_guard =
+        crate::runtime::state::prompt_dispatch::override_pre_start_history_flush_timeout_for_test(
+            Duration::from_millis(120),
+        );
+    let agent_instance = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    tokio::time::timeout(
+        PROMPT_ANSWER,
+        runtime.resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        ),
+    )
+    .await
+    .expect("repeat pre-start timeout Resume must return promptly")
+    .unwrap();
+    drop(timeout_guard);
+
+    let second_task = runtime
+        .owned
+        .durable_state_store
+        .agent_task(prompt.id())
+        .unwrap()
+        .expect("second blocked task exists");
+    assert_eq!(second_task.state, ExecutionState::Blocked);
+    assert!(second_task.blocked_revision > first_task.blocked_revision);
+    let stored = runtime
+        .owned
+        .durable_state_store
+        .unsent_task_prompt(&second_task.task_id, second_task.blocked_revision)
+        .unwrap()
+        .expect("clean unsent prompt carried forward to second blocked_revision");
+    assert_eq!(
+        stored.text, original_text,
+        "repeat pre-start timeout must keep clean original prompt text in agent_unsent_prompts"
+    );
+    assert!(
+        !stored.text.contains("Continue the owner's original goal"),
+        "repeat pre-start timeout must not save appended goal_continuation_context back into agent_unsent_prompts: {:?}",
+        stored.text
+    );
+    assert_eq!(stored.attachments, vec![attachment.clone()]);
+
+    // Clear the history hold and Resume: clean original words + attachment deliver once with a single goal block.
+    probe.resume.notify_one();
+    runtime.flush_provider_history(old_run.id()).await.unwrap();
+    runtime
+        .resolve_blocked_task_command(
+            &agent_instance,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap();
+    until("resumed goal turn becomes active", || {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .is_some()
+    })
+    .await;
+    let delivered = {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &agent_id)
+            .expect("delivered goal prompt active")
+    };
+    assert!(
+        delivered.prompt().contains(original_text),
+        "delivered goal prompt must contain original words: {:?}",
+        delivered.prompt()
+    );
+    assert_eq!(
+        delivered
+            .prompt()
+            .matches("Continue the owner's original goal")
+            .count(),
+        1,
+        "goal continuation context must appear once, not doubled: {:?}",
+        delivered.prompt()
+    );
+    assert_eq!(delivered.attachments(), std::slice::from_ref(&attachment));
+}

@@ -729,6 +729,7 @@ impl KernelRuntimeState {
                 )? {
                     if task.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
                     {
+                        let prev_blocked_revision = task.blocked_revision;
                         let crate::durable_state::agent_lifecycle::Outcome::Task(blocked) =
                             self.owned.durable_state_store.agent_lifecycle(
                                 crate::durable_state::agent_lifecycle::Operation::BlockInterrupted {
@@ -740,16 +741,27 @@ impl KernelRuntimeState {
                         else {
                             unreachable!()
                         };
-                        self.owned.durable_state_store.agent_lifecycle(
-                            crate::durable_state::agent_lifecycle::Operation::RecordUnsentTaskPrompt {
-                                task: blocked.task_id.clone(),
-                                blocked_revision: blocked.blocked_revision,
-                                prompt: crate::durable_state::agent_lifecycle::UnsentTaskPrompt {
-                                    text: prompt.prompt().to_string(),
-                                    attachments: prompt.attachments().to_vec(),
+                        let unsent_prompt = if prev_blocked_revision == 0 {
+                            Some(crate::durable_state::agent_lifecycle::UnsentTaskPrompt {
+                                text: prompt.prompt().to_string(),
+                                attachments: prompt.attachments().to_vec(),
+                            })
+                        } else {
+                            // Carry forward the original unsent user prompt cleanly across repeat
+                            // pre-start timeouts without saving appended continuation context back.
+                            self.owned
+                                .durable_state_store
+                                .unsent_task_prompt(&blocked.task_id, prev_blocked_revision)?
+                        };
+                        if let Some(unsent_prompt) = unsent_prompt {
+                            self.owned.durable_state_store.agent_lifecycle(
+                                crate::durable_state::agent_lifecycle::Operation::RecordUnsentTaskPrompt {
+                                    task: blocked.task_id.clone(),
+                                    blocked_revision: blocked.blocked_revision,
+                                    prompt: unsent_prompt,
                                 },
-                            },
-                        )?;
+                            )?;
+                        }
                         let state = self.clone();
                         tokio::spawn(async move {
                             let _ = state.announce_blocked_task(&blocked).await;
