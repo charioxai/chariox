@@ -433,3 +433,16 @@ test("row 2584: runAppInstallFollow formats failure heading with the App's human
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(updateFailures[0]?.heading, "Update Chariox Mail")
 })
+
+test("row 3229: an update that adds rights names only the new ones, in the kernel's words", () => {
+  const review = {
+    appId: "com.chariox.mail", version: "0.2.0",
+    capabilities: { clipboard: ["read", "write"], network: [{ origin: "https://api.example.com", methods: ["GET"] }] },
+    newRights: ["Write to your clipboard"],
+  }
+  const update = appInstallFromWire({ request_id: "u1", operation: "update", review })!
+  assert.deepEqual(appInstallSummary(update).access, ["Write to your clipboard"])
+  assert.equal(appInstallNoticeSummary(update).oneLine, "Update Mail? Write to your clipboard.")
+  // A first install still shows everything the App can reach.
+  assert.equal(appInstallSummary(appInstallFromWire({ request_id: "i1", operation: "install", review })!).access.length, 3)
+})

@@ -48,7 +48,9 @@ export function useWaitingAssistantSessions(): ReadonlySet<string> {
 }
 
 /** The passkey popup, its code loaded with the first prompt or failed install it shows: most pages never show one. */
-export const ChunkedPasskeyPopup = memo(function ChunkedPasskeyPopup({ state, machineName }: { readonly state: PasskeyPopupState; readonly machineName?: (kernelId: string) => string | undefined }) {
+export const ChunkedPasskeyPopup = memo(function ChunkedPasskeyPopup({ state: all, machineName }: { readonly state: PasskeyPopupState; readonly machineName?: (kernelId: string) => string | undefined }) {
+  // What waits in the Inbox opens no window by itself.
+  const state = useMemo(() => all.entries.some(entry => entry.inInbox === "waiting") ? { ...all, entries: all.entries.filter(entry => entry.inInbox !== "waiting") } : all, [all])
   const hub = usePasskeyHub()
   const store = hub?.installFailures ?? noInstallFailures
   const getFailureCount = useCallback(() => store.get().length, [store])
@@ -57,7 +59,7 @@ export const ChunkedPasskeyPopup = memo(function ChunkedPasskeyPopup({ state, ma
   // Review on a waiting approval asks again (`focus`), so it brings back a closed failure.
   const asking = [...state.entries.map(entry => entry.key), installFailureCount, state.focus?.nonce ?? 0].join(" ")
   // An App install waits for its owner and has no stripe to reopen it, so its failure stays until the reload, as the install popup does.
-  const install = installFailureCount > 0 || state.entries.some(entry => entry.prompt.kind === "app_install")
+  const install = installFailureCount > 0 || state.entries.some(entry => entry.prompt.kind === "app_install" && !entry.inInbox)
   return <LoadedPasskeyPopup state={state} asking={asking} install={install} machineName={machineName} />
 })
 

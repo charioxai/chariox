@@ -100,6 +100,7 @@ impl AppInstallControl {
                 update: target,
                 deployment: None,
                 owner_turn_consent: None,
+                asks_owner: false,
             };
             store
                 .reserve_app_install(&owner, &id, input, &digest, budget)

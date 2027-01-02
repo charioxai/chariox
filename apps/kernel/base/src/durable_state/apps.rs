@@ -142,6 +142,13 @@ impl DurableKernelStateStore {
         mutation: AppRegistryMutation,
     ) -> Result<AppRegistryOutcome, AppRegistryError> {
         validate_owner(owner_id)?;
+        let notifies_installations = matches!(
+            &mutation,
+            AppRegistryMutation::Commit { .. }
+                | AppRegistryMutation::Abort { .. }
+                | AppRegistryMutation::Uninstall { .. }
+                | AppRegistryMutation::ForgetData { .. }
+        );
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::App(Box::new(AppRegistryRequest {
@@ -155,7 +162,11 @@ impl DurableKernelStateStore {
                 message: error.to_string(),
             }
         })?;
-        Ok(result?)
+        let outcome = result?;
+        if notifies_installations {
+            self.kernel_resource_changes.notify();
+        }
+        Ok(outcome)
     }
 
     pub fn get_app_installation(

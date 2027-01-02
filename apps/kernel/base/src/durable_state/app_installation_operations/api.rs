@@ -1,4 +1,5 @@
 //! Blocking calls retain their admission on the owning kernel task.
+use super::public_ops::PublicCommand;
 use super::*;
 
 impl DurableKernelStateStore {
@@ -22,14 +23,31 @@ impl DurableKernelStateStore {
         }
     }
     pub fn first_install(&self, command: Command) -> Result<Reply> {
+        let notifies_installations = matches!(
+            &command,
+            Command::Commit { .. }
+                | Command::Cancel { .. }
+                | Command::Finish { .. }
+                | Command::Public(
+                    PublicCommand::Fail { .. }
+                        | PublicCommand::Decide {
+                            accepted: false,
+                            ..
+                        }
+                )
+        );
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppInstallationOperation(Box::new(
                 AppInstallationOperationRequest { command, response },
             )))
             .map_err(|_| InstallOperationError::Storage)?;
-        crate::durable_state::await_writer_response(receiver)
-            .map_err(|_| InstallOperationError::CommitUnknown)?
+        let reply = crate::durable_state::await_writer_response(receiver)
+            .map_err(|_| InstallOperationError::CommitUnknown)??;
+        if notifies_installations {
+            self.kernel_resource_changes.notify();
+        }
+        Ok(reply)
     }
     pub fn begin_first_app_install(
         &self,
@@ -150,9 +168,29 @@ impl DurableKernelStateStore {
         request_id: &str,
         budget: AppOperationBudget,
     ) -> Result<InstallOperation> {
+        self.cancel_app_install(owner, request_id, false, budget)
+    }
+    /// A person or an agent stopped this install: a yes given to it before goes with it, and the
+    /// kernel does not try the same update again without asking.
+    pub fn cancel_app_install_as_asked(
+        &self,
+        owner: &str,
+        request_id: &str,
+        budget: AppOperationBudget,
+    ) -> Result<InstallOperation> {
+        self.cancel_app_install(owner, request_id, true, budget)
+    }
+    fn cancel_app_install(
+        &self,
+        owner: &str,
+        request_id: &str,
+        as_asked: bool,
+        budget: AppOperationBudget,
+    ) -> Result<InstallOperation> {
         match self.first_install(Command::Cancel {
             owner: owner.into(),
             request_id: request_id.into(),
+            as_asked,
             budget,
         })? {
             Reply::Operation(value) => Ok(value),

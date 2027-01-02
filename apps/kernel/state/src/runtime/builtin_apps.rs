@@ -28,6 +28,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Every install or update of a built-in App that this kernel begins has such an id.
+pub(crate) const BUILTIN_REQUEST_PREFIX: &str = "builtin-";
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 const BUILTIN_BUSY_MAX_ATTEMPTS: usize = 20;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -236,7 +238,7 @@ pub async fn ensure_builtin_apps_installed(
 }
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-async fn install_builtin_apps_in(
+pub(crate) async fn install_builtin_apps_in(
     dir: &Path,
     store: DurableKernelStateStore,
     control: AppControlService,
@@ -409,6 +411,54 @@ enum BuiltinState {
     },
 }
 
+/// Whether the shipped release may take the place of the installed one now. Never when the installed
+/// one is newer, for example from the Store, nor when its owner has already been asked about this
+/// release or a newer one. An unanswered question about an older release is taken back.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+async fn shipped_release_is_wanted(
+    store: &DurableKernelStateStore,
+    control: &AppControlService,
+    owner: &str,
+    installation_id: &str,
+    shipped_version: &str,
+    package_digest: &str,
+) -> Result<bool, String> {
+    use crate::runtime::store::is_newer_semver;
+    let (read_store, read_owner, installation) =
+        (store.clone(), owner.to_owned(), installation_id.to_owned());
+    let (installed, questions) = tokio::task::spawn_blocking(move || {
+        let installed = read_store
+            .get_app_installation(&read_owner, &installation)
+            .map_err(|error| format!("get_app_installation failed: {error:?}"))?;
+        let mut questions = read_store
+            .app_update_questions(&read_owner)
+            .map_err(|error| format!("app_update_questions failed: {error:?}"))?;
+        questions.retain(|question| question.installation_id == installation);
+        Ok::<_, String>((installed, questions))
+    })
+    .await
+    .map_err(|_| "builtin check task panicked".to_owned())??;
+    let installed_is_newer = installed
+        .active
+        .is_some_and(|active| is_newer_semver(&active.release.version, shipped_version));
+    if installed_is_newer
+        || questions.iter().any(|question| {
+            question.package_digest == package_digest
+                || is_newer_semver(&question.version, shipped_version)
+        })
+    {
+        return Ok(false);
+    }
+    for question in questions.iter().filter(|question| question.open) {
+        control
+            .installs()
+            .withdraw_question(owner, &question.request_id)
+            .await
+            .map_err(|error| format!("withdraw_question failed: {error:?}"))?;
+    }
+    Ok(true)
+}
+
 fn classify_builtin_state(
     store: &DurableKernelStateStore,
     owner: &str,
@@ -500,12 +550,27 @@ async fn install_one_builtin_app(
         BuiltinState::NeedsUpgrade {
             installation_id,
             expected_generation,
-        } => Some(
-            crate::durable_state::app_installation_operations::UpdateTarget {
-                installation_id,
-                expected_generation,
-            },
-        ),
+        } => {
+            let version = &verified.manifest().version;
+            if !shipped_release_is_wanted(
+                store,
+                control,
+                owner,
+                &installation_id,
+                version,
+                &package_digest,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            Some(
+                crate::durable_state::app_installation_operations::UpdateTarget {
+                    installation_id,
+                    expected_generation,
+                },
+            )
+        }
     };
 
     let missing = update_target.is_none().then(|| {
@@ -561,10 +626,11 @@ async fn install_one_builtin_app(
     .await;
 
     let request_id = format!(
-        "builtin-{}-{:08x}",
+        "{BUILTIN_REQUEST_PREFIX}{}-{:08x}",
         app_id.replace('.', "-"),
         rand::random::<u32>()
     );
+    let update = update_target.is_some();
     let operation = stage_builtin_archive(
         store,
         control,
@@ -576,6 +642,17 @@ async fn install_one_builtin_app(
     )
     .await
     .map_err(not_added)?;
+
+    // An update follows the rule of every App: the install service starts it, or asks the owner
+    // first when it adds rights.
+    if update {
+        control
+            .store_installs()
+            .begin(owner, &app_id, &verified.manifest().version, &request_id)
+            .handed_over();
+        control.installs().notify((owner.to_owned(), request_id));
+        return Ok(None);
+    }
 
     // Approve built-in install and start via lifecycle service.
     let approve_store = store.clone();
@@ -708,13 +785,14 @@ async fn stage_builtin_archive(
                         &install_owner,
                         &install_req_id,
                         crate::durable_state::app_installation_operations::InstallInput {
-                            source: Default::default(),
+                            source: chariox_app_runtime::installation::channel::AcquisitionSource::Library,
                             expected_upload_digest: None,
-                            session_id: "builtin".into(),
+                            session_id: String::new(),
                             upload_handle,
                             update: Some(target),
                             deployment: None,
                             owner_turn_consent: None,
+                            asks_owner: true,
                         },
                         &digest,
                         budget(),

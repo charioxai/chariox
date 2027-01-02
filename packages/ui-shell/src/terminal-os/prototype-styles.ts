@@ -132,8 +132,14 @@ export const prototypeStyles = `
 .terminal-os .settings-app-icon > :is(.icon, .app-icon-monochrome, .app-icon-monochrome-raster) { width: var(--size-18); height: var(--size-18); }
 .terminal-os .settings-app-identity { display: grid; flex: 1 1 auto; min-width: 0; gap: var(--size-1); text-align: left; }
 .terminal-os [data-settings-installed-app] { flex-wrap: wrap; }
-.terminal-os [data-settings-installed-app] > .settings-app-identity { flex-basis: calc(var(--px) * 120); }
+.terminal-os [data-settings-installed-app] > .settings-app-identity, .terminal-os .settings-app-row-main > .settings-app-identity { flex-basis: calc(var(--px) * 120); }
 .terminal-os .settings-app-meta { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .settings-kernel-management-row.settings-app-row.settings-app-row-with-failure { display: grid; align-items: stretch; gap: var(--size-4); }
+.terminal-os .settings-app-row-main { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--density-gap); min-width: 0; }
+.terminal-os .settings-app-auto-update-failure { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--density-gap); min-width: 0; padding-left: calc(var(--size-32) + var(--density-gap)); }
+.terminal-os .settings-app-auto-update-failure.has-more-menu { padding-right: calc(var(--density-row-compact) + var(--px) * 6); }
+.terminal-os .settings-app-auto-update-note { flex: 1 1 auto; min-width: 0; color: var(--muted); white-space: normal; }
+.terminal-os .settings-app-auto-update-failure > .settings-app-action { flex: 0 0 auto; }
 .terminal-os .desktop-add-icon { border-style: dashed; background: color-mix(in srgb, var(--panel) 88%, var(--accent-soft)); }
 .terminal-os .desktop-add-icon > .icon { width: calc(var(--px) * 35); height: calc(var(--px) * 35); }
 .terminal-os .desktop-tile-caption { position: relative; display: flex; width: 100%; min-width: 0; align-items: center; justify-content: center; gap: var(--size-4); padding: var(--size-1) var(--size-2) 0; }

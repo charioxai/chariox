@@ -15,6 +15,10 @@ export interface AppInstallPrompt {
 export const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
 export const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
 
+/** The names the kernel gives an update it begins by itself (`is_auto_update_request_id` there): its Store check, the check for Apps it can no longer run, and a new release of a built-in App. */
+export const kernelUpdatePrefixes = ["store-auto-update-", "store-contract-update-", "builtin-"]
+export const isKernelBegunUpdate = (requestId: string): boolean => kernelUpdatePrefixes.some(prefix => requestId.startsWith(prefix))
+
 export function appInstallFromWire(value: unknown): AppInstallPrompt | undefined {
   if (!record(value) || !text(value["request_id"]) || !record(value["review"]) || !text(value["review"]["appId"])) return undefined
   const operation = value["operation"]

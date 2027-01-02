@@ -10,6 +10,8 @@ import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host
 import { AgentTextsSetting } from "./agent-texts-setting.js"
 import { AppAgentRulesPopup, agentGroupsSummary } from "./app-agent-rules-popup.js"
 import { useAppAgentPermissions } from "./data/use-app-agent-permissions.js"
+import { newRightsSentence, waitsForOwner, type StoreInstallProgress } from "@chariox/terminal-domain/app-store"
+import { formatAutoUpdateFailureSentence, useAppAutoUpdateFailures, type AppAutoUpdateFailure } from "./data/use-app-auto-update-failures.js"
 import { useAppContractUpdate } from "./data/use-app-contract-update.js"
 import { useResource } from "./data/use-resource.js"
 import { DictationMenu } from "./dictation-menu.js"
@@ -99,12 +101,17 @@ function AppAgentPermissions({ navigator, kernel, installationId, name }: {
 
 const appRowName = (app: AppInstallationRecord) => app.name ?? appDisplayName(null, app.appId)
 
-const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp }: {
+const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp, autoUpdateFailure, inFlightInstall, retryingAutoUpdate, onRetryAutoUpdate, onApproveAutoUpdate }: {
   readonly kernel: OutlineKernel
   readonly app: AppInstallationRecord
   readonly navigator?: Navigator
   readonly openApp?: (kernelId: KernelId, app: RoomApp) => void
   readonly onUninstallApp?: (app: UninstallAppRequest) => void
+  readonly autoUpdateFailure?: AppAutoUpdateFailure
+  readonly inFlightInstall?: StoreInstallProgress
+  readonly retryingAutoUpdate?: boolean
+  readonly onRetryAutoUpdate?: () => void
+  readonly onApproveAutoUpdate?: () => void
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [rulesOpen, setRulesOpen] = useState(false)
@@ -124,6 +131,7 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
     installationId: app.installationId,
     appId: app.appId,
     title: name,
+    knownInFlight: inFlightInstall,
   })
   const updating = appUpdate.state.kind === "updating"
   const updateError = appUpdate.state.kind === "failed" || appUpdate.state.kind === "no-fitting-version"
@@ -144,16 +152,15 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
       ...(app.generation ? { generation: app.generation } : {}),
     })
   }
+  const showAutoUpdateFailure = Boolean(
+    !needsUpdate && app.hasActiveRelease && app.channel !== "dev" && autoUpdateFailure && onRetryAutoUpdate,
+  )
+  // "Try again" led to an update with new rights: they are named here, and Update here is the yes.
+  const retryAsks = !needsUpdate && !showAutoUpdateFailure && app.hasActiveRelease && inFlightInstall && onApproveAutoUpdate
+    && inFlightInstall.newRights.length > 0 && (waitsForOwner(inFlightInstall) || retryingAutoUpdate) ? inFlightInstall : null
+  const hasUpdateNote = showAutoUpdateFailure || Boolean(retryAsks)
   const hasMoreMenu = Boolean((canOpen || canUpdate) && canUninstall)
-  return (<>
-    <div
-      className="status-row settings-kernel settings-kernel-management-row settings-app-row"
-      data-settings-installed-app={app.installationId}
-      data-settings-app-id={app.appId}
-      data-settings-kernel={kernel.id}
-      data-has-view={String(app.hasView !== false)}
-      data-app-state={state}
-    >
+  const mainContent = (<>
     <InstalledAppIcon icon={app.icon ?? null} compact />
     <span className="settings-app-identity">
       <span className="settings-kernel-name">{name}</span>
@@ -172,7 +179,58 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
         </DictationMenu>
       ) : null}
     </span> : null}
+  </>)
+  const contractNewRights = appUpdate.state.kind === "update-available" && appUpdate.state.newRights?.length
+    ? appUpdate.state.newRights
+    : inFlightInstall && waitsForOwner(inFlightInstall)
+      ? inFlightInstall.newRights
+      : []
+  return (<>
+    <div
+      className={`status-row settings-kernel settings-kernel-management-row settings-app-row${hasUpdateNote ? " settings-app-row-with-failure" : ""}`}
+      data-settings-installed-app={app.installationId}
+      data-settings-app-id={app.appId}
+      data-settings-kernel={kernel.id}
+      data-has-view={String(app.hasView !== false)}
+      data-app-state={state}
+    >
+      {showAutoUpdateFailure ? (
+        <>
+          <div className="settings-app-row-main">{mainContent}</div>
+          <div className={`settings-app-auto-update-failure${hasMoreMenu ? " has-more-menu" : ""}`} data-settings-app-auto-update-failure={app.installationId}>
+            <small className="settings-app-auto-update-note">{formatAutoUpdateFailureSentence(app.version)}</small>
+            <button
+              type="button"
+              className="button-secondary settings-app-action"
+              data-action="retry-app-auto-update"
+              disabled={Boolean(retryingAutoUpdate)}
+              aria-label={`Try updating ${name} again`}
+              onClick={onRetryAutoUpdate}
+            >
+              {retryingAutoUpdate ? "Updating…" : "Try again"}
+            </button>
+          </div>
+        </>
+      ) : retryAsks ? (
+        <>
+          <div className="settings-app-row-main">{mainContent}</div>
+          <div className={`settings-app-auto-update-failure${hasMoreMenu ? " has-more-menu" : ""}`} data-settings-app-update-asks={app.installationId}>
+            <small className="settings-app-auto-update-note" data-new-rights={app.installationId}>{newRightsSentence(retryAsks.newRights)}</small>
+            <button
+              type="button"
+              className="button-secondary settings-app-action"
+              data-action="approve-app-auto-update"
+              disabled={Boolean(retryingAutoUpdate)}
+              aria-label={`Update ${name}`}
+              onClick={onApproveAutoUpdate}
+            >
+              {retryingAutoUpdate ? "Updating…" : "Update"}
+            </button>
+          </div>
+        </>
+      ) : mainContent}
     </div>
+    {canUpdate && contractNewRights.length > 0 && !updating ? <p className="settings-accounts-note" data-new-rights={app.installationId}>{newRightsSentence(contractNewRights)}</p> : null}
     {needsUpdate && updateError ? <p className="settings-accounts-note" data-settings-app-update-error={app.installationId}>{updateError}</p> : null}
     {app.hasActiveRelease ? <AppAgentPermissions navigator={navigator} kernel={kernel} installationId={app.installationId} name={name} /> : null}
     {rulesOpen && navigator && hasRules ? <AppAgentRulesPopup navigator={navigator} kernelId={kernel.id} app={app} name={name} onClose={() => setRulesOpen(false)} /> : null}
@@ -188,6 +246,12 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
   // Read remembered installations synchronously so reopening Settings > Apps renders them on the first frame.
   const installations = useResource(appInstallationsResource, kernel.id, undefined)
   const missing = useResource(builtinAppsMissingResource, kernel.id, undefined)
+  const refreshKey = installations.state === "data"
+    ? installations.data.map(app => `${app.installationId}:${app.generation ?? ""}:${app.version ?? ""}`).join("|")
+    : ""
+  const hasAutoUpdateRows = installations.state === "data"
+    && installations.data.some(app => app.hasActiveRelease && app.channel !== "dev")
+  const autoUpdate = useAppAutoUpdateFailures(navigator, kernel.id, refreshKey, hasAutoUpdateRows)
 
   useEffect(() => {
     if (!navigator) return
@@ -203,16 +267,25 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
     .sort((left, right) => appRowName(left).localeCompare(appRowName(right)) || left.installationId.localeCompare(right.installationId))
   return (
     <>
-      {visible.map(app => (
-        <InstalledAppRow
-          key={`${kernel.id}:${app.installationId}`}
-          kernel={kernel}
-          app={app}
-          navigator={navigator}
-          openApp={openApp}
-          onUninstallApp={onUninstallApp}
-        />
-      ))}
+      {visible.map(app => {
+        const failure = autoUpdate.failures.get(app.appId)
+        const inFlight = autoUpdate.inFlight.get(app.appId)
+        return (
+          <InstalledAppRow
+            key={`${kernel.id}:${app.installationId}`}
+            kernel={kernel}
+            app={app}
+            navigator={navigator}
+            openApp={openApp}
+            onUninstallApp={onUninstallApp}
+            autoUpdateFailure={failure}
+            inFlightInstall={inFlight}
+            retryingAutoUpdate={autoUpdate.retrying.has(app.appId)}
+            onRetryAutoUpdate={failure ? () => autoUpdate.retry(app.appId) : undefined}
+            onApproveAutoUpdate={inFlight && autoUpdate.retried.has(app.appId) ? () => autoUpdate.approve(inFlight) : undefined}
+          />
+        )
+      })}
       {missing.state === "data" && missing.data ? <p className="settings-accounts-note" data-builtin-apps-missing>{missing.data}</p> : null}
     </>
   )

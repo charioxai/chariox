@@ -16,7 +16,7 @@ use crate::{
     durable_state::{
         app_installation_operations::{
             InstallApprovalChallenge, InstallOperation, InstallOperationError, InstallPhase,
-            InstallReviewDisposition,
+            InstallReviewDisposition, OPEN_UPDATE_QUESTIONS, UNFINISHED_INSTALLS,
         },
         DurableKernelStateStore,
     },
@@ -41,9 +41,12 @@ use tokio::{
     task::{Id, JoinSet},
 };
 
-const OWNERS: usize = 32;
+/// Every operation the store admits has a place, so a waiting question never hides an install.
+const OWNERS: usize = (UNFINISHED_INSTALLS + OPEN_UPDATE_QUESTIONS) as usize;
 const JOBS: usize = 4;
 const RETRY: Duration = Duration::from_millis(500);
+/// How the id of every question about an App install or update begins.
+pub(crate) const QUESTION_PREFIX: &str = "app_install_";
 type Key = (String, String);
 #[derive(Clone)]
 pub struct AppInstallControl(Arc<Inner>);
@@ -214,7 +217,7 @@ impl AppInstallControl {
         }
     }
 
-    fn notify(&self, key: Key) {
+    pub(crate) fn notify(&self, key: Key) {
         if self.0.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -273,6 +276,7 @@ impl AppInstallControl {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        let answers = pump::answers_given(&mut state);
         for entry in state.entries.values() {
             entry.cancelled.store(true, Ordering::Release);
         }
@@ -283,6 +287,17 @@ impl AppInstallControl {
             while state.eviction.join_next().await.is_some() {}
             while state.tasks.join_next().await.is_some() {}
         });
+        // An answer that no pass has stored yet is stored now: nobody is asked twice after a restart.
+        // One that a finished task stored already is refused here, because its question is closed.
+        let deadline = Instant::now() + pump::DECISION_LIMIT;
+        for (challenge, accepted) in answers {
+            let limit = AppOperationBudget::from_supervisor(move || Instant::now() >= deadline);
+            let _ = self
+                .0
+                .shared
+                .store
+                .decide_app_install(challenge, accepted, limit);
+        }
     }
 }
 impl Drop for Inner {

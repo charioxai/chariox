@@ -144,6 +144,20 @@ pub(crate) fn read_declarations(
     Ok(declarations)
 }
 
+pub(crate) fn read_actions_document(
+    bytes: &[u8],
+    limits: &Limits,
+) -> Result<Vec<ActionDeclaration>> {
+    let document: ActionsDocument = read_json(
+        bytes,
+        limits.max_metadata_bytes,
+        limits,
+        ErrorCode::InvalidSchema,
+        false,
+    )?;
+    Ok(document.actions)
+}
+
 impl Declarations {
     /// `directed_events` is whether the manifest's kernel floor admits directed
     /// events: protocol 292 for v1, the `directed-events` feature for v2.

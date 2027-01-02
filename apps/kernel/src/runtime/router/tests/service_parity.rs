@@ -773,6 +773,106 @@ async fn row_1247_agent_reads_and_acts_on_the_notification_center() {
     assert!(passkey_rx.try_recv().is_err());
 }
 
+/// Row 3229: the owner's agent answers the question about an App update the kernel began, which is in no
+/// Room. An install question stays with the person: the agent may have begun that install itself.
+#[tokio::test]
+async fn row_3229_an_agent_of_the_owner_answers_an_update_question_but_no_install_question() {
+    let f = fixture("inbox-3229");
+    let ask = |request_id: &str, card: &str| {
+        let interaction = crate::session::RuntimeInteraction::for_kernel_operation(
+            card,
+            format!("install:{card}"),
+            "Update App",
+            "Board 1.1.0 asks for new rights:\n- Write to your clipboard",
+            vec![
+                crate::session::RuntimeInteractionChoice::new("approve", "Update", "approve", None),
+                crate::session::RuntimeInteractionChoice::new(
+                    "decline", "Not now", "decline", None,
+                ),
+            ],
+        )
+        .with_app_install(crate::local::AppInstallPresentation {
+            request_id: request_id.into(),
+            operation: crate::local::AppInstallPromptOperation::Update,
+            review: serde_json::json!({}),
+        })
+        .without_timeout();
+        f.router.runtime_state.create_kernel_operation_interaction(
+            crate::runtime::state::InteractionSurface::named("app_update"),
+            "",
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            interaction,
+        )
+    };
+    let mut update = ask("store-auto-update-3229", "app_install_3229a")
+        .await
+        .unwrap();
+    let mut asked_for = ask("asked-for-3229", "app_install_3229b").await.unwrap();
+    let act = |card: &str| {
+        f.inbox_tool(
+            serde_json::json!({ "action": "act", "card_ids": [card], "choice": "approve" }),
+        )
+    };
+    let refused = act("app_install_3229b").await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(asked_for.try_recv().is_err(), "the person is still asked");
+    act("app_install_3229a").await.unwrap();
+    assert_eq!(
+        update.try_recv().unwrap().explicit_choice(),
+        Some("approve")
+    );
+    assert!(f
+        .person_inbox()
+        .await
+        .iter()
+        .all(|card| card.card_id != "app_install_3229a"));
+
+    // The same press from a turn a guest wrote in is not the owner's yes.
+    let mut third = ask("store-auto-update-3229-c", "app_install_3229c")
+        .await
+        .unwrap();
+    let LocalDaemonResponse::SessionAttached { attachment } = f
+        .person_request(LocalDaemonRequest::AttachToSession(
+            crate::local::AttachToSessionRequest {
+                session_id: f.session_id.clone(),
+                client_id: "guest-turn-3229".into(),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("attached");
+    };
+    f.router
+        .app
+        .lock()
+        .await
+        .prompt_owner_submit_prepared_prompt(
+            &f.session_id,
+            crate::session::PromptQueueItem::new(
+                "guest-prompt-3229",
+                attachment.id(),
+                &f.agent_id,
+                "Update that App",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .unwrap();
+    f.router
+        .runtime_state
+        .note_someone_writes(
+            &f.session_id,
+            &f.agent_id,
+            Ok((crate::session::PromptWriter::Guest, None)),
+        )
+        .unwrap();
+    let refused = act("app_install_3229c").await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(third.try_recv().is_err(), "the person is still asked");
+}
+
 /// Row 1247: an App's `person_confirmed` card is the person's alone — both `notifications act`
 /// (Room agent) and the outside-agent `chariox inbox act` path (`ListInboxCards` +
 /// `RespondToInteraction`) list it person-only and refuse every choice, leaving only the person

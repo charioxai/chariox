@@ -41,6 +41,7 @@ impl CommandRouter {
                 && command.caller.connection_class == Some(KernelConnectionClass::ExternalAgent))
             && is_human_frontend_request(request)
             && !self.assistant_frontend_request(command, request)
+            && !self.runtime_state.answers_update_question_for_owner(command, request)
             // Ordinary owner agents can change only non-secret voice settings, and the live voice
             // only when no guest wrote in the turn.
             && !(voice_settings_open_to_agents(request)

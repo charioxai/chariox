@@ -141,7 +141,11 @@ impl CommandRouter {
     ) -> Result<Value, DaemonError> {
         let found = self.locate_card(reach, machine, card_id).await?;
         let request = action_request(&found.entry, choice, reply)?;
-        let answered = matches!(request, LocalDaemonRequest::RespondToInteraction(_));
+        let answered = matches!(
+            request,
+            LocalDaemonRequest::RespondToInteraction(_)
+                | LocalDaemonRequest::AnswerUserDomainInteraction(_)
+        );
         let response = self
             .dispatch_owner_parity_request(reach, NOTIFICATIONS, found.route.as_deref(), request)
             .await?;

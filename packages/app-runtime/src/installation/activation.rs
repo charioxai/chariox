@@ -78,14 +78,39 @@ impl AuthoritySet {
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .unwrap_or_default()
         }
+        // Every right by name: one added to the manifest later does not compile until it is an atom.
+        let Capabilities {
+            network,
+            clipboard: clipboards,
+            external_files,
+            workflows,
+            agents,
+            connections,
+            event_routing,
+            schedules,
+            workspace,
+            harnesses,
+            tcp,
+            sign_in: sign_ins,
+            voice,
+            device_camera,
+            device_sound,
+            contacts,
+        } = capabilities;
         let mut atoms = BTreeSet::new();
-        for destination in &capabilities.network {
+        for destination in network {
             for method in &destination.methods {
                 atoms.insert(format!("network:{} {}", destination.origin, word(method)));
             }
             for route in &destination.routes {
                 let cred = destination.credential.as_deref().unwrap_or_default();
                 let method = word(&route.method);
+                for host in &route.redirect_hosts {
+                    atoms.insert(format!(
+                        "credential-redirect:{} {cred} {method} {} {host}",
+                        destination.origin, route.path
+                    ));
+                }
                 if let Some(graphql) = &route.graphql {
                     for (field, safety) in &graphql.queries {
                         atoms.insert(format!(
@@ -116,16 +141,16 @@ impl AuthoritySet {
         let clipboard = |access: &ClipboardAccess| format!("clipboard:{}", word(access));
         let files = |access: &ExternalFileAccess| format!("files:{}", word(access));
         let asset = |kind: &str, access: &AssetAccess| format!("{kind}:{}", word(access));
-        atoms.extend(capabilities.clipboard.iter().map(clipboard));
-        atoms.extend(capabilities.external_files.iter().map(files));
-        atoms.extend(capabilities.workflows.iter().map(|a| asset("workflows", a)));
-        atoms.extend(capabilities.agents.iter().map(|a| asset("agents", a)));
-        for connection in &capabilities.connections {
+        atoms.extend(clipboards.iter().map(clipboard));
+        atoms.extend(external_files.iter().map(files));
+        atoms.extend(workflows.iter().map(|a| asset("workflows", a)));
+        atoms.extend(agents.iter().map(|a| asset("agents", a)));
+        for connection in connections {
             for action in &connection.actions {
                 atoms.insert(format!("connection:{}:{action}", connection.generator));
             }
         }
-        if let Some(routing) = &capabilities.event_routing {
+        if let Some(routing) = event_routing {
             atoms.insert(format!(
                 "event-routing-routes:{} {}",
                 routing.generator, routing.max_routes
@@ -134,22 +159,22 @@ impl AuthoritySet {
                 atoms.insert(format!("event-routing:{}:{event}", routing.generator));
             }
         }
-        if let Some(schedules) = &capabilities.schedules {
+        if let Some(schedules) = schedules {
             atoms.insert(format!("schedules-limit:{}", schedules.max_schedules));
             for event in &schedules.incoming {
                 atoms.insert(format!("schedules:{event}"));
             }
         }
-        if let Some(workspace) = &capabilities.workspace {
+        if let Some(workspace) = workspace {
             atoms.insert(format!("workspace:{}", workspace.credential));
         }
-        if let Some(harnesses) = &capabilities.harnesses {
+        if let Some(harnesses) = harnesses {
             atoms.insert(format!("harnesses-scope:{}", word(&harnesses.scope)));
             for provider in &harnesses.providers {
                 atoms.insert(format!("harnesses-provider:{provider}"));
             }
         }
-        if let Some(tcp) = &capabilities.tcp {
+        if let Some(tcp) = tcp {
             for port in &tcp.allowed_ports {
                 atoms.insert(format!("tcp-port:{port}"));
             }
@@ -166,7 +191,7 @@ impl AuthoritySet {
                 atoms.insert("tcp-start-tls".into());
             }
         }
-        for sign_in in &capabilities.sign_in {
+        for sign_in in sign_ins {
             let name = format!("{} {} {}", sign_in.id, sign_in.provider, sign_in.credential);
             for scope in &sign_in.scopes {
                 atoms.insert(format!("sign-in-right:{name} {scope}"));
@@ -179,11 +204,17 @@ impl AuthoritySet {
                 ));
             }
         }
-        for capability in &capabilities.voice {
+        for capability in voice {
             atoms.insert(format!("voice:{}", word(capability)));
         }
-        if let Some(contacts) = &capabilities.contacts {
+        if let Some(contacts) = contacts {
             atoms.insert(format!("contacts:{}", word(contacts)));
+        }
+        if *device_camera {
+            atoms.insert("device-camera".into());
+        }
+        if *device_sound {
+            atoms.insert("device-sound".into());
         }
         for action in actions {
             for route in &action.effect_routes {
@@ -232,10 +263,133 @@ impl AuthoritySet {
         format!("sha256:{:x}", Sha256::digest(canonical))
     }
 
+    /// The approval of one installed release as two records of it: the stored set and the one its
+    /// verified review gives today. A set stored before an atom existed then still covers that right.
+    pub fn or(mut self, same_release: Self) -> Self {
+        self.0.extend(same_release.0);
+        self
+    }
+
+    /// What the owner has not approved: rights the approved set does not cover, and safeguards the
+    /// owner had that are gone.
     fn added_over(&self, approved: &Self) -> Vec<String> {
-        self.0.difference(&approved.0).cloned().collect()
+        let mut added: BTreeSet<String> = self
+            .0
+            .iter()
+            .filter(|atom| !approved.covers(atom))
+            .cloned()
+            .collect();
+        added.extend(self.safeguards_lost(approved));
+        added.into_iter().collect()
+    }
+
+    /// Whether approving this set approved `atom` as well. A smaller limit or scope is less than a
+    /// larger one, and the duty to encrypt gives the App nothing.
+    fn covers(&self, atom: &str) -> bool {
+        if self.0.contains(atom) {
+            return true;
+        }
+        if atom == TCP_REQUIRE_TLS {
+            return true;
+        }
+        // The same route with another confirmation is no new route; `safeguards_lost` names a weaker one.
+        if let Some(route) = CONFIRMED_ROUTES
+            .iter()
+            .find_map(|kind| atom.strip_prefix(kind))
+        {
+            return CONFIRMED_ROUTES
+                .iter()
+                .any(|kind| self.0.contains(&format!("{kind}{route}")));
+        }
+        if atom == "harnesses-scope:app_data" {
+            return self.0.contains("harnesses-scope:approved_folders");
+        }
+        let limit = if atom.starts_with("event-routing-routes:") {
+            atom.rsplit_once(' ')
+        } else if atom.starts_with("schedules-limit:") {
+            atom.rsplit_once(':')
+        } else {
+            None
+        };
+        limit
+            .and_then(|(what, asked)| Some((what, asked.parse::<u64>().ok()?)))
+            .is_some_and(|(what, asked)| {
+                self.0.iter().any(|approved| {
+                    approved
+                        .strip_prefix(what)
+                        .and_then(|rest| rest.get(1..)?.parse::<u64>().ok())
+                        .is_some_and(|approved| asked <= approved)
+                })
+            })
+    }
+
+    /// Sites where the App calls only the addresses it lists, with one of the owner's accounts.
+    fn listed_origins(&self) -> BTreeSet<&str> {
+        self.0
+            .iter()
+            .filter_map(|atom| {
+                atom.strip_prefix("credential-route:")
+                    .or_else(|| atom.strip_prefix("credential-route-graphql:"))?
+                    .split(' ')
+                    .next()
+            })
+            .collect()
+    }
+
+    fn connects_unencrypted(&self) -> bool {
+        !self.0.contains(TCP_REQUIRE_TLS) && self.0.iter().any(|atom| atom.starts_with("tcp-"))
+    }
+
+    /// Safeguards the App does not have where the approved set had them or had nothing to guard:
+    /// encryption of its connections, the fixed list of addresses it may call on a site, and the
+    /// person's confirmation before a route is used.
+    fn safeguards_lost(&self, approved: &Self) -> Vec<String> {
+        let mut lost = Vec::new();
+        if self.connects_unencrypted() && !approved.connects_unencrypted() {
+            lost.push(TCP_WITHOUT_TLS.into());
+        }
+        for origin in approved.listed_origins() {
+            let reachable = self
+                .0
+                .iter()
+                .any(|atom| atom.starts_with(&format!("network:{origin} ")));
+            if reachable && !self.listed_origins().contains(origin) {
+                lost.push(format!("{NETWORK_ANY_PATH}{origin}"));
+            }
+        }
+        for (strength, kind) in CONFIRMED_ROUTES.iter().enumerate() {
+            for route in approved.0.iter().filter_map(|atom| atom.strip_prefix(kind)) {
+                // Without the App's declaration of this effect the App still reaches the address
+                // when the network right for it is there.
+                let mut words = route.split(' ');
+                let (origin, method) = (
+                    words.next().unwrap_or_default(),
+                    words.next().unwrap_or_default(),
+                );
+                let reachable = self.0.contains(&format!("route:{route}"))
+                    || self.0.contains(&format!("network:{origin} {method}"));
+                let guard = CONFIRMED_ROUTES
+                    .iter()
+                    .rposition(|kind| self.0.contains(&format!("{kind}{route}")));
+                if reachable && guard.is_none_or(|guard| guard < strength) {
+                    let now = guard.map_or(UNCONFIRMED_ROUTE, |_| WEAKER_CONFIRMED_ROUTE);
+                    lost.push(format!("{now}{route}"));
+                }
+            }
+        }
+        lost
     }
 }
+
+const TCP_REQUIRE_TLS: &str = "tcp-require-tls";
+/// Routes the person confirms before the App uses them, the weaker safeguard first.
+const CONFIRMED_ROUTES: [&str; 2] = ["critical-route:", "verified-route:"];
+/// Not atoms of a set: how `added` names a safeguard that is gone.
+pub(super) const TCP_WITHOUT_TLS: &str = "tcp-without-tls";
+pub(super) const NETWORK_ANY_PATH: &str = "network-any-path:";
+pub(super) const UNCONFIRMED_ROUTE: &str = "unconfirmed-route:";
+/// Still confirmed, but no longer by proving who confirms.
+pub(super) const WEAKER_CONFIRMED_ROUTE: &str = "weaker-confirmed-route:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -517,6 +671,445 @@ mod harness_authority_tests {
                         .into(),
                 ],
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod one_rule_for_every_update_tests {
+    use super::*;
+    use chariox_app_package::{CredentialRoute, CriticalValidation, EffectRoute, HttpMethod};
+
+    fn asks(installed: &Capabilities, candidate: &Capabilities) -> bool {
+        added(installed, &[], candidate, &[]).is_some()
+    }
+
+    fn added(
+        installed: &Capabilities,
+        installed_actions: &[ActionDeclaration],
+        candidate: &Capabilities,
+        candidate_actions: &[ActionDeclaration],
+    ) -> Option<Vec<String>> {
+        match approval_requirement(
+            Some(&AuthoritySet::of(installed, installed_actions)),
+            &AuthoritySet::of(candidate, candidate_actions),
+        ) {
+            ApprovalRequirement::Reuse => None,
+            ApprovalRequirement::Prompt { added } => Some(added),
+        }
+    }
+
+    fn pays(user_verification: Option<bool>) -> ActionDeclaration {
+        ActionDeclaration {
+            name: "pay".into(),
+            input_schema: serde_json::json!({}),
+            critical_validation: user_verification.map(|user_verification| CriticalValidation {
+                reason: "Pays".into(),
+                user_verification,
+            }),
+            effect_routes: vec![EffectRoute {
+                origin: "https://pay.example.com".into(),
+                method: HttpMethod::Post,
+                path: "/pay".into(),
+                connection: "bank".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_weaker_confirmation_asks() {
+        let capabilities: Capabilities = serde_json::from_value(serde_json::json!({
+            "network": [{"origin": "https://pay.example.com", "methods": ["GET", "POST"]}]
+        }))
+        .unwrap();
+        let compare = |before: &[ActionDeclaration], after: &[ActionDeclaration]| {
+            added(&capabilities, before, &capabilities, after)
+        };
+        let lost = Some(vec![
+            "unconfirmed-route:https://pay.example.com POST /pay bank".to_owned(),
+        ]);
+        assert_eq!(
+            compare(&[pays(Some(true))], &[pays(Some(false))]),
+            Some(vec![
+                "weaker-confirmed-route:https://pay.example.com POST /pay bank".into()
+            ])
+        );
+        assert_eq!(
+            compare(&[pays(Some(false))], &[pays(Some(true))]),
+            None,
+            "a stronger confirmation gives the App nothing"
+        );
+        assert_eq!(compare(&[pays(Some(false))], &[pays(None)]), lost);
+        assert_eq!(
+            compare(&[pays(Some(true))], &[]),
+            lost,
+            "undeclared, but still within reach"
+        );
+        // A critical effect is a right of its own (contract vector
+        // "critical-effect-on-existing-route-asks").
+        assert_eq!(
+            compare(&[pays(None)], &[pays(Some(false))]),
+            Some(vec![
+                "critical-route:https://pay.example.com POST /pay bank".into()
+            ])
+        );
+        assert_eq!(compare(&[pays(Some(true))], &[pays(Some(true))]), None);
+        // The payment address itself is gone: nothing is left to confirm.
+        assert_eq!(
+            added(
+                &capabilities,
+                &[pays(Some(true))],
+                &Capabilities::default(),
+                &[]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_right_that_gets_wider_in_place_asks() {
+        let of =
+            |value: serde_json::Value| -> Capabilities { serde_json::from_value(value).unwrap() };
+        let tcp = |tls: bool, any: bool| {
+            of(
+                serde_json::json!({"tcp": {"allowedPorts": [993], "requireTls": tls, "allowDynamicHosts": any}}),
+            )
+        };
+        assert_eq!(
+            added(&tcp(true, false), &[], &tcp(false, false), &[]),
+            Some(vec!["tcp-without-tls".into()])
+        );
+        // The first connection of an App says it too.
+        let first = added(&Capabilities::default(), &[], &tcp(false, false), &[]).unwrap();
+        assert!(first.contains(&"tcp-without-tls".to_owned()), "{first:?}");
+        let first = added(&Capabilities::default(), &[], &tcp(true, false), &[]).unwrap();
+        assert!(!first.contains(&"tcp-without-tls".to_owned()), "{first:?}");
+        assert_eq!(
+            added(&tcp(true, false), &[], &tcp(true, true), &[]),
+            Some(vec!["tcp-dynamic-hosts".into()])
+        );
+        assert_eq!(added(&tcp(false, false), &[], &tcp(true, false), &[]), None);
+        assert_eq!(
+            added(&tcp(true, false), &[], &Capabilities::default(), &[]),
+            None
+        );
+        // One listed address of a site becomes every address of it.
+        let listed = of(
+            serde_json::json!({"network": [{"origin": "https://api.example.com", "methods": ["GET"],
+            "credential": "api", "routes": [{"method": "GET", "path": "/me", "safety": "read"}]}]}),
+        );
+        let whole = of(
+            serde_json::json!({"network": [{"origin": "https://api.example.com", "methods": ["GET"]}]}),
+        );
+        assert_eq!(
+            added(&listed, &[], &whole, &[]),
+            Some(vec!["network-any-path:https://api.example.com".into()])
+        );
+    }
+
+    #[test]
+    fn a_higher_limit_asks_also_when_other_rights_go() {
+        let of =
+            |value: serde_json::Value| -> Capabilities { serde_json::from_value(value).unwrap() };
+        let before = of(serde_json::json!({
+            "clipboard": ["read", "write"], "schedules": {"incoming": ["tick"], "maxSchedules": 2}
+        }));
+        let after = of(serde_json::json!({
+            "clipboard": ["read"], "schedules": {"incoming": ["tick"], "maxSchedules": 4}
+        }));
+        assert_eq!(
+            added(&before, &[], &after, &[]),
+            Some(vec!["schedules-limit:4".into()])
+        );
+        assert_eq!(
+            added(&after, &[], &before, &[]),
+            Some(vec!["clipboard:write".into()])
+        );
+    }
+
+    /// A set stored before an atom existed does not make the unchanged release look new.
+    #[test]
+    fn an_old_record_of_the_installed_release_does_not_ask_for_what_it_already_had() {
+        let camera = Capabilities {
+            device_camera: true,
+            ..Capabilities::default()
+        };
+        let today = AuthoritySet::of(&camera, &[]);
+        let stored = AuthoritySet::default();
+        assert_ne!(
+            approval_requirement(Some(&stored), &today),
+            ApprovalRequirement::Reuse
+        );
+        assert_eq!(
+            approval_requirement(Some(&stored.or(AuthoritySet::of(&camera, &[]))), &today),
+            ApprovalRequirement::Reuse
+        );
+    }
+
+    #[test]
+    fn same_or_fewer_rights_need_no_question_and_every_wider_one_asks() {
+        use chariox_app_package::{
+            AssetAccess, ClipboardAccess, ConnectionAccess, ContactsAccess, EventRouting,
+            ExternalFileAccess, GraphqlRoute, HarnessAccess, HarnessScope, HttpMethod,
+            NetworkDestination, RouteSafety, ScheduleAccess, SignIn, SignInEndpoint, TcpAccess,
+            VoiceCapability, WorkspaceAccess,
+        };
+        use std::collections::BTreeMap;
+
+        let installed = Capabilities {
+            network: vec![NetworkDestination {
+                origin: "https://api.example.com".into(),
+                methods: vec![HttpMethod::Get, HttpMethod::Post],
+                credential: Some("api".into()),
+                routes: vec![CredentialRoute {
+                    method: HttpMethod::Post,
+                    path: "/graphql".into(),
+                    safety: RouteSafety::Write,
+                    redirect_hosts: vec!["*.cdn.example.com".into()],
+                    graphql: Some(GraphqlRoute {
+                        queries: BTreeMap::from([("viewer".into(), RouteSafety::Read)]),
+                        mutations: BTreeMap::from([("createItem".into(), RouteSafety::Write)]),
+                    }),
+                }],
+            }],
+            clipboard: vec![ClipboardAccess::Read],
+            external_files: vec![ExternalFileAccess::UserSelected],
+            workflows: vec![AssetAccess::Read],
+            agents: vec![AssetAccess::Read],
+            connections: vec![ConnectionAccess {
+                generator: "dev.chariox.slack".into(),
+                actions: vec!["post".into()],
+            }],
+            event_routing: Some(EventRouting {
+                generator: "dev.chariox.github".into(),
+                incoming: vec!["pr".into()],
+                max_routes: 10,
+            }),
+            schedules: Some(ScheduleAccess {
+                incoming: vec!["tick".into()],
+                max_schedules: 4,
+            }),
+            workspace: Some(WorkspaceAccess {
+                credential: "github".into(),
+            }),
+            harnesses: Some(HarnessAccess {
+                scope: HarnessScope::AppData,
+                providers: vec!["claude".into()],
+            }),
+            tcp: Some(TcpAccess {
+                allowed_ports: vec![443, 993],
+                allow_dynamic_hosts: false,
+                dns_srv_prefixes: vec!["_imaps._tcp".into()],
+                require_tls: true,
+                allow_start_tls: false,
+            }),
+            sign_in: vec![SignIn {
+                id: "google".into(),
+                provider: "google".into(),
+                credential: "mail".into(),
+                scopes: vec!["mail.read".into()],
+                endpoints: vec![SignInEndpoint {
+                    host: "imap.gmail.com".into(),
+                    port: 993,
+                    starttls: false,
+                }],
+            }],
+            voice: vec![VoiceCapability::Listen],
+            device_camera: false,
+            device_sound: false,
+            contacts: None,
+        };
+
+        // Identical or strictly fewer rights are allowed.
+        assert!(!asks(&installed, &installed));
+        assert!(!asks(&installed, &Capabilities::default()));
+        let mut tightened = installed.clone();
+        tightened.schedules.as_mut().unwrap().max_schedules = 2;
+        tightened.event_routing.as_mut().unwrap().max_routes = 5;
+        tightened.network[0].methods.pop();
+        assert!(!asks(&installed, &tightened));
+
+        // Every single capability expansion must be rejected.
+        type CapabilityExpansion = (&'static str, Box<dyn FnOnce(&mut Capabilities)>);
+        let expansions: Vec<CapabilityExpansion> = vec![
+            (
+                "new network origin",
+                Box::new(|c| {
+                    c.network.push(NetworkDestination {
+                        origin: "https://other.example.com".into(),
+                        methods: vec![HttpMethod::Get],
+                        credential: None,
+                        routes: Vec::new(),
+                    });
+                }),
+            ),
+            (
+                "new network method",
+                Box::new(|c| c.network[0].methods.push(HttpMethod::Delete)),
+            ),
+            (
+                "new redirect host",
+                Box::new(|c| {
+                    c.network[0].routes[0]
+                        .redirect_hosts
+                        .push("*.evil.example.com".into())
+                }),
+            ),
+            (
+                "new graphql field",
+                Box::new(|c| {
+                    c.network[0].routes[0]
+                        .graphql
+                        .as_mut()
+                        .unwrap()
+                        .mutations
+                        .insert("deleteAll".into(), RouteSafety::Destructive);
+                    c.network[0].routes[0].safety = RouteSafety::Destructive;
+                }),
+            ),
+            (
+                "clipboard write",
+                Box::new(|c| c.clipboard.push(ClipboardAccess::Write)),
+            ),
+            (
+                "external_files folder",
+                Box::new(|c| c.external_files.push(ExternalFileAccess::UserFolder)),
+            ),
+            (
+                "workflows create",
+                Box::new(|c| c.workflows.push(AssetAccess::Create)),
+            ),
+            (
+                "agents create",
+                Box::new(|c| c.agents.push(AssetAccess::Create)),
+            ),
+            (
+                "new connection action",
+                Box::new(|c| c.connections[0].actions.push("delete".into())),
+            ),
+            (
+                "higher event_routing max_routes",
+                Box::new(|c| c.event_routing.as_mut().unwrap().max_routes = 20),
+            ),
+            (
+                "higher schedules max_schedules",
+                Box::new(|c| c.schedules.as_mut().unwrap().max_schedules = 8),
+            ),
+            (
+                "different workspace credential",
+                Box::new(|c| c.workspace.as_mut().unwrap().credential = "other".into()),
+            ),
+            (
+                "wider harness scope",
+                Box::new(|c| c.harnesses.as_mut().unwrap().scope = HarnessScope::ApprovedFolders),
+            ),
+            (
+                "new tcp port",
+                Box::new(|c| c.tcp.as_mut().unwrap().allowed_ports.push(587)),
+            ),
+            (
+                "tcp dynamic hosts",
+                Box::new(|c| c.tcp.as_mut().unwrap().allow_dynamic_hosts = true),
+            ),
+            (
+                "new sign_in scope",
+                Box::new(|c| c.sign_in[0].scopes.push("mail.send".into())),
+            ),
+            (
+                "new voice capability",
+                Box::new(|c| c.voice.push(VoiceCapability::Speak)),
+            ),
+            ("device_camera", Box::new(|c| c.device_camera = true)),
+            ("device_sound", Box::new(|c| c.device_sound = true)),
+            (
+                "contacts read",
+                Box::new(|c| c.contacts = Some(ContactsAccess::Read)),
+            ),
+        ];
+        for (label, mutate) in expansions {
+            let mut expanded = installed.clone();
+            mutate(&mut expanded);
+            assert!(
+                asks(&installed, &expanded),
+                "expansion `{label}` must ask the owner"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_that_claims_to_do_less_harm_asks_because_account_limits_read_that_claim() {
+        use chariox_app_package::{
+            CredentialRoute, GraphqlRoute, HttpMethod, NetworkDestination, RouteSafety,
+        };
+        use std::collections::BTreeMap;
+
+        let installed = Capabilities {
+            network: vec![NetworkDestination {
+                origin: "https://api.example.com".into(),
+                methods: vec![HttpMethod::Post],
+                credential: Some("acct".into()),
+                routes: vec![
+                    CredentialRoute {
+                        method: HttpMethod::Post,
+                        path: "/v1/items".into(),
+                        safety: RouteSafety::Write,
+                        redirect_hosts: Vec::new(),
+                        graphql: None,
+                    },
+                    CredentialRoute {
+                        method: HttpMethod::Post,
+                        path: "/graphql".into(),
+                        safety: RouteSafety::Write,
+                        redirect_hosts: Vec::new(),
+                        graphql: Some(GraphqlRoute {
+                            queries: BTreeMap::from([("viewer".into(), RouteSafety::Write)]),
+                            mutations: BTreeMap::from([(
+                                "deleteItem".into(),
+                                RouteSafety::Destructive,
+                            )]),
+                        }),
+                    },
+                ],
+            }],
+            ..Capabilities::default()
+        };
+
+        // Equal safety passes.
+        assert!(!asks(&installed, &installed));
+
+        // REST route safety: a release that declares Read where Write was declared is approved
+        // by the person in the Store.
+        let mut lower_rest = installed.clone();
+        lower_rest.network[0].routes[0].safety = RouteSafety::Read;
+        assert!(
+            asks(&installed, &lower_rest),
+            "lowering CredentialRoute.safety must ask the owner"
+        );
+
+        // GraphQL query safety: Read instead of Write is approved in the Store.
+        let mut lower_query = installed.clone();
+        lower_query.network[0].routes[1]
+            .graphql
+            .as_mut()
+            .unwrap()
+            .queries
+            .insert("viewer".into(), RouteSafety::Read);
+        assert!(
+            asks(&installed, &lower_query),
+            "lowering GraphQL query safety must ask the owner"
+        );
+
+        // GraphQL mutation safety: Write instead of Admin is approved in the Store.
+        let mut lower_mutation = installed.clone();
+        lower_mutation.network[0].routes[1]
+            .graphql
+            .as_mut()
+            .unwrap()
+            .mutations
+            .insert("deleteItem".into(), RouteSafety::Write);
+        assert!(
+            asks(&installed, &lower_mutation),
+            "lowering GraphQL mutation safety must ask the owner"
         );
     }
 }

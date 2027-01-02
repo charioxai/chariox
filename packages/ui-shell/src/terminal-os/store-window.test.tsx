@@ -1343,6 +1343,39 @@ test("Row 1419: an install goes on when only its answer was lost", async t => {
   assert.ok(!shell.doc.querySelector("[data-store-window] [role='alert']"), "no error for an install that runs")
 })
 
+test("row 3229: an open question about new rights keeps the Store usable, and Update on the App's page answers it", async t => {
+  const shell = await mount(t)
+  let step = "awaiting_approval"
+  const asked: string[] = []
+  mailStore(shell.kernel,
+    () => ({ app_id: "com.chariox.mail", request_id: "store-auto-update-1", step, received_bytes: 1000, total_bytes: 1000, new_rights: ["Write to your clipboard"] }),
+    async requestId => {
+      asked.push(requestId)
+      // The kernel goes on with the update it asked about, under that update's own request.
+      return { Store: { result: { kind: "install_started", operation: {
+        request_id: "store-auto-update-1", phase: "awaiting_approval", installation_id: "inst-1", generation: "2", package_digest: "sha256:00", interaction_id: "int-1", failure: null,
+      } } } }
+    }, () => step === "installed" ? "installed" : "update_available")
+  await openStore(shell)
+  for (let i = 0; i < 5; i++) await settle()
+  assert.equal(shell.doc.querySelector<HTMLButtonElement>(`${mailCard} [data-store-card-action='update']`)?.disabled, false, "no install runs, the Store stays usable")
+  assert.ok(!shell.doc.querySelector("[data-store-install-progress]"))
+
+  await shell.click(mailCard)
+  const page = "[data-store-detail='com.chariox.mail']"
+  for (let i = 0; i < 40 && !shell.doc.querySelector(`${page} [data-new-rights]`); i++) await settle()
+  assert.equal(shell.doc.querySelector(`${page} [data-new-rights]`)?.textContent, "New rights: Write to your clipboard.")
+  await shell.click(`${page} [data-store-action='update']`)
+  for (let i = 0; i < 20; i++) await settle()
+  assert.equal(asked.length, 1)
+  assert.ok(!shell.doc.querySelector("[data-new-rights]"), "answered once, the question does not come back")
+  assert.ok(shell.doc.querySelector("[data-store-install-progress]"), "the update the kernel asked about is followed from here")
+  step = "installed"
+  for (let i = 0; i < 80 && !shell.doc.querySelector(`${page} [data-store-action='open']`); i++) await settle()
+  assert.equal(shell.doc.querySelector(`${page} [data-store-action='open']`)?.textContent?.trim(), "Open")
+  assert.ok(!shell.doc.querySelector("[data-store-window] [role='alert']"))
+})
+
 test("Row 1464: Store listing surfaces untrusted publisher pin cleanly instead of claiming the Store is unreachable", async t => {
   const errMsg = plainStoreErrorMessage(
     new Error("local transport `store_publisher_untrusted` failed: Store catalog signer com.chariox (prod-1) is not a trusted publisher pin (code=local_transport_error retryable=false)"),

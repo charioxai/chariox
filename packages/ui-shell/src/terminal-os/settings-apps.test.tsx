@@ -7,7 +7,7 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
-import { createDataStore, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { createDataStore, KernelRefusal, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { appInstallationsResource, builtinAppsMissingResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import { DataProvider } from "./data/data-context.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
@@ -654,4 +654,504 @@ test("row 2586: Settings > Apps shows Start for a Stopped Browser, Starting… w
   })
   assert.equal(st2(), "Stopped", "if Browser is still stopped after Start, row must not stay stuck on Started")
   assert.equal(btn2().textContent, "Start")
+})
+
+test("row 2350: Settings > Apps shares in-flight Store progress with needsUpdate rows even when auto-update watching is active", async t => {
+  const kernelId = "k-2350-mixed" as KernelId
+  const kernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1108 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const sanitized = appInstallationsResource.sanitize({
+    installations: [
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-healthy",
+        app_id: "com.example.healthy",
+        generation: "1",
+        active_release: {
+          version: "2.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"a".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Healthy App",
+          has_view: true,
+        },
+        display_name: "Healthy App",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: false,
+        events: [],
+        agent_groups: [],
+      },
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-mixed-updating",
+        app_id: "com.example.mixed-updating",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"b".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Mixed Updating App",
+          has_view: true,
+        },
+        display_name: "Mixed Updating App",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+    ],
+  })
+  assert.ok(sanitized)
+  store.put(appInstallationsResource, kernelId, undefined, sanitized)
+
+  let progressPolls = 0
+  let installCalls = 0
+  let opChecks = 0
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Store" in req) {
+        const storeReq = req.Store as { readonly action?: string }
+        if (storeReq.action === "progress") {
+          progressPolls++
+          if (progressPolls === 1) {
+            return {
+              Store: {
+                result: {
+                  kind: "progress",
+                  installs: [{
+                    app_id: "com.example.mixed-updating",
+                    version: "1.1.0",
+                    request_id: "store-mixed-in-flight",
+                    step: "downloading",
+                    received_bytes: 512,
+                    total_bytes: 1024,
+                    failure: null,
+                  }],
+                },
+              },
+            }
+          }
+          return { Store: { result: { kind: "progress", installs: [] } } }
+        }
+        if (storeReq.action === "install") {
+          installCalls++
+          throw Error("duplicate install must not be started")
+        }
+      }
+      if ("GetAppInstallOperation" in req) {
+        opChecks++
+        return { AppRequestFailed: { code: "not_found" } }
+      }
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const row = container.querySelector("[data-settings-installed-app='inst-mixed-updating']")
+  const updateBtn = row?.querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")
+  assert.ok(updateBtn)
+  await act(async () => { updateBtn.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)) })
+  assert.equal(installCalls, 0, "must reuse the in-flight Store update observed on mount instead of starting a duplicate install")
+  assert.equal(opChecks, 1, "must follow the observed request id to GetAppInstallOperation")
+})
+
+test("row 3229: Settings > Apps update asks when its request list changed and keeps the shown version", async t => {
+  const kernelId = "k-3229-settings" as KernelId
+  const kernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1108 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const sanitized = appInstallationsResource.sanitize({
+    installations: [{
+      channel: "release",
+      dev_room_id: null,
+      installation_id: "inst-needs-rights",
+      app_id: "com.example.needs-rights",
+      generation: "1",
+      active_release: {
+        version: "1.0.0",
+        publisher_id: "com.example",
+        package_digest: `sha256:${"c".repeat(64)}`,
+        schema_version: 1,
+        display_name: "Rights App",
+        has_view: true,
+      },
+      display_name: "Rights App",
+      has_view: true,
+      pending_generation: null,
+      admission_paused: false,
+      data_kept: false,
+      needs_update: true,
+      events: [],
+      agent_groups: [],
+    }],
+  })
+  assert.ok(sanitized)
+  store.put(appInstallationsResource, kernelId, undefined, sanitized)
+
+  const installs: Array<{ requestId: string; version: string | null }> = []
+  let staged: { requestId: string; step: string } | null = null
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Store" in req) {
+        const storeReq = req.Store as { readonly action?: string; readonly request_id?: string; readonly version?: string }
+        if (storeReq.action === "progress") {
+          return {
+            Store: {
+              result: {
+                kind: "progress",
+                installs: staged ? [{
+                  app_id: "com.example.needs-rights",
+                  version: "2.0.0",
+                  request_id: staged.requestId,
+                  step: staged.step,
+                  received_bytes: 1024,
+                  total_bytes: 1024,
+                  failure: null,
+                  new_rights: ["Read files"],
+                }] : [],
+              },
+            },
+          }
+        }
+        if (storeReq.action === "install") {
+          const requestId = storeReq.request_id ?? ""
+          installs.push({ requestId, version: storeReq.version ?? null })
+          if (requestId.startsWith("store-contract-update-")) {
+            staged = { requestId, step: "awaiting_approval" }
+            return { Store: { result: { kind: "install_started", operation: { request_id: requestId, phase: "awaiting_approval" } } } }
+          }
+          staged = { requestId, step: "installed" }
+          return { Store: { result: { kind: "install_started", operation: { request_id: requestId, phase: "committed" } } } }
+        }
+      }
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const row = () => container.querySelector("[data-settings-installed-app='inst-needs-rights']")!
+  const updateBtn = () => row().querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")!
+  assert.equal(container.querySelector("[data-new-rights='inst-needs-rights']"), null)
+
+  await act(async () => { updateBtn().click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)) })
+  assert.equal(installs.length, 1)
+  assert.ok(installs[0]!.requestId.startsWith("store-contract-update-"))
+  assert.match(container.querySelector("[data-new-rights='inst-needs-rights']")?.textContent ?? "", /Read files/)
+
+  await act(async () => { updateBtn().click(); await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(installs.length, 2)
+  assert.ok(installs[1]!.requestId.startsWith("app-update-"))
+  assert.equal(installs[1]!.version, "2.0.0")
+})
+
+test("row 3229: Settings > Apps update shows the previous version's list again after Not now", async t => {
+  const kernelId = "k-3229-declined" as KernelId
+  const kernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1108 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const sanitized = appInstallationsResource.sanitize({
+    installations: [{
+      channel: "release",
+      dev_room_id: null,
+      installation_id: "inst-declined",
+      app_id: "com.example.declined",
+      generation: "1",
+      active_release: {
+        version: "1.0.0",
+        publisher_id: "com.example",
+        package_digest: `sha256:${"d".repeat(64)}`,
+        schema_version: 1,
+        display_name: "Declined App",
+        has_view: true,
+      },
+      display_name: "Declined App",
+      has_view: true,
+      pending_generation: null,
+      admission_paused: false,
+      data_kept: false,
+      needs_update: true,
+      events: [],
+      agent_groups: [],
+    }],
+  })
+  assert.ok(sanitized)
+  store.put(appInstallationsResource, kernelId, undefined, sanitized)
+
+  const installs: Array<{ requestId: string; version: string | null }> = []
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Store" in req) {
+        const storeReq = req.Store as { readonly action?: string; readonly request_id?: string; readonly version?: string }
+        if (storeReq.action === "progress") {
+          return {
+            Store: {
+              result: {
+                kind: "progress",
+                installs: [{
+                  app_id: "com.example.declined",
+                  version: "2.0.0",
+                  request_id: "store-contract-update-prev",
+                  step: "cancelled",
+                  received_bytes: 1024,
+                  total_bytes: 1024,
+                  failure: null,
+                  new_rights: ["Read files"],
+                }],
+              },
+            },
+          }
+        }
+        if (storeReq.action === "install") {
+          const requestId = storeReq.request_id ?? ""
+          installs.push({ requestId, version: storeReq.version ?? null })
+          if (requestId.startsWith("store-contract-update-")) {
+            throw Object.assign(
+              new KernelRefusal("local transport `store_update_declined` failed: The owner answered Not now to the new rights of this version. They can update the App themselves."),
+              { code: "local_transport_error" },
+            )
+          }
+          return { Store: { result: { kind: "install_started", operation: { request_id: requestId, phase: "committed" } } } }
+        }
+      }
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const row = () => container.querySelector("[data-settings-installed-app='inst-declined']")!
+  const updateBtn = () => row().querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")!
+
+  await act(async () => { updateBtn().click(); await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(installs.length, 1)
+  assert.ok(installs[0]!.requestId.startsWith("store-contract-update-"))
+  assert.equal(container.querySelector("[data-settings-app-update-error='inst-declined']")?.textContent ?? null, null)
+  assert.match(container.querySelector("[data-new-rights='inst-declined']")?.textContent ?? "", /Read files/)
+
+  await act(async () => { updateBtn().click(); await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(installs.length, 2)
+  assert.ok(installs[1]!.requestId.startsWith("app-update-"))
+  assert.equal(installs[1]!.version, "2.0.0")
+})
+
+test("row 3229: Settings > Apps update follows the currently shown version after an earlier failed attempt", async t => {
+  const kernelId = "k-3229-stale-version" as KernelId
+  const kernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1108 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const makeRecord = (extra: boolean) => appInstallationsResource.sanitize({
+    installations: [
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-stale",
+        app_id: "com.example.stale",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"e".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Stale App",
+          has_view: true,
+        },
+        display_name: "Stale App",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+      ...(extra ? [{
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-other",
+        app_id: "com.example.other",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"f".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Other App",
+          has_view: true,
+        },
+        display_name: "Other App",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: false,
+        events: [],
+        agent_groups: [],
+      }] : []),
+    ],
+  })!
+  store.put(appInstallationsResource, kernelId, undefined, makeRecord(false))
+
+  const installs: Array<{ requestId: string; version: string | null }> = []
+  let progressEntry: { requestId: string; version: string; step: string; newRights: string[] } | null = null
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Store" in req) {
+        const storeReq = req.Store as { readonly action?: string; readonly request_id?: string; readonly version?: string }
+        if (storeReq.action === "progress") {
+          return {
+            Store: {
+              result: {
+                kind: "progress",
+                installs: progressEntry ? [{
+                  app_id: "com.example.stale",
+                  version: progressEntry.version,
+                  request_id: progressEntry.requestId,
+                  step: progressEntry.step,
+                  received_bytes: 1024,
+                  total_bytes: 1024,
+                  failure: null,
+                  new_rights: progressEntry.newRights,
+                }] : [],
+              },
+            },
+          }
+        }
+        if (storeReq.action === "install") {
+          const requestId = storeReq.request_id ?? ""
+          installs.push({ requestId, version: storeReq.version ?? null })
+          if (installs.length === 1) {
+            progressEntry = { requestId, version: "2.0.0", step: "awaiting_approval", newRights: ["Read files"] }
+            return { Store: { result: { kind: "install_started", operation: { request_id: requestId, phase: "awaiting_approval" } } } }
+          }
+          if (installs.length === 2) {
+            progressEntry = null
+            return { Store: { result: { kind: "install_started", operation: { request_id: requestId, phase: "failed", failure: "store_unavailable" } } } }
+          }
+          progressEntry = { requestId, version: storeReq.version ?? "3.0.0", step: "installed", newRights: ["Write files"] }
+          return { Store: { result: { kind: "install_started", operation: { request_id: requestId, phase: "committed" } } } }
+        }
+      }
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const row = () => container.querySelector("[data-settings-installed-app='inst-stale']")!
+  const updateBtn = () => row().querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")!
+
+  // 1) First press surfaces 2.0.0, then confirming 2.0.0 fails and leaves state.kind === "failed" with version "2.0.0".
+  await act(async () => { updateBtn().click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)) })
+  assert.match(container.querySelector("[data-new-rights='inst-stale']")?.textContent ?? "", /Read files/)
+  await act(async () => { updateBtn().click(); await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.ok(container.querySelector("[data-settings-app-update-error='inst-stale']"))
+
+  // 2) A newer open question for 3.0.0 arrives and is shown on the row.
+  progressEntry = { requestId: "store-contract-update-3", version: "3.0.0", step: "awaiting_approval", newRights: ["Write files"] }
+  await act(async () => {
+    store.put(appInstallationsResource, kernelId, undefined, makeRecord(true))
+    await new Promise(resolve => setTimeout(resolve, 60))
+  })
+  assert.match(container.querySelector("[data-new-rights='inst-stale']")?.textContent ?? "", /Write files/)
+
+  // 3) Pressing Update beside 3.0.0's shown list must request 3.0.0, not the earlier failed 2.0.0.
+  await act(async () => { updateBtn().click(); await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(installs.length, 3)
+  assert.ok(installs[2]!.requestId.startsWith("app-update-"))
+  assert.equal(installs[2]!.version, "3.0.0")
 })
