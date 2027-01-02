@@ -9,6 +9,7 @@ import { build } from "esbuild"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
+import { vaultStyles } from "@chariox/ui-shell/terminal-os/programs/vault-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -55,4 +56,42 @@ test("Files keeps the path's row while the folder is still being asked for", { t
   const [before, after] = await opened.heights(waiting + known, ".files-path")
   assert.ok(before > 20)
   assert.equal(before, after)
+})
+
+test("Vault phone detail and New secret controls beat desktop utility specificity to reach 44px", { timeout: 60_000 }, async t => {
+  const opened = await openPage(t)
+  if (!opened) return
+  await opened.page.setViewportSize({ width: 390, height: 844 })
+  await opened.page.setContent(`<!doctype html><style>${terminalOsStyles}${vaultStyles}</style>
+    <div class="terminal-os"><div class="shell">
+      <div class="vault-phone-detail" data-phone-sheet="true">
+        <form class="vault-new-form">
+          <label>Name<input class="ui-input" data-test="name"></label>
+          <label>Kind<select class="ui-select" data-test="kind"><option>Password</option></select></label>
+          <div class="vault-new-actions">
+            <button type="button" class="button-secondary" data-vault-generate data-test="generate">Generate</button>
+            <button type="submit" class="button-inverted" data-vault-create-save data-test="save">Save</button>
+            <button type="button" class="button-secondary" data-test="cancel">Cancel</button>
+          </div>
+        </form>
+        <div class="vault-entry-detail">
+          <div class="vault-secret-line">
+            <button type="button" class="button-inverted" data-vault-copy data-test="copy">Copy</button>
+            <button type="button" class="button-secondary" data-vault-replace data-test="replace">Replace</button>
+          </div>
+        </div>
+      </div>
+    </div></div>`)
+  const heights = await opened.page.evaluate(() => {
+    const out = { overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth }
+    for (const el of document.querySelectorAll("[data-test]")) {
+      out[el.getAttribute("data-test")] = Math.round(el.getBoundingClientRect().height)
+    }
+    return out
+  })
+  assert.equal(heights.overflowX, 0)
+  for (const [k, h] of Object.entries(heights)) {
+    if (k === "overflowX") continue
+    assert.ok(h >= 44, `Vault phone ${k} must be >=44px, got ${h}px (${JSON.stringify(heights)})`)
+  }
 })
