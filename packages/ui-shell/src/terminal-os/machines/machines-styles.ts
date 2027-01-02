@@ -51,7 +51,7 @@ export const machinesStyles = inventoryTableStyles + machinesDialogStyles + `
 .terminal-os .machines-phone-main { flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:calc(var(--density-pad-block) / 2); }
 .terminal-os .machines-phone-head { display:flex; align-items:center; flex-wrap:wrap; gap:var(--density-pad-block) var(--density-gap); min-width:0; }
 .terminal-os .machines-phone-name { font-weight:500; color:var(--ink); min-width:0; overflow-wrap:anywhere; }
-.terminal-os .machines-phone-state { color:var(--muted); }
-.terminal-os .machines-phone-detail, .terminal-os .machines-phone-notes small { display:block; color:var(--muted); line-height:1.3; }
+.terminal-os .machines-phone-state { color:var(--muted); font-variant-numeric:tabular-nums; }
+.terminal-os .machines-phone-detail, .terminal-os .machines-phone-notes small { display:block; color:var(--muted); line-height:1.3; font-variant-numeric:tabular-nums; }
 .terminal-os .machines-phone-row > .icon { flex:0 0 auto; width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); color:var(--muted); }
 `
