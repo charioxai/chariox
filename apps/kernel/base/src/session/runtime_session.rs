@@ -221,6 +221,11 @@ pub struct RuntimeSession {
     /// computed from `agent_liveness::parents_with_running_child_waits` when the snapshot is built.
     #[serde(skip)]
     agents_waiting_on_children: Arc<BTreeSet<String>>,
+    /// Handed-over provider schedule trigger ids for this Room (from `agent_handed_over_schedule_triggers`),
+    /// projected when the snapshot is built so active repeating timers show `Waiting` without changing
+    /// ordinary owner-created standing triggers or any serialized protocol shape.
+    #[serde(skip)]
+    handed_over_schedule_trigger_ids: Arc<BTreeSet<String>>,
     /// Protocol 460: live sudo windows projected for every client's status row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sudo_windows: Vec<crate::local::KernelSudoTurn>,
@@ -303,6 +308,12 @@ impl RuntimeSession {
     pub fn set_agents_waiting_on_children(&mut self, waiting: BTreeSet<String>) {
         self.agents_waiting_on_children = Arc::new(waiting);
     }
+    pub fn handed_over_schedule_trigger_ids(&self) -> &BTreeSet<String> {
+        &self.handed_over_schedule_trigger_ids
+    }
+    pub fn set_handed_over_schedule_trigger_ids(&mut self, ids: BTreeSet<String>) {
+        self.handed_over_schedule_trigger_ids = Arc::new(ids);
+    }
     pub fn set_sudo_windows(&mut self, windows: Vec<crate::local::KernelSudoTurn>) {
         self.sudo_windows = windows;
     }
@@ -372,6 +383,8 @@ impl RuntimeSession {
         }
         if stale(self.order.wakes, theirs.wakes, self.agent_wakes.is_empty()) {
             self.agent_wakes = Arc::clone(&published.agent_wakes);
+            self.handed_over_schedule_trigger_ids =
+                Arc::clone(&published.handed_over_schedule_trigger_ids);
             self.order.wakes = theirs.wakes;
         }
         if stale(
@@ -499,6 +512,7 @@ impl RuntimeSession {
             metaagent_tasks: Vec::new(),
             agent_work: Arc::default(),
             agents_waiting_on_children: Arc::default(),
+            handed_over_schedule_trigger_ids: Arc::default(),
             sudo_windows: Vec::new(),
             agent_wakes: Arc::default(),
             queued_agent_messages: Arc::default(),
@@ -999,6 +1013,12 @@ impl RuntimeSession {
             || self.agent_wakes.iter().any(|wake| {
                 wake.agent_id == agent_id
                     && matches!(wake.state.as_str(), "scheduled" | "starting" | "running")
+            })
+            || self.agent_triggers().iter().any(|trigger| {
+                trigger.agent_id() == agent_id
+                    && trigger.enabled()
+                    && !trigger.done()
+                    && self.handed_over_schedule_trigger_ids.contains(trigger.id())
             })
             || self.active_interactions().iter().any(|interaction| {
                 interaction.is_card()

@@ -7,6 +7,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::json;
@@ -22,6 +23,44 @@ const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
 const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
+const BOUNCE_ON_PAUSE_FILE_NAME: &str = "bounce-on-pause";
+const CONTINUATION_BOUNCE_USED_FILE_NAME: &str = "continuation-bounce-used";
+const YIELD_REQUESTED_FILE_NAME: &str = "yield-requested";
+const REAL_BG_ACTIVE_FILE_NAME: &str = "real-bg-active";
+
+fn active_steer_channels() -> &'static Mutex<BTreeMap<String, PathBuf>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<String, PathBuf>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Deterministic test hook run right after `enqueue_steer_with_pause_fence` renames its
+    /// pending steer file into `pending/` and right before its post-write Dekker fence checks.
+    pub static AFTER_STEER_PUBLISH_BEFORE_FENCE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        Default::default();
+}
+
+/// Records that `chariox.events.yield` succeeded on `provider_run_id` so a non-final Antigravity
+/// `Stop` bounces once (unless real background work is active) instead of parking indefinitely.
+pub fn note_antigravity_yield_requested(provider_run_id: &str) {
+    let root = active_steer_channels()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(provider_run_id)
+        .cloned();
+    let Some(root) = root else {
+        return;
+    };
+    let _ = fs::write(root.join(YIELD_REQUESTED_FILE_NAME), b"1");
+    let bounce_path = root.join(BOUNCE_ON_PAUSE_FILE_NAME);
+    if !root.join(REAL_BG_ACTIVE_FILE_NAME).exists()
+        && !root.join(CONTINUATION_BOUNCE_USED_FILE_NAME).exists()
+        && !bounce_path.exists()
+    {
+        let _ = fs::write(bounce_path, b"yield");
+    }
+}
 /// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
 /// a fence that sits longer than the idle-settle grace while a steer arrives directly
 /// came from an earlier mid-turn `Stop`. Kept slightly above `DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE`
@@ -59,13 +98,14 @@ pub struct UnclaimedAntigravitySteer {
 
 #[derive(Debug)]
 pub struct AntigravitySteerChannel {
+    provider_run_id: String,
     root: PathBuf,
     owned: bool,
     next_sequence: u64,
 }
 
 impl AntigravitySteerChannel {
-    pub fn from_env(env: &BTreeMap<String, String>) -> Option<Self> {
+    pub fn from_env(provider_run_id: &str, env: &BTreeMap<String, String>) -> Option<Self> {
         let dir = env
             .get(ANTIGRAVITY_STEER_HOOK_DIR_ENV)
             .map(String::as_str)
@@ -73,7 +113,12 @@ impl AntigravitySteerChannel {
             .filter(|value| !value.is_empty())?;
         let root = PathBuf::from(dir);
         let owned = is_managed_steer_hook_dir(&root);
+        active_steer_channels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider_run_id.to_string(), root.clone());
         Some(Self {
+            provider_run_id: provider_run_id.to_string(),
             root,
             owned,
             next_sequence: 0,
@@ -84,15 +129,24 @@ impl AntigravitySteerChannel {
         &self.root
     }
 
+    pub fn provider_run_id(&self) -> &str {
+        &self.provider_run_id
+    }
+
     #[cfg(unix)]
     pub fn next_sequence(&self) -> u64 {
         self.next_sequence
     }
 
     #[cfg(unix)]
-    pub fn adopt(root: PathBuf, next_sequence: u64) -> Self {
+    pub fn adopt(provider_run_id: &str, root: PathBuf, next_sequence: u64) -> Self {
         let owned = is_managed_steer_hook_dir(&root);
+        active_steer_channels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider_run_id.to_string(), root.clone());
         Self {
+            provider_run_id: provider_run_id.to_string(),
             root,
             owned,
             next_sequence,
@@ -103,6 +157,40 @@ impl AntigravitySteerChannel {
         self.clear_pending();
         self.clear_stop_allowed();
         self.clear_continuation_paused();
+        self.clear_turn_pause_markers();
+    }
+
+    pub fn clear_turn_pause_markers(&self) {
+        let _ = fs::remove_file(self.bounce_on_pause_path());
+        let _ = fs::remove_file(self.continuation_bounce_used_path());
+        let _ = fs::remove_file(self.yield_requested_path());
+        let _ = fs::remove_file(self.real_bg_active_path());
+    }
+
+    pub fn set_pause_policy(&self, has_real_background: bool, bounce_mode: Option<&str>) {
+        let real_bg_path = self.real_bg_active_path();
+        if has_real_background {
+            let _ = fs::write(&real_bg_path, b"1");
+        } else {
+            let _ = fs::remove_file(&real_bg_path);
+        }
+        let bounce_path = self.bounce_on_pause_path();
+        if let Some(mode) = bounce_mode
+            .filter(|_| !has_real_background && !self.continuation_bounce_used_path().exists())
+        {
+            let _ = fs::write(&bounce_path, mode.as_bytes());
+        } else {
+            let _ = fs::remove_file(&bounce_path);
+        }
+    }
+
+    pub fn continuation_paused_forbids_continue(&self) -> bool {
+        fs::read_to_string(self.continuation_paused_path())
+            .is_ok_and(|content| content.trim() == "no-continue")
+    }
+
+    pub fn yield_requested(&self) -> bool {
+        self.yield_requested_path().exists()
     }
 
     pub fn clear_stop_allowed(&self) {
@@ -184,6 +272,16 @@ impl AntigravitySteerChannel {
         envelope: &PromptEnvelope,
         attachment_root: Option<&Path>,
     ) -> Result<(), DaemonError> {
+        self.enqueue_steer_with_pause_fence(provider_run_id, envelope, attachment_root, false)
+    }
+
+    pub fn enqueue_steer_with_pause_fence(
+        &mut self,
+        provider_run_id: &str,
+        envelope: &PromptEnvelope,
+        attachment_root: Option<&Path>,
+        reject_on_continuation_paused: bool,
+    ) -> Result<(), DaemonError> {
         let (user_message, system_message) =
             format_steer_payload(provider_run_id, envelope, attachment_root)?;
         let pending_dir = self.pending_dir();
@@ -203,6 +301,17 @@ impl AntigravitySteerChannel {
                 operation: "antigravity_steer",
                 message: "active Antigravity turn is already settling before steering delivery"
                     .to_string(),
+            }
+            .steer_not_submitted(true));
+        }
+
+        let continuation_paused = self.continuation_paused_path();
+        if (reject_on_continuation_paused && continuation_paused.exists())
+            || self.continuation_paused_forbids_continue()
+        {
+            return Err(DaemonError::SteeredTurnEnded {
+                provider_run_id: provider_run_id.to_string(),
+                provider: "Antigravity",
             }
             .steer_not_submitted(true));
         }
@@ -234,11 +343,39 @@ impl AntigravitySteerChannel {
             .steer_not_submitted(true));
         }
 
+        #[cfg(any(test, feature = "test-support"))]
+        AFTER_STEER_PUBLISH_BEFORE_FENCE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+
+        // Dekker fence (Row 3051): when this turn is a timer-only pause candidate (or Stop
+        // published `continuation-paused` with `no-continue`), try to retract our pending file
+        // if `continuation-paused` appeared concurrently. Retraction succeeding means Stop did
+        // not claim it so the caller starts a new turn; NotFound means Stop already claimed it
+        // and continued the running turn.
+        if (reject_on_continuation_paused && continuation_paused.exists())
+            || self.continuation_paused_forbids_continue()
+        {
+            match fs::remove_file(&final_path) {
+                Ok(()) => {
+                    return Err(DaemonError::SteeredTurnEnded {
+                        provider_run_id: provider_run_id.to_string(),
+                        provider: "Antigravity",
+                    }
+                    .steer_not_submitted(true));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => {}
+            }
+        }
+
         // Dekker fence: if a final Stop published stop-allowed concurrently, try to retract our
         // file. Retraction succeeding means Stop did not claim it; NotFound means Stop already
-        // claimed it. Mid-turn `continuation-paused` is intentionally allowed: `PreInvocation`
-        // (or `Stop` / unclaimed-steer continuation) claims `pending/` as soon as the background
-        // command finishes, while `continuation-paused` stays on disk for stall accounting.
+        // claimed it. Mid-turn `continuation-paused` for real background work is allowed so
+        // `PreInvocation` / `Stop` / unclaimed-steer continuation claims `pending/` as soon as
+        // the background command finishes.
         if is_fresh_stop_allowed(provider_run_id, &stop_allowed) {
             match fs::remove_file(&final_path) {
                 Ok(()) => {
@@ -274,10 +411,33 @@ impl AntigravitySteerChannel {
     fn continuation_paused_path(&self) -> PathBuf {
         self.root.join(CONTINUATION_PAUSED_FILE_NAME)
     }
+
+    fn bounce_on_pause_path(&self) -> PathBuf {
+        self.root.join(BOUNCE_ON_PAUSE_FILE_NAME)
+    }
+
+    fn continuation_bounce_used_path(&self) -> PathBuf {
+        self.root.join(CONTINUATION_BOUNCE_USED_FILE_NAME)
+    }
+
+    fn yield_requested_path(&self) -> PathBuf {
+        self.root.join(YIELD_REQUESTED_FILE_NAME)
+    }
+
+    fn real_bg_active_path(&self) -> PathBuf {
+        self.root.join(REAL_BG_ACTIVE_FILE_NAME)
+    }
 }
 
 impl Drop for AntigravitySteerChannel {
     fn drop(&mut self) {
+        let mut registry = active_steer_channels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registry.get(&self.provider_run_id) == Some(&self.root) {
+            registry.remove(&self.provider_run_id);
+        }
+        drop(registry);
         if self.owned {
             cleanup_antigravity_steer_hook_dir(&self.root);
         }

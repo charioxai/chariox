@@ -574,6 +574,13 @@ pub(crate) fn purge_session_rows_in(
         removed += tx.execute("DELETE FROM agent_wakes WHERE room_id = ?1", [session_id])?;
     }
 
+    removed += exec_if_table(
+        tx,
+        "agent_handed_over_schedule_triggers",
+        "DELETE FROM agent_handed_over_schedule_triggers WHERE room_id = ?1",
+        [session_id],
+    )?;
+
     if table_exists(tx, "agent_inbox")? {
         if has_quarantine {
             removed += tx.execute(

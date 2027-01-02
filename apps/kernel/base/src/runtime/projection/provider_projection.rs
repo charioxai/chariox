@@ -42,6 +42,9 @@ impl ProviderRunProjectionStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(provider_run_id.to_string());
+        crate::provider::antigravity_runtime::disable_antigravity_schedule_handover(
+            provider_run_id,
+        );
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -153,6 +156,7 @@ impl ProviderRunProjectionStore {
         self.run_changes.notify_waiters();
         if ended {
             self.catalog_changes.close(&run_id);
+            crate::provider::antigravity_runtime::clear_antigravity_schedule_handover_flag(&run_id);
         } else if changed {
             self.catalog_changes.invalidate(&run_id);
         }

@@ -518,6 +518,9 @@ impl KernelRuntimeOwnedState {
         let mut sessions = self.session_store.write();
         let destroyed = self.agent_store.destroy_agent(agent_id, &mut sessions)?;
         drop(sessions);
+        let _ = self
+            .durable_state_store
+            .forget_handed_over_schedule_triggers_for_agent(&session_id, agent_id);
         // Keep the deletion fence active until the agent is permanently removed
         // from agent_store so no prompt, message, move, or child spawn can sneak
         // in between prompt-state teardown and store removal.

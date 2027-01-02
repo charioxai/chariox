@@ -158,6 +158,20 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         } => super::deadlines::reached(tx, room, agent, now, stopped),
         Operation::LeasedProcess(mutation) => super::leased_processes::apply(tx, mutation),
         Operation::WorkerStop(mutation) => super::worker_stops::apply(tx, mutation),
+        Operation::RecordHandedOverScheduleTrigger {
+            room,
+            agent,
+            trigger_id,
+        } => super::wakes::record_handed_over_schedule_trigger_tx(tx, &room, &agent, &trigger_id),
+        Operation::TakeHandedOverScheduleTriggers { room, agent } => {
+            super::wakes::take_handed_over_schedule_triggers_tx(tx, &room, &agent)
+        }
+        Operation::ForgetHandedOverScheduleTrigger { trigger_id } => {
+            super::wakes::forget_handed_over_schedule_trigger_tx(tx, &trigger_id)
+        }
+        Operation::ForgetHandedOverScheduleTriggersForAgent { room, agent } => {
+            super::wakes::forget_handed_over_schedule_triggers_for_agent_tx(tx, &room, &agent)
+        }
         Operation::CreateLeasedWake {
             task,
             prompt,

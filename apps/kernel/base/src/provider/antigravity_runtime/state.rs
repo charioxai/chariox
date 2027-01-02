@@ -102,6 +102,48 @@ impl AntigravityTurnSegments {
     }
 }
 
+/// Parsed timing specification for a provider-native Antigravity `schedule` tool call.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AntigravityScheduleSpec {
+    OneShot {
+        due_at_ms: u64,
+    },
+    Cron {
+        expression: String,
+        timezone: String,
+        #[serde(default)]
+        max_iterations: Option<u64>,
+        #[serde(default)]
+        is_daemon: bool,
+    },
+}
+
+/// A provider-native `schedule` timer observed during an Antigravity turn so the kernel can
+/// hand it over to Chariox's durable wake scheduler (one-shot) or agent schedule triggers
+/// (repeating cron) if the turn parks on a timer-only pause.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AntigravityScheduledTimer {
+    pub tool_call_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub prompt: String,
+    pub spec: AntigravityScheduleSpec,
+    pub started_at_ms: u64,
+    /// True when `spec` is an invented 60s fallback because the provider's schedule arguments
+    /// could not be parsed/validated; such entries must never be dropped as "already fired".
+    #[serde(default)]
+    pub due_time_invented: bool,
+}
+
+/// Durable timer or repeating schedule handed over from an Antigravity timer-only pause to the
+/// kernel lifecycle layer at turn end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityHandedOverTimer {
+    pub label: String,
+    pub prompt: String,
+    pub spec: AntigravityScheduleSpec,
+}
+
 pub struct AntigravityRuntimeState {
     pub resource_unit: String,
     pub bind_resource_key: bool,
@@ -164,6 +206,19 @@ pub struct AntigravityRuntimeState {
     /// Background tool call id currently kept open in `ActivePromptState` while ACP is in
     /// `continuation-paused`; closed as soon as `continuation-paused` clears or turn progress resumes.
     pub continuation_paused_tool_id: Option<String>,
+    /// Real background tools (`run_command`, `invoke_subagent`, `run_workflow`, `swarm add`)
+    /// currently running in this turn, keyed by `tool_call_id` -> optional provider `task_id` /
+    /// conversation id. While non-empty, `continuation-paused` stays alive with no time limit
+    /// (Row 2252), even if a native `schedule` call is also open beside them.
+    pub active_real_background_tools: BTreeMap<String, Option<String>>,
+    /// Active provider-native `schedule` calls opened during this turn (in call order).
+    pub active_schedule_calls: Vec<AntigravityScheduledTimer>,
+    /// Timestamp (Unix ms) of the latest real turn progress (`turn_progress`) observed during this
+    /// turn so schedule handover can drop one-shots and subtract cron runs that already fired while
+    /// the turn stayed open.
+    pub last_turn_progress_ms: u64,
+    /// True once `chariox.events.yield` succeeded in this turn.
+    pub yield_requested: bool,
     pub adopted_turn: bool,
 }
 

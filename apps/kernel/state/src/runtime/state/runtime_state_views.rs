@@ -502,6 +502,50 @@ impl KernelRuntimeState {
                         .kernel_display_names(),
                 ),
         );
+        // Row 3051: when an idle agent holds an active handed-over provider repeating schedule,
+        // project it as Waiting on a Timer so clients show Waiting instead of bare Idle.
+        let handed_over_ids = session.handed_over_schedule_trigger_ids();
+        if !handed_over_ids.is_empty() {
+            for (agent_id, entry) in activity.iter_mut() {
+                if entry.status == crate::runtime::projection::AgentRuntimeStatus::Working {
+                    continue;
+                }
+                let next_trigger = session
+                    .agent_triggers()
+                    .iter()
+                    .filter(|trigger| {
+                        trigger.agent_id() == agent_id
+                            && trigger.enabled()
+                            && !trigger.done()
+                            && handed_over_ids.contains(trigger.id())
+                    })
+                    .min_by_key(|trigger| trigger.next_run_at_ms());
+                if let Some(trigger) = next_trigger {
+                    entry.waiting = true;
+                    if entry.liveness.waiting_on.is_none() {
+                        let one_line = trigger
+                            .prompt()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let detail = if one_line.is_empty() {
+                            "scheduled timer".to_string()
+                        } else {
+                            one_line.chars().take(160).collect()
+                        };
+                        entry.liveness.stalled = false;
+                        entry.liveness.waiting_on =
+                            Some(crate::runtime::projection::AgentWaitingOn {
+                                kind: crate::runtime::projection::AgentWaitKind::Timer,
+                                detail,
+                                resource: None,
+                                since_ms: trigger.created_at_ms(),
+                                due_at_ms: Some(trigger.next_run_at_ms()),
+                            });
+                    }
+                }
+            }
+        }
         crate::runtime::projection::annotate_worker_waits(
             &mut activity,
             &self.owned.agent_run_waiters.awaited(),

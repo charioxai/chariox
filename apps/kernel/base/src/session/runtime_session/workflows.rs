@@ -667,6 +667,7 @@ impl RuntimeSession {
         // Queued messages and transient child-wait projection are reconstructed from live state.
         snapshot.queued_agent_messages = Arc::default();
         snapshot.agents_waiting_on_children = Arc::default();
+        snapshot.handed_over_schedule_trigger_ids = Arc::default();
         // MP-08/MP-10/MP-11: official login challenges are ephemeral human UI.
         snapshot
             .active_interactions
@@ -698,6 +699,7 @@ impl RuntimeSession {
         tombstone.metaagent_tasks.clear();
         tombstone.agent_work = Arc::default();
         tombstone.agents_waiting_on_children = Arc::default();
+        tombstone.handed_over_schedule_trigger_ids = Arc::default();
         tombstone.sudo_windows.clear();
         tombstone.agent_wakes = Arc::default();
         tombstone.queued_agent_messages = Arc::default();

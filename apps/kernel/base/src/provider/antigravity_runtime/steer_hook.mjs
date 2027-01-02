@@ -1,4 +1,5 @@
 import {
+  existsSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -15,6 +16,8 @@ const pendingDir = join(hookRoot, "pending");
 const claimedDir = join(hookRoot, "claimed");
 const stopAllowedPath = join(hookRoot, "stop-allowed");
 const continuationPausedPath = join(hookRoot, "continuation-paused");
+const bounceOnPausePath = join(hookRoot, "bounce-on-pause");
+const continuationBounceUsedPath = join(hookRoot, "continuation-bounce-used");
 
 function readInput() {
   try {
@@ -129,6 +132,14 @@ function clearContinuationPaused() {
   }
 }
 
+function clearBounceOnPause() {
+  try {
+    unlinkSync(bounceOnPausePath);
+  } catch {
+    // Fence file was not present or was already cleared.
+  }
+}
+
 const input = readInput();
 const eventName =
   typeof input.hookEventName === "string" ? input.hookEventName : "";
@@ -165,12 +176,45 @@ if (eventName === "PreInvocation") {
   }
 
   if (!isFinalStop) {
+    if (
+      canContinue &&
+      existsSync(bounceOnPausePath) &&
+      !existsSync(continuationBounceUsedPath)
+    ) {
+      let bounceMode = "schedule";
+      try {
+        const rawMode = readFileSync(bounceOnPausePath, "utf8").trim();
+        if (rawMode.length > 0) {
+          bounceMode = rawMode;
+        }
+      } catch {
+        // Default to schedule wording if the marker was removed concurrently.
+      }
+      clearStopAllowed();
+      clearContinuationPaused();
+      clearBounceOnPause();
+      try {
+        writeFileSync(continuationBounceUsedPath, "1");
+      } catch {
+        // Hook directory was removed during shutdown.
+      }
+      const bounceReason =
+        bounceMode === "yield"
+          ? "You already called chariox.events.yield, but this turn paused on an internal Antigravity continuation that holds the turn open and blocks Chariox wakes and messages. End your turn now without calling more tools."
+          : "This turn paused on an internal Antigravity timer that holds the turn open and blocks Chariox wakes and messages. Cancel the native timer with manage_task, schedule it with chariox.events.timer instead, and end your turn without calling more tools.";
+      emit({
+        decision: "continue",
+        reason: bounceReason,
+      });
+      process.exit(0);
+    }
     clearStopAllowed();
     // Publish continuation-paused before a final pending re-check so the kernel
     // knows model generation ended and only an internal background task/timer
-    // keeps session/prompt open.
+    // keeps session/prompt open. Mark "no-continue" when Stop cannot inject
+    // steers so concurrent kernel steers retract immediately.
     try {
-      writeFileSync(continuationPausedPath, "1");
+      writeFileSync(continuationPausedPath, canContinue ? "1" : "no-continue");
     } catch {
       // Hook directory was removed during shutdown.
     }

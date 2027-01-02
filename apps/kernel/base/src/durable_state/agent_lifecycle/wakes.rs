@@ -49,8 +49,80 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_wakes_live_task ON agent_wakes(task_id)
         WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running');
     CREATE INDEX IF NOT EXISTS agent_wakes_task ON agent_wakes(task_id);
-    CREATE TABLE IF NOT EXISTS agent_wake_prompts(wake_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL);")
+    CREATE TABLE IF NOT EXISTS agent_wake_prompts(wake_id TEXT PRIMARY KEY,prompt_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_handed_over_schedule_triggers(
+        trigger_id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS agent_handed_over_schedule_triggers_agent
+        ON agent_handed_over_schedule_triggers(room_id, agent_id);")
         .map_err(sql)
+}
+
+pub(super) fn record_handed_over_schedule_trigger_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    agent_id: &str,
+    trigger_id: &str,
+) -> Result<Outcome, DaemonError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO agent_handed_over_schedule_triggers(trigger_id, room_id, agent_id) VALUES (?1, ?2, ?3)",
+        params![trigger_id, room_id, agent_id],
+    )
+    .map_err(sql)?;
+    Ok(Outcome::Saved)
+}
+
+pub(super) fn take_handed_over_schedule_triggers_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    agent_id: &str,
+) -> Result<Outcome, DaemonError> {
+    let ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT trigger_id FROM agent_handed_over_schedule_triggers WHERE room_id=?1 AND agent_id=?2 ORDER BY rowid",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(params![room_id, agent_id], |row| row.get::<_, String>(0))
+            .map_err(sql)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+    };
+    if !ids.is_empty() {
+        tx.execute(
+            "DELETE FROM agent_handed_over_schedule_triggers WHERE room_id=?1 AND agent_id=?2",
+            params![room_id, agent_id],
+        )
+        .map_err(sql)?;
+    }
+    Ok(Outcome::HandedOverScheduleTriggers(ids))
+}
+
+pub(super) fn forget_handed_over_schedule_trigger_tx(
+    tx: &Transaction<'_>,
+    trigger_id: &str,
+) -> Result<Outcome, DaemonError> {
+    tx.execute(
+        "DELETE FROM agent_handed_over_schedule_triggers WHERE trigger_id=?1",
+        params![trigger_id],
+    )
+    .map_err(sql)?;
+    Ok(Outcome::Saved)
+}
+
+pub(super) fn forget_handed_over_schedule_triggers_for_agent_tx(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    agent_id: &str,
+) -> Result<Outcome, DaemonError> {
+    tx.execute(
+        "DELETE FROM agent_handed_over_schedule_triggers WHERE room_id=?1 AND agent_id=?2",
+        params![room_id, agent_id],
+    )
+    .map_err(sql)?;
+    Ok(Outcome::Saved)
 }
 
 /// Keeps the newest finished wakes of one agent and drops older ones with
@@ -308,6 +380,88 @@ impl DurableKernelStateStore {
             return Err(error("wake identity corrupt; quarantine required"));
         }
         Ok(wake.verified_at_ms)
+    }
+
+    pub fn record_handed_over_schedule_trigger(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        trigger_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::RecordHandedOverScheduleTrigger {
+            room: room_id.to_string(),
+            agent: agent_id.to_string(),
+            trigger_id: trigger_id.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn handed_over_schedule_triggers(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.handed_over_schedule_triggers")?;
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT trigger_id FROM agent_handed_over_schedule_triggers WHERE room_id=?1 AND agent_id=?2 ORDER BY rowid",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(params![room_id, agent_id], |row| row.get::<_, String>(0))
+            .map_err(sql)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql)
+    }
+
+    pub fn handed_over_schedule_triggers_for_room(
+        &self,
+        room_id: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.handed_over_schedule_triggers_for_room")?;
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT trigger_id FROM agent_handed_over_schedule_triggers WHERE room_id=?1 ORDER BY rowid",
+            )
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map(params![room_id], |row| row.get::<_, String>(0))
+            .map_err(sql)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql)
+    }
+
+    pub fn take_handed_over_schedule_triggers(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        match self.agent_lifecycle(Operation::TakeHandedOverScheduleTriggers {
+            room: room_id.to_string(),
+            agent: agent_id.to_string(),
+        })? {
+            Outcome::HandedOverScheduleTriggers(ids) => Ok(ids),
+            other => Err(error(format!(
+                "unexpected outcome for TakeHandedOverScheduleTriggers: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn forget_handed_over_schedule_trigger(&self, trigger_id: &str) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::ForgetHandedOverScheduleTrigger {
+            trigger_id: trigger_id.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn forget_handed_over_schedule_triggers_for_agent(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::ForgetHandedOverScheduleTriggersForAgent {
+            room: room_id.to_string(),
+            agent: agent_id.to_string(),
+        })?;
+        Ok(())
     }
 
     pub fn agent_armed_timers(&self) -> Result<Vec<AgentWake>, DaemonError> {
@@ -749,6 +903,52 @@ fn cancel_settle_because(
     retire_fires(tx, wake)
 }
 
+const MAX_CRON_MISSED_SCAN: u64 = 10_000;
+
+fn wake_cron_schedule(
+    wake: &AgentWake,
+) -> Option<(crate::session::WorkflowScheduleTrigger, Option<u64>)> {
+    let expr = wake
+        .detail
+        .get("cron_expression")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let tz = wake
+        .detail
+        .get("cron_timezone")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())?;
+    let max_iterations = wake
+        .detail
+        .get("max_iterations")
+        .and_then(serde_json::Value::as_u64);
+    Some((
+        crate::session::WorkflowScheduleTrigger::cron(expr, tz),
+        max_iterations,
+    ))
+}
+
+fn next_cron_after_now(
+    trigger: &crate::session::WorkflowScheduleTrigger,
+    due: u64,
+    now: u64,
+) -> (u64, Option<u64>) {
+    let mut missed = 0u64;
+    let mut cursor = due;
+    for _ in 0..MAX_CRON_MISSED_SCAN {
+        let Ok(candidate) = trigger.next_run_after_ms(cursor) else {
+            return (missed, None);
+        };
+        if candidate <= now {
+            missed += 1;
+            cursor = candidate;
+        } else {
+            return (missed, Some(candidate));
+        }
+    }
+    (missed, trigger.next_run_after_ms(now).ok())
+}
+
 fn fire_one(
     tx: &Transaction<'_>,
     mut wake: AgentWake,
@@ -756,22 +956,34 @@ fn fire_one(
     now: u64,
 ) -> Result<Option<AgentWake>, DaemonError> {
     let t = load(tx, &wake.task_id)?;
+    let cron_schedule = wake_cron_schedule(&wake);
     // A timer armed in a turn that ended without waiting outlives it (`outlives_turn`) and wakes
     // the agent. A recurring one is a schedule the agent made on itself (row 619): it keeps waking
-    // the agent until the agent or the person cancels it, or the agent ends.
-    let outlived = t.state == ExecutionState::Done
+    // the agent until the agent or the person cancels it, or the agent ends. A handed-over
+    // workflow cron wake never outlives its workflow step.
+    let outlived = cron_schedule.is_none()
+        && t.state == ExecutionState::Done
         && t.obligations
             .iter()
             .any(|o| o.id == wake.id && o.outlives_turn());
-    if t.state == ExecutionState::Cancelled || (t.state == ExecutionState::Done && !outlived) {
+    if t.state == ExecutionState::Cancelled
+        || (t.state == ExecutionState::Done && !outlived)
+        || (cron_schedule.is_some() && super::workflow_tasks::bound_workflow_step_ended(tx, &t)?)
+    {
         cancel_settle(tx, &mut wake, now)?;
+        if cron_schedule.is_some() {
+            // A handed-over workflow cron wake ending because its workflow step completed, failed,
+            // stopped, or its run ended must not wake the agent with a synthetic cancel receipt.
+            handle_cancel_receipt(tx, &wake)?;
+        }
         return Ok(None);
     }
     // A blocked task takes no further paid check-in until its owner decides. Its timer
     // ends here with that reason; left scheduled it would sit past due with no outcome.
     // A one-shot timer still fires, once, when only the end of its turn blocked the task: it may be
     // the agent's second wake for work it watches (row 2129).
-    let last_wake = wake.interval_ms.is_none() && super::transitions::blocked_by_its_turn_end(&t);
+    let is_recurring = wake.interval_ms.is_some() || cron_schedule.is_some();
+    let last_wake = !is_recurring && super::transitions::blocked_by_its_turn_end(&t);
     if t.state == ExecutionState::Blocked && !last_wake {
         let reason = format!("the agent is waiting: {}", t.reason);
         cancel_settle_because(tx, &mut wake, now, Some(&reason))?;
@@ -797,16 +1009,58 @@ fn fire_one(
             save_wake(tx, &wake)?;
             return Ok(None);
         }
+    } else if let Some((trigger, _)) = cron_schedule.as_ref() {
+        let unseen: Option<i64> = tx.query_row("SELECT max(sequence) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_extract(payload,'$.state') NOT IN ('handled','acknowledged','expired','failed')", params![wake.room_id,wake.agent_id,wake.id], |r| r.get(0)).map_err(sql)?;
+        if let Some(sequence) = unseen {
+            let (extra_missed, next_after_now) = next_cron_after_now(trigger, due, now);
+            let skipped = extra_missed + 1;
+            wake.missed_fires += skipped;
+            wake.next_due_ms = next_after_now;
+            let mut queued = get_event(tx, &wake.room_id, &wake.agent_id, sequence as u64)?;
+            if queued.state == "pending" {
+                let missed = queued.payload["missed_fires"].as_u64().unwrap_or(0) + skipped;
+                queued.payload["missed_fires"] = missed.into();
+                save_event(tx, &queued)?;
+            }
+            if wake.next_due_ms.is_none() {
+                tracing::warn!(
+                    room_id = %wake.room_id,
+                    agent_id = %wake.agent_id,
+                    wake_id = %wake.id,
+                    "row 3051: could not compute next cron occurrence while coalescing workflow task wake; settling wake"
+                );
+                wake.state = "fired".into();
+            }
+            save_wake(tx, &wake)?;
+            return Ok(None);
+        }
     }
     // Missed intervals (kernel down, host asleep, stalled scheduler)
     // coalesce into this one occurrence with an explicit count.
-    let missed = wake.interval_ms.map_or(0, |i| (now - due) / i.max(1));
+    let (missed, cron_next_due, cron_exhausted) = if let Some(interval) = wake.interval_ms {
+        ((now - due) / interval.max(1), None, false)
+    } else if let Some((trigger, max_iterations)) = cron_schedule.as_ref() {
+        let (missed, next_after_now) = next_cron_after_now(trigger, due, now);
+        let next_fire_num = wake.fire_count + 1;
+        let exhausted = max_iterations.is_some_and(|limit| next_fire_num >= limit);
+        (missed, next_after_now, exhausted)
+    } else {
+        (0, None, false)
+    };
     let occurrence_id = format!("{}-fire-{}", wake.id, wake.fire_count + 1);
     let mut payload = serde_json::json!({"task_id":t.task_id,"wake_id":wake.id,"kind":"timer","label":wake.label,"due_at_ms":due,"fired_at_ms":now,"late_ms":now-due,"missed_fires":missed,"fire":wake.fire_count+1});
     // The durable delivery outlives the bounded wake/receipt history. Only
     // this kernel-owned source detail can supply its origin, never its label.
     if wake.detail["kernel_origin"] == "stated_wait_backstop" {
         payload["kernel_origin"] = serde_json::json!("stated_wait_backstop");
+    }
+    if let Some(prompt) = wake
+        .detail
+        .get("prompt")
+        .and_then(serde_json::Value::as_str)
+        .filter(|prompt| !prompt.is_empty())
+    {
+        payload["prompt"] = serde_json::json!(prompt);
     }
     wake.missed_fires += missed;
     if let Some(interval) = wake.interval_ms {
@@ -827,7 +1081,29 @@ fn fire_one(
             ),
         )?;
         record_fire(tx, &mut wake, &e, now)?;
+    } else if cron_schedule.is_some() && !cron_exhausted && cron_next_due.is_some() {
+        wake.next_due_ms = cron_next_due;
+        let e = event(
+            tx,
+            occurrence(
+                &t.room_id,
+                &t.agent_id,
+                &wake.id,
+                &occurrence_id,
+                "timer_fired",
+                payload,
+            ),
+        )?;
+        record_fire(tx, &mut wake, &e, now)?;
     } else {
+        if cron_schedule.is_some() && !cron_exhausted && cron_next_due.is_none() {
+            tracing::warn!(
+                room_id = %wake.room_id,
+                agent_id = %wake.agent_id,
+                wake_id = %wake.id,
+                "row 3051: could not compute next cron occurrence for workflow task wake; settling after this fire"
+            );
+        }
         wake.state = "fired".into();
         wake.next_due_ms = None;
         settle_source(tx, &mut wake, occurrence_id, true, payload, now, true)?;
