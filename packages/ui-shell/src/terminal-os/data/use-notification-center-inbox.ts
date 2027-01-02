@@ -48,7 +48,7 @@ export function useUnconfirmedInboxes(kernels: readonly OutlineKernel[]): readon
 export function usePersonInboxAppRules(kernels: readonly OutlineKernel[], machineFilter: KernelId | "all" = "all"): readonly KernelAppRuleRow[] {
   const holders = useOptionalHolders(personInboxResource)
   return useMemo(() => {
-    const listed = kernels.filter(k => k.availability.listed && (machineFilter === "all" || k.id === machineFilter))
+    const listed = kernels.filter(k => (k.availability.listed || k.connectivity.state === "connected") && (machineFilter === "all" || k.id === machineFilter))
     const byKernel = new Map<KernelId, PersonInbox>()
     for (const holder of holders) if (holder.kernel !== null) byKernel.set(holder.kernel, holder.data)
     const rows = new Map<string, { displayName: string; rule: AppNotificationRule; kernelIds: KernelId[] }>()
@@ -84,6 +84,20 @@ export function usePersonInboxAppRules(kernels: readonly OutlineKernel[], machin
       .map(([appId, row]) => ({ appId, displayName: row.displayName, rule: row.rule, kernelIds: row.kernelIds }))
       .sort((a, b) => rank(a.appId) - rank(b.appId) || a.displayName.localeCompare(b.displayName) || a.appId.localeCompare(b.appId))
   }, [holders, kernels, machineFilter])
+}
+
+/** Summarises kernel readiness for Settings > Notifications > Apps without exposing connectivity branches in the view. */
+export function notificationAppKernelsSummary(kernels: readonly OutlineKernel[]): {
+  readonly activeIds: readonly KernelId[]
+  readonly hasWaitingMachine: boolean
+  readonly hasConnectedMachine: boolean
+  readonly hasOutdatedMachine: boolean
+} {
+  const activeIds = kernels.filter(k => k.availability.listed || k.connectivity.state === "connected").map(k => k.id)
+  const hasWaitingMachine = kernels.some(k => k.connectivity.state === "connecting" || k.connectivity.state === "reconnecting" || k.connectivity.state === "unknown")
+  const hasConnectedMachine = activeIds.length > 0
+  const hasOutdatedMachine = kernels.some(k => k.connectivity.state === "needs-update")
+  return { activeIds, hasWaitingMachine, hasConnectedMachine, hasOutdatedMachine }
 }
 
 /** Updates one App's durable notification delivery rule across target machines optimistically. */

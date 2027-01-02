@@ -77,12 +77,24 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
   const slow = useSlowSetting(pending)
   if (hidden) return null
   if (!status && unreadable) {
-    if (scope === "call" || unsupported) return null
+    if (unsupported) return null
+    const isCall = scope === "call"
     return (
-      <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-talk-voice-load-error>
+      <div
+        className="status-row settings-kernel settings-kernel-management-row"
+        role="alert"
+        {...(isCall ? { "data-call-voice-load-error": "" } : { "data-talk-voice-load-error": "" })}
+      >
         <span className="settings-kernel-name">{label}</span>
-        <small className="nav-row-count">Could not load voice in Talk.</small>
-        <button type="button" className="button-secondary settings-app-action" data-action="retry-talk-voice" onClick={refresh}>Try again</button>
+        <small className="nav-row-count">{isCall ? "Could not load agent voice in calls." : "Could not load voice in Talk."}</small>
+        <button
+          type="button"
+          className="button-secondary settings-app-action"
+          data-action={isCall ? "retry-call-voice" : "retry-talk-voice"}
+          onClick={refresh}
+        >
+          Try again
+        </button>
       </div>
     )
   }
@@ -118,22 +130,21 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
     if (lastCall) return <p className={noteClass} {...noteProps}>Last call: {lastCall}</p>
     return null
   }
-  const lockedRowAction = scope === "talk" && locked && mode !== "off" && openVault
+  const lockedRowAction = locked && mode !== "off" && openVault
     ? { label: "Vault locked", ariaLabel: runtimeCardCopy.vault_unlock.phone_unlock, dataAction: unlockAction, onClick: openVault }
     : undefined
-  return <>
+  return (
     <ChoiceRow
       label={label}
       value={mode}
       note={lockedRowAction ? undefined : (mode === "auto" ? note : undefined)}
       noteAction={lockedRowAction}
       disabled={false}
-      menuFooter={scope === "talk" ? close => renderNote(true, close) : undefined}
+      menuFooter={close => renderNote(true, close)}
       options={options}
       change={next => { if (next !== mode) void choose.run({ ...choice, mode: next as Mode }) }}
     />
-    {scope === "talk" ? null : renderNote(false)}
-  </>
+  )
 })
 
 export const TalkVoiceRow = memo(function TalkVoiceRow({ navigator, kernelId, machineName, openVault }: {

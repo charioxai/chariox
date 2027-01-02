@@ -148,7 +148,7 @@ test("Settings -> Apps and Settings -> Voice keep fixed rows steady with empty v
     const sitesChild = sitesSlot.firstElementChild
     assert.equal(sitesChild?.tagName, "SMALL", `${phase}: signed-in sites slot reserves single-line small.nav-row-count height`)
     assert.equal(sitesChild?.className, "nav-row-count", `${phase}: signed-in sites slot uses nav-row-count class`)
-    assert.equal(sitesChild?.textContent, phase === "t=0" ? "\u00a0" : "Loading…", `${phase}: signed-in sites slot stays blank at t=0 and shows calm Loading… when slow`)
+    assert.equal(sitesChild?.textContent, "\u00a0", `${phase}: signed-in sites slot stays blank so Browser only shows one Loading… beside Restart`)
   }
 
   assertPendingSteady("t=0")

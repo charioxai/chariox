@@ -236,10 +236,10 @@ const BrowserVideoSetting = memo(function BrowserVideoSetting({ kernel, service 
           <label>
             <span className="settings-kernel-name">H.264 video</span>
             {value === null
-              ? <>
+              ? <span className="setting-pending-slot">
                 {slow ? <small className="nav-row-count" data-setting-loading-text="browser-h264">Loading…</small> : null}
                 <span className="device-switch" data-setting-pending="browser-h264" aria-hidden="true" style={{ visibility: "hidden" }} />
-              </>
+              </span>
               : <input type="checkbox" className="device-switch" role="switch" data-setting="browser-h264" aria-label={`H.264 video on ${kernel.name}`} checked={value} onChange={event => { void run(event.currentTarget.checked).catch(() => {}) }} />}
           </label>
         </div>
@@ -342,7 +342,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                     {sitesState?.stale && (sitesState.status === "ready" || sitesState.status === "stopped") ? (
                       <small className="nav-row-count" role="status" data-signed-in-sites-stale="true">Offline — showing last known signed-in sites.</small>
                     ) : null}
-                    {!sitesState || sitesState.status === "loading" ? <small className="nav-row-count" data-signed-in-sites-loading data-deferred-loading="true" aria-hidden={!sitesSlow}>{sitesSlow ? "Loading…" : "\u00a0"}</small>
+                    {!sitesState || sitesState.status === "loading" ? <small className="nav-row-count" data-signed-in-sites-loading data-deferred-loading="true" aria-hidden="true">{"\u00a0"}</small>
                       : sitesState.status === "stopped" ? <small className="nav-row-count" data-signed-in-sites-stopped>Start the browser to view signed-in sites.</small>
                       : sitesState.status === "error" ? (
                         <div className="status-row settings-kernel settings-kernel-management-row">

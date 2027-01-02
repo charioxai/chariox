@@ -67,7 +67,16 @@ function machine(t: TestContext) {
     return {
       host, close, row,
       shown: () => row()?.querySelector(".nav-row-count")?.textContent,
-      note: () => host.querySelector("[data-call-agent-voice-note]")?.textContent ?? null,
+      note: async () => {
+        const inline = host.querySelector("[data-call-agent-voice-note]")
+        if (inline) return inline.textContent ?? null
+        const trigger = row()
+        if (!trigger) return null
+        await act(async () => trigger.click())
+        const text = document.querySelector("[data-call-agent-voice-note]")?.textContent ?? null
+        await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+        return text
+      },
       choose: async (mode: string) => {
         await act(async () => row()!.click())
         await act(async () => document.querySelector<HTMLButtonElement>(`[aria-label="Agent voice in calls choices"] [data-choice=${mode}]`)!.click())
@@ -81,7 +90,7 @@ test("the agent's voice in calls is sent, shown and still there after a reload, 
   const { state, show } = machine(t)
   const page = await show()
   assert.equal(page.shown(), "Live")
-  assert.equal(page.note(), null)
+  assert.equal(await page.note(), null)
   assert.equal(page.host.querySelector("[data-call-agent-voice-scope]"), null, "calls and Talk have separate settings rows")
   await page.choose("off")
   assert.equal(page.shown(), "Standard", "shown at once")
@@ -114,17 +123,22 @@ test("Live without a key, or with a locked Vault, says that Standard is used", a
   state.keyed = []
   const page = await show()
   assert.equal(page.shown(), "Live (no API key)")
-  assert.equal(page.note(), "Standard is used until your OpenAI API key is saved.")
+  assert.equal(page.host.querySelector("[data-call-agent-voice-note]")?.textContent ?? null, null, "Row 3243: note stays inside the opened choice menu so System prompt never jumps")
+  assert.equal(await page.note(), "Standard is used until your OpenAI API key is saved.")
   await page.choose("off")
   await settle()
   assert.equal(page.shown(), "Standard")
-  assert.equal(page.note(), null, "Standard needs no key")
+  assert.equal(await page.note(), null, "Standard needs no key")
   await page.close()
   state.live = { ...state.live!, mode: "auto" }
   state.unlocked = false
   const locked = await show()
-  assert.equal(locked.shown(), "Live (Vault locked)")
-  await act(async () => locked.host.querySelector<HTMLButtonElement>("[data-action=unlock-call-voice-vault]")!.click())
+  assert.equal(locked.shown(), "Live")
+  assert.equal(locked.host.querySelector("[data-call-agent-voice-note]")?.textContent ?? null, null)
+  const unlockBtn = locked.host.querySelector<HTMLButtonElement>("[data-action=unlock-call-voice-vault]")
+  assert.ok(unlockBtn, "locked Vault exposes one-tap unlock action on the row")
+  assert.equal(unlockBtn.textContent, "Vault locked")
+  await act(async () => unlockBtn.click())
   assert.equal(state.vaultOpened, 1)
 })
 
@@ -133,14 +147,15 @@ test("only the last call of the agent says that the account has no credit", asyn
   state.calls = [agentCall(2000, noCredit), agentCall(1000)]
   const page = await show()
   assert.equal(page.shown(), "Live (no credit)")
-  assert.equal(page.note(), `Last call: ${noCredit}`)
+  assert.equal(page.host.querySelector("[data-call-agent-voice-note]")?.textContent ?? null, null)
+  assert.equal(await page.note(), `Last call: ${noCredit}`)
   await page.close()
   // A later call with the live voice, and an old call without a key that is saved by now, leave nothing to say.
   for (const calls of [[agentCall(3000), agentCall(2000, noCredit)], [agentCall(4000, "Unlock this phone's Vault to use live voice on calls.")]]) {
     state.calls = calls
     const later = await show()
     assert.equal(later.shown(), "Live")
-    assert.equal(later.note(), null)
+    assert.equal(await later.note(), null)
     await later.close()
   }
 })

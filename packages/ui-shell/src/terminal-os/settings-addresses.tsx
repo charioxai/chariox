@@ -22,12 +22,17 @@ export const SettingsAddresses = memo(function SettingsAddresses({
   readonly navigator: Navigator
   readonly kernelId: KernelId | null
 }) {
-  const { rows, toggle } = useKernelAddresses(navigator, kernelId)
+  const { rows, error, retry, toggle } = useKernelAddresses(navigator, kernelId)
   return (
     <div className="settings-window" data-kernel-addresses>
       <h3 className="settings-window-section" data-owner-view-row>Addresses</h3>
       {kernelId === null ? (
         <p className="settings-accounts-note" data-addresses-empty>No machine selected.</p>
+      ) : rows === null && error ? (
+        <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-addresses-load-error>
+          <span className="settings-kernel-name">Could not load addresses.</span>
+          <button type="button" className="button-secondary settings-app-action" data-action="retry-addresses" onClick={retry}>Try again</button>
+        </div>
       ) : rows === null ? (
         <DelayedLoadingMark />
       ) : rows.length === 0 ? (

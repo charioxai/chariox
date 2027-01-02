@@ -504,13 +504,24 @@ test("CallVoiceRow: direct principal switch A -> B re-reads last-call failure wi
   const root = createRoot(el)
   t.after(async () => { store.close(); await act(async () => root.unmount()); el.remove() })
 
+  const readCallVoiceNote = async () => {
+    const trigger = el.querySelector<HTMLButtonElement>("[data-call-agent-voice]")
+    assert.ok(trigger, "CallVoiceRow trigger renders")
+    await act(async () => trigger.click())
+    const text = document.querySelector("[data-call-agent-voice-note]")?.textContent ?? ""
+    await act(async () => {
+      document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    })
+    return text
+  }
+
   await act(async () => root.render(
     <DataProvider store={store}>
       <CallVoiceRow navigator={nav} kernelId={kA.id} openCalls={0} />
     </DataProvider>,
   ))
   await flush()
-  assert.match(el.textContent ?? "", /Live voice failed for Principal A/, "Principal A's last-call failure renders")
+  assert.match(await readCallVoiceNote(), /Live voice failed for Principal A/, "Principal A's last-call failure renders in the CallVoiceRow choice menu")
   const readsBeforeSwitch = historyReads
 
   // Direct principal switch A -> B with same mounted CallVoiceRow (unchanged navigator, kernelId, openCalls).
@@ -518,6 +529,7 @@ test("CallVoiceRow: direct principal switch A -> B re-reads last-call failure wi
   await act(async () => { store.settlePrincipal("user-b") })
   await flush()
   assert.ok(historyReads > readsBeforeSwitch, "direct principal switch must re-read last-call failure for Principal B")
-  assert.match(el.textContent ?? "", /Live voice failed for Principal B/, "Principal B's last-call failure renders without remount")
-  assert.doesNotMatch(el.textContent ?? "", /Live voice failed for Principal A/, "Principal A's failure is cleared")
+  const noteAfterSwitch = await readCallVoiceNote()
+  assert.match(noteAfterSwitch, /Live voice failed for Principal B/, "Principal B's last-call failure renders without remount")
+  assert.doesNotMatch(noteAfterSwitch, /Live voice failed for Principal A/, "Principal A's failure is cleared")
 })

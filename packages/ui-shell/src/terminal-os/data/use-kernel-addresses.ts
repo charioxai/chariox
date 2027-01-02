@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Addresses (Row 1998): reads every HTTP address on the selected kernel through the data layer,
 // keeps remembered rows visible across reloads/re-opens, and toggles on/off optimistically with visible rollback.
-import { useEffect, useRef } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { retryDelayAfter, withheldByDeviceLock, withRetryJitter, type KernelId, type Navigator } from "@chariox/terminal-domain"
 // Deep import from dist: stays in the lazy Settings chunk, off the first load.
 import {
@@ -31,8 +31,15 @@ export function useKernelAddresses(navigator: Navigator, kernelId: KernelId | nu
   // Monotonic fence: a background ListSessions read started before a toggle must never overwrite the toggled state.
   const mutationSeqRef = useRef(0)
   const inFlightMutationsRef = useRef(0)
+  const [coldError, setColdError] = useState(false)
+  const [retrySeq, setRetrySeq] = useState(0)
+  const retry = useCallback(() => {
+    setColdError(false)
+    setRetrySeq(n => n + 1)
+  }, [])
 
   useEffect(() => {
+    setColdError(false)
     if (!kernelId) return
     let active = true
     let failures = 0
@@ -42,18 +49,25 @@ export function useKernelAddresses(navigator: Navigator, kernelId: KernelId | nu
       void fetchKernelAddresses(navigator, kernelId).then(rows => {
         if (!active || seq !== mutationSeqRef.current || inFlightMutationsRef.current > 0) return
         failures = 0
+        setColdError(false)
         store.put(kernelAddressesResource, kernelId, undefined, rows)
       }).catch(error => {
         if (!active || withheldByDeviceLock(error)) return
+        const hasCached = store.view(kernelAddressesResource, kernelId, undefined).state === "data"
+        if (!hasCached) {
+          setColdError(true)
+          return
+        }
         // Background read failure stays silent: keep last-known rows and retry with jittered backoff.
         timer = setTimeout(load, withRetryJitter(retryDelayAfter(++failures)))
       })
     }
     load()
     return () => { active = false; clearTimeout(timer) }
-  }, [store, navigator, kernelId])
+  }, [store, navigator, kernelId, retrySeq])
 
   const rows = view.state === "data" ? view.data : null
+  const error = rows === null && coldError
   const toggle = useKeyedAction("settings.address-toggle", rowKey, async (row: KernelAddress) => {
     if (!kernelId) return
     const nextEnabled = !row.enabled
@@ -80,5 +94,5 @@ export function useKernelAddresses(navigator: Navigator, kernelId: KernelId | nu
     }
   })
 
-  return { rows, toggle }
+  return { rows, error, retry, toggle }
 }
