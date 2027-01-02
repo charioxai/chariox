@@ -33,7 +33,9 @@ export function useTurnWindow(mark: RefObject<HTMLElement | null>, turns: readon
   useLayoutEffect(() => {
     const pane = mark.current?.closest<HTMLElement>(".agent-terminal")
     if (!pane || last < TURN_BUFFER) return
-    if (!enabled) setCenter(undefined)
+    // Expanding can move the reader far from the old center. Wait for a
+    // scroll to locate the visible turn before windowing again.
+    if (!enabled || complete) setCenter(undefined)
     const locate = () => {
       if (!enabled || !pane.clientHeight || pane.closest("[hidden]")) return
       const top = pane.getBoundingClientRect().top + 32
@@ -91,6 +93,6 @@ export function useTurnWindow(mark: RefObject<HTMLElement | null>, turns: readon
       pane.removeEventListener("wheel", resume)
       pane.removeEventListener("touchstart", resume)
     }
-  }, [turns, start, end, middle, before, after, mark, enabled, active, index])
+  }, [turns, start, end, middle, before, after, mark, enabled, complete, active, index])
   return { start, end, before, after, last }
 }

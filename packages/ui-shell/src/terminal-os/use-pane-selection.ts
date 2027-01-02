@@ -6,15 +6,15 @@ import type { RoomSession } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
 import { completePane } from "./use-pane-scroll.js"
 
-/** Native Select All would capture the previews before the kernel delivers their text.
+/** Native Select All and Print need offscreen turns and the full text of stored answers.
  * Keep the whole answers mounted for the lifetime of the resulting range. */
-export function usePaneSelection(area: RefObject<HTMLElement | null>, agentId: string, session: RoomSession, hasLongAnswers: boolean) {
+export function usePaneSelection(area: RefObject<HTMLElement | null>, agentId: string, session: RoomSession, needsFullPane: boolean) {
   const [request, select] = useState<number>(0)
   const [printing, print] = useState(false)
   useLayoutEffect(() => {
     const pane = area.current
     const view = pane?.ownerDocument.defaultView
-    if (!pane || !view || !hasLongAnswers) return
+    if (!pane || !view || !needsFullPane) return
     const doc = pane.ownerDocument
     const before = () => flushSync(() => { completePane(pane, false); print(true) })
     const after = () => print(false)
@@ -37,7 +37,7 @@ export function usePaneSelection(area: RefObject<HTMLElement | null>, agentId: s
       view.removeEventListener("afterprint", after)
       doc.removeEventListener("selectionchange", native)
     }
-  }, [area, agentId, hasLongAnswers, request])
+  }, [area, agentId, needsFullPane, request])
   useLayoutEffect(() => {
     const pane = area.current
     if (!request || !pane) return
@@ -96,7 +96,7 @@ export function usePaneSelection(area: RefObject<HTMLElement | null>, agentId: s
       const pane = area.current
       if (!pane) return
       completePane(pane)
-      if (!hasLongAnswers) {
+      if (!needsFullPane) {
         pane.ownerDocument.getSelection()?.selectAllChildren(pane)
         return
       }

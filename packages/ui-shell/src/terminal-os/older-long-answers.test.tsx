@@ -422,7 +422,7 @@ test("row 2815: reconnect starts a fresh read even after the last automatic try"
   } finally { t.mock.timers.reset() }
 })
 
-test("a long pane retains the visible article across window moves and brings back distant prompts for Select All", async t => {
+async function windowedPane(t: TestContext) {
   const view = await openConversation(t, undefined, undefined, undefined, undefined, true, 240)
   const { pane, turn } = view
   const win = pane.ownerDocument.defaultView!
@@ -440,6 +440,56 @@ test("a long pane retains the visible article across window moves and brings bac
   await scrollToTurn(185)
   assert.ok(pane.querySelectorAll("article[data-turn-id]").length < 150)
   assert.equal(turn(1), null)
+  return { ...view, win, scrollToTurn }
+}
+
+test("a windowed pane keeps the new reading place when a selection ends before the next scroll", async t => {
+  const { pane, win, turn, scrollToTurn } = await windowedPane(t)
+  const selection = pane.ownerDocument.getSelection()!
+  const range = pane.ownerDocument.createRange()
+  range.setStartBefore(pane)
+  range.setEndAfter(turn(185)!)
+  selection.removeAllRanges()
+  selection.addRange(range)
+  assert.ok(selection.containsNode(pane, true))
+  await scrollToTurn(110)
+  assert.ok(turn(1), "the selection must keep the entire pane mounted")
+  const reading = turn(110)
+  assert.ok(reading)
+  selection.collapse(reading, 0)
+  assert.ok(selection.isCollapsed)
+  await act(async () => {
+    pane.dispatchEvent(new win.WheelEvent("wheel", { bubbles: true, deltaY: -120 }))
+  })
+  assert.ok(turn(110) === reading, "resuming before scroll must not detach the visible turn")
+  await scrollToTurn(109)
+  assert.ok(turn(110) === reading)
+  assert.equal(turn(185), null)
+})
+
+test("a windowed pane prints all inline turns before the browser takes its snapshot", async t => {
+  const { win, turn } = await windowedPane(t)
+  await act(async () => {
+    win.dispatchEvent(new win.Event("beforeprint"))
+    assert.ok(turn(1))
+    win.dispatchEvent(new win.Event("afterprint"))
+  })
+})
+
+test("a windowed pane includes distant inline turns in browser Select All", async t => {
+  const { pane, win } = await windowedPane(t)
+  const selection = pane.ownerDocument.getSelection()!
+  await act(async () => {
+    selection.selectAllChildren(pane)
+    pane.ownerDocument.dispatchEvent(new win.Event("selectionchange"))
+  })
+  assert.ok(selection.toString().includes("Answer 1 ends"))
+  assert.ok(selection.toString().includes("Answer 240 ends"))
+})
+
+test("a long pane retains the visible article across window moves and brings back distant prompts for Select All", async t => {
+  const view = await windowedPane(t)
+  const { pane, turn, scrollToTurn } = view
   const prompt = turn(140)!
   assert.ok(prompt)
   await scrollToTurn(140)
