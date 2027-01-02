@@ -2171,6 +2171,7 @@ mod row2468_immediate_app_tools {
         let mut config = DaemonConfig::for_tests();
         config.user_config_path = dir.path().join("config.toml");
         config.room_agent_tools = true;
+        config.signed_out_owner_user_id = Some("alice".to_owned());
         let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
         let store = app.durable_state_store();
         crate::durable_state::app_state::fixture_tool_catalog(&store);
@@ -2624,6 +2625,107 @@ mod row2468_immediate_app_tools {
         assert!(
             view_msg.get("error").is_some(),
             "revoked app_view_catalog must be rejected by tools.find immediately: {view_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn row3425_tools_find_discovers_ungranted_installed_app_by_description_and_names_request_extension(
+    ) {
+        let token = "row3425-ungranted-room-agent";
+        // Room agent (assistant = false) has NO access to the installed invented App yet.
+        let (_dir, router, _session_id, _agent_id) = app_router_in_turn(
+            "claude",
+            "sonnet",
+            token,
+            false,
+            crate::provider::AgentPermissionLevel::Required,
+        );
+
+        // 1. Search by plain words from the invented App's tool description ("Fixed native tool fixture")
+        //    and plural form ("fixtures") — must find the installed App with granted: false and name
+        //    chariox.request_extension as the next step the agent can take by itself.
+        let mut discovered_tool_name = None;
+        for query in ["fixture", "fixtures", "echo"] {
+            let raw = call_text(
+                &router,
+                token,
+                "chariox.tools.find",
+                serde_json::json!({ "query": query }),
+            )
+            .await;
+            let payload = parse_tool_result(&raw)["result"]["structuredContent"].clone();
+            let available = payload["available_apps"]
+                .as_array()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "query `{query}` must report installed ungranted App in available_apps: {payload}"
+                    )
+                });
+            let app = available
+                .iter()
+                .find(|item| item["name"] == "installed")
+                .unwrap_or_else(|| panic!("query `{query}` must match installed App: {payload}"));
+            assert_eq!(app["granted"], false, "{app}");
+            if discovered_tool_name.is_none() {
+                discovered_tool_name = app["matching_tools"]
+                    .as_array()
+                    .and_then(|tools| tools.first())
+                    .and_then(|tool| tool["name"].as_str())
+                    .map(str::to_owned);
+            }
+            let next_step = app["next_step"].as_str().unwrap_or_default();
+            assert!(
+                next_step.contains("chariox.request_extension"),
+                "ungranted App hint must name chariox.request_extension: {app}"
+            );
+        }
+
+        // 2. Rights do NOT change: calling the ungranted App's tool directly still fails,
+        //    and the error names chariox.request_extension.
+        let tool_name = discovered_tool_name
+            .expect("available_apps entry must include the matching canonical tool name");
+        let direct = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({
+                "call": {
+                    "name": tool_name,
+                    "arguments": {"text": "blocked"}
+                }
+            }),
+        )
+        .await;
+        let direct_payload = parse_tool_result(&direct);
+        assert!(
+            direct_payload.get("error").is_some(),
+            "ungranted App tool must still be refused until granted: {direct_payload}"
+        );
+        let err_msg = direct_payload["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            err_msg.contains("chariox.request_extension"),
+            "refusal for ungranted App tool must name chariox.request_extension: {direct_payload}"
+        );
+
+        // 3. Guest-written turn must NOT discover the owner's installed Apps.
+        router.runtime_state().note_someone_writes(
+            &_session_id,
+            &_agent_id,
+            Ok((crate::session::PromptWriter::Guest, None)),
+        );
+        let guest_raw = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({ "query": "fixture" }),
+        )
+        .await;
+        let guest_payload = parse_tool_result(&guest_raw)["result"]["structuredContent"].clone();
+        assert!(
+            guest_payload.get("available_apps").is_none(),
+            "guest-written turn must not see owner's installed Apps: {guest_payload}"
         );
     }
 }

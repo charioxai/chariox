@@ -236,6 +236,75 @@ impl KernelRuntimeState {
             .switched_off_notes(&agent, include_installed)
     }
 
+    /// Whether this agent's current turn may discover the kernel owner's installed Apps.
+    /// Excludes visitors, guest agents, shared-Room agents, guest-written turns, active phone
+    /// calls/call turns, non-owner agents, remote-execution agents, and slice kernels.
+    pub fn agent_turn_allows_owner_app_discovery(
+        &self,
+        agent: &crate::agent::AgentInstance,
+    ) -> bool {
+        if !self.acts_for_kernel_owner(agent.owner_user_id())
+            || agent.answers_visitor()
+            || agent.works_for_a_guest()
+            || agent.remote_execution().is_some()
+            || self.slice_kernel_id().is_some()
+            || self.remote_phone_guarded(agent.session_id(), agent.id())
+            || self
+                .owned
+                .calls
+                .active_agent_call_of(agent.session_id(), agent.id())
+                .is_some()
+        {
+            return false;
+        }
+        let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
+            return false;
+        };
+        if self.sends_for_a_guest(&session, agent) {
+            return false;
+        }
+        if session
+            .members()
+            .iter()
+            .any(|member| !self.acts_for_kernel_owner(member.user_id()))
+        {
+            return false;
+        }
+        !self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent.id())
+            .is_some_and(|prompt| self.owned.calls.is_call_turn(prompt.id()))
+    }
+
+    /// Installed active Apps visible to this agent that it does not yet have access to, for
+    /// `chariox.tools.find` discovery hints. Never exposes Apps to visitors, guests, call
+    /// turns, slice kernels, or non-owner agents.
+    pub fn available_app_hints_for_auth_token(
+        &self,
+        auth_token: &str,
+    ) -> Vec<crate::runtime::app_control::AvailableAppHint> {
+        if self.token_belongs_to_a_visitors_agent(auth_token) {
+            return Vec::new();
+        }
+        let runs = self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token);
+        let [run] = runs.as_slice() else {
+            return Vec::new();
+        };
+        let Ok(agent) = self.app_agent_for_provider_run(run) else {
+            return Vec::new();
+        };
+        if !self.agent_turn_allows_owner_app_discovery(&agent) {
+            return Vec::new();
+        }
+        let include_installed = self.assistant_uses_person_apps(&agent);
+        self.app_control()
+            .available_ungranted_apps(&agent, include_installed)
+    }
+
     /// Whether the run's agent has a running or dormant bound App.
     pub fn has_active_apps_for_auth_token(&self, auth_token: &str) -> bool {
         let runs = self

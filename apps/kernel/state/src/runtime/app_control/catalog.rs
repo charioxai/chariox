@@ -41,6 +41,20 @@ pub struct SwitchedOffAppNote {
     pub message: String,
 }
 
+/// An installed active App visible in the agent's Room that the agent does not yet have
+/// access to, returned as a discovery hint by `chariox.tools.find` so the agent can call
+/// `chariox.request_extension` without guessing or falling back to a screen open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableAppHint {
+    pub installation_id: String,
+    pub app_id: String,
+    pub app_name: String,
+    /// `(canonical_tool_name, local_tool_name, description)` declared by the App.
+    pub tools: Vec<(String, String, String)>,
+    /// Plain-language group and UI action names/descriptions declared by the App.
+    pub action_descriptions: Vec<String>,
+}
+
 impl AppControlService {
     /// One single installation set for an agent: its explicit `ExtensionKind::App` grants, plus
     /// (only when `include_installed` is true for an eligible local Assistant) the person's active
@@ -244,6 +258,104 @@ impl AppControlService {
             .into_iter()
             .flat_map(|app| app.groups)
             .collect()
+    }
+
+    /// Installed active Apps visible in `agent`'s Room that `agent` does not yet have access to.
+    /// Excludes workflow deployment copies and Apps turned off by the person.
+    pub fn available_ungranted_apps(
+        &self,
+        agent: &AgentInstance,
+        include_installed: bool,
+    ) -> Vec<AvailableAppHint> {
+        use crate::durable_state::app_worker_lifecycle::StartGate;
+        let owner = agent.owner_user_id();
+        let accessible = self.accessible_installations_or_grants(agent, include_installed);
+        let mut hints = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..8 {
+            let Ok(page) =
+                self.store
+                    .list_app_installations_without_copies(owner, cursor.as_deref(), 100)
+            else {
+                break;
+            };
+            for installation in page.installations {
+                let visible = installation.visible_in_room(Some(agent.session_id()));
+                let id = installation.installation_id;
+                if installation.active.is_none()
+                    || !visible
+                    || accessible.contains(&id)
+                    || !matches!(
+                        self.store.app_worker_start_gate(owner, &id),
+                        Ok(StartGate::Allowed)
+                    )
+                {
+                    continue;
+                }
+                let catalog = self.store.active_app_event_catalog(owner, &id).ok();
+                let app_name = catalog
+                    .as_ref()
+                    .map(|c| c.app_catalog().app_name().to_owned())
+                    .unwrap_or_else(|| installation.app_id.clone());
+                let tools = catalog
+                    .as_ref()
+                    .map(|c| {
+                        let confirmation_views: BTreeSet<&str> = c
+                            .app_catalog()
+                            .ui_actions()
+                            .iter()
+                            .filter_map(|action| action.confirmation_view.as_deref())
+                            .collect();
+                        c.app_catalog()
+                            .tools()
+                            .filter(|tool| {
+                                !confirmation_views.contains(tool.local_name.as_str())
+                                    && tool
+                                        .action
+                                        .as_ref()
+                                        .and_then(|action| action.critical_validation.as_ref())
+                                        .is_none()
+                            })
+                            .map(|tool| {
+                                (
+                                    tool.name.clone(),
+                                    tool.local_name.clone(),
+                                    tool.description.clone(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut action_descriptions = Vec::new();
+                if let Some(c) = catalog.as_ref() {
+                    for group in c.app_catalog().agent_actions() {
+                        if !group.name.trim().is_empty() {
+                            action_descriptions.push(group.name.clone());
+                        }
+                    }
+                    for action in c.app_catalog().ui_actions() {
+                        if !action.name.trim().is_empty() {
+                            action_descriptions.push(action.name.clone());
+                        }
+                        if !action.description.trim().is_empty() {
+                            action_descriptions.push(action.description.clone());
+                        }
+                    }
+                }
+                hints.push(AvailableAppHint {
+                    installation_id: id,
+                    app_id: installation.app_id,
+                    app_name,
+                    tools,
+                    action_descriptions,
+                });
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        hints
     }
 
     /// Plain-language notes for Apps the person stopped (`UserStopped`) or action groups the

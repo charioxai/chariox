@@ -1408,9 +1408,15 @@ impl KernelRuntimeState {
                 attachment_id,
                 Some(&exact_prompt_id),
             ) {
-                Ok(Some(cancellation)) => return Ok(cancellation),
+                Ok(Some(cancellation)) => {
+                    self.cancel_pending_person_unlocks_for_agent(
+                        target_agent_id,
+                        Some(&exact_prompt_id),
+                    );
+                    return Ok(cancellation);
+                }
                 Err(DaemonError::NoActiveProviderRun { .. }) => {
-                    return self
+                    let result = self
                         .cancel_local_prompt_without_provider(
                             session_id,
                             target_agent_id,
@@ -1418,6 +1424,13 @@ impl KernelRuntimeState {
                             owned.cancel_initiator(attachment_id),
                         )
                         .await;
+                    if result.is_ok() {
+                        self.cancel_pending_person_unlocks_for_agent(
+                            target_agent_id,
+                            Some(&exact_prompt_id),
+                        );
+                    }
+                    return result;
                 }
                 Err(error) => return Err(error),
                 Ok(None) => {}

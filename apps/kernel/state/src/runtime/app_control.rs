@@ -30,7 +30,7 @@ pub use workers::AppWorkerPublisher;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub mod catalog;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-pub use catalog::SwitchedOffAppNote;
+pub use catalog::{AvailableAppHint, SwitchedOffAppNote};
 #[cfg(all(
     any(test, feature = "test-support"),
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))

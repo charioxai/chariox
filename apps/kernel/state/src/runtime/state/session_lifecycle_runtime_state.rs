@@ -1006,6 +1006,7 @@ impl KernelRuntimeState {
             detached_slices.push(slice);
         }
         self.owned.owner_view.detach(destroyed.id());
+        self.cancel_pending_person_unlocks_for_agent(destroyed.id(), None);
         self.remove_destroyed_agent_provider_processes(local_provider_run_ids);
         end_agent_processes(destroyed.session_id(), agent_id).await?;
         crate::agent_temp::clear_agent(destroyed.session_id(), agent_id);

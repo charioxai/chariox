@@ -272,6 +272,37 @@ fn stopping(prompt: &crate::session::PromptQueueItem) -> bool {
     )
 }
 
+/// Row 2493 / Row 3425: ordered per-owner queue of pages and Apps waiting to open on unlock.
+#[derive(Debug, Default)]
+pub struct PendingUnlockQueue {
+    items: std::collections::VecDeque<PendingUnlockItem>,
+    drainer: Option<(u64, tokio::task::AbortHandle)>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingUnlockItem {
+    id: u64,
+    enqueued_at: std::time::Instant,
+    owner: String,
+    origin: Option<UiClient>,
+    agent: UiActionAgent,
+    session_id: String,
+    prompt_id: Option<String>,
+    kind: PendingUnlockKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PendingUnlockKind {
+    Page { tab_id: String },
+    Action { action: String, input: Value },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlockDispatch {
+    NoScreen,
+    Dispatched,
+}
+
 /// The calling agent and its current turn, fixed when the tool call begins.
 struct UiTurn {
     agent: UiActionAgent,
@@ -486,7 +517,7 @@ impl KernelRuntimeState {
         {
             self.open_page_for_person(auth_token, turn, arguments).await
         } else {
-            self.run_ui_tool(turn, name, arguments).await
+            self.run_ui_tool(turn, name, arguments, true).await
         };
         log_ui_tool(
             turn,
@@ -618,6 +649,8 @@ impl KernelRuntimeState {
                         owner,
                         turn.origin.clone(),
                         turn.agent.clone(),
+                        turn.session_id.clone(),
+                        self.acting_turn(turn).ok(),
                         tab_id,
                         surface_rx,
                         lock_rx,
@@ -686,72 +719,450 @@ impl KernelRuntimeState {
             .is_ok()
     }
 
-    /// Row 2493: remembers the latest page explicitly opened for the person while the phone is
-    /// locked and brings that exact Browser tab forward ONCE when the person unlocks and their
-    /// screen registers. Pages the assistant opened for its own work never call this.
+    async fn dispatch_person_tab_now(
+        &self,
+        owner: &str,
+        origin: Option<&UiClient>,
+        agent: &UiActionAgent,
+        tab_id: &str,
+    ) -> UnlockDispatch {
+        let persons_screen = |person: &str| self.same_owner(person, owner);
+        let audience = UiAudience {
+            origin,
+            person: &persons_screen,
+        };
+        let Ok(surface_id) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) else {
+            return UnlockDispatch::NoScreen;
+        };
+        let Ok(registered) = self.ui_surfaces.registrations(&surface_id) else {
+            return UnlockDispatch::NoScreen;
+        };
+        let (action, input) = if registered
+            .iter()
+            .any(|decl| decl.name == "browser.tab_show")
+        {
+            let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+            let input = if daemon_id.trim().is_empty() {
+                json!({ "tab_id": tab_id })
+            } else {
+                json!({ "tab_id": tab_id, "machine": daemon_id })
+            };
+            ("browser.tab_show", input)
+        } else if registered.iter().any(|decl| decl.name == "app.open") {
+            ("app.open", json!({ "app": "browser" }))
+        } else {
+            return UnlockDispatch::NoScreen;
+        };
+        let _ = self
+            .ui_surfaces
+            .call(
+                &surface_id,
+                agent.clone(),
+                action,
+                input,
+                PENDING_PERSON_PAGE_DEADLINE,
+                std::future::pending(),
+            )
+            .await;
+        UnlockDispatch::Dispatched
+    }
+
+    async fn dispatch_person_action_now(
+        &self,
+        owner: &str,
+        origin: Option<&UiClient>,
+        agent: &UiActionAgent,
+        action: &str,
+        input: Value,
+    ) -> UnlockDispatch {
+        let persons_screen = |person: &str| self.same_owner(person, owner);
+        let audience = UiAudience {
+            origin,
+            person: &persons_screen,
+        };
+        let Ok(surface_id) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) else {
+            return UnlockDispatch::NoScreen;
+        };
+        let Ok(registered_actions) = self.ui_surfaces.registrations(&surface_id) else {
+            return UnlockDispatch::NoScreen;
+        };
+        if !registered_actions.iter().any(|decl| decl.name == action) {
+            return UnlockDispatch::NoScreen;
+        }
+        // Once dispatched to the screen, never retry on a late answer so the App cannot open twice.
+        let _ = self
+            .ui_surfaces
+            .call(
+                &surface_id,
+                agent.clone(),
+                action,
+                input,
+                PENDING_PERSON_PAGE_DEADLINE,
+                std::future::pending(),
+            )
+            .await;
+        UnlockDispatch::Dispatched
+    }
+
+    /// Drops any waiting unlock openings belonging to `agent_id` (optionally narrowed to `prompt_id`),
+    /// aborting the owner's drainer task if its queue becomes empty.
+    pub fn cancel_pending_person_unlocks_for_agent(&self, agent_id: &str, prompt_id: Option<&str>) {
+        let mut slots = self
+            .pending_person_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.retain(|_, queue| {
+            queue.items.retain(|item| {
+                !(item.agent.id == agent_id
+                    && prompt_id.is_none_or(|p| item.prompt_id.as_deref() == Some(p)))
+            });
+            if queue.items.is_empty() {
+                if let Some((_, handle)) = queue.drainer.take() {
+                    handle.abort();
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn pending_unlock_item_is_cancelled(&self, item: &PendingUnlockItem) -> bool {
+        if item.enqueued_at.elapsed() >= PENDING_PERSON_PAGE_TTL {
+            return true;
+        }
+        if self.owned.agent_store.get_agent(&item.agent.id).is_err() {
+            return true;
+        }
+        if let Some(prompt_id) = item.prompt_id.as_deref() {
+            let (active, _) = self
+                .owned
+                .prompt_state_owner
+                .turn_prompts_snapshot(&item.session_id, &item.agent.id);
+            if active.is_some_and(|active| active.id() == prompt_id && stopping(&active)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn enqueue_person_unlock(
+        &self,
+        owner: String,
+        item: PendingUnlockItem,
+        mut surface_rx: tokio::sync::watch::Receiver<u64>,
+        mut lock_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        static NEXT_DRAINER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let owner_key = self.provider_account_authority_owner_user_id(&owner);
+        let mut slots = self
+            .pending_person_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let queue = slots.entry(owner_key.clone()).or_default();
+        if !queue
+            .items
+            .iter()
+            .any(|existing| existing.kind == item.kind)
+        {
+            if queue.items.len() >= 16 {
+                queue.items.pop_front();
+            }
+            queue.items.push_back(item);
+        }
+        if queue.drainer.is_some() {
+            return;
+        }
+        let drainer_id = NEXT_DRAINER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let state = self.clone();
+        let owner_slot = owner_key.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                // Prune expired, removed-agent, or stopped-turn items before checking lock state.
+                let next_item = {
+                    let mut slots = state
+                        .pending_person_pages
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(queue) = slots.get_mut(&owner_slot) else {
+                        break;
+                    };
+                    queue
+                        .items
+                        .retain(|item| !state.pending_unlock_item_is_cancelled(item));
+                    if queue.items.is_empty() {
+                        if queue
+                            .drainer
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == drainer_id)
+                        {
+                            queue.drainer = None;
+                        }
+                        slots.remove(&owner_slot);
+                        break;
+                    }
+                    if state.device_services().is_locked() {
+                        None
+                    } else {
+                        queue.items.front().cloned()
+                    }
+                };
+                if let Some(item) = next_item {
+                    let outcome = match &item.kind {
+                        PendingUnlockKind::Page { tab_id } => {
+                            if matches!(
+                                state.look_at_oauth_tab(&owner_slot, tab_id).await,
+                                crate::runtime::state::app_oauth_presentation::OAuthTabLook::Closed
+                            ) {
+                                UnlockDispatch::Dispatched
+                            } else {
+                                state
+                                    .dispatch_person_tab_now(
+                                        &item.owner,
+                                        item.origin.as_ref(),
+                                        &item.agent,
+                                        tab_id,
+                                    )
+                                    .await
+                            }
+                        }
+                        PendingUnlockKind::Action { action, input } => {
+                            if state.pending_unlock_item_is_cancelled(&item) {
+                                UnlockDispatch::Dispatched
+                            } else {
+                                state
+                                    .dispatch_person_action_now(
+                                        &item.owner,
+                                        item.origin.as_ref(),
+                                        &item.agent,
+                                        action,
+                                        input.clone(),
+                                    )
+                                    .await
+                            }
+                        }
+                    };
+                    if outcome == UnlockDispatch::Dispatched {
+                        let mut slots = state
+                            .pending_person_pages
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(queue) = slots.get_mut(&owner_slot) {
+                            if queue.items.front().is_some_and(|front| front.id == item.id) {
+                                queue.items.pop_front();
+                            }
+                        }
+                        continue;
+                    }
+                }
+                tokio::select! {
+                    changed = surface_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = lock_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+            let mut slots = state
+                .pending_person_pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(queue) = slots.get_mut(&owner_slot) {
+                if queue
+                    .drainer
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == drainer_id)
+                {
+                    queue.drainer = None;
+                }
+                if queue.items.is_empty() {
+                    slots.remove(&owner_slot);
+                }
+            }
+        });
+        queue.drainer = Some((drainer_id, handle.abort_handle()));
+    }
+
+    /// Row 2493 / Row 3425: queues an `app.open` / `app.open_installed` action requested for the
+    /// person while the phone is locked so every requested opening runs in order, each once, when
+    /// the person unlocks within `PENDING_PERSON_PAGE_TTL`.
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_person_action_on_unlock(
+        &self,
+        owner: String,
+        origin: Option<UiClient>,
+        agent: UiActionAgent,
+        session_id: String,
+        prompt_id: String,
+        action: String,
+        input: Value,
+        surface_rx: tokio::sync::watch::Receiver<u64>,
+        lock_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        static NEXT_UNLOCK_ITEM_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_UNLOCK_ITEM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.enqueue_person_unlock(
+            owner.clone(),
+            PendingUnlockItem {
+                id,
+                enqueued_at: std::time::Instant::now(),
+                owner,
+                origin,
+                agent,
+                session_id,
+                prompt_id: Some(prompt_id),
+                kind: PendingUnlockKind::Action { action, input },
+            },
+            surface_rx,
+            lock_rx,
+        );
+    }
+
+    /// Row 2493: queues a page explicitly opened for the person while the phone is locked so that
+    /// exact Browser tab is brought forward in order, once, when the person unlocks. Pages the
+    /// assistant opened for its own work never call this.
+    #[allow(clippy::too_many_arguments)]
     fn schedule_person_page_on_unlock(
         &self,
         owner: String,
         origin: Option<UiClient>,
         agent: UiActionAgent,
+        session_id: String,
+        prompt_id: Option<String>,
         tab_id: String,
-        mut surface_rx: tokio::sync::watch::Receiver<u64>,
-        mut lock_rx: tokio::sync::watch::Receiver<bool>,
+        surface_rx: tokio::sync::watch::Receiver<u64>,
+        lock_rx: tokio::sync::watch::Receiver<bool>,
     ) {
-        static NEXT_REVEAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let reveal_id = NEXT_REVEAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let state = self.clone();
-        let owner_key = self.provider_account_authority_owner_user_id(&owner);
-        let owner_slot = owner_key.clone();
-        let handle = tokio::spawn(async move {
-            let reveal = async {
-                loop {
-                    if matches!(
-                        state.look_at_oauth_tab(&owner_slot, &tab_id).await,
-                        crate::runtime::state::app_oauth_presentation::OAuthTabLook::Closed
-                    ) {
-                        break;
-                    }
-                    if state
-                        .try_show_person_tab_now(&owner, origin.as_ref(), &agent, &tab_id)
-                        .await
+        static NEXT_UNLOCK_ITEM_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1 << 50);
+        let id = NEXT_UNLOCK_ITEM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.enqueue_person_unlock(
+            owner.clone(),
+            PendingUnlockItem {
+                id,
+                enqueued_at: std::time::Instant::now(),
+                owner,
+                origin,
+                agent,
+                session_id,
+                prompt_id,
+                kind: PendingUnlockKind::Page { tab_id },
+            },
+            surface_rx,
+            lock_rx,
+        );
+    }
+
+    /// Checks that the requested built-in or installed App exists before promising `will_show_on_unlock`.
+    fn validate_deferred_app_open(
+        &self,
+        owner: &str,
+        action: &str,
+        input: &Value,
+    ) -> Result<(), UiSurfaceError> {
+        let raw_app = input
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_app.is_empty() {
+            return Err(refusal("invalid_input", "missing required \"app\" name"));
+        }
+        let lower = raw_app.to_ascii_lowercase();
+        let is_builtin = matches!(
+            lower.as_str(),
+            "desktop"
+                | "apps"
+                | "room"
+                | "machines"
+                | "workflows"
+                | "files"
+                | "vault"
+                | "terminal"
+                | "notifications"
+                | "browser"
+                | "settings"
+                | "phone"
+                | "messages"
+                | "contacts"
+                | "store"
+        );
+        if action == "app.open" && is_builtin {
+            return Ok(());
+        }
+        let owner_key = self.provider_account_authority_owner_user_id(owner);
+        let mut exact_install = 0usize;
+        let mut exact_app_id = 0usize;
+        let mut exact_name = 0usize;
+        let mut cursor: Option<String> = None;
+        for _ in 0..8 {
+            let Ok(page) = self
+                .owned
+                .durable_state_store
+                .list_app_installations_without_copies(&owner_key, cursor.as_deref(), 100)
+            else {
+                break;
+            };
+            for installation in page.installations {
+                if installation.active.is_none()
+                    || !matches!(
+                        self.owned
+                            .durable_state_store
+                            .app_worker_start_gate(&owner_key, &installation.installation_id),
+                        Ok(crate::durable_state::app_worker_lifecycle::StartGate::Allowed)
+                    )
+                {
+                    continue;
+                }
+                if installation.installation_id == raw_app {
+                    exact_install += 1;
+                }
+                if installation.app_id.eq_ignore_ascii_case(raw_app) {
+                    exact_app_id += 1;
+                }
+                if let Ok(catalog) = self
+                    .owned
+                    .durable_state_store
+                    .active_app_event_catalog(&owner_key, &installation.installation_id)
+                {
+                    if catalog
+                        .app_catalog()
+                        .app_name()
+                        .eq_ignore_ascii_case(raw_app)
                     {
-                        break;
-                    }
-                    tokio::select! {
-                        changed = surface_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        changed = lock_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
+                        exact_name += 1;
                     }
                 }
-            };
-            let _ = tokio::time::timeout(PENDING_PERSON_PAGE_TTL, reveal).await;
-            let mut slots = state
-                .pending_person_pages
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slots
-                .get(&owner_slot)
-                .is_some_and(|(id, _)| *id == reveal_id)
-            {
-                slots.remove(&owner_slot);
             }
-        });
-        let abort_handle = handle.abort_handle();
-        let mut slots = self
-            .pending_person_pages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, previous)) = slots.insert(owner_key, (reveal_id, abort_handle)) {
-            previous.abort();
+            if page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
         }
+        let matched = [exact_install, exact_app_id, exact_name]
+            .into_iter()
+            .find(|&count| count > 0)
+            .unwrap_or(0);
+        if matched == 0 {
+            return Err(refusal(
+                "app_not_found",
+                format!("No installed App \"{raw_app}\" is available to open."),
+            ));
+        }
+        if matched > 1 {
+            return Err(refusal(
+                "ambiguous_app",
+                format!("Several installed Apps match \"{raw_app}\"; pass one installation_id."),
+            ));
+        }
+        Ok(())
     }
 
     /// The person's Assistant opened a page in the Browser: the page loads in a background tab, so the same turn
@@ -783,6 +1194,7 @@ impl KernelRuntimeState {
                 &turn,
                 INVOKE,
                 json!({"action": "app.open", "input": {"app": "browser"}}),
+                false,
             )
             .await;
         crate::logging::info_with_fields(
@@ -856,6 +1268,7 @@ impl KernelRuntimeState {
         turn: &UiTurn,
         name: &str,
         arguments: Value,
+        allow_defer_on_lock: bool,
     ) -> Result<Value, UiSurfaceError> {
         let surfaces = &self.ui_surfaces;
         let persons_screen = |person: &str| self.turns_person(turn, person);
@@ -911,7 +1324,80 @@ impl KernelRuntimeState {
                 let input = normalize_open_installed_input(&call.action, call.input);
                 declared_input(&call.action, &input)?;
                 let prompt = self.acting_turn(turn)?;
-                let surface = surfaces.resolve(&call.target, &audience)?;
+                let surface = match surfaces.resolve(&call.target, &audience) {
+                    Ok(surface) => surface,
+                    Err(err)
+                        if allow_defer_on_lock
+                            && err.code == "UI_CLIENT_NOT_OPEN"
+                            && !call.target.named()
+                            && matches!(
+                                call.action.as_str(),
+                                "app.open" | "app.open_installed"
+                            )
+                            && self.device_services().is_locked() =>
+                    {
+                        if self.remote_phone_guarded(&turn.session_id, &turn.agent.id) {
+                            return Err(refusal("phone_locked", "Open it on the phone."));
+                        }
+                        let owner_allowed = turn.origin.is_some()
+                            && self.slice_kernel_id().is_none()
+                            && turn
+                                .person
+                                .as_deref()
+                                .is_some_and(|owner| self.acts_for_kernel_owner(owner))
+                            && self.owned.agent_store.get_agent(&turn.agent.id).is_ok_and(
+                                |agent| {
+                                    self.acts_for_kernel_owner(agent.owner_user_id())
+                                        && !agent.answers_visitor()
+                                        && !agent.works_for_a_guest()
+                                        && agent.remote_execution().is_none()
+                                        && self
+                                            .owned
+                                            .session_store
+                                            .get_session(&turn.session_id)
+                                            .is_ok_and(|session| {
+                                                !self.sends_for_a_guest(&session, &agent)
+                                            })
+                                },
+                            )
+                            && self
+                                .owned
+                                .calls
+                                .active_agent_call_of(&turn.session_id, &turn.agent.id)
+                                .is_none()
+                            && !self.owned.calls.is_call_turn(&prompt);
+                        if owner_allowed {
+                            if let Some(owner) = turn.person.clone() {
+                                self.validate_deferred_app_open(&owner, &call.action, &input)?;
+                                let surface_rx = self.ui_surfaces.subscribe_registered();
+                                let lock_rx = self.device_services().subscribe_lock_changes();
+                                self.schedule_person_action_on_unlock(
+                                    owner,
+                                    turn.origin.clone(),
+                                    turn.agent.clone(),
+                                    turn.session_id.clone(),
+                                    prompt.clone(),
+                                    call.action.clone(),
+                                    input.clone(),
+                                    surface_rx,
+                                    lock_rx,
+                                );
+                                return Ok(json!({
+                                    "ok": true,
+                                    "value": {
+                                        "will_show_on_unlock": true,
+                                        "expires_in_seconds": PENDING_PERSON_PAGE_TTL.as_secs(),
+                                        "action": call.action,
+                                        "input": input,
+                                        "note": "The phone is locked; this is queued to open automatically if unlocked within 15 minutes (cleared if the turn is stopped, the agent is removed, or the kernel restarts)."
+                                    }
+                                }));
+                            }
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
                 registered(&surfaces.registrations(&surface)?, &call.action)?;
                 self.ui_call(turn, &prompt, &surface, &call.action, input)
                     .await
