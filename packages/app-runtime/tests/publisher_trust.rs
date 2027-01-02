@@ -717,6 +717,42 @@ mod personal_release {
     }
 
     #[test]
+    fn a_different_machine_cannot_rebind_an_existing_personal_publisher() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let mut registry = Registry::new(&mut machine);
+        assert!(registry
+            .bind_personal_identity(
+                "alice",
+                "different-machine",
+                publisher(7).public_key.to_bytes(),
+                3
+            )
+            .is_err());
+        assert_eq!(registry.list("alice").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn transferring_a_personal_publisher_cannot_replace_the_local_one() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let mut registry = Registry::new(&mut machine);
+        let mut imported = personal();
+        imported.public_key = publisher(7).public_key;
+        assert!(registry
+            .enroll("alice", &imported, 1, &decision("transfer"), 3)
+            .is_err());
+        assert_eq!(
+            registry
+                .trusted_publisher("alice", &imported.publisher_id, &imported.key_id)
+                .unwrap()
+                .publisher()
+                .public_key,
+            personal().public_key
+        );
+    }
+
+    #[test]
     fn another_owner_cannot_enroll_the_personal_publisher() {
         let mut machine = memory();
         bind_here(&mut machine);
