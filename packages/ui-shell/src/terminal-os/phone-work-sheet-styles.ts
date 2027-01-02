@@ -103,6 +103,10 @@ export const phoneWorkSheetStyles = `
   .terminal-os .shell .shell-overlay > .new-room-popup[data-phone-sheet] { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
   .terminal-os .new-room-popup[data-phone-sheet] > .phone-sheet-controls { flex: 0 0 auto; }
   .terminal-os .new-room-popup[data-phone-sheet] > [data-new-room] { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; padding: 0; gap: 0; }
+  /* Apps Launcher on phone keeps its tile grid filling the sheet so filtering never resizes it. */
+  .terminal-os .shell .shell-overlay > .apps-launcher-sheet[data-phone-sheet] { display: flex; flex-direction: column; overflow: hidden; }
+  .terminal-os .apps-launcher-sheet[data-phone-sheet] > :is(.phone-sheet-controls, .command-search) { flex: 0 0 auto; }
+  .terminal-os .apps-launcher-sheet[data-phone-sheet] > .apps-launcher-grid { flex: 1 1 auto; min-height: 0; align-content: start; overflow: auto; }
   .terminal-os .new-room-popup[data-phone-sheet] .new-room-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: calc(var(--density-gap) * 1.25) calc(var(--density-gap) * 2); }
   .terminal-os .new-room-popup[data-phone-sheet] .new-room-actions { flex: 0 0 auto; padding: var(--density-gap) calc(var(--density-gap) * 2) max(calc(var(--density-gap) * 2), env(safe-area-inset-bottom)); border-top: var(--rule); }
   .terminal-os .new-room-popup[data-phone-sheet] .room-setup-row { min-height: var(--touch-target); }
