@@ -86,6 +86,7 @@ export interface PublicSnapshot {
 export interface LaunchTarget {
   readonly workspace_id?: string | null
   readonly worktree_id?: string | null
+  readonly workspace_label?: string | null
   readonly directory?: string | null
   readonly worktree_label?: string | null
   readonly repository_state?: "ready" | "not-repository" | "unborn" | null

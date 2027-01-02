@@ -440,7 +440,7 @@ export const prototypeStyles = `
 .terminal-os .room-agent-primary, .terminal-os .room-agent-secondary { display: grid; min-width: 0; align-items: center; }
 .terminal-os .room-agent-primary { grid-template-columns: minmax(0, 1fr) auto; gap: var(--size-5); }
 .terminal-os .room-agent-primary > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .room-agent-secondary { grid-template-columns: minmax(0, 1fr) var(--size-20); gap: var(--size-3); color: var(--muted); }
+.terminal-os .room-agent-secondary { grid-template-columns: minmax(0, 1fr) var(--size-20); min-height: var(--size-20); gap: var(--size-3); color: var(--muted); }
 .terminal-os .room-agent-secondary .room-agent-provider { justify-self: end; }
 .terminal-os .room-agent-worktree { color: var(--ink); display: grid; min-width: 0; grid-template-columns: var(--nav-compact-icon-size) minmax(0, 1fr); align-items: center; gap: var(--density-pad-block); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .room-agent-worktree .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }

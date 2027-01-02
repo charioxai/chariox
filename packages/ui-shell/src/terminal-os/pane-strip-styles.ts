@@ -87,6 +87,7 @@ export const paneStripStyles = `
 .terminal-os .inner-panel-collapsed .room-agent-item.has-agent-menu:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
 .terminal-os .inner-panel-collapsed .room-agent-item.has-agent-menu:is(:hover, :focus-within, .menu-open) .room-agent-state .agent-dot { animation-play-state: running; }
 .terminal-os .inner-panel-collapsed .room-agent-secondary { grid-column: 1 / -1; grid-row: 2; display: grid; grid-template-columns: auto; justify-content: center; }
+.terminal-os .inner-panel-collapsed .room-agent-secondary > :not(.room-agent-provider) { display: none; }
 .terminal-os .room-agent-menu .agent-option-row { grid-template-columns: minmax(0, 1fr) var(--nav-compact-icon-size); cursor: var(--cursor-pointer); text-align: left; }
 .terminal-os .room-agent-menu .agent-option-row > span { color: var(--ink); }
 .terminal-os .room-agent-menu .agent-option-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); justify-self: end; }
