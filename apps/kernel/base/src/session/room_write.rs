@@ -5,7 +5,7 @@
 //! for serialization or disk I/O under the session index lock.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use super::{RuntimeSession, SessionService, SessionStateStore};
 use crate::agent::AgentServiceStore;
@@ -15,11 +15,28 @@ use crate::error::DaemonError;
 use crate::provider::ExternalProviderImportMetadata;
 
 #[derive(Debug, Default)]
-pub(super) struct RoomWriters(Mutex<BTreeMap<String, Weak<Mutex<bool>>>>);
+struct RoomPublicationState {
+    next_token: u64,
+    /// Synchronous commit-to-publish sections (`write_room`, `enroll_owners`,
+    /// and the durable commit step of `close_room`), mapped to the highest
+    /// committed sequence observed before submission. Every event committed by
+    /// the section has `event_sequence > pre_commit_sequence`.
+    publishing: BTreeMap<u64, u64>,
+    /// Asynchronous post-commit teardown (`ClosingRoom` for End/Delete),
+    /// mapped to the exact sequence strictly before `session.ended` / `session.deleted`.
+    closing: BTreeMap<u64, u64>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RoomWriters {
+    writers: Mutex<BTreeMap<String, Weak<Mutex<bool>>>>,
+    publications: Mutex<RoomPublicationState>,
+    published: Condvar,
+}
 
 impl RoomWriters {
     fn writer(&self, id: &str) -> Arc<Mutex<bool>> {
-        let mut writers = self.0.lock().expect("Room writer index poisoned");
+        let mut writers = self.writers.lock().expect("Room writer index poisoned");
         if let Some(writer) = writers.get(id).and_then(Weak::upgrade) {
             return writer;
         }
@@ -27,6 +44,62 @@ impl RoomWriters {
         let writer = Arc::new(Mutex::new(false));
         writers.insert(id.to_owned(), Arc::downgrade(&writer));
         writer
+    }
+}
+
+pub(crate) struct RoomPublicationGuard {
+    writers: Arc<RoomWriters>,
+    token: Option<u64>,
+}
+
+impl RoomPublicationGuard {
+    fn into_closing(mut self, committed_sequence: u64) -> ClosingPublicationGuard {
+        let token = self.token.take().expect("Room publication guard active");
+        let safe_before = committed_sequence.saturating_sub(1);
+        let mut state = self
+            .writers
+            .publications
+            .lock()
+            .expect("Room publication tracker poisoned");
+        state.publishing.remove(&token);
+        state.closing.insert(token, safe_before);
+        self.writers.published.notify_all();
+        ClosingPublicationGuard {
+            writers: Arc::clone(&self.writers),
+            token,
+        }
+    }
+}
+
+impl Drop for RoomPublicationGuard {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let mut state = self
+            .writers
+            .publications
+            .lock()
+            .expect("Room publication tracker poisoned");
+        state.publishing.remove(&token);
+        self.writers.published.notify_all();
+    }
+}
+
+struct ClosingPublicationGuard {
+    writers: Arc<RoomWriters>,
+    token: u64,
+}
+
+impl Drop for ClosingPublicationGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .writers
+            .publications
+            .lock()
+            .expect("Room publication tracker poisoned");
+        state.closing.remove(&self.token);
+        self.writers.published.notify_all();
     }
 }
 
@@ -38,6 +111,7 @@ pub struct ClosingRoom {
     id: String,
     writer: Arc<Mutex<bool>>,
     deleted: bool,
+    publication: Option<ClosingPublicationGuard>,
 }
 
 impl Drop for ClosingRoom {
@@ -55,6 +129,8 @@ impl Drop for ClosingRoom {
             self.rooms.remove_restored_session(&self.id);
         }
         *closing = false;
+        drop(closing);
+        drop(self.publication.take());
     }
 }
 
@@ -128,16 +204,73 @@ impl SessionStateStore {
         write()
     }
 
+    /// Records that a Room commit is in flight so checkpoint capture waits
+    /// until the Room and any companion agents are published in memory, without
+    /// blocking other Rooms.
+    pub(crate) fn begin_room_publication(
+        &self,
+        store: &DurableKernelStateStore,
+    ) -> RoomPublicationGuard {
+        let pre_commit_sequence = store.committed_event_sequence();
+        let mut state = self
+            .room_writers
+            .publications
+            .lock()
+            .expect("Room publication tracker poisoned");
+        state.next_token = state.next_token.wrapping_add(1);
+        let token = state.next_token;
+        state.publishing.insert(token, pre_commit_sequence);
+        RoomPublicationGuard {
+            writers: Arc::clone(&self.room_writers),
+            token: Some(token),
+        }
+    }
+
+    /// Waits for synchronous Room commits that may be included in `sequence`
+    /// to finish publishing their in-memory Room and companion-agent state.
+    /// Returns the highest sequence `<= sequence` safe to checkpoint (capped
+    /// below any asynchronously closing Room whose teardown is still in flight).
+    pub(crate) fn wait_for_room_publications_through(&self, sequence: u64) -> u64 {
+        let mut state = self
+            .room_writers
+            .publications
+            .lock()
+            .expect("Room publication tracker poisoned");
+        loop {
+            let safe_sequence = state
+                .closing
+                .values()
+                .copied()
+                .min()
+                .map_or(sequence, |closing_cap| sequence.min(closing_cap));
+            let pending = state
+                .publishing
+                .values()
+                .any(|&pre_commit_seq| pre_commit_seq < safe_sequence);
+            if !pending {
+                return safe_sequence;
+            }
+            state = self
+                .room_writers
+                .published
+                .wait(state)
+                .expect("Room publication tracker poisoned");
+        }
+    }
+
     fn close_room<T>(
         &self,
+        store: &DurableKernelStateStore,
         id: &str,
         deleted: bool,
-        save: impl FnOnce() -> Result<T, DaemonError>,
+        save: impl FnOnce() -> Result<(T, u64), DaemonError>,
     ) -> Result<(ClosingRoom, T), DaemonError> {
         let writer = self.room_writers.writer(id);
         let mut closing = lock_open(id, &writer)?;
-        let result = save()?;
+        let publication = self.begin_room_publication(store);
+        let (result, committed_sequence) = save()?;
         *closing = true;
+        let publication = publication.into_closing(committed_sequence);
         drop(closing);
         Ok((
             ClosingRoom {
@@ -145,6 +278,7 @@ impl SessionStateStore {
                 id: id.to_owned(),
                 writer,
                 deleted,
+                publication: Some(publication),
             },
             result,
         ))
@@ -181,6 +315,7 @@ impl SessionStateStore {
             let Some((before, next, result)) = self.write().stage_room(id, change)? else {
                 return Ok(None);
             };
+            let _publication = self.begin_room_publication(store);
             let saved = (|| {
                 if before.status() == super::SessionStatus::Ended
                     && !matches!(update, RoomUpdate::Restore(..))
@@ -238,8 +373,16 @@ impl SessionStateStore {
                 }
                 store.append_room_records(records)
             })();
+            #[cfg(any(test, feature = "test-support"))]
+            if saved.is_ok() {
+                room_write_hook::run_after_commit(id);
+            }
             self.write().finish_room(&before, next, saved.is_ok())?;
             saved?;
+            #[cfg(any(test, feature = "test-support"))]
+            if matches!(update, RoomUpdate::Restore(..) | RoomUpdate::Import(..)) {
+                room_write_hook::run_before_companion_publish(id);
+            }
             match update {
                 RoomUpdate::Restore(_, agents) => {
                     for agent in before.agents() {
@@ -295,7 +438,7 @@ impl SessionStateStore {
             RuntimeSession,
         ) -> Result<(RuntimeSession, serde_json::Value, T), DaemonError>,
     ) -> Result<(ClosingRoom, T), DaemonError> {
-        self.close_room(id, false, || {
+        self.close_room(store, id, false, || {
             let (ended, mut payload, result) = prepare(self.get_session(id)?)?;
             if ended.id() != id || ended.status() != super::SessionStatus::Ended {
                 return Err(DaemonError::InternalInvariant {
@@ -304,8 +447,8 @@ impl SessionStateStore {
                 });
             }
             payload["session"] = serde_json::json!(ended.durable_runtime_snapshot());
-            store.append_event("session.ended", Some(id.into()), payload)?;
-            Ok(result)
+            let event = store.append_event("session.ended", Some(id.into()), payload)?;
+            Ok((result, event.sequence))
         })
     }
 
@@ -316,7 +459,7 @@ impl SessionStateStore {
         keep_words: bool,
         prepare: impl FnOnce(RuntimeSession) -> Result<(RuntimeSession, T), DaemonError>,
     ) -> Result<(ClosingRoom, T), DaemonError> {
-        self.close_room(id, true, || {
+        self.close_room(store, id, true, || {
             let (ended, result) = prepare(self.get_session(id)?)?;
             if ended.id() != id || ended.status() != super::SessionStatus::Ended {
                 return Err(DaemonError::InternalInvariant {
@@ -324,12 +467,12 @@ impl SessionStateStore {
                     message: "expected the ended Room".into(),
                 });
             }
-            if keep_words {
-                store.persist_session_deleted_keeping_words(&ended, "runtime_delete_session")?;
+            let sequence = if keep_words {
+                store.persist_session_deleted_keeping_words(&ended, "runtime_delete_session")?
             } else {
-                store.persist_session_deleted(&ended, "runtime_delete_session")?;
-            }
-            Ok(result)
+                store.persist_session_deleted(&ended, "runtime_delete_session")?
+            };
+            Ok((result, sequence))
         })
     }
 
@@ -371,5 +514,53 @@ impl SessionStateStore {
             store.append_event("session.updated", Some(id.into()), payload)?;
             Ok(session)
         })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod room_write_hook {
+    //! Deterministic test hooks between a Room's durable commit and its
+    //! in-memory Room and companion-agent publication.
+    use std::sync::Mutex;
+
+    type Hook = (String, Box<dyn FnOnce() + Send>);
+    static AFTER_COMMIT: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+    static BEFORE_COMPANION_PUBLISH: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+    pub fn after_next_commit(session_id: &str, step: impl FnOnce() + Send + 'static) {
+        AFTER_COMMIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((session_id.to_string(), Box::new(step)));
+    }
+
+    pub fn before_next_companion_publish(session_id: &str, step: impl FnOnce() + Send + 'static) {
+        BEFORE_COMPANION_PUBLISH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((session_id.to_string(), Box::new(step)));
+    }
+
+    pub(super) fn run_after_commit(session_id: &str) {
+        run_hook(&AFTER_COMMIT, session_id);
+    }
+
+    pub(super) fn run_before_companion_publish(session_id: &str) {
+        run_hook(&BEFORE_COMPANION_PUBLISH, session_id);
+    }
+
+    fn run_hook(hooks: &Mutex<Vec<Hook>>, session_id: &str) {
+        let step = {
+            let mut hooks = hooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == session_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(step) = step {
+            step();
+        }
     }
 }

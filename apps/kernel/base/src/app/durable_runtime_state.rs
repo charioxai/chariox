@@ -958,9 +958,10 @@ impl DaemonApp {
 
     #[allow(dead_code)]
     pub fn save_durable_state_snapshot(&self) -> Result<(), DaemonError> {
+        let sequence = self.durable_state.latest_event_sequence()?;
+        let safe_sequence = self.sessions.wait_for_room_publications_through(sequence);
         self.durable_state
             .with_workflow_runtime_transition_lock(|| {
-                let sequence = self.durable_state.latest_event_sequence()?;
                 let payload = DurableKernelSnapshotPayload::capture(
                     &self.sessions,
                     &self.agents,
@@ -969,7 +970,7 @@ impl DaemonApp {
                     &self.prompt_state_owner,
                 );
                 self.durable_state.save_snapshot(
-                    sequence,
+                    safe_sequence,
                     serde_json::to_value(payload).map_err(|error| DaemonError::LocalTransport {
                         operation: "durable_state.encode_snapshot_payload",
                         message: error.to_string(),

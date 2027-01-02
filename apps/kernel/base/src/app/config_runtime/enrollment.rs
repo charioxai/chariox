@@ -114,6 +114,7 @@ impl DaemonApp {
                 enrollment.room_cards.clone_from(&room_cards);
             }
             drop(sessions);
+            let _publication = self.sessions.begin_room_publication(&self.durable_state);
             let enrollments = self.durable_state.enroll_owners(enrollments, order)?;
             // Memory follows only what is stored: after a refused write nothing has moved.
             let mut first_error = None;
