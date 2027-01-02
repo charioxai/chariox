@@ -183,11 +183,24 @@ impl KernelRuntimeOwnedState {
                     if evaluation.passed {
                         let mut sessions_write = self.session_store.write();
                         if let Ok(session) = sessions_write.get_session(&context.session_id) {
-                            if let Some(node_run) =
-                                session.workflow_run(&workflow_run_id).and_then(|run| {
-                                    run.node_runs()
-                                        .iter()
-                                        .find(|node| node.id() == context.workflow_node_run_id)
+                            if let Some(node_run) = session
+                                .workflow_run(&workflow_run_id)
+                                .filter(|run| {
+                                    matches!(
+                                        run.status(),
+                                        crate::session::WorkflowRunStatus::Running
+                                            | crate::session::WorkflowRunStatus::Waiting
+                                    )
+                                })
+                                .and_then(|run| {
+                                    run.node_runs().iter().find(|node| {
+                                        node.id() == context.workflow_node_run_id
+                                            && matches!(
+                                                node.status(),
+                                                crate::session::WorkflowNodeRunStatus::Running
+                                                    | crate::session::WorkflowNodeRunStatus::Waiting
+                                            )
+                                    })
                                 })
                             {
                                 let prev_state = node_run.proof_check_state().cloned();

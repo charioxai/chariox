@@ -2052,7 +2052,8 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     &active_prompt,
                 )? {
                     crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed
-                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {}
+                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip
+                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::DeferredToWait => {}
                     crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
                         ..
                     } => {

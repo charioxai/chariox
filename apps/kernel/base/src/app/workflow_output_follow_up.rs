@@ -26,9 +26,12 @@ pub enum ProofCheckFollowUpOutcome {
     },
     /// Proof failed after reaching the maximum non-improving rounds; step must fail with `reason`.
     Exhausted { reason: String },
-    /// Run/node was already paused, stopped, cancelling, or supervised by an active wait;
-    /// skip proof checks and reminders and continue normal prompt settlement.
+    /// Run/node was already paused, stopped, or prompt is no longer running;
+    /// skip proof checks and reminders and settle only the agent prompt without mutating the run.
     Skip,
+    /// The step's durable agent task is actively supervised (waiting/blocked on a wake or helper);
+    /// defer proof evaluation until the supervised wait ends.
+    DeferredToWait,
 }
 
 fn remote_proof_unsupported_state(
@@ -300,13 +303,21 @@ pub fn prepare_proof_follow_up(
             .iter()
             .any(|task| {
                 task.prompt_id == previous.id()
-                    && (task.state
-                        != crate::durable_state::agent_lifecycle::ExecutionState::Working
-                        || task.wait.is_some()
-                        || task.pending_prompt_id.is_some())
+                    && !matches!(
+                        task.state,
+                        crate::durable_state::agent_lifecycle::ExecutionState::Done
+                            | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                    )
+                    && (task.wait.is_some()
+                        || task.pending_prompt_id.is_some()
+                        || matches!(
+                            task.state,
+                            crate::durable_state::agent_lifecycle::ExecutionState::Waiting
+                                | crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+                        ))
             })
         {
-            return Ok(ProofCheckFollowUpOutcome::Skip);
+            return Ok(ProofCheckFollowUpOutcome::DeferredToWait);
         }
 
         let agent_id = previous.target_agent_id();

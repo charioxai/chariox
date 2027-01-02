@@ -681,6 +681,7 @@ impl KernelRuntimeState {
         }
         let mut proof_check_failure: Option<String> = None;
         let mut skip_workflow_completion = false;
+        let mut proof_deferred_to_wait = false;
         if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
             active_prompt.workflow_run_id(),
             active_prompt.workflow_node_run_id(),
@@ -784,6 +785,10 @@ impl KernelRuntimeState {
                         }
                         crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
                             skip_workflow_completion = true;
+                            drop(activity);
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::DeferredToWait => {
+                            proof_deferred_to_wait = true;
                             drop(activity);
                         }
                         crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
@@ -946,6 +951,17 @@ impl KernelRuntimeState {
                         | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
                 )
             });
+        if proof_deferred_to_wait && !workflow_task_pending && proof_check_failure.is_none() {
+            // The supervised wait ended during task settlement (e.g. expired/invalid wait settled
+            // to Done); evaluate proof checks now instead of stranding or bypassing them.
+            proof_check_failure =
+                crate::app::workflow_output_follow_up::evaluate_proof_checks_read_only(
+                    &owned.session_store,
+                    &owned.agent_store,
+                    session_id,
+                    &active_prompt,
+                )?;
+        }
         let provider_run_was_running =
             provider_run.state() == crate::provider::ProviderRunState::Running;
         let next_queued_prompt_candidate = if provider_run_was_running {
