@@ -72,17 +72,18 @@ fn room_inbox_snapshot_in(
             }
             2 => {
                 let event = decode_inbox(seq, room, &agent_id, &source, &id, &payload)?;
-                // A brand-new urgent message to an idle agent starts a turn immediately rather
-                // than waiting on an external event; classifying it as `submitting` avoids a
-                // brief `Waiting` flash between `Operation::Send` and `Operation::TryAttempt`.
-                let fresh_urgent_message = event.kind == "message"
-                    && event.urgent
+                // A brand-new urgent message or after-turn detached wake starts a turn
+                // immediately rather than waiting on an external event; classifying it as
+                // `submitting` avoids a brief `Waiting` flash (or `Inactive` behind an older
+                // Blocked task) between admission and `Operation::TryAttempt`.
+                let fresh_turn_starting_wake = ((event.kind == "message" && event.urgent)
+                    || event.payload["after_turn"] == true)
                     && event.target_prompt_id.is_none()
                     && event.attempted_at_ms.is_none()
                     && event
                         .arrived_at_ms
                         .is_some_and(|at| at >= kernel_started_at_ms);
-                if fresh_urgent_message {
+                if fresh_turn_starting_wake {
                     snapshot.agents_with_submitting_inbox.insert(agent_id);
                 } else {
                     snapshot.agents_with_pending_wakes.insert(agent_id);

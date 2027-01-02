@@ -1078,30 +1078,30 @@ impl RuntimeSession {
                 agent.state() == crate::agent::AgentState::Error
                     || agent.usage_limit_wait().is_some()
             });
-        let stopped_by_owner = self
+        let latest_task = self
             .agent_work
             .iter()
             .rev()
-            .find(|task| task.agent_id == agent_id)
-            .is_some_and(|task| task.stopped_by_owner());
-        let pending_wake_held = failed_or_usage_held
-            || stopped_by_owner
-            || self.agent_work.iter().any(|task| {
-                task.agent_id == agent_id
-                    && (task.state
-                        == crate::durable_state::agent_lifecycle::ExecutionState::Blocked
-                        || (!matches!(
-                            task.state,
-                            crate::durable_state::agent_lifecycle::ExecutionState::Done
-                                | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
-                        ) && task.goal.as_ref().is_some_and(|goal| goal.paused)))
-            });
-        let turn_starting = !pending_wake_held
+            .find(|task| task.agent_id == agent_id);
+        let stopped_by_owner = latest_task.is_some_and(|task| task.stopped_by_owner());
+        let latest_blocked_or_paused = latest_task.is_some_and(|task| {
+            task.state == crate::durable_state::agent_lifecycle::ExecutionState::Blocked
+                || (!matches!(
+                    task.state,
+                    crate::durable_state::agent_lifecycle::ExecutionState::Done
+                        | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+                ) && task.goal.as_ref().is_some_and(|goal| goal.paused))
+        });
+        let pending_wake_held =
+            failed_or_usage_held || stopped_by_owner || latest_blocked_or_paused;
+        let turn_starting = !failed_or_usage_held
+            && !stopped_by_owner
             && !usage_limit_auto_resuming
             && (self.agents_with_submitting_inbox.contains(agent_id)
-                || self
-                    .queued_prompts_for_agent(agent_id)
-                    .is_some_and(|queued| !queued.is_empty())
+                || (!latest_blocked_or_paused
+                    && self
+                        .queued_prompts_for_agent(agent_id)
+                        .is_some_and(|queued| !queued.is_empty()))
                 || self.agent_work.iter().any(|task| {
                     task.agent_id == agent_id
                         && task.state

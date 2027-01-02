@@ -777,3 +777,105 @@ fn row2448_second_look_keep_newer_state_preserves_workers_and_inbox_delivery_ord
         "older messages read must not clobber newer set_inbox_delivery_agents"
     );
 }
+
+#[test]
+fn historical_blocked_task_does_not_suppress_submitting_or_newer_wakes() {
+    let make_agent = |id: &str| {
+        crate::agent::AgentInstance::new(
+            id,
+            "ref",
+            "room",
+            Some("alias".to_string()),
+            "codex",
+            None,
+            None,
+            None,
+            crate::agent::GridPosition::new(0, 0, 1, 1),
+        )
+    };
+    let task_from =
+        |v: serde_json::Value| -> crate::durable_state::agent_lifecycle::AgentTaskExecution {
+            serde_json::from_value(v).unwrap()
+        };
+
+    // 1. An older Blocked task in `agent_work` followed by a newer Working task whose
+    //    inbox wake is `submitting` (exact detached-process handoff) must stay Working.
+    let mut room = RuntimeSession::new(
+        "room",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    room.set_agents(vec![make_agent("worker-detached")]);
+    room.set_agent_tasks(vec![
+        task_from(serde_json::json!({
+            "task_id": "agent-event-60", "room_id": "room", "agent_id": "worker-detached",
+            "prompt_id": "task-correction-agent-event-60", "provider_run_id": "run-1",
+            "revision": 3, "state": "blocked", "reason": "Turn ended without completing",
+            "obligations": [], "wait": null, "last_progress_at_ms": 1,
+            "correction_used": true, "pending_prompt_id": null,
+        })),
+        task_from(serde_json::json!({
+            "task_id": "agent-event-92", "room_id": "room", "agent_id": "worker-detached",
+            "prompt_id": "agent-event-92", "provider_run_id": null,
+            "revision": 1, "state": "working", "reason": "",
+            "obligations": [], "wait": null, "last_progress_at_ms": 2,
+            "correction_used": false, "pending_prompt_id": null,
+        })),
+    ]);
+    room.set_inbox_delivery_agents(
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::from(["worker-detached".to_string()]),
+    );
+    assert_eq!(
+        room.agent_live_status("worker-detached"),
+        AgentLiveStatus::Working,
+        "older Blocked task must not suppress a submitting inbox turn"
+    );
+
+    // 2. Even when the Blocked task is still the latest row, an already-submitting inbox turn
+    //    (e.g. an after_turn wake that bypasses Blocked) is actively starting -> Working.
+    room.set_agent_tasks(vec![task_from(serde_json::json!({
+        "task_id": "agent-event-60", "room_id": "room", "agent_id": "worker-detached",
+        "prompt_id": "task-correction-agent-event-60", "provider_run_id": "run-1",
+        "revision": 3, "state": "blocked", "reason": "Turn ended without completing",
+        "obligations": [], "wait": null, "last_progress_at_ms": 1,
+        "correction_used": true, "pending_prompt_id": null,
+    }))]);
+    assert_eq!(
+        room.agent_live_status("worker-detached"),
+        AgentLiveStatus::Working,
+        "admitted submitting inbox delivery must show Working even if an earlier task is Blocked"
+    );
+
+    // 3. Once a newer task finishes Done after an older Blocked task, future pending wakes
+    //    must show Waiting (not stay permanently suppressed by the historical Blocked row).
+    room.set_agent_tasks(vec![
+        task_from(serde_json::json!({
+            "task_id": "agent-event-60", "room_id": "room", "agent_id": "worker-detached",
+            "prompt_id": "task-correction-agent-event-60", "provider_run_id": "run-1",
+            "revision": 3, "state": "blocked", "reason": "Turn ended without completing",
+            "obligations": [], "wait": null, "last_progress_at_ms": 1,
+            "correction_used": true, "pending_prompt_id": null,
+        })),
+        task_from(serde_json::json!({
+            "task_id": "agent-event-92", "room_id": "room", "agent_id": "worker-detached",
+            "prompt_id": "agent-event-92", "provider_run_id": "run-1",
+            "revision": 2, "state": "done", "reason": "",
+            "obligations": [], "wait": null, "last_progress_at_ms": 3,
+            "correction_used": false, "pending_prompt_id": null,
+        })),
+    ]);
+    room.set_inbox_delivery_agents(
+        std::collections::BTreeSet::from(["worker-detached".to_string()]),
+        std::collections::BTreeSet::new(),
+    );
+    assert_eq!(
+        room.agent_live_status("worker-detached"),
+        AgentLiveStatus::Waiting,
+        "historical Blocked task behind a newer Done task must not suppress future pending wakes"
+    );
+}
