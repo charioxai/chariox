@@ -248,7 +248,7 @@ const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
 // A page busy with its own work answers one question per pause: this many sources are asked for at once, not one after another.
 const READS_AT_ONCE = 8;
-const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
+const NEAR_PX = 800, AHEAD_PX = 1600, AHEAD_PACKET_BYTES = 48 * 1024, AHEAD_SCROLL_WINDOW_MS = 4000, AHEAD_PAGE_BUDGET_BYTES = 2 * 1024 * 1024, SETTLE_MS = 150, SLOW_PREVIEW_SETTLE_MS = 700, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 * 1024, SLOW_PREVIEW_MIN_BASE64 = 32 * 1024, PREVIEW_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif']);
 // Trusted admission error: never constructed from page/CDP error strings.
 /** Row 1448: false for the packet a quiet page sends about once a second, which carries nothing. */
 export const packetChangesPage = packet => Boolean(packet.ops?.length) || Object.keys(packet).some(name => !['wire', 'sequence', 'ops'].includes(name));
@@ -1844,6 +1844,11 @@ export class Mirror2 {
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
+      const prevPageKey = this.aheadPageKey(stream);
+      if (prevPageKey && this.aheadBytesByPage?.has(prevPageKey)) {
+        const stillUsed = [...(this.streams?.values?.() ?? [])].some(other => other !== stream && this.aheadPageKey(other) === prevPageKey);
+        if (!stillUsed) this.aheadBytesByPage.delete(prevPageKey);
+      }
       stream.deferredFrames?.clear(); stream.scrollDirY = 0; stream.scrollDirX = 0; stream.lastScrollPos = null; stream.lastElementScrollPos?.clear(); stream.scrollRebalancePending = false;
       stream.pushedDeltas = this.pushedSince(world, stream, tab.document_id); stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
     }
@@ -2153,8 +2158,8 @@ export class Mirror2 {
           if (waited === MOVED) assertDocument();
           continue;
         }
-        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
-        const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
+        const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, previewSettle = stream.movedAt + (this.isSlowLink(stream) ? SLOW_PREVIEW_SETTLE_MS : SETTLE_MS) - now, burst = (stream.inputAt ?? 0) + 250 - now;
+        const refine = Math.min(previewSettle > 0 && this.refinePending(stream) ? previewSettle + 1 : 500, settle > 0 && stream.scrollTilesPending ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
@@ -2942,44 +2947,79 @@ export class Mirror2 {
     if (typeof rb?.hasInFlight === 'function') return rb.hasInFlight(world, url);
     return rb?.isPending?.(world, url) === true;
   }
+  aheadPageKey(stream) { return stream?.tab_id && stream?.document_id ? `${stream.tab_id}:${stream.document_id}` : null; }
+  aheadPageBytes(stream) { const k = this.aheadPageKey(stream); return k ? (this.aheadBytesByPage?.get(k) ?? 0) : 0; }
+  recordAheadBytes(stream, n) {
+    const k = this.aheadPageKey(stream);
+    if (!k || !(n > 0)) return;
+    this.aheadBytesByPage ??= new Map();
+    if (!this.aheadBytesByPage.has(k) && this.aheadBytesByPage.size >= 64) this.aheadBytesByPage.delete(this.aheadBytesByPage.keys().next().value);
+    this.aheadBytesByPage.set(k, (this.aheadBytesByPage.get(k) ?? 0) + n);
+  }
   async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
     due = [...due].sort((a, b) => fontRank(b) - fontRank(a));
     let near = null, moving = false, stamp = null;
+    const aheadSet = new Set();
+    const slowLink = Boolean(stream && this.isSlowLink(stream));
+    const previewWindowMs = slowLink ? SLOW_PREVIEW_SETTLE_MS : SETTLE_MS;
+    const previewMinBase64 = slowLink ? SLOW_PREVIEW_MIN_BASE64 : PREVIEW_MIN_BASE64;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
       // The view is re-measured only after a root/container scroll, a packet or a page load:
       // an idle long poll does not walk the page's images twice a second.
+      const now = Date.now();
       const margin = viewportOnly ? 0 : NEAR_PX;
-      const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}`;
+      const recent = this.recentInput(stream);
+      const dirY = stream.scrollDirY ?? 0;
+      moving = (stream.movedAt ?? 0) > 0 && now - stream.movedAt < previewWindowMs;
+      const scrollActive = dirY !== 0 && (stream.movedAt ?? 0) > 0 && (now - stream.movedAt) < AHEAD_SCROLL_WINDOW_MS;
+      const pipeIdle = this.inflightBulkBytes(stream) === 0;
+      const pageAheadRem = Math.max(0, AHEAD_PAGE_BUDGET_BYTES - this.aheadPageBytes(stream));
+      const allowAhead = !viewportOnly && !recent && scrollActive && pipeIdle && pageAheadRem > 0;
+      const aheadBelow = allowAhead && dirY > 0 ? AHEAD_PX : 0;
+      const aheadAbove = allowAhead && dirY < 0 ? AHEAD_PX : 0;
+      const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && now >= entry.pendingUntil);
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${dirY}|${recent}|${slowLink}|${allowAhead}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${moving}|${expiredPending}`;
       if (stamp === stream[stampKey]) return [];
-      const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
+      const nearArgs = aheadBelow || aheadAbove ? `${margin},${aheadBelow},${aheadAbove}` : `${margin}`;
+      const view = await this.evaluate(world, `${world.ref}.nearImages(${nearArgs})`);
       const elements = new Set(view.all), sized = list => list.map(([key, width, height]) => [key, [width, height]]);
       // Before the rest of the page's images, only what the screen shows (an image in a frame that is itself off screen does not).
       near = new Map(sized(viewportOnly ? view.near.filter(([, , , area]) => area !== 0) : view.near));
       const order = [...near.keys()], hidden = viewportOnly ? [] : (view.hidden ?? []).filter(([key]) => !near.has(key));
-      // Fonts, then in the observer's order near images that show, CSS images, near images that paint nothing; jumbo fonts last.
-      const rank = new Map([...order, null, ...hidden.map(([key]) => key)].map((key, i) => [key, i]));
+      const hiddenSet = new Set(hidden.map(([key]) => key));
+      const nearWaiting = allowAhead && [...stream.resources.values()].some(e =>
+        (e.slot ?? 0) === 0 && e.kind !== 'font' && !e.sent && !(moving && e.previewed) && (e.state === 'new' || e.state === 'waiting' || e.state === 'ok') && near.has(e.key)
+      );
+      const ahead = allowAhead && !nearWaiting
+        ? (view.ahead ?? []).filter(([key]) => !near.has(key) && !hiddenSet.has(key) && !(slowLink && stream.resources.get(key)?.previewed))
+        : [];
+      for (const [key] of ahead) aheadSet.add(key);
+      // Fonts, then in the observer's order near images that show, CSS images, near images that paint nothing,
+      // then already-loaded images further ahead in the scroll direction (idle pipe only); jumbo fonts last.
+      const rank = new Map([...order, null, ...hidden.map(([key]) => key), ...ahead.map(([key]) => key)].map((key, i) => [key, i]));
       const rankOf = entry => entry.kind === 'font' ? (entry.jumbo ? rank.size : -1) : rank.get(entry.key) ?? (viewportOnly || elements.has(entry.key) ? Infinity : rank.get(null));
       due = due.filter(entry => rankOf(entry) < Infinity).sort((a, b) => rankOf(a) - rankOf(b));
       for (const [key, size] of sized(hidden)) near.set(key, size);
-      moving = Date.now() - stream.movedAt < SETTLE_MS;
+      for (const [key, size] of sized(ahead)) near.set(key, size);
     }
     if (!due.length) { if (stamp) stream[stampKey] = stamp; return []; }
     const page = this.pageSources(world, slot);
     let characters = null;
     const textCodePoints = () => characters ??= this.evaluate(world, `${world.ref}.textCodePoints()`);
-    const out = [], deferredJumbo = []; let bytes = 0, stale = false;
-    const emitSlice = entry => {
+    const out = [], deferredJumbo = []; let bytes = 0, stale = false, aheadStarted = false;
+    const emitSlice = (entry, limit = budget) => {
       // Within the budget whole; otherwise the next slice (offset/total in base64 characters).
-      const data = entry.resource.data_base64, offset = entry.offset ?? 0, room = budget - bytes;
+      const data = entry.resource.data_base64, offset = entry.offset ?? 0, room = limit - bytes;
       let end = data.length;
-      if (end - offset > room) { if (room < MIN_SLICE) return; end = offset + Math.floor(room / 4) * 4; }
-      bytes += end - offset; entry.offset = end; entry.sent = end === data.length; if (entry.sent) entry.sentAt = stream.issued + 1; // this packet's sequence (packets are serial)
+      if (end - offset > room) { if (room < MIN_SLICE) return 0; end = offset + Math.floor(room / 4) * 4; }
+      const emitted = end - offset;
+      bytes += emitted; entry.offset = end; entry.sent = end === data.length; if (entry.sent) entry.sentAt = stream.issued + 1; // this packet's sequence (packets are serial)
       out.push(!offset && entry.sent ? entry.resource : { ...entry.resource, data_base64: data.slice(offset, end), offset, total: data.length });
+      return emitted;
     };
     const targetId = stream ? this.host.tabs?.get?.(stream.tab_id)?.target_id : null;
     // documentIdsByTarget tracks each target's top-level document; a child frame's own
@@ -2989,7 +3029,17 @@ export class Mirror2 {
     const oopifTarget = slot && world?.frame?.oopif ? world.frame.id : null;
     const expectedOopifDoc = oopifTarget ? (world.documentId ?? world.frame.loaderId ?? null) : null;
     for (const [at, entry] of due.entries()) {
-      if (bytes >= budget) break;
+      const isAhead = aheadSet.has(entry.key);
+      let limit = budget;
+      if (isAhead) {
+        if ((bytes > 0 && !aheadStarted) || (stream && this.inflightBulkBytes(stream) > 0)) break;
+        const pageRem = Math.max(0, AHEAD_PAGE_BUDGET_BYTES - this.aheadPageBytes(stream));
+        limit = Math.min(budget, AHEAD_PACKET_BYTES, bytes + pageRem);
+        if (bytes >= limit) break;
+        aheadStarted = true;
+      } else if (bytes >= budget) {
+        break;
+      }
       if (targetId && expectedDoc) {
         const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
         if (live && live !== expectedDoc) { stale = true; break; }
@@ -3006,7 +3056,8 @@ export class Mirror2 {
         || entry.reading?.provisionalRefresh === true
       );
       if (entry.state !== 'ok' || provisionalRefresh) {
-        for (const next of due.slice(at, at + READS_AT_ONCE)) this.startReading(page, next);
+        const batch = isAhead ? due.slice(at, at + 2).filter(n => aheadSet.has(n.key)) : due.slice(at, at + READS_AT_ONCE).filter(n => !aheadSet.has(n.key));
+        for (const next of batch) this.startReading(page, next);
         const priorResourceId = provisionalRefresh ? (entry.resource?.resource_id ?? entry.provisionalResourceId ?? null) : null;
         const read = await this.readSource(page, entry);
         let body = read?.body;
@@ -3081,18 +3132,20 @@ export class Mirror2 {
         entry.state = 'ok'; entry.resource = nextResource;
       }
       const size = near?.get(entry.key);
-      if (size && moving && entry.resource.data_base64.length > PREVIEW_MIN_BASE64 && PREVIEW_TYPES.has(entry.resource.mime_type)) {
+      if (size && (moving || (isAhead && slowLink)) && entry.resource.data_base64.length > previewMinBase64 && PREVIEW_TYPES.has(entry.resource.mime_type)) {
         if (entry.previewed) continue; // exact bytes once the view settles
         // Generated once; admitted only within this packet's remaining budget (else a later packet,
         // or the exact bytes in slices once the view settles).
         const svg = entry.preview ??= await this.evaluate(world, `${world.ref}.preview(${JSON.stringify(entry.resource.data_base64)},${JSON.stringify(entry.resource.mime_type)},${size[0]},${size[1]})`, true).catch(() => null);
         if (typeof svg === 'string') {
           const data = Buffer.from(svg, 'utf8'), size64 = Math.ceil(data.length / 3) * 4;
-          if (bytes + size64 > budget) continue;
+          if (bytes + size64 > limit) continue;
           entry.previewed = true; entry.preview = null; bytes += size64;
+          if (isAhead) this.recordAheadBytes(stream, size64);
           out.push({ key: entry.key, resource_id: createHash('sha256').update(data).digest('hex'), mime_type: 'image/svg+xml', data_base64: data.toString('base64') });
           continue;
         }
+        if (isAhead && slowLink) continue;
       }
       // A font the viewer kept from an earlier document is named by its digest; its bytes stay with the viewer.
       if (entry.kind === 'font' && stream?.knownFonts?.has(entry.resource.resource_id.slice(0, 24))) {
@@ -3106,7 +3159,8 @@ export class Mirror2 {
         if (!deferJumbo) deferredJumbo.push(entry);
         continue;
       }
-      emitSlice(entry);
+      const emitted = emitSlice(entry, limit);
+      if (isAhead && emitted > 0) this.recordAheadBytes(stream, emitted);
     }
     if (!stale) for (const entry of deferredJumbo) { if (bytes >= budget) break; emitSlice(entry); }
     // What was read ahead and did not fit serves the next packet; no more than one round of it is kept.

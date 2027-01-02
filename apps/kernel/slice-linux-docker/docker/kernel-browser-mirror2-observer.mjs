@@ -4876,27 +4876,36 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // MP-10 wheel bytes: images (by element) near the viewport as [key, CSS width, CSS height, shown area], in the order
     // their bytes should travel: the largest shown area first, then the nearest to the view. Element images elsewhere
-    // (`all` minus `near`) wait until the view comes near them. Near images that paint nothing (visibility:hidden or
-    // opacity:0, e.g. rollover menus) are listed apart (`hidden`), so they never take packet budget ahead of what shows.
-    const nearImages = margin => {
-      const near = new Map(), hidden = new Map(), all = [], sharedDefKeys = new Set();
+    // (`all` minus `near` and `ahead`) wait until the view comes near them. Near images that paint nothing (visibility:hidden
+    // or opacity:0, e.g. rollover menus) are listed apart (`hidden`), so they never take packet budget ahead of what shows.
+    // Visible images further ahead in the scroll direction (`aheadBelow`/`aheadAbove`) travel last, nearest first, when the pipe is free.
+    const nearImages = (margin, aheadBelow = 0, aheadAbove = 0) => {
+      const near = new Map(), hidden = new Map(), ahead = new Map(), all = [], sharedDefKeys = new Set();
       for (const [id, key] of resOf) {
         const node = nodes.get(id); if (!node?.isConnected) continue;
         const defRect = svgDefRect(node);
         if (defRect === null) { sharedDefKeys.add(key); continue; }
         if (!cssKeys.has(key)) all.push(key);
         const r = defRect ?? node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
-        if (!(r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin)) continue;
+        if (!(r.width > 0 && r.height > 0 && r.right > -margin && r.left < view.innerWidth + margin)) continue;
+        const inNear = r.bottom > -margin && r.top < view.innerHeight + margin;
+        const inAhead = !inNear && (aheadBelow > 0 || aheadAbove > 0) && r.bottom > -(margin + aheadAbove) && r.top < view.innerHeight + margin + aheadBelow;
+        if (!inNear && !inAhead) continue;
+        const isHidden = invisible(node);
+        if (inAhead && isHidden) continue;
         const width = Math.ceil(r.width), height = Math.ceil(r.height), area = shownArea(r, view);
         const distance = Math.max(0, -r.bottom, r.top - view.innerHeight) + Math.max(0, -r.right, r.left - view.innerWidth);
-        const list = invisible(node) ? hidden : near, prev = list.get(key);
+        const list = inAhead ? ahead : isHidden ? hidden : near, prev = list.get(key);
         if (!prev) list.set(key, { width, height, area, distance });
         else { prev.width = Math.max(prev.width, width); prev.height = Math.max(prev.height, height); prev.area = Math.max(prev.area, area); prev.distance = Math.min(prev.distance, distance); }
       }
+      for (const key of near.keys()) ahead.delete(key);
+      for (const key of hidden.keys()) ahead.delete(key);
       const ordered = list => [...list].sort(([, a], [, b]) => b.area - a.area || a.distance - b.distance).map(([key, { width, height, area }]) => [key, width, height, area]);
       return {
         near: ordered(near),
         hidden: ordered(hidden),
+        ahead: ordered(ahead),
         all: sharedDefKeys.size ? all.filter(key => !sharedDefKeys.has(key)) : all,
       };
     };
