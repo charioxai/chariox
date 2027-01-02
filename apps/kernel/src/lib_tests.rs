@@ -267,6 +267,7 @@ fn relay_peer_remote_workspace_live_sync_mode_projection_shape_is_versioned() {
         required_mcps: Vec::new(),
         remote_extension_manifest: crate::extension::RemoteExtensionManifest::default(),
         native_skill_selections: Default::default(),
+        for_a_guest: false,
     };
     let snapshot = serde_json::json!([spawn, submit]);
     assert_eq!(
@@ -478,6 +479,7 @@ fn relay_peer_queued_prompt_steer_shape_is_versioned() {
             filename: Some("steer.txt".to_string()),
             contents_base64: Some("c3RlZXI=".to_string()),
         }],
+        for_a_guest: false,
     };
     let response = RelayPeerResponse::LeasedPromptSteered {
         provider_run_id: "worker-provider-run-1".to_string(),

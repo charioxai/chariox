@@ -144,6 +144,7 @@ impl KernelRuntimeState {
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let actor = self.home_vault_actor(&home)?;
+        self.refuse_agents_tool_beyond_the_guests_room(&home.home_agent_id, &tool_name)?;
         // The home owns settlement even if the worker's request goes away.
         let state = self.clone();
         tokio::spawn(async move {

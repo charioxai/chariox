@@ -276,6 +276,9 @@ pub struct DurablePromptPrivateState {
     /// When a guest of the Room wrote this message, changed it or wrote into its turn, in the same way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     guest_wrote_at_ms: Vec<u64>,
+    /// Which guest each of these was, by the same time. An agent on another machine is none of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guests: Vec<(u64, TurnGuest)>,
     /// The goal this queued `/goal` prompt starts when its turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_goal: Option<PendingGoal>,
@@ -315,6 +318,7 @@ struct PromptPrivateMetadata {
     not_the_persons: bool,
     person_joined_at_ms: Vec<u64>,
     guest_wrote_at_ms: Vec<u64>,
+    guests: Vec<(u64, TurnGuest)>,
     pending_goal: Option<PendingGoal>,
     /// Never stored: see [`PromptQueueItem::with_text_for_provider`].
     text_for_provider: Option<String>,
@@ -327,6 +331,64 @@ pub enum PromptWriter {
     Person,
     /// A guest of the Room, or an agent of theirs.
     Guest,
+}
+
+/// A guest whose words are in a turn or behind a piece of work: what the agent asks of its kernel there is what that
+/// guest may do in the Room (row 3317). Without a name it is more than one guest, or someone this kernel cannot tell:
+/// nothing is allowed on their word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnGuest(String);
+
+impl TurnGuest {
+    pub fn named(user_id: impl Into<String>) -> Self {
+        Self(user_id.into())
+    }
+
+    pub fn unnamed() -> Self {
+        Self(String::new())
+    }
+
+    pub fn user_id(&self) -> Option<&str> {
+        (!self.0.is_empty()).then_some(self.0.as_str())
+    }
+
+    /// Two different guests in one turn: neither may be taken for the other.
+    pub fn joined(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) if one != other => Some(Self::unnamed()),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+/// The mark someone leaves in the turn they write in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnWriter {
+    Person,
+    Guest(TurnGuest),
+    /// An agent on another machine. Who asked it is not known here, so the turn gets no words of a call (decision 221);
+    /// a guest's turn sends nothing to another machine, so it is no guest's either.
+    AgentElsewhere,
+}
+
+impl TurnWriter {
+    /// Whose message it is, as far as the words of a call are concerned.
+    pub fn of_the_calls(&self) -> PromptWriter {
+        match self {
+            Self::Person => PromptWriter::Person,
+            Self::Guest(_) | Self::AgentElsewhere => PromptWriter::Guest,
+        }
+    }
+}
+
+impl From<PromptWriter> for TurnWriter {
+    fn from(writer: PromptWriter) -> Self {
+        match writer {
+            PromptWriter::Person => Self::Person,
+            PromptWriter::Guest => Self::Guest(TurnGuest::unnamed()),
+        }
+    }
 }
 
 impl PromptPrivateMetadata {
@@ -421,6 +483,7 @@ impl DurablePromptPrivateState {
             not_the_persons: metadata.not_the_persons,
             person_joined_at_ms: metadata.person_joined_at_ms,
             guest_wrote_at_ms: metadata.guest_wrote_at_ms,
+            guests: metadata.guests,
             pending_goal: metadata.pending_goal,
         })
     }
@@ -1434,6 +1497,7 @@ impl PromptQueueItem {
             not_the_persons: private.not_the_persons,
             person_joined_at_ms: private.person_joined_at_ms.clone(),
             guest_wrote_at_ms: private.guest_wrote_at_ms.clone(),
+            guests: private.guests.clone(),
             pending_goal: private.pending_goal.clone(),
             // Never written to a file, so nothing comes back.
             text_for_provider: None,
@@ -1495,11 +1559,15 @@ impl PromptQueueItem {
     }
 
     /// Someone writes into the turn this prompt began, or a guest writes or changes the prompt itself.
-    pub fn mark_written_by(&mut self, writer: PromptWriter, at_ms: u64) {
-        self.private_metadata
-            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
-            .written_by(writer)
-            .push(at_ms);
+    pub fn mark_written_by(&mut self, writer: impl Into<TurnWriter>, at_ms: u64) {
+        let writer = writer.into();
+        let metadata = self
+            .private_metadata
+            .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()));
+        metadata.written_by(writer.of_the_calls()).push(at_ms);
+        if let TurnWriter::Guest(guest) = writer {
+            metadata.guests.push((at_ms, guest));
+        }
     }
 
     /// That one message did not arrive; the marks of the other messages stay.
@@ -1508,6 +1576,12 @@ impl PromptQueueItem {
             let joined = metadata.written_by(writer);
             if let Some(index) = joined.iter().position(|joined_at| *joined_at == at_ms) {
                 joined.remove(index);
+                // Another message of the same moment may have been a guest's.
+                if writer == PromptWriter::Guest && !joined.contains(&at_ms) {
+                    if let Some(index) = metadata.guests.iter().position(|(at, _)| *at == at_ms) {
+                        metadata.guests.remove(index);
+                    }
+                }
             }
         }
     }
@@ -1525,6 +1599,28 @@ impl PromptQueueItem {
         self.private_metadata
             .as_deref()
             .is_some_and(|metadata| !metadata.guest_wrote_at_ms.is_empty())
+    }
+
+    /// The guest whose words are in this turn by its marks; who sent the prompt itself is known to
+    /// `boundary_helpers::guest_in_turn`.
+    pub fn marked_guest(&self) -> Option<TurnGuest> {
+        self.private_metadata
+            .as_deref()?
+            .guests
+            .iter()
+            .fold(None, |known, (_, guest)| {
+                TurnGuest::joined(known, Some(guest.clone()))
+            })
+    }
+
+    /// The mark that this message leaves in the turn it is sent into, or in the prompt that goes on with it.
+    pub fn turn_writer(&self) -> Option<TurnWriter> {
+        Some(match self.writer()? {
+            PromptWriter::Person => TurnWriter::Person,
+            PromptWriter::Guest => self
+                .marked_guest()
+                .map_or(TurnWriter::AgentElsewhere, TurnWriter::Guest),
+        })
     }
 
     pub fn person_joined_at_ms(&self) -> Option<u64> {
@@ -1665,6 +1761,23 @@ pub struct PromptCancellation<T = PromptQueueItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_3317_two_guests_in_one_turn_are_nobody() {
+        let (ann, ben) = (TurnGuest::named("ann"), TurnGuest::named("ben"));
+        let joined = |one: Option<&TurnGuest>, other: Option<&TurnGuest>| {
+            TurnGuest::joined(one.cloned(), other.cloned())
+        };
+        assert_eq!(joined(None, None), None);
+        assert_eq!(joined(Some(&ann), None), Some(ann.clone()));
+        assert_eq!(joined(Some(&ann), Some(&ann)), Some(ann.clone()));
+        let nobody = joined(Some(&ann), Some(&ben)).expect("a guest wrote");
+        assert_eq!(nobody.user_id(), None);
+        assert_eq!(
+            joined(Some(&nobody), Some(&ann)),
+            Some(TurnGuest::unnamed())
+        );
+    }
 
     #[test]
     fn row_1936_only_the_persons_own_message_counts_as_the_person_asking() {

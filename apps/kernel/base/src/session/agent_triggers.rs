@@ -156,9 +156,21 @@ pub struct TriggerDelivery {
     busy_policy: AgentTriggerBusyPolicy,
     state: TriggerDeliveryState,
     recorded_at_ms: u64,
+    /// The guest whose words the firing carried (row 3317): sent again, it carries them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest: Option<super::TurnGuest>,
 }
 
 impl TriggerDelivery {
+    pub fn with_guest(mut self, guest: Option<super::TurnGuest>) -> Self {
+        self.guest = guest;
+        self
+    }
+
+    pub fn guest(&self) -> Option<&super::TurnGuest> {
+        self.guest.as_ref()
+    }
+
     pub fn not_confirmed(
         prompt_id: &str,
         trigger_id: &str,
@@ -177,6 +189,7 @@ impl TriggerDelivery {
             busy_policy,
             state: TriggerDeliveryState::NotConfirmed,
             recorded_at_ms,
+            guest: None,
         }
     }
 
@@ -813,6 +826,8 @@ impl TriggerInputKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentTriggerDispatch {
+    /// Who made the trigger: the turn it starts carries their words. `None`: from before that was kept.
+    pub created_by_user_id: Option<String>,
     pub payload: Option<serde_json::Value>,
     pub input_kind: TriggerInputKind,
     pub claim_generation: u64,

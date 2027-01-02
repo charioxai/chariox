@@ -417,6 +417,10 @@ pub fn release(
         return Err(error("gate queue proof missing"));
     }
     let encoded = super::super::workflow_runtime::encode_workflow_session(after)?;
+    let user_id = match guest_of(tx, &s)? {
+        Some(guest) => guest.user_id().unwrap_or_default().to_owned(),
+        None => s.admission.owner.clone(),
+    };
     super::super::app_event_delivery::write_queue_state_in(
         tx,
         after,
@@ -425,10 +429,22 @@ pub fn release(
         id,
         super::super::workflow_invocation_provenance::WorkflowUserInvocation {
             queue_item_id: queued.id().into(),
-            user_id: s.admission.owner.clone(),
+            user_id,
         },
     )?;
     s.entry.queued_prompt_id = Some(queued.id().into());
     terminal(tx, &mut s, Disposition::Queued, None)?;
     Ok(())
+}
+
+/// The guest behind this entry or behind an entry that was batched into it.
+pub fn guest_of(tx: &Transaction<'_>, s: &Stored) -> Result<Option<crate::session::TurnGuest>> {
+    let mut guest = s.admission.guest.clone();
+    if s.batch.is_some() {
+        for id in ids(tx, "SELECT entry_id FROM workflow_gate_members WHERE group_id IN (SELECT group_id FROM workflow_gate_batches WHERE entry_id=?1)", [&s.entry.entry_id])? {
+            let member = load(tx, &id)?.ok_or_else(|| error("gate batch member missing"))?;
+            guest = crate::session::TurnGuest::joined(guest, member.admission.guest);
+        }
+    }
+    Ok(guest)
 }

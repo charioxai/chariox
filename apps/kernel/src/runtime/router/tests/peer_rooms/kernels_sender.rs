@@ -8,6 +8,7 @@ use crate::transport::relay_peer::RelayPeerRequest;
 mod app_prompt;
 mod created_peers;
 mod follow;
+mod guest_turns;
 mod machine_files;
 mod workflow_start;
 

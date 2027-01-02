@@ -229,6 +229,7 @@ impl Admission {
             template,
             source_receipt,
             notification: None,
+            guest: None,
         })
     }
 }

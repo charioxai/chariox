@@ -192,6 +192,13 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         Operation::TimeoutGoal { task, prompt, now } => {
             super::goals::timeout(tx, task, prompt, now)
         }
+        Operation::MarkForThisGuest { task, guest } => {
+            let mut task = load(tx, &task)?;
+            task.for_a_guest = true;
+            task.guest = crate::session::TurnGuest::joined(task.guest.take(), Some(guest));
+            save(tx, &task)?;
+            Ok(Outcome::Task(task))
+        }
         Operation::MarkForAGuest { task } => {
             let mut task = load(tx, &task)?;
             task.for_a_guest = true;

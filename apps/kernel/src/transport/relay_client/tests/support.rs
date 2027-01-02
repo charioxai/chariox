@@ -638,6 +638,7 @@ pub(super) fn leased_prompt_submission_request(
         required_mcps: Vec::new(),
         remote_extension_manifest: Default::default(),
         native_skill_selections: Default::default(),
+        for_a_guest: false,
     }
 }
 

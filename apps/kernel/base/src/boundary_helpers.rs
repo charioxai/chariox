@@ -1169,6 +1169,167 @@ pub fn a_guest_wrote(
             .is_some_and(|user| !config.is_the_kernel_owners_login(&user))
 }
 
+/// The guest whose words are in this turn: who began it, or wrote into it (row 3317).
+pub fn guest_in_turn(
+    turn: &crate::session::PromptQueueItem,
+    clients: &crate::attachment::AttachmentServiceStore,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) -> Option<crate::session::TurnGuest> {
+    let began = turn
+        .source_user_id()
+        .map(str::to_owned)
+        .or_else(|| {
+            let client = clients.get_attachment(turn.source_attachment_id()).ok()?;
+            Some(client.owner_user_id().to_owned())
+        })
+        .filter(|user| !config.is_the_kernel_owners_login(user))
+        .map(crate::session::TurnGuest::named);
+    crate::session::TurnGuest::joined(began, turn.marked_guest())
+}
+
+/// The guest this agent asks for now: it is theirs, it was started for them, or they wrote in the turn it works on. What
+/// a turn left running still asks for whoever wrote in it, until the agent's next turn begins. Who visits the page of a
+/// trigger is a guest without a name.
+pub fn guest_behind_agent(
+    agent: &crate::agent::AgentInstance,
+    durable: &crate::durable_state::DurableKernelStateStore,
+    sessions: &crate::session::SessionStateStore,
+    turns: &crate::runtime::prompt_state::PromptStateOwner,
+    clients: &crate::attachment::AttachmentServiceStore,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) -> Option<crate::session::TurnGuest> {
+    let room = sessions.get_session(agent.session_id()).ok();
+    guest_behind_agent_in(room.as_ref(), agent, durable, turns, clients, config)
+}
+
+/// [`guest_behind_agent`] with the agent's own Room already read. It takes no lock on the Rooms, so it can be asked while
+/// one is held.
+pub fn guest_behind_agent_in(
+    room: Option<&RuntimeSession>,
+    agent: &crate::agent::AgentInstance,
+    durable: &crate::durable_state::DurableKernelStateStore,
+    turns: &crate::runtime::prompt_state::PromptStateOwner,
+    clients: &crate::attachment::AttachmentServiceStore,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) -> Option<crate::session::TurnGuest> {
+    let turn = room.and_then(|room| turns.running_or_last_turn(room, agent.id()));
+    guest_behind_turn(room, agent, turn.as_ref(), durable, clients, config)
+}
+
+/// The guest behind this agent in `turn`, or behind the agent itself.
+pub fn guest_behind_turn(
+    room: Option<&RuntimeSession>,
+    agent: &crate::agent::AgentInstance,
+    turn: Option<&crate::session::PromptQueueItem>,
+    durable: &crate::durable_state::DurableKernelStateStore,
+    clients: &crate::attachment::AttachmentServiceStore,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) -> Option<crate::session::TurnGuest> {
+    use crate::session::TurnGuest;
+    let owner = agent.owner_user_id();
+    // On a kernel that is signed out its owner's login is not known, but whose Room it is stays known: nobody is a guest
+    // for their own agent in their own Room.
+    let at_home = room.is_some_and(|room| room.owner_user_id() == owner);
+    let stranger = |guest: &TurnGuest| !(at_home && guest.user_id() == Some(owner));
+    let theirs = if agent.answers_visitor() {
+        Some(TurnGuest::unnamed())
+    } else if at_home || config.is_the_kernel_owners_login(owner) {
+        agent.guest().cloned().filter(stranger)
+    } else {
+        Some(TurnGuest::named(owner))
+    };
+    let wrote = room.zip(turn).and_then(|(room, turn)| {
+        TurnGuest::joined(
+            guest_in_turn(turn, clients, config).filter(stranger),
+            guest_in_workflow(room, turn, durable, config).filter(stranger),
+        )
+    });
+    TurnGuest::joined(theirs, wrote)
+}
+
+/// The guest behind the workflow that began this turn: they started the run, made a part of the workflow or wrote words
+/// in it.
+fn guest_in_workflow(
+    session: &RuntimeSession,
+    turn: &crate::session::PromptQueueItem,
+    durable: &crate::durable_state::DurableKernelStateStore,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) -> Option<crate::session::TurnGuest> {
+    use crate::session::TurnGuest;
+    let run = session.workflow_run(turn.workflow_run_id()?)?;
+    let named =
+        |user: &str| (!config.is_the_kernel_owners_login(user)).then(|| TurnGuest::named(user));
+    let started = run.queue_item_id().and_then(|queued| {
+        match durable.workflow_invocation_owner(session.host_daemon_id(), session.id(), queued) {
+            Ok(user) => named(&user?),
+            // Who started it cannot be read: nobody is taken for the owner.
+            Err(_) => Some(TurnGuest::unnamed()),
+        }
+    });
+    let agent = run
+        .created_by_agent_id()
+        .and_then(|id| session.agents().iter().find(|agent| agent.id() == id));
+    let agents = agent.and_then(|agent| {
+        let theirs = agent.guest().cloned();
+        TurnGuest::joined(theirs, named(agent.owner_user_id()))
+    });
+    let workflow = session
+        .workflows()
+        .iter()
+        .find(|workflow| workflow.id() == run.workflow_id());
+    let made = workflow.into_iter().flat_map(|workflow| {
+        let nodes = workflow
+            .nodes()
+            .iter()
+            .map(|node| node.created_by_user_id());
+        let edges = workflow
+            .edges()
+            .iter()
+            .map(|edge| edge.created_by_user_id());
+        nodes.chain(edges)
+    });
+    let wrote = TurnGuest::joined(
+        workflow.and_then(|workflow| workflow.guest_who_wrote()),
+        run.guest().cloned(),
+    );
+    made.map(named)
+        .chain([wrote])
+        .fold(TurnGuest::joined(started, agents), TurnGuest::joined)
+}
+
+/// Puts what starts this agent on it: every way to create an agent asks here, before the agent is there.
+pub fn mark_started_for_a_guest(
+    request: &mut crate::agent::CreateAgentRequest,
+    durable: &crate::durable_state::DurableKernelStateStore,
+    agents: &crate::agent::AgentServiceStore,
+    sessions: &crate::session::SessionStateStore,
+    turns: &crate::runtime::prompt_state::PromptStateOwner,
+    clients: &crate::attachment::AttachmentServiceStore,
+    config: &crate::runtime::projection::DaemonConfigProjectionStore,
+) {
+    request.works_for_a_guest |=
+        is_started_for_a_guest(request, agents, sessions, turns, clients, config);
+    let guest = request
+        .parent_agent_id
+        .as_ref()
+        .and_then(|parent| agents.get_agent(parent.agent_id()).ok())
+        .and_then(|parent| {
+            // The owner may start one below an agent that rests after a guest's turn: only a running turn counts.
+            let room = sessions.get_session(parent.session_id()).ok();
+            let turn =
+                (room.as_ref()).and_then(|room| turns.active_prompt_for_agent(room, parent.id()));
+            guest_behind_turn(
+                room.as_ref(),
+                &parent,
+                turn.as_ref(),
+                durable,
+                clients,
+                config,
+            )
+        });
+    request.guest = crate::session::TurnGuest::joined(request.guest.take(), guest);
+}
+
 /// Whether the agent that starts this one works for a guest now: the new agent then does for its whole life. Every way
 /// to create an agent asks here, before the agent is there.
 pub fn is_started_for_a_guest(

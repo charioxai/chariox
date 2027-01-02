@@ -191,6 +191,7 @@ pub struct DurableKernelStateStore {
     deleted_agents: Arc<Mutex<agent_subtree_deletion::DeletedAgents>>,
     pub active_release_cache: Arc<app_active_release::ActiveReleaseMetadataCache>,
     text_lock: Arc<text_lock::TextLock>,
+    kernel_resource_changes: crate::boundary_stores::KernelResourceChanges,
 }
 
 /// How long a finished record stays readable before the next write or the next start drops it.
@@ -949,7 +950,12 @@ impl DurableKernelStateStore {
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
             text_lock: Arc::new(text_lock),
+            kernel_resource_changes: Default::default(),
         })
+    }
+
+    pub fn kernel_resource_changes(&self) -> crate::boundary_stores::KernelResourceChanges {
+        self.kernel_resource_changes.clone()
     }
 
     pub fn committed_event_sequence(&self) -> u64 {

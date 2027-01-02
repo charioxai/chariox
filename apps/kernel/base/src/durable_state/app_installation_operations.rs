@@ -13,7 +13,10 @@ mod store;
 mod tests;
 mod transitions;
 pub use deployment_consent::{ConsentStatus, ConsentedApp, DeploymentConsent, CONSENT_TTL_MS};
-pub use public_ops::{InstallApprovalChallenge, InstallReviewDisposition};
+pub use public_ops::{
+    new_rights_of, AppUpdateQuestion, InstallApprovalChallenge, InstallReviewDisposition,
+};
+pub use store::{OPEN_UPDATE_QUESTIONS, UNFINISHED_INSTALLS};
 
 use super::{
     app_activation::CommittedAppActivation, app_worker_lifecycle::ActiveStartAdmission,
@@ -103,6 +106,12 @@ pub struct InstallInput {
     /// or autonomous timer/schedule/event turns).
     #[serde(default)]
     pub owner_turn_consent: Option<OwnerTurnConsent>,
+    /// Whoever began this cannot say yes for the owner, or was not shown the new rights: the
+    /// kernel's own update check, "Try again" after a failed update, a new release of a built-in
+    /// App, or a turn a guest wrote in. Its Store source is then no consent: the approval rule
+    /// decides, and rights the owner has not approved are asked about.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks_owner: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OwnerTurnConsent {
@@ -122,7 +131,16 @@ pub struct UpdateTarget {
     pub installation_id: String,
     pub expected_generation: u64,
 }
-
+/// What an install or update stands on when the kernel begins it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallConsent {
+    /// The request itself: its source and capabilities decide whether the owner is asked.
+    Request,
+    /// Row 2571: the owner's own agent, in a turn the person started.
+    OwnerTurn(OwnerTurnConsent),
+    /// Nobody who may say yes has seen its new rights: see [`InstallInput::asks_owner`].
+    AskOwner,
+}
 /// Minted only after reading the existing exact staged capability approval and
 /// current enrolled signer on the writer. Not serializable or caller-created.
 pub struct ApprovedFirstInstall {
@@ -196,6 +214,8 @@ pub enum Command {
     Cancel {
         owner: String,
         request_id: String,
+        /// Somebody asked for it, and it was not the kernel giving up: a yes given before goes too.
+        as_asked: bool,
         budget: AppOperationBudget,
     },
 }

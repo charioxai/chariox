@@ -177,6 +177,15 @@ impl KernelRuntimeState {
         else {
             return Ok(response(AgentTriggerInvocation::Busy));
         };
+        // Row 3317: a guest who sends the request puts their words into the turn, whoever made the trigger.
+        let maker = dispatch.created_by_user_id.as_deref();
+        let guest = crate::session::TurnGuest::joined(
+            maker.and_then(|user| self.owned.guest_named(user)),
+            self.owned.guest_named(caller),
+        );
+        if let Some(guest) = guest {
+            dispatch.created_by_user_id = Some(guest.user_id().unwrap_or_default().to_owned());
+        }
         dispatch.agent_id = answerer;
         dispatch.sender =
             Some(crate::durable_state::trigger_visitors::VisitorSender { visitor, from_page });

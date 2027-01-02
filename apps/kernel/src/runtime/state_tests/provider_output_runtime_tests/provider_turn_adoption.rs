@@ -209,6 +209,44 @@ async fn a_turn_claude_starts_on_its_own_runs_as_a_kernel_turn_with_a_task_and_s
     assert_eq!(task_of(&team, adopted.id()), Some(ExecutionState::Done));
 }
 
+/// Row 3317: a command that a guest's turn left in the background ends, and Claude goes on by itself: still for the guest.
+#[tokio::test]
+async fn row_3317_an_own_turn_after_a_guests_turn_is_the_guests() {
+    use crate::session::{TurnGuest, TurnWriter};
+    for guest in [None, Some(TurnGuest::named("ada"))] {
+        let team = team_with("own-turn-guest", None, false).await;
+        let owned = &team.runtime.owned;
+        if let Some(guest) = guest.clone() {
+            let session = owned.session_store.get_session(&team.room).unwrap();
+            owned
+                .prompt_state_owner
+                .mark_turn_written_by(
+                    &session,
+                    &team.child,
+                    Ok((TurnWriter::Guest(guest), None)),
+                    crate::session::unix_epoch_ms(),
+                )
+                .expect("the guest writes in the turn");
+        }
+        owned
+            .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+            .unwrap();
+        owned
+            .settle_agent_task(
+                &team.room,
+                &team.child,
+                &team.child_prompt,
+                &team.child_run,
+                false,
+            )
+            .unwrap();
+        apply(&team, own_turn_start()).await;
+        let turn = active_prompt(&team).expect("Claude's own turn runs");
+        assert_ne!(turn.id(), team.child_prompt.id());
+        assert_eq!(turn.marked_guest(), guest);
+    }
+}
+
 #[tokio::test]
 async fn claudes_own_turn_never_displaces_a_running_kernel_prompt() {
     let team = team_with("own-turn-behind-kernel-prompt", None, false).await;

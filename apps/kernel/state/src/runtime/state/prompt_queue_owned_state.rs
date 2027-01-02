@@ -1740,15 +1740,18 @@ impl KernelRuntimeOwnedState {
                             session.id(),
                             prompt.trigger_resend_of().is_none().then_some(trigger_id),
                             prompt.id(),
-                            Some(crate::session::TriggerDelivery::not_confirmed(
-                                prompt.id(),
-                                trigger_id,
-                                agent_id,
-                                prompt.prompt_origin(),
-                                prompt.prompt(),
-                                busy_policy,
-                                crate::session::unix_epoch_ms(),
-                            )),
+                            Some(
+                                crate::session::TriggerDelivery::not_confirmed(
+                                    prompt.id(),
+                                    trigger_id,
+                                    agent_id,
+                                    prompt.prompt_origin(),
+                                    prompt.prompt(),
+                                    busy_policy,
+                                    crate::session::unix_epoch_ms(),
+                                )
+                                .with_guest(prompt.marked_guest()),
+                            ),
                         ) {
                             crate::logging::error_with_fields(
                                 "durable_state.recovery",
@@ -2381,15 +2384,18 @@ impl KernelRuntimeOwnedState {
                 session_id,
                 prompt.trigger_resend_of().is_none().then_some(trigger_id),
                 prompt.id(),
-                Some(crate::session::TriggerDelivery::not_confirmed(
-                    prompt.id(),
-                    trigger_id,
-                    agent_id,
-                    prompt.prompt_origin(),
-                    prompt.prompt(),
-                    crate::session::AgentTriggerBusyPolicy::Steer,
-                    crate::session::unix_epoch_ms(),
-                )),
+                Some(
+                    crate::session::TriggerDelivery::not_confirmed(
+                        prompt.id(),
+                        trigger_id,
+                        agent_id,
+                        prompt.prompt_origin(),
+                        prompt.prompt(),
+                        crate::session::AgentTriggerBusyPolicy::Steer,
+                        crate::session::unix_epoch_ms(),
+                    )
+                    .with_guest(prompt.marked_guest()),
+                ),
             )?;
         }
         self.persist_queued_prompt_steer_handoff(

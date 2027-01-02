@@ -280,8 +280,9 @@ impl<'a> KernelSessionService<'a> {
         authorize: &(dyn Fn() -> Result<(), DaemonError> + Send + Sync),
     ) -> Result<AgentInstance, DaemonError> {
         authorize()?;
-        request.works_for_a_guest |= crate::boundary_helpers::is_started_for_a_guest(
-            &request,
+        crate::boundary_helpers::mark_started_for_a_guest(
+            &mut request,
+            &self.app.durable_state,
             &self.app.agents,
             &self.app.session_state_store(),
             &self.app.prompt_state_owner(),

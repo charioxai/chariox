@@ -9,8 +9,10 @@ impl KernelRuntimeOwnedState {
     pub fn workflow_create_watchdog(
         &self,
         request: crate::local::CreateWorkflowWatchdogRequest,
+        caller_user_id: &str,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let watchdog = self.session_store.write().create_workflow_watchdog(
+        let mut sessions = self.session_store.write();
+        let watchdog = sessions.create_workflow_watchdog(
             &request.session_id,
             &request.workflow_ref,
             &request.endpoint_ref,
@@ -24,6 +26,13 @@ impl KernelRuntimeOwnedState {
                 None
             },
         )?;
+        let watchdog = match self.guest_named(caller_user_id) {
+            Some(guest) => {
+                sessions.mark_schedule_made_by_a_guest(&request.session_id, watchdog.id(), guest)?
+            }
+            None => watchdog,
+        };
+        drop(sessions);
         let workflow = self
             .session_store
             .read()
@@ -57,8 +66,10 @@ impl KernelRuntimeOwnedState {
     pub fn workflow_create_schedule(
         &self,
         request: crate::local::CreateWorkflowScheduleRequest,
+        caller_user_id: &str,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let schedule = self.session_store.write().create_workflow_schedule(
+        let mut sessions = self.session_store.write();
+        let schedule = sessions.create_workflow_schedule(
             &request.session_id,
             &request.workflow_ref,
             &request.endpoint_ref,
@@ -72,6 +83,13 @@ impl KernelRuntimeOwnedState {
                 None
             },
         )?;
+        let schedule = match self.guest_named(caller_user_id) {
+            Some(guest) => {
+                sessions.mark_schedule_made_by_a_guest(&request.session_id, schedule.id(), guest)?
+            }
+            None => schedule,
+        };
+        drop(sessions);
         let workflow = self
             .session_store
             .read()

@@ -481,6 +481,14 @@ impl KernelRuntimeState {
             operation: "serialize remote agent message attachments",
             message: error.to_string(),
         })??;
+        let current_agent = owned.agent_store.get_agent(agent_id)?;
+        if owned.leased_turn_needs_guest_mark(&current_agent, Some(prompt)) {
+            self.confirm_remote_worker_format_at_least(
+                agent_id,
+                KernelRuntimeOwnedState::MINIMUM_LEASED_GUEST_TURN_PEER_VERSION,
+            )
+            .await?;
+        }
         let payload = RemoteQueuedPromptSteerPayload {
             steer_id: prompt.id().to_string(),
             target_home_prompt_id: active_prompt.id().to_string(),
@@ -488,6 +496,10 @@ impl KernelRuntimeState {
             hidden_system_context: owned
                 .hidden_context_with_instructions(agent_id, prompt.hidden_system_context())?,
             attachments,
+            for_a_guest: owned.leased_turn_is_for_a_guest(
+                &owned.agent_store.get_agent(agent_id)?,
+                Some(prompt),
+            )?,
         };
         let prepared = self
             .with_app_side_effect(|app| {
@@ -1802,6 +1814,41 @@ impl KernelRuntimeState {
                 return Err(error);
             }
         };
+        let needs_guest_mark = owned
+            .agent_store
+            .get_agent(&target_agent_id)
+            .map(|agent| owned.leased_turn_needs_guest_mark(&agent, Some(&prepared.prompt)));
+        let for_a_guest = match needs_guest_mark {
+            Ok(true) => match self
+                .confirm_remote_worker_format_at_least(
+                    &target_agent_id,
+                    KernelRuntimeOwnedState::MINIMUM_LEASED_GUEST_TURN_PEER_VERSION,
+                )
+                .await
+            {
+                Ok(()) => owned
+                    .agent_store
+                    .get_agent(&target_agent_id)
+                    .and_then(|agent| {
+                        owned.leased_turn_is_for_a_guest(&agent, Some(&prepared.prompt))
+                    }),
+                Err(error) => Err(error),
+            },
+            Ok(false) => Ok(false),
+            Err(error) => Err(error),
+        };
+        let for_a_guest = match for_a_guest {
+            Ok(for_a_guest) => for_a_guest,
+            Err(error) => {
+                self.release_failed_remote_steer_and_advance_if_idle(
+                    &session_id,
+                    &target_agent_id,
+                    reservation_guard,
+                )
+                .await;
+                return Err(error);
+            }
+        };
         let payload = RemoteQueuedPromptSteerPayload {
             steer_id: prepared.prompt.id().to_string(),
             target_home_prompt_id: prepared.target_active_prompt_id.clone(),
@@ -1811,6 +1858,7 @@ impl KernelRuntimeState {
                 prepared.prompt.hidden_system_context(),
             )?,
             attachments,
+            for_a_guest,
         };
 
         self.authorize_prompt_command(authority)?;
@@ -2403,6 +2451,7 @@ struct RemoteQueuedPromptSteerPayload {
     prompt: String,
     hidden_system_context: String,
     attachments: Vec<crate::transport::relay_peer::RelayPromptAttachment>,
+    for_a_guest: bool,
 }
 
 fn remote_queued_steer_failure_is_definitely_unaccepted(error: &DaemonError) -> bool {
@@ -2479,6 +2528,7 @@ async fn send_remote_queued_prompt_steer(
                 prompt: payload.prompt.clone(),
                 hidden_system_context: payload.hidden_system_context.clone(),
                 attachments: payload.attachments.clone(),
+                for_a_guest: payload.for_a_guest,
             },
             crate::transport::relay_ports::PeerRequestTimeout::Fixed(
                 crate::boundary_constants::LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT,

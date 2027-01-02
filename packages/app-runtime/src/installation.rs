@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod activation;
 pub mod channel;
+pub mod new_rights;
 mod release_versions;
 mod verified;
 pub use verified::{StageTrustBinding, VerifiedInstallCandidate, VerifiedStageError};

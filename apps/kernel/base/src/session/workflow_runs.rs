@@ -72,6 +72,9 @@ pub struct WorkflowRun {
     created_at_ms: u64,
     started_at_ms: Option<u64>,
     completed_at_ms: Option<u64>,
+    /// The guest who rewrote what it is asked to do while it waited (row 3317).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest: Option<super::TurnGuest>,
 }
 
 impl WorkflowRun {
@@ -142,7 +145,16 @@ impl WorkflowRun {
             created_at_ms,
             started_at_ms: None,
             completed_at_ms: None,
+            guest: None,
         }
+    }
+
+    pub fn guest(&self) -> Option<&super::TurnGuest> {
+        self.guest.as_ref()
+    }
+
+    pub fn set_guest(&mut self, guest: Option<super::TurnGuest>) {
+        self.guest = guest;
     }
 
     pub fn id(&self) -> &str {

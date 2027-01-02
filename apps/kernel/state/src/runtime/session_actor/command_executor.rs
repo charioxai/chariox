@@ -109,6 +109,14 @@ impl SessionRuntimeCommandExecutor {
         if let Some(actor) = caller_metaagent_id.as_deref() {
             self.store.authorize_room_agent_request(actor, &request)?;
         }
+        // Row 3317: a trigger that an agent makes, changes or fires in a guest's turn is that guest's.
+        let caller_user_id = match caller_metaagent_id.as_deref() {
+            Some(agent) if is_trigger_request(&request) => self
+                .store
+                .guest_an_agent_works_for(agent)
+                .unwrap_or(caller_user_id),
+            _ => caller_user_id,
+        };
         let (result, projection_action) = if let Some(result) = projected_runtime_notices_response(
             &self.session_projection,
             &self.terminal_stream,
@@ -512,4 +520,15 @@ impl SessionRuntimeCommandExecutor {
             }),
         }
     }
+}
+
+fn is_trigger_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::CreateAgentTrigger(_)
+            | LocalDaemonRequest::UpdateAgentTrigger(_)
+            | LocalDaemonRequest::InvokeAgentTrigger(_)
+            | LocalDaemonRequest::DeleteAgentTrigger(_)
+            | LocalDaemonRequest::ResendTriggerDelivery(_)
+    )
 }

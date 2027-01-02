@@ -118,6 +118,8 @@ impl CommandRouter {
             self.runtime_state
                 .hold_tool_until_unlocked(auth_token, tool_name)
                 .await?;
+            self.runtime_state
+                .refuse_tool_beyond_the_guests_room(auth_token, tool_name)?;
             // A tool that does not declare a `kernel` would run here while the agent believes it ran
             // there, so another kernel is only reached through the peer room commands.
             if arguments.get("kernel").is_some() {

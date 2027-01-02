@@ -218,6 +218,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
                 prompt: "accepted queued steer\n".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: false,
             },
         )
         .await
@@ -344,6 +345,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
                 prompt: "untrusted steer must not be accepted".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: false,
             },
         )
         .await,
@@ -454,6 +456,7 @@ async fn ordinary_lease_caller_binding_survives_restart_and_rejects_spoofs_async
                 prompt: "different encryption key must not steer".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: false,
             },
         )
         .await,

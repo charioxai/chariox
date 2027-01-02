@@ -176,6 +176,7 @@ pub fn load(
                 u64::try_from(generation).map_err(|_| InstallOperationError::Storage)?;
             let input = match (session, upload) {
                 (Some(session_id), Some(upload_handle)) => Some(InstallInput {
+                    asks_owner: false,
                     source: Default::default(),
                     expected_upload_digest: None,
                     session_id,
@@ -282,18 +283,35 @@ pub fn approval(
     json.map(|value| serde_json::from_str(&value).map_err(|_| InstallOperationError::Storage))
         .transpose()
 }
-pub fn admit(tx: &Transaction<'_>, owner: &str) -> Result<()> {
+/// Installs and updates under way at a time, open update questions apart.
+pub const UNFINISHED_INSTALLS: i64 = 32;
+/// Questions about updates nobody asked for that may wait at a time.
+pub const OPEN_UPDATE_QUESTIONS: i64 = 16;
+/// An update question the owner has not answered yet: it may wait for days.
+const OPEN_UPDATE_QUESTION: &str = "phase='approval' AND interaction_id IS NOT NULL AND coalesce(json_extract(input_json,'$.asks_owner'),0)=1 AND json_extract(input_json,'$.update') IS NOT NULL";
+pub fn admit(tx: &Transaction<'_>, owner: &str, may_ask: bool) -> Result<()> {
     // Without timestamp-bound request IDs, deleting receipts could resurrect a
     // cancelled install on delayed replay. Retain identities and backpressure.
-    let (total, owned, pending, owned_pending): (i64, i64, i64, i64) = sql(tx.query_row(
-        "SELECT count(*),coalesce(sum(owner_id=?1),0),
-         coalesce(sum(phase IN ('preparing','approval','starting')),0),
-         coalesce(sum(owner_id=?1 AND phase IN ('preparing','approval','starting')),0)
-         FROM app_installation_operations",
-        [owner],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    ))?;
-    if total >= TOTAL_RECEIPTS || owned >= OWNER_RECEIPTS || pending >= 32 || owned_pending >= 8 {
+    // An open question holds a place of its own, so unanswered ones never
+    // block what the owner installs.
+    let (total, owned, pending, owned_pending, questions): (i64, i64, i64, i64, i64) =
+        sql(tx.query_row(
+            &format!(
+                "SELECT count(*),coalesce(sum(owner_id=?1),0),
+         coalesce(sum(phase IN ('preparing','approval','starting') AND NOT ({OPEN_UPDATE_QUESTION})),0),
+         coalesce(sum(owner_id=?1 AND phase IN ('preparing','approval','starting') AND NOT ({OPEN_UPDATE_QUESTION})),0),
+         coalesce(sum({OPEN_UPDATE_QUESTION}),0)
+         FROM app_installation_operations"
+            ),
+            [owner],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ))?;
+    if total >= TOTAL_RECEIPTS
+        || owned >= OWNER_RECEIPTS
+        || pending >= UNFINISHED_INSTALLS
+        || owned_pending >= 8
+        || (may_ask && questions >= OPEN_UPDATE_QUESTIONS)
+    {
         return Err(InstallOperationError::Limit);
     }
     Ok(())

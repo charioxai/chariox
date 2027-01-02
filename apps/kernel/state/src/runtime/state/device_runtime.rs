@@ -1110,6 +1110,62 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Whether an App install or `update` asked for by `caller` may give the App rights without a
+    /// question: the owner's own request may, and one their agent makes for them. In a turn a guest
+    /// wrote in the owner is asked; an outside agent never adds rights to an installed App.
+    pub fn app_install_consent(
+        &self,
+        caller: &KernelCommand,
+        update: bool,
+    ) -> crate::durable_state::app_installation_operations::InstallConsent {
+        use crate::durable_state::app_installation_operations::InstallConsent;
+        use crate::runtime::command::ForwardedAgent;
+        if let Some(consent) = self.owner_agent_install_consent(caller) {
+            return InstallConsent::OwnerTurn(consent);
+        }
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        let agent = caller.forwarded_for_agent.is_some() || caller.caller.is_agent();
+        if !self.acts_for_kernel_owner(&user) || !agent || self.carries_owners_consent(caller) {
+            return InstallConsent::Request;
+        }
+        let chariox_agent = match &caller.forwarded_for_agent {
+            Some(ForwardedAgent::InChariox { .. }) => true,
+            Some(ForwardedAgent::OutsideChariox) => false,
+            None => caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent),
+        };
+        if update || chariox_agent {
+            InstallConsent::AskOwner
+        } else {
+            InstallConsent::Request
+        }
+    }
+
+    /// The same rule for an agent's Store tool, known by its Room and id.
+    pub fn app_install_consent_for_run(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> crate::durable_state::app_installation_operations::InstallConsent {
+        use crate::durable_state::app_installation_operations::InstallConsent;
+        let Some(agent_id) = agent_id else {
+            return InstallConsent::AskOwner;
+        };
+        if let Some(consent) = self.owner_agent_install_consent_for_run(session_id, agent_id) {
+            return InstallConsent::OwnerTurn(consent);
+        }
+        let Ok(session) = self.owned.session_store.get_session(session_id) else {
+            return InstallConsent::AskOwner;
+        };
+        if self.acts_for_kernel_owner(session.owner_user_id())
+            && (self.agent_sends_for_a_guest(agent_id)
+                || self.a_guest_wrote_in_the_turn(&session, agent_id))
+        {
+            InstallConsent::AskOwner
+        } else {
+            InstallConsent::Request
+        }
+    }
+
     /// Posts one plain-language line in the conversation where the owner's agent installed an App
     /// on the owner's turn consent, naming what was installed and what access it may use (Row 2571).
     pub fn record_owner_agent_install_notice(

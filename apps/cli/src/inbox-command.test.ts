@@ -95,6 +95,19 @@ test("a named machine is shown under the name it gives itself", async () => {
   assert.deepEqual(sent.at(-1), { body: respond("yes"), kernel: "Mac" })
 })
 
+test("inbox act answers a decision outside any Room with the request its kernel listed", async () => {
+  const request = { AnswerUserDomainInteraction: { interaction_id: "update-1", choice_id: "approve" } }
+  const card: InboxCardEntry = { ...question, card: { ...question.card, card_id: "update-1", session_id: "" }, actions: [{ id: "approve", label: "Update", run: { send: { request } } }] }
+  const sent: unknown[] = []
+  const send: InboxSend = async (body, kernel) => {
+    sent.push({ body, kernel })
+    return "ListInboxCards" in body ? { InboxCards: { kernel_id: "kernel-b3", machine: "b3", entries: [card], mutes: [] } } : { Ok: body }
+  }
+  const done = await runInbox({ verb: "act", cardId: "update-1", choice: "Update", machine: "b3" }, send)
+  assert.deepEqual(sent.at(-1), { body: request, kernel: "b3" })
+  assert.deepEqual(done, { machine: "b3", card_id: "update-1", done: "Update", answer: { Ok: request } })
+})
+
 test("inbox act sends the request the card's kernel listed, to that kernel, by label or id", async () => {
   const { send, sent } = kernels()
   const done = await runInbox({ verb: "act", cardId: "ask-1", choice: "approve" }, send) as { machine: string }

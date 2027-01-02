@@ -13,7 +13,9 @@ pub use internal_prompts::{
 mod metaagent_task;
 mod owner;
 mod prompt_queue;
-pub use prompt_queue::{is_not_a_persons_client, PromptWriter, KERNEL_PROMPT_CLIENT_PREFIX};
+pub use prompt_queue::{
+    is_not_a_persons_client, PromptWriter, TurnGuest, TurnWriter, KERNEL_PROMPT_CLIENT_PREFIX,
+};
 mod prompt_runtime;
 mod queued_agent_message;
 pub use queued_agent_message::QueuedAgentMessage;
@@ -101,7 +103,7 @@ pub use runtime_project::{
 };
 pub(crate) use runtime_session::next_read_order;
 pub use runtime_session::{
-    DurableWorkflowHotState, MachineApprovalReceipt, MachineApprovalReceiptState,
+    DurableWorkflowHotState, MachineApprovalReceipt, MachineApprovalReceiptState, WorkflowWords,
 };
 pub use service::{
     classify_workflow_failure_kind, WorkflowCompletionUpdate, WorkflowDispatch,

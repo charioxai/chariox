@@ -2022,8 +2022,7 @@ impl KernelRuntimeState {
         )
         .with_hidden_system_context(Self::meta_mode_entered_hidden_context()?)
         .with_attachments(task.attachments().to_vec());
-        if task.for_a_guest() {
-            let guest = crate::session::PromptWriter::Guest;
+        if let Some(guest) = task.turn_writer() {
             prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
         let mut submission = self

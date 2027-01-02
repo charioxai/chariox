@@ -4,7 +4,7 @@
 //! Shared authenticated terminal adapter. Slow work is owned after a durable ACK.
 use super::*;
 use crate::durable_state::app_installation_operations::{
-    DeploymentInstall, InstallInput, OwnerTurnConsent, UpdateTarget,
+    DeploymentInstall, InstallConsent, InstallInput, UpdateTarget,
 };
 use crate::{local::*, runtime::command::KernelCommand};
 
@@ -59,7 +59,17 @@ impl AppInstallControl {
         command: &KernelCommand,
         request: &LocalDaemonRequest,
     ) -> Option<LocalDaemonResponse> {
-        let consent = runtime.owner_agent_install_consent(command);
+        let update = matches!(request, LocalDaemonRequest::BeginAppUpdate(_));
+        let consent = runtime.app_install_consent(command, update);
+        // The kernel's own updates have these ids, and the owner's agent may answer their question:
+        // nobody begins one under such an id and answers it then.
+        if let LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest { request_id, .. })
+        | LocalDaemonRequest::BeginAppUpdate(BeginAppUpdateRequest { request_id, .. }) = request
+        {
+            if crate::runtime::store::is_auto_update_request_id(request_id) {
+                return Some(failed(AppRequestErrorCode::InvalidRequest));
+            }
+        }
         self.execute_with_consent(runtime, command, request, consent)
             .await
     }
@@ -69,7 +79,7 @@ impl AppInstallControl {
         runtime: &KernelRuntimeState,
         command: &KernelCommand,
         request: &LocalDaemonRequest,
-        owner_turn_consent: Option<OwnerTurnConsent>,
+        consent: InstallConsent,
     ) -> Option<LocalDaemonResponse> {
         let request_id = match request {
             LocalDaemonRequest::BeginAppInstall(value) => &value.request_id,
@@ -144,7 +154,14 @@ impl AppInstallControl {
                         upload_handle: upload.clone(),
                         update,
                         deployment: None,
-                        owner_turn_consent,
+                        // A file or a dev push is always decided by the approval rule.
+                        asks_owner: consent == InstallConsent::AskOwner
+                            && source
+                                == chariox_app_runtime::installation::channel::AcquisitionSource::Library,
+                        owner_turn_consent: match consent {
+                            InstallConsent::OwnerTurn(consent) => Some(consent),
+                            InstallConsent::Request | InstallConsent::AskOwner => None,
+                        },
                     },
                     digest.clone(),
                 ))
@@ -210,7 +227,7 @@ impl AppInstallControl {
                             .zip(current.interaction_id.as_ref())
                             .map(|(input, id)| (input.session_id.clone(), id.clone()));
                         store
-                            .cancel_first_app_install(&owner, &request_id, budget)
+                            .cancel_app_install_as_asked(&owner, &request_id, budget)
                             .map(|value| (value, close))
                     }
                     _ => Err(InstallOperationError::Invalid),
@@ -240,6 +257,60 @@ impl AppInstallControl {
             Err(_) => failed(AppRequestErrorCode::StorageUnavailable),
         })
     }
+
+    /// Takes back a question nobody has answered, because a newer release of the App takes its place.
+    /// The next pass closes its card.
+    pub(crate) async fn withdraw_question(
+        &self,
+        owner: &str,
+        request_id: &str,
+    ) -> Result<(), InstallOperationError> {
+        self.cancel_admission(&(owner.to_owned(), request_id.to_owned()));
+        let store = self.0.shared.store.clone();
+        let (owner, request_id) = (owner.to_owned(), request_id.to_owned());
+        let budget = AppOperationBudget::from_supervisor(|| false);
+        tokio::task::spawn_blocking(move || {
+            store.cancel_first_app_install(&owner, &request_id, budget)
+        })
+        .await
+        .map_err(|_| InstallOperationError::Storage)??;
+        Ok(())
+    }
+
+    /// Cancels an in-flight install or update through the same durable-cancel,
+    /// interaction-withdrawal, and staged-worker cleanup path as `CancelAppInstallOperation`.
+    pub(crate) async fn cancel_operation(
+        &self,
+        runtime: &KernelRuntimeState,
+        owner: &str,
+        request_id: &str,
+    ) -> Result<InstallOperation, InstallOperationError> {
+        let key = (owner.to_owned(), request_id.to_owned());
+        self.cancel_admission(&key);
+        let store = self.0.shared.store.clone();
+        let owner_owned = owner.to_owned();
+        let req_owned = request_id.to_owned();
+        let budget = AppOperationBudget::from_supervisor(|| false);
+        let (operation, close) = tokio::task::spawn_blocking(move || {
+            let current = store.first_app_install_status(&owner_owned, &req_owned)?;
+            let close = current
+                .input
+                .as_ref()
+                .zip(current.interaction_id.as_ref())
+                .map(|(input, id)| (input.session_id.clone(), id.clone()));
+            let cancelled = store.cancel_first_app_install(&owner_owned, &req_owned, budget)?;
+            Ok::<_, InstallOperationError>((cancelled, close))
+        })
+        .await
+        .map_err(|_| InstallOperationError::Storage)??;
+        if operation.phase == InstallPhase::Cancelled {
+            self.cancelled(key, operation.review.is_some());
+        }
+        if let Some((session, id)) = close {
+            let _ = runtime.timeout_runtime_interaction(&session, &id).await;
+        }
+        Ok(operation)
+    }
 }
 
 impl AppInstallControl {
@@ -267,6 +338,7 @@ impl AppInstallControl {
             update,
             deployment: Some(deployment),
             owner_turn_consent: None,
+            asks_owner: false,
         };
         let (reserve_owner, reserve_request, digest) = (
             owner.to_owned(),

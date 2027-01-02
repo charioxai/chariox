@@ -128,6 +128,10 @@ pub struct StoreInstallProgress {
     /// Why the install failed, as an error code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The rights an update adds, one plain line each, once the owner was asked about them
+    /// (protocol 1155).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_rights: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

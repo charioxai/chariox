@@ -70,7 +70,21 @@ impl KernelRuntimeState {
         Ok(())
     }
 
+    /// Row 3317: in a guest's turn a command of the agent's Room tools also stays in that Room.
     pub fn authorize_room_agent_request(
+        &self,
+        actor_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        self.authorize_as_room_agent(actor_id, request)?;
+        let Ok(actor) = self.owned.agent_store.get_agent(actor_id) else {
+            return Ok(());
+        };
+        let guest = self.guest_beyond_the_owner(&actor);
+        self.keep_to_the_guests_room(actor.session_id(), guest.as_ref(), request)
+    }
+
+    fn authorize_as_room_agent(
         &self,
         actor_id: &str,
         request: &LocalDaemonRequest,
@@ -250,6 +264,10 @@ impl KernelRuntimeState {
             | LocalDaemonRequest::ArchiveProject(_)
             | LocalDaemonRequest::DeleteProject(_)
             | LocalDaemonRequest::DeleteKernel(_) => {
+                let room = self.owned.session_store.get_session(actor.session_id())?;
+                if self.drives_as_room_guest(&room, &actor) {
+                    return Err(crate::runtime::kernel_access::Refusal::GuestsTurn.error());
+                }
                 return Ok(());
             }
             LocalDaemonRequest::ForkAgent(_) => {

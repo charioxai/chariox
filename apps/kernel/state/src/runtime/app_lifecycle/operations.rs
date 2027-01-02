@@ -3,6 +3,18 @@ use super::*;
 impl AppLifecycleService {
     /// An accepted owner spans admission, the durable claim, and publication.
     /// A user stop or a finished owner must never make a call wait for restart.
+    /// Reports whether a lifecycle transition (start/stop/restart) is currently in flight for
+    /// `(owner, installation)`.
+    pub fn has_in_flight_operation(&self, owner: &str, installation: &str) -> bool {
+        !self.0.stopped.load(Ordering::Acquire)
+            && self
+                .0
+                .operations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&(owner.to_owned(), installation.to_owned()))
+    }
+
     pub fn has_pending_owner(&self, owner: &str, installation: &str) -> bool {
         !self.0.stopped.load(Ordering::Acquire)
             && self

@@ -10,7 +10,7 @@ import { desktopAppsResource, deviceLockRefusal, deviceLockResource, storeAppDet
 import { uninstallInstalledApp } from "@chariox/terminal-domain/app-actions"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import {
-  getStoreApp, installStoreApp, listStoreApps, readStoreInstalls, storeInstallFraction, type StoreInstallProgress, type StoreInstallStep,
+  getStoreApp, installStoreApp, listStoreApps, readStoreInstalls, storeInstallFraction, waitsForOwner, type StoreInstallProgress, type StoreInstallStep,
 } from "@chariox/terminal-domain/app-store"
 import { appInstallFailureReason } from "@chariox/terminal-domain/passkeys/app-install-follow"
 import { reportBackgroundReadError } from "../ui-error.js"
@@ -178,6 +178,10 @@ export function useAppStore(
   const [detailErrorByKey, setDetailErrorByKey] = useState<{ readonly key: string; readonly message: string; readonly locked?: boolean } | null>(null)
   const [actionErrorByScope, setActionErrorByKernel] = useState<{ readonly kernelId: KernelId; readonly appId: string; readonly message: string; readonly locked?: boolean } | null>(null)
   const [installs, setInstalls] = useState<readonly StoreInstallTracker[]>([])
+  /** The machine's open questions about updates that add rights, by the App they are about. */
+  const [questionsByKernel, setQuestionsByKernel] = useState<{ readonly kernelId: KernelId; readonly questions: readonly StoreInstallProgress[] } | null>(null)
+  /** Questions answered here with Update, until the kernel has taken the answer. */
+  const answered = useRef(new Set<string>())
   const [uninstallingScope, setUninstallingScope] = useState<{ readonly kernelId: KernelId; readonly appId: string } | null>(null)
   const onAppUninstalledRef = useRef(onAppUninstalled)
   onAppUninstalledRef.current = onAppUninstalled
@@ -444,6 +448,7 @@ export function useAppStore(
       hasBaseline.current.add(targetKernelId)
       const ended: StoreInstallProgress[] = []
       const externalEnded: StoreInstallProgress[] = []
+      const questions: StoreInstallProgress[] = []
       let moving = false
       for (const install of listed) {
         if (hasEnded(install)) {
@@ -459,6 +464,13 @@ export function useAppStore(
           }
           continue
         }
+        // The kernel waits for the owner's answer about this one. It is no running install: the Store
+        // stays usable, and Update on its page is the yes.
+        if (waitsForOwner(install) && !answered.current.has(install.requestId)) {
+          questions.push(install)
+          followed.current.delete(install.requestId)
+          continue
+        }
         moving ||= install.step !== "awaiting_approval" && install.step !== "queued"
         followed.current.set(install.requestId, {
           appId: install.appId, kernelId: targetKernelId, requestId: install.requestId,
@@ -471,6 +483,7 @@ export function useAppStore(
         tracker.kernelId === targetKernelId && !asking.current.has(tracker.requestId)
         && !listed.some(install => install.requestId === tracker.requestId))
       setInstalls([...followed.current.values()].filter(tracker => tracker.kernelId === targetKernelId))
+      setQuestionsByKernel({ kernelId: targetKernelId, questions })
       const allEnded = [...ended, ...externalEnded]
       if (allEnded.some(install => install.step === "installed") || lost.length > 0) {
         // The card shows Open before its ring goes, never Get in between.
@@ -595,8 +608,17 @@ export function useAppStore(
     stopFollow.current?.()
     stopFollow.current = followInstalls(targetKernelId)
     try {
-      await asked
+      const started = await asked
       asking.current.delete(requestId)
+      // Update answered the open question: the kernel goes on with that same update.
+      if (started.requestId !== requestId && followed.current.delete(requestId)) {
+        const goesOn = { ...tracker, requestId: started.requestId }
+        answered.current.add(goesOn.requestId)
+        followed.current.set(goesOn.requestId, goesOn)
+        releaseInstallFailureClaim(requestId)
+        claimInstallFailure(targetKernelId, goesOn.requestId)
+        setInstalls([goesOn])
+      }
     } catch (err) {
       asking.current.delete(requestId)
       const isLockRefusal = refusedByLock(err)
@@ -712,5 +734,8 @@ export function useAppStore(
     : null
 
   const uninstallingAppId = uninstallingScope && uninstallingScope.kernelId === kernelId ? uninstallingScope.appId : null
-  return { apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry }
+  const newRights = selectedAppId && questionsByKernel?.kernelId === kernelId
+    ? (questionsByKernel.questions.find(question => question.appId === selectedAppId)?.newRights ?? [])
+    : []
+  return { newRights, apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry }
 }

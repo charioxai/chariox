@@ -358,6 +358,9 @@ impl KernelRuntimeState {
             });
         }
         let dispatch = AgentTriggerDispatch {
+            created_by_user_id: delivery
+                .guest()
+                .map(|guest| guest.user_id().unwrap_or_default().to_owned()),
             payload: None,
             input_kind: crate::session::TriggerInputKind::Http,
             claim_generation: 0,
@@ -753,7 +756,12 @@ impl KernelRuntimeState {
                     .expect("scheduled prompt context must be registered"),
                 &[("SCHEDULE_ID", &dispatch.trigger_id)],
             );
-        let prompt = crate::session::PromptQueueItem::new(
+        // Row 3317: a trigger that a guest made, or an agent in a guest's turn, starts a turn of that guest.
+        let guest = dispatch
+            .created_by_user_id
+            .as_deref()
+            .and_then(|user| self.owned.guest_named(user));
+        let mut prompt = crate::session::PromptQueueItem::new(
             prompt_id.clone(),
             &source_attachment_id,
             &dispatch.agent_id,
@@ -766,6 +774,9 @@ impl KernelRuntimeState {
             scheduled_context,
             &scheduled_manifest_entry,
         ));
+        if let Some(guest) = guest.clone() {
+            prompt.mark_written_by(crate::session::TurnWriter::Guest(guest), sent_at_ms);
+        }
         let prompt = match &dispatch.notification {
             Some(notification) => prompt.with_queued_notification(notification.clone()),
             None => prompt,
@@ -915,6 +926,7 @@ impl KernelRuntimeState {
                             dispatch.busy_policy,
                             crate::session::unix_epoch_ms(),
                         )
+                        .with_guest(guest.clone())
                     });
                     settlement_started.store(true, std::sync::atomic::Ordering::SeqCst);
                     self.owned.settle_steered_firing(

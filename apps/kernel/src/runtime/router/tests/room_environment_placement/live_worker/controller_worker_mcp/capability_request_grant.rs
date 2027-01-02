@@ -225,6 +225,32 @@ async fn check_leased_request_extension_completes_without_waiting_for_relay_time
                 .await
                 .config()
                 .relay_request_timeout_ms;
+            // Row 3317: while the home knows a guest's words in the turn, the worker attaches nothing for its agent.
+            let words_of = |guest: Option<crate::session::TurnGuest>| {
+                let agents = &fixture.home.runtime_state.owned.agent_store;
+                agents.write().set_agent_guest(&leased.home_agent_id, guest);
+            };
+            words_of(Some(crate::session::TurnGuest::named("guest-user")));
+            for kind in ["mcp", "app", "script", "connector"] {
+                let environment = (kind == "script").then_some(name);
+                let refused = worker
+                    .runtime_state
+                    .dispatch_authenticated_runtime_tool_call(
+                        &token,
+                        crate::transport::runtime_tools::REQUEST_EXTENSION_TOOL,
+                        json!({"kind": kind, "name": name, "environment": environment}),
+                    )
+                    .await;
+                let refused = match refused {
+                    Ok(result) => result.payload.to_string(),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    refused.contains(crate::runtime::kernel_access::GUESTS_TURN),
+                    "{kind}: {refused}"
+                );
+            }
+            words_of(None);
             let completion_budget = Duration::from_secs(5);
             assert!(worker_timeout > completion_budget.as_millis() as u64);
             assert!(home_timeout > completion_budget.as_millis() as u64);

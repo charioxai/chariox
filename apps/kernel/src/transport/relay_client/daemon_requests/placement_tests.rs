@@ -460,6 +460,8 @@ async fn an_ended_agent_grant_sends_nothing_and_the_launch_does_not_start() {
         agent_id: "agent-1".into(),
         owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
         harness: "claude".into(),
+        room_id: "room".into(),
+        guest: None,
     };
     let grant = OriginGrant::new(second.router.clone(), caller.origin(), "kernel-b");
     home.place(

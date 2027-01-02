@@ -195,3 +195,40 @@ fn deleting_a_workflow_with_a_run_in_flight_names_the_run_and_changes_nothing() 
         1
     );
 }
+
+/// A guest rewrites a start that waits: the run that takes it up knows that it hands out the guest's words.
+#[test]
+fn row_3317_a_waiting_start_that_a_guest_rewrote_stays_theirs_in_its_run() {
+    use crate::session::TurnGuest;
+    for guest in [None, Some(TurnGuest::named("ada"))] {
+        let (mut service, room, a) = archived_service();
+        let resolved = service.resolve_workflow_ref(&room, "dup").unwrap();
+        super::endpoint_instances::register_primary_instance(
+            &mut service,
+            &room,
+            &resolved,
+            &a.endpoint,
+            "instance-a",
+        );
+        super::endpoint_instances::enqueue(
+            &mut service,
+            &room,
+            a.workflow.id(),
+            a.endpoint.id(),
+            "the owner's words",
+        );
+        let session = service.get_session(&room).unwrap();
+        let before = session.workflow_words();
+        let start = session.workflow_queued_prompts()[0].id().to_owned();
+        service
+            .update_queued_workflow_prompt(&room, &start, Some("new words".into()), None)
+            .unwrap();
+        service.note_who_wrote_workflow_words(&room, &before, guest.as_ref());
+        service
+            .dequeue_next_workflow_prompt_and_create_run(&room)
+            .unwrap()
+            .expect("the start runs");
+        let session = service.get_session(&room).unwrap();
+        assert_eq!(session.workflow_runs()[0].guest(), guest.as_ref());
+    }
+}

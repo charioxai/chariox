@@ -566,6 +566,7 @@ async fn launch_remote_room_provider(
             required_mcps: Vec::new(),
             remote_extension_manifest: remote_extension_manifest.clone(),
             native_skill_selections: Default::default(),
+            for_a_guest: false,
         },
     )
     .await

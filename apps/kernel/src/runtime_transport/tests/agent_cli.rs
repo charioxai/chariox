@@ -309,6 +309,103 @@ async fn agent_cli_credentials_act_as_the_owners_agent() {
     kernel.stop().await;
 }
 
+/// Row 3317: in a guest's turn the agent's shell reaches what its request tool reaches, its own Room. A subscription
+/// and a command on the machine count as requests, and the owner's next turn has all of it again.
+#[tokio::test]
+async fn row_3317_a_guests_turn_keeps_the_agents_shell_in_its_room() {
+    const GUEST: &str = "guest-user";
+    let kernel = AgentCliKernel::start();
+    let (room, other) = (&kernel.rooms[0], &kernel.rooms[1]);
+    {
+        let app = kernel.app.lock().await;
+        let mut shared = app.sessions().get_session(&room.session_id).unwrap();
+        shared.add_member(
+            GUEST,
+            Some(room.owner_user_id.clone()),
+            crate::session::CollaborationLevel::Full,
+        );
+        app.sessions_mut().restore_session(shared.clone());
+        app.session_state_projection_store().update(shared);
+    }
+    let state = |session: &str| serde_json::json!({"type": "request", "request": {"GetSessionState": {"session_id": session}}});
+    let runs = |target: Value| {
+        serde_json::json!({"type": "request", "request": {"RunCommand": {
+            "target": target,
+            "operation": {"operation": "exec_open", "command": ["/bin/true"]},
+        }}})
+    };
+    let beyond = [
+        ("another Room", state(&other.session_id)),
+        (
+            "all Rooms",
+            serde_json::json!({"type": "request", "request": {"ListSessions": null}}),
+        ),
+        (
+            "a command on the machine",
+            runs(serde_json::json!({"kind": "kernel"})),
+        ),
+        (
+            "a command in another Room",
+            runs(serde_json::json!({"kind": "room_workspace", "session_id": other.session_id})),
+        ),
+        (
+            "what happens in another Room",
+            serde_json::json!({
+                "type": "subscribe", "session_id": other.session_id, "attachment_id": other.attachment_id,
+            }),
+        ),
+    ];
+    for (user, guests) in [(GUEST, true), (room.owner_user_id.as_str(), false)] {
+        {
+            let mut app = kernel.app.lock().await;
+            let client = crate::app::KernelSessionService::new(&mut app)
+                .attach(crate::attachment::AttachRequest::for_user(
+                    &room.session_id,
+                    format!("client-of-{user}"),
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                    user,
+                ))
+                .unwrap();
+            app.submit_prompt(
+                &room.session_id,
+                client.id(),
+                Some(&room.agent_id),
+                "work on parser.rs",
+                Vec::new(),
+            )
+            .unwrap();
+        }
+        let (mut socket, _) = connect_async(kernel.upgrade(room)).await.unwrap();
+        let own = request(&mut socket, state(&room.session_id)).await;
+        assert!(own["error"].is_null(), "{user}, its own Room: {own}");
+        for (what, frame) in &beyond {
+            let answer = request(&mut socket, frame.clone()).await;
+            assert_eq!(
+                answer["error"]["code"] == "kernel_access_guest_turn",
+                guests,
+                "{user}, {what}: {answer}"
+            );
+            // What happens in another Room was never told to an agent's shell, whoever writes.
+            let refused = match frame["type"] == "subscribe" {
+                true => serde_json::json!("kernel_access_denied"),
+                false => Value::Null,
+            };
+            if !guests {
+                assert_eq!(answer["error"]["code"], refused, "{user}, {what}: {answer}");
+            }
+        }
+        socket.close(None).await.unwrap();
+        // The echoing provider may have ended the turn by itself.
+        let mut app = kernel.app.lock().await;
+        let session = app.sessions().get_session(&room.session_id).unwrap();
+        if session.active_prompt_for_agent(&room.agent_id).is_some() {
+            app.prompt_owner_complete_active_prompt_only(&room.session_id, &room.agent_id)
+                .expect("the turn ends");
+        }
+    }
+    kernel.stop().await;
+}
+
 #[tokio::test]
 async fn agent_cli_credentials_expire_an_idle_subscription_when_the_run_ends() {
     let kernel = AgentCliKernel::start();

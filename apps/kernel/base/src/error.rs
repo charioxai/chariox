@@ -762,9 +762,10 @@ impl DaemonError {
     pub fn steer_was_refused(&self) -> bool {
         match self {
             Self::ProviderPromptSteerRejected { .. } | Self::OpenCodeSteerConflict => true,
-            Self::RelayTransport { code, .. } => {
-                matches!(code.as_str(), "no_active_prompt" | "prompt_steer_rejected")
-            }
+            Self::RelayTransport { code, .. } => matches!(
+                code.as_str(),
+                "no_active_prompt" | "prompt_steer_rejected" | "worker_update_required"
+            ),
             _ => false,
         }
     }

@@ -3039,6 +3039,7 @@ fn new_task(
         correction_used: false,
         pending_prompt_id: None,
         for_a_guest: false,
+        guest: None,
     }
 }
 /// The source of a task's publication claim (`ClaimTaskPublication`).

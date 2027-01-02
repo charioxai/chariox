@@ -1333,6 +1333,12 @@ impl CommandRouter {
     ) -> RuntimeToolResult {
         let outcome = match ui {
             Ok((tool, arguments)) => {
+                if let Err(error) = self
+                    .runtime_state
+                    .refuse_agents_tool_beyond_the_guests_room(agent_id, tool)
+                {
+                    return meta_command_failure_result(command, error);
+                }
                 if crate::runtime::state::locked_turn::tool_waits(tool) {
                     if let Err(error) = self
                         .runtime_state
@@ -1373,7 +1379,7 @@ impl CommandRouter {
                     .runtime_state
                     .choose_notification_source(
                         session.owner_user_id(),
-                        actor.owner_user_id(),
+                        &self.runtime_state.acting_user_of(actor),
                         session.id(),
                         &args[1..],
                     )

@@ -8,6 +8,7 @@ import { desktopAppsResource, type KernelId, type Navigator } from "@chariox/ter
 import {
   installStoreApp,
   readStoreInstalls,
+  waitsForOwner,
   type StoreInstallProgress,
   type StoreInstallStep,
 } from "@chariox/terminal-domain/app-store"
@@ -21,7 +22,7 @@ export type AppContractUpdateState =
   | { readonly kind: "idle" }
   | { readonly kind: "checking"; readonly message: string }
   | { readonly kind: "developer"; readonly message: string }
-  | { readonly kind: "update-available"; readonly message: string; readonly version: string; readonly appId: string }
+  | { readonly kind: "update-available"; readonly message: string; readonly version: string | null; readonly appId: string; readonly newRights?: readonly string[] }
   | { readonly kind: "updating"; readonly message: string; readonly step: StoreInstallStep | "starting" }
   | { readonly kind: "no-fitting-version"; readonly message: string }
   | { readonly kind: "not-configured"; readonly message: string }
@@ -52,6 +53,10 @@ const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typ
 const optStr = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null)
 const hasEnded = (install: StoreInstallProgress): boolean =>
   install.step === "installed" || install.step === "cancelled" || install.step === "failed"
+
+/** The rights this version adds, when the kernel has already asked about them; the button beside them is the same question's yes. */
+const newRightsOf = (installs: readonly StoreInstallProgress[], appId: string, version: string | null): readonly string[] =>
+  installs.filter(entry => entry.appId === appId && entry.version === version).at(-1)?.newRights ?? []
 
 const progressPollMs = 400
 const waitingPollMs = 1_000
@@ -129,6 +134,7 @@ export function useAppContractUpdate({
   installationId,
   appId,
   title,
+  knownInFlight,
   onUpdated,
 }: {
   readonly active: boolean
@@ -138,6 +144,7 @@ export function useAppContractUpdate({
   readonly installationId: string
   readonly appId?: string
   readonly title: string
+  readonly knownInFlight?: StoreInstallProgress
   readonly onUpdated?: () => void
 }) {
   const [state, setState] = useState<AppContractUpdateState>({ kind: "idle" })
@@ -185,6 +192,7 @@ export function useAppContractUpdate({
     requestId: string,
     version: string | null,
     initialStep: StoreInstallStep = "preparing",
+    answered = false,
   ) => {
     if (!navigator) return
     clearPoll()
@@ -252,6 +260,11 @@ export function useAppContractUpdate({
         }
         if (match.step === "failed") {
           settleFailure(match.failure)
+          return
+        }
+        if (!answered && waitsForOwner(match)) {
+          clearPoll()
+          setState({ kind: "update-available", message: formatAppUpdateRequiredMessage(title), version: match.version, appId: resolvedAppId, newRights: match.newRights })
           return
         }
         setState({ kind: "updating", message: stepMessages[match.step], step: match.step })
@@ -348,9 +361,16 @@ export function useAppContractUpdate({
     }
 
     // Attach to an already-running Store update for this App instead of starting a duplicate.
+    let known: readonly StoreInstallProgress[] = []
     try {
       const running = await readStoreInstalls(req => navigator.requestKernel(kernelId, req))
       if (runEpochRef.current !== epoch) return
+      known = running
+      const question = running.find(entry => entry.appId === resolvedAppId && waitsForOwner(entry))
+      if (question) {
+        setState({ kind: "update-available", message: formatAppUpdateRequiredMessage(title), version: question.version, appId: resolvedAppId, newRights: question.newRights })
+        return
+      }
       const activeInstall = running.find(entry => entry.appId === resolvedAppId && !hasEnded(entry))
       if (activeInstall) {
         followUpdate(epoch, resolvedAppId, activeInstall.requestId, null, activeInstall.step)
@@ -383,6 +403,7 @@ export function useAppContractUpdate({
         message: formatAppUpdateRequiredMessage(title),
         version,
         appId: resolvedAppId,
+        newRights: newRightsOf(known, resolvedAppId, version),
       })
     } catch (err) {
       if (runEpochRef.current !== epoch) return
@@ -407,11 +428,16 @@ export function useAppContractUpdate({
     const epoch = ++runEpochRef.current
     setState({ kind: "updating", message: "Starting update…", step: "starting" })
 
-    // Re-check for an already-running Store update before initiating a new request.
+    // Reuse an already-observed in-flight Store update when available; otherwise re-check before starting a new request.
+    // An open question about new rights is not in flight: pressing Update answers it.
+    if (knownInFlight && knownInFlight.appId === targetAppId && !hasEnded(knownInFlight) && !waitsForOwner(knownInFlight)) {
+      followUpdate(epoch, targetAppId, knownInFlight.requestId, targetVersion, knownInFlight.step)
+      return
+    }
     try {
       const running = await readStoreInstalls(req => navigator.requestKernel(kernelId, req))
       if (runEpochRef.current !== epoch) return
-      const activeInstall = running.find(entry => entry.appId === targetAppId && !hasEnded(entry))
+      const activeInstall = running.find(entry => entry.appId === targetAppId && !hasEnded(entry) && !waitsForOwner(entry))
       if (activeInstall) {
         followUpdate(epoch, targetAppId, activeInstall.requestId, targetVersion, activeInstall.step)
         return
@@ -458,7 +484,7 @@ export function useAppContractUpdate({
           : started.phase === "starting"
             ? "starting"
             : "preparing"
-      followUpdate(epoch, targetAppId, started.requestId || requestId, targetVersion, initialStep)
+      followUpdate(epoch, targetAppId, started.requestId || requestId, targetVersion, initialStep, true)
     } catch (err) {
       if (runEpochRef.current !== epoch) return
       // A lost response is not a failed update if the kernel is already running it.
@@ -467,7 +493,7 @@ export function useAppContractUpdate({
         if (runEpochRef.current !== epoch) return
         const activeInstall = running.find(entry => entry.requestId === requestId && !hasEnded(entry))
         if (activeInstall) {
-          followUpdate(epoch, targetAppId, activeInstall.requestId, targetVersion, activeInstall.step)
+          followUpdate(epoch, targetAppId, activeInstall.requestId, targetVersion, activeInstall.step, true)
           return
         }
       } catch {
@@ -490,7 +516,7 @@ export function useAppContractUpdate({
         appId: targetAppId,
       })
     }
-  }, [active, appId, clearPoll, developer, followUpdate, kernelId, navigator, state, title, windowOpen])
+  }, [active, appId, clearPoll, developer, followUpdate, kernelId, knownInFlight, navigator, state, title, windowOpen])
 
   useEffect(() => {
     if (!active) {

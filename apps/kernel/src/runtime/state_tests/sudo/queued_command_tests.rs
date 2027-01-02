@@ -165,11 +165,16 @@ async fn row_1936_an_agent_started_elevated_in_a_guests_turn_is_the_guests() {
         let f = fixture_with_options(None, true);
         let window = open(&f, None).await;
         if guest {
+            let rooms = &f.state.owned.session_store;
+            let mut room = rooms.get_session(&window.session_id).unwrap();
+            room.add_member("ada", None, crate::session::CollaborationLevel::Full);
+            rooms.restore_session(room);
+            let ada = crate::session::TurnGuest::named("ada");
             f.state
                 .note_someone_writes(
                     &window.session_id,
                     &window.agent_id,
-                    Ok((crate::session::PromptWriter::Guest, None)),
+                    Ok((crate::session::TurnWriter::Guest(ada), None)),
                 )
                 .expect("the elevated turn runs");
         }

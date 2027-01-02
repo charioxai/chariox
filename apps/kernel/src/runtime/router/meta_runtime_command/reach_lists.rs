@@ -86,7 +86,7 @@ impl CommandRouter {
             {
                 let slices = self
                     .runtime_state
-                    .slices_usable_by_room(session.id(), caller.owner_user_id())
+                    .slices_usable_by_room(session.id(), &self.runtime_state.acting_user_of(caller))
                     .into_iter()
                     .map(|slice| {
                         serde_json::json!({

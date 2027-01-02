@@ -208,6 +208,7 @@ impl SessionService {
             queued_prompt.map(WorkflowQueuedPrompt::created_at_ms),
         );
         workflow_run.set_registry_source(workflow.registry_source().cloned());
+        workflow_run.set_guest(queued_prompt.and_then(|prompt| prompt.guest().cloned()));
         if let Some(runtime_instance) = runtime_instance {
             workflow_run.set_runtime_instance_context(
                 runtime_instance.id().to_string(),

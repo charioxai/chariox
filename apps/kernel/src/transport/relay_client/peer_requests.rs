@@ -1852,7 +1852,19 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     required_mcps,
                     remote_extension_manifest,
                     native_skill_selections,
+                    for_a_guest,
                 } => {
+                    let noted = router
+                        .runtime_state()
+                        .note_whose_leased_turn(&leased_agent_id, for_a_guest)
+                        .await;
+                    if let Err(error) = noted {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
+                    }
                     let submitted = router
                         .relay_submit_leased_prompt(
                             &leased_agent_id,
@@ -1995,7 +2007,23 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     prompt,
                     hidden_system_context,
                     attachments,
+                    for_a_guest,
                 } => {
+                    let noted = if for_a_guest {
+                        router
+                            .runtime_state()
+                            .note_whose_leased_turn(&leased_agent_id, true)
+                            .await
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = noted {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
+                    }
                     let steered = router
                         .relay_steer_leased_prompt(
                             &leased_agent_id,
@@ -4920,6 +4948,7 @@ mod tests {
                 prompt: "late original steer must not reach provider input\n".to_string(),
                 hidden_system_context: String::new(),
                 attachments: Vec::new(),
+                for_a_guest: false,
             },
         )
         .await;

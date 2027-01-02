@@ -6,7 +6,6 @@ use super::*;
 use crate::durable_state::agent_lifecycle::{
     self as ledger, AttemptOutcome, ExecutionState, Operation, Outcome,
 };
-use crate::session::PromptWriter;
 /// Rows one wake may carry beyond its lead; later rows get the next wake.
 const MAX_WAKE_BATCH: usize = 63;
 /// How long a steer waits for the running turn's provider lane.
@@ -566,7 +565,7 @@ impl KernelRuntimeState {
                 mut text,
                 shown,
                 workflow,
-                for_a_guest,
+                guest: woken_guest,
             } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
             let workflow_attachment = workflow.as_ref().map(|(run, _)| {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
@@ -626,12 +625,13 @@ impl KernelRuntimeState {
                 Some((run, node)) => prompt.with_workflow_context(run, node),
                 None => prompt,
             };
-            let from_a_guests_agent = std::iter::once(&event)
-                .chain(&batch)
-                .any(|row| self.is_from_a_guests_agent(row));
+            let guest_wrote = self.guest_who_wrote(std::iter::once(&event).chain(&batch));
             // A running turn is not the guest's because work for a guest wakes in it.
-            if from_a_guests_agent || (for_a_guest && active.is_none()) {
-                prompt.mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
+            for guest in guest_wrote
+                .iter()
+                .chain(woken_guest.iter().filter(|_| active.is_none()))
+            {
+                prompt.mark_written_by(guest.clone(), crate::session::unix_epoch_ms());
             }
             if let Some(active) = active.as_ref().filter(|_| leased) {
                 match self
@@ -814,12 +814,10 @@ impl KernelRuntimeState {
                     );
                 }
                 // Before the delivery, as for a message of the person or a guest.
-                let wrote = from_a_guests_agent
-                    .then(|| {
-                        let turn = dispatch.target_active_prompt_id.as_deref();
-                        self.note_someone_writes(room, agent, Ok((PromptWriter::Guest, turn)))
-                    })
-                    .flatten();
+                let wrote = guest_wrote.clone().and_then(|guest| {
+                    let turn = dispatch.target_active_prompt_id.as_deref();
+                    self.note_someone_writes(room, agent, Ok((guest, turn)))
+                });
                 let result = self
                     .enqueue_prompt_dispatch_with_acceptance(&dispatch)
                     .await;
@@ -2035,13 +2033,15 @@ impl KernelRuntimeOwnedState {
         }
         let prompt_for_a_guest = started.a_guest_wrote();
         let eligible = |event: &ledger::InboxEvent| {
-            let wakes_guest_task =
-                ledger::woken_task(&tasks, event).is_some_and(|task| task.for_a_guest);
+            let woken = ledger::woken_task(&tasks, event);
+            let wakes_guest_task = woken.is_some_and(|task| task.for_a_guest);
+            let guest = woken.and_then(|task| task.guest.clone());
             event.state == "pending"
                 && event.kind != "message"
                 && !event.reply_requested
                 && self.decision_can_join_batch(room, event)
                 && wakes_guest_task == prompt_for_a_guest
+                && (guest.is_none() || guest == started.marked_guest())
                 && matches!(wake_disposition(event, &tasks), WakeDisposition::Deliver)
                 && !protected.iter().any(|task| names_task(event, task))
                 && (can_resume_task
@@ -2253,8 +2253,8 @@ pub struct WakeBatch {
     pub text: String,
     pub shown: Vec<u64>,
     pub workflow: Option<(String, String)>,
-    /// It wakes a task that a guest wrote in.
-    pub for_a_guest: bool,
+    /// It wakes a task that a guest, or an agent on another machine, wrote in.
+    pub guest: Option<crate::session::TurnWriter>,
 }
 
 impl KernelRuntimeState {
@@ -2328,7 +2328,7 @@ impl KernelRuntimeState {
             text,
             shown,
             workflow,
-            for_a_guest: woken.is_some_and(|task| task.for_a_guest),
+            guest: woken.and_then(|task| task.turn_writer()),
         })
     }
 }

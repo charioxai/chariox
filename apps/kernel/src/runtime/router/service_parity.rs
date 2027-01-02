@@ -129,6 +129,12 @@ impl CommandRouter {
         arguments: serde_json::Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let reach = self.runtime_state.reach_caller_for_run(run_id)?;
+        // Row 3317: files, machines, slices, voice and the Inbox are the owner's, not the Room's. Which voice speaks is no
+        // secret in the Room.
+        let reads_the_voice = canonical_tool == VOICE && arguments["action"] == "get";
+        if reach.guest.is_some() && !reads_the_voice {
+            return Err(crate::runtime::kernel_access::Refusal::GuestsTurn.error());
+        }
         let room_id = self.runtime_state.reach_agent_session_id(&reach.agent_id);
         let outcome: Result<RuntimeToolResult, DaemonError> = match canonical_tool {
             ARCHIVED_ROOMS => self

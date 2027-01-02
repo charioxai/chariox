@@ -6,11 +6,12 @@
 //! kernel sign-in notice listed with what needs the person, App notifications apart.
 use crate::error::DaemonError;
 use crate::local::{
-    DeviceCommand, DeviceRequest, InboxCardAction, InboxCardActionRun, InboxCardChange,
-    InboxCardEntry, InboxCardFilter, InboxSection, ListInboxCardsRequest, LocalDaemonRequest,
-    LocalDaemonResponse, PersonInboxCard, PersonInboxCardBody, PersonInboxCardOriginKind,
-    PersonInboxNotice, PersonInboxNoticeAction, PersonInboxNoticeOrigin, PersonInboxPriority,
-    PowerCommand, RespondToInteractionRequest, SetInboxCardStateRequest,
+    AnswerUserDomainInteractionRequest, DeviceCommand, DeviceRequest, InboxCardAction,
+    InboxCardActionRun, InboxCardChange, InboxCardEntry, InboxCardFilter, InboxSection,
+    ListInboxCardsRequest, LocalDaemonRequest, LocalDaemonResponse, PersonInboxCard,
+    PersonInboxCardBody, PersonInboxCardOriginKind, PersonInboxNotice, PersonInboxNoticeAction,
+    PersonInboxNoticeOrigin, PersonInboxPriority, PowerCommand, RespondToInteractionRequest,
+    SetInboxCardStateRequest,
 };
 use crate::runtime::command::KernelCaller;
 use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
@@ -199,6 +200,20 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
                         Some(reason) => InboxCardActionRun::PersonOnly {
                             reason: reason.clone(),
                         },
+                        // A decision outside any Room has a request of its own, which names no Room.
+                        None if card.session_id.is_empty() && !takes_reply => {
+                            InboxCardActionRun::Send {
+                                request: Box::new(LocalDaemonRequest::AnswerUserDomainInteraction(
+                                    AnswerUserDomainInteractionRequest {
+                                        interaction_id: card.card_id.clone(),
+                                        choice_id: id.into(),
+                                        passkey: None,
+                                        passkey_remember_minutes: None,
+                                    },
+                                )),
+                                takes_reply,
+                            }
+                        }
                         None => InboxCardActionRun::Send {
                             request: Box::new(LocalDaemonRequest::RespondToInteraction(
                                 RespondToInteractionRequest {

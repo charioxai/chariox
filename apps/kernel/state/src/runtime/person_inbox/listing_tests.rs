@@ -267,6 +267,28 @@ fn each_action_is_the_request_the_center_sends() {
     assert!(!takes_reply);
 }
 
+/// Row 3229: such as the question about an App update, which belongs to no Room.
+#[test]
+fn a_decision_outside_any_room_is_answered_without_naming_a_room() {
+    let mut card = question(
+        "ask-4",
+        None,
+        json!([{"id": "approve", "label": "Update", "reply": "approve"}]),
+    );
+    card.session_id = String::new();
+    let open = listed_cards(vec![card], &InboxCardFilter::default(), 1_000);
+    let (request, takes_reply) = sent(&open[0].actions[0]);
+    assert_eq!(
+        request["AnswerUserDomainInteraction"]["interaction_id"],
+        "ask-4"
+    );
+    assert_eq!(
+        request["AnswerUserDomainInteraction"]["choice_id"],
+        "approve"
+    );
+    assert!(!takes_reply);
+}
+
 #[test]
 fn a_free_reply_without_a_label_is_called_reply() {
     let mut card = question(

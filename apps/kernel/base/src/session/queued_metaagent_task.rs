@@ -14,6 +14,9 @@ pub struct QueuedMetaagentTask {
     /// A guest of the Room gave it: the turn it starts is the guest's (decision 221).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     for_a_guest: bool,
+    /// Which guest that is; absent when it was an agent on another machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest: Option<super::TurnGuest>,
     // MP-08 / MP-10 / MP-11: admitted user intent travels privately through
     // the existing prompt journal, never through client-supplied task JSON.
     #[serde(skip)]
@@ -26,6 +29,7 @@ pub struct SkillIntent {
     pub selections: Vec<crate::skill::v2::SkillSelection>,
     pub user_syntax: bool,
     pub by_a_guest: bool,
+    pub guest: Option<super::TurnGuest>,
 }
 
 impl QueuedMetaagentTask {
@@ -44,6 +48,7 @@ impl QueuedMetaagentTask {
             attachments,
             created_at_ms: unix_epoch_ms(),
             for_a_guest: false,
+            guest: None,
             skill_intent: None,
         }
     }
@@ -76,8 +81,20 @@ impl QueuedMetaagentTask {
         self.for_a_guest
     }
 
+    /// The mark that the turn it starts carries.
+    pub fn turn_writer(&self) -> Option<super::TurnWriter> {
+        let elsewhere = self
+            .for_a_guest
+            .then_some(super::TurnWriter::AgentElsewhere);
+        self.guest
+            .clone()
+            .map(super::TurnWriter::Guest)
+            .or(elsewhere)
+    }
+
     pub fn with_skill_intent(mut self, intent: SkillIntent) -> Self {
         self.for_a_guest = intent.by_a_guest;
+        self.guest = intent.guest.clone();
         self.skill_intent =
             (!intent.selections.is_empty() || intent.user_syntax).then(|| Box::new(intent));
         self
@@ -126,6 +143,7 @@ impl QueuedMetaagentTask {
             selections: prompt.skill_selections().to_vec(),
             user_syntax: prompt.user_skill_syntax(),
             by_a_guest: self.for_a_guest,
+            guest: self.guest.clone(),
         }));
     }
 }
@@ -151,6 +169,7 @@ mod tests {
             selections: vec![selection.clone()],
             user_syntax: true,
             by_a_guest: false,
+            guest: None,
         });
         let mut session = crate::session::RuntimeSession::new(
             "session",

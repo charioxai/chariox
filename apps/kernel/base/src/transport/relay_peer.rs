@@ -304,7 +304,8 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
+/// Peer 500 (local 1160, row 3317): `for_a_guest` on `SubmitLeasedPrompt` and `SteerLeasedPrompt`.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 500;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1533,6 +1534,10 @@ pub enum RelayPeerRequest {
         /// applies its own harness invocation and never receives native packages.
         #[serde(default, skip_serializing_if = "LeasedNativeSkills::is_unbound")]
         native_skill_selections: LeasedNativeSkills,
+        /// Peer 500: a guest's words are in the turn, so its agent reaches nothing of the worker's own kernel.
+        /// Sent only when true, and only to a worker of that peer version.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_a_guest: bool,
     },
     /// A10: install or replace the worker fence for one exact leased home
     /// prompt's sudo window; `remaining_ms == 0` ends the window's fences.
@@ -1577,6 +1582,9 @@ pub enum RelayPeerRequest {
         hidden_system_context: String,
         #[serde(default)]
         attachments: Vec<RelayPromptAttachment>,
+        /// Peer 500: as in `SubmitLeasedPrompt`; it holds for the rest of the turn.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_a_guest: bool,
     },
     DrainLeasedRuntimeProjection {
         leased_agent_id: String,
@@ -2699,7 +2707,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
+            "c69a3668b5bd61dae6c62fe495ccf9264795efad4f10fc338fa4c95864977ef8",
         );
     }
 

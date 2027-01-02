@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -230,6 +230,9 @@ pub struct WorkflowDefinition {
     nodes: Vec<WorkflowNodeDefinition>,
     edges: Vec<WorkflowEdgeDefinition>,
     endpoints: Vec<WorkflowEndpointDefinition>,
+    /// The parts whose words a guest wrote last (row 3317), by the names of `guest_words.rs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::session) guest_words: BTreeMap<String, super::TurnGuest>,
 }
 
 impl WorkflowDefinition {
@@ -258,6 +261,7 @@ impl WorkflowDefinition {
             nodes: Vec::new(),
             edges: Vec::new(),
             endpoints: Vec::new(),
+            guest_words: BTreeMap::new(),
         }
     }
 

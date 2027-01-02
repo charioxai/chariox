@@ -450,6 +450,9 @@ impl KernelRuntimeState {
     ) -> Result<RuntimeToolResult, DaemonError> {
         let context = self.vault_leased_context_for_run(run).await?;
         self.recheck_vault_command_context(&context)?;
+        if let Some(agent) = run.agent_instance_id() {
+            self.refuse_agents_tool_beyond_the_guests_room(agent, VAULT_USES)?;
+        }
         let args = parse_uses_args(arguments.clone())?;
         if matches!(args.action, VaultUsesAction::Add) {
             validate_target_for_run(&context.run, &args.target)?;

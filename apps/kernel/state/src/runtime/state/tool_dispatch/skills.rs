@@ -63,7 +63,7 @@ impl KernelRuntimeState {
                 match request {
                     ManageSkillsRequest::Preview { mutation } => {
                         self.current_skill_tool_prompt(session.id(), agent.id(), &current_origin)?;
-                        self.ensure_skill_mutation_owner(&mutation, agent.owner_user_id())?;
+                        self.ensure_skill_mutation_owner(&mutation, &self.acting_user_of(agent))?;
                         origin_prompt_id = current_origin;
                         SkillsV2Request::Preview { mutation }
                     }
@@ -72,7 +72,7 @@ impl KernelRuntimeState {
                         review_receipt_id,
                     } => {
                         self.current_skill_tool_prompt(session.id(), agent.id(), &current_origin)?;
-                        self.ensure_skill_mutation_owner(&mutation, agent.owner_user_id())?;
+                        self.ensure_skill_mutation_owner(&mutation, &self.acting_user_of(agent))?;
                         // Verify the reviewed bytes before asking. The service verifies
                         // the same receipt/revision again at actual publication.
                         let service = self.skills_catalog_service()?;

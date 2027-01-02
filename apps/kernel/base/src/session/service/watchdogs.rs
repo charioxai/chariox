@@ -85,6 +85,43 @@ impl SessionService {
         Ok(session.add_workflow_watchdog(schedule))
     }
 
+    /// Row 3317: notes who wrote the words of the Room's workflows that are not as they were `before`.
+    pub fn note_who_wrote_workflow_words(
+        &mut self,
+        session_id: &str,
+        before: &crate::session::WorkflowWords,
+        guest: Option<&crate::session::TurnGuest>,
+    ) -> bool {
+        self.store
+            .get_mut(session_id)
+            .is_some_and(|session| session.note_who_wrote_workflow_words(before, guest))
+    }
+
+    /// Row 3317: a guest made this schedule, so the runs it starts are theirs.
+    pub fn mark_schedule_made_by_a_guest(
+        &mut self,
+        session_id: &str,
+        schedule_id: &str,
+        guest: crate::session::TurnGuest,
+    ) -> Result<WorkflowScheduleDefinition, DaemonError> {
+        let session =
+            self.store
+                .get_mut(session_id)
+                .ok_or_else(|| DaemonError::SessionNotFound {
+                    session_id: session_id.to_string(),
+                })?;
+        let schedule = session.workflow_watchdog_mut(schedule_id).ok_or_else(|| {
+            DaemonError::InvalidWorkflowGraphReference {
+                session_id: session_id.to_string(),
+                workflow_id: String::new(),
+                reference: schedule_id.to_string(),
+                message: "workflow watchdog was not found",
+            }
+        })?;
+        schedule.set_guest(guest);
+        Ok(schedule.clone())
+    }
+
     pub fn list_workflow_watchdogs(
         &self,
         session_id: &str,

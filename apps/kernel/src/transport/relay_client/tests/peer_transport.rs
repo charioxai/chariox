@@ -305,6 +305,7 @@ fn submit_leased_prompt_carries_native_skill_selections() {
             catalog_revision: 9,
             selections: vec![selection.clone()],
         },
+        for_a_guest: false,
     };
     let mut value = serde_json::to_value(&request).expect("request should serialize");
     assert_eq!(
@@ -350,6 +351,7 @@ fn submit_leased_prompt_carries_a_body_only_catalog_revision() {
             catalog_revision: 9,
             selections: Vec::new(),
         },
+        for_a_guest: false,
     };
     let value = serde_json::to_value(&request).expect("request should serialize");
     let decoded: RelayPeerRequest = serde_json::from_value(value).expect("round trip");
@@ -637,6 +639,7 @@ async fn proxied_peer_requests_are_handled_through_relay() {
             required_mcps: Vec::new(),
             remote_extension_manifest: Default::default(),
             native_skill_selections: Default::default(),
+            for_a_guest: false,
         },
     )
     .await

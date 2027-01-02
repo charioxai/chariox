@@ -377,3 +377,64 @@ test("row 2412: contract update distinguishes older Store package (no-fitting-ve
     })
   }
 })
+
+test("row 3229: the open question about new rights shows them in the App's place, and Update there is its answer", async t => {
+  let installed: Record<string, unknown> | null = null
+  let step: "awaiting_approval" | "starting" = "awaiting_approval"
+  const question = () => ({
+    app_id: "com.chariox.documents", version: "0.2.0", request_id: "store-contract-update-1", step,
+    received_bytes: 1024, total_bytes: 1024, new_rights: ["Write to your clipboard", "Reads data from api.example.com"],
+  })
+  const { container } = await mountWindow(t, async request => {
+    if ("OpenUserAppView" in request) throw appUpdateRefusal()
+    if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+    if ("Store" in request) {
+      const store = request.Store as { action?: string }
+      if (store.action === "progress") return { Store: { result: { kind: "progress", installs: [question()] } } }
+      if (store.action === "get") return { Store: { result: { kind: "app", store_url: "https://store.example", app: makeAppDetail() } } }
+      if (store.action === "install") {
+        installed = store as Record<string, unknown>
+        // The kernel goes on with the update it asked about; it needs a moment to take the answer.
+        return { Store: { result: { kind: "install_started", operation: { request_id: "store-contract-update-1", phase: "awaiting_approval", installation_id: "inst-docs", generation: "2", interaction_id: "int-1", failure: null } } } }
+      }
+    }
+    return {}
+  })
+  await settle(60)
+  const place = container.querySelector("[data-app-view-failed]")!
+  assert.match(place.textContent ?? "", /Documents needs an update to open/)
+  assert.equal(place.querySelector("[data-new-rights]")?.textContent, "New rights: Write to your clipboard; Reads data from api.example.com.")
+  const update = place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')
+  assert.ok(update && !update.disabled, "the same one button answers it here")
+  assert.equal(place.querySelectorAll("button").length, 1)
+
+  await act(async () => { update.click() })
+  await settle(500)
+  assert.equal(installed!.version, "0.2.0")
+  assert.equal(place.querySelector<HTMLButtonElement>('button[data-action="update-app-contract"]')?.disabled, true, "answered once, the question does not come back")
+  step = "starting"
+  await settle(1_100)
+  assert.match(place.textContent ?? "", /Starting updated App/)
+  assert.equal(place.querySelector("[data-new-rights]"), null)
+})
+
+test("row 3229: after Not now the App's place still names the new rights beside Update", async t => {
+  const { container } = await mountWindow(t, async request => {
+    if ("OpenUserAppView" in request) throw appUpdateRefusal()
+    if ("SubscribeUserAppViews" in request) return { AppRequestFailed: { code: "unsupported" } }
+    if ("Store" in request) {
+      const store = request.Store as { action?: string }
+      if (store.action === "progress") {
+        return { Store: { result: { kind: "progress", installs: [{
+          app_id: "com.chariox.documents", version: makeAppDetail().version, request_id: "store-contract-update-1", step: "cancelled",
+          received_bytes: 0, new_rights: ["Write to your clipboard"],
+        }] } } }
+      }
+      if (store.action === "get") return { Store: { result: { kind: "app", store_url: "https://store.example", app: makeAppDetail() } } }
+    }
+    return {}
+  })
+  await settle(60)
+  assert.equal(container.querySelector("[data-new-rights]")?.textContent, "New rights: Write to your clipboard.")
+  assert.ok(container.querySelector('button[data-action="update-app-contract"]'))
+})

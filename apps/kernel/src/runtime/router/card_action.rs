@@ -36,7 +36,7 @@ impl CommandRouter {
             let payload = match self
                 .run_card_action(
                     format!("read-only-action:{}", agent.id()),
-                    agent.owner_user_id(),
+                    &self.runtime_state.acting_user_of(&agent),
                     request,
                 )
                 .await

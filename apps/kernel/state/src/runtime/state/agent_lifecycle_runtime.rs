@@ -1366,8 +1366,11 @@ impl KernelRuntimeState {
                 "cross_room_child": session.id() != target_room && target.parent_agent_id() == Some(sender.id()),
                 "no_reply":!reply_requested,"attachments":attachments}),
         );
-        if self.sends_for_a_guest(session, sender) {
+        if let Some(writer) = self.guest_who_sends(session, sender) {
             event.payload["for_a_guest"] = true.into();
+            if let crate::session::TurnWriter::Guest(guest) = writer {
+                event.payload["guest"] = guest.user_id().unwrap_or_default().into();
+            }
         }
         event.urgent = urgent;
         event.reply_requested = reply_requested;
@@ -2489,8 +2492,7 @@ impl KernelRuntimeState {
         } else {
             prompt
         };
-        if task.for_a_guest {
-            let guest = crate::session::PromptWriter::Guest;
+        if let Some(guest) = task.turn_writer() {
             prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
         }
         self.log_task_continuation_decision(task);

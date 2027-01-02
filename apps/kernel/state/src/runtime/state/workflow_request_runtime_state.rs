@@ -5,6 +5,12 @@ pub type WorkflowRequestOutcome = (
     Result<LocalDaemonResponse, DaemonError>,
     Option<crate::session::RuntimeSession>,
 );
+struct WordsBefore {
+    room_id: String,
+    words: crate::session::WorkflowWords,
+    guest: Option<crate::session::TurnGuest>,
+}
+
 type AdmittedWorkflowRequestFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = WorkflowRequestOutcome> + Send>>;
 
@@ -37,6 +43,22 @@ impl KernelRuntimeState {
         Result<LocalDaemonResponse, DaemonError>,
         Option<crate::session::RuntimeSession>,
     ) {
+        // Row 3317: a workflow request of an agent in a guest's turn is the guest's own request. What it makes or starts
+        // then names the guest, and the turns of that workflow stay in the guest's Room too.
+        let guest = caller_metaagent_id
+            .as_deref()
+            .and_then(|agent| Some((agent, self.guest_behind_agent_id(agent)?)))
+            .filter(|(_, guest)| guest.user_id() != Some(caller_user_id.as_str()));
+        if let Some((agent, guest)) = guest {
+            if let Err(error) = self.authorize_room_agent_request(agent, &request) {
+                return (Err(error), None);
+            }
+            let caller_user_id = guest.user_id().unwrap_or_default().to_owned();
+            return self
+                .clone()
+                .boxed_admitted_workflow_request(request, caller_user_id, None, idempotency_key)
+                .await;
+        }
         self.with_room_request_origin(caller_metaagent_id.as_deref(), &request)
             .boxed_admitted_workflow_request(
                 request,
@@ -73,6 +95,45 @@ impl KernelRuntimeState {
         ))
     }
 
+    /// Row 3317: what the workflows of the Room say before this request, where it can matter: a guest asks, or the owner
+    /// writes over what a guest wrote.
+    fn workflow_words_before(
+        &self,
+        request: &LocalDaemonRequest,
+        caller_user_id: &str,
+    ) -> Option<WordsBefore> {
+        use crate::runtime::session_membership::scope::{
+            request_session_scope, SessionMembershipScope,
+        };
+        let Some(SessionMembershipScope::SessionId(room_id)) = request_session_scope(request)
+        else {
+            return None;
+        };
+        let guest = self.owned.guest_named(caller_user_id);
+        let rooms = self.owned.session_store.read();
+        let room = rooms.get_session(&room_id).ok()?;
+        // On a kernel that is signed out the owner of the Room is no guest there.
+        let guest = guest.filter(|_| room.owner_user_id() != caller_user_id);
+        (guest.is_some() || room.a_guest_wrote_workflow_words()).then(|| WordsBefore {
+            words: room.workflow_words(),
+            room_id,
+            guest,
+        })
+    }
+
+    fn note_who_wrote_workflow_words(&self, before: WordsBefore) -> Result<(), DaemonError> {
+        let changed = self
+            .owned
+            .session_store
+            .write()
+            .note_who_wrote_workflow_words(&before.room_id, &before.words, before.guest.as_ref());
+        if changed {
+            self.owned
+                .persist_workflow_runtime_session(&before.room_id, "workflow_words_written")?;
+        }
+        Ok(())
+    }
+
     async fn execute_admitted_workflow_request(
         self,
         request: LocalDaemonRequest,
@@ -87,6 +148,7 @@ impl KernelRuntimeState {
             return (Err(error), None);
         }
         let owned = &self.owned;
+        let words = self.workflow_words_before(&request, &caller_user_id);
 
         if let Some(metaagent_id) = caller_metaagent_id.as_deref() {
             if let Err(error) = self.authorize_room_agent_request(metaagent_id, &request) {
@@ -534,7 +596,7 @@ impl KernelRuntimeState {
             ),
             LocalDaemonRequest::GetWorkflowRun(request) => (owned.workflow_get_run(request), None),
             LocalDaemonRequest::CreateWorkflowWatchdog(request) => {
-                let result = owned.workflow_create_watchdog(request);
+                let result = owned.workflow_create_watchdog(request, &caller_user_id);
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -552,7 +614,7 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::CreateWorkflowSchedule(request) => {
-                let result = owned.workflow_create_schedule(request);
+                let result = owned.workflow_create_schedule(request, &caller_user_id);
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -667,6 +729,11 @@ impl KernelRuntimeState {
                 None,
             ),
         };
+        if let Some(words) = words {
+            if let Err(error) = self.note_who_wrote_workflow_words(words) {
+                return (Err(error), outcome.1);
+            }
+        }
         if outcome.0.is_ok() {
             // A source switched off, or a workflow or exit removed, leaves the triggers that
             // listen to it unavailable.

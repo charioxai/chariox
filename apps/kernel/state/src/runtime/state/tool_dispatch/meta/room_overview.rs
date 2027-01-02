@@ -9,13 +9,15 @@ impl KernelRuntimeState {
         args: MetaSessionOverviewArgs,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let session = self.owned.session_snapshot(session.id())?;
+        // Row 3317: in a guest's turn the Room as that guest sees it.
+        let reader = self.acting_user_of(agent);
         let include_workflows = args.include_workflows.unwrap_or(true);
         let workflow_runs = if include_workflows {
-            self.room_visible_workflow_runs(&session, agent.owner_user_id())?
+            self.room_visible_workflow_runs(&session, &reader)?
         } else {
             Vec::new()
         };
-        let session = session.redacted_for_user(agent.owner_user_id());
+        let session = session.redacted_for_user(&reader);
         let mut visible_agents = session
             .agents()
             .iter()
@@ -58,7 +60,7 @@ impl KernelRuntimeState {
                 "pending_interactions": session.active_interactions().iter().filter(|interaction| {
                     interaction.is_card()
                         && !interaction.provider_login_is_human_only()
-                        && interaction.agent_id().map_or(agent.owner_user_id() == session.owner_user_id(), |id| visible_ids.contains(id))
+                        && interaction.agent_id().map_or(reader == session.owner_user_id(), |id| visible_ids.contains(id))
                 }).map(|interaction| serde_json::json!({ "id": interaction.id(), "agent_id": interaction.agent_id(), "kind": interaction.kind() })).collect::<Vec<_>>(),
             }),
         })

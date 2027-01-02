@@ -9,7 +9,9 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::durable_state::app_installation_operations::{InstallOperationError, InstallPhase};
+use crate::durable_state::app_installation_operations::{
+    new_rights_of, InstallOperationError, InstallPhase,
+};
 use crate::durable_state::DurableKernelStateStore;
 use crate::local::{StoreInstallProgress, StoreInstallStep};
 
@@ -81,6 +83,7 @@ impl StoreInstalls {
                 received_bytes: 0,
                 total_bytes: None,
                 failure: None,
+                new_rights: Vec::new(),
             },
             handed_over: false,
             ended: None,
@@ -105,6 +108,15 @@ impl StoreInstalls {
         for (run, request_id) in waiting {
             match store.first_app_install_status(owner, &request_id) {
                 Ok(operation) => self.update(run, |entry| {
+                    // The owner was asked: until they answer the update waits, and their
+                    // "Not now" is no failed update.
+                    let asked = operation.interaction_id.is_some();
+                    let declined = operation.failure.is_none();
+                    entry.progress.new_rights = operation
+                        .review
+                        .as_ref()
+                        .map(new_rights_of)
+                        .unwrap_or_default();
                     entry.progress.step = match operation.phase {
                         InstallPhase::Preparing => StoreInstallStep::Preparing,
                         InstallPhase::AwaitingApproval if operation.approved => {
@@ -115,6 +127,7 @@ impl StoreInstalls {
                                 input.source
                                     == chariox_app_runtime::installation::channel::AcquisitionSource::Library
                                     && input.deployment.is_none()
+                                    && !asked
                             }) =>
                         {
                             StoreInstallStep::Preparing
@@ -122,6 +135,14 @@ impl StoreInstalls {
                         InstallPhase::AwaitingApproval => StoreInstallStep::AwaitingApproval,
                         InstallPhase::Starting => StoreInstallStep::Starting,
                         InstallPhase::Committed => StoreInstallStep::Installed,
+                        InstallPhase::Cancelled
+                            if !declined
+                                && super::auto_update::is_auto_update_request_id(
+                                    &entry.progress.request_id,
+                                ) =>
+                        {
+                            StoreInstallStep::Failed
+                        }
                         InstallPhase::Cancelled => StoreInstallStep::Cancelled,
                         InstallPhase::Failed => StoreInstallStep::Failed,
                     };
@@ -142,16 +163,109 @@ impl StoreInstalls {
                 Err(_) => {}
             }
         }
+        // A question outlives the kernel that asked it, and so does "Not now": the page can name the
+        // new rights where Update is pressed.
+        let questions = store.app_update_questions(owner).unwrap_or_default();
+        let needs_installed_check = !questions.is_empty() || {
+            let installs = self.lock();
+            installs.entries.iter().any(|entry| {
+                entry.owner == owner
+                    && matches!(
+                        entry.progress.step,
+                        StoreInstallStep::Failed | StoreInstallStep::Cancelled
+                    )
+                    && super::auto_update::is_auto_update_request_id(&entry.progress.request_id)
+            })
+        };
+        let (active_versions, active_versions_complete) = if needs_installed_check {
+            let mut versions = std::collections::BTreeMap::new();
+            let mut complete = true;
+            let mut cursor: Option<String> = None;
+            loop {
+                #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+                let page =
+                    store.list_app_installations_without_copies(owner, cursor.as_deref(), 100);
+                #[cfg(not(any(
+                    target_os = "macos",
+                    all(target_os = "linux", target_env = "gnu")
+                )))]
+                let page = store.list_app_installations(owner, cursor.as_deref(), 100);
+                let Ok(page) = page else {
+                    complete = false;
+                    break;
+                };
+                for inst in page.installations {
+                    if inst.channel
+                        == chariox_app_runtime::installation::channel::InstallationChannel::Release
+                    {
+                        if let Some(active) = inst.active {
+                            versions.insert(inst.app_id, active.release.version);
+                        }
+                    }
+                }
+                match page.next_cursor {
+                    Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                    _ => break,
+                }
+            }
+            (versions, complete)
+        } else {
+            (std::collections::BTreeMap::new(), false)
+        };
         let mut installs = self.lock();
-        installs
-            .entries
-            .retain(|entry| entry.ended.is_none_or(|at| at.elapsed() < KEEP_ENDED));
-        installs
+        installs.entries.retain(|entry| {
+            if entry.owner == owner
+                && matches!(
+                    entry.progress.step,
+                    StoreInstallStep::Failed | StoreInstallStep::Cancelled
+                )
+                && super::auto_update::is_auto_update_request_id(&entry.progress.request_id)
+            {
+                if !active_versions_complete {
+                    return true;
+                }
+                // Keep a failed auto-update readable until the App is uninstalled or updated
+                // to at least that version (or a new attempt replaces it via `begin`).
+                return active_versions
+                    .get(&entry.progress.app_id)
+                    .is_some_and(|active_version| {
+                        super::auto_update::is_newer_semver(&entry.progress.version, active_version)
+                    });
+            }
+            entry.ended.is_none_or(|at| at.elapsed() < KEEP_ENDED)
+        });
+        let mut listed: Vec<StoreInstallProgress> = installs
             .entries
             .iter()
             .filter(|entry| entry.owner == owner)
             .map(|entry| entry.progress.clone())
-            .collect()
+            .collect();
+        drop(installs);
+        for question in questions.into_iter().rev() {
+            let known = listed
+                .iter()
+                .any(|install| install.app_id == question.app_id);
+            let still_new = active_versions.get(&question.app_id).is_some_and(|active| {
+                super::auto_update::is_newer_semver(&question.version, active)
+            });
+            if !known && still_new {
+                listed.push(StoreInstallProgress {
+                    app_id: question.app_id,
+                    version: question.version,
+                    request_id: question.request_id,
+                    step: if question.open {
+                        StoreInstallStep::AwaitingApproval
+                    } else {
+                        StoreInstallStep::Cancelled
+                    },
+                    received_bytes: 0,
+                    total_bytes: None,
+                    failure: None,
+                    new_rights: question.new_rights,
+                });
+            }
+        }
+        listed
     }
 
     fn update(&self, run: u64, change: impl FnOnce(&mut Entry)) {
@@ -203,6 +317,16 @@ impl StoreInstallRun {
     pub fn failed(mut self, code: &str) {
         self.settled = true;
         self.fail(code);
+    }
+
+    /// Quietly removes a transient progress entry (for example when an automatic update defers
+    /// mid-flight or discards a stale candidate before handing over to the install service).
+    pub fn discard(mut self) {
+        self.settled = true;
+        self.installs
+            .lock()
+            .entries
+            .retain(|entry| entry.run != self.run);
     }
 
     fn fail(&self, code: &str) {

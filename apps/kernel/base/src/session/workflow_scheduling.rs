@@ -294,6 +294,9 @@ pub struct WorkflowQueuedPrompt {
     dispatched_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workflow_run_id: Option<String>,
+    /// The guest who rewrote its words while it waited (row 3317).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest: Option<super::TurnGuest>,
 }
 
 pub struct WorkflowQueuedPromptInput {
@@ -377,11 +380,18 @@ impl WorkflowQueuedPrompt {
             updated_at_ms: now,
             dispatched_at_ms: None,
             workflow_run_id: None,
+            guest: None,
         }
     }
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+    pub fn guest(&self) -> Option<&super::TurnGuest> {
+        self.guest.as_ref()
+    }
+    pub fn set_guest(&mut self, guest: Option<super::TurnGuest>) {
+        self.guest = guest;
     }
     pub fn queue_id(&self) -> &str {
         &self.queue_id
@@ -534,6 +544,9 @@ pub struct WorkflowScheduleDefinition {
     pending_run: bool,
     created_at_ms: u64,
     updated_at_ms: u64,
+    /// The guest who made it (row 3317): the runs it starts are theirs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest: Option<super::TurnGuest>,
 }
 
 fn default_workflow_schedule_trigger() -> WorkflowScheduleTrigger {
@@ -580,6 +593,8 @@ struct WorkflowScheduleDefinitionWire {
     pending_run: bool,
     created_at_ms: u64,
     updated_at_ms: u64,
+    #[serde(default)]
+    guest: Option<super::TurnGuest>,
 }
 
 impl<'de> Deserialize<'de> for WorkflowScheduleDefinition {
@@ -616,6 +631,7 @@ impl<'de> Deserialize<'de> for WorkflowScheduleDefinition {
             pending_run: wire.pending_run,
             created_at_ms: wire.created_at_ms,
             updated_at_ms: wire.updated_at_ms,
+            guest: wire.guest,
         })
     }
 }
@@ -674,7 +690,16 @@ impl WorkflowScheduleDefinition {
             pending_run: false,
             created_at_ms: now,
             updated_at_ms: now,
+            guest: None,
         }
+    }
+
+    pub fn guest(&self) -> Option<&super::TurnGuest> {
+        self.guest.as_ref()
+    }
+
+    pub fn set_guest(&mut self, guest: super::TurnGuest) {
+        self.guest = Some(guest);
     }
 
     pub fn id(&self) -> &str {

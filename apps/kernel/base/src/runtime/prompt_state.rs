@@ -93,6 +93,9 @@ struct OwnedAgentPromptState {
     provider_turn: ProviderOwnTurn,
     active_prompt: Option<PromptQueueItem>,
     queued_prompts: VecDeque<PromptQueueItem>,
+    /// The turn that ended last, without its words (row 3317): what it left running, such as a shell in the background,
+    /// still speaks for whoever wrote in it. Ephemeral: those processes end with the kernel.
+    last_turn: Option<PromptQueueItem>,
 }
 
 /// A turn the provider runs on its own, such as Claude reporting a finished background command.
@@ -224,7 +227,16 @@ impl OwnedAgentPromptState {
     fn take_active_prompt(&mut self) -> Option<PromptQueueItem> {
         self.sudo_entry_id = None;
         self.sudo_process_cutoff = None;
-        self.active_prompt.take()
+        let taken = self.active_prompt.take();
+        self.keep_last_turn(taken.as_ref());
+        taken
+    }
+
+    fn keep_last_turn(&mut self, ended: Option<&PromptQueueItem>) {
+        if let Some(ended) = ended {
+            let ended = ended.clone().with_prompt_text("");
+            self.last_turn = Some(ended.with_attachments(Vec::new()));
+        }
     }
 
     fn set_active_prompt(&mut self, prompt: Option<PromptQueueItem>) {
@@ -233,6 +245,8 @@ impl OwnedAgentPromptState {
         {
             self.sudo_entry_id = None;
             self.sudo_process_cutoff = None;
+            let replaced = self.active_prompt.take();
+            self.keep_last_turn(replaced.as_ref());
         }
         self.active_prompt = prompt;
     }
@@ -248,6 +262,7 @@ impl OwnedAgentPromptState {
                 provider_turn: ProviderOwnTurn::None,
                 active_prompt: state.active_prompt().cloned(),
                 queued_prompts: state.queued_prompts().clone(),
+                last_turn: None,
             })
             .unwrap_or_default()
     }
@@ -872,6 +887,20 @@ impl PromptStateOwner {
             .ensure_agent_state(session, agent_id)
             .active_prompt
             .clone()
+    }
+
+    /// The turn that a request of this agent belongs to: the one that runs, or else the one that ended last.
+    pub fn running_or_last_turn(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+    ) -> Option<PromptQueueItem> {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = owner.ensure_agent_state(session, agent_id);
+        let turn = state.active_prompt.as_ref().or(state.last_turn.as_ref());
+        turn.cloned()
     }
 
     /// What the agent's turn authority holds, for a log line that explains a refused tool call:
@@ -2823,7 +2852,7 @@ impl PromptStateOwner {
         &self,
         session: &RuntimeSession,
         agent_id: &str,
-        turn_or_waiting: Result<(crate::session::PromptWriter, Option<&str>), &str>,
+        turn_or_waiting: Result<(crate::session::TurnWriter, Option<&str>), &str>,
         at_ms: u64,
     ) -> Option<WroteInTurn> {
         let mut owner =
@@ -2837,17 +2866,17 @@ impl PromptStateOwner {
                     .queued_prompts
                     .iter()
                     .find(|queued| queued.id() == waiting)?;
-                (queued.writer()?, None)
+                (queued.turn_writer()?, None)
             }
         };
         let active = state
             .active_prompt
             .as_mut()
             .filter(|active| turn.is_none_or(|turn| active.id() == turn))?;
-        active.mark_written_by(writer, at_ms);
+        active.mark_written_by(writer.clone(), at_ms);
         Some(WroteInTurn {
             turn: active.id().to_owned(),
-            writer,
+            writer: writer.of_the_calls(),
             at_ms,
         })
     }
@@ -2877,7 +2906,7 @@ impl PromptStateOwner {
         session: &RuntimeSession,
         agent_id: &str,
         prompt_id: &str,
-        guest_at_ms: Option<u64>,
+        guest: Option<(crate::session::TurnWriter, u64)>,
     ) {
         let mut owner =
             crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
@@ -2889,8 +2918,8 @@ impl PromptStateOwner {
             .find(|queued| queued.id() == prompt_id)
         {
             queued.mark_not_the_persons();
-            if let Some(at_ms) = guest_at_ms {
-                queued.mark_written_by(crate::session::PromptWriter::Guest, at_ms);
+            if let Some((guest, at_ms)) = guest {
+                queued.mark_written_by(guest, at_ms);
             }
         }
     }
@@ -3015,12 +3044,10 @@ impl PromptStateOwner {
             if state.active_prompt.is_some() || !state.queued_prompts.is_empty() {
                 cleared = true;
             }
-            // Keep only an idle agent's sudo hold; the mirror has no prompts.
-            state.sudo_entry_id = None;
-            state.sudo_process_cutoff = None;
-            state.active_prompt = None;
+            // Keep only an idle agent's sudo hold and its last turn; the mirror has no prompts.
+            state.take_active_prompt();
             state.queued_prompts.clear();
-            state.sudo_work.is_some()
+            state.sudo_work.is_some() || state.last_turn.is_some()
         });
         for agent_id in session.prompt_states().keys() {
             let mut restored = OwnedAgentPromptState::from_session(session, agent_id);
@@ -3037,16 +3064,20 @@ impl PromptStateOwner {
                 .get(&PromptStateKey::new(session.id(), agent_id))
             {
                 restored.sudo_work = previous.sudo_work.clone();
+                restored.last_turn = previous.last_turn.clone();
                 if previous.active_prompt.as_ref().map(PromptQueueItem::id)
                     == restored.active_prompt.as_ref().map(PromptQueueItem::id)
                 {
                     restored.sudo_entry_id = previous.sudo_entry_id.clone();
                     restored.sudo_process_cutoff = previous.sudo_process_cutoff;
+                } else {
+                    restored.keep_last_turn(previous.active_prompt.as_ref());
                 }
             }
             if restored.active_prompt.is_none()
                 && restored.queued_prompts.is_empty()
                 && restored.sudo_work.is_none()
+                && restored.last_turn.is_none()
             {
                 if owner
                     .states
@@ -4660,6 +4691,7 @@ mod tests {
                     provider_turn: ProviderOwnTurn::None,
                     active_prompt: None,
                     queued_prompts: VecDeque::from([queued_prompt]),
+                    last_turn: None,
                 },
             );
 
