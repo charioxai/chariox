@@ -41,8 +41,10 @@ import { hiddenAnimationStyles } from "./hidden-animation-styles.js"
 const shellStyles = `
 .terminal-os .skip-to-prompt { position: fixed; z-index: var(--z-modal); top: var(--density-pad-block); left: var(--density-pad-block); width: calc(var(--density-pad-block) / 4); height: calc(var(--density-pad-block) / 4); margin: calc(var(--density-pad-block) / -4); padding: 0; overflow: hidden; white-space: nowrap; border: 0; clip: rect(0 0 0 0); }
 .terminal-os .skip-to-prompt:focus, .terminal-os .skip-to-prompt:focus-visible { width: auto; height: auto; margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); overflow: visible; clip: auto; border: var(--rule); border-radius: var(--density-radius); background: var(--paper); color: var(--ink); box-shadow: var(--window-shadow) !important; }
-.terminal-os .owner-view-indicator { position: absolute; z-index: var(--z-chrome); top: var(--top-h); right: 0; padding: var(--size-4) var(--size-8); border: var(--rule); border-radius: 0 0 0 var(--radius-8); background: var(--chrome); color: var(--ink); }
-.terminal-os .owner-view-indicator > div { display: flex; align-items: center; gap: var(--size-8); }
+.terminal-os .owner-view-indicator { position: absolute; z-index: var(--z-chrome); top: var(--top-h); right: 0; max-width: 100%; min-width: 0; box-sizing: border-box; padding: var(--size-4) var(--size-8); border: var(--rule); border-radius: 0 0 0 var(--radius-8); background: var(--chrome); color: var(--ink); }
+.terminal-os .owner-view-indicator > div { display: flex; align-items: center; gap: var(--size-8); max-width: 100%; min-width: 0; }
+.terminal-os .owner-view-indicator > div > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .owner-view-indicator :is(button, .button-compact) { flex: 0 0 auto; white-space: nowrap; }
 
 .terminal-os .system-window-reference[data-has-reveal="true"] { min-width: calc(var(--px) * 58); gap: 0; padding: 0; }
 .terminal-os .system-window-reveal { display: inline-flex; min-width: 0; height: 100%; flex: 1 1 auto; align-items: center; gap: var(--density-pad-block); padding: 0 var(--density-pad-block) 0 var(--density-pad-inline); border: 0; background: transparent; color: inherit; cursor: var(--cursor-pointer); }
@@ -443,12 +445,18 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .signed-out-status .placeholder-view p:empty { display: none; }
 .terminal-os .local-restarted-notice { grid-area: notice; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 var(--density-pad-block); padding: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); background: var(--panel); color: var(--ink); line-height: 1.4; text-align: center; }
 .terminal-os .local-restarted-notice > span { color: var(--muted); }
-.terminal-os .system-bar-notice-slot { flex: 1 1 0; min-width: min(calc(var(--px) * 240), 32%); height: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.terminal-os .system-bar-notice-slot { flex: 1 1 0; min-width: min(calc(var(--px) * 240), 32%); height: 100%; display: flex; align-items: center; justify-content: center; gap: var(--density-gap); overflow: hidden; }
 .terminal-os .system-bar-notice-slot:empty { display: none; }
+.terminal-os .system-bar-notice-slot > .owner-view-indicator { position: static; top: auto; right: auto; max-width: 100%; min-width: 0; padding: 0 var(--density-pad-inline); border: 0; border-radius: 0; background: transparent; color: var(--ink); }
+.terminal-os .system-bar-notice-slot > .owner-view-indicator > div { gap: var(--density-gap); max-width: 100%; min-width: 0; }
+.terminal-os .system-bar-notice-slot > .owner-view-indicator .button-compact { flex: 0 0 auto; height: var(--size-24); min-height: var(--size-24); padding: 0 var(--size-8); white-space: nowrap; }
 .terminal-os .system-bar[data-reload-notice="true"] > .system-window-area:not(.collapsed) { flex: 0 1 auto; }
+.terminal-os .system-bar[data-owner-view="true"] > .system-window-area:not(.collapsed) { flex: 0 1 auto; }
 .terminal-os .system-bar[data-reload-notice="true"] > .system-window-area:not(.collapsed) > .system-window-strip { width: auto; }
+.terminal-os .system-bar[data-owner-view="true"] > .system-window-area:not(.collapsed) > .system-window-strip { width: auto; }
 .terminal-os .system-bar[data-reload-notice="true"] > .system-window-area.collapsed { flex: 0 0 auto; }
-.terminal-os .topbar-auto-hide .system-bar[data-reload-notice="true"] { border-bottom-color: var(--line); background: var(--chrome); transform: translateY(0); transition-delay: var(--motion-0); }
+.terminal-os .system-bar[data-owner-view="true"] > .system-window-area.collapsed { flex: 0 0 auto; }
+.terminal-os .topbar-auto-hide .system-bar:is([data-reload-notice="true"], [data-owner-view="true"]) { border-bottom-color: var(--line); background: var(--chrome); transform: translateY(0); transition-delay: var(--motion-0); }
 .terminal-os .reload-notice { display: flex; flex-wrap: nowrap; align-items: center; justify-content: center; gap: var(--density-pad-block) var(--density-gap); max-width: 100%; min-width: 0; padding: 0 var(--density-pad-inline); color: var(--ink); line-height: 1.3; text-align: center; }
 .terminal-os .reload-notice > .reload-notice-message { display: block; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .terminal-os .reload-notice > .reload-notice-message.reload-notice-split { display: inline-flex; align-items: baseline; text-overflow: clip; }

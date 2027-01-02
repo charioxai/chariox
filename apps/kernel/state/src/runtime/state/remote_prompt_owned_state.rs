@@ -817,6 +817,7 @@ impl KernelRuntimeOwnedState {
         // Recording activity samples session state: never under the session write lock.
         drop(sessions);
         drop(_writes);
+        self.owner_view.detach(agent_id);
         activity_mutation.record();
         Ok(settlement)
     }

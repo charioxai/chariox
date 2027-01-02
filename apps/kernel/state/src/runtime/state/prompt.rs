@@ -95,6 +95,7 @@ impl KernelRuntimeOwnedState {
         // Only apply the next profile after the workflow and prompt transitions commit.
         let session = self.session_store.get_session(session_id)?;
         self.apply_agent_profile_after_turn(&session, agent_id)?;
+        self.owner_view.detach(agent_id);
         self.unhide_agent_without_prompt_work(session_id, agent_id)?;
         self.record_completed_prompt_settlement(
             session_id,
