@@ -251,3 +251,13 @@ test("MP-08 / MP-09 / MP-10 / MP-11 sign-in input classifies every account refus
     await assert.rejects(h.model.loginInput("login-1", btoa("abc123#def456\r")), { message: expected })
   }
 })
+
+test("row 2906 unreadable provider accounts shows the bare kernel sentence in Settings and pane", async () => {
+  const { plainFailureText } = await import("../failure/plain-kernel-failure.js")
+  const sentence = "Saved provider accounts could not be read, so account access is closed while the file stays untouched. Restore or fix the file, and accounts will return automatically."
+  const h = harness()
+  h.port.send = async () => { throw Object.assign(Error(sentence), { code: "provider_accounts_unreadable" }) }
+  await assert.rejects(h.model.refresh(), { message: sentence })
+  assert.equal(h.model.state.get().error, sentence)
+  assert.equal(plainFailureText(Object.assign(Error(sentence), { code: "provider_accounts_unreadable" }), "Fallback."), sentence)
+})

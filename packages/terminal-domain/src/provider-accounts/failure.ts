@@ -12,6 +12,10 @@ export function providerAccountFailure(error: unknown, fallback = "Could not upd
       const detail = error !== null && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message.trim() : ""
       return plainKernelFailure(detail) || "An agent still uses this account. Choose another account for it or delete the agent first."
     }
+    case "provider_accounts_unreadable": {
+      const detail = error !== null && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message.trim() : ""
+      return plainKernelFailure(detail) || fallback
+    }
     case "provider_account_duplicate": return "This account is already signed in under another profile. Use a different account."
     case "provider_login_code_incomplete": return "The code looks incomplete. Copy the whole code, including # and the part after it."
     case "provider_login_code_invalid": return "The code could not be read. Copy the whole code and try again."
