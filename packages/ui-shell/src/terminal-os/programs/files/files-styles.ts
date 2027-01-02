@@ -13,7 +13,7 @@ export const filesStyles = `
 .terminal-os .files-toolbar-spacer { flex: 1; }
 .terminal-os .files-toolbar .button-secondary, .terminal-os .files-toolbar .workflow-settings-button, .terminal-os .files-toolbar .button-inverted { min-height: var(--density-row-compact); height: var(--density-row-compact); }
 .terminal-os .files-toolbar .files-toolbar-action { width: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0; border: 0; background: transparent; color: color-mix(in srgb, var(--ink) 74%, var(--muted)); }
-.terminal-os .files-toolbar-transfers-slot { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: flex-end; width: calc(var(--density-row-compact) * 2 + var(--density-gap)); min-width: calc(var(--density-row-compact) * 2 + var(--density-gap)); min-height: var(--density-row-compact); }
+.terminal-os .files-toolbar-transfers-slot { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: flex-end; width: calc(var(--px) * 84); min-width: calc(var(--px) * 84); min-height: var(--density-row-compact); }
 .terminal-os .files-toolbar .files-toolbar-action:disabled { opacity: .52; color: var(--muted); }
 .terminal-os .files-toolbar .files-toolbar-action:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .files-toolbar .files-toolbar-action[data-files-transfers-running] { width: auto; min-width: var(--density-row-compact); padding: 0 var(--density-pad-inline); gap: calc(var(--density-gap) - var(--density-pad-block) / 2); }

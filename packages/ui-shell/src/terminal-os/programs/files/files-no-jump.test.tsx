@@ -104,11 +104,14 @@ test("Place 6 Files toolbar buttons stay steady when transfers start and column 
     const col1 = document.querySelector('[data-files-column="/home"]')?.getBoundingClientRect()
     const row1 = document.querySelector('[data-files-column="/home"] .files-row')?.getBoundingClientRect()
     const tree = document.querySelector(".files-tree")?.getBoundingClientRect()
+    const upload = document.querySelector("[data-files-upload]")?.getBoundingClientRect()
+    const transfers = document.querySelector("[data-files-transfers-toggle]")?.getBoundingClientRect()
     return {
       buttons,
       col1W: col1 ? Math.round(col1.width) : null,
       row1W: row1 ? Math.round(row1.width) : null,
       treeH: tree ? Math.round(tree.height) : null,
+      noOverlap: upload && transfers ? upload.right <= transfers.left : true,
     }
   })
 
@@ -120,12 +123,13 @@ test("Place 6 Files toolbar buttons stay steady when transfers start and column 
   await paint()
   const before = await measure()
 
-  await act(async () => { root.render(renderFiles(true, { percent: 50 }, ["/home", "/home/alpha"], true)) })
+  await act(async () => { root.render(renderFiles(true, { percent: 100 }, ["/home", "/home/alpha"], true)) })
   assert.equal(host.querySelector<HTMLElement>('[data-files-column="/home"]')!.style.flexBasis, "", "follow() must keep column 1 flexBasis empty when column 2 opens")
   await paint()
   const after = await measure()
 
   assert.deepEqual(after.buttons, before.buttons, "Copy/Cut/Paste/Download/Upload buttons must not shift when a running Transfer with percent appears")
+  assert.equal(after.noOverlap, true, "Running Transfers 100% button must not overlap Upload button")
   assert.equal(after.col1W, before.col1W, "Column 1 width must not snap/resize when Column 2 opens")
   assert.equal(after.row1W, before.row1W, "Column 1 rows must not resize when Column 2 opens")
   assert.equal(after.treeH, before.treeH, "Tree container height must not grow when expanding /")
