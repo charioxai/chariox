@@ -2093,6 +2093,15 @@ impl KernelRuntimeState {
                 return Ok(completion);
             }
         } else if let Some(next_queued_prompt) = next_queued_prompt {
+            let run_already_not_running = owned_provider_run_id
+                .as_deref()
+                .and_then(|id| owned.provider_store.get_run(id).ok())
+                .or_else(|| {
+                    owned
+                        .provider_store
+                        .get_run_for_agent(session_id, target_agent_id)
+                })
+                .is_none_or(|run| run.state() != crate::provider::ProviderRunState::Running);
             if let Some(completion) =
                 Box::pin(self.complete_local_prompt_with_queued_advance_if_matches(
                     session_id,
@@ -2149,16 +2158,7 @@ impl KernelRuntimeState {
                     &completion_result,
                 )?;
                 let mut completion_result = completion_result;
-                let run_still_running = owned_provider_run_id
-                    .as_deref()
-                    .and_then(|id| owned.provider_store.get_run(id).ok())
-                    .or_else(|| {
-                        owned
-                            .provider_store
-                            .get_run_for_agent(session_id, target_agent_id)
-                    })
-                    .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Running);
-                if completion_result.started_next.is_none() && !run_still_running {
+                if completion_result.started_next.is_none() && run_already_not_running {
                     completion_result.started_next =
                         Box::pin(self.advance_project_queued_prompt_after_settlement(
                             session_id,
