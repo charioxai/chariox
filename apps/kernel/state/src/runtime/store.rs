@@ -6024,7 +6024,7 @@ pub mod tests {
                     crate::durable_state::app_agent_rules::AgentException {
                         id: "ex-mail".into(),
                         group: "mail".into(),
-                        agent_id: "agent-1".into(),
+                        agent_id: "helper-agent".into(),
                         scope: Default::default(),
                         created_at_ms: 1,
                         uses: 0,

@@ -306,8 +306,6 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
 /// Peer 500 (local 1160, row 3317): `for_a_guest` on `SubmitLeasedPrompt` and `SteerLeasedPrompt`.
 pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 500;
-/// The first version whose worker reads `for_a_guest`; an older one refuses a turn that names it.
-pub const LEASED_TURN_FOR_A_GUEST_PEER_VERSION: u32 = 500;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]

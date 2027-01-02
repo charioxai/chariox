@@ -154,17 +154,15 @@ impl KernelRuntimeOwnedState {
         )
     }
 
-    /// Whether the worker of a leased agent is told that a guest's words are in the turn, or come into it with `message`.
+    /// Whether a guest's words are in the turn of a leased agent, or come into it with `message`.
+    ///
+    /// Refuses before sending to the worker when the turn is for a guest and the worker's
+    /// recorded relay peer version is below `RELAY_PEER_PROTOCOL_VERSION` (500).
     pub fn leased_turn_is_for_a_guest(
         &self,
         agent: &crate::agent::AgentInstance,
         message: Option<&crate::session::PromptQueueItem>,
-    ) -> bool {
-        use crate::transport::relay_peer::LEASED_TURN_FOR_A_GUEST_PEER_VERSION as FIRST;
-        let told = agent
-            .remote_execution()
-            .and_then(|remote| remote.relay_peer_protocol_version)
-            .is_some_and(|version| version >= FIRST);
+    ) -> Result<bool, DaemonError> {
         let theirs = |message| {
             guest_in_turn(message, &self.attachment_store, &self.config_projection).is_some()
         };
@@ -183,7 +181,23 @@ impl KernelRuntimeOwnedState {
                 &self.config_projection,
             )
         };
-        told && (runs().is_some() || message.is_some_and(theirs))
+        let for_a_guest = runs().is_some() || message.is_some_and(theirs);
+        if for_a_guest
+            && !agent
+                .remote_execution()
+                .and_then(|remote| remote.relay_peer_protocol_version)
+                .is_some_and(|version| {
+                    version >= crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+                })
+        {
+            return Err(DaemonError::RelayTransport {
+                operation: "relay leased guest turn",
+                code: "worker_update_required".to_string(),
+                message: "Update that computer to the current version of Chariox before sending this turn there.".to_string(),
+                retryable: false,
+            });
+        }
+        Ok(for_a_guest)
     }
 
     /// `user_id` as the guest it is; `None` for the owner of this kernel.

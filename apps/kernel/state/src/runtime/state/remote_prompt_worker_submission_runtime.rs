@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Relay worker submission and stale remote-agent binding refresh for remote prompts.
@@ -1298,6 +1299,7 @@ impl KernelRuntimeState {
                     }
                     None => (hidden_system_context, Default::default()),
                 };
+                let for_a_guest = callback_state.owned.leased_turn_is_for_a_guest(&agent, None)?;
                 let request = RelayPeerRequest::SubmitLeasedPrompt {
                     leased_agent_id: remote_execution.leased_agent_id,
                     expected_profile:
@@ -1311,7 +1313,7 @@ impl KernelRuntimeState {
                     required_mcps,
                     remote_extension_manifest: manifest,
                     native_skill_selections,
-                    for_a_guest: callback_state.owned.leased_turn_is_for_a_guest(&agent, None),
+                    for_a_guest,
                 };
                 mark_transport_started.store(true, Ordering::Relaxed);
                 #[cfg(any(test, feature = "test-support"))]

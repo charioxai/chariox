@@ -488,8 +488,10 @@ impl KernelRuntimeState {
             hidden_system_context: owned
                 .hidden_context_with_instructions(agent_id, prompt.hidden_system_context())?,
             attachments,
-            for_a_guest: owned
-                .leased_turn_is_for_a_guest(&owned.agent_store.get_agent(agent_id)?, Some(prompt)),
+            for_a_guest: owned.leased_turn_is_for_a_guest(
+                &owned.agent_store.get_agent(agent_id)?,
+                Some(prompt),
+            )?,
         };
         let prepared = self
             .with_app_side_effect(|app| {
@@ -1804,6 +1806,22 @@ impl KernelRuntimeState {
                 return Err(error);
             }
         };
+        let for_a_guest = match owned
+            .agent_store
+            .get_agent(&target_agent_id)
+            .and_then(|agent| owned.leased_turn_is_for_a_guest(&agent, Some(&prepared.prompt)))
+        {
+            Ok(for_a_guest) => for_a_guest,
+            Err(error) => {
+                self.release_failed_remote_steer_and_advance_if_idle(
+                    &session_id,
+                    &target_agent_id,
+                    reservation_guard,
+                )
+                .await;
+                return Err(error);
+            }
+        };
         let payload = RemoteQueuedPromptSteerPayload {
             steer_id: prepared.prompt.id().to_string(),
             target_home_prompt_id: prepared.target_active_prompt_id.clone(),
@@ -1813,10 +1831,7 @@ impl KernelRuntimeState {
                 prepared.prompt.hidden_system_context(),
             )?,
             attachments,
-            for_a_guest: owned.leased_turn_is_for_a_guest(
-                &owned.agent_store.get_agent(&target_agent_id)?,
-                Some(&prepared.prompt),
-            ),
+            for_a_guest,
         };
 
         self.authorize_prompt_command(authority)?;

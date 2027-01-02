@@ -2571,3 +2571,200 @@ async fn trigger_resend_idle_remote_admission_failure_retries_one_peer_submissio
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn row_3317_guest_turn_on_leased_worker_below_peer_500_is_refused_without_sending() {
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.relay_url = Some(CANCELLATION_GUARD_RELAY_URL.to_string());
+    config.relay_token = Some("guest-peer-499-test-token".to_string());
+    let worker_config = crate::config::DaemonConfig::for_tests();
+
+    let mut app = DaemonApp::bootstrap(config).expect("home app should bootstrap");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            "guest-peer-499-workspace",
+            "guest-peer-499-worktree",
+        ))
+        .expect("home session should be created");
+    let owner_attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(AttachRequest::new(
+            session.id(),
+            "owner-client-499",
+            ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("owner attachment should be created");
+    let mut guest_attach_req = AttachRequest::new(
+        session.id(),
+        "guest-client-499",
+        ClientCapabilityLevel::FullTerminal,
+    );
+    guest_attach_req.owner_user_id = "guest-user-499".to_string();
+    let guest_attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(guest_attach_req)
+        .expect("guest attachment should be created");
+
+    let peer_499 = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION - 1;
+    assert_eq!(peer_499, 499);
+    app.agents
+        .bind_remote_execution(
+            agent.id(),
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: CANCELLATION_GUARD_WORKER_ID.to_string(),
+                worker_machine_id: "worker-machine-peer-499".to_string(),
+                execution_lease_id: "lease-peer-499".to_string(),
+                leased_agent_id: CANCELLATION_GUARD_LEASED_AGENT_ID.to_string(),
+                active_worker_provider_run_id: None,
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: Some(peer_499),
+                worker_worktree_id: None,
+            },
+        )
+        .expect("home agent should bind to the peer-499 worker");
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let guest_attachment_id = guest_attachment.id().to_string();
+    let owner_attachment_id = owner_attachment.id().to_string();
+
+    let relay_state = Arc::clone(runtime.owned.relay_state());
+    let (outgoing_tx, mut peer_requests, _event_rx) =
+        crate::transport::relay_client::RelayOutgoingSender::channel(8);
+    {
+        let mut relay = relay_state.write().await;
+        relay.test_set_connected_sender(outgoing_tx, CANCELLATION_GUARD_RELAY_URL);
+        relay.remember_peer_public_key(
+            CANCELLATION_GUARD_WORKER_ID,
+            worker_config.relay_public_key.clone(),
+        );
+    }
+
+    // 1. New guest turn on a leased worker at peer 499 must be refused before sending anything.
+    let mut submission = runtime
+        .owned
+        .submit_remote_prepared_prompt(&KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: PromptQueueItem::new(
+                "pending:guest-peer-499-new",
+                &guest_attachment_id,
+                &agent_id,
+                "guest prompt for peer 499 worker",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .expect("guest prompt should be admitted locally")
+        .expect("guest prompt should produce a remote dispatch");
+    let mut dispatch = submission
+        .remote_dispatch
+        .take()
+        .expect("accepted guest prompt should carry a dispatch");
+    let prompt = dispatch.prompt.clone();
+    let submit_fut = submit_remote_prompt_to_worker_with_binding_refresh(
+        &runtime,
+        &mut dispatch,
+        prompt,
+        Vec::new(),
+    );
+    tokio::pin!(submit_fut);
+    let submit_err = tokio::select! {
+        result = &mut submit_fut => result.expect_err("guest turn on peer-499 worker must be refused"),
+        envelope = peer_requests.recv() => {
+            panic!("guest turn on peer-499 worker sent a relay request instead of refusing: {envelope:?}");
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+            panic!("guest turn on peer-499 worker neither refused nor sent a relay request");
+        }
+    };
+    assert!(
+        submit_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("update"),
+        "refusal must tell the user to update the worker machine, got: {submit_err}"
+    );
+    assert!(
+        peer_requests.try_recv().is_err(),
+        "refused guest turn must send nothing to the peer-499 worker"
+    );
+
+    // Clear the refused guest prompt and set up an active owner turn for steer testing.
+    let current_session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .expect("session should remain available");
+    runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&current_session, &agent_id);
+    let owner_submission = runtime
+        .owned
+        .submit_remote_prepared_prompt(&KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: PromptQueueItem::new(
+                "pending:owner-peer-499-active",
+                &owner_attachment_id,
+                &agent_id,
+                "owner prompt active on peer 499",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .expect("owner prompt should be admitted")
+        .expect("owner prompt should produce a remote dispatch");
+    let active_owner_prompt_id = owner_submission
+        .remote_dispatch
+        .as_ref()
+        .expect("owner prompt should carry a remote dispatch")
+        .prompt_id
+        .clone();
+    runtime
+        .owned
+        .agent_store
+        .set_remote_execution_active_worker_provider_run_id(
+            &agent_id,
+            Some("worker-run-499".to_string()),
+        )
+        .expect("record active worker run id for steer test");
+
+    // 2. Steered guest message into an active turn on a peer-499 worker must be refused before sending.
+    let guest_steer = PromptQueueItem::new(
+        "steer:guest-peer-499",
+        &guest_attachment_id,
+        &agent_id,
+        "guest steer into peer 499 turn",
+        PromptStatus::Queued,
+    );
+    let steer_fut = runtime.steer_remote_agent_message(
+        &session_id,
+        &guest_steer,
+        Some(&active_owner_prompt_id),
+        false,
+    );
+    tokio::pin!(steer_fut);
+    let steer_err = tokio::select! {
+        result = &mut steer_fut => result.expect_err("guest steer on peer-499 worker must be refused"),
+        envelope = peer_requests.recv() => {
+            panic!("guest steer on peer-499 worker sent a relay request instead of refusing: {envelope:?}");
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+            panic!("guest steer on peer-499 worker neither refused nor sent a relay request");
+        }
+    };
+    assert!(
+        steer_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("update"),
+        "steer refusal must tell the user to update the worker machine, got: {steer_err}"
+    );
+    assert!(
+        peer_requests.try_recv().is_err(),
+        "refused guest steer must send nothing to the peer-499 worker"
+    );
+}

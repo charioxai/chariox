@@ -3325,8 +3325,9 @@ Rules:
   names the guest who last wrote each part of it that gives words to an agent (`node:<id>`, `schema:<id>`, `prompt`,
   `gate`). A mark from before 1160 has no name and is kept for the words of a call only.
   The refusal has the code `kernel_access_guest_turn`. To the worker of a leased agent the home sends `for_a_guest: true`
-  with `SubmitLeasedPrompt` and `SteerLeasedPrompt`, only when it is true and the worker has relay peer 500 or later; a
-  turn on an older worker is the owner's there, as before.
+  with `SubmitLeasedPrompt` and `SteerLeasedPrompt` when true; if the worker's recorded relay peer version is below 500,
+  the home refuses to submit or steer the turn (`worker_update_required`) and asks to update that computer first without
+  sending anything there.
   Otherwise
   `read` answers `call_text_not_asked` and `history` leaves the words out. While the phone is locked an agent's
   `read` and `history` answer `call_text_locked`. An agent outside Chariox gets no words at all: `read` answers
