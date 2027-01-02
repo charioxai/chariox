@@ -417,6 +417,11 @@ export class BrowserMirror2Renderer {
   private pageWheel = false // Y3-C1a: the page's own script takes the wheel; every wheel over its document goes to the kernel's page
   private wheelRest = new WheelScrollAccumulator() // sub-pixel & deltaMode accumulator for forwarded tile/page/pageWheel steps
   private wheelRestTarget: string | null = null
+  // Row 3277: scrollers currently driven by wheel over a demoted `chariox-wheel="2"` observer keep local 60fps
+  // easing and send real `scroll` wheel events instead of `scroll_to`, while scrollbar drags still send `scroll_to`.
+  private observedWheelScrollers = new WeakSet<Node>()
+  private wheelTakeMode: 'normal' | 'observed' | null = null
+  private wheelPromotedInPacket = false
   private focusWithheld: string | null | undefined // a packet's focus not taken while inputs were pending
   /** Row 662: invoked when a right-click was not consumed by the page's own contextmenu handler. */
   onContextMenu?: (request: Mirror2ContextMenuRequest) => void
@@ -447,7 +452,7 @@ export class BrowserMirror2Renderer {
   private selectionWithheld: { selection: Mirror2Packet['selection']; key: string } | undefined // a packet's selection withheld while inputs or focus hold were active
   private childLists: Map<string, readonly string[]> = new Map() // row 2007: the last long lists of children, as the machine remembers them
   private resetSerial = 0 // local only: IDs and cached focus never cross a snapshot
-  private queue: Array<{ serial: number; resetSerial: number; action: Mirror2Input; epoch: { sequence: number; document_id: string }; aim?: Aim; region?: Mirror2RegionSend; localEchoId?: string; onReply?: (reply: unknown) => void; pickedHoldId?: string; optionHoldId?: string; checkedEchoIds?: string[] }> = []
+  private queue: Array<{ serial: number; resetSerial: number; action: Mirror2Input; epoch: { sequence: number; document_id: string }; aim?: Aim; region?: Mirror2RegionSend; localEchoId?: string; onReply?: (reply: unknown) => void; pickedHoldId?: string; optionHoldId?: string; checkedEchoIds?: string[]; observeWheelId?: string; observeScrollTarget?: string | null }> = []
   private localEcho: { id: string; baseValue: string; baseStart: number | null; baseEnd: number | null; expectedValue: string; expectedCaret: number; count: number; pending: number; superseded?: boolean; deadline?: number; timer: ReturnType<typeof setTimeout> | undefined } | null = null
   // c#1351: a single select's committed index, held across stale kernel form echoes while its `set` is in flight (value sets use pickedHold).
   private pickedHolds = new Map<string, { value?: string; selectedIndex?: number; pending: number; deadline?: number; timer: ReturnType<typeof setTimeout> | undefined }>()
@@ -671,8 +676,8 @@ export class BrowserMirror2Renderer {
   private localScrollByTarget = new WeakMap<Node, number>()
   private scrollAnsweredByTarget = new WeakMap<Node, number>()
   private kernelOwnsByTarget = new WeakMap<Node, boolean>()
-  private rootScrollReplies = new Set<{epoch:{document_id:string}}>()
-  private scrollReplies = new Set<{epoch:{document_id:string}; action: Mirror2Input}>() // scroll_to inputs sent and not yet answered: the kernel's reports may predate them
+  private rootScrollReplies = new Set<{epoch:{document_id:string}; action: Mirror2Input; observeScrollTarget?: string | null}>()
+  private scrollReplies = new Set<{epoch:{document_id:string}; action: Mirror2Input; observeScrollTarget?: string | null}>() // scroll_to and observe-mode scroll inputs sent and not yet answered: the kernel's reports may predate them
   private scrollAnsweredAt = -Infinity
   private kernelOwnsScroll = true
   private applied = new WeakMap<Node, [number, number]>() // kernel-applied positions (their scroll events are not viewer input)
@@ -691,9 +696,14 @@ export class BrowserMirror2Renderer {
   private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
   private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle), doc => this.placeKept && doc === this.doc, el => this.wheelWritten(el))
+  private scrollTargetOf(q: { action: Mirror2Input; observeScrollTarget?: string | null }): string | null | undefined {
+    if (q.action.kind === 'scroll_to') return q.action.node_id
+    if (q.action.kind === 'scroll' && q.observeScrollTarget !== undefined) return q.observeScrollTarget
+    return undefined
+  }
   private scrollPendingForDoc(): boolean {
     return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId)
-      || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId)
+      || this.queue.some(q => this.scrollTargetOf(q) !== undefined && q.epoch.document_id === this.documentId)
   }
   // a completed empty page can paint without another packet.
   onEmptyPaint: (() => void) | undefined
@@ -1162,7 +1172,7 @@ export class BrowserMirror2Renderer {
       if (tag === 'input' || tag === 'textarea') this.ranges.set(control, this.rangeOf(control as HTMLInputElement))
     } finally { this.applying = prev }
   }
-  private enqueue(action: Mirror2Input, localEchoId?: string, onReply?: (reply: unknown) => void, pickedHoldId?: string, optionHoldId?: string, checkedEchoIds?: string[]): void {
+  private enqueue(action: Mirror2Input, localEchoId?: string, onReply?: (reply: unknown) => void, pickedHoldId?: string, optionHoldId?: string, checkedEchoIds?: string[], observeWheelId?: string, observeScrollTarget?: string | null): void {
     if (!this.acceptsInput) return
     const region = action.kind === 'click' && !action.button || action.kind === 'scroll' ? this.regionInput?.(action.node_id, action) || undefined : undefined
     const epoch = { sequence: this.sequence, document_id: this.documentId }
@@ -1192,14 +1202,18 @@ export class BrowserMirror2Renderer {
     if (action.kind === 'set' && action.value !== undefined) { const hold = this.pickedHold.get(action.node_id); if (hold?.timer !== undefined) clearTimeout(hold.timer); this.pickedHold.set(action.node_id, { value: action.value, pending: (hold?.pending ?? 0) + 1, confirmed: false }) }
     // Wheel steps for the kernel's page waiting behind a reply add up into one step at the newest point, up to the most the
     // kernel takes in one step; past that the new step queues as the next one.
-    if (action.kind === 'scroll' && !region && last?.action.kind === 'scroll' && !last.region && last.action.node_id === action.node_id) {
+    if (action.kind === 'scroll' && !region && last?.action.kind === 'scroll' && !last.region && (
+      observeWheelId !== undefined || last.observeWheelId !== undefined
+        ? last.observeWheelId === observeWheelId
+        : last.action.node_id === action.node_id
+    )) {
       const delta_x = last.action.delta_x + action.delta_x, delta_y = last.action.delta_y + action.delta_y
       if (Math.abs(delta_x) <= WHEEL_STEP_MAX && Math.abs(delta_y) <= WHEEL_STEP_MAX) { last.action = { ...action, delta_x, delta_y }; last.epoch = epoch; last.resetSerial = this.resetSerial; return }
     }
     if (action.kind === 'selection' && this.records.get(action.anchor_id)?.kind === 'text') { this.selectionSent = JSON.stringify(action); this.selectionHold = { key: this.selectionSent, until: Infinity, epoch: epoch.sequence }; this.selectionFailure = false; this.selectionWithheld = undefined }
     if (['click', 'focus', 'blur'].includes(action.kind)) this.clearFocusHold()
     const target = 'node_id' in action && action.node_id ? this.dom.get(action.node_id) : undefined
-    this.queue.push({ action, epoch, serial: ++this.enqueued, resetSerial: this.resetSerial, ...(region ? { region } : {}), ...(localEchoId ? { localEchoId } : {}), ...(onReply ? { onReply } : {}), ...(pickedHoldId ? { pickedHoldId } : {}), ...(optionHoldId ? { optionHoldId } : {}), ...(checkedEchoIds?.length ? { checkedEchoIds } : {}), ...(target?.nodeType === 1 && ['click', 'focus', 'blur', 'set', 'text'].includes(action.kind) ? { aim: aimOf(target as Element, action.kind === 'click' ? this.pressed : undefined, this.doc) } : {}) }); this.pressed = undefined; if (!pointerOnly(action)) this.pendingInputs++
+    this.queue.push({ action, epoch, serial: ++this.enqueued, resetSerial: this.resetSerial, ...(region ? { region } : {}), ...(localEchoId ? { localEchoId } : {}), ...(onReply ? { onReply } : {}), ...(pickedHoldId ? { pickedHoldId } : {}), ...(optionHoldId ? { optionHoldId } : {}), ...(checkedEchoIds?.length ? { checkedEchoIds } : {}), ...(observeWheelId !== undefined ? { observeWheelId } : {}), ...(observeScrollTarget !== undefined ? { observeScrollTarget } : {}), ...(target?.nodeType === 1 && ['click', 'focus', 'blur', 'set', 'text'].includes(action.kind) ? { aim: aimOf(target as Element, action.kind === 'click' ? this.pressed : undefined, this.doc) } : {}) }); this.pressed = undefined; if (!pointerOnly(action)) this.pendingInputs++
     if (action.kind === 'scroll_to' && action.node_id === null) this.rootScrollExpected = this.enqueued
     this.queueWake?.(); void this.pump()
   }
@@ -1443,7 +1457,8 @@ export class BrowserMirror2Renderer {
         }
         const before = this.kernelFocus
         const boundary: FocusBoundary | undefined = FOCUS_STEPS.includes(next.action.kind) ? this.focusBoundary = { refusedThrough: 0 } : undefined
-        if (next.action.kind === 'scroll_to') { this.scrollReplies.add(next); if (next.action.node_id === null) this.rootScrollReplies.add(next) }
+        const scrollKey = this.scrollTargetOf(next)
+        if (scrollKey !== undefined) { this.scrollReplies.add(next); if (scrollKey === null) this.rootScrollReplies.add(next) }
         let written = () => {}
         const sent = new Promise<void>(resolve => { written = resolve })
         // preserve actual write order, including asynchronous
@@ -1518,8 +1533,9 @@ export class BrowserMirror2Renderer {
             } else if (scrollDone && next.epoch.document_id === this.documentId) {
               const now = performance.now()
               this.scrollAnsweredAt = now
-              if (next.action.kind === 'scroll_to') {
-                const target = next.action.node_id === null ? this.doc : this.dom.get(next.action.node_id)
+              const scrollKey = this.scrollTargetOf(next)
+              if (scrollKey !== undefined) {
+                const target = scrollKey === null ? this.doc : this.dom.get(scrollKey)
                 if (target) this.scrollAnsweredByTarget.set(target, now)
               }
               this.scheduleDeferredScrollFlush()
@@ -2113,7 +2129,7 @@ export class BrowserMirror2Renderer {
     }
     return ''
   }
-  private scrollSyncPending(): boolean { return this.scrollFrame !== 0 || this.scrollTargets.size > 0 || [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.epoch.document_id === this.documentId) }
+  private scrollSyncPending(): boolean { return this.scrollFrame !== 0 || this.scrollTargets.size > 0 || [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => this.scrollTargetOf(q) !== undefined && q.epoch.document_id === this.documentId) }
   // While the viewer owns a scroller, kernel reports for that scroller may predate its scroll_to.
   // Ownership is tracked per scroller so scrolling one container never stalls another's kernel scroll.
   private scrollTargetKey(target: Node): string | null | undefined {
@@ -2123,8 +2139,8 @@ export class BrowserMirror2Renderer {
     if (this.scrollTargets.has(target) || this.wheel.active(target)) return true
     const key = this.scrollTargetKey(target)
     if (key === undefined) return false
-    return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId && q.action.kind === 'scroll_to' && q.action.node_id === key)
-      || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === key && q.epoch.document_id === this.documentId)
+    return [...this.scrollReplies].some(q => q.epoch.document_id === this.documentId && this.scrollTargetOf(q) === key)
+      || this.queue.some(q => this.scrollTargetOf(q) === key && q.epoch.document_id === this.documentId)
   }
   private targetScrollRemainingMs(target: Node, now = performance.now()): number {
     if (this.wheel.active(target)) return 500
@@ -2138,7 +2154,7 @@ export class BrowserMirror2Renderer {
     return remaining > 0 ? remaining : 0
   }
   private targetScrolling(target: Node): boolean { return this.targetScrollRemainingMs(target) > 0 }
-  private rootScrolling(): boolean { return this.doc ? this.targetScrolling(this.doc) : performance.now() - this.localRootScrollAt < 500 || !this.kernelOwnsScroll && ([...this.rootScrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null && q.epoch.document_id === this.documentId)) }
+  private rootScrolling(): boolean { return this.doc ? this.targetScrolling(this.doc) : performance.now() - this.localRootScrollAt < 500 || !this.kernelOwnsScroll && ([...this.rootScrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => this.scrollTargetOf(q) === null && q.epoch.document_id === this.documentId)) }
   // While the viewer owns root scroll, what is in view stays where it is when something above it changes (an ad), by
   // Chrome's own rules: Chrome does it (scroll anchoring) while `placeKept`. At rest the kernel's position holds, and a late
   // picture or font must not turn into user input.
@@ -2298,6 +2314,7 @@ export class BrowserMirror2Renderer {
     this.scrollAnsweredByTarget = new WeakMap()
     this.kernelOwnsByTarget = new WeakMap()
     this.scrollSentByTarget = new WeakMap()
+    this.observedWheelScrollers = new WeakSet()
     this.deferredRoot = null
     this.clearDeferredScrollFlush()
     this.scrollCooldownSuppressed = false
@@ -2757,7 +2774,18 @@ export class BrowserMirror2Renderer {
     })
     on('dragstart', event => event.preventDefault())
     on('submit', event => event.preventDefault())
-    const subtreeWheel = (event: Event): boolean => event.composedPath().some(n => (n as Node)?.nodeType === 1 && (n as Element).getAttribute('chariox-wheel') === '1')
+    // Row 1106 + Row 3277: '1' takes synchronous wheel forwarding (always beating an outer '2'),
+    // while '2' marks a demoted observer that keeps 60fps local scrolling and also delivers real wheel steps.
+    const wheelAttrMode = (event: Event): { mode: '1' | '2'; id?: string } | null => {
+      let observeEl: Element | null = null
+      for (const n of event.composedPath()) {
+        if ((n as Node)?.nodeType !== 1) continue
+        const attr = (n as Element).getAttribute('chariox-wheel')
+        if (attr === '1') return { mode: '1' }
+        if (attr === '2' && !observeEl) observeEl = n as Element
+      }
+      return observeEl ? { mode: '2', id: this.ids.get(observeEl) } : null
+    }
     // Local scrolling, eased per frame (); non-canvas opaque tiles (video, foreign stills, closed hosts)
     // and elements inside kernel-marked `chariox-wheel="1"` subtrees forward the wheel to the kernel page.
     on('wheel', event => {
@@ -2783,45 +2811,83 @@ export class BrowserMirror2Renderer {
       // kernel-marked subtree (`chariox-wheel="1"`, including interactive `<canvas>` tiles): as in Chrome, the
       // wheel reaches the kernel's page instead of scrolling the mirror copy locally.
       // A protected field (a mask: no node the viewer may name) keeps the copy's own scrolling.
-      if (!forward && hit && !wheel.ctrlKey && (doc === this.doc && this.pageWheel || subtreeWheel(event))) {
+      const attrMode = !forward && hit && !wheel.ctrlKey ? wheelAttrMode(event) : null
+      if (!forward && hit && !wheel.ctrlKey && (doc === this.doc && this.pageWheel || attrMode?.mode === '1')) {
         forwardStep(hit)
         return
       }
+      const observeMode = !forward && hit && !wheel.ctrlKey && attrMode?.mode === '2'
+      const observeWheelId = observeMode ? (attrMode?.id ?? hit!.id) : undefined
       if (!forward) {
         const hitTarget = target(event)
         const rootDoc = this.doc, rootView = rootDoc?.defaultView
         const x = view.scrollX, y = view.scrollY
         const rx = rootView?.scrollX ?? 0, ry = rootView?.scrollY ?? 0
-        const taken = this.wheel.take(wheel, hitTarget, undefined, this.pageWheel ? undefined : (rootDoc ?? undefined))
+        this.wheelTakeMode = observeMode ? 'observed' : 'normal'
+        let taken: 'scrolled' | 'native' | 'page'
+        try {
+          taken = this.wheel.take(wheel, hitTarget, undefined, this.pageWheel ? undefined : (rootDoc ?? undefined))
+        } finally {
+          this.wheelTakeMode = null
+        }
         if (taken === 'scrolled') event.preventDefault()
-        this.localScrollAt = performance.now(); this.scrollCooldownSuppressed = false
-        if (rootDoc && (this.wheel.rootTarget(rootDoc) || Boolean(rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry)))) this.localRootScrollAt = this.localScrollAt
-        if (taken !== 'page' && !wheel.ctrlKey) {
-          // Row 2564: a wheel before any pointer move is the first word of where the pointer rests.
-          if (!wheel.buttons && !this.pointerReported && this.pendingMove === null) this.queueHoverMove(doc, wheel.clientX, wheel.clientY, null)
-          const moved = this.wheel.lastMoved()
-          const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
-          const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
-          const dy = wheel.shiftKey && !wheel.deltaX ? 0 : wheel.deltaY
-          // A wheel chained from a child frame into the top document leaves the child unmoved: the top document owns it.
-          const topMoved = !!rootDoc && rootDoc !== doc && Boolean(this.wheel.rootTarget(rootDoc) || rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry))
-          const ownerEl = moved ?? (rootMoved ? doc.scrollingElement ?? doc.documentElement : topMoved ? rootDoc!.scrollingElement ?? rootDoc!.documentElement : this.wheelOwner(hitTarget, doc, dx, dy))
-          if (ownerEl) {
-            const od = ownerEl.ownerDocument, ownerDoc = ownerEl === od.scrollingElement || ownerEl === od.documentElement || (ownerEl === od.body && !isIndependentBodyScroller(ownerEl)) ? od : null
-            const owner: Node = ownerDoc ?? ownerEl
-            this.localScrollByTarget.set(owner, this.localScrollAt)
-            this.applied.delete(owner)
-            if (ownerDoc === this.doc) {
-              this.localRootScrollAt = this.localScrollAt
-              this.deferredRoot = null
-            } else {
-              this.deferred.delete(ownerEl)
-              if (ownerDoc) this.deferred.delete(ownerDoc.documentElement)
+        // Row 3277: in observe mode (`chariox-wheel="2"`), native-delegated wheel gestures (Shift+wheel,
+        // line/page deltas, scroll-snap scrollers) must forward via `scroll` with preventDefault() instead of
+        // letting the browser scroll natively and emit a trailing `fromWheel=false` `scroll_to` that would
+        // overwrite a conditional listener's cancellation.
+        if (observeMode && taken === 'native') {
+          if (view.scrollX !== x || view.scrollY !== y) this.applied.set(doc, [view.scrollX, view.scrollY])
+          for (const settledEl of this.wheel.lastSettled()) {
+            if (!settledEl.isConnected) continue
+            const ed = settledEl.ownerDocument
+            const isDocScroller = settledEl === ed.scrollingElement || settledEl === ed.documentElement || (settledEl === ed.body && !isIndependentBodyScroller(settledEl))
+            const settledTarget: Node = isDocScroller ? ed : settledEl
+            this.applied.set(settledTarget, isDocScroller ? [ed.defaultView?.scrollX ?? 0, ed.defaultView?.scrollY ?? 0] : [settledEl.scrollLeft, settledEl.scrollTop])
+          }
+          forward = true
+        } else {
+          this.localScrollAt = performance.now(); this.scrollCooldownSuppressed = false
+          if (rootDoc && (this.wheel.rootTarget(rootDoc) || Boolean(rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry)))) this.localRootScrollAt = this.localScrollAt
+          if (taken !== 'page' && !wheel.ctrlKey) {
+            // Row 2564: a wheel before any pointer move is the first word of where the pointer rests.
+            if (!wheel.buttons && !this.pointerReported && this.pendingMove === null) this.queueHoverMove(doc, wheel.clientX, wheel.clientY, null)
+            const moved = this.wheel.lastMoved()
+            const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
+            const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
+            const dy = wheel.shiftKey && !wheel.deltaX ? 0 : wheel.deltaY
+            // A wheel chained from a child frame into the top document leaves the child unmoved: the top document owns it.
+            const topMoved = !!rootDoc && rootDoc !== doc && Boolean(this.wheel.rootTarget(rootDoc) || rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry))
+            const ownerEl = moved ?? (rootMoved ? doc.scrollingElement ?? doc.documentElement : topMoved ? rootDoc!.scrollingElement ?? rootDoc!.documentElement : this.wheelOwner(hitTarget, doc, dx, dy))
+            let observeOwner: Node | null = null
+            if (ownerEl) {
+              const od = ownerEl.ownerDocument, ownerDoc = ownerEl === od.scrollingElement || ownerEl === od.documentElement || (ownerEl === od.body && !isIndependentBodyScroller(ownerEl)) ? od : null
+              const owner: Node = ownerDoc ?? ownerEl
+              observeOwner = owner
+              if (observeMode) this.observedWheelScrollers.add(owner)
+              else this.observedWheelScrollers.delete(owner)
+              this.localScrollByTarget.set(owner, this.localScrollAt)
+              this.applied.delete(owner)
+              if (ownerDoc === this.doc) {
+                this.localRootScrollAt = this.localScrollAt
+                this.deferredRoot = null
+              } else {
+                this.deferred.delete(ownerEl)
+                if (ownerDoc) this.deferred.delete(ownerDoc.documentElement)
+              }
+            }
+            if (observeMode && hit) {
+              const observeScrollTarget: string | null = observeOwner
+                ? (observeOwner === this.doc ? null : (this.ids.get(observeOwner) ?? (observeOwner.nodeType === 9 ? this.ids.get((observeOwner as Document).documentElement) : undefined) ?? hit.id))
+                : (doc === this.doc ? null : hit.id)
+              const observeCoalesceKey = `${observeWheelId}:${observeScrollTarget ?? 'root'}`
+              if (this.wheelRestTarget !== observeCoalesceKey) { this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = observeCoalesceKey }
+              const delta = this.wheelRest.take(wheelX, wheelY, wheel.deltaMode, viewport)
+              if (delta) this.enqueue({ kind: 'scroll', node_id: hit.id, ...offset(hit.el, wheel), ...delta }, undefined, undefined, undefined, undefined, undefined, observeCoalesceKey, observeScrollTarget)
             }
           }
+          // Nothing here scrolls (a map page): the kernel's page owns the wheel, as it does for a tile.
+          forward = taken === 'page'
         }
-        // Nothing here scrolls (a map page): the kernel's page owns the wheel, as it does for a tile.
-        forward = taken === 'page'
       }
       if (!hit || !forward) return
       forwardStep(hit)
@@ -3138,7 +3204,18 @@ export class BrowserMirror2Renderer {
     }
     const sent = this.scrollSentByTarget.get(target)
     const alreadySent = !fromWheel && !!sent && sent[0] === now[0] && sent[1] === now[1]
-    if (!alreadySent) {
+    if (fromWheel) {
+      if (this.wheelTakeMode === 'observed') this.observedWheelScrollers.add(target)
+      else if (this.wheelTakeMode === 'normal') this.observedWheelScrollers.delete(target)
+    } else if (!alreadySent) {
+      this.observedWheelScrollers.delete(target)
+    }
+    const observedWheel = fromWheel && this.observedWheelScrollers.has(target)
+    if (observedWheel) {
+      // Remember the locally eased wheel position so the browser's async scroll echo matches `alreadySent`
+      // instead of sending a duplicate `scroll_to`; a real scrollbar drag at a different position still sends `scroll_to`.
+      this.scrollSentByTarget.set(target, [now[0]!, now[1]!])
+    } else if (!alreadySent) {
       this.scrollTargets.add(target)
       // Flush the first scroll in a frame via microtask (avoiding an extra +16.7ms rAF delay after
       // Mirror2Wheel's own rAF step), then pace follow-up scrolls within the same frame to the next rAF.
@@ -3193,7 +3270,7 @@ export class BrowserMirror2Renderer {
     this.scrollTargets = new Set()
     for (const el of settled) {
       const doc = el.ownerDocument, target: Node = el === doc.scrollingElement || el === doc.documentElement || (el === doc.body && !isIndependentBodyScroller(el)) ? doc : el
-      this.sendScrollPosition(target)
+      if (!this.observedWheelScrollers.has(target)) this.sendScrollPosition(target)
     }
     for (const target of targets) {
       this.applied.set(target, target.nodeType === 9 ? [(target as Document).defaultView?.scrollX ?? 0, (target as Document).defaultView?.scrollY ?? 0] : [(target as Element).scrollLeft, (target as Element).scrollTop])
@@ -3214,8 +3291,9 @@ export class BrowserMirror2Renderer {
       // the answer then hands them over at once, without a post-scroll cooldown.
       this.scrollCooldownSuppressed = true
       for (const q of [...this.scrollReplies, ...this.queue]) {
-        if (q.epoch.document_id !== this.documentId || q.action.kind !== 'scroll_to') continue
-        const target = q.action.node_id === null ? this.doc : this.dom.get(q.action.node_id)
+        const scrollKey = this.scrollTargetOf(q)
+        if (q.epoch.document_id !== this.documentId || scrollKey === undefined) continue
+        const target = scrollKey === null ? this.doc : this.dom.get(scrollKey)
         if (target) this.kernelOwnsByTarget.set(target, false)
       }
     } else this.flushDeferredScrolls()
@@ -3241,8 +3319,9 @@ export class BrowserMirror2Renderer {
     if (this.scrollPendingForDoc()) {
       this.scrollCooldownSuppressed = true
       for (const q of [...this.scrollReplies, ...this.queue]) {
-        if (q.epoch.document_id !== this.documentId || q.action.kind !== 'scroll_to') continue
-        const target = q.action.node_id === null ? this.doc : this.dom.get(q.action.node_id)
+        const scrollKey = this.scrollTargetOf(q)
+        if (q.epoch.document_id !== this.documentId || scrollKey === undefined) continue
+        const target = scrollKey === null ? this.doc : this.dom.get(scrollKey)
         if (target) this.kernelOwnsByTarget.set(target, false)
       }
     } else {
@@ -4155,6 +4234,8 @@ export class BrowserMirror2Renderer {
       const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = packet.reset || this.navigation.holding || !keep ? null : this.doc.defaultView?.scrollY ?? 0
       const suppressed = this.anchorSuppression(anchors, packet.ops)
       this.keepPlace(keep)
+      const pageWheelPromoted = !packet.reset && !this.pageWheel && packet.page_wheel === true
+      this.wheelPromotedInPacket = false
       for (const op of packet.ops ?? []) {
         this.op(op, scrolls)
         if (op.op === 'children' && !op.partial && this.kept.has(op.id)) this.releaseKeptNode(op.id)
@@ -4192,11 +4273,21 @@ export class BrowserMirror2Renderer {
       // Release kept boxes and attach fonts before settling gutters and scroll positions so scroll clamping sees the final layout
       // height and initial resets avoid laying out twice.
       if (packet.snapshot_complete === true) this.releaseKept()
-      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.scrollSentByTarget = new WeakMap() }
+      const wheelPromoted = pageWheelPromoted || this.wheelPromotedInPacket
+      this.wheelPromotedInPacket = false
+      if (wheelPromoted) {
+        this.wheel.cancel()
+        this.scrollTargets.clear()
+        if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+        for (const q of [...this.scrollReplies]) if (q.action.kind === 'scroll') { this.scrollReplies.delete(q); this.rootScrollReplies.delete(q) }
+        for (const q of this.queue) if (q.action.kind === 'scroll') q.observeScrollTarget = undefined
+        this.clearScrollOwnership()
+      }
+      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel(); this.scrollSentByTarget = new WeakMap(); this.observedWheelScrollers = new WeakSet() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
         const target: Node = doc ?? element
-        if (packet.reset || !this.targetScrollPending(target)) this.deferred.set(element, [x, y])
+        if (packet.reset || wheelPromoted || !this.targetScrollPending(target)) this.deferred.set(element, [x, y])
       }
       if (bodyScroll && this.doc.body) {
         const fromPacket = this.deferred.get(this.doc.body)
@@ -4213,7 +4304,7 @@ export class BrowserMirror2Renderer {
         const force = packet.reset === true
         // The layout of what this packet changed, with Chrome's correction of the position.
         const held = placeBefore !== null && this.placeKept && this.doc.documentElement.offsetHeight ? this.doc.defaultView!.scrollY - placeBefore : 0
-        this.applyDeferredScrolls(force)
+        this.applyDeferredScrolls(force || wheelPromoted)
         const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll, prevRoot = this.applied.get(this.doc)
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]
         const freshAtOrigin = force && packet.document_id !== this.documentId && !prevRoot && !rootScroll && position[0] === 0 && position[1] === 0
@@ -4230,19 +4321,19 @@ export class BrowserMirror2Renderer {
           }
           return true
         }
-        if (force || !outdatedScroll && !this.targetScrolling(this.doc)) {
+        if (force || wheelPromoted || !outdatedScroll && !this.targetScrolling(this.doc)) {
           this.deferredRoot = null
-          if (force || rootScroll || kernelRootChanged) this.clearAtRestAnchor()
+          if (force || wheelPromoted || rootScroll || kernelRootChanged) this.clearAtRestAnchor()
           const holdBase = this.atRestAnchor?.base
-          const holdActive = !!holdBase && !kernelRootChanged && holdBase[0] === packet.scroll[0] && holdBase[1] === packet.scroll[1]
+          const holdActive = !wheelPromoted && !!holdBase && !kernelRootChanged && holdBase[0] === packet.scroll[0] && holdBase[1] === packet.scroll[1]
           if (freshAtOrigin) {
             this.applied.set(this.doc, [0, 0]); this.scrollSentByTarget.delete(this.doc)
-          } else if (!force && !rootScroll && !kernelRootChanged && applyScrollAnchor(false)) {
+          } else if (!force && !wheelPromoted && !rootScroll && !kernelRootChanged && applyScrollAnchor(false)) {
             this.holdAtRestAnchor([packet.scroll[0]!, packet.scroll[1]!])
           } else if (holdActive) {
             // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
             // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
-          } else if (force || rootScroll || held || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
+          } else if (force || wheelPromoted || rootScroll || held || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
             scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY]); this.scrollSentByTarget.delete(this.doc)
           }
         } else {
@@ -4438,6 +4529,9 @@ export class BrowserMirror2Renderer {
       case 'attr': {
         const element = node as Element; const record = this.records.get(op.id)!
         record.attrs ??= {}
+        if (op.name === 'chariox-wheel' && record.attrs['chariox-wheel'] === '2' && op.value === '1') {
+          this.wheelPromotedInPacket = true
+        }
         const keepSuppressedInputmode = op.name === 'inputmode' && isPhoneKeyboardActive() && this.phoneKeyboardSuppressed.has(element as HTMLElement)
         if (op.value === null) {
           delete record.attrs[op.name]
