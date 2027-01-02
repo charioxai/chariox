@@ -530,7 +530,8 @@ impl<'a> ProviderProcessTracker<'a> {
             self.reap_idle_assistant_external_runs(now_ms, idle_ttl_ms)?;
         summary.idle_runs_parked = self.park_idle_provider_runs(now_ms, idle_ttl_ms)?;
 
-        summary.orphan_processes_reaped = stop_processes_left_by_dead_kernels();
+        summary.orphan_processes_reaped =
+            stop_processes_left_by_dead_kernels_for_store(&self.app.durable_state);
 
         self.app
             .update_provider_process_projection(Self::snapshot(self.app));
@@ -1031,6 +1032,44 @@ fn claude_native_tui_cleanup_root(run: &RuntimeProviderRun) -> Option<PathBuf> {
 /// End the previous kernel's abandoned provider work before resuming interrupted turns.
 pub fn stop_processes_left_by_dead_kernels() -> usize {
     dead_kernel_leftovers::stop()
+}
+
+/// End the previous kernel's abandoned provider work while sparing live commands
+/// (`adopted_process` wakes in `starting` or `running`) whose PID and start time
+/// match a saved wait, along with their own descendant trees.
+pub fn stop_processes_left_by_dead_kernels_for_store(
+    store: &crate::durable_state::DurableKernelStateStore,
+) -> usize {
+    let wakes = match store.agent_wakes(None, None) {
+        Ok(wakes) => wakes,
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "daemon.provider_process_gc",
+                "could not read armed wakes before reaping dead-kernel leftovers; skipping sweep",
+                serde_json::json!({"error": error.to_string()}),
+            );
+            return 0;
+        }
+    };
+    let preserved: Vec<(u32, u64)> = wakes
+        .into_iter()
+        .filter(|wake| {
+            wake.kind == "adopted_process" && matches!(wake.state.as_str(), "starting" | "running")
+        })
+        .filter_map(|wake| {
+            let pid = wake
+                .detail
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())?;
+            let start_ticks = wake
+                .detail
+                .get("start_ticks")
+                .and_then(serde_json::Value::as_u64)?;
+            (pid > 1 && start_ticks > 0).then_some((pid, start_ticks))
+        })
+        .collect();
+    dead_kernel_leftovers::stop_preserving(&preserved)
 }
 
 fn clear_active_provider_run_session_pointer(

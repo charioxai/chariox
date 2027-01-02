@@ -19,6 +19,15 @@ impl WatchedProcesses {
     /// it keeps open until then. One that settled or did not stop in time is
     /// left out: the next program reports it lost.
     pub fn hand_over(&self) -> Vec<WatchedProcessTransfer> {
+        self.hand_over_with_settled().0
+    }
+
+    /// Like `hand_over`, and also returns any watched processes that exited cleanly during
+    /// the handover window (after `stopping` was set and before `supervise` observed
+    /// `handing_over`) so their real exit codes are committed instead of reported lost.
+    pub fn hand_over_with_settled(
+        &self,
+    ) -> (Vec<WatchedProcessTransfer>, Vec<ShutdownWatchedProcess>) {
         self.stopping.store(true, Ordering::Release);
         let live: Vec<Owned> = self
             .live
@@ -33,50 +42,88 @@ impl WatchedProcesses {
         let deadline = Instant::now() + STOP_LIMIT;
         while Instant::now() < deadline
             && live.iter().any(|child| {
-                child
-                    .lock()
-                    .is_ok_and(|c| c.handed_over.is_none() && c.status.is_none() && !c.lost)
+                child.lock().is_ok_and(|c| {
+                    !c.lost
+                        && ((c.handed_over.is_none() && c.status.is_none())
+                            || (c.status.is_some() && c.settled_exit.is_none()))
+                })
             })
         {
             std::thread::sleep(Duration::from_millis(20));
         }
-        live.iter()
-            .filter_map(|child| {
-                let mut child = child.lock().ok()?;
-                if child.status.is_some() || child.lost {
-                    return None;
-                }
-                let output = child.handed_over.take()?;
-                let pipes = std::mem::take(&mut child.pipes);
-                let mut origin = child.origin.clone();
-                if child.vault_masked {
-                    origin.vault_output_withheld = true;
-                }
-                let handover = WatchedHandover {
-                    wake: child.wake.clone(),
-                    pid: child.child.id(),
-                    birth: child.birth,
-                    fds: pipes.iter().map(AsRawFd::as_raw_fd).collect(),
-                    origin,
-                    cgroup: child
-                        .resources
-                        .as_ref()
-                        .and_then(|domain| domain.cgroup_path()),
-                    output,
-                };
-                // Dropping the old resource watcher stops the command. The
-                // prepared swap holds it even after the runtime is dropped.
-                Some(WatchedProcessTransfer {
-                    handover,
-                    pipes,
-                    resources: child.resources.take(),
-                })
-            })
-            .collect()
+        let mut transfers = Vec::new();
+        let mut settled = Vec::new();
+        for child in &live {
+            let Ok(mut child) = child.lock() else {
+                continue;
+            };
+            if child.lost {
+                continue;
+            }
+            if let Some(status) = child.status {
+                let (code, timed_out, tail) =
+                    if let Some((c, timed_out, tail)) = child.settled_exit.clone() {
+                        (c, timed_out, tail)
+                    } else {
+                        let tail = child.output.as_ref().map(|o| o.text()).unwrap_or_default();
+                        (exit_code_of(&status), false, tail)
+                    };
+                settled.push(ShutdownWatchedProcess {
+                    wake_id: child.wake.clone(),
+                    exited_before_stop: Some((code, timed_out)),
+                    confirmed_stopped: true,
+                    output_tail: tail,
+                });
+                continue;
+            }
+            let Some(output) = child.handed_over.take() else {
+                continue;
+            };
+            let pipes = std::mem::take(&mut child.pipes);
+            let mut origin = child.origin.clone();
+            if child.vault_masked {
+                origin.vault_output_withheld = true;
+            }
+            let handover = WatchedHandover {
+                wake: child.wake.clone(),
+                pid: child.child.id(),
+                birth: child.birth,
+                fds: pipes.iter().map(AsRawFd::as_raw_fd).collect(),
+                origin,
+                cgroup: child
+                    .resources
+                    .as_ref()
+                    .and_then(|domain| domain.cgroup_path()),
+                output,
+            };
+            // Dropping the old resource watcher stops the command. The
+            // prepared swap holds it even after the runtime is dropped.
+            transfers.push(WatchedProcessTransfer {
+                handover,
+                pipes,
+                resources: child.resources.take(),
+            });
+        }
+        (transfers, settled)
     }
 }
 
 impl KernelRuntimeState {
+    /// Hands over live watched processes for a hot reload and commits any that exited inside
+    /// the handover window so the next program delivers their real exit code instead of `lost`.
+    pub async fn hand_over_watched_processes(&self) -> Vec<WatchedProcessTransfer> {
+        let wakes = self.owned.agent_wakes.clone();
+        let Ok((transfers, settled)) =
+            tokio::task::spawn_blocking(move || wakes.processes.hand_over_with_settled()).await
+        else {
+            return Vec::new();
+        };
+        if !settled.is_empty() {
+            self.settle_shutdown_watched_processes(settled, crate::session::unix_epoch_ms());
+        }
+        transfers
+    }
+
     /// The first pass after a hot reload: supervises again each process the
     /// previous program handed over, under its wake. One that is gone ends its
     /// wake with `watch_lost_on_reload`; it is never relaunched.
@@ -191,6 +238,7 @@ impl KernelRuntimeState {
         );
         let mut child = OwnedChild::adopted(pid, birth, &wake.id, origin.clone(), kept);
         child.vault_masked = origin.vault_output_withheld;
+        child.output = Some(output.clone());
         child.resources = match crate::runtime::process_resources::PreparedDomain::adopted(
             &origin.unit,
             cgroup.as_deref(),

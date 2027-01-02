@@ -358,6 +358,25 @@ impl KernelRuntimeState {
                         .recover_lost_agent_processes(now)
                         .and_then(|()| self.recover_driver_wakes(now))
                         .is_ok();
+                    if recovered {
+                        if let Ok(pending) = self
+                            .owned
+                            .durable_state_store
+                            .agent_pending_inbox_recipients()
+                        {
+                            for (room, agent) in pending {
+                                if self.owned.session_store.get_session(&room).is_err() {
+                                    continue;
+                                }
+                                let state = self.clone();
+                                tokio::spawn(async move {
+                                    let _ =
+                                        Box::pin(state.deliver_agent_inbox(&room, &agent)).await;
+                                    state.refresh_wake_projection(&room);
+                                });
+                            }
+                        }
+                    }
                 }
                 match self.tick_agent_wakes(now, true).await {
                     Err(error) => {

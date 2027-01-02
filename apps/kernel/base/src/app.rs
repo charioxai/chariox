@@ -179,8 +179,8 @@ pub use provider_launch_policy::{
 };
 pub use provider_liveness::ProviderRunExitSessionSummary;
 pub use provider_processes::{
-    stop_processes_left_by_dead_kernels, ProviderLaunchProcessRuntime, ProviderProcessReapSummary,
-    ProviderProcessTracker,
+    stop_processes_left_by_dead_kernels, stop_processes_left_by_dead_kernels_for_store,
+    ProviderLaunchProcessRuntime, ProviderProcessReapSummary, ProviderProcessTracker,
 };
 pub use provider_run_read::ProviderRunReadService;
 pub use remote_lease::{
