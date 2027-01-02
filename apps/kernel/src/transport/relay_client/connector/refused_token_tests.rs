@@ -157,7 +157,7 @@ async fn connection_the_relay_drops_after_registration_backs_off() {
 async fn silent_relay_socket_is_replaced_without_a_kernel_restart() {
     // MP-08 / MP-09 / MP-10 / MP-11: a relay may remove the peer while its
     // wedged writer keeps TCP open. Successful queued heartbeats prove nothing.
-    let _idle_guard = TestReadIdleTimeoutGuard::set(Duration::from_millis(600));
+    let _idle_guard = TestReadIdleTimeoutGuard::set(Duration::from_millis(600)).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_url = format!("ws://{}", listener.local_addr().unwrap());
     let (registered_tx, mut registered_rx) = mpsc::unbounded_channel();

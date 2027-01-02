@@ -1066,7 +1066,8 @@ async fn assert_worker_provider_tools_act_as_the_home_agent(
     let id = terminal.terminal_id;
     client(RoomTerminalOperation::Input {
         terminal_id: id.clone(),
-        data_base64: base64::engine::general_purpose::STANDARD.encode("echo CAT_READY; cat\r"),
+        data_base64: base64::engine::general_purpose::STANDARD
+            .encode("printf 'CAT_%s\\n' READY; cat\r"),
     })
     .await;
     let ready = tool(

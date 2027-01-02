@@ -1081,7 +1081,7 @@ async fn silent_relay_socket_is_dropped_and_reconnected_after_read_deadline() {
     crate::test_support::isolated_env_test!();
     assert_eq!(RELAY_READ_IDLE_TIMEOUT, Duration::from_secs(55));
     let deadline = Duration::from_millis(600);
-    let _idle_guard = TestReadIdleTimeoutGuard::set(deadline);
+    let _idle_guard = TestReadIdleTimeoutGuard::set(deadline).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (accepted, mut connections) = mpsc::channel(4);

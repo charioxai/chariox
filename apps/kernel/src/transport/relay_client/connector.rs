@@ -173,12 +173,14 @@ const RELAY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(55);
 #[cfg(test)]
 static TEST_RELAY_READ_IDLE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_RELAY_READ_IDLE_TIMEOUT_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 fn relay_read_idle_timeout() -> Duration {
     #[cfg(test)]
     {
-        let override_ms =
-            TEST_RELAY_READ_IDLE_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        let override_ms = TEST_RELAY_READ_IDLE_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst);
         if override_ms > 0 {
             return Duration::from_millis(override_ms);
         }
@@ -187,23 +189,30 @@ fn relay_read_idle_timeout() -> Duration {
 }
 
 #[cfg(test)]
-struct TestReadIdleTimeoutGuard(u64);
+struct TestReadIdleTimeoutGuard {
+    prev_ms: u64,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
 
 #[cfg(test)]
 impl TestReadIdleTimeoutGuard {
-    fn set(duration: Duration) -> Self {
-        let prev = TEST_RELAY_READ_IDLE_TIMEOUT_MS.swap(
+    async fn set(duration: Duration) -> Self {
+        let lock = TEST_RELAY_READ_IDLE_TIMEOUT_LOCK.lock().await;
+        let prev_ms = TEST_RELAY_READ_IDLE_TIMEOUT_MS.swap(
             duration.as_millis() as u64,
-            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::SeqCst,
         );
-        Self(prev)
+        Self {
+            prev_ms,
+            _lock: lock,
+        }
     }
 }
 
 #[cfg(test)]
 impl Drop for TestReadIdleTimeoutGuard {
     fn drop(&mut self) {
-        TEST_RELAY_READ_IDLE_TIMEOUT_MS.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        TEST_RELAY_READ_IDLE_TIMEOUT_MS.store(self.prev_ms, std::sync::atomic::Ordering::SeqCst);
     }
 }
 const RELAY_RECONNECT_BASE_DELAY_MS: u64 = 500;

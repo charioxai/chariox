@@ -258,7 +258,7 @@ async fn approval_lifetime_late_answer_is_refused_before_projection_catches_up()
     f.assert_withdrawn(&mut receiver).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn approval_lifetime_long_running_turn_survives_65_seconds() {
     let f = Fixture::new().await;
     let origin = f
@@ -273,7 +273,7 @@ async fn approval_lifetime_long_running_turn_survives_65_seconds() {
         )
         .await
         .unwrap();
-    tokio::time::advance(std::time::Duration::from_secs(66)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(66)).await;
     f.runtime.pump_transport_runtime().await;
     assert!(matches!(
         receiver.try_recv(),
