@@ -3639,10 +3639,49 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
                 None,
             )
             .unwrap();
+            let (sched_data, sched_schema) = crate::durable_state::workflow_gate::schedule::input(
+                session
+                    .workflow_schedules()
+                    .iter()
+                    .find(|s| s.id() == "sched-matrix-1")
+                    .unwrap(),
+                now_ms,
+            )
+            .unwrap();
+            let sched_gate_template = crate::session::WorkflowQueuedPrompt::new(
+                crate::session::WorkflowQueuedPromptInput {
+                    id: "qp-sched-gate-matrix-1".to_string(),
+                    queue_id: "queue-matrix-1".to_string(),
+                    workflow_id: wf.id().to_string(),
+                    endpoint_id: endpoint.id().to_string(),
+                    prompt: Some("scheduled gated prompt for matrix".to_string()),
+                    publication_invocation: None,
+                    source: crate::session::WorkflowQueuedPromptSource::Scheduled,
+                    schedule_id: None,
+                },
+            );
+            let sched_gate_admission = crate::durable_state::workflow_gate::Admission::from_prompt(
+                &session,
+                session.workflow(wf.id()).unwrap(),
+                sched_gate_template,
+                "binding-sched-matrix-1".to_string(),
+                chariox_app_runtime::workflow_gate::TriggerKind::Schedule,
+                "occ-sched-gate-matrix-1".to_string(),
+                now_ms.saturating_add(3_600_000),
+                Some(sched_data),
+                Some(sched_schema),
+                None,
+            )
+            .unwrap();
             {
                 let tx = conn.transaction().unwrap();
                 crate::durable_state::workflow_gate::admission::accept_in(&tx, gate_admission)
                     .unwrap();
+                crate::durable_state::workflow_gate::admission::accept_in(
+                    &tx,
+                    sched_gate_admission,
+                )
+                .unwrap();
                 tx.commit().unwrap();
             }
             (room_id, wf.id().to_string(), publication.id().to_string())
@@ -3801,8 +3840,8 @@ fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writ
         let before = snapshot_store_rows(&config.durable_state_path());
         assert_eq!(
             before.len(),
-            14,
-            "{target_kind}: expected all 14 workflow store + side-table rows seeded, got {:?}",
+            15,
+            "{target_kind}: expected all 15 workflow store + side-table rows seeded, got {:?}",
             before.keys().collect::<Vec<_>>()
         );
 

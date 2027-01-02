@@ -437,7 +437,7 @@ impl DurableKernelStateStore {
     }
     pub fn gate_waiting(&self) -> Result<Vec<Stored>> {
         let db = self.lock_connection("workflow.gate.waiting")?;
-        ids(&db,"SELECT e.entry_id FROM workflow_gate_entries e WHERE e.disposition='waiting_for_queue' AND EXISTS(SELECT 1 FROM durable_workflow_hot_entities q WHERE q.owner_id=json_extract(nullif(e.body_json,''),'$.admission.kernel_id') AND q.session_id=e.session_id AND q.entity_kind='queue' AND q.entity_id=json_extract(nullif(e.body_json,''),'$.admission.template.queue_id') AND json_extract(q.payload_json,'$.enabled')=1) AND (SELECT count(*) FROM durable_workflow_hot_entities p WHERE p.owner_id=json_extract(nullif(e.body_json,''),'$.admission.kernel_id') AND p.session_id=e.session_id AND p.entity_kind='queued_prompt' AND json_extract(p.payload_json,'$.status')='queued')<1024 ORDER BY e.sequence LIMIT 8",[])?
+        ids(&db,"SELECT e.entry_id FROM workflow_gate_entries e WHERE e.disposition='waiting_for_queue' AND EXISTS(SELECT 1 FROM durable_workflow_hot_entities q WHERE q.owner_id=json_extract(nullif(e.body_json,''),'$.admission.kernel_id') AND q.session_id=e.session_id AND q.entity_kind='queue' AND q.entity_id=json_extract(nullif(e.body_json,''),'$.admission.template.queue_id') AND json_valid(q.payload_json) AND json_extract(q.payload_json,'$.enabled')=1) AND (SELECT count(*) FROM durable_workflow_hot_entities p WHERE p.owner_id=json_extract(nullif(e.body_json,''),'$.admission.kernel_id') AND p.session_id=e.session_id AND p.entity_kind='queued_prompt' AND json_valid(p.payload_json) AND json_extract(p.payload_json,'$.status')='queued')<1024 ORDER BY e.sequence LIMIT 8",[])?
             .into_iter().map(|id|load(&db,&id)?.ok_or_else(||error("gate entry missing"))).collect()
     }
     pub fn gate_next_due(&self) -> Result<Option<u64>> {
@@ -638,6 +638,14 @@ fn admission_depends_on_preserved(
             .template
             .schedule_id()
             .is_some_and(|id| preserved.contains(&("schedule".to_string(), id.to_string())))
+        || (admission.trigger.kind == gate::TriggerKind::Schedule
+            && admission
+                .trigger
+                .data
+                .as_ref()
+                .and_then(|d| d.get("schedule_id"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| preserved.contains(&("schedule".to_string(), id.to_string()))))
         || admission
             .template
             .publication_invocation()
