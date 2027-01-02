@@ -1832,6 +1832,16 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         provider_run_id: provider_run_id.to_string(),
                     });
         }
+        // The home's step is done and stands: however the worker's turn ended, it ends normally.
+        let step_is_done = match active_prompt.as_ref() {
+            Some(prompt) => self
+                .app
+                .durable_state_store()
+                .workflow_step_is_done(&self.app.sessions().get_session(session_id)?, prompt)?,
+            None => false,
+        };
+        let projected_termination = projected_termination.filter(|_| !step_is_done);
+        let projected_failure = projected_failure.filter(|_| !step_is_done);
         if let Some(active_prompt) = active_prompt {
             let workflow_output_ready = active_prompt.workflow_run_id().is_some()
                 && crate::app::workflow_runtime::workflow_prompt_has_completion_output_from_runtime(

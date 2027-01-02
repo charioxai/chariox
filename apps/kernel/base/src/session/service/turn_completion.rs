@@ -50,6 +50,31 @@ impl SessionService {
         )
     }
 
+    /// Completes the run from the final answer one of its steps already had accepted, whatever
+    /// ends that step's turn now. `None` when the run has ended or no accepted answer stands, so
+    /// the turn's own end decides.
+    pub fn complete_workflow_run_from_accepted_answer(
+        &mut self,
+        session_id: &str,
+        workflow_run_id: &str,
+    ) -> Result<Option<WorkflowRun>, DaemonError> {
+        let workflow_run = self.resolve_workflow_run_ref(session_id, workflow_run_id)?;
+        let Some(answered) = workflow_run
+            .answered_node_run_id()
+            .filter(|_| !workflow_run.status().is_terminal())
+        else {
+            return Ok(None);
+        };
+        self.complete_workflow_node_run_from_output(
+            session_id,
+            workflow_run_id,
+            answered,
+            None,
+            None,
+        )
+        .map(|update| Some(update.workflow_run))
+    }
+
     /// Completes the node run after the turn of the provider run `ran_on`
     /// names, recorded on the node run in this same write.
     pub fn complete_workflow_node_run_after_provider_turn(
@@ -79,7 +104,7 @@ impl SessionService {
         )
     }
 
-    fn record_workflow_node_ran_on(
+    pub fn record_workflow_node_ran_on(
         &mut self,
         session_id: &str,
         workflow_run_id: &str,

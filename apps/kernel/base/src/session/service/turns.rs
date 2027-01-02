@@ -1,6 +1,7 @@
 use super::*;
 
 impl SessionService {
+    /// Pauses the run; one whose final answer was already accepted completes instead.
     pub fn pause_workflow_run(
         &mut self,
         session_id: &str,
@@ -10,6 +11,11 @@ impl SessionService {
             .resolve_workflow_run_ref(session_id, workflow_run_ref)?
             .id()
             .to_string();
+        if let Some(completed) =
+            self.complete_workflow_run_from_accepted_answer(session_id, &workflow_run_id)?
+        {
+            return Ok(completed);
+        }
         let session =
             self.store
                 .get_mut(session_id)
@@ -57,6 +63,7 @@ impl SessionService {
         Ok(paused)
     }
 
+    /// Stops the run; one whose final answer was already accepted completes instead.
     pub fn cancel_workflow_run(
         &mut self,
         session_id: &str,
@@ -66,6 +73,11 @@ impl SessionService {
             .resolve_workflow_run_ref(session_id, workflow_run_ref)?
             .id()
             .to_string();
+        if let Some(completed) =
+            self.complete_workflow_run_from_accepted_answer(session_id, &workflow_run_id)?
+        {
+            return Ok(completed);
+        }
         let session =
             self.store
                 .get_mut(session_id)
@@ -748,15 +760,29 @@ impl SessionService {
         Ok(console.clone())
     }
 
+    /// Resumes the run's stopped steps; one whose final answer was already accepted completes
+    /// instead, so its step is never done twice.
     pub fn resume_workflow_run(
         &mut self,
         session_id: &str,
         workflow_run_ref: &str,
     ) -> Result<WorkflowRun, DaemonError> {
-        let workflow_run_id = self
-            .resolve_workflow_run_ref(session_id, workflow_run_ref)?
-            .id()
-            .to_string();
+        let workflow_run = self.resolve_workflow_run_ref(session_id, workflow_run_ref)?;
+        let workflow_run_id = workflow_run.id().to_string();
+        if let Some(answered) = workflow_run
+            .answered_node_run_id()
+            .filter(|_| workflow_run.status() != WorkflowRunStatus::Completed)
+        {
+            return self
+                .complete_workflow_node_run_from_output(
+                    session_id,
+                    &workflow_run_id,
+                    answered,
+                    None,
+                    None,
+                )
+                .map(|update| update.workflow_run);
+        }
         let session =
             self.store
                 .get_mut(session_id)

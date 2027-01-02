@@ -188,6 +188,16 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
         if expected_prompt_id.is_some_and(|expected_prompt_id| prompt.id() != expected_prompt_id) {
             return Ok(false);
         };
+        // The step's work is done and stands: its turn ends normally, never as a failure.
+        if prompt.status() != PromptStatus::Cancelling
+            && self
+                .app
+                .durable_state_store()
+                .workflow_step_is_done(&self.app.sessions().get_session(session_id)?, &prompt)?
+        {
+            self.settle_prompt_by_status(session_id, provider_run_id)?;
+            return Ok(true);
+        }
         let run = self.provider_store.get_run(provider_run_id)?;
         let failure = provider_termination
             .as_ref()

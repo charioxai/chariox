@@ -126,6 +126,9 @@ impl KernelRuntimeState {
         mut provider_termination: Option<crate::provider::ProviderRunTermination>,
         failure_override: Option<crate::provider::TurnOutcome>,
     ) -> Result<FailureSettlement, DaemonError> {
+        use super::structured_provider_output_runtime::{
+            HISTORY_WRITE_FAILED_TURN_ENDED, HISTORY_WRITE_FAILED_TURN_UNFINISHED,
+        };
         let owned = &self.owned;
         let provider_run = owned.ensure_provider_run_in_session(session_id, provider_run_id)?;
         let agent_id = provider_run
@@ -163,6 +166,36 @@ impl KernelRuntimeState {
             .is_some_and(|id| id != active_prompt.id() || active_prompt.is_external())
         {
             return Ok(FailureSettlement::Unclaimed);
+        }
+        // The step's work is done and stands. The end of its turn is then the normal end, never a
+        // failure that asks for the request again, a sign-in recovery or a rerun.
+        // A turn whose messages could not be stored still says so.
+        let history_lost = failure_override.as_ref().is_some_and(|failure| {
+            matches!(
+                failure.reason.as_str(),
+                HISTORY_WRITE_FAILED_TURN_ENDED | HISTORY_WRITE_FAILED_TURN_UNFINISHED
+            )
+        });
+        if !history_lost
+            && owned
+                .durable_state_store
+                .workflow_step_is_done(&session, &active_prompt)?
+        {
+            Box::pin(self.settle_owned_provider_prompt(
+                session_id,
+                provider_run_id,
+                false,
+                false,
+                true,
+            ))
+            .await?;
+            let turn_ended = owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&owned.session_store.get_session(session_id)?, &agent_id)
+                .is_none_or(|prompt| prompt.id() != active_prompt.id());
+            if turn_ended {
+                return Ok(FailureSettlement::Continued);
+            }
         }
         if let Some(termination) = provider_termination.as_mut() {
             termination.reason = owned.scrub_room_provider_diagnostic(
@@ -238,9 +271,6 @@ impl KernelRuntimeState {
         }
         // A failed history append is a local storage failure. Changing the
         // provider account or model cannot restore the missing messages.
-        use super::structured_provider_output_runtime::{
-            HISTORY_WRITE_FAILED_TURN_ENDED, HISTORY_WRITE_FAILED_TURN_UNFINISHED,
-        };
         let safe_message = match (failure.kind, failure.retryable, failure.reason.as_str()) {
             (
                 crate::provider::TurnOutcomeKind::Other,
