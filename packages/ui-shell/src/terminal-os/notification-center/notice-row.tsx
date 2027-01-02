@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { CardButton } from "../../design-system/CardButton.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { ShellLink } from "../shell-link.js"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
@@ -109,20 +112,20 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
       </div>
       <h2 className="notice-detail-title">{inCenter ? centerWords : cleanTitle}</h2>
       <p className="interaction-message">{notice.body}</p>
-      {compact ? null : <div className="dialog-actions"><button type="button" className="button-secondary" data-action="close-notice" onClick={() => setReading(false)}>Close</button></div>}
+      {compact ? null : <div className="dialog-actions"><ActionButton kind="secondary" data-action="close-notice" onClick={() => setReading(false)}>Close</ActionButton></div>}
     </div></div>
   </Overlay> : null
 
   if (!inCenter) {
     return <article ref={root} className={`agent-work-item${notice.read ? "" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-notice-card-id={cardId} aria-label={paneWords}>
       <span className="work-kind">{paneKind}</span>
-      {notice.body ? <ActionControl action="notifications.card"><button type="button" className="work-copy" data-action="read-notice" data-tooltip={paneWords} data-tooltip-overflow="span" aria-label={`${paneWords}. Read it`} onClick={() => setReading(true)}><span>{paneWords}</span></button></ActionControl>
+      {notice.body ? <ActionControl action="notifications.card"><OpenArea className="work-copy" data-action="read-notice" data-tooltip={paneWords} data-tooltip-overflow="span" aria-label={`${paneWords}. Read it`} onClick={() => setReading(true)}><span>{paneWords}</span></OpenArea></ActionControl>
         : <span className="work-copy" data-tooltip={paneWords} data-tooltip-overflow="span"><span>{paneWords}</span></span>}
       <span className="work-actions">
         {time ? <time className="work-countdown" title={sentTitle}>{time}</time> : null}
         {link && !held ? <ShellLink className="button-secondary button-compact" data-action="open-link" href={link} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
-        {notice.action && onAction ? <ActionControl action="settings.open"><button type="button" className="button-inverted button-compact" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button></ActionControl> : null}
-        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="button-secondary button-compact" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>{dismissLabel}</button></ActionControl> : null}
+        {notice.action && onAction ? <ActionControl action="settings.open"><ActionButton kind="inverted" compact data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</ActionButton></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notifications.card"><ActionButton kind="secondary" compact data-action="dismiss-notice" disabled={held} onClick={onDismiss}>{dismissLabel}</ActionButton></ActionControl> : null}
         {menu}
       </span>
       {detail}
@@ -157,12 +160,12 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
     ) : (
       <>
         {tapOpensAction
-          ? <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="open-notice-target" aria-label={centerWords} onClick={onTapBody}>
+          ? <ActionControl action="notifications.card"><OpenArea className="center-card-body center-card-title" data-action="open-notice-target" aria-label={centerWords} onClick={onTapBody}>
               <span>{centerWords}</span>
-            </button></ActionControl>
-          : <ActionControl action="notifications.card"><button type="button" className="center-card-body center-card-title" data-action="read-notice" aria-label={`${centerWords}. Read it`} onClick={() => setReading(true)}>
+            </OpenArea></ActionControl>
+          : <ActionControl action="notifications.card"><OpenArea className="center-card-body center-card-title" data-action="read-notice" aria-label={`${centerWords}. Read it`} onClick={() => setReading(true)}>
               <span>{centerWords}</span>
-            </button></ActionControl>}
+            </OpenArea></ActionControl>}
         <ScrollableMessage contentKey={notice.body}>
           {notice.body ? <span className="center-card-note">{notice.body}</span> : null}
         </ScrollableMessage>
@@ -170,11 +173,11 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
     )}
     <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
       {hasFooter ? <div className="center-card-actions">
-        {showAction ? <ActionControl action="settings.open"><button type="button" className="work-icon-action work-choice primary" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</button></ActionControl> : null}
+        {showAction ? <ActionControl action="settings.open"><CardButton className="primary" data-action="notice-action" disabled={held} onClick={onAction}>{actionLabel}</CardButton></ActionControl> : null}
         {showOpenLink ? <ShellLink className="work-icon-action work-choice" data-action="open-link" href={link!} target="_blank" rel="noopener noreferrer" onClick={onOpenLink}>Open link</ShellLink> : null}
-        {showReadIt ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="read-notice-action" onClick={() => setReading(true)}>Read it</button></ActionControl> : null}
-        {showMarkRead ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="mark-read" disabled={held} onClick={onMarkRead}>Mark read</button></ActionControl> : null}
-        {onDismiss ? <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={held} onClick={onDismiss}>{dismissLabel}</button></ActionControl> : null}
+        {showReadIt ? <ActionControl action="notifications.card"><CardButton data-action="read-notice-action" onClick={() => setReading(true)}>Read it</CardButton></ActionControl> : null}
+        {showMarkRead ? <ActionControl action="notifications.card"><CardButton data-action="mark-read" disabled={held} onClick={onMarkRead}>Mark read</CardButton></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notifications.card"><CardButton data-action="dismiss-notice" disabled={held} onClick={onDismiss}>{dismissLabel}</CardButton></ActionControl> : null}
       </div> : null}
     </div>
     {detail}
