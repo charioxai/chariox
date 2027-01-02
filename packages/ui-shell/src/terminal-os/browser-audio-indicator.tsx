@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1264: System bar & phone bar speaker indicator when Room Browser audio is playing, with 1-click mute and jump-to-desk.
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
@@ -84,20 +85,19 @@ export const BrowserAudioPill = memo(function BrowserAudioPill({
       role="group"
       aria-label="Playing browser audio"
     >
-      <button
+      <ToolbarButton
         ref={trigger}
-        type="button"
         className="browser-audio-pill-main"
         data-action="browser-audio-menu"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={hasHiddenDesk ? `Browser audio playing on hidden desk: ${summary}` : `Browser audio playing: ${summary}`}
+        label={hasHiddenDesk ? `Browser audio playing on hidden desk: ${summary}` : `Browser audio playing: ${summary}`}
         title={hasHiddenDesk ? `Audio playing on hidden desk (${summary})` : `Audio playing (${summary})`}
         onClick={() => setOpen(prev => !prev)}
       >
         <span className="browser-audio-icon" aria-hidden="true"><Icon name="speaker" /></span>
         {compact ? null : <span className="browser-audio-label">{summary}</span>}
-      </button>
+      </ToolbarButton>
       {compact ? null : (
         <ToolbarButton
           className="browser-audio-pill-mute"
@@ -118,8 +118,7 @@ export const BrowserAudioPill = memo(function BrowserAudioPill({
           <div className="browser-audio-menu-list">
             {sources.map(source => (
               <div key={source.entry.key} className="browser-audio-menu-row" data-audio-row={source.entry.tabId}>
-                <button
-                  type="button"
+                <OpenArea
                   role="menuitem"
                   className="browser-audio-menu-show"
                   data-action="browser-audio-show"
@@ -133,13 +132,12 @@ export const BrowserAudioPill = memo(function BrowserAudioPill({
                     <strong>{source.entry.title}</strong>
                     <small>{source.deskLabel}{source.hiddenDesk ? " · Hidden desk" : source.windowMinimized ? " · Minimized" : ""}</small>
                   </span>
-                </button>
-                <button
-                  type="button"
+                </OpenArea>
+                <ToolbarButton
                   role="menuitem"
                   className="browser-audio-menu-mute"
                   data-action="browser-audio-mute-one"
-                  aria-label={`Mute ${source.entry.title}`}
+                  label={`Mute ${source.entry.title}`}
                   title="Mute tab"
                   onClick={() => {
                     if (sources.length <= 1) setOpen(false)
@@ -148,16 +146,16 @@ export const BrowserAudioPill = memo(function BrowserAudioPill({
                 >
                   <Icon name="speaker-off" />
                   <span>Mute</span>
-                </button>
+                </ToolbarButton>
               </div>
             ))}
           </div>
           {sources.length > 1 || compact ? (
-            <button
-              type="button"
+            <ToolbarButton
               role="menuitem"
               className="browser-audio-menu-mute-all"
               data-action="mute-browser-audio"
+              label={sources.length > 1 ? "Mute all" : "Mute"}
               onClick={() => {
                 setOpen(false)
                 onMuteAll()
@@ -165,7 +163,7 @@ export const BrowserAudioPill = memo(function BrowserAudioPill({
             >
               <Icon name="speaker-off" />
               <span>{sources.length > 1 ? "Mute all" : "Mute"}</span>
-            </button>
+            </ToolbarButton>
           ) : null}
         </div>,
         portalHost,

@@ -3,6 +3,7 @@
 // The first microphone click offers setup once for this kernel and device. Later changes belong in Settings.
 export { DictationBanner } from "./dictation-banner.js"
 export { DictationWaveform } from "./dictation-waveform.js"
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import type { KernelDictation, KernelId } from "@chariox/terminal-domain"
 import { followDictationModel, type DictationModelView } from "@chariox/terminal-domain/dictation"
@@ -46,9 +47,9 @@ export const DictationModelMenu = memo(function DictationModelMenu({ dictation, 
   return <DictationMenu trigger={trigger} label="Dictation setup" close={close} busy={view.kind === "checking" || view.kind === "downloading"}>
     {view.kind === "downloading" ? <p className="menu-status-note" role="status">Downloading dictation model {view.percent}%</p> : null}
     {view.kind !== "downloading" ? <>
-      <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="download-dictation-model" disabled={sizeBytes === null || view.kind === "checking"} onClick={() => { if (downloading.current) return; downloading.current = true; setView({ kind: "checking" }); callbacks.current.chosen(); follow.current?.agree() }}><span>On this machine{sizeBytes === null ? view.kind === "checking" && lateCheck ? " (checking the size…)" : "" : ` (downloads ${Math.round(sizeBytes / 1_048_576)} MiB)`}</span></button>
-      <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="dictation-services" onClick={() => { callbacks.current.chosen(); callbacks.current.settings() }}><span>Use OpenAI or ElevenLabs…</span></button>
+      <NavRowButton className="nav-row-primary" role="menuitem" data-action="download-dictation-model" disabled={sizeBytes === null || view.kind === "checking"} onClick={() => { if (downloading.current) return; downloading.current = true; setView({ kind: "checking" }); callbacks.current.chosen(); follow.current?.agree() }}><span>On this machine{sizeBytes === null ? view.kind === "checking" && lateCheck ? " (checking the size…)" : "" : ` (downloads ${Math.round(sizeBytes / 1_048_576)} MiB)`}</span></NavRowButton>
+      <NavRowButton className="nav-row-primary" role="menuitem" data-action="dictation-services" onClick={() => { callbacks.current.chosen(); callbacks.current.settings() }}><span>Use OpenAI or ElevenLabs…</span></NavRowButton>
     </> : null}
-    <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="close-dictation-model" onClick={close}><span>{view.kind === "downloading" ? "Hide" : "Not now"}</span></button>
+    <NavRowButton className="nav-row-primary" role="menuitem" data-action="close-dictation-model" onClick={close}><span>{view.kind === "downloading" ? "Hide" : "Not now"}</span></NavRowButton>
   </DictationMenu>
 })

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Variant + Speed / Service Tier menu, shared by Room and New Room prompt footers.
+import { MenuChoice } from "../design-system/MenuChoice.js"
 import { memo, useMemo, useRef } from "react"
 import { createPortal } from "react-dom"
 import { formatServiceTierLabel, serviceTierChoices, type KernelLaunch, type ProfileChoice, type ProviderModelServiceTier } from "@chariox/terminal-domain"
@@ -100,19 +101,18 @@ export const VariantChooser = memo(function VariantChooser({
             {variants.map(choice => {
               const selected = choice.value === selectedVariant || choice.label === selectedVariant
               return (
-                <ActionControl key={choice.value} action="agent.setting"><button
+                <ActionControl key={choice.value} action="agent.setting"><MenuChoice
                   data-value={choice.value}
-                  type="button"
                   role="menuitemradio"
                   aria-checked={selected}
                   data-tooltip={choice.label}
                   data-tooltip-overflow="span"
-                  className={`agent-option-choice${selected ? " selected" : ""}`}
+                  className={selected ? "selected" : undefined}
                   disabled={busy}
                   onClick={() => { onChooseVariant(choice.value); anchor.focus() }}
                 >
                   <span>{choice.label}</span>
-                </button></ActionControl>
+                </MenuChoice></ActionControl>
               )
             })}
           </div>
@@ -121,49 +121,46 @@ export const VariantChooser = memo(function VariantChooser({
           <div className={`variant-chooser-section${hasVariants ? " variant-chooser-section-divided" : ""}`} role="group" aria-label="Speed">
             <div className="choice-section-label">Speed</div>
             {showProviderDefault ? (
-              <ActionControl action="agent.setting"><button
-                type="button"
+              <ActionControl action="agent.setting"><MenuChoice
                 role="menuitemradio"
                 aria-checked={providerDefaultSelected}
                 data-service-tier=""
                 data-value=""
-                className={`agent-option-choice${providerDefaultSelected ? " selected" : ""}`}
+                className={providerDefaultSelected ? "selected" : undefined}
                 disabled={busy}
                 onClick={() => { onChooseServiceTier(""); anchor.focus() }}
               >
                 <span>Provider default</span>
-              </button></ActionControl>
+              </MenuChoice></ActionControl>
             ) : null}
-            <ActionControl action="agent.setting"><button
-              type="button"
+            <ActionControl action="agent.setting"><MenuChoice
               role="menuitemradio"
               aria-checked={standardSelected}
               data-service-tier="standard"
               data-value="standard"
-              className={`agent-option-choice${standardSelected ? " selected" : ""}`}
+              className={standardSelected ? "selected" : undefined}
               disabled={busy}
               onClick={() => { onChooseServiceTier("standard"); anchor.focus() }}
             >
               <span>Standard</span>
-            </button></ActionControl>
+            </MenuChoice></ActionControl>
             {serviceTiers.map(tier => {
               const selected = selectedServiceTier === tier.id
               return (
-                <ActionControl key={tier.id} action="agent.setting"><button
-                  type="button"
+                <ActionControl key={tier.id} action="agent.setting"><MenuChoice
                   role="menuitemradio"
                   aria-checked={selected}
                   data-service-tier={tier.id}
                   data-value={tier.id}
                   data-tooltip={tier.name}
                   data-tooltip-overflow="span"
-                  className={`agent-option-choice${selected ? " selected" : ""}`}
+                  className={selected ? "selected" : undefined}
                   disabled={busy || !supportsServiceTier}
                   onClick={() => { onChooseServiceTier(tier.id); anchor.focus() }}
                 >
                   <Icon name="bolt" />
                   <span>{tier.name}</span>
-                </button></ActionControl>
+                </MenuChoice></ActionControl>
               )
             })}
           </div>
