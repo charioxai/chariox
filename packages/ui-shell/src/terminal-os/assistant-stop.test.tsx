@@ -59,7 +59,9 @@ for (const width of [1440, 390]) {
       for (const kernel of kernels) kernel.setStatus({ state: "ready", protocol: 1041 })
 
       const key = `${host.kernelId}/asst-1`
-      const spinner = `[data-assistant-item="${key}"] .agent-dot.working`
+      const spinner = width === 390
+        ? `[data-assistant-footer-name] .agent-dot.working`
+        : `[data-assistant-item="${key}"] .agent-dot.working`
       const desktop = scenario === "beside a Room"
         ? openWindow(initialShellState(), { id: "", kind: "room", title: "Release", kernel: "k1", roomId: "room-1" })
         : initialShellState()
@@ -119,7 +121,10 @@ for (const width of [1440, 390]) {
       assert.equal(host.assistants[0]?.activity, "idle")
       assert.equal(page.doc.querySelector(spinner), null)
       assert.ok(page.doc.querySelector(send))
-      if (scenario === "two working assistants") assert.ok(page.doc.querySelector('[data-assistant-item="k1/asst-2"] .agent-dot.working'))
+      if (scenario === "two working assistants") {
+        if (width === 390) await page.click('[data-action="toggle-assistants-panel"]')
+        assert.ok(page.doc.querySelector('[data-assistant-item="k1/asst-2"] .agent-dot.working'))
+      }
       await page.dispose()
     })
   }
@@ -174,7 +179,9 @@ for (const width of [1440, 390]) {
       for (const kernel of kernels) kernel.setStatus({ state: "ready", protocol: 1041 })
 
       const key = `${host.kernelId}/asst-1`
-      const spinner = `[data-assistant-item="${key}"] .agent-dot.working`
+      const spinner = width === 390
+        ? `[data-assistant-footer-name] .agent-dot.working`
+        : `[data-assistant-item="${key}"] .agent-dot.working`
       const shell = openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: key })
       const page = await mount(t, {
         compact: width === 390, entries, kernels, storage: memoryStorage(), shell,

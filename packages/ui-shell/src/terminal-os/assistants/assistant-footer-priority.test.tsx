@@ -126,9 +126,23 @@ test("row 3055: Assistants footer prioritizes assistant name over machine name s
     /@container\s+assistant-footer-machine\s*\(max-width:/,
     "hides clipped machine dot/fragment cleanly once machine shrinks past minimum readable width",
   )
+  const phoneMediaStart = assistantsStyles.indexOf("@media (max-width: 700px)")
+  assert.notEqual(phoneMediaStart, -1, "defines a phone @media (max-width: 700px) block")
+  const openBrace = assistantsStyles.indexOf("{", phoneMediaStart)
+  let depth = 0
+  let closeBrace = -1
+  for (let i = openBrace; i < assistantsStyles.length; i += 1) {
+    if (assistantsStyles[i] === "{") depth += 1
+    else if (assistantsStyles[i] === "}") {
+      depth -= 1
+      if (depth === 0) { closeBrace = i; break }
+    }
+  }
+  assert.notEqual(closeBrace, -1, "closes the phone @media (max-width: 700px) block")
+  const phoneMediaBlock = assistantsStyles.slice(openBrace + 1, closeBrace)
   assert.match(
-    assistantsStyles,
-    /@media\s*\(max-width:\s*700px\)\s*\{[^}]*\.assistants-window\s*\{[^}]*padding-bottom:\s*var\(--phone-prompt-reserve/,
+    phoneMediaBlock,
+    /\.assistants-window\s*\{[^}]*padding-bottom:\s*var\(--phone-prompt-reserve/,
     "reserves phone prompt bar height below .assistants-window so the Assistants footer sits visible above the floating prompt bar on phones",
   )
 })
