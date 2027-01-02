@@ -961,6 +961,20 @@ impl<'a> ProviderOutputPumpContext<'a> {
                         prompt.id(),
                         &poll_result.background_notifications,
                     )?;
+                let leased_claimed: Vec<String> = poll_result
+                    .claimed_steer_prompt_ids
+                    .iter()
+                    .filter_map(|id| id.strip_prefix("leased-steer:").map(str::to_string))
+                    .collect();
+                if !leased_claimed.is_empty() {
+                    self.app
+                        .durable_state_store()
+                        .record_provider_claimed_steers(
+                            provider_run_id,
+                            prompt.id(),
+                            &leased_claimed,
+                        )?;
+                }
             }
         }
         self.mark_resolved_external_provider_session_attached(&provider_run);

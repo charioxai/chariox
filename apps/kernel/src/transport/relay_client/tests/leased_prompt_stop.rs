@@ -163,6 +163,7 @@ fn rest_of_first_turn(
                     })
                     .into_iter()
                     .collect(),
+                claimed_steer_prompt_ids: Vec::new(),
             },
         ),
         projection_sequence: Some(1),
@@ -247,6 +248,7 @@ impl Worker {
                     output_chunks: output_chunks.unwrap_or_default(),
                     notices: Vec::new(),
                     completions: completion.into_iter().collect(),
+                    claimed_steer_prompt_ids: Vec::new(),
                 },
             ),
             projection_sequence,
@@ -3342,6 +3344,7 @@ fn row2598_unaccepted_projection_does_not_acknowledge_unless_stopped_run_note_wr
                 home_prompt_id: Some("stopped-prompt-1".to_string()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         let make_authority = || crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
             peer: crate::runtime::relay_peer_authority::test_peer_authority(
@@ -3994,6 +3997,7 @@ fn row3096_unaccepted_projection_does_not_acknowledge_unless_stopped_run_note_wr
                 home_prompt_id: Some("stopped-prompt-1".to_string()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         let make_authority = || crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
             peer: crate::runtime::relay_peer_authority::test_peer_authority(
@@ -4117,6 +4121,7 @@ fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_cras
                     home_prompt_id: Some(prompt_id.to_string()),
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             }
         };
         let make_authority = || crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
@@ -4388,6 +4393,7 @@ fn row3096_retried_post_ack_error_still_dispatches_promoted_waiting_message() {
                 home_prompt_id: Some(first.clone()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
 
         let result = state
@@ -4517,6 +4523,7 @@ fn row3096_notification_and_unsettled_turn_never_discharge_stop_or_ack() {
                     home_prompt_id: Some(active_prompt.clone()),
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             };
         state
             .project_drained_remote_runtime_projection(
@@ -4578,6 +4585,7 @@ fn row3096_notification_and_unsettled_turn_never_discharge_stop_or_ack() {
                 home_prompt_id: Some("stopped-prompt-notif".to_string()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         state
             .project_drained_remote_runtime_projection(
@@ -4621,6 +4629,7 @@ fn row3096_notification_and_unsettled_turn_never_discharge_stop_or_ack() {
                     home_prompt_id: Some("stopped-prompt-notif".to_string()),
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             };
         state
             .project_drained_remote_runtime_projection(
@@ -4702,6 +4711,7 @@ fn row3096_two_store_redelivery_race_merges_noted_stopped_into_active_retry() {
                 home_prompt_id: Some("stopped-prompt-race".to_string()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         let make_authority = || crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
             peer: crate::runtime::relay_peer_authority::test_peer_authority(

@@ -283,6 +283,8 @@ fn initialize_antigravity_runtime_inner(
         stdout_closed: false,
         exit_reported: false,
         steer_channel,
+        pending_claimed_steer_prompt_ids: Vec::new(),
+        pending_continuation_steer_prompt_ids: Vec::new(),
         native_approval_origin: None,
         tool_calls: std::collections::BTreeMap::new(),
         last_background_tool_id: None,
@@ -430,12 +432,33 @@ pub fn submit_antigravity_prompt(
     Ok(())
 }
 
+fn collect_claimed_steers_into_state(state: &mut AntigravityRuntimeState) {
+    let Some(channel) = state.steer_channel.as_ref() else {
+        return;
+    };
+    for prompt_id in channel.take_claimed_steer_prompt_ids() {
+        if !state
+            .pending_claimed_steer_prompt_ids
+            .iter()
+            .any(|existing| existing == &prompt_id)
+        {
+            state.pending_claimed_steer_prompt_ids.push(prompt_id);
+        }
+    }
+}
+
 pub fn abort_antigravity_turn(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
 ) -> Result<(), DaemonError> {
     clear_handed_over_timers(run.id());
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.discard_pending_steers();
+        channel.clear_continuation_paused();
+        channel.clear_turn_pause_markers();
+    }
     let Some(active_req_id) = state.active_prompt_request_id else {
+        collect_claimed_steers_into_state(state);
         return Ok(());
     };
     state.cancel_requested_at = Some(Instant::now());
@@ -443,11 +466,6 @@ pub fn abort_antigravity_turn(
         // Stopped before its prompt continued it here: its answer to the cancel must be read.
         #[cfg(unix)]
         state.output.release();
-    }
-    if let Some(channel) = state.steer_channel.as_ref() {
-        channel.clear_pending();
-        channel.clear_continuation_paused();
-        channel.clear_turn_pause_markers();
     }
     let cancel_result = match state.session_id.clone() {
         Some(session_id) => {
@@ -477,6 +495,7 @@ pub fn abort_antigravity_turn(
                 && msg.get("method").is_none()
         }) {
             state.buffered_messages.remove(pos);
+            collect_claimed_steers_into_state(state);
             clear_active_antigravity_turn(state);
             state.result_number = state.result_number.saturating_add(1);
             return Ok(());
@@ -490,6 +509,7 @@ pub fn abort_antigravity_turn(
                 if value.get("id").and_then(Value::as_u64) == Some(active_req_id)
                     && value.get("method").is_none()
                 {
+                    collect_claimed_steers_into_state(state);
                     clear_active_antigravity_turn(state);
                     state.result_number = state.result_number.saturating_add(1);
                     return Ok(());
@@ -596,7 +616,7 @@ pub fn drain_antigravity_events(
                             report_undelivered_steers(&mut batch, unclaimed.len(), None);
                         }
                     } else if let Some(channel) = state.steer_channel.as_ref() {
-                        channel.clear_pending();
+                        channel.discard_pending_steers();
                     }
                 } else if !status.success() && !was_cancelling {
                     crate::logging::warn_with_fields(
@@ -614,6 +634,9 @@ pub fn drain_antigravity_events(
             Err(error) => {
                 state.exit_reported = true;
                 state.stdout_closed = true;
+                if let Some(channel) = state.steer_channel.as_ref() {
+                    channel.discard_pending_steers();
+                }
                 let had_active = state.active_prompt_request_id.is_some();
                 clear_active_antigravity_turn(state);
                 crate::logging::warn_with_fields(
@@ -677,6 +700,17 @@ pub fn drain_antigravity_events(
             }
         } else if state.active_prompt_request_id.is_some() {
             reconcile_antigravity_turn_lifecycle(run, state, &mut batch);
+        }
+    }
+
+    collect_claimed_steers_into_state(state);
+    for prompt_id in state.pending_claimed_steer_prompt_ids.drain(..) {
+        if !batch
+            .claimed_steer_prompt_ids
+            .iter()
+            .any(|existing| existing == &prompt_id)
+        {
+            batch.claimed_steer_prompt_ids.push(prompt_id);
         }
     }
 
@@ -1443,6 +1477,17 @@ fn settle_schedule_paused_antigravity_turn(
                     });
             match resume_delivery {
                 Ok(next_request_id) => {
+                    state.pending_continuation_steer_prompt_ids = unclaimed
+                        .iter()
+                        .filter_map(|steer| {
+                            steer
+                                .prompt_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect();
                     let handed_over_count = timers.len();
                     record_handed_over_timers(run.id(), timers);
                     crate::logging::info_with_fields(
@@ -1455,6 +1500,17 @@ fn settle_schedule_paused_antigravity_turn(
                         }),
                     );
                     state.active_prompt_request_id = Some(next_request_id);
+                    state.active_tool_ids.clear();
+                    state.last_background_tool_id = None;
+                    state.continuation_paused_tool_id = None;
+                    state.active_real_background_tools.clear();
+                    state.active_schedule_calls.clear();
+                    state.last_turn_progress_ms = 0;
+                    state.yield_requested = false;
+                    state.turn_emitted_assistant_output = false;
+                    state.turn_error_banner = None;
+                    state.turn_segments.reset();
+                    state.last_turn_usage_used = None;
                     return;
                 }
                 Err(error) => {
@@ -1531,6 +1587,7 @@ fn settle_idle_stopped_antigravity_turn(
         return;
     }
     if state.turn_emitted_assistant_output && unclaimed.is_empty() {
+        super::events::flush_pending_continuation_steers(state, batch);
         let message_id = state
             .session_id
             .as_ref()
@@ -1633,6 +1690,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_schedule_calls.clear();
     state.last_turn_progress_ms = 0;
     state.yield_requested = false;
+    state.pending_continuation_steer_prompt_ids.clear();
 }
 
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
@@ -1661,7 +1719,7 @@ fn release_antigravity_resources_for_restart(
 
 fn retire_antigravity_child(run: &RuntimeProviderRun, state: &mut AntigravityRuntimeState) {
     if let Some(channel) = state.steer_channel.as_ref() {
-        channel.clear_pending();
+        channel.discard_pending_steers();
         channel.clear_stop_allowed();
         channel.clear_continuation_paused();
         channel.clear_turn_pause_markers();
@@ -1669,6 +1727,10 @@ fn retire_antigravity_child(run: &RuntimeProviderRun, state: &mut AntigravityRun
     release_antigravity_resources_for_restart(run, state);
     let domain_run = state.domain_run.take();
     stop_child(&mut state.child, domain_run.as_ref(), false);
+    collect_claimed_steers_into_state(state);
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.clear_claimed_dir_after_child_exit();
+    }
     clear_active_antigravity_turn(state);
     state.stdout_closed = true;
     state.exit_reported = true;
@@ -1758,6 +1820,9 @@ fn restart_antigravity_child(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
 ) -> Result<(), DaemonError> {
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.discard_pending_steers();
+    }
     if let Some(previous_session_id) = state.session_id.take() {
         state.pending_resume_session_id = Some(previous_session_id);
     }
@@ -1770,6 +1835,10 @@ fn restart_antigravity_child(
     release_antigravity_resources_for_restart(run, state);
     let previous_domain_run = state.domain_run.take();
     stop_child(&mut state.child, previous_domain_run.as_ref(), false);
+    collect_claimed_steers_into_state(state);
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.clear_claimed_dir_after_child_exit();
+    }
     let spawn_gate = state.spawn_gate.clone();
     let (child, stdin, output, domain_run, resources) = spawn_gate.start(|| {
         spawn_antigravity_child(

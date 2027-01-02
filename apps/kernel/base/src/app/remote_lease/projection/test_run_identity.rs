@@ -196,6 +196,7 @@ fn assert_home_run_identity(native: bool) {
                         provider_termination: None,
                     }]
                 },
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .unwrap();

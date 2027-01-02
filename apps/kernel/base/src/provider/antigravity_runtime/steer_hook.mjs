@@ -14,6 +14,7 @@ const hookRoot =
   dirname(dirname(fileURLToPath(import.meta.url)));
 const pendingDir = join(hookRoot, "pending");
 const claimedDir = join(hookRoot, "claimed");
+const takenDir = join(hookRoot, "taken");
 const stopAllowedPath = join(hookRoot, "stop-allowed");
 const continuationPausedPath = join(hookRoot, "continuation-paused");
 const bounceOnPausePath = join(hookRoot, "bounce-on-pause");
@@ -112,6 +113,40 @@ function formatStopReason(steers) {
   return parts.join("\n\n");
 }
 
+function hasSteerContent(steer) {
+  return (
+    (typeof steer.systemMessage === "string" &&
+      steer.systemMessage.trim().length > 0) ||
+    (typeof steer.userMessage === "string" && steer.userMessage.length > 0)
+  );
+}
+
+function recordClaimedSteers(steers) {
+  for (const steer of steers) {
+    if (!hasSteerContent(steer)) {
+      continue;
+    }
+    const promptId =
+      typeof steer.promptId === "string" ? steer.promptId.trim() : "";
+    if (!promptId) {
+      continue;
+    }
+    const suffix = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2)}`;
+    const tmp = join(takenDir, `.tmp-${suffix}.json`);
+    const dst = join(takenDir, `${suffix}.json`);
+    try {
+      writeFileSync(tmp, JSON.stringify({ promptId }));
+      renameSync(tmp, dst);
+    } catch {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure during shutdown.
+      }
+    }
+  }
+}
+
 function emit(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
@@ -147,12 +182,20 @@ const eventName =
 if (eventName === "PreInvocation") {
   clearStopAllowed();
   clearContinuationPaused();
-  const steps = buildInjectSteps(claimPendingSteers());
+  const steers = claimPendingSteers();
+  const steps = buildInjectSteps(steers);
+  if (steps.length > 0) {
+    recordClaimedSteers(steers);
+  }
   emit(steps.length > 0 ? { injectSteps: steps } : {});
 } else if (eventName === "PostInvocation") {
   clearStopAllowed();
   clearContinuationPaused();
-  const steps = buildInjectSteps(claimPendingSteers());
+  const steers = claimPendingSteers();
+  const steps = buildInjectSteps(steers);
+  if (steps.length > 0) {
+    recordClaimedSteers(steers);
+  }
   emit(
     steps.length > 0
       ? { injectSteps: steps, terminationBehavior: "force_continue" }
@@ -166,8 +209,10 @@ if (eventName === "PreInvocation") {
   const isFinalStop =
     input.fullyIdle !== false && input.continuationActive !== true;
   if (canContinue) {
-    const reason = formatStopReason(claimPendingSteers());
+    const steers = claimPendingSteers();
+    const reason = formatStopReason(steers);
     if (reason.length > 0) {
+      recordClaimedSteers(steers);
       clearStopAllowed();
       clearContinuationPaused();
       emit({ decision: "continue", reason });
@@ -219,8 +264,10 @@ if (eventName === "PreInvocation") {
       // Hook directory was removed during shutdown.
     }
     if (canContinue) {
-      const lateReason = formatStopReason(claimPendingSteers());
+      const lateSteers = claimPendingSteers();
+      const lateReason = formatStopReason(lateSteers);
       if (lateReason.length > 0) {
+        recordClaimedSteers(lateSteers);
         clearContinuationPaused();
         emit({ decision: "continue", reason: lateReason });
         process.exit(0);
@@ -240,8 +287,10 @@ if (eventName === "PreInvocation") {
   }
 
   if (canContinue) {
-    const lateReason = formatStopReason(claimPendingSteers());
+    const lateSteers = claimPendingSteers();
+    const lateReason = formatStopReason(lateSteers);
     if (lateReason.length > 0) {
+      recordClaimedSteers(lateSteers);
       clearStopAllowed();
       emit({ decision: "continue", reason: lateReason });
       process.exit(0);

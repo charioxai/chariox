@@ -147,6 +147,7 @@ fn apply_session_update(
                     reconcile_superseded_active_tools(state, batch);
                     if !state.turn_emitted_assistant_output {
                         if let Some(provider_error) = extract_antigravity_warning_error(&text) {
+                            state.pending_continuation_steer_prompt_ids.clear();
                             batch.explicit_provider_error = true;
                             if let Some(existing) = batch.terminal_failure.take() {
                                 batch.terminal_failure =
@@ -165,6 +166,9 @@ fn apply_session_update(
                                 .then(|| agy_standalone_error_banner(&text))
                                 .flatten()
                         });
+                        if state.turn_error_banner.is_none() {
+                            flush_pending_continuation_steers(state, batch);
+                        }
                     }
                     let merge_key = state
                         .turn_segments
@@ -181,6 +185,7 @@ fn apply_session_update(
             if let Some(text) = extract_content_text(update.get("content")) {
                 if !text.is_empty() {
                     state.turn_error_banner = None;
+                    flush_pending_continuation_steers(state, batch);
                     reconcile_superseded_active_tools(state, batch);
                     let merge_key = state
                         .turn_segments
@@ -195,6 +200,7 @@ fn apply_session_update(
         }
         "tool_call" | "tool_call_update" => {
             state.turn_error_banner = None;
+            flush_pending_continuation_steers(state, batch);
             state.turn_segments.mark_interleaved_event();
             track_active_tool(state, kind, update);
             emit_tool_update(&mut state.tool_calls, update, batch);
@@ -242,6 +248,27 @@ fn apply_session_update(
     }
 }
 
+pub(super) fn flush_pending_continuation_steers(
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    if state.pending_continuation_steer_prompt_ids.is_empty() {
+        return;
+    }
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.record_continuation_steers(&state.pending_continuation_steer_prompt_ids);
+    }
+    for prompt_id in state.pending_continuation_steer_prompt_ids.drain(..) {
+        if !batch
+            .claimed_steer_prompt_ids
+            .iter()
+            .any(|existing| existing == &prompt_id)
+        {
+            batch.claimed_steer_prompt_ids.push(prompt_id);
+        }
+    }
+}
+
 fn apply_prompt_response(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
@@ -262,15 +289,17 @@ fn apply_prompt_response(
 
     if has_error || provider_cancelled || was_cancelling {
         state.pending_hidden_base = None;
+        state.pending_continuation_steer_prompt_ids.clear();
     } else if message.get("result").is_some() {
         if let Some(delivered) = state.pending_hidden_base.take() {
             state.delivered_hidden_base = Some(delivered);
         }
+        flush_pending_continuation_steers(state, batch);
     }
 
     if was_cancelling {
         if let Some(channel) = state.steer_channel.as_ref() {
-            channel.clear_pending();
+            channel.discard_pending_steers();
         }
     } else {
         let unclaimed = state
@@ -302,6 +331,17 @@ fn apply_prompt_response(
                             }),
                         ) {
                             Ok(next_request_id) => {
+                                state.pending_continuation_steer_prompt_ids = unclaimed
+                                    .iter()
+                                    .filter_map(|steer| {
+                                        steer
+                                            .prompt_id
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|value| !value.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                    .collect();
                                 state.active_prompt_request_id = Some(next_request_id);
                                 state.active_tool_ids.clear();
                                 state.last_background_tool_id = None;
@@ -311,6 +351,7 @@ fn apply_prompt_response(
                                 state.last_turn_progress_ms = 0;
                                 state.yield_requested = false;
                                 state.turn_emitted_assistant_output = false;
+                                state.turn_error_banner = None;
                                 state.turn_segments.reset();
                                 state.last_turn_usage_used = None;
                                 return;

@@ -327,3 +327,212 @@ fn shown_successful_source_outcomes_still_settle_on_receipt() {
         assert_eq!(row(&f.store, event.sequence).state, "handled", "{kind}");
     }
 }
+
+#[test]
+fn row3324_claim_steer_marks_shown_and_settles_while_unclaimed_reverts_on_cancel() {
+    let f = Fixture::new();
+    f.begin("turn-1");
+    let mut msg1 = occurrence(
+        ROOM,
+        AGENT,
+        "peer-a",
+        "m1",
+        "message",
+        serde_json::json!({"message": "first urgent"}),
+    );
+    msg1.urgent = true;
+    let Outcome::Event(msg1) = f.apply(Operation::Occur(msg1)) else {
+        panic!("msg1");
+    };
+    let mut msg2 = occurrence(
+        ROOM,
+        AGENT,
+        "peer-b",
+        "m2",
+        "message",
+        serde_json::json!({"message": "second urgent"}),
+    );
+    msg2.urgent = true;
+    let Outcome::Event(msg2) = f.apply(Operation::Occur(msg2)) else {
+        panic!("msg2");
+    };
+
+    // Steer msg1 WITHOUT pre-send MarkShown (positive-claim model): Receipt("accepted") leaves it
+    // `accepted` (not `acknowledged`) until ClaimSteer arrives.
+    let steer1 = "steer-claimed-1";
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg1.sequence,
+        prompt: steer1.into(),
+        target: Some("turn-1".into()),
+        run: Some("run-1".into()),
+        now: 10,
+        work: None,
+        through: msg1.sequence,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg1.sequence,
+        state: "accepted".into(),
+        now: 11,
+    });
+    assert_eq!(row(&f.store, msg1.sequence).state, "accepted");
+
+    // Steer msg2 WITHOUT pre-send MarkShown, and never claim it.
+    let steer2 = "steer-unclaimed-2";
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg2.sequence,
+        prompt: steer2.into(),
+        target: Some("turn-1".into()),
+        run: Some("run-1".into()),
+        now: 12,
+        work: None,
+        through: msg2.sequence,
+    });
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg2.sequence,
+        state: "accepted".into(),
+        now: 13,
+    });
+    assert_eq!(row(&f.store, msg2.sequence).state, "accepted");
+
+    // Positive claim for steer1 marks msg1 shown and acknowledges it.
+    let Outcome::ClaimedSteers(claimed) = f.apply(Operation::ClaimSteer {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        prompt_id: steer1.into(),
+        now: 14,
+    }) else {
+        panic!("expected ClaimedSteers");
+    };
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].sequence, msg1.sequence);
+    assert_eq!(row(&f.store, msg1.sequence).state, "acknowledged");
+    assert_eq!(row(&f.store, msg2.sequence).state, "accepted");
+
+    // Cancelling the running turn reverts ONLY unclaimed msg2 back to `pending`, keeping msg1
+    // acknowledged.
+    let task = f
+        .store
+        .agent_turn_task(ROOM, AGENT, "turn-1")
+        .unwrap()
+        .unwrap();
+    f.apply(Operation::CancelTask {
+        task: task.task_id,
+        owner: task.owner_user_id,
+        revision: task.revision,
+    });
+    assert_eq!(row(&f.store, msg1.sequence).state, "acknowledged");
+    let after2 = row(&f.store, msg2.sequence);
+    assert_eq!(after2.state, "pending");
+    assert!(after2.prompt_id.is_none() && after2.target_prompt_id.is_none());
+    assert!(
+        after2.attempted_at_ms.is_some(),
+        "attempted_at_ms stays set so the row rides on the next turn without steer-looping"
+    );
+}
+
+#[test]
+fn row3324_refused_steer_clears_pre_send_shown_without_clearing_inbox_read() {
+    let f = Fixture::new();
+    f.begin("turn-1");
+    let mut msg = occurrence(
+        ROOM,
+        AGENT,
+        "peer-a",
+        "refused-1",
+        "message",
+        serde_json::json!({"message": "rejected before send"}),
+    );
+    msg.urgent = true;
+    let Outcome::Event(msg) = f.apply(Operation::Occur(msg)) else {
+        panic!("msg");
+    };
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg.sequence,
+        prompt: "steer-rejected-1".into(),
+        target: Some("turn-1".into()),
+        run: Some("run-1".into()),
+        now: 10,
+        work: None,
+        through: 0,
+    });
+    read(&f.store, msg.sequence);
+    f.apply(Operation::Receipt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg.sequence,
+        state: "rejected".into(),
+        now: 11,
+    });
+    assert_eq!(row(&f.store, msg.sequence).state, "pending");
+    assert!(
+        !f.store
+            .agent_inbox_event(msg.sequence)
+            .unwrap()
+            .expect("event")
+            .1,
+        "refused steer must clear pre-send shown marker"
+    );
+}
+
+#[test]
+fn claim_steer_while_submitting_returns_event_and_marks_shown() {
+    let f = Fixture::new();
+    f.begin("turn-1");
+    let mut msg = occurrence(
+        ROOM,
+        AGENT,
+        "peer-a",
+        "m-submitting-claim",
+        "message",
+        serde_json::json!({"message": "urgent while submitting"}),
+    );
+    msg.urgent = true;
+    let Outcome::Event(msg) = f.apply(Operation::Occur(msg)) else {
+        panic!("msg");
+    };
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg.sequence,
+        prompt: "steer-submitting-claim-1".into(),
+        target: Some("turn-1".into()),
+        run: Some("run-1".into()),
+        now: 10,
+        work: None,
+        through: 0,
+    });
+    assert_eq!(row(&f.store, msg.sequence).state, "submitting");
+
+    let Outcome::ClaimedSteers(claimed) = f.apply(Operation::ClaimSteer {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        prompt_id: "steer-submitting-claim-1".into(),
+        now: 11,
+    }) else {
+        panic!("expected ClaimedSteers");
+    };
+    assert_eq!(
+        claimed.len(),
+        1,
+        "ClaimSteer while submitting must return the event so record_woken_waits runs"
+    );
+    assert_eq!(claimed[0].sequence, msg.sequence);
+    assert!(
+        f.store
+            .agent_inbox_event(msg.sequence)
+            .unwrap()
+            .expect("event")
+            .1,
+        "ClaimSteer while submitting must mark the row shown"
+    );
+}

@@ -210,6 +210,7 @@ async fn completed_remote_cancellation_recovers_after_active_run_was_cleared() {
                         provider_termination: None,
                         failure: None,
                     }],
+                    claimed_steer_prompt_ids: Vec::new(),
                 },
             ),
         },

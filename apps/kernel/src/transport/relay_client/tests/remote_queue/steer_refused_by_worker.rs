@@ -159,6 +159,7 @@ impl RemoteQueueFixture {
                 home_prompt_id: Some(first.to_string()),
                 provider_termination: None,
             }],
+            claimed_steer_prompt_ids: Vec::new(),
         };
         let encrypted = relay_crypto::encrypt_payload_for_peer(
             &self.config_worker.relay_private_key,

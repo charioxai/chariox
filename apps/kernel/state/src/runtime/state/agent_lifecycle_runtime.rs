@@ -587,6 +587,194 @@ impl KernelRuntimeOwnedState {
         self.end_failed_agent_task_with_reason(room, agent, prompt, run, &outcome.notice())
     }
 
+    /// Applies positive Antigravity steer claim receipts (`prompt_ids`):
+    /// - Leased worker steers (`leased-steer:<home_steer_id>`) are recorded durably against
+    ///   `(provider_run_id, backing_prompt_id)` so `LeasedRuntimeProjection` carries them home.
+    /// - Local/home steers run `Operation::ClaimSteer`, marking them shown, settling rows that
+    ///   settle on receipt, and updating any wait rows they resolved.
+    pub fn apply_claimed_antigravity_steers_owned(
+        &self,
+        room: &str,
+        agent: &str,
+        provider_run_id: Option<&str>,
+        backing_prompt_id: Option<&str>,
+        prompt_ids: &[String],
+    ) -> Vec<ledger::InboxEvent> {
+        if prompt_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut leased_claimed = Vec::new();
+        let mut local_claimed = Vec::new();
+        for prompt_id in prompt_ids {
+            if let Some(home_steer_id) = prompt_id.strip_prefix("leased-steer:") {
+                if !home_steer_id.is_empty()
+                    && !leased_claimed
+                        .iter()
+                        .any(|existing| existing == home_steer_id)
+                {
+                    leased_claimed.push(home_steer_id.to_string());
+                }
+            } else if !prompt_id.is_empty()
+                && !local_claimed.iter().any(|existing| existing == prompt_id)
+            {
+                local_claimed.push(prompt_id.clone());
+            }
+        }
+        let mut committed_prompt_ids = Vec::new();
+        if !leased_claimed.is_empty() {
+            let resolved_run_id = provider_run_id.map(str::to_string).or_else(|| {
+                self.provider_store
+                    .get_run_for_agent(room, agent)
+                    .map(|run| run.id().to_string())
+            });
+            let resolved_prompt_id = backing_prompt_id.map(str::to_string).or_else(|| {
+                self.session_store
+                    .get_session(room)
+                    .ok()
+                    .and_then(|session| {
+                        self.prompt_state_owner
+                            .active_prompt_for_agent(&session, agent)
+                    })
+                    .map(|prompt| prompt.id().to_string())
+            });
+            if let (Some(run_id), Some(prompt_id)) = (resolved_run_id, resolved_prompt_id) {
+                match self.durable_state_store.record_provider_claimed_steers(
+                    &run_id,
+                    &prompt_id,
+                    &leased_claimed,
+                ) {
+                    Ok(()) => committed_prompt_ids.extend(
+                        leased_claimed
+                            .into_iter()
+                            .map(|home_steer_id| format!("leased-steer:{home_steer_id}")),
+                    ),
+                    Err(error) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.provider.antigravity",
+                            "failed to record claimed leased Antigravity steers",
+                            serde_json::json!({
+                                "room_id": room,
+                                "agent_id": agent,
+                                "provider_run_id": run_id,
+                                "backing_prompt_id": prompt_id,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        let mut newly_claimed = Vec::new();
+        if !local_claimed.is_empty() {
+            let waiting = self.waiting_tasks(room, agent);
+            let now = crate::session::unix_epoch_ms();
+            for prompt_id in local_claimed {
+                match self
+                    .durable_state_store
+                    .agent_lifecycle(ledger::Operation::ClaimSteer {
+                        room: room.to_string(),
+                        agent: agent.to_string(),
+                        prompt_id: prompt_id.clone(),
+                        now,
+                    }) {
+                    Ok(ledger::Outcome::ClaimedSteers(events)) => {
+                        committed_prompt_ids.push(prompt_id);
+                        for event in events {
+                            self.record_woken_waits(&waiting, &event);
+                            newly_claimed.push(event);
+                        }
+                    }
+                    Ok(_) => {
+                        committed_prompt_ids.push(prompt_id);
+                    }
+                    Err(error) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.provider.antigravity",
+                            "failed to record claimed Antigravity steer",
+                            serde_json::json!({
+                                "room_id": room,
+                                "agent_id": agent,
+                                "prompt_id": prompt_id,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        if !committed_prompt_ids.is_empty() {
+            let hook_dir = provider_run_id
+                .and_then(crate::provider::antigravity_runtime::steer_hook_dir_for_run)
+                .or_else(|| {
+                    provider_run_id
+                        .and_then(|run_id| self.provider_store.get_run(run_id).ok())
+                        .or_else(|| self.provider_store.get_run_for_agent(room, agent))
+                        .and_then(|run| {
+                            run.process_environment()
+                                .get(
+                                    crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+                                )
+                                .map(std::path::PathBuf::from)
+                        })
+                });
+            if let Some(hook_dir) = hook_dir {
+                crate::provider::antigravity_runtime::remove_claimed_steer_receipts(
+                    &hook_dir,
+                    &committed_prompt_ids,
+                );
+            }
+        }
+        newly_claimed
+    }
+
+    pub fn apply_claimed_antigravity_steers_for_run_owned(
+        &self,
+        room: &str,
+        agent: &str,
+        provider_run_id: Option<&str>,
+        backing_prompt_id: Option<&str>,
+    ) -> Vec<ledger::InboxEvent> {
+        let resolved_run_id = provider_run_id.map(str::to_string).or_else(|| {
+            self.provider_store
+                .get_run_for_agent(room, agent)
+                .map(|run| run.id().to_string())
+        });
+        let Some(run_id) = resolved_run_id else {
+            return Vec::new();
+        };
+        let mut claimed = self.provider_store.take_antigravity_claimed_steers(&run_id);
+        let hook_dir = crate::provider::antigravity_runtime::steer_hook_dir_for_run(&run_id)
+            .or_else(|| {
+                self.provider_store
+                    .get_run(&run_id)
+                    .ok()
+                    .or_else(|| self.provider_store.get_run_for_agent(room, agent))
+                    .and_then(|run| {
+                        run.process_environment()
+                            .get(
+                                crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+                            )
+                            .map(std::path::PathBuf::from)
+                    })
+            });
+        if let Some(hook_dir) = hook_dir.as_deref() {
+            for prompt_id in
+                crate::provider::antigravity_runtime::read_claimed_steer_prompt_ids(hook_dir)
+            {
+                if !claimed.iter().any(|existing| existing == &prompt_id) {
+                    claimed.push(prompt_id);
+                }
+            }
+        }
+        self.apply_claimed_antigravity_steers_owned(
+            room,
+            agent,
+            Some(&run_id),
+            backing_prompt_id,
+            &claimed,
+        )
+    }
+
     pub fn end_failed_agent_task_with_reason(
         &self,
         room: &str,
@@ -595,6 +783,12 @@ impl KernelRuntimeOwnedState {
         run: &str,
         reason: &str,
     ) -> Result<Option<(AgentTaskExecution, bool)>, DaemonError> {
+        self.apply_claimed_antigravity_steers_for_run_owned(
+            room,
+            agent,
+            Some(run),
+            Some(prompt.id()),
+        );
         if !self.config_projection.snapshot().room_agent_tools {
             return Ok(None);
         }
@@ -689,6 +883,12 @@ impl KernelRuntimeOwnedState {
         answer_run: &str,
         cancelled: bool,
     ) -> Result<Option<(AgentTaskExecution, bool)>, DaemonError> {
+        self.apply_claimed_antigravity_steers_for_run_owned(
+            room,
+            agent,
+            Some(run),
+            Some(prompt.id()),
+        );
         if !self.config_projection.snapshot().room_agent_tools
             || self.provider_run_projection.is_leased_provider_run(run)
         {
@@ -829,6 +1029,46 @@ impl KernelRuntimeOwnedState {
 static SWEEP_COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl KernelRuntimeState {
+    pub fn apply_claimed_antigravity_steers(
+        &self,
+        room: &str,
+        agent: &str,
+        provider_run_id: Option<&str>,
+        backing_prompt_id: Option<&str>,
+        prompt_ids: &[String],
+    ) {
+        let claimed = self.owned.apply_claimed_antigravity_steers_owned(
+            room,
+            agent,
+            provider_run_id,
+            backing_prompt_id,
+            prompt_ids,
+        );
+        if !claimed.is_empty() {
+            self.wake_delayed_message_senders(room, claimed.iter());
+            self.publish_messages_read(room, agent);
+        }
+    }
+
+    pub fn apply_claimed_antigravity_steers_for_run(
+        &self,
+        room: &str,
+        agent: &str,
+        provider_run_id: Option<&str>,
+        backing_prompt_id: Option<&str>,
+    ) {
+        let claimed = self.owned.apply_claimed_antigravity_steers_for_run_owned(
+            room,
+            agent,
+            provider_run_id,
+            backing_prompt_id,
+        );
+        if !claimed.is_empty() {
+            self.wake_delayed_message_senders(room, claimed.iter());
+            self.publish_messages_read(room, agent);
+        }
+    }
+
     /// The provider run that speaks for `sender` is the current one: a stale credential sends nothing.
     pub fn require_message_authority(
         &self,

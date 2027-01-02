@@ -267,6 +267,11 @@ impl ProviderRunActorMailbox {
             .antigravity_runs_exited_while_idle(only)
     }
 
+    pub fn take_antigravity_claimed_steers(&self, run_id: &str) -> Vec<String> {
+        self.runtime_registry
+            .take_antigravity_claimed_steers(run_id)
+    }
+
     pub fn claude_run_has_live_unparked_process(&self, run_id: &str) -> bool {
         self.runtime_registry
             .claude_run_has_live_unparked_process(run_id)

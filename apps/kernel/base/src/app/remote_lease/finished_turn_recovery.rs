@@ -476,7 +476,16 @@ impl RemoteLeaseRuntime<'_> {
             noted_completion_key = Some(completion_key);
         }
 
-        if output_chunks.is_empty() && notices.is_empty() && completions.is_empty() {
+        let claimed_steer_prompt_ids = self
+            .app
+            .durable_state_store()
+            .provider_claimed_steers(&turn.final_provider_run_id, &turn.backing_prompt_id)?;
+
+        if output_chunks.is_empty()
+            && notices.is_empty()
+            && completions.is_empty()
+            && claimed_steer_prompt_ids.is_empty()
+        {
             return Ok(None);
         }
 
@@ -496,6 +505,7 @@ impl RemoteLeaseRuntime<'_> {
                 output_chunks,
                 notices,
                 completions,
+                claimed_steer_prompt_ids,
             },
             completion_key: noted_completion_key,
             projected_notice_sequences,

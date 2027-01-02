@@ -339,6 +339,7 @@ async fn ordinary_completion_dispatches_workflow_head_after_projection() {
                             home_prompt_id: Some(completed_prompt_id),
                             provider_termination: None,
                         }],
+                        claimed_steer_prompt_ids: Vec::new(),
                     },
                 )
                 .await
@@ -733,6 +734,7 @@ async fn project_completion_answering_harvest(
                             home_prompt_id: Some(prompt_id),
                             provider_termination: None,
                         }],
+                        claimed_steer_prompt_ids: Vec::new(),
                     },
                 )
                 .await

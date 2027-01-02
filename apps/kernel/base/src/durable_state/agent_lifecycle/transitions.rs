@@ -815,6 +815,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             save(tx, &t)?;
             super::supervision::record_block_cause(tx, &t, interrupted)?;
             super::working_questions::record_block(tx, &t, may_keep_working)?;
+            if interrupted {
+                super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
+            }
             Ok(Outcome::Task(t))
         }
         Operation::EndFailedTurn {
@@ -1057,7 +1060,8 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::SettleInterruptedDelivery { .. }
         | Operation::StartFailed { .. }
         | Operation::Ack { .. }
-        | Operation::AckEach { .. }) => super::delivery::apply(tx, op),
+        | Operation::AckEach { .. }
+        | Operation::ClaimSteer { .. }) => super::delivery::apply(tx, op),
         op @ (Operation::Progress { .. }
         | Operation::WorkerResultsReturned { .. }
         | Operation::ClaimTaskPublication { .. }

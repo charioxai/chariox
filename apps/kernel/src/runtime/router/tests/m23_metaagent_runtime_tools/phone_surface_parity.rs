@@ -509,6 +509,7 @@ async fn leased_agent_room_run_command_routes_phone_surfaces_for_owner_and_forei
                 output_chunks: vec![],
                 notices: vec![],
                 completions: vec![],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .unwrap();

@@ -39,6 +39,9 @@ pub struct LeasedProjectionDelivery {
     /// Operational-history sequences of notices already projected for this leased agent.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     projected_notice_sequences: BTreeSet<u64>,
+    /// Home steer prompt IDs already projected as claimed for this leased agent.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    projected_claimed_steer_ids: BTreeSet<String>,
 }
 
 impl LeasedProjectionDelivery {
@@ -61,6 +64,15 @@ impl LeasedProjectionDelivery {
 
     pub fn is_notice_projected(&self, sequence: u64) -> bool {
         self.projected_notice_sequences.contains(&sequence)
+    }
+
+    pub fn note_projected_claimed_steer(&mut self, prompt_id: &str) {
+        self.projected_claimed_steer_ids
+            .insert(prompt_id.to_string());
+    }
+
+    pub fn is_claimed_steer_projected(&self, prompt_id: &str) -> bool {
+        self.projected_claimed_steer_ids.contains(prompt_id)
     }
 
     pub fn note_projected_completion(&mut self, completion_key: &str) {

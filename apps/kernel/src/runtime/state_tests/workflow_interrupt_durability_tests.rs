@@ -3518,6 +3518,7 @@ async fn typed_remote_workflow_failure_without_output_settles_home_ownership() {
                     provider_termination: None,
                     failure: Some(failure.clone()),
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .await

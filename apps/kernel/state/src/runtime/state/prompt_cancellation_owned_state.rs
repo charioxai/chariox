@@ -116,6 +116,7 @@ impl KernelRuntimeOwnedState {
         take: crate::runtime::prompt_state::TurnTake,
         ending: TurnEnding,
     ) -> Result<crate::session::PromptQueueItem, DaemonError> {
+        self.apply_claimed_antigravity_steers_for_run_owned(session_id, agent_id, None, prompt_id);
         let removing = self.begin_managed_activity_mutation();
         let (committed, finished, ended_turn) =
             self.remove_turn(session_id, agent_id, prompt_id, take, ending)?;

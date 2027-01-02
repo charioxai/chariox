@@ -792,6 +792,12 @@ impl KernelRuntimeState {
         prompt_id: &str,
         provider_run_id: Option<&str>,
     ) -> Result<OwnedPromptCancellation, DaemonError> {
+        self.apply_claimed_antigravity_steers_for_run(
+            session_id,
+            agent_id,
+            provider_run_id,
+            Some(prompt_id),
+        );
         let head_is_workflow_turn = self.queue_head_is_workflow_turn(session_id, agent_id).await;
         if head_is_workflow_turn {
             self.owned

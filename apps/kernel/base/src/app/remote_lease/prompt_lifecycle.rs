@@ -1465,6 +1465,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             )?;
             self.add_steer_to_held_turn(
                 leased_agent_id,
+                steer_id,
                 prompt,
                 hidden_system_context,
                 materialized_attachments,

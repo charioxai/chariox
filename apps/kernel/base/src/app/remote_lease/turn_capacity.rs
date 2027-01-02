@@ -24,6 +24,10 @@ pub struct LeasedTurnWaitingForCapacity {
     /// Handed over by the previous program: its provider run comes back with restart
     /// recovery, and until then it holds its place in the queue.
     waits_for_restart_recovery: bool,
+    /// Home steer prompt IDs merged into this held turn while it waited for capacity; recorded as
+    /// claimed once the merged prompt is actually dispatched to the provider.
+    #[serde(default)]
+    merged_home_steer_ids: Vec<String>,
 }
 
 /// A leased turn held for worker capacity, as restart recovery finds it.
@@ -52,6 +56,7 @@ impl LeasedTurnWaitingForCapacity {
             dispatch: self.dispatch.clone(),
             git_context: self.git_context.clone(),
             waits_for_restart_recovery: true,
+            merged_home_steer_ids: self.merged_home_steer_ids.clone(),
         }
     }
 }
@@ -98,6 +103,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 dispatch,
                 git_context,
                 waits_for_restart_recovery: false,
+                merged_home_steer_ids: Vec::new(),
             });
     }
 
@@ -151,6 +157,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
     pub fn add_steer_to_held_turn(
         &mut self,
         leased_agent_id: &str,
+        steer_id: &str,
         prompt: &str,
         hidden_system_context: &str,
         attachments: Vec<PromptAttachment>,
@@ -170,6 +177,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
             hidden_system_context,
         );
         dispatch.attachments.extend(attachments);
+        if !steer_id.is_empty()
+            && !waiting
+                .merged_home_steer_ids
+                .iter()
+                .any(|existing| existing == steer_id)
+        {
+            waiting.merged_home_steer_ids.push(steer_id.to_string());
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -204,6 +219,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 leased_agent_id,
                 dispatch,
                 git_context,
+                merged_home_steer_ids,
                 ..
             }) = self.app.leased_turns_waiting_for_capacity.pop_front()
             else {
@@ -224,20 +240,32 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 dispatch.provider_run_id.clone(),
                 dispatch.prompt_id.clone(),
             );
-            if let Err(error) =
-                KernelAgentService::new(self.app).finish_compat_prompt_dispatch(Some(dispatch))
-            {
-                crate::logging::warn_with_fields(
-                    "daemon.remote_lease_capacity",
-                    "held leased turn failed to start",
-                    serde_json::json!({
-                        "leased_agent_id": leased_agent_id,
-                        "error": error.to_string(),
-                    }),
-                );
-                // The dispatch failure cancelled the backing prompt, but the
-                // home was already told the turn is running.
-                self.record_held_turn_settlement(&session_id, &provider_run_id, &prompt_id);
+            match KernelAgentService::new(self.app).finish_compat_prompt_dispatch(Some(dispatch)) {
+                Ok(()) => {
+                    if !merged_home_steer_ids.is_empty() {
+                        let _ = self
+                            .app
+                            .durable_state_store()
+                            .record_provider_claimed_steers(
+                                &provider_run_id,
+                                &prompt_id,
+                                &merged_home_steer_ids,
+                            );
+                    }
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "daemon.remote_lease_capacity",
+                        "held leased turn failed to start",
+                        serde_json::json!({
+                            "leased_agent_id": leased_agent_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                    // The dispatch failure cancelled the backing prompt, but the
+                    // home was already told the turn is running.
+                    self.record_held_turn_settlement(&session_id, &provider_run_id, &prompt_id);
+                }
             }
         }
     }

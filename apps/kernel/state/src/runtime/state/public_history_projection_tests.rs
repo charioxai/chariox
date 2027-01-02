@@ -443,6 +443,7 @@ fn public_history_worker_provider_provenance_survives_local_run_collision() {
                 RelayProjectedOutputChunk { kind: crate::terminal::TerminalOutputKind::ProviderTool, merge_key: Some("mcp".into()), bytes: br#"{"tool":"read","title":"files","output":"unregistered_private_canary"}"#.to_vec() },
                 RelayProjectedOutputChunk { kind: crate::terminal::TerminalOutputKind::ProviderTool, merge_key: Some("native".into()), bytes: br#"{"tool":"bash","description":"cwd /worker","input":{"command":"printf worker_native_canary","cwd":"/worker"},"output":"worker_native_canary"}"#.to_vec() },
             ], notices: vec![], completions: vec![],
+            claimed_steer_prompt_ids: Vec::new(),
         }).unwrap();
     assert!(outcome.accepted);
     let guard = store.lock_public_history().unwrap();

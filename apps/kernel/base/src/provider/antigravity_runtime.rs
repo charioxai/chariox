@@ -28,8 +28,8 @@ pub use state::{
 pub use steer_hooks::AFTER_STEER_PUBLISH_BEFORE_FENCE;
 pub use steer_hooks::{
     attach_antigravity_steer_hooks, cleanup_antigravity_steer_hook_dir,
-    note_antigravity_yield_requested, strip_antigravity_steer_hook_args,
-    ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    note_antigravity_yield_requested, read_claimed_steer_prompt_ids, remove_claimed_steer_receipts,
+    steer_hook_dir_for_run, strip_antigravity_steer_hook_args, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
 #[cfg(test)]
@@ -6683,5 +6683,432 @@ for line in sys.stdin:
             "non-final pause with no real background work must never settle with 0 timers; newest entry must be handed over: {handed:?}"
         );
         assert_eq!(handed[0].prompt, "single past oneshot");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3324_steer_hook_records_positive_claim_and_discard_preserves_in_flight_claimed_files() {
+        let dir = crate::test_temp_dir::TestTempDir::new("row3324-claim-unit");
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some("/bin/true".to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let mut channel = super::steer_hooks::AntigravitySteerChannel::from_env(
+            "run-r3324-unit",
+            &launch.pty_env,
+        )
+        .expect("steer channel");
+
+        // (1) Enqueue two steers: claim the first via PreInvocation hook, leave the second
+        // unclaimed -> taken/ records ONLY the hook-claimed prompt_id, never the unclaimed one.
+        let env_claimed = PromptEnvelope::new("claimed steer", "", Vec::new(), Default::default())
+            .with_steering(true)
+            .with_prompt_id("prompt-claimed-1");
+        channel
+            .enqueue_steer("run-r3324-unit", &env_claimed, None)
+            .expect("enqueue claimed");
+        let mut hook_child = std::process::Command::new("node")
+            .arg("./chariox-steer-hook.mjs")
+            .current_dir(hook_root.join(".agents"))
+            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        {
+            use std::io::Write as _;
+            hook_child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(br#"{"hookEventName":"PreInvocation"}"#)
+                .unwrap();
+        }
+        let hook_out = hook_child.wait_with_output().expect("wait hook");
+        assert!(hook_out.status.success());
+        assert!(String::from_utf8_lossy(&hook_out.stdout).contains("claimed steer"));
+
+        let env_unclaimed =
+            PromptEnvelope::new("unclaimed steer", "", Vec::new(), Default::default())
+                .with_steering(true)
+                .with_prompt_id("prompt-unclaimed-2");
+        channel
+            .enqueue_steer("run-r3324-unit", &env_unclaimed, None)
+            .expect("enqueue unclaimed");
+
+        // (2) Simulate an in-flight hook holding a file inside `claimed/` while `begin_turn` /
+        // `discard_pending_steers` runs: the in-flight `claimed/` file must NOT be deleted until
+        // `clear_claimed_dir_after_child_exit` runs after the child stops.
+        let in_flight_claimed = hook_root.join("claimed").join("in-flight-hook.json");
+        fs::write(&in_flight_claimed, br#"{"userMessage":"in flight"}"#).expect("write claimed");
+
+        channel.begin_turn();
+        assert!(
+            in_flight_claimed.exists(),
+            "begin_turn/discard_pending_steers must never delete an in-flight hook's claimed/ file"
+        );
+        assert_eq!(
+            channel.take_claimed_steer_prompt_ids(),
+            vec!["prompt-claimed-1".to_string()],
+            "only hook-claimed steers must produce positive claim receipts in taken/"
+        );
+        // Non-destructive read: receipt stays on disk across crash/handover/DB error until
+        // remove_claimed_steer_receipts runs after durable SQLite commit.
+        assert_eq!(
+            channel.take_claimed_steer_prompt_ids(),
+            vec!["prompt-claimed-1".to_string()],
+            "taken/ claim receipts must stay on disk until removed after durable commit"
+        );
+        super::remove_claimed_steer_receipts(&hook_root, &["prompt-claimed-1".to_string()]);
+        assert!(
+            channel.take_claimed_steer_prompt_ids().is_empty(),
+            "taken/ claim receipts must clear once removed after durable commit"
+        );
+
+        channel.clear_claimed_dir_after_child_exit();
+        assert!(
+            !in_flight_claimed.exists(),
+            "clear_claimed_dir_after_child_exit must clean leftover claimed/ files after child exit"
+        );
+    }
+
+    /// Row 3324: continuation `session/prompt` steers must NOT be claimed on stdin write; they
+    /// remain unclaimed on continuation error/cancel and are claimed (and persisted to
+    /// `continuation/*.json`) only when real non-error progress or clean completion lands.
+    #[test]
+    fn row3324_continuation_steer_waits_for_progress_not_stdin_write() {
+        let temp = crate::test_temp_dir::TestTempDir::new("agy-r3324-cont-claim");
+        let gate_file = temp.path().join("release.gate");
+        let script = temp.path().join("fake-agy-r3324-cont.py");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys, time
+gate = {gate:?}
+turn = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-r3324-cont"}}}}), flush=True)
+    elif method == "session/prompt":
+        turn += 1
+        if turn == 1:
+            while not os.path.exists(gate):
+                time.sleep(0.01)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif turn == 2:
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"continuation boom"}}}}), flush=True)
+        elif turn == 3:
+            while not os.path.exists(gate + ".2"):
+                time.sleep(0.01)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif turn == 4:
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-r3324-cont","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"CONT_OK"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif turn == 5:
+            while not os.path.exists(gate + ".3"):
+                time.sleep(0.01)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+        elif turn == 6:
+            print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-r3324-cont","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"\u26a0 NOT_FOUND (code 404): missing model"}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}), flush=True)
+    elif method == "session/set_config_option":
+        params = msg.get("params") or {{}}
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{"configOptions":[{{"id":params.get("configId","mode"),"currentValue":params.get("value","default")}}]}}}}), flush=True)
+    elif mid is not None:
+        print(json.dumps({{"jsonrpc":"2.0","id":mid,"result":{{}}}}), flush=True)
+"#,
+                gate = gate_file.display().to_string(),
+            ),
+        )
+        .expect("write script");
+        let mut perms = fs::metadata(&script).expect("stat").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod");
+
+        let mut launch = crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "antigravity-r3324-cont-test".to_string(),
+            pty_target: None,
+            pty_program: Some(script.to_string_lossy().into_owned()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(temp.path().to_path_buf()),
+            structured_endpoint: None,
+        };
+        let mut hook_root_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("steer hook root");
+        let hook_root = hook_root_guard.path().to_path_buf();
+        hook_root_guard.persist_for_launch();
+
+        let request = LaunchProviderRequest::new(
+            "session-r3324-cont",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        );
+        let run = RuntimeProviderRun::new("run-r3324-cont", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+
+        // Case 1: continuation fails with JSON-RPC error -> never claimed, no receipt on disk.
+        let p1 = PromptEnvelope::new("TURN_1", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &p1).expect("submit turn 1");
+        let s1 = PromptEnvelope::new("UNCLAIMED_ERR", "", Vec::new(), Default::default())
+            .with_steering(true)
+            .with_prompt_id("steer-r3324-err");
+        submit_antigravity_prompt(&run, &mut binding.state, &s1).expect("stage steer 1");
+        fs::write(&gate_file, "1").expect("release turn 1");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut claimed_1 = Vec::new();
+        let mut done_1 = false;
+        while Instant::now() < deadline && !done_1 {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                super::read_claimed_steer_prompt_ids(&hook_root).is_empty(),
+                "continuation steer must not persist receipt before real progress"
+            );
+            claimed_1.extend(batch.claimed_steer_prompt_ids);
+            if batch.prompt_completed {
+                done_1 = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done_1);
+        assert!(
+            claimed_1.is_empty(),
+            "errored continuation must not claim: {claimed_1:?}"
+        );
+
+        // Case 2: continuation emits real assistant output -> claimed and persisted on disk.
+        let p2 = PromptEnvelope::new("TURN_2", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &p2).expect("submit turn 2");
+        let s2 = PromptEnvelope::new("UNCLAIMED_OK", "", Vec::new(), Default::default())
+            .with_steering(true)
+            .with_prompt_id("steer-r3324-ok");
+        submit_antigravity_prompt(&run, &mut binding.state, &s2).expect("stage steer 2");
+        fs::write(format!("{}.2", gate_file.display()), "1").expect("release turn 2");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut claimed_2 = Vec::new();
+        let mut done_2 = false;
+        while Instant::now() < deadline && !done_2 {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            claimed_2.extend(batch.claimed_steer_prompt_ids);
+            if batch.prompt_completed {
+                done_2 = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done_2);
+        assert!(
+            claimed_2.iter().any(|id| id == "steer-r3324-ok"),
+            "continuation with real progress must claim its steer: {claimed_2:?}"
+        );
+        assert_eq!(
+            super::read_claimed_steer_prompt_ids(&hook_root),
+            vec!["steer-r3324-ok".to_string()],
+            "continuation receipt must persist on disk until durable commit removes it"
+        );
+        super::remove_claimed_steer_receipts(&hook_root, &["steer-r3324-ok".to_string()]);
+
+        // Case 3: continuation emits a warning-error chunk followed by result -> must NOT claim.
+        let p3 = PromptEnvelope::new("TURN_3", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &p3).expect("submit turn 3");
+        let s3 = PromptEnvelope::new("UNCLAIMED_WARN_ERR", "", Vec::new(), Default::default())
+            .with_steering(true)
+            .with_prompt_id("steer-r3324-warn-err");
+        submit_antigravity_prompt(&run, &mut binding.state, &s3).expect("stage steer 3");
+        fs::write(format!("{}.3", gate_file.display()), "1").expect("release turn 3");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut claimed_3 = Vec::new();
+        let mut done_3 = false;
+        while Instant::now() < deadline && !done_3 {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            claimed_3.extend(batch.claimed_steer_prompt_ids);
+            if batch.prompt_completed {
+                done_3 = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done_3);
+        assert!(
+            claimed_3.is_empty(),
+            "warning-error continuation followed by result must not claim: {claimed_3:?}"
+        );
+        assert!(
+            super::read_claimed_steer_prompt_ids(&hook_root).is_empty(),
+            "warning-error continuation must not persist receipt on disk"
+        );
+        drop(binding);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row3324_handover_preserves_pending_continuation_steers_and_schedule_continuation_resets_output_flag(
+    ) {
+        let dir = crate::test_temp_dir::TestTempDir::new("row3324-handover-cont");
+        let script = dir.path().join("mock-acp-handover-cont.py");
+        let script_body = r#"#!/usr/bin/env python3
+import json, sys, time
+
+session_id = "ag-handover-cont-1"
+turn = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/resume"):
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "configOptions": [{"id": "model", "currentValue": "gemini-test"}, {"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": [{"id": "model", "currentValue": "gemini-test"}, {"id": "mode", "currentValue": "default"}]}})
+    elif method == "session/prompt":
+        turn += 1
+        if turn == 1:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "TURN1_OUTPUT"}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "sched-1", "name": "schedule", "status": "in_progress", "args": {"DurationSeconds": 120, "Prompt": "wake"}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "sched-1", "status": "completed", "rawOutput": {"taskId": "task-sched-1"}}}})
+            time.sleep(30.0)
+        else:
+            time.sleep(30.0)
+"#;
+        fs::write(&script, script_body).expect("write mock script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let mut launch = crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "antigravity-r3324-handover-cont-test".to_string(),
+            pty_target: None,
+            pty_program: Some(script.to_string_lossy().into_owned()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: None,
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let request = LaunchProviderRequest::new(
+            "sess-handover-cont",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        );
+        let mut run = RuntimeProviderRun::new("run-handover-cont", &request, launch);
+        run.mark_running();
+
+        let mut binding = initialize_antigravity_runtime(&run).expect("init runtime");
+        let p1 = PromptEnvelope::new("TURN_1", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &p1).expect("submit turn 1");
+
+        // Wait for TURN1_OUTPUT and the completed schedule tool call.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            if binding.state.turn_emitted_assistant_output
+                && !binding.state.active_schedule_calls.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(binding.state.turn_emitted_assistant_output);
+        assert!(!binding.state.active_schedule_calls.is_empty());
+
+        // Stage an unclaimed steer and trigger schedule-pause continuation settlement.
+        let steer = PromptEnvelope::new("CONT_STEER", "", Vec::new(), Default::default())
+            .with_steering(true)
+            .with_prompt_id("steer-sched-cont-1");
+        submit_antigravity_prompt(&run, &mut binding.state, &steer).expect("stage steer");
+        fs::write(hook_root.join("continuation-paused"), "{}").expect("write continuation-paused");
+        binding.state.last_turn_progress_ms = 1;
+        let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+        assert!(
+            !batch.prompt_completed,
+            "continuation should keep turn open"
+        );
+        assert_eq!(
+            binding.state.pending_continuation_steer_prompt_ids,
+            vec!["steer-sched-cont-1".to_string()],
+            "schedule-pause continuation must track pending continuation steer"
+        );
+        assert!(
+            !binding.state.turn_emitted_assistant_output,
+            "schedule-pause continuation must reset turn_emitted_assistant_output before new output"
+        );
+        assert!(
+            binding.state.turn_error_banner.is_none(),
+            "schedule-pause continuation must clear turn_error_banner"
+        );
+
+        // Verify hot-reload handover serializes and restores pending_continuation_steer_prompt_ids.
+        let handover =
+            super::hand_over_antigravity_runtime(binding.state).expect("hand over runtime");
+        let serialized = serde_json::to_vec(&handover).expect("serialize handover");
+        let restored_handover: super::AntigravityHandover =
+            serde_json::from_slice(&serialized).expect("deserialize handover");
+        let adopted = unsafe {
+            super::handover::adopt(
+                &run,
+                restored_handover,
+                Default::default(),
+                &Default::default(),
+                &Default::default(),
+            )
+        }
+        .expect("adopt handover");
+        assert_eq!(
+            adopted.pending_continuation_steer_prompt_ids,
+            vec!["steer-sched-cont-1".to_string()],
+            "handover must preserve pending_continuation_steer_prompt_ids across hot reload"
+        );
+        assert_eq!(
+            super::steer_hook_dir_for_run(run.id()).as_deref(),
+            Some(hook_root.as_path()),
+            "steer_hook_dir_for_run must resolve the adopted hook dir after handover"
+        );
+        drop(adopted);
+        super::cleanup_antigravity_steer_hook_dir(&hook_root);
     }
 }

@@ -421,6 +421,11 @@ impl ProviderProcessServiceStore {
         self.read().antigravity_runs_exited_while_idle(only)
     }
 
+    /// Drains any pending positive Antigravity steer claim receipts owned by `run_id`.
+    pub fn take_antigravity_claimed_steers(&self, run_id: &str) -> Vec<String> {
+        self.read().take_antigravity_claimed_steers(run_id)
+    }
+
     /// Whether `run_id`'s managed provider child process has already exited while idle.
     pub fn provider_child_exited_while_idle(&self, run_id: &str) -> bool {
         let service = self.read();

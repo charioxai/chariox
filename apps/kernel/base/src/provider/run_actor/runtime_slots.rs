@@ -25,6 +25,7 @@ pub struct RetiringClaudeRuntime {
 #[derive(Clone, Default)]
 pub struct ProviderRunRuntimeRegistry {
     antigravity_runs: Arc<Mutex<BTreeMap<String, AntigravityRuntimeSlot>>>,
+    preserved_antigravity_claimed_steers: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
     pub finished_output_polls: Arc<Mutex<Vec<super::finished_jobs::FinishedProviderOutputPollJob>>>,
     pub output_publications: super::finished_jobs::OutputPublications,
     claude_runs: Arc<Mutex<BTreeMap<String, ClaudeRuntimeSlot>>>,
@@ -353,6 +354,19 @@ impl ProviderRunRuntimeRegistry {
 
     pub fn clear_runtime_state(&self, run_id: &str, stop_opencode: bool) {
         self.take_assessment_output(run_id);
+        let preserved = self.take_antigravity_claimed_steers(run_id);
+        if !preserved.is_empty() {
+            let mut map = self
+                .preserved_antigravity_claimed_steers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map.entry(run_id.to_string()).or_default();
+            for prompt_id in preserved {
+                if !entry.iter().any(|existing| existing == &prompt_id) {
+                    entry.push(prompt_id);
+                }
+            }
+        }
         self.retire_claude_runtime(run_id);
         clear_runtime_state(
             &self.antigravity_runs,
@@ -496,6 +510,45 @@ impl ProviderRunRuntimeRegistry {
                     .then_some(run_id)
             })
             .collect()
+    }
+
+    /// Drains any pending positive Antigravity steer claim receipts owned by `run_id`,
+    /// including receipts preserved across `clear_runtime_state` teardown.
+    pub fn take_antigravity_claimed_steers(&self, run_id: &str) -> Vec<String> {
+        let mut claimed = self
+            .preserved_antigravity_claimed_steers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id)
+            .unwrap_or_default();
+        let Some(slot) = self
+            .antigravity_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned()
+        else {
+            return claimed;
+        };
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.as_mut() else {
+            return claimed;
+        };
+        for prompt_id in std::mem::take(&mut state.pending_claimed_steer_prompt_ids) {
+            if !claimed.iter().any(|existing| existing == &prompt_id) {
+                claimed.push(prompt_id);
+            }
+        }
+        if let Some(channel) = state.steer_channel.as_ref() {
+            for prompt_id in channel.take_claimed_steer_prompt_ids() {
+                if !claimed.iter().any(|existing| existing == &prompt_id) {
+                    claimed.push(prompt_id);
+                }
+            }
+        }
+        claimed
     }
 
     /// Whether `run_id` currently owns an unparked Claude runtime process slot.

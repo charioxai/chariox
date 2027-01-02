@@ -42,6 +42,8 @@ pub struct ProviderPromptSignalBatch {
     pub native_compactions: Vec<String>,
     /// Native notifications consumed inside the current provider turn, without a new turn boundary.
     pub background_notifications: Vec<ProviderBackgroundNotification>,
+    /// Steer prompt IDs positively claimed by the provider (hook receipt or continuation `session/prompt`).
+    pub claimed_steer_prompt_ids: Vec<String>,
     pub chunks: Vec<ProviderPromptChunk>,
     pub completions: Vec<ProviderAssistantCompletion>,
     pub prompt_completed: bool,
@@ -114,6 +116,7 @@ impl ProviderPromptSignalBatch {
     pub fn has_output(&self) -> bool {
         !self.chunks.is_empty()
             || !self.background_notifications.is_empty()
+            || !self.claimed_steer_prompt_ids.is_empty()
             || !self.completions.is_empty()
             || !self.notices.is_empty()
             || self.thinking_tokens.is_some()

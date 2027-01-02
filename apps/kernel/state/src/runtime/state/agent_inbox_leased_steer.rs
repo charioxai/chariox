@@ -29,20 +29,27 @@ impl KernelRuntimeState {
         work: Option<String>,
         shown: &[u64],
     ) -> Result<LeasedSteerOutcome, DaemonError> {
-        let binding = self
-            .owned
-            .agent_store
-            .get_agent(agent)?
-            .remote_execution()
-            .cloned();
-        let steerable = binding.and_then(|binding| {
-            let run = crate::provider::projected_leased_provider_run_id(
-                &binding.leased_agent_id,
-                binding.active_worker_provider_run_id.as_deref()?,
-            );
-            (active.status() == crate::session::PromptStatus::Running && !active.is_external())
-                .then_some((binding, run))
-        });
+        let agent_record = self.owned.agent_store.get_agent(agent)?;
+        let is_antigravity = crate::provider::canonical_provider_family(agent_record.provider())
+            == Some("antigravity");
+        let binding = agent_record.remote_execution().cloned();
+        let steerable =
+            binding.and_then(|binding| {
+                // Antigravity hooks write positive claim receipts starting at peer protocol 501.
+                // Older workers do not project claimed steers back home, so deferring mid-turn steers
+                // ensures the event is neither lost nor delivered twice.
+                if is_antigravity && binding.relay_peer_protocol_version.is_none_or(|version| {
+                    version < crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION_STEER_CLAIMS
+                }) {
+                    return None;
+                }
+                let run = crate::provider::projected_leased_provider_run_id(
+                    &binding.leased_agent_id,
+                    binding.active_worker_provider_run_id.as_deref()?,
+                );
+                (active.status() == crate::session::PromptStatus::Running && !active.is_external())
+                    .then_some((binding, run))
+            });
         let Some((binding, run)) = steerable else {
             // As for a local turn that cannot take a steer: the event waits
             // for the agent's next turn.
@@ -108,8 +115,10 @@ impl KernelRuntimeState {
         if attempt.state == "blocked" {
             return Ok(LeasedSteerOutcome::Finished(InboxDeliveryOutcome::Settled));
         }
-        self.owned.record_woken_waits(&waiting, &attempt);
-        self.mark_prompt_events_shown(room, agent, shown)?;
+        if !is_antigravity {
+            self.owned.record_woken_waits(&waiting, &attempt);
+            self.mark_prompt_events_shown(room, agent, shown)?;
+        }
         let wrote = prompt
             .a_guest_wrote()
             .then(|| {

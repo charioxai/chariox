@@ -609,6 +609,7 @@ mod tests {
                         provider_termination: None,
                         failure: None,
                     }],
+                    claimed_steer_prompt_ids: Vec::new(),
                 },
             )
             .unwrap()
@@ -844,6 +845,7 @@ mod tests {
                             provider_termination: None,
                             failure: None,
                         }],
+                        claimed_steer_prompt_ids: Vec::new(),
                     },
                 )
                 .unwrap()

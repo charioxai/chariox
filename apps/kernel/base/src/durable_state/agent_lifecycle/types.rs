@@ -1120,6 +1120,16 @@ pub enum Operation {
         now: u64,
         reader: Option<InboxReader>,
     },
+    /// Positive claim receipt from a provider whose mid-turn steering channel is asynchronous
+    /// (for example Antigravity hooks or continuation `session/prompt`): marks every unread row
+    /// sharing `prompt_id` as shown, settles rows that settle on receipt (messages -> `acknowledged`,
+    /// source outcomes -> `handled`), and returns the claimed accepted rows.
+    ClaimSteer {
+        room: String,
+        agent: String,
+        prompt_id: String,
+        now: u64,
+    },
     Progress {
         task: String,
         prompt: String,
@@ -1486,6 +1496,8 @@ pub enum Outcome {
     },
     /// The trigger ids removed when owner Stop clears handed-over repeating schedules.
     HandedOverScheduleTriggers(Vec<String>),
+    /// Accepted inbox rows positively claimed by `Operation::ClaimSteer`.
+    ClaimedSteers(Vec<InboxEvent>),
     Saved,
 }
 pub const REQUEST_GATE_WAITING: u8 = 0;

@@ -362,6 +362,7 @@ fn relay_peer_leased_runtime_projection_provider_run_shape_is_versioned() {
             home_prompt_id: Some("home-prompt-1".to_string()),
             provider_termination: None,
         }],
+        claimed_steer_prompt_ids: Vec::new(),
     };
     let mut snapshot =
         serde_json::to_value(event).expect("relay runtime projection should serialize");

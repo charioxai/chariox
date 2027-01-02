@@ -134,6 +134,7 @@ fn assert_stale_worker_snapshot_preserves_selected_profile(active_worker_run: Op
                     home_prompt_id: Some("previous-home-prompt".into()),
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .unwrap();
@@ -228,6 +229,7 @@ fn native_worker_snapshot_can_establish_run_binding_without_home_dispatch() {
                 output_chunks: Vec::new(),
                 notices: Vec::new(),
                 completions: Vec::new(),
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .unwrap();
@@ -340,6 +342,7 @@ fn remote_workflow_completion_preserves_worker_provider_failure_diagnostic() {
                     home_prompt_id: Some(prompt.id().into()),
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .unwrap();
@@ -471,6 +474,7 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
                     "remote notice",
                 )],
                 completions: vec![projected_completion.clone(), projected_completion],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .expect("projection should succeed");
@@ -639,6 +643,7 @@ fn remote_runtime_projection_preserves_authoritative_provider_termination() {
                     home_prompt_id: Some(prompt.id().to_string()),
                     provider_termination: Some(termination.clone()),
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .expect("termination projection should settle");
@@ -716,6 +721,7 @@ fn stale_remote_completion_replay_does_not_complete_the_next_prompt() {
                 output_chunks: Vec::new(),
                 notices: Vec::new(),
                 completions: vec![stale_completion.clone()],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .expect("first completion should project");
@@ -750,6 +756,7 @@ fn stale_remote_completion_replay_does_not_complete_the_next_prompt() {
                 output_chunks: Vec::new(),
                 notices: Vec::new(),
                 completions: vec![stale_completion],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .expect("stale replay should be ignored");
@@ -816,6 +823,7 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
                     home_prompt_id: None,
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .expect("unscoped native completion should be ignored");
@@ -851,6 +859,7 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
                     home_prompt_id: Some(prompt.id().to_string()),
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .expect("scoped home completion should settle the prompt");
@@ -889,6 +898,7 @@ fn native_completion_correlation_distinguishes_durable_and_native_prompts() {
                     home_prompt_id: None,
                     provider_termination: None,
                 }],
+                claimed_steer_prompt_ids: Vec::new(),
             },
         )
         .expect("unscoped completion should settle a native-origin prompt");
@@ -1045,6 +1055,7 @@ fn assert_leased_usage_model_with_runs(
             home_prompt_id: Some(prompt.id().into()),
             provider_termination: None,
         }],
+        claimed_steer_prompt_ids: Vec::new(),
     };
     RemoteLeaseRuntime::new(&mut app)
         .project_remote_runtime_projection(

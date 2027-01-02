@@ -73,6 +73,8 @@ struct AntigravityTurn {
     last_turn_progress_ms: u64,
     #[serde(default)]
     yield_requested: bool,
+    #[serde(default)]
+    pending_continuation_steer_prompt_ids: Vec<String>,
     turn_emitted_assistant_output: bool,
     #[serde(default)]
     turn_segments: AntigravityTurnSegments,
@@ -125,6 +127,7 @@ impl AntigravityHandover {
                 active_schedule_calls: Vec::new(),
                 last_turn_progress_ms: 0,
                 yield_requested: false,
+                pending_continuation_steer_prompt_ids: Vec::new(),
                 turn_segments: Default::default(),
                 turn_emitted_assistant_output: false,
                 last_context_window: None,
@@ -228,6 +231,9 @@ pub fn hand_over_antigravity_runtime(
             active_schedule_calls: std::mem::take(&mut state.active_schedule_calls),
             last_turn_progress_ms: state.last_turn_progress_ms,
             yield_requested: state.yield_requested,
+            pending_continuation_steer_prompt_ids: std::mem::take(
+                &mut state.pending_continuation_steer_prompt_ids,
+            ),
             turn_emitted_assistant_output: state.turn_emitted_assistant_output,
             turn_segments: state.turn_segments,
             last_context_window: state.last_context_window,
@@ -346,6 +352,8 @@ pub unsafe fn adopt(
         stdout_closed: handover.turn.stdout_closed,
         exit_reported: false,
         steer_channel,
+        pending_claimed_steer_prompt_ids: Vec::new(),
+        pending_continuation_steer_prompt_ids: handover.turn.pending_continuation_steer_prompt_ids,
         native_approval_origin: None,
         tool_calls: handover.turn.tool_calls,
         last_background_tool_id: handover.turn.last_background_tool_id,
