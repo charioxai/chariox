@@ -1077,7 +1077,7 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     std::fs::create_dir(&workspace).unwrap();
     let mut config = DaemonConfig::for_tests();
     config.room_agent_tools = true;
-    let vault = fixture.0.join("personal-vault.json");
+    let vault = fixture.0.join("vault/personal-vault.json");
     config.user_config.credential_vault.backend =
         crate::config::CredentialVaultBackend::CharioxEncrypted;
     config.user_config.credential_vault.path = vault.display().to_string();
