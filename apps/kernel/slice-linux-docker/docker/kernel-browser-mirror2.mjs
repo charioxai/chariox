@@ -219,7 +219,7 @@ export const NEAR_VIDEO_STILL_BUDGET = 96 * 1024;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
 // of 4) of at most a packet budget; during recent input keep resource slices under
 // BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
-const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024, JUMBO_FONT_BASE64 = 2 * RESOURCE_PACKET_BYTES;
+const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024, JUMBO_FONT_BASE64 = 2 * RESOURCE_PACKET_BYTES, MATERIALIZE_SLICE_MS = 150;
 // Protocol 489: a body from this size travels deflated in the subscription's
 // context (sync flush per packet, a fresh context per reset); smaller ones
 // (echoes) stay plain and outside the context.
@@ -2169,7 +2169,7 @@ export class Mirror2 {
           if (!retriedSettled && (stream.responseSettledSeq ?? 0) > settledBefore) { retriedSettled = true; continue; }
         }
         retriedSettled = false;
-        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
+        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), stream.materializeYielded ? 16 : 500, deadline - Date.now()));
         const holdContinuation = this.continuationHold(stream);
         const holdArg = holdContinuation === true ? ',true' : holdContinuation === 'offscreen' ? ",'offscreen'" : '';
         const drained = await waitDrain(moveWatch, `${waitMs}${holdArg}`);
@@ -2931,8 +2931,18 @@ export class Mirror2 {
       };
       return [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && matchPass(entry) && isDue(entry));
     };
+    const sliceMs = this.materializeSliceMs ?? MATERIALIZE_SLICE_MS;
+    const sliceDeadline = sliceMs > 0 ? Date.now() + sliceMs : Infinity;
+    const startedMovedAt = stream?.movedAt ?? 0;
+    const startedScrollEpoch = stream?.scrollEpoch ?? 0;
+    const budgetState = { attempted: 0, yielded: false };
+    const sliceExpired = () => budgetState.attempted > 0 && (
+      Date.now() >= sliceDeadline
+      || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch))
+    );
     // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
     for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
+      if (budgetState.yielded || sliceExpired()) { budgetState.yielded = true; break; }
       let steps = [...worlds.keys()].map(slot => ({ slot, viewportOnly: false }));
       const children = pass === null ? [...worlds.keys()].filter(slot => slot > 0 && dueFor(slot, pass).length > 0) : [];
       const areas = children.length ? await this.visibleFrameSlots(main, stream, children) : new Map();
@@ -2942,12 +2952,15 @@ export class Mirror2 {
         steps = [{ slot: 0, viewportOnly: true }, ...(shownOnly ? visible : [...visible, 0, ...children.filter(slot => !areas.has(slot))]).map(slot => ({ slot, viewportOnly: false }))];
       }
       for (const { slot, viewportOnly } of steps) {
+        if (budgetState.yielded || sliceExpired()) { budgetState.yielded = true; break; }
         const remaining = room();
-        if (remaining <= 0) return out;
+        if (remaining <= 0) { if (stream) stream.materializeYielded = false; return out; }
         const due = dueFor(slot, pass);
-        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
+        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font', sliceDeadline, startedMovedAt, startedScrollEpoch, budgetState }));
       }
+      if (budgetState.yielded) break;
     }
+    if (stream) stream.materializeYielded = budgetState.yielded;
     return out;
   }
   // Row 342: a first visit's sheets parse in the kernel's keepalive blank page (the same Chrome and CSSOM, so the same text) instead
@@ -2985,7 +2998,7 @@ export class Mirror2 {
     if (typeof rb?.hasInFlight === 'function') return rb.hasInFlight(world, url);
     return rb?.isPending?.(world, url) === true;
   }
-  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
+  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false, sliceDeadline = Infinity, startedMovedAt = stream?.movedAt ?? 0, startedScrollEpoch = stream?.scrollEpoch ?? 0, budgetState = null } = {}) {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
@@ -3035,6 +3048,14 @@ export class Mirror2 {
     const expectedOopifDoc = oopifTarget ? (world.documentId ?? world.frame.loaderId ?? null) : null;
     for (const [at, entry] of due.entries()) {
       if (bytes >= budget) break;
+      if ((budgetState ? budgetState.attempted > 0 : at > 0) && (
+        Date.now() >= sliceDeadline
+        || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch))
+      )) {
+        if (budgetState) budgetState.yielded = true;
+        break;
+      }
+      if (budgetState) budgetState.attempted++;
       if (targetId && expectedDoc) {
         const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
         if (live && live !== expectedDoc) { stale = true; break; }
@@ -3153,7 +3174,7 @@ export class Mirror2 {
       }
       emitSlice(entry);
     }
-    if (!stale) for (const entry of deferredJumbo) { if (bytes >= budget) break; emitSlice(entry); }
+    if (!stale && !budgetState?.yielded) for (const entry of deferredJumbo) { if (bytes >= budget) break; emitSlice(entry); }
     // What was read ahead and did not fit serves the next packet; no more than one round of it is kept.
     const ahead = [...stream?.resources?.values() ?? []].filter(entry => entry.reading);
     for (const entry of ahead.slice(0, -READS_AT_ONCE)) entry.reading = null;

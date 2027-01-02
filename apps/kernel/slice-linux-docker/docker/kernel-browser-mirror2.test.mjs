@@ -11392,3 +11392,64 @@ test('holdBulk offscreen streams in-viewport deferred sections immediately witho
     obs.dispose();
   }
 });
+
+test('materialize yields after wall-clock slice budget and resumes remaining resources without stalling', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(24).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { settled: 1 } } } });
+  mirror.materializeSliceMs = 35;
+  const keys = Array.from({ length: 16 }, (_, i) => `r${i + 1}`);
+  const entries = keys.map(key => ({ key, kind: 'image', url: `https://example.test/${key}.png`, state: 'new', tries: 0 }));
+  const stream = { issued: 1, movedAt: 0, scrollEpoch: 0, pageScroll: '0,0', loadedCount: 0, frameSlots: new Map(), resources: new Map(entries.map(e => [e.key, e])) };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) return { all: keys, near: keys.map(k => [k, 100, 100, 10000]), hidden: [] };
+    return 1;
+  };
+  mirror.readSource = async () => {
+    await new Promise(r => setTimeout(r, 12));
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const t0 = Date.now();
+  const first = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  const dt = Date.now() - t0;
+  assert.ok(first.length >= 1 && first.length < keys.length, `expected partial slice before full batch, got ${first.length}/${keys.length}`);
+  assert.equal(stream.materializeYielded, true, 'stream.materializeYielded must be true when slice budget stops early');
+  assert.ok(dt < 130, `expected bounded slice (<130ms), took ${dt}ms`);
+
+  const delivered = new Set(first.map(r => r.key));
+  for (let i = 0; i < 20 && delivered.size < keys.length; i++) {
+    stream.issued++;
+    const more = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+    for (const r of more) delivered.add(r.key);
+  }
+  assert.equal(delivered.size, keys.length, 'subsequent credits must deliver all remaining resources');
+  assert.equal(stream.materializeYielded, false, 'materializeYielded clears once remaining resources finish within budget');
+});
+
+test('materialize stops immediately when a scroll arrives mid-slice', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(24).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { settled: 1 } } } });
+  mirror.materializeSliceMs = 5_000;
+  const keys = Array.from({ length: 10 }, (_, i) => `r${i + 1}`);
+  const entries = keys.map(key => ({ key, kind: 'image', url: `https://example.test/${key}.png`, state: 'new', tries: 0 }));
+  const stream = { issued: 1, movedAt: 100, scrollEpoch: 1, pageScroll: '0,0', loadedCount: 0, frameSlots: new Map(), resources: new Map(entries.map(e => [e.key, e])) };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) return { all: keys, near: keys.map(k => [k, 100, 100, 10000]), hidden: [] };
+    return 1;
+  };
+  let calls = 0;
+  mirror.readSource = async () => {
+    calls++;
+    if (calls === 1) {
+      stream.movedAt = 250;
+      stream.scrollEpoch = 2;
+    }
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const first = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  assert.equal(first.length, 1, 'must yield right after the in-flight entry once scroll arrives');
+  assert.equal(stream.materializeYielded, true, 'scroll preemption sets materializeYielded');
+  stream.issued++;
+  const rest = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  assert.equal(rest.length, keys.length - 1, 'next credit delivers the remaining resources cleanly');
+  assert.equal(stream.materializeYielded, false);
+});
