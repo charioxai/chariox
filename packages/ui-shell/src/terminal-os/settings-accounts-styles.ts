@@ -72,6 +72,8 @@ export const settingsAccountsStyles = `
 .terminal-os .account-alert-btn:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .account-alert-error { color: var(--danger); margin: 0; }
 .terminal-os .settings-account-send { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
+.terminal-os [data-add-account] .dialog-actions > button[type="submit"] { min-width: 15ch; justify-content: center; }
+.terminal-os [data-account-join] [data-action="approve-account"] { min-width: 17ch; justify-content: center; }
 `
 
 export function ensureSettingsAccountsStyles() {
