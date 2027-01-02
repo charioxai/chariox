@@ -175,6 +175,7 @@ pub(crate) async fn ensure_cloud_relay_connection_replacing(
     config_projection.set_cloud_store_url(&updated_profile, cloud_store_url.clone());
     spawn_renewed_token_save(
         runtime_state.clone(),
+        config_projection.clone(),
         profile,
         updated_profile,
         issued.token,
@@ -188,6 +189,7 @@ pub(crate) async fn ensure_cloud_relay_connection_replacing(
 #[inline(never)]
 fn spawn_renewed_token_save(
     runtime_state: KernelRuntimeState,
+    config_projection: DaemonConfigProjectionStore,
     expected: crate::config::PersistedCloudRelayProfile,
     updated: crate::config::PersistedCloudRelayProfile,
     token: String,
@@ -206,7 +208,7 @@ fn spawn_renewed_token_save(
             return;
         }
         if let Err(error) = runtime_state
-            .persist_cloud_store_url(updated, cloud_store_url)
+            .persist_cloud_store_url(updated.clone(), cloud_store_url)
             .await
         {
             crate::logging::warn_with_fields(
@@ -215,6 +217,12 @@ fn spawn_renewed_token_save(
                 serde_json::json!({ "error": error.to_string() }),
             );
         }
+        crate::runtime::control_plane::refresh_cloud_event_service_for_profile(
+            runtime_state,
+            config_projection,
+            updated,
+        )
+        .await;
     });
 }
 
@@ -275,6 +283,19 @@ pub(crate) async fn execute_connect_cloud_relay_request(
             "Cloud-advertised Store URL was not saved on connect",
             serde_json::json!({ "error": error.to_string() }),
         );
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let refresh_runtime = runtime_state.clone();
+        let refresh_projection = config_projection.clone();
+        let refresh_profile = profile.clone();
+        handle.spawn(async move {
+            crate::runtime::control_plane::refresh_cloud_event_service_for_profile(
+                refresh_runtime,
+                refresh_projection,
+                refresh_profile,
+            )
+            .await;
+        });
     }
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     {

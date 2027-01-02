@@ -16,6 +16,12 @@ struct KernelCloudState {
     relay_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_store_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_service_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_delivery_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_registry_url: Option<String>,
 }
 impl DaemonConfig {
     pub fn kernel_cloud_state_path(&self) -> std::path::PathBuf {
@@ -69,6 +75,35 @@ impl DaemonConfig {
                 .cloud_store_url
                 .as_deref()
                 .and_then(|raw| crate::config::store::parse_cloud_store_url(raw).ok());
+            self.clear_cloud_event_service_fields();
+            if let Some(profile) = self.cloud_relay.as_ref().filter(|p| !p.kernel_unlinked) {
+                let stored_api = state
+                    .event_service_api_url
+                    .as_deref()
+                    .map(|raw| raw.trim().trim_end_matches('/'));
+                let profile_api = profile.api_url.trim().trim_end_matches('/');
+                if stored_api == Some(profile_api) {
+                    if let (Some(delivery_raw), Some(registry_raw)) = (
+                        state.event_delivery_url.as_deref(),
+                        state.event_registry_url.as_deref(),
+                    ) {
+                        if let Ok(pair) =
+                            crate::config::event_service::parse_cloud_event_service_pair(
+                                delivery_raw,
+                                registry_raw,
+                            )
+                        {
+                            self.cloud_event_service_api_url = Some(profile.api_url.clone());
+                            self.cloud_event_delivery_url = Some(pair.delivery_url.clone());
+                            self.cloud_event_registry_url = Some(pair.registry_url.clone());
+                            if !self.event_service_env_override {
+                                self.event_delivery_url = Some(pair.delivery_url);
+                                self.event_registry_url = Some(pair.registry_url);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -109,6 +144,9 @@ impl DaemonConfig {
             relay_url: self.relay_url.clone(),
             relay_token: self.relay_token.clone(),
             cloud_store_url: self.cloud_store_url.clone(),
+            event_service_api_url: self.cloud_event_service_api_url.clone(),
+            event_delivery_url: self.cloud_event_delivery_url.clone(),
+            event_registry_url: self.cloud_event_registry_url.clone(),
         })
         .map_err(|e| DaemonError::LocalTransport {
             operation,
@@ -391,5 +429,136 @@ mod tests {
         assert_eq!(after_unlink.cloud_store_url, None);
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn row_3373_env_override_is_atomic_and_cloud_pair_persists_across_restart_and_clears_on_cloud_change_or_unlink(
+    ) {
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        let home = crate::test_support::TestTempDir::new("row-3373-cloud-event-service");
+        std::env::set_var("CHARIOX_HOME", home.path());
+        std::env::set_var("CHARIOX_DAEMON_ID", "kernel-row-3373");
+        std::env::remove_var("CHARIOX_RELAY_URL");
+        std::env::remove_var("CHARIOX_RELAY_TOKEN");
+        std::env::remove_var("CHARIOX_CLOUD_RELAY_CONFIG_JSON");
+        std::env::remove_var("CHARIOX_AEDS_URL");
+        std::env::remove_var("CHARIOX_EVENT_REGISTRY_URL");
+
+        let profile_a = PersistedCloudRelayProfile {
+            api_url: "https://cloud-a.example.test".into(),
+            relay_url: "wss://relay-a.example.test".into(),
+            account_id: "acct-a".into(),
+            realm_id: "realm-a".into(),
+            kernel_id: Some("kernel-row-3373".into()),
+            kernel_credential: Some("synthetic-grant-a".into()),
+            ..Default::default()
+        };
+        let pair_a = crate::config::event_service::CloudEventServicePair {
+            delivery_url: "https://events-a.example.test/ws".into(),
+            registry_url: "https://registry-a.example.test".into(),
+        };
+
+        let mut config = DaemonConfig::load_from_env().unwrap();
+        config
+            .persist_relay_with_cloud_profile(
+                Some(profile_a.relay_url.clone()),
+                Some("synthetic-token-a".into()),
+                Some(profile_a.clone()),
+            )
+            .unwrap();
+        assert!(config
+            .persist_cloud_event_service(&profile_a, &pair_a)
+            .unwrap());
+        assert_eq!(
+            config.event_delivery_url.as_deref(),
+            Some("https://events-a.example.test/ws")
+        );
+        assert_eq!(
+            config.event_registry_url.as_deref(),
+            Some("https://registry-a.example.test")
+        );
+
+        // Restart without Cloud: persisted pair still loads and works.
+        let restarted = DaemonConfig::load_from_env().unwrap();
+        assert!(!restarted.event_service_env_override);
+        assert_eq!(
+            restarted.event_delivery_url.as_deref(),
+            Some("https://events-a.example.test/ws")
+        );
+        assert_eq!(
+            restarted.event_registry_url.as_deref(),
+            Some("https://registry-a.example.test")
+        );
+
+        // Atomic env override: setting ONLY CHARIOX_AEDS_URL ignores BOTH Cloud URLs.
+        std::env::set_var("CHARIOX_AEDS_URL", "ws://127.0.0.1:41001/ws");
+        std::env::remove_var("CHARIOX_EVENT_REGISTRY_URL");
+        let aeds_only = DaemonConfig::load_from_env().unwrap();
+        assert!(aeds_only.event_service_env_override);
+        assert_eq!(
+            aeds_only.event_delivery_url.as_deref(),
+            Some("ws://127.0.0.1:41001/ws")
+        );
+        assert_eq!(
+            aeds_only.event_registry_url, None,
+            "must not mix start-file AEDS with Cloud registry"
+        );
+
+        // Atomic env override: setting ONLY CHARIOX_EVENT_REGISTRY_URL ignores BOTH Cloud URLs.
+        std::env::remove_var("CHARIOX_AEDS_URL");
+        std::env::set_var("CHARIOX_EVENT_REGISTRY_URL", "http://127.0.0.1:41002/");
+        let registry_only = DaemonConfig::load_from_env().unwrap();
+        assert!(registry_only.event_service_env_override);
+        assert_eq!(
+            registry_only.event_delivery_url, None,
+            "must not mix Cloud AEDS with start-file registry"
+        );
+        assert_eq!(
+            registry_only.event_registry_url.as_deref(),
+            Some("http://127.0.0.1:41002")
+        );
+
+        std::env::remove_var("CHARIOX_AEDS_URL");
+        std::env::remove_var("CHARIOX_EVENT_REGISTRY_URL");
+
+        // Linking to another Cloud clears Cloud A's pair.
+        let profile_b = PersistedCloudRelayProfile {
+            api_url: "https://cloud-b.example.test".into(),
+            relay_url: "wss://relay-b.example.test".into(),
+            account_id: "acct-b".into(),
+            realm_id: "realm-b".into(),
+            kernel_id: Some("kernel-row-3373".into()),
+            kernel_credential: Some("synthetic-grant-b".into()),
+            ..Default::default()
+        };
+        let mut relinked = DaemonConfig::load_from_env().unwrap();
+        relinked
+            .persist_relay_with_cloud_profile(
+                Some(profile_b.relay_url.clone()),
+                Some("synthetic-token-b".into()),
+                Some(profile_b.clone()),
+            )
+            .unwrap();
+        assert_eq!(relinked.event_delivery_url, None);
+        assert_eq!(relinked.event_registry_url, None);
+        let reloaded_b = DaemonConfig::load_from_env().unwrap();
+        assert_eq!(reloaded_b.event_delivery_url, None);
+        assert_eq!(reloaded_b.event_registry_url, None);
+
+        // Persist Cloud B pair, then unlink -> gone in memory and on disk.
+        let pair_b = crate::config::event_service::CloudEventServicePair {
+            delivery_url: "https://events-b.example.test/ws".into(),
+            registry_url: "https://registry-b.example.test".into(),
+        };
+        assert!(relinked
+            .persist_cloud_event_service(&profile_b, &pair_b)
+            .unwrap());
+        relinked.persist_cloud_relay_profile(None).unwrap();
+        assert_eq!(relinked.event_delivery_url, None);
+        assert_eq!(relinked.event_registry_url, None);
+        let after_unlink = DaemonConfig::load_from_env().unwrap();
+        assert_eq!(after_unlink.event_delivery_url, None);
+        assert_eq!(after_unlink.event_registry_url, None);
     }
 }

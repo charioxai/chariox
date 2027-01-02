@@ -257,6 +257,52 @@ impl DaemonConfigProjectionStore {
         self.notify_observers(&updated);
     }
 
+    pub fn set_cloud_event_service(
+        &self,
+        expected: &crate::config::PersistedCloudRelayProfile,
+        pair: &crate::config::event_service::CloudEventServicePair,
+    ) {
+        let Ok(validated) = crate::config::event_service::parse_cloud_event_service_pair(
+            &pair.delivery_url,
+            &pair.registry_url,
+        ) else {
+            return;
+        };
+        let updated = {
+            let mut config = self
+                .config
+                .lock()
+                .expect("daemon config projection lock should not be poisoned");
+            let Some(current) = config.cloud_relay.as_ref() else {
+                return;
+            };
+            if current.kernel_unlinked
+                || !same_cloud_enrollment(current, expected)
+                || !crate::runtime::cloud_relay_control::cloud_relay_transport_selected(&config)
+            {
+                return;
+            }
+            let api_url = Some(current.api_url.clone());
+            let delivery = Some(validated.delivery_url);
+            let registry = Some(validated.registry_url);
+            if config.cloud_event_service_api_url == api_url
+                && config.cloud_event_delivery_url == delivery
+                && config.cloud_event_registry_url == registry
+            {
+                return;
+            }
+            config.cloud_event_service_api_url = api_url;
+            config.cloud_event_delivery_url = delivery.clone();
+            config.cloud_event_registry_url = registry.clone();
+            if !config.event_service_env_override {
+                config.event_delivery_url = delivery;
+                config.event_registry_url = registry;
+            }
+            config.clone()
+        };
+        self.notify_observers(&updated);
+    }
+
     /// Asked under the app lock. The projected address can change repeatedly while
     /// the first save waits. Only the exact durable baseline may be overwritten.
     pub fn can_save_renewal(&self, token: &str, config: &DaemonConfig) -> bool {

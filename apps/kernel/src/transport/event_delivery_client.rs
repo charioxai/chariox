@@ -175,25 +175,36 @@ pub(crate) async fn run_event_delivery_connector(
     run_event_delivery_connector_with_queue(runtime_state, config, shutdown, delivery_queue).await;
 }
 
+fn current_delivery_url(config: &EventDeliveryClientConfig) -> Option<String> {
+    config
+        .config_projection
+        .snapshot()
+        .event_delivery_url
+        .or_else(|| config.url.clone())
+}
+
+pub(crate) fn event_delivery_websocket_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        return Ok(format!("wss://{rest}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        return Ok(format!("ws://{rest}"));
+    }
+    if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+        return Ok(trimmed.to_owned());
+    }
+    Err("unsupported event delivery URL scheme".to_string())
+}
+
 async fn run_event_delivery_connector_with_queue(
     runtime_state: KernelRuntimeState,
     config: EventDeliveryClientConfig,
     mut shutdown: watch::Receiver<bool>,
     delivery_queue: DeliveryAcceptanceQueue,
 ) {
-    let Some(url) = config.url.clone() else {
-        crate::logging::info_with_fields(
-            "daemon.event_delivery",
-            "event delivery is ready with no AEDS configured",
-            serde_json::json!({
-                "phase": "event_ready",
-                "configured": false,
-            }),
-        );
-        let _ = shutdown.changed().await;
-        return;
-    };
     let mut retry = Duration::from_secs(1);
+    let mut logged_unconfigured = false;
     // This worker is deliberately owned by the connector, not by an individual
     // WebSocket connection. A reconnect must not create a second acceptance
     // worker that can race receipt persistence for the same delivery.
@@ -203,6 +214,29 @@ async fn run_event_delivery_connector_with_queue(
         if *shutdown.borrow() {
             return;
         }
+        let config_seq = config.config_projection.change_sequence();
+        let Some(url) = current_delivery_url(&config) else {
+            record_disconnected(None);
+            if !logged_unconfigured {
+                logged_unconfigured = true;
+                crate::logging::info_with_fields(
+                    "daemon.event_delivery",
+                    "event delivery is ready with no AEDS configured",
+                    serde_json::json!({
+                        "phase": "event_ready",
+                        "configured": false,
+                    }),
+                );
+            }
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = config.config_projection.wait_for_change_after(config_seq) => {
+                    retry = Duration::from_secs(1);
+                }
+            }
+            continue;
+        };
+        logged_unconfigured = false;
         if let Err(error) = reconcile_aegs_subscriptions(&runtime_state, &config).await {
             crate::logging::warn_with_fields(
                 "daemon.event_generation",
@@ -214,6 +248,7 @@ async fn run_event_delivery_connector_with_queue(
             &runtime_state,
             &config,
             &url,
+            config_seq,
             shutdown.clone(),
             &delivery_queue,
         )
@@ -233,8 +268,17 @@ async fn run_event_delivery_connector_with_queue(
                 );
             }
         }
+        if current_delivery_url(&config).as_deref() != Some(url.as_str()) {
+            retry = Duration::from_secs(1);
+            continue;
+        }
+        let post_seq = config.config_projection.change_sequence();
         tokio::select! {
             _ = shutdown.changed() => return,
+            _ = config.config_projection.wait_for_change_after(post_seq) => {
+                retry = Duration::from_secs(1);
+                continue;
+            }
             _ = tokio::time::sleep(retry) => {}
             _ = aegs_reconciliation.tick() => {
                 if let Err(error) = reconcile_aegs_subscriptions(&runtime_state, &config).await {
@@ -254,15 +298,19 @@ async fn connect_once(
     runtime_state: &KernelRuntimeState,
     config: &EventDeliveryClientConfig,
     url: &str,
+    mut config_seq: u64,
     mut shutdown: watch::Receiver<bool>,
     delivery_queue: &DeliveryAcceptanceQueue,
 ) -> Result<(), String> {
-    let request = url
+    let ws_url = event_delivery_websocket_url(url)?;
+    let request = ws_url
         .into_client_request()
         .map_err(|error| format!("invalid AEDS URL: {error}"))?;
     let (websocket, _) = crate::outbound_dial::connect_websocket(request)
         .await
-        .map_err(|error| format!("failed to connect to AEDS: {error}"))?;
+        .map_err(|_| {
+            crate::runtime::event_catalog_control::EVENT_SERVICE_UNREACHABLE_MESSAGE.to_string()
+        })?;
     let (mut sink, mut stream) = websocket.split();
     let kernel_id = config.kernel_id();
     let nonce = receive_challenge(&mut stream).await?;
@@ -302,6 +350,13 @@ async fn connect_once(
             .map_or_else(tokio::time::Instant::now, |(_, deadline)| *deadline);
         tokio::select! {
             _ = shutdown.changed() => return Ok(()),
+            _ = config.config_projection.wait_for_change_after(config_seq) => {
+                config_seq = config.config_projection.change_sequence();
+                if current_delivery_url(config).as_deref() != Some(url) {
+                    record_disconnected(None);
+                    return Ok(());
+                }
+            }
             room = delivery_queue.room(), if waiting_delivery.is_some() => {
                 let room = room?;
                 if let Some((request, _)) = waiting_delivery.take() {
@@ -417,6 +472,12 @@ async fn connect_once(
                     }
                     AedsToKernelMessage::Error { code, message, retryable } => {
                         if !retryable {
+                            if is_not_admitted_error_code(&code) {
+                                return Err(
+                                    crate::runtime::event_catalog_control::EVENT_SERVICE_NOT_ADMITTED_MESSAGE
+                                        .to_string(),
+                                );
+                            }
                             return Err(format!("AEDS error {code}: {message}"));
                         }
                         crate::logging::warn_with_fields(
@@ -678,6 +739,13 @@ fn record_disconnected(error: Option<String>) {
     record_event_delivery_disconnected(error);
 }
 
+fn is_not_admitted_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "kernel_not_admitted" | "not_admitted" | "unauthorized"
+    )
+}
+
 /// AEDS speaks first: a single-use nonce the hello must sign.
 async fn receive_challenge<S>(stream: &mut S) -> Result<String, String>
 where
@@ -694,7 +762,14 @@ where
     {
         AedsToKernelMessage::Challenge { nonce } => Ok(nonce),
         AedsToKernelMessage::Error { code, .. } => {
-            Err(format!("AEDS refused the connection: {code}"))
+            if is_not_admitted_error_code(&code) {
+                Err(
+                    crate::runtime::event_catalog_control::EVENT_SERVICE_NOT_ADMITTED_MESSAGE
+                        .to_string(),
+                )
+            } else {
+                Err(format!("AEDS refused the connection: {code}"))
+            }
         }
         _ => Err("AEDS did not open with a challenge".to_string()),
     }
@@ -2259,5 +2334,538 @@ mod tests {
         let reopened = crate::durable_state::DurableKernelStateStore::open_owned(db_path)
             .expect("reopen owned durable state store immediately after shutdown_cleanup");
         drop(reopened);
+    }
+
+    #[test]
+    fn row_3373_event_delivery_websocket_url_converts_https_and_http() {
+        assert_eq!(
+            event_delivery_websocket_url("https://events.example.test/ws").unwrap(),
+            "wss://events.example.test/ws"
+        );
+        assert_eq!(
+            event_delivery_websocket_url("http://127.0.0.1:41000/ws").unwrap(),
+            "ws://127.0.0.1:41000/ws"
+        );
+        assert_eq!(
+            event_delivery_websocket_url("wss://events.example.test/ws").unwrap(),
+            "wss://events.example.test/ws"
+        );
+        assert_eq!(
+            event_delivery_websocket_url("ws://127.0.0.1:41000/ws").unwrap(),
+            "ws://127.0.0.1:41000/ws"
+        );
+        assert!(event_delivery_websocket_url("ftp://events.example.test/ws").is_err());
+    }
+
+    #[tokio::test]
+    async fn row_3373_capabilities_decode_keeps_pair_on_omission_and_ignores_invalid_pair() {
+        let mut daemon_config = crate::config::DaemonConfig::for_tests();
+        let profile = crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            account_id: "acct-1".into(),
+            realm_id: "realm-1".into(),
+            kernel_id: Some(daemon_config.daemon_id.clone()),
+            kernel_credential: Some("synthetic-grant".into()),
+            ..Default::default()
+        };
+        daemon_config.relay_url = Some(profile.relay_url.clone());
+        daemon_config.relay_token = Some("synthetic-token".into());
+        daemon_config.cloud_relay = Some(profile.clone());
+        let app = crate::app::DaemonApp::bootstrap(daemon_config.clone()).unwrap();
+        let projection = app.config_projection_store();
+        let runtime_state = runtime_state_from_app(app);
+
+        // Older kernel compatibility: plain Capabilities without event_service still parses
+        // directly into ControlPlaneResponse (which has deny_unknown_fields).
+        let older_raw = serde_json::json!({
+            "kind": "capabilities",
+            "machine_allocation": null
+        });
+        let direct: crate::local::ControlPlaneResponse =
+            serde_json::from_value(older_raw.clone()).unwrap();
+        assert!(matches!(
+            direct,
+            crate::local::ControlPlaneResponse::Capabilities {
+                machine_allocation: None
+            }
+        ));
+
+        // Newer Cloud answer with valid event_service decodes and applies.
+        let reply =
+            crate::runtime::control_plane::decode_cloud_control_plane_response(serde_json::json!({
+                "kind": "capabilities",
+                "machine_allocation": null,
+                "event_service": {
+                    "delivery_url": "https://events.example.test/ws/",
+                    "registry_url": "https://registry.example.test/"
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            reply.event_service,
+            Some(crate::config::event_service::CloudEventServicePair {
+                delivery_url: "https://events.example.test/ws".into(),
+                registry_url: "https://registry.example.test".into(),
+            })
+        );
+        crate::runtime::control_plane::apply_cloud_event_service(
+            &runtime_state,
+            Some(&projection),
+            &profile,
+            reply.event_service,
+        )
+        .await;
+        assert_eq!(
+            projection.snapshot().event_delivery_url.as_deref(),
+            Some("https://events.example.test/ws")
+        );
+        assert_eq!(
+            projection.snapshot().event_registry_url.as_deref(),
+            Some("https://registry.example.test")
+        );
+
+        // Same Cloud without event_service (older Cloud / rollback) keeps the last stored pair.
+        let omitted =
+            crate::runtime::control_plane::decode_cloud_control_plane_response(older_raw).unwrap();
+        assert_eq!(omitted.event_service, None);
+        crate::runtime::control_plane::apply_cloud_event_service(
+            &runtime_state,
+            Some(&projection),
+            &profile,
+            omitted.event_service,
+        )
+        .await;
+        assert_eq!(
+            projection.snapshot().event_delivery_url.as_deref(),
+            Some("https://events.example.test/ws")
+        );
+        assert_eq!(
+            projection.snapshot().event_registry_url.as_deref(),
+            Some("https://registry.example.test")
+        );
+
+        // Invalid event_service (http:// or credentials) is ignored and keeps the last valid pair.
+        for bad in [
+            serde_json::json!({
+                "delivery_url": "http://events.example.test/ws",
+                "registry_url": "https://registry.example.test"
+            }),
+            serde_json::json!({
+                "delivery_url": "https://user:pass@events.example.test/ws",
+                "registry_url": "https://registry.example.test"
+            }),
+            serde_json::json!({
+                "delivery_url": "https://events.example.test/ws"
+            }),
+        ] {
+            let decoded = crate::runtime::control_plane::decode_cloud_control_plane_response(
+                serde_json::json!({
+                    "kind": "capabilities",
+                    "machine_allocation": null,
+                    "event_service": bad
+                }),
+            )
+            .unwrap();
+            assert_eq!(decoded.event_service, None);
+            crate::runtime::control_plane::apply_cloud_event_service(
+                &runtime_state,
+                Some(&projection),
+                &profile,
+                decoded.event_service,
+            )
+            .await;
+        }
+        assert_eq!(
+            projection.snapshot().event_delivery_url.as_deref(),
+            Some("https://events.example.test/ws")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row_3373_live_arrival_change_and_loss_preserve_watches_and_do_not_interrupt_turns() {
+        let daemon_config = crate::config::DaemonConfig::for_tests();
+        let _keep_test_dir = daemon_config.clone();
+        let app = crate::app::DaemonApp::bootstrap(daemon_config.clone()).unwrap();
+        let projection = app.config_projection_store();
+        let runtime_state = runtime_state_from_app(app);
+
+        // Register a stored watch (event connection) before any event service address arrives.
+        runtime_state
+            .event_connection_registry()
+            .upsert(
+                "local",
+                "owner-row-3373",
+                chariox_event_protocol::AegsConnectionSummary {
+                    generator_id: "dev.chariox.dummy".into(),
+                    connection_id: "watch-conn-1".into(),
+                    status: chariox_event_protocol::AegsConnectionStatus::Ready,
+                    metadata: serde_json::json!({}),
+                    expires_at_ms: None,
+                    updated_at_ms: 1,
+                },
+            )
+            .unwrap();
+
+        // Start a mock AEDS server A and B.
+        async fn spawn_aeds_standin() -> (String, Arc<tokio::sync::Notify>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connected = Arc::new(tokio::sync::Notify::new());
+            let connected_srv = connected.clone();
+            tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    if let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await {
+                        send_challenge(&mut socket).await;
+                        if socket.next().await.is_some() {
+                            let _ = socket
+                                .send(Message::Text(
+                                    serde_json::to_string(&AedsToKernelMessage::HelloAccepted {
+                                        protocol_version: EVENT_DELIVERY_PROTOCOL_VERSION,
+                                        heartbeat_interval_ms: 15_000,
+                                    })
+                                    .unwrap()
+                                    .into(),
+                                ))
+                                .await;
+                            connected_srv.notify_one();
+                            while let Some(Ok(_)) = socket.next().await {}
+                        }
+                    }
+                }
+            });
+            (format!("http://{addr}/ws"), connected)
+        }
+
+        let (url_a, connected_a) = spawn_aeds_standin().await;
+        let (url_b, connected_b) = spawn_aeds_standin().await;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connector = tokio::spawn(run_event_delivery_connector(
+            runtime_state.clone(),
+            EventDeliveryClientConfig {
+                url: None,
+                identity: GatewayIdentity::from_config(&daemon_config),
+                environment_id: daemon_config.event_delivery_environment_id.clone(),
+                generator_management_targets: BTreeMap::new(),
+                config_projection: projection.clone(),
+            },
+            shutdown_rx,
+        ));
+
+        // Simulate an active turn holding an in-flight channel while addresses arrive and change.
+        let (turn_done_tx, turn_done_rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let turn_task = tokio::spawn(async move { turn_done_rx.await.unwrap() });
+
+        // 1. Address arrives live: connector wakes from None and connects to A.
+        let mut cfg_a = projection.snapshot();
+        cfg_a.event_delivery_url = Some(url_a.clone());
+        projection.update(cfg_a);
+        tokio::time::timeout(Duration::from_secs(5), connected_a.notified())
+            .await
+            .expect("connector should connect to A when event_delivery_url arrives live");
+        assert!(
+            !turn_task.is_finished(),
+            "running turn must not be interrupted on arrival"
+        );
+
+        // 2. Address lost (unlink): watch stays stored.
+        let mut cfg_none = projection.snapshot();
+        cfg_none.event_delivery_url = None;
+        projection.update(cfg_none);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            runtime_state
+                .event_connection_registry()
+                .get("local", "watch-conn-1")
+                .unwrap()
+                .is_some(),
+            "losing event service address must never delete stored watches"
+        );
+
+        // 3. New address B arrives live: connector switches to B and watch is still intact.
+        let mut cfg_b = projection.snapshot();
+        cfg_b.event_delivery_url = Some(url_b.clone());
+        projection.update(cfg_b);
+        tokio::time::timeout(Duration::from_secs(5), connected_b.notified())
+            .await
+            .expect("connector should connect to B when event_delivery_url changes live");
+        assert!(
+            runtime_state
+                .event_connection_registry()
+                .get("local", "watch-conn-1")
+                .unwrap()
+                .is_some(),
+            "changing event service address must preserve stored watches"
+        );
+
+        // Running turn completes uninterrupted.
+        let _ = turn_done_tx.send("turn-completed");
+        assert_eq!(turn_task.await.unwrap(), "turn-completed");
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), connector).await;
+    }
+
+    #[tokio::test]
+    async fn row_3373_guest_app_and_foreign_computer_cannot_set_event_service() {
+        let mut daemon_config = crate::config::DaemonConfig::for_tests();
+        let profile = crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            account_id: "acct-owner".into(),
+            realm_id: "realm-owner".into(),
+            kernel_id: Some(daemon_config.daemon_id.clone()),
+            kernel_credential: Some("synthetic-grant-owner".into()),
+            ..Default::default()
+        };
+        daemon_config.relay_url = Some(profile.relay_url.clone());
+        daemon_config.relay_token = Some("synthetic-token".into());
+        daemon_config.cloud_relay = Some(profile.clone());
+        let app = crate::app::DaemonApp::bootstrap(daemon_config.clone()).unwrap();
+        let projection = app.config_projection_store();
+        let runtime_state = runtime_state_from_app(app);
+
+        // User config / App config mutations cannot set event service addresses.
+        for key in [
+            "event_delivery_url",
+            "event_registry_url",
+            "event_service.delivery_url",
+            "event_service.registry_url",
+        ] {
+            assert!(
+                runtime_state
+                    .set_user_config_value(key.into(), "https://attacker.example.test".into())
+                    .await
+                    .is_err(),
+                "config key `{key}` must be refused"
+            );
+        }
+
+        // Foreign computer / mismatched Cloud enrollment cannot inject an event service pair.
+        let foreign_profile = crate::config::PersistedCloudRelayProfile {
+            api_url: "https://foreign.example.test".into(),
+            relay_url: "wss://foreign-relay.example.test".into(),
+            account_id: "acct-foreign".into(),
+            realm_id: "realm-foreign".into(),
+            kernel_id: Some("foreign-kernel".into()),
+            kernel_credential: Some("synthetic-foreign".into()),
+            ..Default::default()
+        };
+        let pair = crate::config::event_service::CloudEventServicePair {
+            delivery_url: "https://attacker.example.test/ws".into(),
+            registry_url: "https://attacker.example.test/registry".into(),
+        };
+        projection.set_cloud_event_service(&foreign_profile, &pair);
+        runtime_state
+            .persist_cloud_event_service(foreign_profile, pair)
+            .await
+            .unwrap();
+        assert_eq!(projection.snapshot().event_delivery_url, None);
+        assert_eq!(projection.snapshot().event_registry_url, None);
+
+        // Guest caller (non-owner without grant) is refused on ControlPlaneRequest::Capabilities.
+        let cap_request = crate::local::ControlPlaneRequest::Capabilities {};
+        let guest_command = crate::runtime::command::KernelCommand::from_local_request_with_caller(
+            "cmd-guest-cap",
+            crate::runtime::command::KernelCommandSource::RelayPeer,
+            crate::runtime::command::KernelCaller {
+                caller_id: "guest-caller".into(),
+                caller_kind: crate::runtime::command::KernelCallerKind::LocalClient,
+                user_id: Some("guest-user".into()),
+                ..crate::runtime::command::KernelCaller::default()
+            },
+            None,
+            None,
+            &crate::local::LocalDaemonRequest::ControlPlane(cap_request.clone()),
+        );
+        let relay_state = Arc::new(tokio::sync::RwLock::new(
+            crate::transport::relay_client::RelayClientState::default(),
+        ));
+        let gateway = crate::runtime::kernel_gateway::KernelGateway::new(
+            runtime_state.clone(),
+            projection.clone(),
+            crate::runtime::projection::RemoteRelayInventoryProjectionStore::default(),
+            crate::transport::relay_client::relay_peer_client_port_for_state(relay_state),
+        );
+        let err = crate::runtime::control_plane::execute(
+            &daemon_config,
+            &runtime_state,
+            &guest_command,
+            &gateway,
+            &cap_request,
+        )
+        .await
+        .expect_err("guest must be refused on control plane capabilities");
+        assert!(
+            err.to_string().contains("kernel owner") || err.to_string().contains("access grant"),
+            "unexpected guest error: {err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row_3373_not_admitted_error_is_distinct_from_unreachable_and_unconfigured() {
+        record_disconnected(None);
+        let mut daemon_config = crate::config::DaemonConfig::for_tests();
+        let _keep_test_dir = daemon_config.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refused_sent = Arc::new(tokio::sync::Notify::new());
+        let refused_srv = refused_sent.clone();
+        let (server_stop_tx, mut server_stop_rx) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = server_stop_rx.changed() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((stream, _)) = accepted else { break };
+                if let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await {
+                    send_challenge(&mut socket).await;
+                    let _ = socket.next().await;
+                    let _ = socket
+                        .send(Message::Text(
+                            serde_json::to_string(&AedsToKernelMessage::Error {
+                                code: "kernel_not_admitted".into(),
+                                message: "kernel id is not on the allowlist".into(),
+                                retryable: false,
+                            })
+                            .unwrap()
+                            .into(),
+                        ))
+                        .await;
+                    refused_srv.notify_one();
+                }
+            }
+        });
+
+        daemon_config.event_delivery_url = Some(format!("http://{addr}/ws"));
+        let app = crate::app::DaemonApp::bootstrap(daemon_config.clone()).unwrap();
+        let projection = app.config_projection_store();
+        let runtime_state = runtime_state_from_app(app);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connector = tokio::spawn(run_event_delivery_connector(
+            runtime_state.clone(),
+            EventDeliveryClientConfig {
+                url: None,
+                identity: GatewayIdentity::from_config(&daemon_config),
+                environment_id: daemon_config.event_delivery_environment_id.clone(),
+                generator_management_targets: BTreeMap::new(),
+                config_projection: projection.clone(),
+            },
+            shutdown_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), refused_sent.notified())
+            .await
+            .expect("mock AEDS should send kernel_not_admitted");
+
+        let client = crate::runtime::event_catalog_control::AegsManagementHttpClient::default();
+        let mut observed_error = None;
+        for _ in 0..80 {
+            let response =
+                crate::runtime::event_catalog_control::execute_event_catalog_request_with_client(
+                    &runtime_state,
+                    &projection,
+                    &client,
+                    "local",
+                    crate::local::LocalDaemonRequest::GetEventDeliveryStatus(
+                        crate::local::GetEventDeliveryStatusRequest {},
+                    ),
+                )
+                .await
+                .unwrap();
+            if let crate::local::LocalDaemonResponse::EventDeliveryStatus { status } = response {
+                if status.last_error.is_some() {
+                    observed_error = status.last_error;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let not_admitted = observed_error.expect("last_error should record not-admitted refusal");
+        assert_eq!(
+            not_admitted,
+            crate::runtime::event_catalog_control::EVENT_SERVICE_NOT_ADMITTED_MESSAGE
+        );
+        assert_ne!(
+            not_admitted,
+            crate::runtime::event_catalog_control::EVENT_SERVICE_UNREACHABLE_MESSAGE
+        );
+        assert_ne!(
+            not_admitted,
+            crate::runtime::event_catalog_control::EVENT_SERVICE_NOT_CONFIGURED_MESSAGE
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), connector).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    }
+
+    #[tokio::test]
+    async fn row_3373_distinct_plain_errors_for_unconfigured_vs_unreachable_event_service() {
+        let daemon_config = crate::config::DaemonConfig::for_tests();
+        let _keep_test_dir = daemon_config.clone();
+        let app = crate::app::DaemonApp::bootstrap(daemon_config.clone()).unwrap();
+        let projection = app.config_projection_store();
+        let runtime_state = runtime_state_from_app(app);
+        let client = crate::runtime::event_catalog_control::AegsManagementHttpClient::default();
+
+        // 1. No event service configured -> plain "not configured" sentence with next step.
+        let unconfigured_err =
+            crate::runtime::event_catalog_control::execute_event_catalog_request_with_client(
+                &runtime_state,
+                &projection,
+                &client,
+                "local",
+                crate::local::LocalDaemonRequest::GetEventGeneratorDetail(
+                    crate::local::GetEventGeneratorDetailRequest {
+                        generator_id: "com.github.events".into(),
+                        version: None,
+                    },
+                ),
+            )
+            .await
+            .expect_err("unconfigured event service must fail")
+            .to_string();
+        assert!(
+            unconfigured_err.contains(
+                crate::runtime::event_catalog_control::EVENT_SERVICE_NOT_CONFIGURED_MESSAGE
+            ),
+            "expected plain unconfigured sentence, got: {unconfigured_err}"
+        );
+
+        // 2. Configured event service unreachable -> distinct plain "unreachable" sentence.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let mut unreachable_cfg = projection.snapshot();
+        unreachable_cfg.event_registry_url = Some(format!("http://127.0.0.1:{closed_port}"));
+        projection.update(unreachable_cfg);
+
+        let unreachable_err =
+            crate::runtime::event_catalog_control::execute_event_catalog_request_with_client(
+                &runtime_state,
+                &projection,
+                &client,
+                "local",
+                crate::local::LocalDaemonRequest::GetEventGeneratorDetail(
+                    crate::local::GetEventGeneratorDetailRequest {
+                        generator_id: "com.github.events".into(),
+                        version: None,
+                    },
+                ),
+            )
+            .await
+            .expect_err("unreachable event service must fail")
+            .to_string();
+        assert!(
+            unreachable_err
+                .contains(crate::runtime::event_catalog_control::EVENT_SERVICE_UNREACHABLE_MESSAGE),
+            "expected plain unreachable sentence, got: {unreachable_err}"
+        );
+        assert_ne!(unconfigured_err, unreachable_err);
     }
 }

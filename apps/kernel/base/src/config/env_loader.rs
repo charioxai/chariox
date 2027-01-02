@@ -70,6 +70,16 @@ impl DaemonConfig {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| daemon_id.clone());
+        let env_event_delivery_url = env::var("CHARIOX_AEDS_URL")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let env_event_registry_url = env::var("CHARIOX_EVENT_REGISTRY_URL")
+            .ok()
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty());
+        let event_service_env_override =
+            env_event_delivery_url.is_some() || env_event_registry_url.is_some();
         let accept_remote_leases = env::var("CHARIOX_ACCEPT_REMOTE_LEASES")
             .ok()
             .map(|value| {
@@ -212,15 +222,13 @@ impl DaemonConfig {
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|value| *value > 0)
                 .unwrap_or(DEFAULT_RELAY_HEARTBEAT_MS),
-            event_delivery_url: env::var("CHARIOX_AEDS_URL")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty()),
+            event_delivery_url: env_event_delivery_url,
             event_delivery_environment_id,
-            event_registry_url: env::var("CHARIOX_EVENT_REGISTRY_URL")
-                .ok()
-                .map(|value| value.trim().trim_end_matches('/').to_string())
-                .filter(|value| !value.is_empty()),
+            event_registry_url: env_event_registry_url,
+            event_service_env_override,
+            cloud_event_service_api_url: None,
+            cloud_event_delivery_url: None,
+            cloud_event_registry_url: None,
             event_generator_management_targets: load_event_generator_management_targets(),
             relay_request_timeout_ms: env::var("CHARIOX_RELAY_REQUEST_TIMEOUT_MS")
                 .ok()

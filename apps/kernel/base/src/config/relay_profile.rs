@@ -70,6 +70,7 @@ impl DaemonConfig {
             profile.cloud_session_token = None;
             profile.cloud_session_expires_at_ms = None;
             updated.cloud_store_url = None;
+            updated.clear_cloud_event_service_fields();
             Some(crate::transport::relay_discovery::authorization::cloud_directory_key(&profile))
         } else {
             None
@@ -135,6 +136,46 @@ impl DaemonConfig {
         Ok(true)
     }
 
+    pub fn persist_cloud_event_service(
+        &mut self,
+        expected: &PersistedCloudRelayProfile,
+        pair: &crate::config::event_service::CloudEventServicePair,
+    ) -> Result<bool, DaemonError> {
+        let Some(current) = self.cloud_relay.as_ref() else {
+            return Ok(false);
+        };
+        if current.kernel_unlinked
+            || !crate::runtime::projection::same_cloud_enrollment(current, expected)
+            || !crate::runtime::cloud_relay_control::cloud_relay_transport_selected(self)
+        {
+            return Ok(false);
+        }
+        let validated = crate::config::event_service::parse_cloud_event_service_pair(
+            &pair.delivery_url,
+            &pair.registry_url,
+        )?;
+        let api_url = Some(current.api_url.clone());
+        let delivery = Some(validated.delivery_url);
+        let registry = Some(validated.registry_url);
+        if self.cloud_event_service_api_url == api_url
+            && self.cloud_event_delivery_url == delivery
+            && self.cloud_event_registry_url == registry
+        {
+            return Ok(false);
+        }
+        let mut updated = self.clone();
+        updated.cloud_event_service_api_url = api_url;
+        updated.cloud_event_delivery_url = delivery.clone();
+        updated.cloud_event_registry_url = registry.clone();
+        if !updated.event_service_env_override {
+            updated.event_delivery_url = delivery;
+            updated.event_registry_url = registry;
+        }
+        updated.persist_kernel_cloud_state()?;
+        *self = updated;
+        Ok(true)
+    }
+
     fn with_cloud_relay_profile(&self, profile: Option<PersistedCloudRelayProfile>) -> Self {
         let mut updated = self.clone();
         updated.signed_out_owner_user_id = None;
@@ -144,6 +185,7 @@ impl DaemonConfig {
                 updated.former_cloud_kernel_id = Some(kernel_id.to_owned());
             }
             updated.cloud_store_url = None;
+            updated.clear_cloud_event_service_fields();
             if crate::runtime::cloud_relay_control::cloud_relay_transport_selected(self) {
                 updated.relay_url = None;
                 updated.relay_token = None;
@@ -154,6 +196,7 @@ impl DaemonConfig {
             != updated.cloud_relay.as_ref().map(|p| p.api_url.as_str())
         {
             updated.cloud_store_url = None;
+            updated.clear_cloud_event_service_fields();
         }
         updated.cloud_relay = next_profile;
         updated.persisted_cloud_kernel_id = updated

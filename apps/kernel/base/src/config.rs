@@ -27,6 +27,7 @@ mod daemon_config_lock;
 mod direct_pairing;
 mod env_loader;
 pub use env_loader::kernel_listen_address;
+pub mod event_service;
 mod identity;
 mod kernel_access;
 mod kernel_cloud_state;
@@ -224,6 +225,14 @@ pub struct DaemonConfig {
     pub event_delivery_url: Option<String>,
     pub event_delivery_environment_id: String,
     pub event_registry_url: Option<String>,
+    /// True when either `CHARIOX_AEDS_URL` or `CHARIOX_EVENT_REGISTRY_URL` came from the
+    /// start environment. When true, both values come from the start environment and any
+    /// Cloud-supplied event service pair is ignored.
+    pub event_service_env_override: bool,
+    /// The Cloud `api_url` that supplied `cloud_event_delivery_url` / `cloud_event_registry_url`.
+    pub cloud_event_service_api_url: Option<String>,
+    pub cloud_event_delivery_url: Option<String>,
+    pub cloud_event_registry_url: Option<String>,
     pub event_generator_management_targets: BTreeMap<String, EventGeneratorManagementTarget>,
     pub os_user: String,
     pub local_socket_path: PathBuf,
@@ -285,6 +294,7 @@ impl DaemonConfig {
         self.relay_token = Some(relay_token);
         self.cloud_relay = None;
         self.cloud_store_url = None;
+        self.clear_cloud_event_service_fields();
     }
 
     pub fn apply_missing_remote_relay_override(&mut self, relay_url: String, relay_token: String) {
@@ -302,6 +312,17 @@ impl DaemonConfig {
         }
         self.cloud_relay = None;
         self.cloud_store_url = None;
+        self.clear_cloud_event_service_fields();
+    }
+
+    pub(crate) fn clear_cloud_event_service_fields(&mut self) {
+        self.cloud_event_service_api_url = None;
+        self.cloud_event_delivery_url = None;
+        self.cloud_event_registry_url = None;
+        if !self.event_service_env_override {
+            self.event_delivery_url = None;
+            self.event_registry_url = None;
+        }
     }
 
     pub fn new(
@@ -370,6 +391,10 @@ impl DaemonConfig {
             event_delivery_url: None,
             event_delivery_environment_id: daemon_id.clone(),
             event_registry_url: None,
+            event_service_env_override: false,
+            cloud_event_service_api_url: None,
+            cloud_event_delivery_url: None,
+            cloud_event_registry_url: None,
             event_generator_management_targets: BTreeMap::new(),
             os_user: os_user.into(),
         }

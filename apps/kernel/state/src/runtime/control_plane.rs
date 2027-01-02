@@ -43,6 +43,7 @@ pub struct CloudControlPlaneReply {
     pub response: ControlPlaneResponse,
     pub machine_request_id: Option<String>,
     pub machine_row_request_ids: std::collections::HashMap<String, String>,
+    pub event_service: Option<crate::config::event_service::CloudEventServicePair>,
 }
 
 pub fn decode_cloud_control_plane_response(
@@ -50,8 +51,35 @@ pub fn decode_cloud_control_plane_response(
 ) -> Result<CloudControlPlaneReply, DaemonError> {
     let mut machine_request_id = None;
     let mut machine_row_request_ids = std::collections::HashMap::new();
+    let mut event_service = None;
     if let Some(obj) = raw.as_object_mut() {
         match obj.get("kind").and_then(|value| value.as_str()) {
+            Some("capabilities") => {
+                if let Some(raw_event_service) = obj.remove("event_service") {
+                    if !raw_event_service.is_null() {
+                        match serde_json::from_value::<
+                            crate::config::event_service::CloudEventServicePair,
+                        >(raw_event_service)
+                        .ok()
+                        .and_then(|pair| {
+                            crate::config::event_service::parse_cloud_event_service_pair(
+                                &pair.delivery_url,
+                                &pair.registry_url,
+                            )
+                            .ok()
+                        }) {
+                            Some(valid) => event_service = Some(valid),
+                            None => {
+                                crate::logging::warn_with_fields(
+                                    "daemon.event_delivery",
+                                    "ignoring invalid Cloud-advertised event service addresses",
+                                    serde_json::json!({}),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             Some("machine") => {
                 machine_request_id = obj
                     .remove("request_id")
@@ -90,6 +118,7 @@ pub fn decode_cloud_control_plane_response(
         response,
         machine_request_id,
         machine_row_request_ids,
+        event_service,
     })
 }
 
@@ -97,13 +126,89 @@ pub async fn post_cloud_control_plane(
     api_url: String,
     body: serde_json::Value,
 ) -> Result<CloudControlPlaneReply, DaemonError> {
-    let raw = crate::runtime::cloud_api_client::post_cloud_json::<serde_json::Value>(
+    let raw = crate::runtime::cloud_api_client::post_cloud_json_with_headers::<serde_json::Value>(
         api_url,
         "/control-plane",
         body,
+        vec![(
+            crate::config::event_service::KERNEL_CAPABILITIES_HEADER,
+            crate::config::event_service::EVENT_SERVICE_CAPABILITY.to_string(),
+        )],
     )
     .await?;
     decode_cloud_control_plane_response(raw)
+}
+
+/// Applies a validated Cloud-supplied event service pair to the projection and durable Cloud state.
+/// An absent pair (`None`, e.g. from an older Cloud or rollback) intentionally keeps the last pair.
+pub async fn apply_cloud_event_service(
+    state: &KernelRuntimeState,
+    config_projection: Option<&crate::runtime::projection::DaemonConfigProjectionStore>,
+    profile: &crate::config::PersistedCloudRelayProfile,
+    event_service: Option<crate::config::event_service::CloudEventServicePair>,
+) {
+    let Some(pair) = event_service else {
+        return;
+    };
+    if let Some(projection) = config_projection {
+        projection.set_cloud_event_service(profile, &pair);
+    }
+    if let Err(error) = state
+        .persist_cloud_event_service(profile.clone(), pair)
+        .await
+    {
+        crate::logging::warn_with_fields(
+            "daemon.event_delivery",
+            "Cloud-advertised event service addresses were not saved",
+            serde_json::json!({ "error": error.to_string() }),
+        );
+    }
+}
+
+/// Queries the linked Cloud's `/control-plane` capabilities and applies any valid `event_service`
+/// pair for `profile` without interrupting active turns.
+pub async fn refresh_cloud_event_service_for_profile(
+    state: KernelRuntimeState,
+    config_projection: crate::runtime::projection::DaemonConfigProjectionStore,
+    profile: crate::config::PersistedCloudRelayProfile,
+) {
+    if profile.kernel_unlinked {
+        return;
+    }
+    let Some(credential) = profile
+        .kernel_credential
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    match post_cloud_control_plane(
+        profile.api_url.clone(),
+        cloud_request_body(
+            &profile.account_id,
+            credential,
+            &ControlPlaneRequest::Capabilities {},
+        ),
+    )
+    .await
+    {
+        Ok(reply) => {
+            apply_cloud_event_service(
+                &state,
+                Some(&config_projection),
+                &profile,
+                reply.event_service,
+            )
+            .await;
+        }
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "daemon.event_delivery",
+                "could not refresh Cloud event service capabilities",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
 }
 
 pub async fn kernel_was_released(config: &DaemonConfig, kernel_id: &str) -> bool {
@@ -350,8 +455,9 @@ pub async fn execute(
             message: format!(
                 "The connected service did not return its machine offer, so this try was not sent; retry it: {error}"
             ),
-        })?
-        .response;
+        })?;
+        apply_cloud_event_service(state, None, profile, offered.event_service).await;
+        let offered = offered.response;
         let ControlPlaneResponse::Capabilities { machine_allocation } = offered else {
             return Err(unavailable(
                 "control_plane_binding_invalid",
@@ -499,6 +605,7 @@ pub async fn execute(
                             response: settled,
                             machine_request_id: reply.machine_request_id,
                             machine_row_request_ids: reply.machine_row_request_ids,
+                            event_service: reply.event_service,
                         })
                     }
                     Err(error) => {
@@ -507,6 +614,7 @@ pub async fn execute(
                             response: settled,
                             machine_request_id: None,
                             machine_row_request_ids: std::collections::HashMap::new(),
+                            event_service: None,
                         })
                     }
                 }
@@ -558,6 +666,7 @@ pub async fn execute(
     })?;
     let machine_request_id = reply.machine_request_id;
     let machine_row_request_ids = reply.machine_row_request_ids;
+    let reply_event_service = reply.event_service;
     let mut result = reply.response;
     let response_matches = matches!(
         (&result, request),
@@ -592,6 +701,9 @@ pub async fn execute(
             "control_plane_binding_invalid",
             "The connected service returned another response type",
         ));
+    }
+    if matches!(result, ControlPlaneResponse::Capabilities { .. }) {
+        apply_cloud_event_service(state, None, profile, reply_event_service).await;
     }
     match (&result, request) {
         (
