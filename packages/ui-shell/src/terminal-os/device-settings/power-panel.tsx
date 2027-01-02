@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Battery (GNOME Mobile structure in Chariox patterns, row 1041).
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useState } from "react"
 import type { PowerState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -20,7 +21,7 @@ const DelayedPowerWait = memo(function DelayedPowerWait({ busy, onRetry }: { rea
   return (
     <SettingsRow
       label="Loading battery state…"
-      action={<button type="button" className="button-secondary" data-action="power-refresh" disabled={busy} onClick={onRetry}>Try again</button>}
+      action={<ActionButton kind="secondary" data-action="power-refresh" disabled={busy} onClick={onRetry}>Try again</ActionButton>}
     />
   )
 })

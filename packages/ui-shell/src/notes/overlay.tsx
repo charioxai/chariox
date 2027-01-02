@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { overlayParent } from "./overlay-parent.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
@@ -31,12 +32,12 @@ function NoteBubble({ controller, surface, onOpen }: { controller: NotesControll
   const width = 128, height = 30
   const left = box ? Math.max(gap, Math.min(innerWidth - width - gap, box.x)) : Math.max(gap, (innerWidth - width) / 2)
   const top = !box ? 72 : box.y - height - gap >= gap ? box.y - height - gap : Math.min(innerHeight - height - gap, box.y + box.height + gap)
-  return <button type="button" className="notes-bubble" style={{ left, top }}
+  return <OpenArea className="notes-bubble" style={{ left, top }}
     // Keep the page selection: pressing a button must not collapse it first.
     onPointerDown={event => event.preventDefault()}
     onClick={event => onOpen(event.currentTarget.getBoundingClientRect())}>
     <IconMessagePlus aria-hidden="true" size={16} />Leave a note
-  </button>
+  </OpenArea>
 }
 
 function NoteComposer({ request }: { request: NoteComposerRequest }) {

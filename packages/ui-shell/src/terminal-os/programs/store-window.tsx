@@ -4,6 +4,8 @@
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { SearchInput } from "../../design-system/SearchInput.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { isSystemAppId, pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
@@ -181,18 +183,17 @@ export const StoreWindow = memo(function StoreWindow({
                 onInput={event => setQuery(event.currentTarget.value)}
               />
               {query ? (
-                <button
-                  type="button"
+                <ToolbarButton
                   className="store-search-clear"
                   data-store-search-clear
-                  aria-label="Clear search"
+                  label="Clear search"
                   onClick={() => {
                     setQuery("")
                     searchInputRef.current?.focus()
                   }}
                 >
                   <Icon name="close" />
-                </button>
+                </ToolbarButton>
               ) : null}
             </div>
           ) : null}
@@ -348,8 +349,8 @@ export const StoreWindow = memo(function StoreWindow({
         ) : (
           <>
             <div className="store-filters" role="group" aria-label="Filter Store Apps">
-              <button type="button" className="store-filter-chip" aria-pressed={filter === "all"} data-store-filter="all" onClick={() => setFilter("all")}>All</button>
-              <button type="button" className="store-filter-chip" aria-pressed={filter === "installed"} data-store-filter="installed" onClick={() => setFilter("installed")}>Installed</button>
+              <OpenArea className="store-filter-chip" aria-pressed={filter === "all"} data-store-filter="all" onClick={() => setFilter("all")}>All</OpenArea>
+              <OpenArea className="store-filter-chip" aria-pressed={filter === "installed"} data-store-filter="installed" onClick={() => setFilter("installed")}>Installed</OpenArea>
             </div>
 
             {error && apps.length === 0 && !notConfigured ? (

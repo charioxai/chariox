@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { Fragment, createContext, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
@@ -144,7 +145,7 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
       const use = vaultUseDisplay(entry)
       const phoneMeta = `${kindOf(entry)}${use.title ? ` · ${use.text}` : ""}`
       return <Fragment key={entry.id}>
-        <tr aria-selected={open}><th scope="row"><button type="button" className="vault-entry" data-vault-entry={entry.id} aria-expanded={open} onClick={() => pick(entry.id, "details")}><span>{entry.name}</span><span className="vault-phone-meta" title={use.title}>{phoneMeta}</span></button></th><td>{kindOf(entry)}</td><td className="vault-use-cell" title={use.title}>{use.text}</td><td>{creatorOf(entry)}</td><td data-numeric="true">{date(entry.createdAt)}</td><td data-numeric="true">—</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
+        <tr aria-selected={open}><th scope="row"><OpenArea className="vault-entry" data-vault-entry={entry.id} aria-expanded={open} onClick={() => pick(entry.id, "details")}><span>{entry.name}</span><span className="vault-phone-meta" title={use.title}>{phoneMeta}</span></OpenArea></th><td>{kindOf(entry)}</td><td className="vault-use-cell" title={use.title}>{use.text}</td><td>{creatorOf(entry)}</td><td data-numeric="true">{date(entry.createdAt)}</td><td data-numeric="true">—</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
         {!phone && (open || closing === entry.id) ? <DetailRow open={open} onGone={() => setClosing(current => current === entry.id ? null : current)}>{detail(entry)}</DetailRow> : null}
       </Fragment>
     }}
