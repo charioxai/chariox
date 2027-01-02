@@ -1303,12 +1303,40 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     }
     std::fs::write(&file, original).unwrap();
 
-    // A prebuilt entry lets the real packer and reservation run without a
-    // checkout of the SDK tools or a Node installation on the test machine.
+    // Exercise the real package, worker and installation without a TypeScript toolchain.
+    let (worker, node) =
+        crate::runtime::app_lifecycle::tests::node_v2::trusted_node_runtime(&fixture.0);
+    state.app_control().fixture_node_runtime(worker, node);
     std::fs::create_dir_all(source.join("bundle/runtime")).unwrap();
     std::fs::write(
         source.join("bundle/runtime/index.mjs"),
-        "export const handlers = {};",
+        r#"
+import registry from 'chariox:app/registry@1.0.0';
+import state from 'chariox:app/state@1.0.0';
+export const handlers = {
+  register() {
+    registry.tool('list'); registry.tool('add');
+    registry.lifecycle('startup'); registry.lifecycle('health_check');
+  },
+  async callTool(name, input) {
+    const old = await state.get('meals');
+    const meals = old ? JSON.parse(old.value) : [];
+    if (name === 'add') {
+      meals.push(JSON.parse(input).title);
+      await state.transact({schemaVersion: 0,
+        checks: [{key:'meals', version: old ? old.version : null}],
+        writes: [{tag:'put', val:['meals', JSON.stringify(meals)]}], occurrences: [], wakes: []});
+    }
+    return JSON.stringify({meals});
+  },
+  async lifecycle(event) {
+    return JSON.stringify(event === 'health_check' ? {status:'ok'} : {started:true});
+  },
+  async deliverEvent() { return 'null'; },
+  async deliverWake() {}
+};
+export default handlers;
+"#,
     )
     .unwrap();
     crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
@@ -1347,6 +1375,121 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         Some(consent),
         state.owner_agent_install_consent_for_run(room.id(), agent.id())
     );
+    let installation = reserved.token.installation_id;
+    let wait = |request_id: String| {
+        let store = store.clone();
+        let installation = installation.clone();
+        async move {
+            use crate::durable_state::app_installation_operations::InstallPhase;
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    state.app_control().installs().pump(state).await;
+                    let op = store.first_app_install_status(owner, &request_id).unwrap();
+                    assert_eq!(op.token.installation_id, installation);
+                    assert!(
+                        op.interaction_id.is_none(),
+                        "personal release asked for approval"
+                    );
+                    match op.phase {
+                        InstallPhase::Committed => break,
+                        InstallPhase::Failed | InstallPhase::Cancelled => {
+                            panic!("release failed {:?}", op.failure)
+                        }
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    }
+                }
+            })
+            .await
+            .expect("release did not finish");
+        }
+    };
+    wait(id.to_owned()).await;
+    let installed = store.get_app_installation(owner, &installation).unwrap();
+    assert_eq!(
+        installed.channel,
+        chariox_app_runtime::installation::channel::InstallationChannel::Release
+    );
+    assert_eq!(installed.dev_room_id, None);
+
+    let reader = {
+        let mut app = app.lock().await;
+        let mut req =
+            CreateSessionRequest::new(workspace.to_string_lossy(), workspace.to_string_lossy())
+                .with_hidden(true)
+                .with_owner_user_id(owner);
+        req.assistant = Some(crate::session::SessionAssistant::new("Assistant".into()));
+        let personal = app.sessions_mut().create_session(req).unwrap();
+        assert_ne!(personal.id(), room.id());
+        let reader = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(personal.id(), "dev-stub").with_owner_user_id(owner),
+            )
+            .unwrap();
+        let run = launch_test_provider(
+            &mut app,
+            personal.id(),
+            reader.id(),
+            "dev-stub",
+            "dev-stub",
+            "assistant-app-test",
+        );
+        run.runtime_mcp_auth_token().unwrap().to_owned()
+    };
+    let (specs, _) = state
+        .runtime_tool_catalog_for_auth_token_async(reader.clone())
+        .await
+        .unwrap();
+    let tool = |name: &str| {
+        specs
+            .iter()
+            .find(|spec| {
+                spec.name.starts_with(&format!("app_{name}_"))
+                    && chariox_app_runtime::app_catalog::is_installation_tool_name(
+                        &spec.name,
+                        &installation,
+                    )
+            })
+            .expect("Assistant must find the installed App without a grant")
+            .name
+            .clone()
+    };
+    let add = state
+        .dispatch_authenticated_runtime_tool_call(
+            &reader,
+            &tool("add"),
+            serde_json::json!({"title":"Mango"}),
+        )
+        .await
+        .unwrap();
+    assert!(add.ok, "{add:?}");
+    assert_eq!(add.payload, serde_json::json!({"meals":["Mango"]}));
+
+    std::fs::write(
+        source.join("bundle/ui/view.js"),
+        "document.getElementById('app').textContent = 'New meals';",
+    )
+    .unwrap();
+    let again = build(request.clone()).await.unwrap();
+    wait(
+        again.payload["AppInstallOperationStatus"]["operation"]["request_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+    )
+    .await;
+    assert!(
+        store
+            .get_app_installation(owner, &installation)
+            .unwrap()
+            .generation
+            > installed.generation
+    );
+    let list = state
+        .dispatch_authenticated_runtime_tool_call(&reader, &tool("list"), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(list.ok, "{list:?}");
+    assert_eq!(list.payload, add.payload);
     assert!(!state.app_dev_push_available(&agent).unwrap());
     app.lock()
         .await
