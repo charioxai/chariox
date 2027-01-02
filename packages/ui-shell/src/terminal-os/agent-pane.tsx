@@ -182,8 +182,8 @@ export const CrossRoomSubAgentPane = memo(function CrossRoomSubAgentPane({
 export interface SubAgentView { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void; readonly settings: ReportedSettings; /** What the child waits on, from its node of the kernel's tree. */ readonly liveness?: RoomLiveness | undefined; /** Active usage-limit stop on the sub-agent so its read-only pane shows the calm card without buttons. */ readonly usageLimit?: RoomUsageLimit | undefined; /** Public failure reason from the agent tree when the sub-agent failed before or without a failed turn in its transcript. */ readonly reason?: string | undefined }
 
 /** The parts of a Room that its agents' panes show: a pane is drawn again when one of these changes, not with every change of the Room. */
-const paneRoom = ({ interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error, agents }: RoomState, agentId: string) => ({
-  interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error,
+const paneRoom = ({ viewerOwnsRoom, interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error, agents }: RoomState, agentId: string) => ({
+  viewerOwnsRoom, interactions, sudoWindows, operationStatuses, setup, connectionLost, manualRetry, roomNotices, title, phase, error,
   firstAgentId: agents[0]?.id, own: agents.find(agent => agent.id === agentId),
 })
 

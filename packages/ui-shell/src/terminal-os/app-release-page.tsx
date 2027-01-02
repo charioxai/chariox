@@ -36,8 +36,11 @@ function preparedProject(turn: SessionHistoryOutlineTurn): string | null {
     calls.set(row.id, args.name.trim())
     return calls.size === 1
   }
-  for (const { entry } of turn.entries) if (entry.kind === "provider_tool" && !inspect(entry.text)) return null
-  for (const blob of turn.blobs) if (blob.kind === "provider_tool" && blob.preview && !inspect(blob.preview)) return null
+  for (const item of turn.entries ?? []) {
+    const entry = record(record(item)?.entry)
+    if (entry?.kind === "provider_tool" && typeof entry.text === "string" && !inspect(entry.text)) return null
+  }
+  for (const blob of turn.blobs ?? []) if (blob.kind === "provider_tool" && blob.preview && !inspect(blob.preview)) return null
   return calls.values().next().value || null
 }
 
