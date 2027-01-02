@@ -14,7 +14,6 @@ import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
 import { BANNER_AUTO_HIDE_MS, bannerContent, bannerToFront, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, isUrgentBanner, newestBanner, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
-import { useMessagePlace } from "./message-place.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 
 warmHeadStyle("notification-banner", notificationBannerStyles)
@@ -322,9 +321,7 @@ export const NotificationBanner = memo(function NotificationBanner({
 }) {
   const [answering, setAnswering] = useState(false)
   const [paused, setPaused] = useState(false)
-  const layerRef = useRef<HTMLDivElement>(null)
   useHeadStyle("notification-banner", notificationBannerStyles)
-  useMessagePlace(layerRef, true)
   const installAppId = entry.card.kind === "needs_you"
     && entry.card.interaction.appInstall
     && typeof entry.card.interaction.appInstall.review["appId"] === "string"
@@ -352,7 +349,6 @@ export const NotificationBanner = memo(function NotificationBanner({
   return (
     <div
       key={entry.key}
-      ref={layerRef}
       className="notification-banner-layer"
         data-notification-banner-layer
         data-compact={compact ? "true" : undefined}
