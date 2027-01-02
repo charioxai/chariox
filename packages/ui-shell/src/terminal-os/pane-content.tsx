@@ -211,7 +211,8 @@ const workspacePath = (reference: string) => Boolean(reference) && !/^(?:[a-z][a
 // An agent that saves a picture often names the file instead of embedding it. A paragraph whose only file is one picture
 // ("I saved the chart as cost.svg", "chart.svg, drawn from costs.csv") shows it under the paragraph; a paragraph naming
 // several pictures, three files or more, or files by a pattern ("chart-*.svg") is a listing and shows none.
-const filePattern = /[\w.-]*\*[\w.*-]*\.[A-Za-z]\w{0,5}\b/
+// Anchor the start of a glob token so long unbroken words never trigger O(n^2) regex backtracking (Row 2764).
+const filePattern = /(?<![\w.*-])[\w.-]*\*[\w.*-]*\.[A-Za-z]\w{0,5}\b/
 const fileName = /(?:^|[\s(`'"])((?:\/|\.\/)?[\w@%+~-][\w@%+~.-]+(?:\/[\w@%+~.-]+)*(?:\.[A-Za-z][A-Za-z0-9]{0,5}|\/))(?=$|[\s).,;:!?`'"])/g
 const picture = /\.(?:png|jpe?g|gif|webp|svg)$/i
 function namedPicture(markdown: MarkdownIt, inline: Token): readonly string[] | null {
@@ -226,7 +227,8 @@ function namedPicture(markdown: MarkdownIt, inline: Token): readonly string[] | 
     }
     return !link && (child.type === "code_inline" || child.type === "text") ? [...` ${child.content} `.matchAll(fileName)].map(match => match[1]!) : []
   })
-  if (filePattern.test(inline.content)) return null
+  if (files.length === 0) return null
+  if (inline.content.includes("*") && filePattern.test(inline.content)) return null
   // A file named twice (its name, then its full path) is one file: it is read as named first, and as named after when that cannot be read.
   const named = new Map<string, string[]>()
   for (const file of files) { const name = file.split("/").filter(Boolean).at(-1) ?? file; const forms = named.get(name) ?? []; if (!forms.includes(file)) forms.push(file); named.set(name, forms) }

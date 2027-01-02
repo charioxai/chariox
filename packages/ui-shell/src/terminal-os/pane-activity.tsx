@@ -34,12 +34,12 @@ function useSteadyStatus(status: ActivityStatus): ActivityStatus {
 export const PaneWorkspaceContext = createContext<string | undefined>(undefined)
 
 // The kernel stores a prompt's attached file as <dir>/chariox-terminal-prompt-attachments/<session>/<agent>/<ms>-<index>-<name>.
-const ATTACHED_FILE = /(?:\/[^\s/]+)*\/chariox-terminal-prompt-attachments\/[^\s/]+\/[^\s/]+\/\d+-\d+-([^\s/]+)/g
+const ATTACHED_FILE = /(?<![^\s"'`(])(?:\/[^\s/]+)*\/chariox-terminal-prompt-attachments\/[^\s/]+\/[^\s/]+\/\d+-\d+-([^\s/]+)/g
 
 /** `text` with every path inside `root` written relative to it, and a file the person attached named as they named it. */
 export function workspaceRelative(text: string, root: string | undefined): string {
   const base = root?.replace(/\/+$/, "")
-  const named = text.replace(ATTACHED_FILE, "$1")
+  const named = text.includes("chariox-terminal-prompt-attachments") ? text.replace(ATTACHED_FILE, "$1") : text
   return base && base.startsWith("/") ? named.split(`${base}/`).join("") : named
 }
 
