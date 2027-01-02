@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The classic headless renderer supplies markdown, tool-display and diffs.
 // React owns the turns and paging; no classic pane controller or DOM is reused.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { PaneButton } from "../design-system/PaneButton.js"
 import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
@@ -789,7 +790,7 @@ const RestOfMessage = memo(function RestOfMessage({ message, agentId, transcript
     return () => clearTimeout(timer)
   }, [session, agentId, failed.map(blob => blob.blob_id).join(), asked, gone, visible, ready])
   const answer = isAnswer(message)
-  if (gone) return <p className="pane-transcript-progress" role="status" data-answer-rest>The rest of this {answer ? "answer" : "message"} could not be loaded. <ActionControl action="pane.disclosure"><button type="button" className="button-secondary button-compact" data-action="load-message-rest" onClick={() => { setAsked({ times: 1, round: asked.round + 1 }); ask() }}>Try again</button></ActionControl></p>
+  if (gone) return <p className="pane-transcript-progress" role="status" data-answer-rest>The rest of this {answer ? "answer" : "message"} could not be loaded. <ActionControl action="pane.disclosure"><ActionButton kind="secondary" compact data-action="load-message-rest" onClick={() => { setAsked({ times: 1, round: asked.round + 1 }); ask() }}>Try again</ActionButton></ActionControl></p>
   // Said in words, so a copy across an answer that is not whole yet shows where it was cut.
   if (answer && !readOnly && !live) return <span ref={row} className="pane-transcript-progress" data-answer-rest data-answer-pending>Loading the rest of this answer…</span>
   return <span ref={row} aria-hidden="true" hidden={!readOnly} data-answer-pending />
