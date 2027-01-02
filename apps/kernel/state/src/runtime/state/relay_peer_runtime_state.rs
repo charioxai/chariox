@@ -342,6 +342,11 @@ impl KernelRuntimeState {
                 move |app| RemoteLeaseRuntime::new(app).execution_lease_owner(&lease_id)
             })
             .await?;
+        let effort_source = if effort.is_some() {
+            super::ModelSource::Named
+        } else {
+            super::ModelSource::Inherited
+        };
         let service_tier_source =
             if service_tier.is_some() && !service_tier_inherited.unwrap_or(false) {
                 super::ModelSource::Named
@@ -356,7 +361,7 @@ impl KernelRuntimeState {
                 model,
                 super::ModelSource::Named,
                 effort,
-                super::ModelSource::Inherited,
+                effort_source,
                 service_tier,
                 service_tier_source,
             )

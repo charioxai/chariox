@@ -344,7 +344,7 @@ pub struct AgentInstance {
     model: Option<String>,
     effort: Option<String>,
     /// True while an inherited room/parent preset effort is awaiting first-prompt catalog resolution.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip)]
     effort_inherited: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     service_tier: Option<String>,
