@@ -7,7 +7,8 @@ export const settingsWindowStyles = `
 @container (max-width: 480px) { .terminal-os .settings-shell { grid-template-columns: calc(var(--room-panel-w) * 0.72) minmax(0, 1fr); } }
 .terminal-os .settings-view { overflow: auto; }
 .terminal-os .settings-view .loading-mark { background: transparent; }
-.terminal-os .settings-window { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-gap); align-content: start; padding: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) var(--density-row); color: var(--ink); }
+.terminal-os .settings-window { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-gap); align-content: start; box-sizing: border-box; padding: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) var(--density-row); color: var(--ink); }
+.terminal-os .settings-window:only-child { min-height: 100%; }
 .terminal-os .settings-window > :not(dialog) { min-width: 0; max-width: calc(var(--room-panel-w) * 4 + var(--density-gap) * 5); }
 .terminal-os .settings-window-section { margin: 0; color: var(--ink); font-weight: 600; }
 .terminal-os .settings-window > .settings-window-section:not(:first-child) { margin-top: calc(var(--density-gap) + var(--density-pad-block)); }
@@ -16,6 +17,11 @@ export const settingsWindowStyles = `
 .terminal-os .settings-window > .nav-row-primary .icon:last-child { margin-left: auto; }
 .terminal-os [data-menu-anchor] { display: inline-flex; align-items: center; color: var(--muted); }
 .terminal-os [data-dictation-settings] .nav-row-compact { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); }
+.terminal-os [data-dictation-settings] .nav-row-compact > .settings-kernel-name { flex: 0 1 auto; }
+.terminal-os [data-dictation-settings] .nav-row-compact > .nav-row-count { margin-left: auto; text-align: right; }
+.terminal-os [data-dictation-settings] .settings-kernel-management-row { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); flex-wrap: nowrap; }
+.terminal-os [data-dictation-settings] .settings-kernel-management-row > .settings-kernel-name { flex: 0 0 auto; }
+.terminal-os [data-dictation-settings] .settings-kernel-management-row > .nav-row-count { flex: 1 1 auto; min-width: 0; max-width: none; text-align: right; }
 .terminal-os .choice-row-split { display: flex; align-items: stretch; width: 100%; min-width: 0; }
 .terminal-os .choice-row-split > .nav-row-compact.choice-row-main { flex: 1 1 auto; min-width: 0; width: auto; border-radius: 0; padding-inline-end: var(--density-pad-inline); }
 .terminal-os .choice-row-split > .nav-row-compact.choice-row-note-action { flex: 0 0 auto; width: auto; align-self: stretch; justify-content: center; border-radius: 0; border-inline-start: var(--rule); padding-inline: var(--density-pad-inline); background: color-mix(in srgb, var(--accent) 11%, transparent); color: var(--accent); font-weight: 600; white-space: nowrap; }
@@ -23,7 +29,9 @@ export const settingsWindowStyles = `
 .terminal-os .settings-shell .choice-row-split > .choice-row-note-action > span { white-space: nowrap; overflow-wrap: normal; }
 @media (max-width: 700px) {
   .terminal-os .choice-row-split > .nav-row-compact.choice-row-main,
-  .terminal-os .choice-row-split > .nav-row-compact.choice-row-note-action { min-height: var(--touch-target); }
+  .terminal-os .choice-row-split > .nav-row-compact.choice-row-note-action,
+  .terminal-os [data-dictation-settings] .nav-row-compact,
+  .terminal-os [data-dictation-settings] .settings-kernel-management-row { min-height: var(--touch-target); }
 }
 .terminal-os [data-dictation-settings] .device-switch-row { padding-inline: 0; }
 .terminal-os [data-owner-voice] .status-row { min-height: calc(var(--ui-text) * 3 + var(--density-pad-block) * 2); }
@@ -32,6 +40,7 @@ export const settingsWindowStyles = `
 .terminal-os [data-dictation-settings] [role="status"].nav-row { border-bottom: 0; color: var(--muted); }
 .terminal-os [data-dictation-settings] [role="status"].nav-row:hover { background: transparent; }
 .terminal-os .settings-kernel-management-row button[aria-label^="Remove "] { color: var(--danger); }
+.terminal-os .settings-kernel-program > .vault-design { min-height: 100%; box-sizing: border-box; }
 .terminal-os .settings-kernel-program .placeholder-view { min-height: calc(var(--room-panel-w) - var(--density-gap) * 2); border: var(--rule); border-style: dashed; border-radius: var(--density-radius); background: color-mix(in srgb, var(--panel) 55%, transparent); }
 .terminal-os .settings-kernels { display: grid; gap: calc(var(--density-pad-block) / 2); }
 .terminal-os :is(.settings-kernel-inventory, .settings-terminal-inventory) { display: grid; gap: var(--density-gap); }
