@@ -96,6 +96,18 @@ test("Row 2401: Assistants window focused with stale selected key leaves 'Loadin
       assert.equal(newButton?.classList.contains("button-primary"), false, "New assistant button must not use undefined button-primary class")
 
       // Choosing a live assistant switches cleanly to it and sends to its thread without spawning a duplicate floating overlay on phone.
+      if (compact) {
+        // On phone the Assistants list starts collapsed behind the phone bar's Window menu trigger.
+        const menuTrigger = shell.doc.querySelector<HTMLButtonElement>('button.phone-menu-trigger[data-phone-window-menu]')
+        assert.ok(menuTrigger !== null, "phone top bar exposes the Window menu button to reach the assistants list")
+        await shell.click('button.phone-menu-trigger[data-phone-window-menu]')
+        await settle()
+        assert.equal(
+          shell.doc.querySelector<HTMLElement>("[data-assistants-window]")?.dataset.assistantsPanelOpen,
+          "true",
+          "phone menu button opens the assistants list",
+        )
+      }
       await shell.click('[data-assistant-item="k1/asst-1"]')
       await settle()
       assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1")
