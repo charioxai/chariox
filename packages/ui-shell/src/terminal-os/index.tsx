@@ -133,6 +133,7 @@ import { isUnlockedTalkRunning, UnlockedTalkGlassMark, useUnlockedTalk } from ".
 import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./kiosk-links.js"
 import type { ShellNotice, ShellNoticeSource } from "./shell-notice.js"
 import { reportUiError } from "./ui-error.js"
+import { handleCaughtRootError } from "./window-error-boundary.js"
 import { isLinkDeveloperToolKey, type LinkCarriers } from "./link-developer-tool.js"
 import { LinkDeveloperTool } from "./link-developer-panel.js"
 import { LinkCarriersContext } from "./link-carriers-context.js"
@@ -279,7 +280,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   // A locked phone starts locked: the live state, not the end of a wait, opens it.
   const lock = options.localKernelId && options.screenLock ? deviceLockResource.sanitize(options.screenLock) : undefined
   if (lock?.locked) options.data.put(deviceLockResource, options.localKernelId!, undefined, lock)
-  const reactRoot = createRoot(root)
+  const reactRoot = createRoot(root, { onCaughtError: handleCaughtRootError })
   let disposed = false
   // Owned here, not by a render: the first render opens the remembered Rooms, and React may start that render over, which must reuse them.
   const roomViews = new RoomViewRegistry()

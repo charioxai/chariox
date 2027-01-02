@@ -104,7 +104,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os { line-height: normal; --ui-font: "Instrument Sans", "Avenir Next", sans-serif; font-family: var(--ui-font); }
 .terminal-os .window-frame.tiled-window { position: absolute; }
 .terminal-os .window-body { display: flex; flex-direction: column; overflow: hidden; }
-.terminal-os .window-body > .chunk-load-failed, .terminal-os .window-body > .workflow-settings[data-chunk-failed] { flex: 1 1 auto; min-height: 0; width: 100%; height: 100%; box-sizing: border-box; }
+.terminal-os .window-body > .chunk-load-failed, .terminal-os .tab-subwindow-body > .chunk-load-failed, .terminal-os .window-body > .workflow-settings[data-chunk-failed] { flex: 1 1 auto; min-height: 0; width: 100%; height: 100%; box-sizing: border-box; }
 .terminal-os .workflow-settings[data-chunk-failed] { display: flex; flex-direction: column; padding: 0; }
 .terminal-os .chunk-load-failed { flex: 1 1 auto; width: 100%; min-height: 100%; box-sizing: border-box; background: transparent; }
 .terminal-os .chunk-load-failed .button-inverted { width: auto; }

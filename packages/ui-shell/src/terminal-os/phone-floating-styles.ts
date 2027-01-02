@@ -38,6 +38,7 @@ export const phoneFloatingStyles = `
   top: 0; left: 0; right: 0; height: var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px))); border-radius: 0;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) max(var(--size-12), env(safe-area-inset-bottom), ${promptSpace}) env(safe-area-inset-left);
 }
+.terminal-os .floating-content > .chunk-load-failed { flex: 1 1 auto; min-height: 0; width: 100%; height: 100%; box-sizing: border-box; }
 @media (max-width: 700px) {
   .terminal-os .shell > .phone-model-sheet-scrim {
     z-index: var(--z-menu);

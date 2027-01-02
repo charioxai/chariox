@@ -4,7 +4,7 @@ import { useAppVisibility } from "./data/use-messages-unread.js"
 import { useStableVisibleOrder } from "./data/use-machine-services.js"
 // The Desktop: the active Desk's windows, tiled in the split tree. A compact
 // screen shows the focused window whole; the System bar switches windows.
-import { memo, useCallback, useEffect, useMemo, useRef, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
 import { activeTabForFrame, desktopLayout, displayedTabArrangement, frameMachineOwner, isFramePutAway, tabsForFrame, type Desk, type PlacedWindow, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
@@ -27,6 +27,7 @@ import { useTabDrag, type TabDragActions } from "./use-tab-drag.js"
 import { WindowIcon } from "./window-icon.js"
 import { isPoppedOutFrame } from "./window-popout-target.js"
 import { WindowView, type WindowActions } from "./window-view.js"
+import { WindowTeardownGuard, useWindowEventGuard, windowErrorName } from "./window-error-boundary.js"
 
 export type DesktopActions = WindowActions & TabDragActions & {
   readonly swapWindows: (first: string, second: string) => void
@@ -212,8 +213,11 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
   )
   const beginSwap = useWindowSwap(desk, actions, active)
   useWindowFocus(area, desk, active)
+  useWindowEventGuard(area)
   const layout = desktopLayout(desk, { compact })
   const visited = useRef(new Set<string>())
+  const prevMounted = useRef(new Map<string, string>())
+  const [, bumpDrain] = useState(0)
   const placementCache = useRef(new Map<string, PlacedWindow>())
   const prevMachine = useRef<string | null | undefined>(desk.activeMachineId)
   const switchPhase = useRef<"" | "a" | "b">("")
@@ -248,6 +252,49 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
   const onBuiltinBeginDrag = useCallback((app: DockApp, from: "desktop", event: React.PointerEvent) => builtinsRef.current.beginDrag(app, from, event), [])
   const onOpenApp = useCallback((app: MachineAppEntry) => openAppRef.current(app), [])
   const onFavoriteActions = useCallback(() => favoriteActionsRef.current, [])
+  const mountedNow = new Map<string, string>()
+  const windowNodes: ReactNode[] = []
+  for (const frame of desk.windows) {
+    const putAway = isFramePutAway(frame, desk.activeMachineId)
+    const entry = putAway ? undefined : placement.get(frame.id)
+    const focused = !putAway && frame.id === desk.focusedWindowId
+    const hidden = putAway || (phone ? !focused || !!frame.minimized : !entry)
+    const covered = !hidden && isWindowCovered(entry, layout.floats, Boolean(frame.float))
+    const retain = phone || displaysApp(frame) || frameMachineOwner(frame) !== null
+    if (!hidden && retain) visited.current.add(frame.id)
+    if (hidden && (!retain || !visited.current.has(frame.id) || isPoppedOutFrame(frame))) continue
+    const name = windowErrorName(activeTabForFrame(frame))
+    const placed = stablePlaced(frame.id, entry)
+    const fallbackStyle = hidden && !phone
+      ? { display: "none" }
+      : {
+          left: `calc(${placed.rect.x * 100}% + var(--desktop-tile-gap, 4px))`,
+          top: `calc(${placed.rect.y * 100}% + var(--desktop-tile-gap, 4px))`,
+          width: `calc(${placed.rect.w * 100}% - var(--desktop-tile-gap, 4px) * 2)`,
+          height: `calc(${placed.rect.h * 100}% - var(--desktop-tile-gap, 4px) * 2)`,
+          zIndex: hidden && phone ? -1 : placed.z,
+        }
+    mountedNow.set(frame.id, name)
+    // Keep the frame at the same DOM position. Reparenting an iframe reloads even a verified App document,
+    // and keeping put-away machine windows mounted preserves running terminals, browser pages, Files, and Vault.
+    windowNodes.push(
+      <WindowTeardownGuard key={frame.id} name={name} fallback fallbackClassName="window-frame tiled-window" fallbackStyle={fallbackStyle} resetKey={frame.activeTabId}>
+        <WindowView phone={phone} hidden={hidden} covered={covered} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={placed} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={tabDragHandle} />
+      </WindowTeardownGuard>,
+    )
+  }
+  // Keep closed windows' own teardown guards mounted for one commit so a throwing cleanup never escapes or remounts sibling windows.
+  let hasDraining = false
+  for (const [id, name] of prevMounted.current) {
+    if (!mountedNow.has(id)) {
+      hasDraining = true
+      windowNodes.push(<WindowTeardownGuard key={id} name={name} />)
+    }
+  }
+  useEffect(() => {
+    prevMounted.current = mountedNow
+    if (hasDraining) queueMicrotask(() => bumpDrain(n => n + 1))
+  })
   return (
     <main ref={area} className="desktop" tabIndex={-1} aria-label="Desktop" data-desk-active={active} aria-hidden={active ? undefined : true} inert={!active}>
       <div className="desktop-home" inert={phone ? !!desk.focusedWindowId : layout.tiles.length > 0}>
@@ -266,19 +313,7 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
         />
       </div>
       <div className="window-layer" data-machine-switch={switchPhase.current || undefined}>
-        {desk.windows.map(frame => {
-          const putAway = isFramePutAway(frame, desk.activeMachineId)
-          const entry = putAway ? undefined : placement.get(frame.id)
-          const focused = !putAway && frame.id === desk.focusedWindowId
-          const hidden = putAway || (phone ? !focused || !!frame.minimized : !entry)
-          const covered = !hidden && isWindowCovered(entry, layout.floats, Boolean(frame.float))
-          const retain = phone || displaysApp(frame) || frameMachineOwner(frame) !== null
-          if (!hidden && retain) visited.current.add(frame.id)
-          if (hidden && (!retain || !visited.current.has(frame.id) || isPoppedOutFrame(frame))) return null
-          // Keep the frame at the same DOM position. Reparenting an iframe reloads even a verified App document,
-          // and keeping put-away machine windows mounted preserves running terminals, browser pages, Files, and Vault.
-          return <WindowView key={frame.id} phone={phone} hidden={hidden} covered={covered} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={stablePlaced(frame.id, entry)} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={tabDragHandle} />
-        })}
+        {windowNodes}
         {layout.splits.map(split => <Splitter key={split.path} split={split} desktop={area} onResize={actions.resizeSplit} />)}
       </div>
       {tabDrag.drag ? createPortal(
