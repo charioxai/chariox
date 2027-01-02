@@ -2839,59 +2839,66 @@ fn row_2954_transient_probe_failure_does_not_poison_unchanged_node_candidate() {
     // Real contained probe through chariox-app-node-worker: an unchanged Node candidate exits 127
     // once (e.g. a shared library in `<prefix>/lib` is temporarily missing), then succeeds once
     // that sibling library returns without modifying the worker or Node file stamps.
-    let prefix = root.join("node-prefix");
-    let prefix_bin = prefix.join("bin");
-    let prefix_lib = prefix.join("lib");
-    fs::create_dir_all(&prefix_bin).unwrap();
-    fs::create_dir_all(&prefix_lib).unwrap();
-    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&prefix_bin, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&prefix_lib, fs::Permissions::from_mode(0o755)).unwrap();
+    // Linux-only: this fixture checks `Path::exists()` on an unlinked `<prefix>/lib/libprobe_dep.so`
+    // marker, which Linux bwrap exposes via the prefix bind while macOS Seatbelt only admits
+    // declared Mach-O dylib dependencies collected by `collect_non_system_dylibs`.
+    #[cfg(target_os = "linux")]
+    {
+        let prefix = root.join("node-prefix");
+        let prefix_bin = prefix.join("bin");
+        let prefix_lib = prefix.join("lib");
+        fs::create_dir_all(&prefix_bin).unwrap();
+        fs::create_dir_all(&prefix_lib).unwrap();
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&prefix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&prefix_lib, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let dep_lib = prefix_lib.join("libprobe_dep.so");
-    let exit127_src = root.join("exit127_node.rs");
-    let exit127_bin = prefix_bin.join("node");
-    fs::write(
-        &exit127_src,
-        format!(
-            "use std::path::Path;\n\
-             fn main() {{\n\
-                 if !Path::new({dep:?}).exists() {{\n\
-                     eprintln!(\"node: error while loading shared libraries: libprobe_dep.so: cannot open shared object file\");\n\
-                     std::process::exit(127);\n\
-                 }}\n\
-                 println!(\"v22.22.1\");\n\
-             }}\n",
-            dep = dep_lib,
-        ),
-    )
-    .unwrap();
-    let compile_exit127 = std::process::Command::new(&rustc)
-        .arg(&exit127_src)
-        .arg("-o")
-        .arg(&exit127_bin)
-        .output()
-        .expect("invoke rustc for exit-127 node fixture");
-    assert!(
-        compile_exit127.status.success(),
-        "rustc exit-127 node failed: {}",
-        String::from_utf8_lossy(&compile_exit127.stderr)
-    );
-    fs::set_permissions(&exit127_bin, fs::Permissions::from_mode(0o555)).unwrap();
+        let dep_lib = prefix_lib.join("libprobe_dep.so");
+        let exit127_src = root.join("exit127_node.rs");
+        let exit127_bin = prefix_bin.join("node");
+        fs::write(
+            &exit127_src,
+            format!(
+                "use std::path::Path;\n\
+                 fn main() {{\n\
+                     if !Path::new({dep:?}).exists() {{\n\
+                         eprintln!(\"node: error while loading shared libraries: libprobe_dep.so: cannot open shared object file\");\n\
+                         std::process::exit(127);\n\
+                     }}\n\
+                     println!(\"v22.22.1\");\n\
+                 }}\n",
+                dep = dep_lib,
+            ),
+        )
+        .unwrap();
+        let compile_exit127 = std::process::Command::new(&rustc)
+            .arg(&exit127_src)
+            .arg("-o")
+            .arg(&exit127_bin)
+            .output()
+            .expect("invoke rustc for exit-127 node fixture");
+        assert!(
+            compile_exit127.status.success(),
+            "rustc exit-127 node failed: {}",
+            String::from_utf8_lossy(&compile_exit127.stderr)
+        );
+        fs::set_permissions(&exit127_bin, fs::Permissions::from_mode(0o555)).unwrap();
 
-    let first_127 = NodeRuntime::open(&real_worker, &exit127_bin)
-        .err()
-        .expect("candidate missing its shared library must fail with exit 127");
-    assert!(
-        matches!(first_127, AotError::Incompatible),
-        "exit 127 probe failure should map to AotError::Incompatible, got {first_127:?}"
-    );
+        let first_127 = NodeRuntime::open(&real_worker, &exit127_bin)
+            .err()
+            .expect("candidate missing its shared library must fail with exit 127");
+        assert!(
+            matches!(first_127, AotError::Incompatible),
+            "exit 127 probe failure should map to AotError::Incompatible, got {first_127:?}"
+        );
 
-    // Restore only the sibling shared library; worker and Node binaries keep identical file stamps.
-    fs::write(&dep_lib, b"restored-lib").unwrap();
-    fs::set_permissions(&dep_lib, fs::Permissions::from_mode(0o644)).unwrap();
+        // Restore only the sibling shared library; worker and Node binaries keep identical file stamps.
+        fs::write(&dep_lib, b"restored-lib").unwrap();
+        fs::set_permissions(&dep_lib, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let recovered = NodeRuntime::open(&real_worker, &exit127_bin)
-        .expect("unchanged candidate that exited 127 once must succeed once its library returns");
-    assert_eq!(recovered.node_binary(), exit127_bin.as_path());
+        let recovered = NodeRuntime::open(&real_worker, &exit127_bin).expect(
+            "unchanged candidate that exited 127 once must succeed once its library returns",
+        );
+        assert_eq!(recovered.node_binary(), exit127_bin.as_path());
+    }
 }
