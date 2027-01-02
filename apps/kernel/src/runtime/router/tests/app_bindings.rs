@@ -1020,6 +1020,173 @@ async fn uninstall_keeps_missing_binding_visible_without_tools_and_a_reinstall_r
         .unwrap();
 }
 
+// Start the editor before the project exists, just like the agent that calls app_create.
+fn confined_app_editor(
+    workspace: &std::path::Path,
+    private: &std::path::Path,
+) -> std::process::Child {
+    use crate::provider::{AgentEndpointMode, ProviderLaunchResult};
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let launch = ProviderLaunchResult {
+        endpoint_mode: AgentEndpointMode::Managed,
+        process_label: "private App editor".into(),
+        pty_target: None,
+        pty_program: Some("/bin/sh".into()),
+        pty_args: vec![
+            "-ec".into(),
+            r#"test ! -r "$1"
+               printf R
+               IFS= read -r entry
+               grep -q defineApp "$entry"
+               printf '// in progress' > "$entry""#
+                .into(),
+            "editor".into(),
+            private.to_string_lossy().into_owned(),
+        ],
+        pty_env: Default::default(),
+        pty_env_remove: Vec::new(),
+        working_directory: Some(workspace.to_owned()),
+        structured_endpoint: None,
+    };
+    let launch = crate::provider::state_confinement::confine_launch(launch, &[]).unwrap();
+    let mut child = crate::provider::command_from_provider_launch(launch)
+        .unwrap()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(ready, [b'R']);
+    child
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
+    crate::test_support::isolated_env_test!();
+    let fixture = Fixture::new();
+    let workspace = fixture.0.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let state_path = config.durable_state_path();
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let room = app
+        .sessions_mut()
+        .create_session(
+            CreateSessionRequest::new(workspace.to_string_lossy(), workspace.to_string_lossy())
+                .with_owner_user_id("alice"),
+        )
+        .unwrap();
+    let agent = crate::app::KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(room.id(), "dev-stub").with_owner_user_id("alice"))
+        .unwrap();
+    let run = launch_test_provider(
+        &mut app,
+        room.id(),
+        agent.id(),
+        "dev-stub",
+        "dev-stub",
+        "native-tui-idle",
+    );
+    let auth = run.runtime_mcp_auth_token().unwrap();
+    app.prompt_owner_complete_active_prompt_only(room.id(), agent.id())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::for_user(
+            room.id(),
+            "desk",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+            "alice",
+        ))
+        .unwrap();
+    let wish = "Build me an App to track my nutrition.";
+    app.submit_prompt(
+        room.id(),
+        attachment.id(),
+        Some(agent.id()),
+        wish,
+        Vec::new(),
+    )
+    .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(app.clone(), 4);
+    let state = &router.runtime_state;
+    let tools = state
+        .runtime_tool_specs_for_auth_token_async(auth.to_owned())
+        .await
+        .unwrap();
+    assert!(tools.iter().any(|tool| tool.name == "app_create"));
+    assert!(!tools.iter().any(|tool| tool.name == "app_dev_push"));
+
+    for input in [
+        serde_json::json!({"name":"Nutrition","request":"Another request"}),
+        serde_json::json!({"name":"Nutrition","request":wish,"directory":"/tmp"}),
+        serde_json::json!({"name":"  ","request":wish}),
+    ] {
+        let result = state
+            .dispatch_authenticated_runtime_tool_call(auth, "app_create", input)
+            .await;
+        assert!(!matches!(result, Ok(reply) if reply.ok));
+    }
+    assert!(state_path.is_file());
+    let editor = crate::test_support::has_user_namespaces()
+        .then(|| confined_app_editor(&workspace, &state_path));
+    let create = || {
+        state.dispatch_authenticated_runtime_tool_call(
+            auth,
+            "app_create",
+            serde_json::json!({"name":"Nutrition","request":wish}),
+        )
+    };
+    let (first, simultaneous) = tokio::join!(create(), create());
+    let first = first.unwrap();
+    assert!(first.ok, "{:?}", first.payload);
+    assert_eq!(simultaneous.unwrap().payload, first.payload);
+    let source = std::path::Path::new(first.payload["directory"].as_str().unwrap());
+
+    let manifest: chariox_app_package::v2::ManifestV2 =
+        serde_json::from_slice(&std::fs::read(source.join("app.json")).unwrap()).unwrap();
+    assert_eq!(manifest.display_name.as_deref(), Some("Nutrition"));
+    assert_eq!(manifest.capabilities, Default::default());
+    assert_eq!(
+        Some(manifest.app_id.as_str()),
+        first.payload["app_id"].as_str()
+    );
+    assert!(!manifest.app_id.is_empty());
+    let entry = source.join("app.ts");
+    assert!(entry.is_file());
+    if let Some(mut child) = editor {
+        use std::io::Write;
+        writeln!(child.stdin.take().unwrap(), "{}", entry.display()).unwrap();
+        assert!(
+            child.wait().unwrap().success(),
+            "the confined provider could not edit app.ts"
+        );
+    } else {
+        std::fs::write(&entry, "// in progress").unwrap();
+    }
+    assert!(source.starts_with(&workspace));
+    let retry = create().await.unwrap();
+    assert!(retry.ok);
+    assert_eq!(retry.payload["app_id"], first.payload["app_id"]);
+    assert_eq!(retry.payload["directory"], first.payload["directory"]);
+    assert_eq!(std::fs::read_to_string(entry).unwrap(), "// in progress");
+    assert!(!state.app_dev_push_available(&agent).unwrap());
+    app.lock()
+        .await
+        .prompt_owner_complete_active_prompt_only(room.id(), agent.id())
+        .unwrap();
+    assert!(!matches!(create().await, Ok(result) if result.ok));
+}
+
 // MP-08 / MP-10 / MP-11: the dev tool is a Room capability, not an App binding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_dev_push_is_listed_only_in_the_developer_room_and_checks_invocation() {

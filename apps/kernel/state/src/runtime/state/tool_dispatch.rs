@@ -324,7 +324,11 @@ impl KernelRuntimeState {
         let mut specs = self.kernel_browser_tool_specs(&provider_runs);
         specs.extend(self.kernel_computer_tool_specs(&provider_runs));
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        specs.extend(self.app_view_tool_specs(&provider_runs));
+        {
+            // Starting the first App must work before the agent has an App binding.
+            specs.extend(self.app_create_tool_spec(&provider_runs));
+            specs.extend(self.app_view_tool_specs(&provider_runs));
+        }
         if matches!(provider_runs.as_slice(), [run]
             if crate::provider::provider_run_uses_claude_permission_prompt_tool(run))
         {

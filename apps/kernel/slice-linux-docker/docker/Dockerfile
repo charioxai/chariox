@@ -70,6 +70,7 @@ COPY packages/app-wasm-worker packages/app-wasm-worker
 COPY packages/app-node-worker packages/app-node-worker
 COPY packages/app-sdk-rust packages/app-sdk-rust
 COPY packages/app-sdk-tools packages/app-sdk-tools
+COPY packages/app-sdk-js/template packages/app-sdk-js/template
 COPY apps/kernel/slice-linux-docker/prebuilt /opt/chariox-prebuilt
 RUN cargo metadata --locked --no-deps --format-version 1 > /dev/null
 ARG CHARIOX_PREBUILT_RUNTIME=0
