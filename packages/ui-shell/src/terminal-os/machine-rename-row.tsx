@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The last row of the machine menu: "Edit name of <machine>". Chosen, the row becomes the Room menu's name field in place (the menu keeps its size):
 // Enter saves, Esc cancels only the field, and a refused name leaves the field open so the person can fix it.
+import { OpenArea } from "../design-system/OpenArea.js"
 import { TextField } from "../design-system/TextField.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { Icon } from "./icon.js"
@@ -28,7 +29,7 @@ export const MachineRenameRow = memo(function MachineRenameRow({ name, save, lab
   }, [])
   // The button stays in the row (hidden while editing) so the row keeps its height and width, and the field is laid over it: opening it never resizes the menu.
   return <div ref={row} className="machine-rename-row" data-machine-rename>
-    <button type="button" className={rowClass} role="menuitem" data-action="edit-machine-name" tabIndex={editing ? -1 : 0} aria-hidden={editing ? true : undefined} onClick={() => setEditing(true)}><Icon name="edit" /><span>{label}</span></button>
+    <OpenArea className={rowClass} role="menuitem" data-action="edit-machine-name" tabIndex={editing ? -1 : 0} aria-hidden={editing ? true : undefined} onClick={() => setEditing(true)}><Icon name="edit" /><span>{label}</span></OpenArea>
     {editing ? <form className="room-name-form" onSubmit={event => {
       event.preventDefault()
       const next = (event.currentTarget.elements.namedItem("name") as HTMLInputElement).value.trim()

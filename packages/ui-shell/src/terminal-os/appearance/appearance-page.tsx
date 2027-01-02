@@ -183,7 +183,7 @@ export const AppearancePage = memo(function AppearancePage({ services, onCustomi
               <span className="theme-card-foot">
                 <span className="theme-card-name" data-owner-view-row>{theme.name}</span>
                 <small className="theme-card-badge">Own</small>
-                <ActionControl action="settings.theme"><button type="button" className="theme-card-menu" data-theme-menu={theme.id} aria-haspopup="menu" aria-expanded={ownMenu?.id === theme.id} aria-label={`Theme actions for ${theme.name}`} onClick={event => { event.stopPropagation(); openOwnMenu(theme.id, theme.name, event.currentTarget) }}>⋯</button></ActionControl>
+                <ActionControl action="settings.theme"><ToolbarButton className="theme-card-menu" data-theme-menu={theme.id} aria-haspopup="menu" aria-expanded={ownMenu?.id === theme.id} label={`Theme actions for ${theme.name}`} onClick={event => { event.stopPropagation(); openOwnMenu(theme.id, theme.name, event.currentTarget) }}>⋯</ToolbarButton></ActionControl>
               </span>
             </div>
           )
@@ -204,7 +204,7 @@ export const AppearancePage = memo(function AppearancePage({ services, onCustomi
       {importing ? <importing.module.ImportMenu anchor={importing.anchor} look={look} phone={phone} PhoneBack={PhoneBack} onClose={() => setImporting(null)} onOutcome={outcome => setRefused(outcome.taken ? null : outcome)} /> : null}
       {refused ? <>
         <div className="settings-kernel-inventory" data-import-refused>
-          <AppearanceRow name={refused.source} sub={`Not imported · ${refused.problems.length} ${refused.problems.length === 1 ? "problem" : "problems"}`} trail={<ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="dismiss-import" onClick={() => setRefused(null)}>Dismiss</button></ActionControl>} />
+          <AppearanceRow name={refused.source} sub={`Not imported · ${refused.problems.length} ${refused.problems.length === 1 ? "problem" : "problems"}`} trail={<ActionControl action="settings.theme"><OpenArea className="workflow-settings-button" data-action="dismiss-import" onClick={() => setRefused(null)}>Dismiss</OpenArea></ActionControl>} />
         </div>
         <div>{refused.problems.map(problem => <p key={problem} className="workflow-settings-notice error">{problem}</p>)}</div>
       </> : null}
@@ -301,7 +301,7 @@ const LayoutRows = memo(function LayoutRows({ record, device, look }: { readonly
         const chosen = row.choices.find(choice => choice.value === current[row.field]) ?? row.choices[0]!
         const layoutAction = row.field === "dockHidden" ? "dock.hide" : row.field === "panelWidth" ? "panel.width" : "panel.pin"
         return <AppearanceRow key={row.field} data-layout-field={row.field} name={row.label} sub={here ? "This device only" : "All devices"}
-          value={<ActionControl action={layoutAction}><button type="button" className="workflow-settings-button" data-layout-value aria-haspopup="menu" aria-expanded={open?.field === row.field} disabled={!record} onClick={event => setOpen(open?.field === row.field ? null : { field: row.field, anchor: event.currentTarget })}><span>{chosen.label}</span><Icon name="down" /></button></ActionControl>}
+          value={<ActionControl action={layoutAction}><OpenArea className="workflow-settings-button" data-layout-value aria-haspopup="menu" aria-expanded={open?.field === row.field} disabled={!record} onClick={event => setOpen(open?.field === row.field ? null : { field: row.field, anchor: event.currentTarget })}><span>{chosen.label}</span><Icon name="down" /></OpenArea></ActionControl>}
           trail={<ActionControl action={layoutAction}>{deviceOnlyToggle(path, here)}</ActionControl>} />
       })}
     </div>

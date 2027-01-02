@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useLayoutEffect, useRef, useSyncExternalStore } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { isPhoneKeyboardDictateActive, subscribePhoneKeyboardDictateActive } from "../kernel-browser/phone-keyboard-sink.js"
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
@@ -95,21 +97,20 @@ export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({
         onStop={dictation.onToggle}
       />
     ) : <>
-      <ActionControl action="room.terminal"><button type="button" data-terminal-key="Ctrl" aria-pressed={ctrl} onClick={toggle}>Ctrl</button></ActionControl>
-      {keys.map(key => <ActionControl key={key.name} action="room.terminal"><button type="button" data-terminal-key={key.name} aria-label={key.name} onClick={() => pressKey(key.sequence)}>{"icon" in key ? <Icon name={key.icon} /> : key.label}</button></ActionControl>)}
+      <ActionControl action="room.terminal"><OpenArea data-terminal-key="Ctrl" aria-pressed={ctrl} onClick={toggle}>Ctrl</OpenArea></ActionControl>
+      {keys.map(key => <ActionControl key={key.name} action="room.terminal"><ToolbarButton data-terminal-key={key.name} label={key.name} onClick={() => pressKey(key.sequence)}>{"icon" in key ? <Icon name={key.icon} /> : key.label}</ToolbarButton></ActionControl>)}
       {showRowMic ? (
         <ActionControl action="room.terminal">
-          <button
-            type="button"
+          <ToolbarButton
             data-terminal-key="Dictate"
             data-action="terminal-dictate"
             data-dictation-phase={dictation.phase}
-            aria-label="Dictate into terminal"
+            label="Dictate into terminal"
             aria-pressed={false}
             onClick={dictation.onToggle}
           >
             <Icon name="mic" />
-          </button>
+          </ToolbarButton>
         </ActionControl>
       ) : null}
     </>}

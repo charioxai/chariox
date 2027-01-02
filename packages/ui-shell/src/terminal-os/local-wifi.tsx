@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useRef, useState, type ReactNode } from "react"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 
 // The phone shell observes this button expanding and presents its own Wi-Fi
 // panel. Only the open gesture crosses the boundary, never network or Vault data.
@@ -19,11 +20,11 @@ export const LocalWifiButton = memo(function LocalWifiButton({ quick, className,
     }
   }, [state])
   return <>
-    <button type="button" ref={button} id={quick ? "chariox-wifi-quick" : "chariox-wifi-settings"}
-      className={className ?? (quick ? "quick-tile" : "nav-row nav-row-primary")} aria-label={label}
+    <ToolbarButton ref={button} id={quick ? "chariox-wifi-quick" : "chariox-wifi-settings"}
+      className={className ?? (quick ? "quick-tile" : "nav-row nav-row-primary")} label={label}
       data-settings-section={quick ? undefined : "wifi"} data-device-settings-section={quick ? undefined : "wifi"}
       data-phone-settings-section={quick ? undefined : "wifi"} aria-haspopup="dialog" aria-expanded={state === "opening"}
-      onClick={() => setState("opening")}>{children}</button>
+      onClick={() => setState("opening")}>{children}</ToolbarButton>
     {state === "failed" && <small role="alert">Wi-Fi settings didn’t open. Tap Wi-Fi to try again.</small>}
   </>
 })

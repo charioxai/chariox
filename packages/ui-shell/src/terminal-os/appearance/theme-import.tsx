@@ -6,6 +6,7 @@
 // file's differences as the person's changes. Loaded on the first click of Import.
 import { FileInput } from "../../design-system/FileInput.js"
 import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { memo, useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
 import type { PersonDocValue, PersonDocWrite, ResolvedPersonDoc } from "@chariox/terminal-domain"
@@ -119,7 +120,7 @@ export const ImportMenu = memo(function ImportMenu({ anchor, look, phone = false
         {address === null
           ? <ActionControl action="settings.theme"><MenuChoice role="menuitem" data-import-from="address" onClick={() => setAddress("")}><Icon name="browser" /><span>Web address</span></MenuChoice></ActionControl>
           : phone
-            ? <div className="appearance-import-address"><input autoFocus aria-label="Web address" placeholder="https://" data-import-address value={address} onChange={event => setAddress(event.target.value)} onKeyDown={keys} /><ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="import-address-save" disabled={!address.trim()} onClick={() => { if (address.trim()) readAddress(address.trim()) }}>Save</button></ActionControl></div>
+            ? <div className="appearance-import-address"><input autoFocus aria-label="Web address" placeholder="https://" data-import-address value={address} onChange={event => setAddress(event.target.value)} onKeyDown={keys} /><ActionControl action="settings.theme"><OpenArea className="workflow-settings-button" data-action="import-address-save" disabled={!address.trim()} onClick={() => { if (address.trim()) readAddress(address.trim()) }}>Save</OpenArea></ActionControl></div>
             : <input autoFocus aria-label="Web address" placeholder="https://" data-import-address value={address} onChange={event => setAddress(event.target.value)} onKeyDown={keys} />}
       </div>
       <FileInput ref={file} accept=".chariox-theme,application/json" hidden data-import-file onChange={event => readFile(event.target.files?.[0])} />

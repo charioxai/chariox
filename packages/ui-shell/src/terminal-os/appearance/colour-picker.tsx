@@ -5,6 +5,8 @@
 // on the field and is written when the pointer is let go; a swatch and Enter write at once.
 import { memo, useRef, useState, type ComponentType, type KeyboardEvent, type PointerEvent } from "react"
 import { createPortal } from "react-dom"
+import { OpenArea } from "../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { lookKit, type ThemeDocument } from "@chariox/terminal-os-model"
 import { tokenValueFits } from "@chariox/terminal-os-model/dist/tokens/token-value.js"
 
@@ -83,10 +85,10 @@ export const ColourPicker = memo(function ColourPicker({ anchor, theme, value, p
           <span className="customize-knob" style={{ left: `${(hsv.h / 360) * 100}%` }} />
         </div>
         {phone
-          ? <div className="customize-colour-input"><input aria-label="Colour value" aria-invalid={wrong || undefined} value={draft} onChange={event => { setDraft(event.target.value); setWrong(false) }} onKeyDown={keys} /><ActionControl action="settings.theme"><button type="button" className="workflow-settings-button" data-action="save-colour" onClick={submitDraft}>Save</button></ActionControl></div>
+          ? <div className="customize-colour-input"><input aria-label="Colour value" aria-invalid={wrong || undefined} value={draft} onChange={event => { setDraft(event.target.value); setWrong(false) }} onKeyDown={keys} /><ActionControl action="settings.theme"><OpenArea className="workflow-settings-button" data-action="save-colour" onClick={submitDraft}>Save</OpenArea></ActionControl></div>
           : <input aria-label="Colour value" aria-invalid={wrong || undefined} value={draft} onChange={event => { setDraft(event.target.value); setWrong(false) }} onKeyDown={keys} />}
         <div className="customize-swatches">
-          {swatches.map(name => { const colour = lookKit.resolvedTokenValue(theme, name); return <ActionControl key={name} action="settings.theme"><button type="button" className="customize-swatch" data-swatch={name} aria-label={colour} data-tooltip={colour} style={{ background: colour }} onClick={() => take(colour)} /></ActionControl> })}
+          {swatches.map(name => { const colour = lookKit.resolvedTokenValue(theme, name); return <ActionControl key={name} action="settings.theme"><ToolbarButton className="customize-swatch" data-swatch={name} label={colour} data-tooltip={colour} style={{ background: colour }} onClick={() => take(colour)} /></ActionControl> })}
         </div>
       </div>
     </div>

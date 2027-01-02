@@ -4,6 +4,7 @@
 // with SVG indicators (zero textContent, zero horizontal shift), right-aligned tabular numbers,
 // and consistent loading/empty states.
 import { memo, useMemo, useState, type ReactNode, type RefObject } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { Icon } from "./icon.js"
 import { LoadingMark } from "./loading-mark.js"
 
@@ -179,8 +180,7 @@ function DataTableImpl<Row>({
         data-align={column.align === "right" ? "right" : undefined}
       >
         {sortable
-          ? <button
-              type="button"
+          ? <OpenArea
               className="table-sort-button"
               aria-label={column.sort?.ariaLabel}
               aria-pressed={column.sort?.buttonProps && "data-sort-disk" in column.sort.buttonProps ? active !== null : undefined}
@@ -189,7 +189,7 @@ function DataTableImpl<Row>({
             >
               <span>{column.label}</span>
               <Icon name="chevron" className="table-sort-icon" />
-            </button>
+            </OpenArea>
           : column.srOnly
             ? <span className="sr-only">{column.label}</span>
             : column.label}

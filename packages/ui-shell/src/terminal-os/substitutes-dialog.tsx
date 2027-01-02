@@ -4,6 +4,7 @@
 // Reuses Overlay, room-setup-row pickers, and standard dialog action buttons; no dialog header/X (UI Rule 2).
 import { SelectField } from "../design-system/SelectField.js"
 import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import {
   formatBackendProviderLabel,
@@ -292,7 +293,7 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
           {list.length > 0 ? (
             <ActionButton kind="secondary" data-action="clear-substitutes" disabled={busy} onClick={() => { void apply({ Clear: {} }) }}>Clear all</ActionButton>
           ) : null}
-          <button type="button" className="work-editor-save" data-action="add-substitute" disabled={busy || !canAdd} onClick={add}>Add substitute</button>
+          <OpenArea className="work-editor-save" data-action="add-substitute" disabled={busy || !canAdd} onClick={add}>Add substitute</OpenArea>
         </div>
       </div>
     </Overlay>

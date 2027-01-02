@@ -6,6 +6,8 @@
 
 import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 import { createPortal } from "react-dom"
+import { OpenArea } from "../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { ensureHeadStyle, warmHeadStyle } from "../head-style.js"
 import { Icon } from "../icon.js"
 import {
@@ -1318,8 +1320,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       <div className="phone-inapp-kbd-strip">
         <div className="phone-inapp-kbd-suggestions" role="list" aria-label="Suggestions">
           {undoState ? (
-            <button
-              type="button"
+            <OpenArea
               className="phone-inapp-kbd-chip"
               data-action="kbd-undo-autocorrect"
               data-undo="true"
@@ -1327,26 +1328,24 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
               onClick={applyUndoChip}
             >
               {`↩ "${undoState.original}"`}
-            </button>
+            </OpenArea>
           ) : null}
           {suggestions.map(word => (
-            <button
+            <OpenArea
               key={word}
-              type="button"
               className="phone-inapp-kbd-chip"
               data-kbd-suggestion={word}
               onPointerDown={event => event.preventDefault()}
               onClick={() => applySuggestionChip(word)}
             >
               {word}
-            </button>
+            </OpenArea>
           ))}
         </div>
-        <button
-          type="button"
+        <ToolbarButton
           className="phone-inapp-kbd-paste"
           data-action="kbd-paste"
-          aria-label="Paste from clipboard"
+          label="Paste from clipboard"
           tabIndex={visible ? undefined : -1}
           onPointerDown={event => {
             event.preventDefault()
@@ -1367,12 +1366,11 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         >
           <Icon name="paste" />
           <span>Paste</span>
-        </button>
-        <button
-          type="button"
+        </ToolbarButton>
+        <ToolbarButton
           className="phone-inapp-kbd-dismiss"
           data-action="kbd-dismiss"
-          aria-label="Hide keyboard"
+          label="Hide keyboard"
           tabIndex={visible ? undefined : -1}
           onPointerDown={event => {
             event.preventDefault()
@@ -1392,7 +1390,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
           }}
         >
           <Icon name="down" />
-        </button>
+        </ToolbarButton>
       </div>
 
       <div
