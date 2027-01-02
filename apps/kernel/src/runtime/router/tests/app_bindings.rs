@@ -1077,6 +1077,14 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     std::fs::create_dir(&workspace).unwrap();
     let mut config = DaemonConfig::for_tests();
     config.room_agent_tools = true;
+    let vault = fixture.0.join("personal-vault.json");
+    config.user_config.credential_vault.path = vault.display().to_string();
+    crate::secret::unlock_chariox_encrypted_vault(
+        vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
     let state_path = config.durable_state_path();
     let mut app = DaemonApp::bootstrap(config).unwrap();
     let room = app
@@ -1308,6 +1316,11 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     };
     let store = app.lock().await.durable_state_store();
     let reserved = store.first_app_install_status(owner, id).unwrap();
+    assert_eq!(
+        reserved.input.as_ref().unwrap().source,
+        chariox_app_runtime::installation::channel::AcquisitionSource::LocalFile,
+        "A personal build must enter release installation for the Assistant outside this Room"
+    );
     let consent = reserved.input.unwrap().owner_turn_consent.unwrap();
     assert_eq!(consent.agent_id, agent.id());
     assert_eq!(consent.session_id, room.id());

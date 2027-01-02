@@ -670,3 +670,80 @@ fn dev_trust_is_owner_scoped_immutable_and_never_enrolled() {
     trust.require_current(&tx, "alice").unwrap();
     assert!(trust.require_current(&tx, "bob").is_err());
 }
+
+mod personal_release {
+    use super::*;
+    use chariox_app_package::v2::{registration_outcome, SignerPrincipal};
+    use chariox_app_runtime::installation::{
+        activation::check_source,
+        channel::{AcquisitionSource, InstallationChannel},
+    };
+
+    fn personal() -> TrustedPublisher {
+        TrustedPublisher {
+            publisher_id: "local_personal".into(),
+            ..publisher(4)
+        }
+    }
+
+    fn assert_cannot_import(connection: &mut Connection, owner: &str) {
+        let public = personal();
+        let mut registry = Registry::new(connection);
+        assert!(matches!(
+            registry.enroll(owner, &public, 0, &decision("external"), 1),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            registry.trusted_publisher(owner, &public.publisher_id, &public.key_id),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn another_owner_cannot_enroll_the_personal_publisher() {
+        let mut machine = memory();
+        Registry::new(&mut machine)
+            .enroll("alice", &publisher(1), 0, &decision("regular"), 1)
+            .unwrap();
+        assert_cannot_import(&mut machine, "bob");
+    }
+
+    #[test]
+    fn another_machine_cannot_enroll_the_same_owners_personal_publisher() {
+        assert_cannot_import(&mut memory(), "alice");
+    }
+
+    fn signer() -> SignerPrincipal {
+        let public = personal();
+        SignerPrincipal::Publisher {
+            publisher_id: public.publisher_id,
+            key_id: public.key_id,
+        }
+    }
+
+    #[test]
+    fn registration_refuses_an_unbound_personal_publisher() {
+        assert!(registration_outcome(None, &signer()).is_err());
+    }
+
+    #[test]
+    fn store_and_feeds_refuse_personal_releases() {
+        for source in [
+            AcquisitionSource::Library,
+            AcquisitionSource::Register,
+            AcquisitionSource::DirectFeed,
+        ] {
+            assert!(check_source(source, InstallationChannel::Release, &signer()).is_err());
+        }
+    }
+
+    #[test]
+    fn development_signer_cannot_release() {
+        assert!(check_source(
+            AcquisitionSource::LocalFile,
+            InstallationChannel::Release,
+            &SignerPrincipal::Dev
+        )
+        .is_err());
+    }
+}
