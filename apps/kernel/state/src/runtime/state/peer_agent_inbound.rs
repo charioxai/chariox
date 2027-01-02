@@ -425,7 +425,7 @@ impl KernelRuntimeState {
                     room,
                     target.id(),
                     super::agent_question_settlement::QuestionAnswerSource::AgentMessage {
-                        sender_agent_id: &sender.agent_id,
+                        sender_agent_id: &event.source_id,
                         text: &message,
                         source_key: Some(&answer_key),
                     },

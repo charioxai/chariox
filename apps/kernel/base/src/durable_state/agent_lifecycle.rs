@@ -1976,6 +1976,23 @@ impl DurableKernelStateStore {
         keys
     }
 
+    /// Marks an answer key (`inbox:<seq>` or `prompt:<id>`) as already evaluated (for example
+    /// when a message was ambiguous across multiple open Question cards) so later sweeps or
+    /// restarts cannot retroactively apply it after one of those cards closes.
+    pub fn record_consumed_question_answer_key(
+        &self,
+        room: &str,
+        agent: &str,
+        source_key: &str,
+    ) -> Result<(), DaemonError> {
+        self.agent_lifecycle(Operation::RecordConsumedQuestionAnswer {
+            room: room.to_owned(),
+            agent: agent.to_owned(),
+            source_key: source_key.to_owned(),
+        })?;
+        Ok(())
+    }
+
     /// The answer this kernel gave to a peer request of another kernel, if it already acted on it.
     pub fn peer_agent_request_answer(
         &self,

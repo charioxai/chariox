@@ -2805,8 +2805,17 @@ impl KernelRuntimeState {
         };
         self.record_task_transition_notices(blocked.into_iter().chain(changed));
         self.move_unanswerable_decisions_up().await;
-        if let Err(error) = self.settle_leftover_answered_questions().await {
-            tracing::warn!(%error, "left-over answered question settlement failed during lifecycle sweep");
+        if !self
+            .owned
+            .leftover_questions_settled
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Err(error) = self.settle_leftover_answered_questions().await {
+                self.owned
+                    .leftover_questions_settled
+                    .store(false, std::sync::atomic::Ordering::Release);
+                tracing::warn!(%error, "left-over answered question settlement failed at startup");
+            }
         }
         let tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
         self.owned

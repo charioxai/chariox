@@ -167,6 +167,18 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             Ok(Outcome::Task(t))
         }
+        Operation::RecordConsumedQuestionAnswer {
+            room,
+            agent,
+            source_key,
+        } => {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_question_answers(room_id,agent_id,source_key,task_id) VALUES(?1,?2,?3,'')",
+                params![room, agent, source_key],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
+        }
         Operation::Outside(mutation) => super::outside::apply(tx, mutation),
         Operation::EnrollOwner { rooms, old, new } => {
             super::owner_enrollment::enroll_owner_in(

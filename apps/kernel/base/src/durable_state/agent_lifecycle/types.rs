@@ -846,6 +846,11 @@ pub enum Operation {
         reason: String,
         source_key: Option<String>,
     },
+    RecordConsumedQuestionAnswer {
+        room: String,
+        agent: String,
+        source_key: String,
+    },
     /// An agent's own question to the owner: the card carries a reply box, not Resume.
     BlockForQuestion {
         task: String,

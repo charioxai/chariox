@@ -146,6 +146,14 @@ impl KernelRuntimeOwnedState {
         sender_agent_id: &str,
     ) -> Result<(bool, Vec<u64>), DaemonError> {
         let card_id = question_card_id(task);
+        let active_holder = self
+            .pending_interactions
+            .write()
+            .get(&card_id)
+            .map(|pending| pending.holder.clone());
+        if matches!(active_holder, Some(super::DecisionHolder::User)) {
+            return Ok((false, Vec::new()));
+        }
         let holders = self
             .durable_state_store
             .child_decision_holders_for_card(&card_id)?;
@@ -156,14 +164,10 @@ impl KernelRuntimeOwnedState {
         if !sequences.is_empty() {
             return Ok((true, sequences));
         }
-        let currently_holds =
-            self.pending_interactions
-                .write()
-                .get(&card_id)
-                .is_some_and(|pending| {
-                    pending.holder == super::DecisionHolder::Agent(sender_agent_id.to_owned())
-                });
-        if currently_holds {
+        if matches!(
+            active_holder.as_ref(),
+            Some(super::DecisionHolder::Agent(holder)) if holder == sender_agent_id
+        ) {
             return Ok((true, Vec::new()));
         }
         let is_parent = self
@@ -262,6 +266,13 @@ impl KernelRuntimeOwnedState {
     }
 }
 
+fn prompt_id_from_history_merge_key(key: &str) -> &str {
+    key.strip_prefix(crate::history::STARTED_PROMPT_MERGE_KEY_PREFIX)
+        .or_else(|| key.strip_prefix(crate::history::STEERING_PROMPT_MERGE_KEY_PREFIX))
+        .or_else(|| key.strip_prefix(crate::history::RESUMED_PROMPT_MERGE_KEY_PREFIX))
+        .unwrap_or(key)
+}
+
 fn is_person_history_prompt(entry: &crate::history::SessionHistoryEntry) -> bool {
     if entry.kind != crate::history::SessionHistoryEntryKind::UserPrompt {
         return false;
@@ -269,10 +280,14 @@ fn is_person_history_prompt(entry: &crate::history::SessionHistoryEntry) -> bool
     if entry.prompt_origin != Some(crate::session::PromptOrigin::Chariox) {
         return false;
     }
+    if entry.prompt_author.is_some() {
+        return false;
+    }
     if entry.merge_key.as_deref().is_some_and(|key| {
-        key.starts_with("agent-event-")
-            || key.starts_with("task-correction-")
-            || key.starts_with("prompt:agent-event-")
+        let id = prompt_id_from_history_merge_key(key);
+        id.starts_with("agent-event-")
+            || id.starts_with("task-correction-")
+            || crate::session::is_internal_prompt_echo_id(id)
     }) {
         return false;
     }
@@ -363,7 +378,14 @@ impl KernelRuntimeState {
                 }
                 Ok(QuestionSettlementOutcome::None)
             }
-            Err(ambiguous) => Ok(QuestionSettlementOutcome::Ambiguous(ambiguous)),
+            Err(ambiguous) => {
+                if let Some(key) = source.source_key() {
+                    self.owned
+                        .durable_state_store
+                        .record_consumed_question_answer_key(room, agent_id, key)?;
+                }
+                Ok(QuestionSettlementOutcome::Ambiguous(ambiguous))
+            }
         }
     }
 
@@ -449,10 +471,7 @@ impl KernelRuntimeState {
             {
                 for entry in history {
                     let is_own_prompt = entry.merge_key.as_deref().is_some_and(|key| {
-                        open_prompt_ids.contains(key)
-                            || key
-                                .strip_prefix("prompt:")
-                                .is_some_and(|id| open_prompt_ids.contains(id))
+                        open_prompt_ids.contains(prompt_id_from_history_merge_key(key))
                     });
                     if entry.timestamp_ms > min_ts
                         && !is_own_prompt
@@ -461,7 +480,7 @@ impl KernelRuntimeState {
                         let key = entry
                             .merge_key
                             .as_deref()
-                            .map(|k| format!("prompt:{}", k.strip_prefix("prompt:").unwrap_or(k)))
+                            .map(|k| format!("prompt:{}", prompt_id_from_history_merge_key(k)))
                             .unwrap_or_else(|| format!("history-ts:{}", entry.timestamp_ms));
                         if consumed.contains(&key) {
                             continue;
@@ -504,22 +523,33 @@ impl KernelRuntimeState {
                         }
                     }
                 };
-                if let Ok(Some(target)) = self
+                match self
                     .owned
                     .resolve_question_match(&eligible, answer_source)?
                 {
-                    let settled_id = target.task_id.clone();
-                    if self.owned.apply_question_settlement(
-                        target,
-                        answer_source.settled_reason(),
-                        answer_source.source_key(),
-                    )? {
+                    Ok(Some(target)) => {
+                        let settled_id = target.task_id.clone();
+                        if self.owned.apply_question_settlement(
+                            target,
+                            answer_source.settled_reason(),
+                            answer_source.source_key(),
+                        )? {
+                            if let Some(key) = answer_source.source_key() {
+                                consumed.insert(key.to_owned());
+                            }
+                            remaining.retain(|task| task.task_id != settled_id);
+                            rooms_changed.insert(room.clone());
+                        }
+                    }
+                    Err(_ambiguous) => {
                         if let Some(key) = answer_source.source_key() {
+                            self.owned
+                                .durable_state_store
+                                .record_consumed_question_answer_key(&room, &agent_id, key)?;
                             consumed.insert(key.to_owned());
                         }
-                        remaining.retain(|task| task.task_id != settled_id);
-                        rooms_changed.insert(room.clone());
                     }
+                    Ok(None) => {}
                 }
             }
         }

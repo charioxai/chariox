@@ -97,22 +97,32 @@ async fn send_person_prompt(t: &Tree, agent: &str, prompt_id: &str, text: &str) 
         let _ = session.complete_active_prompt_only(agent);
         sessions.restore_session(session);
     }
-    let prompt = PromptQueueItem::new(
-        prompt_id,
-        "person-web-att",
-        agent,
-        text,
-        PromptStatus::Queued,
-    )
-    .with_source_attribution("web-client-1", "local");
-    assert!(prompt.comes_from_person());
+    let att_id = t
+        .runtime
+        .owned
+        .attach(crate::attachment::AttachRequest::new(
+            &t.room,
+            "web-client-1",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap()
+        .id()
+        .to_string();
+    let prompt = PromptQueueItem::new(prompt_id, &att_id, agent, text, PromptStatus::Queued)
+        .with_source_attribution("web-client-1", "local");
+    assert_eq!(prompt.writer(), Some(crate::session::PromptWriter::Person));
     let prepared = crate::app::KernelPreparedPromptSubmission {
         session_id: t.room.clone(),
         prompt,
-        force_queue: false,
+        force_queue: true,
         refresh_projection: true,
     };
-    let _ = t.runtime.submit_prepared_prompt(prepared).await;
+    let result = t.runtime.submit_prepared_prompt(prepared).await;
+    assert!(
+        result.is_ok(),
+        "person prompt admission failed: {:?}",
+        result.err()
+    );
 }
 
 fn has_card(t: &Tree, card_id: &str) -> bool {
@@ -727,5 +737,360 @@ async fn secret_card_is_not_touched_by_person_message() {
     assert!(
         has_card(&t, "secret-card-1"),
         "secret cards must never be closed by ordinary messages"
+    );
+}
+
+/// 13. An ambiguous message evaluated while two questions are open must never retroactively
+/// settle the remaining question on a later sweep or restart after the other question closes.
+#[tokio::test]
+async fn ambiguous_message_is_not_replayed_onto_remaining_question_after_other_closes() {
+    let t = tree(
+        "ambiguous-no-replay",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let now = crate::session::unix_epoch_ms();
+    let q1 = ask_question(&t, &t.c, "q-amb-1", "First open question?", now).await;
+    let q2 = ask_question(&t, &t.c, "q-amb-2", "Second open question?", now + 1).await;
+    let card1 = question_card_id(&q1);
+    let card2 = question_card_id(&q2);
+    assert!(has_card(&t, &card1) && has_card(&t, &card2));
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    send_message_from(&t, &t.p, &t.c, "Go ahead with the default.").await;
+    assert!(has_card(&t, &card1) && has_card(&t, &card2));
+
+    let withdrawn = t
+        .runtime
+        .owned
+        .withdraw_own_blocked_task_card(&t.room, &t.c, &card1)
+        .unwrap();
+    assert!(withdrawn);
+    assert!(!has_card(&t, &card1));
+    assert!(has_card(&t, &card2));
+
+    // Simulate restart + startup replay: must not apply the earlier ambiguous message to Q2.
+    t.runtime
+        .settle_leftover_answered_questions()
+        .await
+        .unwrap();
+    let q2_after_replay = t
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(&q2.task_id)
+        .unwrap()
+        .unwrap();
+    let consumed = t
+        .runtime
+        .owned
+        .durable_state_store
+        .consumed_question_answer_keys(&t.room, &t.c)
+        .unwrap();
+    assert!(
+        has_card(&t, &card2),
+        "earlier ambiguous message must not settle remaining unanswered Q2 on replay (q2={q2_after_replay:?}, consumed={consumed:?})"
+    );
+    t.runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+    let q2_after_sweep = t
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(&q2.task_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        has_card(&t, &card2),
+        "earlier ambiguous message must not settle remaining unanswered Q2 on sweep (q2={q2_after_sweep:?}, consumed={consumed:?})"
+    );
+}
+
+/// 14. A person prompt recorded in history with a `steering-prompt:` or `resumed-prompt:` merge key
+/// must match the live `prompt:<id>` key so replay never reuses it to settle a second open card.
+#[tokio::test]
+async fn steered_or_resumed_person_prompt_does_not_settle_second_question_on_replay() {
+    let t = tree(
+        "steered-no-replay",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let now = crate::session::unix_epoch_ms();
+    let q1 = ask_question(&t, &t.g, "q-steer-1", "First question?", now).await;
+    let q2 = ask_question(&t, &t.g, "q-steer-2", "Second question?", now + 1).await;
+    let card1 = question_card_id(&q1);
+    let card2 = question_card_id(&q2);
+    assert!(has_card(&t, &card1) && has_card(&t, &card2));
+
+    // Live steered prompt names Q1 -> settles Q1, leaves Q2 open.
+    send_person_prompt(
+        &t,
+        &t.g,
+        "person-steer-1",
+        &format!("For {card1}, yes proceed."),
+    )
+    .await;
+    assert!(!has_card(&t, &card1));
+    assert!(has_card(&t, &card2));
+
+    // Simulate operational history storing steering/resumed merge keys for the same prompt ID.
+    let later = crate::session::unix_epoch_ms() + 10;
+    for prefix in [
+        crate::history::STEERING_PROMPT_MERGE_KEY_PREFIX,
+        crate::history::RESUMED_PROMPT_MERGE_KEY_PREFIX,
+    ] {
+        let mut entry = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+            &t.room,
+            "person-web-att",
+            &t.g,
+            "Yes, proceed.",
+            &[],
+        );
+        entry.timestamp_ms = later;
+        entry.prompt_origin = Some(crate::session::PromptOrigin::Chariox);
+        entry.merge_key = Some(format!("{prefix}person-steer-1"));
+        t.runtime
+            .owned
+            .operational_history_store
+            .append_transcript(&entry, crate::history::HistoryEventTurnContext::default())
+            .unwrap();
+    }
+
+    t.runtime
+        .settle_leftover_answered_questions()
+        .await
+        .unwrap();
+    t.runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+    assert!(
+        has_card(&t, &card2),
+        "steered/resumed person prompt already consumed live must not settle Q2 on sweep"
+    );
+}
+
+/// 15. Non-person prompts (SMS/Messages, guest, internal echo IDs, kernel-scheduled) must never
+/// settle open Question cards on live arrival or on replay.
+#[tokio::test]
+async fn non_person_prompts_never_settle_question_cards_live_or_on_replay() {
+    let t = tree(
+        "non-person-no-settle",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let q = ask_question(
+        &t,
+        &t.g,
+        "q-non-person",
+        "Should I continue?",
+        crate::session::unix_epoch_ms(),
+    )
+    .await;
+    let card = question_card_id(&q);
+    assert!(has_card(&t, &card));
+
+    // Live non-person prompts (SMS author, guest, internal echo ID) must not close the card.
+    let att_id = t
+        .runtime
+        .owned
+        .attach(crate::attachment::AttachRequest::new(
+            &t.room,
+            "web-client-1",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap()
+        .id()
+        .to_string();
+    let sms_prompt = PromptQueueItem::new(
+        "sms-prompt-1",
+        &att_id,
+        &t.g,
+        "Incoming text",
+        PromptStatus::Queued,
+    )
+    .with_source_attribution("web-client-1", "local")
+    .with_prompt_author("Messages");
+    assert_ne!(
+        sms_prompt.writer(),
+        Some(crate::session::PromptWriter::Person)
+    );
+    let sms_res = t
+        .runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: t.room.clone(),
+            prompt: sms_prompt,
+            force_queue: true,
+            refresh_projection: true,
+        })
+        .await;
+    assert!(
+        sms_res.is_ok(),
+        "SMS prompt admission failed: {:?}",
+        sms_res.err()
+    );
+    assert!(
+        has_card(&t, &card),
+        "SMS prompt must not close question card"
+    );
+
+    let internal_prompt = PromptQueueItem::new(
+        "usage-resume-1",
+        &att_id,
+        &t.g,
+        "Resume after usage limit",
+        PromptStatus::Queued,
+    )
+    .with_source_attribution("web-client-1", "local");
+    assert_ne!(
+        internal_prompt.writer(),
+        Some(crate::session::PromptWriter::Person)
+    );
+    let internal_res = t
+        .runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: t.room.clone(),
+            prompt: internal_prompt,
+            force_queue: true,
+            refresh_projection: true,
+        })
+        .await;
+    assert!(
+        internal_res.is_ok(),
+        "internal prompt admission failed: {:?}",
+        internal_res.err()
+    );
+    assert!(
+        has_card(&t, &card),
+        "internal echo prompt must not close question card"
+    );
+
+    // Replay with non-person history entries (prompt_author set, or internal echo merge_key)
+    // must also leave the card open.
+    let later = crate::session::unix_epoch_ms() + 10;
+    let mut authored_entry = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &t.room,
+        "person-web-att",
+        &t.g,
+        "Incoming SMS",
+        &[],
+    );
+    authored_entry.timestamp_ms = later;
+    authored_entry.prompt_origin = Some(crate::session::PromptOrigin::Chariox);
+    authored_entry.prompt_author = Some("Messages".into());
+    authored_entry.merge_key = Some("prompt:sms-history-1".into());
+    t.runtime
+        .owned
+        .operational_history_store
+        .append_transcript(
+            &authored_entry,
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+
+    let mut internal_entry = crate::history::SessionHistoryEntry::user_prompt_with_attachments(
+        &t.room,
+        "person-web-att",
+        &t.g,
+        "Resume after usage limit",
+        &[],
+    );
+    internal_entry.timestamp_ms = later + 1;
+    internal_entry.prompt_origin = Some(crate::session::PromptOrigin::Chariox);
+    internal_entry.merge_key = Some("prompt:usage-resume-history-1".into());
+    t.runtime
+        .owned
+        .operational_history_store
+        .append_transcript(
+            &internal_entry,
+            crate::history::HistoryEventTurnContext::default(),
+        )
+        .unwrap();
+
+    t.runtime
+        .settle_leftover_answered_questions()
+        .await
+        .unwrap();
+    t.runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+    assert!(
+        has_card(&t, &card),
+        "non-person history entries must not settle question card on sweep"
+    );
+}
+
+/// 16. A person prompt that fails validation/admission (e.g. allow_queue=false while busy) must
+/// not close an open Question card.
+#[tokio::test]
+async fn rejected_person_prompt_leaves_question_card_open() {
+    let t = tree(
+        "rejected-prompt-keeps-card",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let q = ask_question(
+        &t,
+        &t.g,
+        "q-rejected",
+        "Proceed with deploy?",
+        crate::session::unix_epoch_ms(),
+    )
+    .await;
+    let card = question_card_id(&q);
+    assert!(has_card(&t, &card));
+
+    // Put an active prompt on `t.g` and submit with allow_queue=false so admission fails AFTER
+    // pre-flight checks inside `submit_local_prepared_prompt_with_queue_policy`.
+    let att_id = t
+        .runtime
+        .owned
+        .attach(crate::attachment::AttachRequest::new(
+            &t.room,
+            "web-client-1",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap()
+        .id()
+        .to_string();
+    {
+        let mut sessions = t.runtime.owned.session_store.write();
+        let mut session = sessions.get_session(&t.room).unwrap();
+        let active = PromptQueueItem::new(
+            "busy-prompt-1",
+            &att_id,
+            &t.g,
+            "Already running",
+            PromptStatus::Running,
+        );
+        let _ = session.complete_active_prompt_only(&t.g);
+        let _ = session.submit_prompt(active);
+        sessions.restore_session(session);
+    }
+    let prompt = PromptQueueItem::new(
+        "person-rejected-1",
+        &att_id,
+        &t.g,
+        "Yes, proceed.",
+        PromptStatus::Queued,
+    )
+    .with_source_attribution("web-client-1", "local");
+    let rejected = t
+        .runtime
+        .submit_prepared_prompt_with_queue_policy(
+            crate::app::KernelPreparedPromptSubmission {
+                session_id: t.room.clone(),
+                prompt,
+                force_queue: false,
+                refresh_projection: true,
+            },
+            false,
+        )
+        .await;
+    assert!(
+        rejected.is_err(),
+        "prompt rejected by allow_queue=false must return Err"
+    );
+    assert!(
+        has_card(&t, &card),
+        "rejected person prompt must leave question card open"
     );
 }
