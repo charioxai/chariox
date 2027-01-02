@@ -5037,19 +5037,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const draw = bitmap ?? source;
           const W = bitmap ? bitmap.width : source.naturalWidth;
           const H = bitmap ? bitmap.height : source.naturalHeight;
-          if (!W || !H || W > 16384 || H > 16384 || W * H > 33_554_432) continue;
+          if (!W || !H) continue;
+          let dw = W, dh = H;
+          if (W > 16384 || H > 16384 || W * H > 33_554_432) {
+            const s = Math.min(2048 / Math.max(W, H), 1);
+            dw = Math.max(1, Math.round(W * s)); dh = Math.max(1, Math.round(H * s));
+          }
           if (typeof document?.createElement === 'function') {
             const canvas = document.createElement('canvas');
-            canvas.width = W; canvas.height = H;
+            canvas.width = dw; canvas.height = dh;
             const ctx = canvas.getContext('2d');
             if (!ctx) return null;
-            ctx.drawImage(draw, 0, 0, W, H);
+            ctx.drawImage(draw, 0, 0, dw, dh);
             const url = canvas.toDataURL('image/webp', 0.92);
             if (url.startsWith('data:image/webp;base64,')) return url.slice(23);
           }
-          const canvas = new OffscreenCanvas(W, H), ctx = canvas.getContext('2d');
+          const canvas = new OffscreenCanvas(dw, dh), ctx = canvas.getContext('2d');
           if (!ctx) return null;
-          ctx.drawImage(draw, 0, 0, W, H);
+          ctx.drawImage(draw, 0, 0, dw, dh);
           const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/webp', quality: 0.92 })).arrayBuffer());
           let binary = ''; for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
           return btoa(binary);

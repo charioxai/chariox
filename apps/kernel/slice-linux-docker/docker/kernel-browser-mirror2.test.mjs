@@ -11611,3 +11611,36 @@ test('materializeWorld races slow single-entry readSource against sliceDeadline 
   assert.deepEqual(out3.map(r => r.key), ['r1'], 'completed background read must be collected on next credit');
   assert.equal(slowCalls, 1, 'r1 must reuse its completed background read');
 });
+
+test('materializeWorld sends preview for settled multi-slice jumbo image when sibling images wait behind it, then refines exact slices', async () => {
+  const bigPng = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(400_000 - 8, 7)]);
+  const smallPng = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(8_000 - 8, 3)]);
+  const world = { connection: { send: async () => ({}) }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
+  const mirror = new Mirror2({ host: {} });
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('nearImages')) return { near: [['r1', 240, 360], ['r2', 240, 360]], all: ['r1', 'r2'] };
+    if (expr.includes('loadedCount')) return 1;
+    if (expr.includes('preview(')) return '<svg xmlns="http://www.w3.org/2000/svg"/>';
+    return ['r1', 'r2'];
+  };
+  const stream = { resources: new Map(), frameSlots: new Map(), movedAt: 0, inputAt: 0, issued: 0 };
+  mirror.register(stream, {
+    resources: [
+      { key: 'r1', url: 'https://x/jumbo.png', kind: 'image' },
+      { key: 'r2', url: 'https://x/card.png', kind: 'image' },
+    ],
+  });
+  mirror.sourceBody = async (page, entry) => ({
+    body: entry.key === 'r1' ? bigPng : smallPng,
+    pendingUntil: 0, provisional: false, provisionalSettled: 0,
+  });
+
+  // Packet 1 (settled): jumbo r1 emits preview SVG so sibling r2 ships in the very same packet.
+  const out1 = await mirror.materialize(world, stream, null, 1);
+  assert.deepEqual(out1.map(r => [r.key, r.mime_type]), [['r1', 'image/svg+xml'], ['r2', 'image/png']]);
+
+  // Packet 2 (settled): now that sibling r2 is delivered, jumbo r1 streams its exact PNG slices.
+  stream.issued++;
+  const out2 = await mirror.materialize(world, stream, null, 1);
+  assert.deepEqual(out2.map(r => [r.key, r.mime_type, r.offset]), [['r1', 'image/png', 0]]);
+});

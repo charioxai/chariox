@@ -3004,7 +3004,7 @@ export class Mirror2 {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
-    const stateRank = entry => entry.state === 'ok' ? 0 : entry.reading?.done ? 0 : entry.reading ? 2 : entry.state === 'waiting' ? 3 : 1;
+    const stateRank = entry => entry.state === 'ok' ? (entry.previewed ? 2 : 0) : entry.reading?.done ? 0 : entry.reading ? 2 : entry.state === 'waiting' ? 3 : 1;
     due = [...due].sort((a, b) => fontRank(b) - fontRank(a) || stateRank(a) - stateRank(b));
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
@@ -3171,7 +3171,9 @@ export class Mirror2 {
         entry.state = 'ok'; entry.resource = nextResource;
       }
       const size = near?.get(entry.key);
-      if (size && moving && entry.resource.data_base64.length > PREVIEW_MIN_BASE64 && PREVIEW_TYPES.has(entry.resource.mime_type)) {
+      const hasMoreDue = due.some((other, idx) => idx > at && !other.sent && !other.previewed);
+      const multiSlicePreview = !entry.previewed && !(entry.offset > 0) && entry.resource.data_base64.length > budget && hasMoreDue;
+      if (size && (moving || multiSlicePreview) && entry.resource.data_base64.length > PREVIEW_MIN_BASE64 && PREVIEW_TYPES.has(entry.resource.mime_type)) {
         if (entry.previewed) continue; // exact bytes once the view settles
         // Generated once; admitted only within this packet's remaining budget (else a later packet,
         // or the exact bytes in slices once the view settles).
