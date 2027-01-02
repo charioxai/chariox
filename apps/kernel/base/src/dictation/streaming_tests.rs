@@ -1845,28 +1845,34 @@ async fn slow_partial_decode_pauses_further_partials_for_upload_and_short_audio(
     assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // 2. A fresh short (1 s <= 3 s) upload STILL runs partials (long upload did not poison the host),
-    //    but when a short upload ALSO exceeds the slow threshold, subsequent short uploads pause too.
+    //    and two consecutive slow warm short uploads trip the host-wide pause so subsequent uploads
+    //    pause without running another decode.
     let one_sec = clause_with_pause_bytes(1_000, 500);
-    service
-        .handle(
-            OWNER,
-            DictationCommand::AppendAudio {
-                upload_id: "short-u1".into(),
-                offset: 0,
-                pcm_base64: encode_pcm(&one_sec),
-            },
-        )
-        .await
-        .unwrap();
-    let short_first = service.transcribe_partial(OWNER, "short-u1").await.unwrap();
-    assert_eq!(short_first.text, "hola mundo");
-    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    for (id, expected_calls) in [("short-u1", 2), ("short-u2", 3)] {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: id.into(),
+                    offset: 0,
+                    pcm_base64: encode_pcm(&one_sec),
+                },
+            )
+            .await
+            .unwrap();
+        let short_first = service.transcribe_partial(OWNER, id).await.unwrap();
+        assert_eq!(short_first.text, "hola mundo");
+        assert_eq!(
+            engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+            expected_calls
+        );
+    }
 
     service
         .handle(
             OWNER,
             DictationCommand::AppendAudio {
-                upload_id: "short-u2".into(),
+                upload_id: "short-u3".into(),
                 offset: 0,
                 pcm_base64: encode_pcm(&one_sec),
             },
@@ -1874,21 +1880,21 @@ async fn slow_partial_decode_pauses_further_partials_for_upload_and_short_audio(
         .await
         .unwrap();
     let host_slow_err = service
-        .transcribe_partial(OWNER, "short-u2")
+        .transcribe_partial(OWNER, "short-u3")
         .await
         .unwrap_err();
     assert_eq!(
         error_parts(host_slow_err).0,
         "dictation_partial_unsupported"
     );
-    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 
-    // Final Transcribe on short-u2 still succeeds without losing audio.
+    // Final Transcribe on short-u3 still succeeds without losing audio.
     let DictationResult::Transcript { text, .. } = service
         .handle(
             OWNER,
             DictationCommand::Transcribe {
-                upload_id: "short-u2".into(),
+                upload_id: "short-u3".into(),
                 context: None,
             },
         )
@@ -1898,7 +1904,7 @@ async fn slow_partial_decode_pauses_further_partials_for_upload_and_short_audio(
         panic!("expected Transcript");
     };
     assert_eq!(text, "hola mundo");
-    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 struct ColdThenWarmEngine {
@@ -3568,4 +3574,314 @@ async fn row3142_open_preview_keeps_growing_when_continuous_speech_exceeds_15s_w
         texts[3], "alpha beta gamma delta epsilon zeta eta theta",
         "sliding past 15 s must align overlap and keep growing live preview, got {texts:?}"
     );
+}
+
+struct ScriptedDelayEngine {
+    loaded: std::sync::atomic::AtomicBool,
+    delays_ms: Vec<u64>,
+    replies: Vec<&'static str>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SpeechEngine for ScriptedDelayEngine {
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn transcribe(
+        &self,
+        model: &Path,
+        _samples: &[f32],
+        languages: &crate::dictation::languages::RecognitionLanguages,
+    ) -> Result<Transcription, String> {
+        assert!(model.exists());
+        let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+        let delay = self
+            .delays_ms
+            .get(idx)
+            .copied()
+            .or_else(|| self.delays_ms.last().copied())
+            .unwrap_or(0);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        let text = self
+            .replies
+            .get(idx)
+            .copied()
+            .or_else(|| self.replies.last().copied())
+            .unwrap_or("");
+        Ok(Transcription {
+            text: text.into(),
+            language: languages.forced().unwrap_or("en").into(),
+        })
+    }
+
+    fn release(&self) {
+        self.loaded
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn row3142_open_preview_cold_load_does_not_silence_first_words() {
+    let dir = TestTempDir::new("dictation-r3142-open-cold");
+    let spec = ModelSpec {
+        id: "test-r3142-open-cold".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let engine = Arc::new(ScriptedDelayEngine {
+        loaded: std::sync::atomic::AtomicBool::new(false),
+        delays_ms: vec![25, 0],
+        replies: vec!["before we finalize", "before we finalize the"],
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    service.set_partial_slow_threshold(Duration::from_millis(10));
+
+    // Continuous speech (no pause): pass #1 pays cold model load and returns "" while seeding
+    // open_preview_prev. Pass #2 is warm and fast and MUST confirm live words instead of
+    // returning dictation_partial_unsupported with 0 words shown.
+    let speech_1200ms = sine_pcm_bytes(19_200, 8_000.0, 440.0);
+    let speech_1000ms = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-cold-open".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&speech_1200ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p1 = service
+        .transcribe_partial(OWNER, "r3142-cold-open")
+        .await
+        .unwrap();
+    assert_eq!(p1.text, "");
+
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-cold-open".into(),
+                offset: speech_1200ms.len() as u64,
+                pcm_base64: encode_pcm(&speech_1000ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = service
+        .transcribe_partial(OWNER, "r3142-cold-open")
+        .await
+        .expect("warm second open preview after cold load must not be refused");
+    assert_eq!(p2.text, "before we");
+}
+
+#[tokio::test]
+async fn row3142_single_warm_short_partial_jitter_spike_does_not_trip_host_pause() {
+    let dir = TestTempDir::new("dictation-r3142-jitter-spike");
+    let spec = ModelSpec {
+        id: "test-r3142-jitter".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    // Call 0: single warm jitter spike (25 ms >= 10 ms). Calls 1..2: fast (0 ms).
+    // Calls 3..4: two consecutive slow warm short-window decodes -> MUST trip host-wide pause.
+    let engine = Arc::new(ScriptedDelayEngine {
+        loaded: std::sync::atomic::AtomicBool::new(true),
+        delays_ms: vec![25, 0, 0, 25, 25],
+        replies: vec![
+            "before we finalize",
+            "before we finalize the",
+            "hola mundo",
+            "hola mundo",
+            "hola mundo",
+        ],
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    service.set_partial_slow_threshold(Duration::from_millis(10));
+
+    let speech_1200ms = sine_pcm_bytes(19_200, 8_000.0, 440.0);
+    let speech_1000ms = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-j1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&speech_1200ms),
+            },
+        )
+        .await
+        .unwrap();
+    let _p1 = service.transcribe_partial(OWNER, "r3142-j1").await.unwrap();
+
+    // Pass #2 on the same upload is fast and MUST still succeed (single jitter spike must not
+    // poison this upload or the host for 300 s).
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-j1".into(),
+                offset: speech_1200ms.len() as u64,
+                pcm_base64: encode_pcm(&speech_1000ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = service
+        .transcribe_partial(OWNER, "r3142-j1")
+        .await
+        .expect("single warm jitter spike must not silence second preview");
+    assert_eq!(p2.text, "before we");
+    service
+        .handle(
+            OWNER,
+            DictationCommand::DiscardAudio {
+                upload_id: "r3142-j1".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Next fresh upload must also still get live partials.
+    let one_sec_clause = clause_with_pause_bytes(1_000, 500);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-j2".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec_clause),
+            },
+        )
+        .await
+        .unwrap();
+    let j2 = service
+        .transcribe_partial(OWNER, "r3142-j2")
+        .await
+        .expect("single jitter spike must not trip 300 s host pause");
+    assert_eq!(j2.text, "hola mundo");
+    service
+        .handle(
+            OWNER,
+            DictationCommand::DiscardAudio {
+                upload_id: "r3142-j2".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Now two CONSECUTIVE slow warm short-window decodes (calls 3 & 4) MUST trip host-wide pause.
+    for id in ["r3142-slow1", "r3142-slow2"] {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: id.into(),
+                    offset: 0,
+                    pcm_base64: encode_pcm(&one_sec_clause),
+                },
+            )
+            .await
+            .unwrap();
+        let _ = service.transcribe_partial(OWNER, id).await.unwrap();
+        service
+            .handle(
+                OWNER,
+                DictationCommand::DiscardAudio {
+                    upload_id: id.into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-slow3".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec_clause),
+            },
+        )
+        .await
+        .unwrap();
+    let err = service
+        .transcribe_partial(OWNER, "r3142-slow3")
+        .await
+        .unwrap_err();
+    assert_eq!(error_parts(err).0, "dictation_partial_unsupported");
+}
+
+#[tokio::test]
+async fn row3142_long_open_preview_faster_than_realtime_does_not_pause_upload() {
+    let dir = TestTempDir::new("dictation-r3142-long-open");
+    let spec = ModelSpec {
+        id: "test-r3142-long-open".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    // 6 s continuous speech (> SHORT_PARTIAL_AUDIO_BYTES = 3 s) decoded in 25 ms (threshold 10 ms,
+    // still 240x faster than real time): must NOT mark_slow the upload.
+    let engine = Arc::new(ScriptedDelayEngine {
+        loaded: std::sync::atomic::AtomicBool::new(true),
+        delays_ms: vec![25, 25],
+        replies: vec![
+            "before we finalize the quarterly",
+            "before we finalize the quarterly workshop",
+        ],
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    service.set_partial_slow_threshold(Duration::from_millis(10));
+
+    let speech_6s = sine_pcm_bytes(16_000 * 6, 8_000.0, 440.0);
+    let speech_1s = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-long".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&speech_6s),
+            },
+        )
+        .await
+        .unwrap();
+    let _p1 = service
+        .transcribe_partial(OWNER, "r3142-long")
+        .await
+        .unwrap();
+
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-long".into(),
+                offset: speech_6s.len() as u64,
+                pcm_base64: encode_pcm(&speech_1s),
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = service
+        .transcribe_partial(OWNER, "r3142-long")
+        .await
+        .expect("6 s open preview faster than real time must not mark_slow the upload");
+    assert_eq!(p2.text, "before we finalize the");
 }

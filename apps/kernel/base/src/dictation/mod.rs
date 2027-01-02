@@ -58,6 +58,9 @@ const PARTIALS_PAUSE: Duration = Duration::from_secs(300);
 pub const MIN_SPEECH_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3 / 10;
 const PARTIAL_SLOW_THRESHOLD: Duration = Duration::from_millis(2500);
 const SHORT_PARTIAL_AUDIO_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3;
+/// Consecutive slow warm short-audio partials required before tripping the host-wide pause so a
+/// single transient CPU spike does not silence live previews for 5 minutes.
+const CONSECUTIVE_SLOW_SHORT_PARTIALS_TO_PAUSE: u8 = 2;
 
 /// Filters remote-saved language choices down to Parakeet's 25 supported languages for phone calls.
 pub fn parakeet_call_languages(
@@ -106,6 +109,7 @@ pub struct Inner {
     partials: StreamingPartialTracker,
     partial_slow_threshold: Duration,
     partials_slow_until: Option<std::time::Instant>,
+    consecutive_slow_short_partials: u8,
 }
 
 /// Raw uncommitted PCM cut at a real `>= 450 ms` pause BEFORE foreground trimming,
@@ -240,6 +244,7 @@ impl DictationService {
                 partials: StreamingPartialTracker::default(),
                 partial_slow_threshold: PARTIAL_SLOW_THRESHOLD,
                 partials_slow_until: None,
+                consecutive_slow_short_partials: 0,
             }),
             transcribing: Arc::new(tokio::sync::Semaphore::new(1)),
             model_use: Arc::new(AtomicU64::new(0)),
@@ -1782,6 +1787,7 @@ impl DictationService {
         let local_fallback_inner = local_fallback.clone();
         let started = std::time::Instant::now();
         let window_bytes = decode_pcm.len();
+        let is_commit_piece = local_commit_end.is_some();
         let service = self.clone();
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
@@ -1820,15 +1826,33 @@ impl DictationService {
             }
             let model = service.model();
             let samples = prepare_local_samples(&decode_pcm, !model.is_parakeet());
-            model
-                .engine
-                .transcribe_context_window(
-                    &model.path(&service.dir),
-                    &samples,
-                    &model_language,
-                    &hints,
-                )
-                .map_err(|message| refuse("dictation_transcription_failed", &message, true))
+            if is_commit_piece {
+                model
+                    .engine
+                    .transcribe_context_window(
+                        &model.path(&service.dir),
+                        &samples,
+                        &model_language,
+                        &hints,
+                    )
+                    .map_err(|message| refuse("dictation_transcription_failed", &message, true))
+            } else {
+                // Open previews discard word timestamps; skip timestamp grouping on that path.
+                let heard = model
+                    .engine
+                    .transcribe_with_hints(
+                        &model.path(&service.dir),
+                        &samples,
+                        &model_language,
+                        &hints,
+                    )
+                    .map_err(|message| refuse("dictation_transcription_failed", &message, true))?;
+                Ok(engine::TimedTranscription {
+                    text: heard.text,
+                    language: heard.language,
+                    words: Vec::new(),
+                })
+            }
         })
         .await;
         let elapsed = started.elapsed();
@@ -1845,11 +1869,25 @@ impl DictationService {
             )
         })??;
         let mut inner = self.lock();
+        let is_short_window = window_bytes <= SHORT_PARTIAL_AUDIO_BYTES;
         let is_slow =
             provider == DictationProvider::Local && elapsed >= inner.partial_slow_threshold;
-        // Only a slow warm decode trips the host-wide breaker; a cold load pauses only this upload.
-        if is_slow && was_loaded && window_bytes <= SHORT_PARTIAL_AUDIO_BYTES {
-            inner.partials_slow_until = Some(std::time::Instant::now() + PARTIALS_PAUSE);
+        let mut tripped_host_pause = false;
+        // Only repeated slow warm short-window decodes trip the host-wide breaker; a single
+        // transient CPU spike or a cold load does not silence live previews for 5 minutes.
+        if provider == DictationProvider::Local && was_loaded && is_short_window {
+            if is_slow {
+                inner.consecutive_slow_short_partials =
+                    inner.consecutive_slow_short_partials.saturating_add(1);
+                if inner.consecutive_slow_short_partials >= CONSECUTIVE_SLOW_SHORT_PARTIALS_TO_PAUSE
+                {
+                    inner.partials_slow_until = Some(std::time::Instant::now() + PARTIALS_PAUSE);
+                    inner.consecutive_slow_short_partials = 0;
+                    tripped_host_pause = true;
+                }
+            } else {
+                inner.consecutive_slow_short_partials = 0;
+            }
         }
         if inner
             .uploads
@@ -1873,7 +1911,7 @@ impl DictationService {
                     &heard.language,
                     format_local_transcript,
                 );
-                if is_slow {
+                if is_slow && (!was_loaded || !is_short_window || tripped_host_pause) {
                     inner.partials.mark_slow(owner, upload_id, generation);
                 }
                 return Ok(hypothesis);
@@ -1889,7 +1927,13 @@ impl DictationService {
                     &heard.language,
                     format_local_transcript,
                 );
-                if is_slow {
+                let window_audio_duration = Duration::from_millis(
+                    (window_bytes as u64).saturating_mul(1000)
+                        / (DICTATION_SAMPLE_RATE_HZ as u64 * 2),
+                );
+                let open_preview_slower_than_realtime = !is_short_window
+                    && elapsed >= inner.partial_slow_threshold.max(window_audio_duration);
+                if was_loaded && (tripped_host_pause || open_preview_slower_than_realtime) {
                     inner.partials.mark_slow(owner, upload_id, generation);
                 }
                 return Ok(hypothesis);
