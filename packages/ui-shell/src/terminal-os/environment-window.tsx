@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Environment window of a Project: what its processes need on one machine, and the button that sets that machine up.
 // The kernel is the authority; the window shows the record of the selected machine and saves every change to it at once.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
@@ -147,7 +148,7 @@ const EnvironmentPage = memo(function EnvironmentPage({ hostRef, navigator, type
   const startCheck = () => void model.checkWithAgent().then(settle("check"))
   const checkAction = drafting
     ? <span className="env-state">Checking with agent</span>
-    : <>{draft?.kind === "check" && draft.state === "failed" ? <span className="env-state" role="status">Check not completed</span> : null}<ActionControl action="environment.operation"><button type="button" className="button-secondary button-compact" disabled={environment === null || !connected} onClick={startCheck}>Check if up to date with agent</button></ActionControl></>
+    : <>{draft?.kind === "check" && draft.state === "failed" ? <span className="env-state" role="status">Check not completed</span> : null}<ActionControl action="environment.operation"><ActionButton kind="secondary" compact disabled={environment === null || !connected} onClick={startCheck}>Check if up to date with agent</ActionButton></ActionControl></>
   const draftNoteText = draftNote ?? (draft?.state === "failed" ? draft.reason : null)
   const output = useRef<HTMLPreElement>(null)
   useEffect(() => { if (output.current) output.current.scrollTop = output.current.scrollHeight }, [operation?.outputTail])
@@ -169,8 +170,8 @@ const EnvironmentPage = memo(function EnvironmentPage({ hostRef, navigator, type
   }
   const vaultEntriesFor = useCallback((name: string) => model.vaultEntriesFor(name), [model])
   const addFile = async (path: string) => settle("file")(await model.addFile(path)).ok
-  const secretAdd = <ActionControl action="environment.entry"><button type="button" className="button-secondary button-compact" disabled={!ready} onClick={() => setAdding("secret")}>Add secret</button></ActionControl>
-  const fileAdd = <ActionControl action="environment.entry"><button type="button" className="button-secondary button-compact" disabled={!ready} onClick={() => setAdding("file")}>Add file</button></ActionControl>
+  const secretAdd = <ActionControl action="environment.entry"><ActionButton kind="secondary" compact disabled={!ready} onClick={() => setAdding("secret")}>Add secret</ActionButton></ActionControl>
+  const fileAdd = <ActionControl action="environment.entry"><ActionButton kind="secondary" compact disabled={!ready} onClick={() => setAdding("file")}>Add file</ActionButton></ActionControl>
   const incomingSecrets = environment?.exists === false
     ? peers.find(peer => peer.id === updateCandidate)?.environment?.secrets
     : undefined
@@ -357,9 +358,9 @@ const MachineToolbar = memo(function MachineToolbar({ connected, stateText, runn
   return <div className="env-toolbar" role="toolbar" aria-label="Environment">
     <div className="env-toolbar-left"><span className="env-state">{stateText}</span></div>
     <div className="env-toolbar-right">
-      {updatable !== null && !running && !updating ? <ActionControl action="environment.operation"><button type="button" className="button-secondary" disabled={!updatable} onClick={update}>Update</button></ActionControl> : null}
-      {running || updating ? <ActionControl action="environment.operation"><button type="button" className="button-secondary" disabled={!connected || !stoppable} onClick={stop}>Stop</button></ActionControl> : null}
-      {running ? null : <ActionControl action="environment.operation"><button type="button" className="button-inverted" disabled={!runnable} onClick={run}>Run setup</button></ActionControl>}
+      {updatable !== null && !running && !updating ? <ActionControl action="environment.operation"><ActionButton kind="secondary" disabled={!updatable} onClick={update}>Update</ActionButton></ActionControl> : null}
+      {running || updating ? <ActionControl action="environment.operation"><ActionButton kind="secondary" disabled={!connected || !stoppable} onClick={stop}>Stop</ActionButton></ActionControl> : null}
+      {running ? null : <ActionControl action="environment.operation"><ActionButton kind="inverted" disabled={!runnable} onClick={run}>Run setup</ActionButton></ActionControl>}
     </div>
   </div>
 })

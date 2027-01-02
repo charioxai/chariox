@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { MenuRow } from "../design-system/MenuRow.js"
 import { projectFlyoutStyles } from "./project-flyout-styles.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
@@ -210,8 +211,8 @@ const RoomAgentDetails = memo(function RoomAgentDetails({ navigator, agent, onCo
     <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={displayed} /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={settings.close} otherOpen={settings.open !== null} /></div>
     {agent.slice ? <div className="session-flyout-details agent-routing-details"><div className="session-detail-row"><span>Slice</span><strong>{agent.slice}</strong></div></div> : null}
     {roomOpen ? <div className="agent-option-list agent-details-actions">
-      <ActionControl action="room.agent_hide"><button type="button" className="agent-option-row agent-management-option" onClick={() => manage("hide")}><span>{confirm === "hide" ? "Confirm hide" : "Hide agent"}</span><Icon name="eye-closed" /></button></ActionControl>
-      <ActionControl action="room.agent_delete"><button type="button" className="agent-option-row agent-management-option agent-delete-option" onClick={() => manage("delete")}><span>Delete agent</span><Icon name="trash" /></button></ActionControl>
+      <ActionControl action="room.agent_hide"><MenuRow className="agent-management-option" onClick={() => manage("hide")}><span>{confirm === "hide" ? "Confirm hide" : "Hide agent"}</span><Icon name="eye-closed" /></MenuRow></ActionControl>
+      <ActionControl action="room.agent_delete"><MenuRow className="agent-management-option agent-delete-option" onClick={() => manage("delete")}><span>Delete agent</span><Icon name="trash" /></MenuRow></ActionControl>
     </div> : null}
     <AgentChoices settings={settings} />
   </>
