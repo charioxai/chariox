@@ -11,7 +11,9 @@ export const agentsPanelUsageStyles = `
 .terminal-os .agents-table-section-row .agents-section-actions:focus-within { opacity: 1; }
 .terminal-os .agents-table-row td { vertical-align: middle; padding: calc(var(--density-pad-block) / 2) var(--density-pad-inline); }
 .terminal-os .agents-table-row td:first-child { padding: 0; }
+.terminal-os .agents-panel[data-width="expanded"] .agents-table-row[aria-selected="true"] { background: color-mix(in srgb, var(--ink) 12%, var(--surface-selected)); }
 .terminal-os .agents-panel[data-width="expanded"] .agents-table-row .agents-row.room-agent-row { display: flex; width: 100%; border-bottom: 0; border-radius: 0; padding: calc(var(--density-pad-block) / 2) var(--density-pad-inline); }
+.terminal-os .agents-panel[data-width="expanded"] .agents-table-row .agents-row.room-agent-row:is(.agents-row, .active, :hover, [data-pressed]) { background: transparent; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-table-row .agents-cell-where { opacity: 1; margin-left: 0; transition: none; }
 .terminal-os .agents-panel[data-width="expanded"] .agents-table-match-row .agents-row-match { display: block; margin: 0; }
 .terminal-os .agents-table-row [data-agent-usage],

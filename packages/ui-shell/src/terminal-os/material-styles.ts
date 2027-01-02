@@ -39,7 +39,6 @@ export const materialStyles = materialThemes + materialSurfaces + `
   --glass-shine-top: inset 0 var(--px) var(--shine);
   --glass-menu-shadow: var(--window-shadow), inset 0 var(--px) var(--shine);
   --glass-card-shadow: inset 0 var(--px) var(--shine), 0 calc(2 * var(--px)) calc(6 * var(--px)) var(--glass-card-shadow-base);
-  --glass-accent-bar: inset calc(3 * var(--px)) 0 var(--accent);
   --cool: color-mix(in srgb, var(--pane-ansi-cyan) 36%, var(--glass-cool-base));
   --warm: color-mix(in srgb, var(--pane-ansi-magenta) 40%, var(--glass-warm-base));
   --sky: color-mix(in srgb, var(--pane-ansi-blue) 40%, var(--glass-sky-base));
@@ -93,9 +92,10 @@ export const materialStyles = materialThemes + materialSurfaces + `
 }
 .terminal-os .shell .prompt-bar .prompt-box:focus-within { border-color: var(--accent); }
 .terminal-os .shell .prompt-composer::placeholder { opacity: 1; color: var(--muted); }
-.terminal-os .shell :is(.nav-row.active,.nav-row[data-pressed],.window-tab.active) {
-  background: var(--surface-selected);
-  box-shadow: var(--glass-accent-bar) !important;
+/* Row 3291: one shared marked look (filled background only, no vertical left line, clear without the bar in light & dark). */
+.terminal-os .shell :is(.nav-row.active,.nav-row[aria-current="true"],.nav-row[data-pressed],.window-tab.active,.agent-option-choice.selected,.phone-model-sheet-row:is(.selected,[aria-checked="true"])) {
+  background: color-mix(in srgb, var(--ink) 12%, var(--surface-selected));
+  color: var(--ink);
 }
 .terminal-os .shell .desktop-icon-bubble {
   --tile-face: linear-gradient(155deg, var(--lens), color-mix(in srgb, var(--tone) 28%, var(--mist)));

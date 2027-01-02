@@ -283,7 +283,7 @@ export const prototypeStyles = `
 .terminal-os .agent-pane.pane-active .agent-work-stack { background: var(--pane-active-surface); }
 .terminal-os :is(.agent-work-item, .pane-work-status) { display: grid; min-width: 0; align-items: center; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--density-gap); overflow: hidden; border: 0; border-bottom: var(--rule); border-bottom-color: color-mix(in srgb, var(--line) 65%, transparent); border-radius: 0; padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-pad-inline) + var(--density-pad-block)); background: var(--panel); color: var(--ink); }
 .terminal-os :is(.agent-work-item, .pane-work-status):last-child { border-bottom: 0; }
-.terminal-os .agent-work-item[data-work-choice="true"] { min-height: max-content; border-left: var(--line-2) solid var(--accent); padding-left: calc(var(--density-pad-inline) + var(--density-pad-block) / 2); background: color-mix(in srgb, var(--accent) 5%, var(--panel)); }
+.terminal-os .agent-work-item[data-work-choice="true"] { min-height: max-content; background: color-mix(in srgb, var(--accent) 5%, var(--panel)); }
 .terminal-os .agent-work-item.paused { color: var(--muted); }
 .terminal-os .work-copy { display: grid; min-width: 0; flex: 1; gap: var(--size-1); padding: var(--density-pad-block); overflow: hidden; border: 0; border-radius: var(--density-pad-block); background: transparent; color: inherit; cursor: var(--cursor-pointer); font: inherit; line-height: 1; white-space: nowrap; text-align: left; }
 .terminal-os :is(.agent-work-item, .pane-work-status) .work-copy { display: flex; height: 100%; align-items: center; padding: 0 var(--density-pad-block) 0 0; }

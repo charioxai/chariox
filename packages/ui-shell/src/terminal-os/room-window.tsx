@@ -44,6 +44,7 @@ import { useDeferredChunk } from "./deferred-chunk.js"
 import { subAgentUiChunk } from "./sub-agent-ui-chunk.js"
 import type { SubAgentFallbackItem, SubAgentTreeRootView } from "./sub-agent-ui.js"
 import { agentMachine } from "./room-machine.js"
+import { roomMultiOpenViews } from "./room-multi-open.js"
 import { RoomSettings, type RoomFavorite } from "./room-settings.js"
 import { usePasskeyHub } from "./passkey-context.js"
 import { PaneStrip } from "./pane-strip.js"
@@ -435,8 +436,8 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   // The pager moves the agent panes, so it is there only while they are: a secondary view that fills the window covers them.
   const panesShown = !(viewLayout.fullScreen && viewLayout.groups.length > 0)
   const workflowView = tab.kind === "workflow" ? "workflow" : "workflows"
-  // Every view on screen, whether its tab is active or not, carries the marker in the Room panel.
-  const onScreen = new Set(viewLayout.groups.flatMap(group => group.ids).concat(viewLayout.groups.length && !viewLayout.fullScreen ? [viewLayout.main] : []))
+  // Row 3291: mark open Room parts in the Room panel only when more than one part is open.
+  const onScreen = roomMultiOpenViews(viewLayout)
   const rowClass = (id: string) => `nav-row nav-row-primary${shown === id ? " active" : ""}${onScreen.has(id) ? " view-visible" : ""}`
   const [browserTab, setBrowserTab] = useState<RoomBrowserPage | null>(null)
   const interactionBrowser = useMemo(() => browserHost ? { host: browserHost, kernelId, room: {roomId,attachment:()=>session.attachment()}, openFullTab: (tabId: string, generation: number, interactionId?: string, roomBrowser?: RoomBrowserPage["roomBrowser"]) => { setShowTab(null);setBrowserTab({ tabId, generation, ...(interactionId ? { interactionId } : {}), ...(roomBrowser ? {roomBrowser} : {}) }); views.open("browser") } } : undefined, [browserHost, kernelId, views, roomId, session])
