@@ -148,12 +148,8 @@ fn apply_session_update(
                                 .then(|| agy_standalone_error_banner(&text))
                                 .flatten()
                         });
-                        if state.turn_error_banner.is_none()
-                            && !state.pending_continuation_steer_prompt_ids.is_empty()
-                        {
-                            batch
-                                .claimed_steer_prompt_ids
-                                .append(&mut state.pending_continuation_steer_prompt_ids);
+                        if state.turn_error_banner.is_none() {
+                            flush_pending_continuation_steers(state, batch);
                         }
                     }
                     let merge_key = state
@@ -171,11 +167,7 @@ fn apply_session_update(
             if let Some(text) = extract_content_text(update.get("content")) {
                 if !text.is_empty() {
                     state.turn_error_banner = None;
-                    if !state.pending_continuation_steer_prompt_ids.is_empty() {
-                        batch
-                            .claimed_steer_prompt_ids
-                            .append(&mut state.pending_continuation_steer_prompt_ids);
-                    }
+                    flush_pending_continuation_steers(state, batch);
                     reconcile_superseded_active_tools(state, batch);
                     let merge_key = state
                         .turn_segments
@@ -190,11 +182,7 @@ fn apply_session_update(
         }
         "tool_call" | "tool_call_update" => {
             state.turn_error_banner = None;
-            if !state.pending_continuation_steer_prompt_ids.is_empty() {
-                batch
-                    .claimed_steer_prompt_ids
-                    .append(&mut state.pending_continuation_steer_prompt_ids);
-            }
+            flush_pending_continuation_steers(state, batch);
             state.turn_segments.mark_interleaved_event();
             track_active_tool(state, kind, update);
             emit_tool_update(&mut state.tool_calls, update, batch);
@@ -242,6 +230,21 @@ fn apply_session_update(
     }
 }
 
+fn flush_pending_continuation_steers(
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    if state.pending_continuation_steer_prompt_ids.is_empty() {
+        return;
+    }
+    if let Some(channel) = state.steer_channel.as_ref() {
+        channel.record_continuation_steers(&state.pending_continuation_steer_prompt_ids);
+    }
+    batch
+        .claimed_steer_prompt_ids
+        .append(&mut state.pending_continuation_steer_prompt_ids);
+}
+
 fn apply_prompt_response(
     run: &RuntimeProviderRun,
     state: &mut AntigravityRuntimeState,
@@ -263,18 +266,11 @@ fn apply_prompt_response(
     if has_error || provider_cancelled || was_cancelling {
         state.pending_hidden_base = None;
         state.pending_continuation_steer_prompt_ids.clear();
-        if let Some(channel) = state.steer_channel.as_ref() {
-            channel.clear_continuation_steers();
-        }
     } else if message.get("result").is_some() {
         if let Some(delivered) = state.pending_hidden_base.take() {
             state.delivered_hidden_base = Some(delivered);
         }
-        if !state.pending_continuation_steer_prompt_ids.is_empty() {
-            batch
-                .claimed_steer_prompt_ids
-                .append(&mut state.pending_continuation_steer_prompt_ids);
-        }
+        flush_pending_continuation_steers(state, batch);
     }
 
     if was_cancelling {
@@ -322,11 +318,6 @@ fn apply_prompt_response(
                                     .iter()
                                     .filter_map(|steer| steer.prompt_id.clone())
                                     .collect();
-                                if let Some(channel) = state.steer_channel.as_ref() {
-                                    channel.record_continuation_steers(
-                                        &state.pending_continuation_steer_prompt_ids,
-                                    );
-                                }
                                 state.active_prompt_request_id = Some(next_request_id);
                                 state.active_tool_ids.clear();
                                 state.last_background_tool_id = None;

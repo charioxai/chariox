@@ -4154,6 +4154,25 @@ for line in sys.stdin:
                 .is_empty(),
             "steer missing from pending/ without a positive taken/ receipt must never report claimed"
         );
+        // Draining while pending/ and taken/ are momentarily empty (simulating the hook's
+        // pending -> claimed -> unlink -> taken window) must NOT disable future taken/ scans in
+        // the same turn.
+        fs::write(
+            hook_root.join("taken").join("00000000000000000099.json"),
+            serde_json::json!({"promptId": "steer-after-empty-window"}).to_string(),
+        )
+        .expect("write late taken receipt");
+        assert_eq!(
+            binding
+                .state
+                .steer_channel
+                .as_ref()
+                .expect("steer channel")
+                .drain_claimed_steer_prompt_ids(),
+            vec!["steer-after-empty-window".to_string()],
+            "drain after empty pending/taken window must still observe subsequent taken/ receipts"
+        );
+        super::remove_taken_steer_receipts(&hook_root, &["steer-after-empty-window".to_string()]);
 
         let mut reload_steer = PromptEnvelope::new(
             "URGENT_STEER_ACROSS_ADOPT",
@@ -4348,6 +4367,7 @@ for raw in sys.stdin:
         let mut hook_root_guard = super::attach_antigravity_steer_hooks(&mut launch)
             .expect("attach steer hooks")
             .expect("steer hook root");
+        let hook_root = hook_root_guard.path().to_path_buf();
         hook_root_guard.persist_for_launch();
 
         let request = LaunchProviderRequest::new(
@@ -4374,6 +4394,10 @@ for raw in sys.stdin:
         let mut completed_case1 = false;
         while Instant::now() < deadline && !completed_case1 {
             let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                super::read_taken_steer_prompt_ids(&hook_root).is_empty(),
+                "continuation steer must NOT write continuation/*.json on stdin write before real progress"
+            );
             claimed_case1.extend(batch.claimed_steer_prompt_ids);
             if batch.prompt_completed {
                 completed_case1 = true;
@@ -4387,6 +4411,10 @@ for raw in sys.stdin:
         assert!(
             claimed_case1.is_empty(),
             "errored continuation must NOT claim its steer prompt_id: {claimed_case1:?}"
+        );
+        assert!(
+            super::read_taken_steer_prompt_ids(&hook_root).is_empty(),
+            "errored continuation must leave zero continuation/*.json receipts on disk"
         );
 
         // Case 2: continuation emits real assistant output -> steer reports claimed once output lands.
@@ -4415,6 +4443,12 @@ for raw in sys.stdin:
             vec!["steer-cont-ok".to_string()],
             "continuation that emitted real output must claim its steer prompt_id exactly once"
         );
+        assert_eq!(
+            super::read_taken_steer_prompt_ids(&hook_root),
+            vec!["steer-cont-ok".to_string()],
+            "real continuation progress must persist continuation/*.json so a restart before MarkShown does not resend it"
+        );
+        super::remove_taken_steer_receipts(&hook_root, &["steer-cont-ok".to_string()]);
         drop(binding);
     }
 

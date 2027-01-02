@@ -1188,6 +1188,9 @@ fn settle_idle_stopped_antigravity_turn(
     }
     if state.turn_emitted_assistant_output && unclaimed.is_empty() {
         if !state.pending_continuation_steer_prompt_ids.is_empty() {
+            if let Some(channel) = state.steer_channel.as_ref() {
+                channel.record_continuation_steers(&state.pending_continuation_steer_prompt_ids);
+            }
             batch
                 .claimed_steer_prompt_ids
                 .append(&mut state.pending_continuation_steer_prompt_ids);

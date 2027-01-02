@@ -120,6 +120,9 @@ impl AntigravitySteerChannel {
         self.clear_pending();
         self.clear_stop_allowed();
         self.clear_continuation_paused();
+        let has_unreconciled = !scan_receipt_dir(&self.taken_dir()).is_empty();
+        self.has_staged_steers
+            .store(has_unreconciled, Ordering::Release);
     }
 
     pub fn clear_stop_allowed(&self) {
@@ -150,14 +153,16 @@ impl AntigravitySteerChannel {
         clear_directory_files(&self.claimed_dir());
     }
 
-    /// Persists in-flight continuation steer prompt IDs on disk beside `taken/` so a cold restart
-    /// after writing `session/prompt` to Antigravity does not resend them.
+    /// Persists continuation steer prompt IDs on disk beside `taken/` once real progress or clean
+    /// completion lands, so a cold restart before `MarkShown` commits does not resend them.
     pub fn record_continuation_steers(&self, prompt_ids: &[String]) {
         if prompt_ids.is_empty() {
             return;
         }
         let dir = self.continuation_dir();
-        if create_private_dir(&dir, "prepare antigravity continuation dir").is_err() {
+        if !dir.is_dir()
+            && create_private_dir(&dir, "prepare antigravity continuation dir").is_err()
+        {
             return;
         }
         for (idx, prompt_id) in prompt_ids.iter().enumerate() {
@@ -181,15 +186,12 @@ impl AntigravitySteerChannel {
         self.has_staged_steers.store(true, Ordering::Release);
     }
 
-    /// Removes persisted continuation steer receipts when the continuation failed or was
-    /// cancelled before emitting real turn progress (so the steers revert to `pending`).
-    pub fn clear_continuation_steers(&self) {
-        clear_directory_files(&self.continuation_dir());
-    }
-
     /// Returns prompt IDs of steers that Antigravity's hook positively recorded in `taken/`
-    /// right before emitting them to `agy acp`. Does zero filesystem work when no steer was
-    /// staged or adopted, and leaves `taken/*.json` on disk until `MarkShown` commits.
+    /// right before emitting them to `agy acp`. Does zero filesystem work on turns where no steer
+    /// was staged or adopted, and leaves `taken/*.json` on disk until `MarkShown` commits.
+    /// Once a steer is staged in a turn, `has_staged_steers` stays `true` for the rest of that
+    /// turn (reset only at `begin_turn`) so draining cannot race the hook's
+    /// `pending -> claimed -> unlink -> taken` window.
     pub fn drain_claimed_steer_prompt_ids(&self) -> Vec<String> {
         if !self.has_staged_steers.load(Ordering::Acquire) {
             return Vec::new();
@@ -204,9 +206,6 @@ impl AntigravitySteerChannel {
             if reported.insert(name.clone()) {
                 claimed.push(prompt_id.clone());
             }
-        }
-        if taken.is_empty() && !dir_has_json_files(&self.pending_dir()) {
-            self.has_staged_steers.store(false, Ordering::Release);
         }
         claimed
     }
@@ -405,18 +404,6 @@ pub fn remove_taken_steer_receipts(root: &Path, prompt_ids: &[String]) {
             }
         }
     }
-}
-
-fn dir_has_json_files(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        entry
-            .file_name()
-            .into_string()
-            .is_ok_and(|name| name.ends_with(".json") && !name.starts_with('.'))
-    })
 }
 
 fn scan_receipt_dir(dir: &Path) -> Vec<(String, String)> {
