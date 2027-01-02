@@ -4,16 +4,20 @@
 // and sends owner-only list/approve/decline/revoke commands strictly via `useAction` (zero polling, no browser upload chooser).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  createOptimisticResourceController,
   type AppFolderAccessMode,
   type AppFolderGrant,
   type AppFolderGrantsState,
+  type DataStore,
   type KernelId,
   type Navigator,
+  type OptimisticResourceController,
 } from "@chariox/terminal-domain"
 import { appFolderGrantsResource } from "@chariox/terminal-domain/dist/data/app-folder-grants-resource.js"
 
-import { useAction } from "./use-action.js"
-import { useOptionalDataStore } from "./data-context.js"
+import { reportUiError } from "../ui-error.js"
+import { formatRollbackReason, useAction } from "./use-action.js"
+import { useActionFailureNotice, useOptionalDataStore } from "./data-context.js"
 import { useOptionalResource } from "./use-resource.js"
 
 export const emptyAppFolderGrantsState: AppFolderGrantsState = Object.freeze({
@@ -26,9 +30,26 @@ const isRecord = (value: unknown): value is Record<string, unknown> => value !==
 // Module-scoped monotonic revision fence keyed by `(kernelId, installationId)` so closing a panel
 // while a list read is in flight and revoking/granting in a reopened panel can never resurrect stale state.
 const folderGrantMutationRevisions = new Map<string, number>()
+// Per-store optimistic controllers keyed by `(kernelId, installationId)` so concurrent revokes/declines compose and fence polls.
+const folderGrantControllers = new WeakMap<DataStore, Map<string, OptimisticResourceController>>()
 
 function revisionKey(kernelId: KernelId, installationId: string): string {
   return `${kernelId}\u0000${installationId}`
+}
+
+function controllerFor(store: DataStore, kernelId: KernelId, installationId: string): OptimisticResourceController {
+  let byScope = folderGrantControllers.get(store)
+  if (!byScope) {
+    byScope = new Map()
+    folderGrantControllers.set(store, byScope)
+  }
+  const key = revisionKey(kernelId, installationId)
+  let controller = byScope.get(key)
+  if (!controller) {
+    controller = createOptimisticResourceController()
+    byScope.set(key, controller)
+  }
+  return controller
 }
 
 function readMutationRevision(kernelId: KernelId, installationId: string): number {
@@ -125,6 +146,7 @@ export function useAppFolderGrants(
   installationId: string,
 ) {
   const store = useOptionalDataStore()
+  const shellNotify = useActionFailureNotice()
   const params = useMemo(() => ({ installationId }), [installationId])
   const view = useOptionalResource(appFolderGrantsResource, installationId ? kernelId : null, params)
   const [error, setError] = useState<string | null>(null)
@@ -154,8 +176,7 @@ export function useAppFolderGrants(
     updater: (current: AppFolderGrantsState) => AppFolderGrantsState,
   ) => {
     const targetParams = { installationId: targetInstallation }
-    const liveView = store?.view(appFolderGrantsResource, targetKernel, targetParams)
-    const liveCurrent = liveView?.state === "data" ? liveView.data : stateRef.current
+    const liveCurrent = store?.confirmed(appFolderGrantsResource, targetKernel, targetParams) ?? stateRef.current
     const next = updater(liveCurrent)
     if (mountedRef.current && scopeRef.current.kernelId === targetKernel && scopeRef.current.installationId === targetInstallation) {
       stateRef.current = next
@@ -167,13 +188,14 @@ export function useAppFolderGrants(
     const capturedKernel = kernelId
     const capturedInstallation = installationId
     const startRevision = readMutationRevision(capturedKernel, capturedInstallation)
+    const fresh = store ? controllerFor(store, capturedKernel, capturedInstallation).fence() : () => true
     try {
       const response = await navigator.requestKernel(capturedKernel, {
         ListAppFolderGrants: { installation_id: capturedInstallation },
       })
       if (!mountedRef.current) return
       if (scopeRef.current.kernelId !== capturedKernel || scopeRef.current.installationId !== capturedInstallation) return
-      if (readMutationRevision(capturedKernel, capturedInstallation) !== startRevision) return
+      if (!fresh() || readMutationRevision(capturedKernel, capturedInstallation) !== startRevision) return
       const parsed = parseFolderGrantsPayload(response)
       if (parsed) write(parsed)
     } catch {
@@ -229,59 +251,98 @@ export function useAppFolderGrants(
     }
   })
 
-  const declineAction = useAction("app-folder.decline", async (operationId: string): Promise<void> => {
+  const runOptimisticRemoval = useCallback(async (
+    actionName: "app-folder.decline" | "app-folder.revoke",
+    itemKey: string,
+    fallbackMessage: string,
+    rollbackSummary: string,
+    removeFrom: (current: AppFolderGrantsState) => AppFolderGrantsState,
+    sendRequest: (capturedKernel: KernelId, capturedInstallation: string) => Promise<void>,
+  ): Promise<boolean> => {
     const capturedKernel = kernelId
     const capturedInstallation = installationId
+    const targetParams = { installationId: capturedInstallation }
     lastMutationErrorRef.current = null
     if (mountedRef.current) setError(null)
-    try {
-      const response = await navigator.requestKernel(capturedKernel, {
-        DeclineAppFolderRequest: { installation_id: capturedInstallation, operation_id: operationId },
-      })
-      requireSuccessVariant(response, "AppFolderRequestDeclined", "Could not decline folder request.")
+    const sendConfirmed = async (): Promise<AppFolderGrantsState> => {
+      await sendRequest(capturedKernel, capturedInstallation)
       bumpMutationRevision(capturedKernel, capturedInstallation)
-      updateScoped(capturedKernel, capturedInstallation, current => ({
+      const confirmed = store?.confirmed(appFolderGrantsResource, capturedKernel, targetParams) ?? stateRef.current
+      const next = removeFrom(confirmed)
+      if (mountedRef.current && scopeRef.current.kernelId === capturedKernel && scopeRef.current.installationId === capturedInstallation) {
+        stateRef.current = next
+      }
+      return next
+    }
+    try {
+      if (store) {
+        await controllerFor(store, capturedKernel, capturedInstallation).run({
+          store,
+          resource: appFolderGrantsResource,
+          kernel: capturedKernel,
+          params: targetParams,
+          itemKey,
+          predict: previous => (previous ? removeFrom(previous) : undefined),
+          send: sendConfirmed,
+        })
+      } else {
+        await sendConfirmed()
+      }
+      return true
+    } catch (caught) {
+      lastMutationErrorRef.current = caught
+      reportUiError(actionName, caught)
+      if (mountedRef.current) setError(caught instanceof Error ? caught.message : fallbackMessage)
+      shellNotify?.(formatRollbackReason(rollbackSummary, caught))
+      return false
+    }
+  }, [kernelId, installationId, store, shellNotify])
+
+  const declineFolderRequest = useCallback((operationId: string): Promise<boolean> =>
+    runOptimisticRemoval(
+      "app-folder.decline",
+      `decline:${operationId}`,
+      "Could not decline folder request.",
+      "Couldn’t decline folder request",
+      current => ({
         grants: current.grants,
         pendingRequests: current.pendingRequests.filter(request => request.operationId !== operationId),
-      }))
-    } catch (caught) {
-      lastMutationErrorRef.current = caught
-      if (mountedRef.current) setError(caught instanceof Error ? caught.message : "Could not decline folder request.")
-      throw caught
-    }
-  })
+      }),
+      async (capturedKernel, capturedInstallation) => {
+        const response = await navigator.requestKernel(capturedKernel, {
+          DeclineAppFolderRequest: { installation_id: capturedInstallation, operation_id: operationId },
+        })
+        requireSuccessVariant(response, "AppFolderRequestDeclined", "Could not decline folder request.")
+      },
+    ), [navigator, runOptimisticRemoval])
 
-  const revokeAction = useAction("app-folder.revoke", async (grantId: string): Promise<void> => {
-    const capturedKernel = kernelId
-    const capturedInstallation = installationId
-    lastMutationErrorRef.current = null
-    if (mountedRef.current) setError(null)
-    try {
-      const response = await navigator.requestKernel(capturedKernel, {
-        RevokeAppFolderGrant: { installation_id: capturedInstallation, grant_id: grantId },
-      })
-      requireSuccessVariant(response, "AppFolderGrantRevoked", "Could not revoke folder grant.")
-      bumpMutationRevision(capturedKernel, capturedInstallation)
-      updateScoped(capturedKernel, capturedInstallation, current => ({
+  const revokeFolderGrant = useCallback((grantId: string): Promise<boolean> =>
+    runOptimisticRemoval(
+      "app-folder.revoke",
+      `revoke:${grantId}`,
+      "Could not revoke folder grant.",
+      "Couldn’t revoke folder grant",
+      current => ({
         grants: current.grants.filter(grant => grant.grantId !== grantId),
         pendingRequests: current.pendingRequests,
-      }))
-    } catch (caught) {
-      lastMutationErrorRef.current = caught
-      if (mountedRef.current) setError(caught instanceof Error ? caught.message : "Could not revoke folder grant.")
-      throw caught
-    }
-  })
+      }),
+      async (capturedKernel, capturedInstallation) => {
+        const response = await navigator.requestKernel(capturedKernel, {
+          RevokeAppFolderGrant: { installation_id: capturedInstallation, grant_id: grantId },
+        })
+        requireSuccessVariant(response, "AppFolderGrantRevoked", "Could not revoke folder grant.")
+      },
+    ), [navigator, runOptimisticRemoval])
 
   return {
     state,
     remembered: view.state === "data",
-    busy: approveAction.busy || declineAction.busy || revokeAction.busy,
+    busy: approveAction.busy,
     error,
     lastMutationError: () => lastMutationErrorRef.current,
     refresh: refreshAction.run,
     approveFolderGrant: approveAction.run,
-    declineFolderRequest: declineAction.run,
-    revokeFolderGrant: revokeAction.run,
+    declineFolderRequest,
+    revokeFolderGrant,
   }
 }
