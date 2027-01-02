@@ -473,22 +473,20 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
             ) : null}
           </div>
           <div className="messages-header-actions">
-            <button
-              type="button"
+            <OpenArea
               className="messages-btn"
               data-action="messages-open-rules"
               onClick={() => setViewMode(mode => mode === "rules" ? "threads" : "rules")}
             >
               Rules
-            </button>
-            <button
-              type="button"
+            </OpenArea>
+            <OpenArea
               className="messages-btn messages-btn-primary"
               data-action="messages-compose"
               onClick={() => setViewMode("compose")}
             >
               New
-            </button>
+            </OpenArea>
           </div>
         </header>
       ) : null}
@@ -496,7 +494,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
       {error ? (
         <div className="messages-error-bar" role="alert" data-messages-error>
           <span>{error}</span>
-          <button type="button" className="messages-btn" onClick={clearError}>Dismiss</button>
+          <OpenArea className="messages-btn" onClick={clearError}>Dismiss</OpenArea>
         </div>
       ) : null}
 
@@ -567,14 +565,13 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
           ) : viewMode === "compose" ? (
             <section className="messages-main" data-messages-compose>
               <div className="messages-thread-header">
-                <button
-                  type="button"
+                <OpenArea
                   className="messages-btn"
                   data-action="messages-compose-back"
                   onClick={() => setViewMode("threads")}
                 >
                   Back
-                </button>
+                </OpenArea>
                 <div className="messages-thread-title-group">
                   <h3 className="messages-thread-title">New message</h3>
                 </div>
@@ -652,15 +649,14 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                   >
                     <Icon name={dictation.phase === "listening" ? "stop" : "mic"} />
                   </ToolbarButton>
-                  <button
-                    type="button"
+                  <OpenArea
                     className="messages-btn messages-btn-primary"
                     data-action="messages-compose-send"
                     disabled={!client || sending || !composeTo.trim() || (!displayedComposeBody.trim() && !dictationLive)}
                     onClick={() => { void handleSendCompose() }}
                   >
                     {sending ? "Sending…" : "Send"}
-                  </button>
+                  </OpenArea>
                 </div>
               </div>
             </section>
@@ -668,14 +664,13 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
             <section className="messages-main" data-messages-thread-view={activeThread.thread_id}>
               <div className="messages-thread-header">
                 {compact ? (
-                  <button
-                    type="button"
+                  <OpenArea
                     className="messages-btn"
                     data-action="messages-thread-back"
                     onClick={() => selectThread(null)}
                   >
                     Messages
-                  </button>
+                  </OpenArea>
                 ) : null}
                 <div className="messages-thread-title-group">
                   <h3 className="messages-thread-title">{threadLabel(activeThread)}</h3>
@@ -693,7 +688,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                     ? "Unlock the Vault to read the locked texts."
                     : "Some texts were locked with a Vault that is no longer here. They cannot be read."}</span>
                   {textLock === "vault" && onOpenVault && client ? (
-                    <button type="button" className="messages-btn" data-action="messages-open-vault" onClick={() => onOpenVault(client.kernelId)}>Open Vault</button>
+                    <OpenArea className="messages-btn" data-action="messages-open-vault" onClick={() => onOpenVault(client.kernelId)}>Open Vault</OpenArea>
                   ) : null}
                 </div>
               ) : null}
@@ -723,15 +718,14 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                           <div className="messages-failed-row" data-failed-message>
                             <span>{msg.error_message || "Not delivered."}</span>
                             {msg.text_locked ? null : (
-                              <button
-                                type="button"
+                              <OpenArea
                                 className="messages-btn"
                                 data-action="messages-retry"
                                 disabled={!client || sending}
                                 onClick={() => { void sendMessage(activeThread.thread_id, msg.body) }}
                               >
                                 Retry
-                              </button>
+                              </OpenArea>
                             )}
                           </div>
                         ) : null}

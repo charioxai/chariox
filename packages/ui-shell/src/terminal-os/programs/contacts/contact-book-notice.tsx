@@ -3,6 +3,7 @@
 // What the Contacts list says about the phone's own address book: that its contacts can be added, while they are, when that failed, and when many of
 // them are gone from it at once. Nothing is said while both are the same.
 import { memo } from "react"
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import type { ContactBookState } from "@chariox/terminal-domain/contacts"
 
 const Answer = memo(function Answer({ action, label, primary = false, busy, onPress }: {
@@ -13,8 +14,7 @@ const Answer = memo(function Answer({ action, label, primary = false, busy, onPr
   readonly onPress: () => void
 }) {
   return (
-    <button
-      type="button"
+    <OpenArea
       className="contacts-pill-btn"
       data-action={action}
       {...primary && { "data-primary": "true" }}
@@ -22,7 +22,7 @@ const Answer = memo(function Answer({ action, label, primary = false, busy, onPr
       onClick={onPress}
     >
       {label}
-    </button>
+    </OpenArea>
   )
 })
 
