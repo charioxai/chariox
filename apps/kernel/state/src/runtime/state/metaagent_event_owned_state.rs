@@ -742,11 +742,12 @@ impl KernelRuntimeOwnedState {
                 run.session_id() == session_id
                     && run.agent_instance_id() == Some(prompt.target_agent_id())
             });
-        let promote_at_limit = !paused
-            && self
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, prompt.target_agent_id())
-                .is_none()
+        let turn_was_active = self
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, prompt.target_agent_id())
+            .is_some();
+        let mut promote = !paused
+            && !turn_was_active
             && (needs_local_launch
                 || self
                     .local_run_off_limit(session_id, prompt.target_agent_id())?
@@ -755,13 +756,27 @@ impl KernelRuntimeOwnedState {
                     session_id,
                     prompt.target_agent_id(),
                 )?);
-        let prepared = crate::app::KernelPreparedPromptSubmission {
+        let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: session_id.to_string(),
             prompt,
-            force_queue: paused || promote_at_limit,
+            force_queue: paused || promote,
             refresh_projection: true,
         };
-        let mut submission = match self.submit_local_prepared_prompt(&prepared)? {
+        let mut local_submission = self.submit_local_prepared_prompt(&prepared)?;
+        if local_submission.is_none() && turn_was_active && !prepared.force_queue {
+            // The turn seen above ended since and its run is gone. Nothing was admitted, so the
+            // event goes to the queue once, whose promotion launches a fresh run.
+            promote = self
+                .agent_store
+                .get_agent(prepared.prompt.target_agent_id())?
+                .remote_execution()
+                .is_none();
+            if promote {
+                prepared.force_queue = true;
+                local_submission = self.submit_local_prepared_prompt(&prepared)?;
+            }
+        }
+        let mut submission = match local_submission {
             Some(submission) => submission,
             None => match self.submit_remote_prepared_prompt(&prepared)? {
                 Some(submission) => submission,
@@ -807,7 +822,7 @@ impl KernelRuntimeOwnedState {
         if let Some(dispatch) = submission.remote_dispatch.take() {
             dispatches.remote.push(dispatch);
         }
-        if promote_at_limit {
+        if promote {
             dispatches.project_queue_promotions.push((
                 session_id.to_string(),
                 prepared.prompt.target_agent_id().to_string(),
