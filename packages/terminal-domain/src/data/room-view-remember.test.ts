@@ -78,3 +78,21 @@ test("row 2815: trimming counts escaped names, separators and the changed cursor
   assert.equal(kept.transcripts[name]?.cursor, null)
   assert.equal(kept.transcripts[name]?.partial, true)
 })
+
+test("a reopened Room keeps the newest complete answer within the view limit, leaving older answers as outlines", () => {
+  const text = "garden ".repeat(18_720) + "last word"
+  const turn = (id: string, index: number) => ({
+    turn_id: id, started_at_ms: index, lifecycle: "completed",
+    summary: { entry_index: index, fragment_start: 0, fragment_end: 16_384, total_chars: text.length, entry: { kind: "provider_output", text: text.slice(0, 16_384) } },
+    blobs: [{ blob_id: id, kind: "provider_output", title: "Reply", summary: "", sequence_start: index, sequence_end: index, entry_count: 1, total_chars: text.length, timestamp_ms: index }],
+  })
+  const answer = (index: number) => ({ entries: [{ entry_index: index, entry: { kind: "provider_output", text } }] })
+  const turns = [turn("old", 1), turn("new", 2)]
+  const transcript = { turns, blobs: { old: answer(1), new: answer(2) }, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }
+  const saved = roomViewResource.sanitize({ title: "Garden", agents: [], transcripts: { reader: transcript } })
+  assert.ok(saved && JSON.stringify(saved).length <= roomViewResource.maxBytes)
+  const reopened = roomViewResource.sanitize(JSON.parse(JSON.stringify(saved)))!.transcripts.reader!
+  assert.deepEqual(reopened.turns, turns)
+  assert.deepEqual(Object.keys(reopened.blobs), ["new"])
+  assert.deepEqual(reopened.blobs.new, answer(2))
+})

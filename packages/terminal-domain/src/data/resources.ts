@@ -8,7 +8,7 @@ import { readCatalog, type LaunchCatalog, type LaunchWorktrees } from "../launch
 import { readStoredProviderRegistry, type ProviderCatalog } from "../launch/provider-catalog.js"
 import type { KernelLaunch } from "../navigator/launch-store.js"
 import type { PromptAgentConfiguration } from "../prompt/prompt-service.js"
-import { parseSessionHistoryOutlineResponse } from "../room/history.js"
+import { parseSessionHistoryBlobContentResponse, parseSessionHistoryOutlineResponse } from "../room/history.js"
 import type { RoomViewSnapshot } from "../room/room-session.js"
 import { mergeById, mergeValue } from "./merge.js"
 import { noParams, pathParams, roomParams, defineResource, type AnyResource } from "./resource.js"
@@ -137,7 +137,8 @@ export const roomViewResource = defineResource<RoomViewSnapshot, { readonly room
       if (!value.agents.every(validAgent) || !Object.entries(value.transcripts).every(([id, transcript]) => validTranscript(id, transcript))) return undefined
       // Questions, grants, trigger controls and a usage-limit decision are live authority, never remembered (a stop can change in another client while this one is away); the queued prompts are the person's own words.
       const agents = (value.agents as RoomViewSnapshot["agents"]).map(({ usageLimit: _live, ...agent }) => ({ ...agent, banners: agent.banners.filter(banner => banner.queuedPromptId !== undefined), interactions: [], decisions: [] }))
-      const transcripts = Object.fromEntries(Object.entries(value.transcripts as RoomViewSnapshot["transcripts"]).map(([id, transcript]) => [id, newestBlocks(transcript)]))
+      const loaded = value.transcripts as RoomViewSnapshot["transcripts"]
+      const transcripts = Object.fromEntries(Object.entries(loaded).map(([id, transcript]) => [id, newestBlocks(transcript)]))
       const snapshot: RoomViewSnapshot = { title: value.title, agents, transcripts }
       // Measure each outline turn once. Removing the oldest also removes the comma before the next turn.
       const histories = Object.entries(transcripts).map(([id, transcript]) => {
@@ -169,6 +170,23 @@ export const roomViewResource = defineResource<RoomViewSnapshot, { readonly room
         longest.size += delta
         longest.header = header
         transcripts[longest.id] = trimmed
+      }
+      // Never evict an outline to save text. Spend only the remaining space on complete
+      // newest replies, so reopening at the bottom need not flash a truncated answer.
+      for (const [id, transcript] of Object.entries(transcripts)) {
+        const output = transcript.turns.at(-1)?.blobs?.filter(blob => blob.kind === "provider_output")
+        if (!output?.length || output.reduce((n, blob) => n + blob.total_chars, 0) > roomViewMaxBytes - size) continue
+        const contents = loaded[id]!.blobs
+        if (!output.every(blob => contents[blob.blob_id]?.entries?.length)) continue
+        const blobs = Object.fromEntries(output.map(({ blob_id }) => {
+          const content = contents[blob_id]!
+          parseSessionHistoryBlobContentResponse({ SessionHistoryBlobContent: { ...content, blob_id } }, blob_id)
+          return [blob_id, content]
+        }))
+        const extra = serializedSize(blobs) - 2 // Replaces the empty object in the measured header.
+        if (size + extra > roomViewMaxBytes) continue
+        size += extra
+        transcripts[id] = { ...transcript, blobs }
       }
       return withoutSecretShapedFields(snapshot)
     } catch { return undefined }
