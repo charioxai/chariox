@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import { useCompact } from "../terminal-os/use-compact.js"
 import { Icon } from "../terminal-os/icon.js"
@@ -138,30 +141,30 @@ export function BrowserSessionTools({ controller, capture, onClose, onVaultFille
   }
   const choices = <>
       {failure ? <p role="status">{failure}</p> : null}
-      {logins ? (logins.length ? logins.map(login => <button type="button" role="menuitem" key={login.id} disabled={pending} onClick={() => { void fill(login.id) }}>{login.label}</button>) : <p role="status">No browser logins in the Vault.</p>) : null}
+      {logins ? (logins.length ? logins.map(login => <OpenArea role="menuitem" key={login.id} disabled={pending} onClick={() => { void fill(login.id) }}>{login.label}</OpenArea>) : <p role="status">No browser logins in the Vault.</p>) : null}
   </>
   const current = controller.current
   if (vaultOnly) return <div className="kernel-browser-session" ref={root}>
-    <button type="button" className="button-secondary kernel-browser-vault-button" aria-label="Fill from Vault" data-tooltip="Fill from Vault" data-tooltip-overflow=".kernel-browser-vault-label" data-tooltip-icon-only="" aria-haspopup="menu" aria-expanded={open} disabled={pending || !current}
+    <ActionButton kind="secondary" className="kernel-browser-vault-button" aria-label="Fill from Vault" data-tooltip="Fill from Vault" data-tooltip-overflow=".kernel-browser-vault-label" data-tooltip-icon-only="" aria-haspopup="menu" aria-expanded={open} disabled={pending || !current}
       onKeyDown={handleTriggerKeyDown}
-      onClick={() => { if (open) { closeMenu(); return } setOpen(true); setLogins(null); void chooseVault() }}><Icon name="vault" /><span className="kernel-browser-vault-label">Fill from Vault</span></button>
+      onClick={() => { if (open) { closeMenu(); return } setOpen(true); setLogins(null); void chooseVault() }}><Icon name="vault" /><span className="kernel-browser-vault-label">Fill from Vault</span></ActionButton>
     {open && (logins || failure) ? phone ? <Overlay label="Fill from Vault" className="phone-browser-logins" onClose={closeMenu}><div className="phone-browser-logins-list" role="menu">{choices}</div></Overlay> : <div ref={menuRef} className="kernel-browser-menu" role="menu" onKeyDown={handleMenuKeyDown}>{choices}</div> : null}
   </div>
   return <div className="kernel-browser-session" ref={root}>
-    <button type="button" className="kernel-browser-tool" aria-label="Browser menu" title={controller.lockdownUnavailable ? "Browser menu · Browser policies off" : "Browser menu"} aria-expanded={open}
+    <ToolbarButton className="kernel-browser-tool" label="Browser menu" title={controller.lockdownUnavailable ? "Browser menu · Browser policies off" : "Browser menu"} aria-expanded={open}
       onKeyDown={handleTriggerKeyDown}
-      onClick={() => { if (open) { closeMenu(); setLogins(null); setFailure(null); return } setOpen(true); setLogins(null); setFailure(null) }}><IconDotsVertical size={18} aria-hidden="true" /></button>
+      onClick={() => { if (open) { closeMenu(); setLogins(null); setFailure(null); return } setOpen(true); setLogins(null); setFailure(null) }}><IconDotsVertical size={18} aria-hidden="true" /></ToolbarButton>
     {open ? <div ref={menuRef} className="kernel-browser-menu" aria-label="Browser options" onKeyDown={handleMenuKeyDown}>
       {failure ? <p role="status">{failure}</p> : null}
-      {logins ? <>{logins.length ? logins.map(login => <button type="button" key={login.id} disabled={pending} onClick={() => { void fill(login.id) }}>{login.label}</button>) : <p role="status">No browser logins in the Vault.</p>}</> : <>
-      <button type="button" disabled={pending || !current} onClick={() => { void chooseVault() }}>Fill from Vault</button>
+      {logins ? <>{logins.length ? logins.map(login => <OpenArea key={login.id} disabled={pending} onClick={() => { void fill(login.id) }}>{login.label}</OpenArea>) : <p role="status">No browser logins in the Vault.</p>}</> : <>
+      <OpenArea disabled={pending || !current} onClick={() => { void chooseVault() }}>Fill from Vault</OpenArea>
       {controller.lockdownUnavailable ? <p className="kernel-browser-warning" role="status"
         title="Run the Chariox Setup system step to enable browser policies on this machine.">Browser policies off</p> : null}
-      {capture ? <button type="button" title="Capture region (Ctrl+Shift+S)" onClick={event => { event.preventDefault(); root.current?.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true }); setOpen(false); capture(event.nativeEvent) }}>Capture region</button> : null}
+      {capture ? <OpenArea title="Capture region (Ctrl+Shift+S)" onClick={event => { event.preventDefault(); root.current?.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true }); setOpen(false); capture(event.nativeEvent) }}>Capture region</OpenArea> : null}
       </>}
     </div> : null}
-    {onClose ? <button type="button" className="kernel-browser-tool kernel-browser-window-close" aria-label="Close browser" title="Return to Room" onClick={onClose}>
+    {onClose ? <ToolbarButton className="kernel-browser-tool kernel-browser-window-close" label="Close browser" title="Return to Room" onClick={onClose}>
       <IconLayoutSidebarRightCollapse size={19} aria-hidden="true" />
-    </button> : null}
+    </ToolbarButton> : null}
   </div>
 }

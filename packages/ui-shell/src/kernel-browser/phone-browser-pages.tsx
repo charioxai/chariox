@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 import { IconArrowLeft, IconArrowRight, IconPlus, IconReload, IconWorld, IconX } from "@tabler/icons-react"
@@ -512,17 +515,16 @@ export function PhoneBrowserPages({
   }
 
   const tabsButton = (
-    <button
-      type="button"
+    <ToolbarButton
       className="phone-browser-tabs-blob"
       data-phone-browser-tabs
-      aria-label={`Browser tabs, ${tabCount} open`}
+      label={`Browser tabs, ${tabCount} open`}
       aria-haspopup="dialog"
       aria-expanded={open}
       onClick={() => setOpen(true)}
     >
       <span className="phone-browser-tab-count" aria-hidden="true">{tabBadge}</span>
-    </button>
+    </ToolbarButton>
   )
 
   const loadingMark = (
@@ -532,10 +534,9 @@ export function PhoneBrowserPages({
   )
   const shown = compactAddress(url)
   const urlBlob = (
-    <button
-      type="button"
+    <ToolbarButton
       className="phone-browser-url-blob"
-      aria-label={shown ? `Edit address, ${shown}` : "Enter an address"}
+      label={shown ? `Edit address, ${shown}` : "Enter an address"}
       onClick={() => addressRef.current?.focus()}
     >
       <span className="phone-browser-url-icon" aria-hidden="true">
@@ -546,7 +547,7 @@ export function PhoneBrowserPages({
       </span>
       <span className="phone-browser-url-text" data-empty={shown ? undefined : true}>{shown || "Search or enter URL"}</span>
       {loading && !editing ? loadingMark : null}
-    </button>
+    </ToolbarButton>
   )
   // Always there and always as wide as the row, so a tap only shows it.
   const urlField = (
@@ -607,10 +608,9 @@ export function PhoneBrowserPages({
         }}
       />
       {editing ? (
-        <button
-          type="button"
+        <ToolbarButton
           className="phone-browser-url-action"
-          aria-label={url ? "Clear address" : "Cancel address editing"}
+          label={url ? "Clear address" : "Cancel address editing"}
           onPointerDown={event => event.preventDefault()}
           onClick={() => {
             if (url) { onUrlChange(""); addressRef.current?.focus() }
@@ -618,7 +618,7 @@ export function PhoneBrowserPages({
           }}
         >
           <IconX size={16} aria-hidden="true" />
-        </button>
+        </ToolbarButton>
       ) : null}
       {loading && editing ? loadingMark : null}
     </form>
@@ -626,12 +626,12 @@ export function PhoneBrowserPages({
 
   const historyButtons = (
     <div className="phone-browser-history">
-      <button type="button" aria-label="Back" disabled={cannotGoBack} onClick={() => onHistory("back")}>
+      <ToolbarButton label="Back" disabled={cannotGoBack} onClick={() => onHistory("back")}>
         <IconArrowLeft size={20} aria-hidden="true" />
-      </button>
-      <button type="button" aria-label="Forward" disabled={cannotGoForward} onClick={() => onHistory("forward")}>
+      </ToolbarButton>
+      <ToolbarButton label="Forward" disabled={cannotGoForward} onClick={() => onHistory("forward")}>
         <IconArrowRight size={20} aria-hidden="true" />
-      </button>
+      </ToolbarButton>
     </div>
   )
 
@@ -640,19 +640,19 @@ export function PhoneBrowserPages({
       ? (portal.active ? createPortal(<>{historyButtons}{urlBlob}{tabsButton}{urlField}</>, portal.target) : null)
       : <div className="phone-browser-inline-header" data-phone-browser-address={editing || undefined}>{tabsButton}{historyButtons}{urlBlob}{urlField}</div>}
     {/* The shell's Window menu lists these actions; its back gesture and Escape use the history pair. */}
-    <button type="button" hidden data-phone-service-menu data-phone-service-action aria-label={`Tabs (${tabBadge})`} onClick={() => setOpen(true)}>Tabs</button>
-    <button type="button" hidden data-phone-service-action aria-label="Reload" disabled={!current} onClick={onReload}>Reload</button>
+    <ToolbarButton hidden data-phone-service-menu data-phone-service-action label={`Tabs (${tabBadge})`} onClick={() => setOpen(true)}>Tabs</ToolbarButton>
+    <ToolbarButton hidden data-phone-service-action label="Reload" disabled={!current} onClick={onReload}>Reload</ToolbarButton>
     <span ref={anchorRef} hidden data-phone-service-subtitle>{current ? label(current.tab) : ""}</span>
-    <button type="button" hidden data-phone-service-back disabled={cannotGoBack} onClick={() => onHistory("back")}>Back</button>
-    <button type="button" hidden data-phone-service-forward disabled={cannotGoForward} onClick={() => onHistory("forward")}>Forward</button>
+    <OpenArea hidden data-phone-service-back disabled={cannotGoBack} onClick={() => onHistory("back")}>Back</OpenArea>
+    <OpenArea hidden data-phone-service-forward disabled={cannotGoForward} onClick={() => onHistory("forward")}>Forward</OpenArea>
     {open && <Overlay label="Browser tabs" className="phone-browser-pages" onClose={() => setOpen(false)}>
       <div className="phone-browser-sheet-actions">
-        <button type="button" className="button-secondary" aria-label="Reload" disabled={!current} onClick={() => { setOpen(false); onReload() }}>
+        <ActionButton kind="secondary" aria-label="Reload" disabled={!current} onClick={() => { setOpen(false); onReload() }}>
           <IconReload size={18} aria-hidden="true" />
-        </button>
-        <button type="button" className="button-inverted phone-browser-new-tab" disabled={controller.busy || controller.homeOpening} onClick={() => { setOpen(false); onNewTab() }}>
+        </ActionButton>
+        <ActionButton kind="inverted" className="phone-browser-new-tab" disabled={controller.busy || controller.homeOpening} onClick={() => { setOpen(false); onNewTab() }}>
           <IconPlus size={18} aria-hidden="true" /><span>New tab</span>
-        </button>
+        </ActionButton>
       </div>
       <div
         ref={gridRef}
@@ -708,7 +708,7 @@ export function PhoneBrowserPages({
                 <span className="phone-browser-page-title">{title}</span>
                 {agentName ? <small>{agentName}</small> : null}
               </span>
-              <button type="button" className="phone-browser-page-close" aria-label={`Close tab ${title}`} onClick={() => closeTabTile(tab.tab_id)}>×</button>
+              <ToolbarButton className="phone-browser-page-close" label={`Close tab ${title}`} onClick={() => closeTabTile(tab.tab_id)}>×</ToolbarButton>
             </header>
             <div className="phone-browser-tile-screen">
               <div className="phone-browser-tile-preview" inert aria-hidden="true">
@@ -720,8 +720,7 @@ export function PhoneBrowserPages({
                 </span>
                 <div className="phone-browser-tile-surface" data-preview-tab={tab.tab_id} />
               </div>
-              <button
-                type="button"
+              <OpenArea
                 className="phone-browser-tile-open"
                 data-tab-id={tab.tab_id}
                 aria-current={selected ? "page" : undefined}
@@ -734,7 +733,7 @@ export function PhoneBrowserPages({
         })}
       </div>
       <div className="phone-browser-sheet-footer">
-        {chooseRoom && <button type="button" className="button-secondary" onClick={() => { setOpen(false); chooseRoom() }}>Rooms</button>}
+        {chooseRoom && <ActionButton kind="secondary" onClick={() => { setOpen(false); chooseRoom() }}>Rooms</ActionButton>}
         {typeof session === "function" ? session(() => setOpen(false)) : session}
       </div>
     </Overlay>}
