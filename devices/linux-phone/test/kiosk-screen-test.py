@@ -465,13 +465,15 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(events_u, ["show_cover", "cover_committed", "display_off"])
         self.assertEqual(talks_u, [])
 
-        # The third quick press is a first one again; a long press is no first press.
+        # The third quick press while listening sends ("stop_talk") without blanking (Cell 3);
+        # a long press is no first press.
         ctrl, _events, _scheduled, _releases, talks = self._talking_controller(True)
         self._press_twice(ctrl, 20.0)
         ctrl.on_power_key(0, 20.3)
         self.assertIsNone(ctrl.on_power_key(1, 20.4))
-        self.assertEqual(ctrl.on_power_key(0, 20.45), "blank")
+        self.assertEqual(ctrl.on_power_key(0, 20.45), "stop_talk")
         self.assertEqual(talks[1:], [None], "and it ends the listening")
+        self.assertFalse(ctrl.screen_off, "Cell 3: single press while listening sends without blanking")
         ctrl.on_power_key(1, 30.0)
         self.assertEqual(ctrl.on_power_key(0, 32.0), "long_press_ignored")
         self.assertIsNone(ctrl.on_power_key(1, 32.1))
@@ -1797,10 +1799,14 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(talks3, [True, False])
 
     def test_tracker_1464_double_press_during_unlocked_talk_and_triple_press(self):
-        # 1. Double press while unlocked talk is running (listening/thinking/speaking) stops old talk
-        #    and starts a fresh talk in order [False, True] without blanking or covering.
+        # 1. Row 3218 / tracker #2164 (12:53Z): double press while unlocked listening CANCELS
+        #    (calls back Press 1's send, does NOT start a new talk, stays lit & unlocked).
         talks = []
-        ctrl, events, _sched, _rel = self._make_controller(talk=talks.append)
+        cancels = []
+        ctrl, events, _sched, _rel = self._make_controller(
+            talk=talks.append,
+            cancel_talk=lambda: cancels.append("cancel"),
+        )
         ctrl.set_initial_lock(False, True, 0.0)
         ctrl.on_page_shows((False, False), 0.0)
         ctrl.on_power_key(1, 10.0)
@@ -1810,22 +1816,30 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_page_listens(True, 10.30)
         self.assertEqual(talks, [True])
 
-        # Second double press while page_listens is still True (150 ms gap): never blanks, restarts talk.
+        # Second double press while listening (150 ms gap): cancels, no new talk, never blanks.
         self.assertIsNone(ctrl.on_power_key(1, 15.0))
         self.assertEqual(ctrl.on_power_key(0, 15.04), "stop_talk")
-        self.assertEqual(ctrl.on_power_key(1, 15.19), "talk")
+        self.assertEqual(ctrl.on_power_key(1, 15.19), "cancel_talk")
         self.assertIsNone(ctrl.on_power_key(0, 15.23))
-        self.assertEqual(talks, [True, False, True])
-        self.assertEqual((events, ctrl.cover_visible, ctrl.screen_off, ctrl.talking), ([], False, False, True))
+        self.assertEqual(talks, [True, False])
+        self.assertEqual(cancels, ["cancel"])
+        self.assertEqual((events, ctrl.cover_visible, ctrl.screen_off, ctrl.talking), ([], False, False, False))
 
-        # Slow page (3 s to report listening) after restart or after a Talk restart must never end Talk early:
-        # 1a) Restarted Talk where the old panel's listens=False arrives at +0.8 s and the new listens=True at +3.0 s.
-        ctrl.on_page_listens(False, 16.0)
-        self.assertTrue(ctrl.talking, "stale listens=False before new panel reports must not cancel restarted Talk")
+        # After cancel, a fresh double press starts a new Talk cleanly (Row 3218).
+        ctrl.on_page_listens(False, 15.30)
+        ctrl.on_power_key(1, 16.0)
+        ctrl.on_power_key(0, 16.04)
+        self.assertEqual(ctrl.on_power_key(1, 16.18), "talk")
+        ctrl.on_power_key(0, 16.22)
         self.assertEqual(talks, [True, False, True])
-        ctrl.on_page_listens(True, 18.2)
         self.assertTrue(ctrl.talking)
-        ctrl.on_page_listens(False, 19.0)
+
+        # Slow page (3 s to report listening) after a new Talk must never end Talk early:
+        ctrl.on_page_listens(False, 17.0)
+        self.assertTrue(ctrl.talking, "stale listens=False before new panel reports must not cancel Talk")
+        ctrl.on_page_listens(True, 19.2)
+        self.assertTrue(ctrl.talking)
+        ctrl.on_page_listens(False, 20.0)
         self.assertFalse(ctrl.talking)
         self.assertEqual(talks, [True, False, True, False])
 
@@ -1850,9 +1864,15 @@ class KioskScreenTests(unittest.TestCase):
         self.assertIsNone(ctrl.on_power_key(1, 40.38))
         self.assertEqual(ctrl.on_power_key(0, 40.42), "stop_talk")
         self.assertEqual((events, ctrl.cover_visible, ctrl.screen_off, ctrl.talking), ([], False, False, False))
-        # Not stuck: a fourth quick press (within 0.35 s) or a fresh double press starts talk again.
-        self.assertEqual(ctrl.on_power_key(1, 40.58), "talk")
+        # 4th quick press (within 0.35 s of 3rd) cancels (Row 3218); a fresh double press starts talk again.
+        self.assertEqual(ctrl.on_power_key(1, 40.58), "cancel_talk")
         self.assertIsNone(ctrl.on_power_key(0, 40.62))
+        self.assertFalse(ctrl.talking)
+        self.assertFalse(ctrl.screen_off)
+        ctrl.on_power_key(1, 41.0)
+        self.assertEqual(ctrl.on_power_key(0, 41.04), "pending_blank")
+        self.assertEqual(ctrl.on_power_key(1, 41.18), "talk")
+        self.assertIsNone(ctrl.on_power_key(0, 41.22))
         self.assertTrue(ctrl.talking)
         self.assertFalse(ctrl.screen_off)
 
@@ -2084,17 +2104,17 @@ class Row2455LitLockDoublePressReplayTest(unittest.TestCase):
         self.assertEqual(stops, [])
         self.assertNotIn("display_off", events)
 
-    def test_single_press_during_locked_page_listens_stops_talk_and_blanks_immediately(self):
-        # P2 #2: locked wake-word listening (talking=False, page_listens=True) must stop immediately on 1 press.
+    def test_single_press_during_locked_page_listens_sends_without_blanking(self):
+        # Cell 3 (tracker #2164 12:53Z): locked listening (talking=False, page_listens=True) sends on 1 press without blanking.
         ctrl, events, _talks, stops = self._make_lit_locked()
         ctrl.on_wake_talk(10.0)
         ctrl.on_page_listens(True, 10.1)
         self.assertFalse(ctrl.talking)
         self.assertTrue(ctrl.page_listens)
         ctrl.on_power_key(1, 11.0, event_at=11.0)
-        self.assertEqual(ctrl.on_power_key(0, 11.06, event_at=11.06), "blank")
+        self.assertEqual(ctrl.on_power_key(0, 11.06, event_at=11.06), "stop_talk")
         self.assertEqual(stops, ["stop"])
-        self.assertTrue(ctrl.screen_off)
+        self.assertFalse(ctrl.screen_off)
 
     def test_unlock_and_wake_talk_cancel_pending_locked_blank_timer(self):
         # P2 #3a: unlocking during the 0.35 s pending blank window must cancel the timer and not blank/relock.
@@ -2131,6 +2151,259 @@ class Row2455LitLockDoublePressReplayTest(unittest.TestCase):
         self.assertFalse(ctrl.screen_off)
         self.assertFalse(ctrl._lock_pending)
         self.assertNotIn("display_off", events)
+
+
+class TestOnePowerPressTable(unittest.TestCase):
+    """Tracker #2164 (12:53Z): ONE table of Power presses — all 8 cells through one decision point."""
+
+    def _make(self, *, locked=True, dark=False):
+        events = []
+        talks = []
+        stops = []
+        cancels = []
+        ctrl = ks.ScreenController(
+            set_display_power=lambda on: events.append("display_on" if on else "display_off") or True,
+            show_cover=lambda: events.append("show_cover"),
+            hide_cover=lambda: events.append("hide_cover"),
+            schedule_idle=lambda _s: None,
+            cancel_idle=lambda: None,
+            schedule_cover_release=lambda _s: None,
+            cancel_cover_release=lambda: None,
+            schedule_unlocked_blank=lambda s: events.append(("schedule_blank", round(s, 3))),
+            cancel_unlocked_blank=lambda: events.append("cancel_blank"),
+            talk=talks.append,
+            stop_talk=lambda: stops.append("stop"),
+            cancel_talk=lambda: cancels.append("cancel"),
+        )
+        ctrl.set_initial_lock(locked, True, 0.0)
+        if locked:
+            ctrl.on_page_shows((True, False), 0.1)
+            ctrl.on_cover_release_timeout(1.0)
+        if dark:
+            ctrl._request_blank(2.0)
+            ctrl.on_cover_committed(2.02)
+        events.clear()
+        talks.clear()
+        stops.clear()
+        cancels.clear()
+        return ctrl, events, talks, stops, cancels
+
+    def test_all_eight_cells_through_one_decision_point(self):
+        # Verify the single pure decision table covers all 8 cells explicitly.
+        self.assertEqual(ks.decide_power_press("resting", "single"), "screen")
+        self.assertEqual(ks.decide_power_press("resting", "double"), "listen")
+        self.assertEqual(ks.decide_power_press("listening", "single"), "send")
+        self.assertEqual(ks.decide_power_press("listening", "double"), "cancel")
+        self.assertEqual(ks.decide_power_press("agent_active", "single"), "screen")
+        self.assertEqual(ks.decide_power_press("agent_active", "double"), "barge_in_listen")
+        self.assertEqual(ks.decide_power_press("listening_during_turn", "single"), "send_steer")
+        self.assertEqual(ks.decide_power_press("listening_during_turn", "double"), "cancel_keep_turn")
+
+        # Cell 1: rests (dark, lit & locked, open) + one press -> screen as today.
+        for label, locked, dark, expected_r1 in [
+            ("dark", True, True, "wake"),
+            ("lit_locked", True, False, "pending_blank"),
+            ("open", False, False, "pending_blank"),
+        ]:
+            with self.subTest(cell="C1_rests_single", start=label):
+                ctrl, _ev, talks, stops, cancels = self._make(locked=locked, dark=dark)
+                ctrl.on_power_key(1, 10.0, event_at=10.0)
+                self.assertEqual(ctrl.on_power_key(0, 10.06, event_at=10.06), expected_r1)
+                if expected_r1 == "pending_blank":
+                    self.assertEqual(ctrl.on_unlocked_blank_timeout(10.06 + ks.TALK_SECOND_PRESS_SECS), "blank")
+                    self.assertTrue(ctrl.screen_off)
+                else:
+                    self.assertFalse(ctrl.screen_off)
+                self.assertEqual((talks, stops, cancels), ([], [], []))
+
+        # Cell 2: rests (dark, lit & locked, open) + two quick presses -> listens.
+        for label, locked, dark in [("dark", True, True), ("lit_locked", True, False), ("open", False, False)]:
+            with self.subTest(cell="C2_rests_double", start=label):
+                ctrl, _ev, talks, stops, cancels = self._make(locked=locked, dark=dark)
+                ctrl.on_power_key(1, 10.0, event_at=10.0)
+                ctrl.on_power_key(0, 10.06, event_at=10.06)
+                self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
+                ctrl.on_power_key(0, 10.26, event_at=10.26)
+                self.assertEqual(talks, [True])
+                self.assertEqual((stops, cancels), ([], []))
+                self.assertFalse(ctrl.screen_off)
+
+        # Cell 3: listens (locked & open) + one press -> sends immediately, screen stays lit, no blank.
+        for label, locked in [("locked", True), ("open", False)]:
+            with self.subTest(cell="C3_listens_single", start=label):
+                ctrl, _ev, talks, stops, cancels = self._make(locked=locked, dark=False)
+                ctrl.on_power_key(1, 10.0, event_at=10.0)
+                ctrl.on_power_key(0, 10.06, event_at=10.06)
+                self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
+                ctrl.on_power_key(0, 10.26, event_at=10.26)
+                ctrl.on_kernel_talk_state(True, True, 10.30)
+                talks.clear()
+                ctrl.on_power_key(1, 12.0, event_at=12.0)
+                self.assertEqual(ctrl.on_power_key(0, 12.06, event_at=12.06), "stop_talk")
+                self.assertEqual(stops, ["stop"])
+                self.assertNotIn(True, talks)
+                self.assertEqual(cancels, [])
+                self.assertFalse(ctrl.screen_off)
+
+        # Cell 4: listens (locked & open) + two quick presses -> CANCELS (calls back send, no new talk, stays lit).
+        for label, locked in [("locked", True), ("open", False)]:
+            with self.subTest(cell="C4_listens_double_cancel", start=label):
+                ctrl, _ev, talks, stops, cancels = self._make(locked=locked, dark=False)
+                ctrl.on_power_key(1, 10.0, event_at=10.0)
+                ctrl.on_power_key(0, 10.06, event_at=10.06)
+                self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
+                ctrl.on_power_key(0, 10.26, event_at=10.26)
+                ctrl.on_kernel_talk_state(True, True, 10.30)
+                talks.clear()
+                # Press 1 starts sending immediately; Press 2 within 0.35s cancels it!
+                ctrl.on_power_key(1, 12.0, event_at=12.0)
+                self.assertEqual(ctrl.on_power_key(0, 12.06, event_at=12.06), "stop_talk")
+                self.assertEqual(ctrl.on_power_key(1, 12.20, event_at=12.20), "cancel_talk")
+                self.assertIsNone(ctrl.on_power_key(0, 12.26, event_at=12.26))
+                self.assertEqual(stops, ["stop"])
+                self.assertEqual(cancels, ["cancel"])
+                self.assertNotIn(True, talks, "Row 3218: double press while listening must NOT start a new talk")
+                self.assertFalse(ctrl.talking)
+                self.assertFalse(ctrl.screen_off)
+                # Starting a fresh talk right afterward still works (Row 3218).
+                talks.clear()
+                ctrl.on_kernel_talk_state(False, False, 12.30)
+                ctrl.on_power_key(1, 13.0, event_at=13.0)
+                ctrl.on_power_key(0, 13.06, event_at=13.06)
+                self.assertEqual(ctrl.on_power_key(1, 13.20, event_at=13.20), "talk")
+                ctrl.on_power_key(0, 13.26, event_at=13.26)
+                self.assertEqual(talks, [True])
+
+        # Cell 5: agent speaks or works (dark, lit & locked, open; page_listens=True, kernel listening=False) + one press -> screen as today.
+        for label, locked, dark, expected_r1 in [
+            ("dark", True, True, "wake"),
+            ("lit_locked", True, False, "pending_blank"),
+            ("open", False, False, "pending_blank"),
+        ]:
+            with self.subTest(cell="C5_agent_active_single", start=label):
+                ctrl, _ev, talks, stops, cancels = self._make(locked=locked, dark=dark)
+                ctrl.on_page_listens(True, 5.0)
+                ctrl.on_kernel_talk_state(False, True, 5.0)
+                ctrl.on_power_key(1, 10.0, event_at=10.0)
+                self.assertEqual(ctrl.on_power_key(0, 10.06, event_at=10.06), expected_r1)
+                self.assertEqual((talks, stops, cancels), ([], [], []))
+                if expected_r1 == "pending_blank":
+                    self.assertEqual(ctrl.on_unlocked_blank_timeout(10.06 + ks.TALK_SECOND_PRESS_SECS), "blank")
+                    self.assertTrue(ctrl.screen_off)
+
+        # Cell 6: agent speaks or works (dark, lit & locked, open) + two quick presses -> voice stops, listens!
+        for label, locked, dark in [("dark", True, True), ("lit_locked", True, False), ("open", False, False)]:
+            with self.subTest(cell="C6_agent_active_double_barge_in", start=label):
+                ctrl, _ev, talks, stops, cancels = self._make(locked=locked, dark=dark)
+                ctrl.on_page_listens(True, 5.0)
+                ctrl.on_kernel_talk_state(False, True, 5.0)
+                ctrl.on_power_key(1, 10.0, event_at=10.0)
+                ctrl.on_power_key(0, 10.06, event_at=10.06)
+                self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
+                ctrl.on_power_key(0, 10.26, event_at=10.26)
+                self.assertEqual(talks, [True])
+                self.assertEqual((stops, cancels), ([], []))
+                self.assertFalse(ctrl.screen_off)
+
+        # Cell 7: listens during running turn (locked & open) + one press -> sends immediately (steer in kernel).
+        for label, locked in [("locked", True), ("open", False)]:
+            with self.subTest(cell="C7_listens_during_turn_single", start=label):
+                ctrl, _ev, talks, stops, cancels = self._make(locked=locked, dark=False)
+                ctrl.on_kernel_talk_state(False, True, 5.0)
+                ctrl.on_power_key(1, 10.0, event_at=10.0)
+                ctrl.on_power_key(0, 10.06, event_at=10.06)
+                self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
+                ctrl.on_power_key(0, 10.26, event_at=10.26)
+                ctrl.on_kernel_talk_state(True, True, 10.30)
+                talks.clear()
+                ctrl.on_power_key(1, 12.0, event_at=12.0)
+                self.assertEqual(ctrl.on_power_key(0, 12.06, event_at=12.06), "stop_talk")
+                self.assertEqual(stops, ["stop"])
+                self.assertNotIn(True, talks)
+                self.assertEqual(cancels, [])
+                self.assertFalse(ctrl.screen_off)
+
+        # Cell 8: listens during running turn (locked & open) + two quick presses -> cancels, agent keeps working.
+        for label, locked in [("locked", True), ("open", False)]:
+            with self.subTest(cell="C8_listens_during_turn_double_cancel", start=label):
+                ctrl, _ev, talks, stops, cancels = self._make(locked=locked, dark=False)
+                ctrl.on_kernel_talk_state(False, True, 5.0)
+                ctrl.on_power_key(1, 10.0, event_at=10.0)
+                ctrl.on_power_key(0, 10.06, event_at=10.06)
+                self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
+                ctrl.on_power_key(0, 10.26, event_at=10.26)
+                ctrl.on_kernel_talk_state(True, True, 10.30)
+                talks.clear()
+                ctrl.on_power_key(1, 12.0, event_at=12.0)
+                self.assertEqual(ctrl.on_power_key(0, 12.06, event_at=12.06), "stop_talk")
+                self.assertEqual(ctrl.on_power_key(1, 12.20, event_at=12.20), "cancel_talk")
+                self.assertIsNone(ctrl.on_power_key(0, 12.26, event_at=12.26))
+                self.assertEqual(stops, ["stop"])
+                self.assertEqual(cancels, ["cancel"])
+                self.assertNotIn(True, talks)
+                self.assertFalse(ctrl.screen_off)
+
+    def test_cell6_barge_in_ignores_stale_non_listening_and_cancel_is_atomic(self):
+        # P2 #2a: stale listening=False from an interrupted turn right after Cell 6 _start_talk
+        # must NOT clobber talking or emit talk(False).
+        ctrl, _ev, talks, stops, cancels = self._make(locked=True, dark=False)
+        ctrl.on_kernel_talk_state(False, True, 5.0)
+        ctrl.on_power_key(1, 10.0, event_at=10.0)
+        ctrl.on_power_key(0, 10.06, event_at=10.06)
+        self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
+        ctrl.on_power_key(0, 10.26, event_at=10.26)
+        self.assertEqual(talks, [True])
+        # Interrupted turn emits listening=False (with old press_ms still set) before new listening starts:
+        ctrl.on_kernel_talk_state(False, False, 10.28, kernel_press_ms=4999)
+        self.assertTrue(ctrl.talking, "stale listening=False must not clobber new barge-in talk")
+        self.assertEqual(talks, [True], "must not emit talk(False) before new listening starts")
+        # Once kernel reports listening=True, later listening=False clears talking locally
+        # WITHOUT emitting talk(False) (so silence-ended Listening -> Answering never triggers a Power stop).
+        ctrl.on_kernel_talk_state(True, True, 10.35, kernel_press_ms=5000)
+        ctrl.on_kernel_talk_state(False, True, 12.0, kernel_press_ms=5000)
+        self.assertFalse(ctrl.talking)
+        self.assertEqual(talks, [True])
+
+        # P2 #2c: Double press that ends without ever entering Listening (e.g. NoAgent/NoMicrophone)
+        # clears talk_press and publishes listening=False, active=False, kernel_press_ms=None -> must not stay stuck!
+        ctrl2, _ev2, talks2, _stops2, _cancels2 = self._make(locked=True, dark=False)
+        ctrl2.on_power_key(1, 20.0, event_at=20.0)
+        ctrl2.on_power_key(0, 20.06, event_at=20.06)
+        self.assertEqual(ctrl2.on_power_key(1, 20.20, event_at=20.20), "talk")
+        ctrl2.on_power_key(0, 20.26, event_at=20.26)
+        self.assertTrue(ctrl2.talking)
+        ctrl2.on_kernel_talk_state(False, False, 20.50, kernel_press_ms=None)
+        self.assertFalse(ctrl2.talking, "non-listening double-press outcome must clear _awaiting_kernel_listening")
+        # Next single press blanks normally instead of emitting stop_talk:
+        ctrl2.on_power_key(1, 21.0, event_at=21.0)
+        self.assertEqual(ctrl2.on_power_key(0, 21.06, event_at=21.06), "pending_blank")
+
+        # P2 #2b: ScreenGuard._cancel_talk clears talk_pressed_ms and sets talk_cancel_ms in ONE atomic write.
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard.screen_state_path = pathlib.Path(tmp) / "chariox-kiosk-screen.json"
+            guard.use = None
+            guard._blanked = False
+            guard._talk_pressed_ms = 5000
+            guard._last_talk_pressed_ms = 5000
+            guard._talk_stop_ms = 5100
+            guard._talk_cancel_ms = None
+            writes = []
+            orig_write = ks.write_screen_state_file
+
+            def spy_write(*args, **kwargs):
+                writes.append(dict(kwargs))
+                return orig_write(*args, **kwargs)
+
+            ks.write_screen_state_file = spy_write
+            try:
+                guard._cancel_talk()
+            finally:
+                ks.write_screen_state_file = orig_write
+            self.assertEqual(len(writes), 1, "cancel must be a single atomic JSON write")
+            self.assertIsNone(writes[0]["talk_pressed_ms"])
+            self.assertIsNotNone(writes[0]["talk_cancel_ms"])
+            self.assertGreater(writes[0]["talk_cancel_ms"], 5100)
 
 
 if __name__ == "__main__":

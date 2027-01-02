@@ -157,6 +157,9 @@ pub const KIOSK_SCREEN_STATE_FILE: &str = "chariox-kiosk-screen.json";
 /// Runtime signal file written by the kernel when "Hey phone" accepts the owner's voice so
 /// `kiosk_screen.py` wakes the locked display immediately.
 pub const KIOSK_WAKE_TALK_FILE: &str = "chariox-kiosk-wake-talk";
+/// Runtime state file written by the kernel on every `LockTalk` change so `kiosk_screen.py`
+/// knows whether the phone is actively listening vs agent speaking/working.
+pub const KIOSK_TALK_STATE_FILE: &str = "chariox-kiosk-talk-state";
 
 #[derive(serde::Deserialize)]
 struct KioskScreenState {
@@ -176,6 +179,9 @@ struct KioskScreenState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     #[serde(default)]
     talk_stop_ms: Option<u64>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[serde(default)]
+    talk_cancel_ms: Option<u64>,
 }
 
 impl KioskScreenState {
@@ -245,20 +251,67 @@ impl KioskScreenFile {
     }
 
     /// The moment (`CLOCK_BOOTTIME` in milliseconds) of the double press the phone listens after, or `None` once it is
-    /// over, whether the screen is dark, and the latest monotonic Power-key talk-stop timestamp.
+    /// over, whether the screen is dark, the latest Power-key send timestamp (`talk_stop_ms`), and the latest
+    /// Power-key double-press cancel timestamp (`talk_cancel_ms`).
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub fn read_talk_state(runtime_dir: &Path) -> (Option<u64>, bool, Option<u64>) {
+    pub fn read_talk_signals(runtime_dir: &Path) -> (Option<u64>, bool, Option<u64>, Option<u64>) {
         let state = std::fs::read(runtime_dir.join(KIOSK_SCREEN_STATE_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<KioskScreenState>(&bytes).ok())
             .filter(KioskScreenState::writer_lives);
-        state.map_or((None, false, None), |state| {
+        state.map_or((None, false, None, None), |state| {
             (
                 state.talk_pressed_ms,
                 state.screen_blanked,
                 state.talk_stop_ms,
+                state.talk_cancel_ms,
             )
         })
+    }
+
+    /// The moment (`CLOCK_BOOTTIME` in milliseconds) of the double press the phone listens after, or `None` once it is
+    /// over, whether the screen is dark, and the latest monotonic Power-key talk-stop timestamp.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn read_talk_state(runtime_dir: &Path) -> (Option<u64>, bool, Option<u64>) {
+        let (pressed, blanked, stop, _) = Self::read_talk_signals(runtime_dir);
+        (pressed, blanked, stop)
+    }
+
+    /// Atomically publishes whether the phone is actively listening vs agent speaking/working
+    /// (correlated with `talk_pressed_ms`) so `kiosk_screen.py` separates the "listens" rows
+    /// from the "agent speaks or works" rows without stale updates clobbering a new double press.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn write_talk_state(
+        runtime_dir: Option<&Path>,
+        listening: bool,
+        active: bool,
+        talk_pressed_ms: Option<u64>,
+    ) -> bool {
+        let Some(dir) = runtime_dir.filter(|path| path.is_dir()) else {
+            return false;
+        };
+        let Some(now_ms) = since_boot_ms() else {
+            return false;
+        };
+        let target = dir.join(KIOSK_TALK_STATE_FILE);
+        let pid = std::process::id();
+        let tmp = dir.join(format!(".{KIOSK_TALK_STATE_FILE}.tmp.{pid}"));
+        let pressed_field = match talk_pressed_ms {
+            Some(ms) => format!(",\"talk_pressed_ms\":{ms}"),
+            None => String::new(),
+        };
+        let payload = format!(
+            "{{\"listening\":{listening},\"active\":{active},\"pid\":{pid},\"updated_ms\":{now_ms}{pressed_field}}}\n"
+        );
+        if std::fs::write(&tmp, payload.as_bytes()).is_err() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &target).is_ok()
     }
 
     /// The moment (`CLOCK_BOOTTIME` in milliseconds) of the double press the phone listens after, or `None` once it is

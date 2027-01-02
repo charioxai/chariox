@@ -410,7 +410,32 @@ def parse_lock_state_file(path):
     return chariox_locked, pin_configured
 
 
-def write_screen_state_file(path, blanked, pid=None, use=None, talk_pressed_ms=None, talk_stop_ms=None):
+POWER_PRESS_TABLE = {
+    ("resting", "single"): "screen",
+    ("resting", "double"): "listen",
+    ("listening", "single"): "send",
+    ("listening", "double"): "cancel",
+    ("agent_active", "single"): "screen",
+    ("agent_active", "double"): "barge_in_listen",
+    ("listening_during_turn", "single"): "send_steer",
+    ("listening_during_turn", "double"): "cancel_keep_turn",
+}
+
+
+def decide_power_press(phone_state, press_kind):
+    """ONE decision point for all eight cells of the Power-press table (tracker #2164 12:53Z)."""
+    return POWER_PRESS_TABLE[(phone_state, press_kind)]
+
+
+def write_screen_state_file(
+    path,
+    blanked,
+    pid=None,
+    use=None,
+    talk_pressed_ms=None,
+    talk_stop_ms=None,
+    talk_cancel_ms=None,
+):
     """Atomically write kiosk screen state JSON for the kernel to observe."""
     target = Path(path)
     payload = {"screen_blanked": bool(blanked), **(use or {})}
@@ -420,6 +445,8 @@ def write_screen_state_file(path, blanked, pid=None, use=None, talk_pressed_ms=N
         payload["talk_pressed_ms"] = int(talk_pressed_ms)
     if talk_stop_ms is not None:
         payload["talk_stop_ms"] = int(talk_stop_ms)
+    if talk_cancel_ms is not None:
+        payload["talk_cancel_ms"] = int(talk_cancel_ms)
     data = (json.dumps(payload) + "\n").encode("utf-8")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -452,6 +479,7 @@ class ScreenController:
         schedule_unlocked_blank=lambda secs: None,
         cancel_unlocked_blank=lambda: None,
         stop_talk=lambda: None,
+        cancel_talk=lambda: None,
         idle_secs=LOCK_IDLE_OFF_SECS,
         short_press_max_secs=SHORT_PRESS_MAX_SECS,
         wake_absorb_secs=WAKE_ABSORB_SECS,
@@ -471,6 +499,7 @@ class ScreenController:
         self._schedule_unlocked_blank = schedule_unlocked_blank
         self._cancel_unlocked_blank = cancel_unlocked_blank
         self._stop_talk = stop_talk
+        self._cancel_talk = cancel_talk
         self.idle_secs = float(idle_secs)
         self.short_press_max_secs = float(short_press_max_secs)
         self.wake_absorb_secs = float(wake_absorb_secs)
@@ -491,6 +520,11 @@ class ScreenController:
         self.page_call = False
         self.page_listens = False
         self.talking = False
+        self._kernel_talk_known = False
+        self.kernel_listening = False
+        self.kernel_talk_active = False
+        self._awaiting_kernel_listening = False
+        self._talk_started_during_turn = False
         self._talk_started_unlocked = False
         self._saw_page_listens = False
         # The page still said "lock screen" when the phone was unlocked: it has yet to draw the unlocked screen.
@@ -504,6 +538,8 @@ class ScreenController:
         self._power_down_at = None
         self._power_down_screen_off = None
         self._short_press_ended_at = None
+        self._listen_send_at = None
+        self._listen_send_during_turn = False
         self._blanked_by_lock_at = None
         self._idle_deadline = None
         self._cover_release_deadline = None
@@ -585,11 +621,17 @@ class ScreenController:
             self._unlocked_blank_deadline = None
             self._cancel_unlocked_blank()
 
-    def _end_talk(self):
+    def _clear_talk_local(self):
         self._talk_started_unlocked = False
         self._saw_page_listens = False
-        if self.talking:
-            self.talking = False
+        self._talk_started_during_turn = False
+        self._awaiting_kernel_listening = False
+        self.talking = False
+
+    def _end_talk(self):
+        was_talking = self.talking
+        self._clear_talk_local()
+        if was_talking:
             self._talk(False)
 
     def _request_blank(self, now):
@@ -816,17 +858,70 @@ class ScreenController:
         elif not self.pin_configured:
             self._lock_pending = False
 
+    def on_kernel_talk_state(self, listening, active, now, *, kernel_press_ms=None):
+        """Authoritative kernel talk phase: separates active listening from agent speaking/working."""
+        self._kernel_talk_known = True
+        self.kernel_listening = bool(listening)
+        self.kernel_talk_active = bool(active)
+        if self.kernel_listening:
+            self._awaiting_kernel_listening = False
+        elif not self.kernel_talk_active and kernel_press_ms is None and self.talking:
+            # Kernel cleared the press without entering Listening (e.g. NoMicrophone, NoAgent,
+            # VoiceNotRecorded, or end of turn): clear local talking state so it never stays stuck.
+            self._clear_talk_local()
+        elif self.talking and not self._awaiting_kernel_listening:
+            # Clear local listening state without writing talk_pressed_ms=None, so silence-ended
+            # Listening -> Thinking/Answering never synthesizes a spurious Power stop in lock.rs.
+            self._clear_talk_local()
+        if self.locked and not self.screen_off:
+            self._arm_idle(now)
+
+    def _is_listening(self):
+        if self._kernel_talk_known:
+            return self.talking or self.kernel_listening
+        return self.talking or self.page_listens
+
+    def _phone_power_state(self):
+        if self._is_listening():
+            return "listening_during_turn" if self._talk_started_during_turn else "listening"
+        if self._kernel_talk_known and self.kernel_talk_active:
+            return "agent_active"
+        return "resting"
+
     def on_power_key(self, value, now, *, event_at=None):
         at = now if event_at is None else event_at
         if value == 1:
+            listen_send_at, self._listen_send_at = self._listen_send_at, None
+            listen_send_during_turn = self._listen_send_during_turn
+            self._listen_send_during_turn = False
+            if (
+                listen_send_at is not None
+                and 0.0 <= (at - listen_send_at) <= TALK_SECOND_PRESS_SECS
+            ):
+                phone_state = "listening_during_turn" if listen_send_during_turn else "listening"
+                action = decide_power_press(phone_state, "double")
+                assert action in ("cancel", "cancel_keep_turn")
+                self._short_press_ended_at = None
+                self._power_down_at = None
+                self._power_down_screen_off = None
+                self._clear_talk_local()
+                self._cancel_talk()
+                return "cancel_talk"
             first_ended_at, self._short_press_ended_at = self._short_press_ended_at, None
             if (
                 first_ended_at is not None
                 and 0.0 <= (at - first_ended_at) <= TALK_SECOND_PRESS_SECS
             ):
+                phone_state = self._phone_power_state()
+                action = decide_power_press(phone_state, "double")
                 self._power_down_at = None
                 self._power_down_screen_off = None
+                if action in ("cancel", "cancel_keep_turn"):
+                    self._clear_talk_local()
+                    self._cancel_talk()
+                    return "cancel_talk"
                 if self._may_talk():
+                    self._talk_started_during_turn = action == "barge_in_listen"
                     self._start_talk(now)
                     return "talk"
                 # Row 2544: during a call, still deliver the double-press signal so the kernel
@@ -852,14 +947,18 @@ class ScreenController:
             return None
         if (at - down_at) >= self.short_press_max_secs:
             return "long_press_ignored"
-        if not self.locked and not started_off and (self.talking or self.page_listens):
+        phone_state = self._phone_power_state()
+        action = decide_power_press(phone_state, "single")
+        if action in ("send", "send_steer") and not started_off:
             if self._talk_started_unlocked:
                 self._cancel_unlocked_blank_timer()
             self._stop_talk()
             self._end_talk()
-            # Remember this release so a second press within TALK_SECOND_PRESS_SECS
-            # restarts Talk cleanly instead of falling through as a lone blanking press.
-            self._short_press_ended_at = at
+            # Arm the double-press cancel window (0.35 s): a second press calls back this send
+            # before anything reaches the agent, instead of starting a new talk (Row 3218).
+            self._listen_send_at = at
+            self._listen_send_during_turn = action == "send_steer"
+            self._short_press_ended_at = None
             return "stop_talk"
         self._short_press_ended_at = at
         if not started_off:
@@ -869,7 +968,7 @@ class ScreenController:
             self._blanked_by_lock_at = None
             if self.screen_off:
                 return "blank"
-            if not self.ringing_in and not self.talking and not self.page_listens:
+            if not self.ringing_in and not self._is_listening():
                 # Row 2429 / 2455 / 2544: on an awake phone (locked or unlocked), hold blanking for the
                 # double-press window so a second press talks (or shows the in-call notice) without
                 # blanking, emitting dark_screen, or flashing the display off/on; a single press still
@@ -878,8 +977,6 @@ class ScreenController:
                 delay = TALK_SECOND_PRESS_SECS - max(0.0, now - at)
                 self._schedule_unlocked_blank(max(0.001, delay))
                 return "pending_blank"
-            if self.locked and (self.talking or self.page_listens):
-                self._stop_talk()
             if self.pin_configured and not self.locked:
                 self._lock_pending = True
                 self._locked_at = now
@@ -904,7 +1001,7 @@ class ScreenController:
         if now + 1e-6 < self._unlocked_blank_deadline:
             return None
         self._unlocked_blank_deadline = None
-        if self.screen_off or self.talking or self.page_listens or self.ringing_in:
+        if self.screen_off or self._is_listening() or self.ringing_in:
             return None
         if not self.locked and self.pin_configured:
             self._lock_pending = True
@@ -924,6 +1021,7 @@ class ScreenController:
             self._lock_pending = False
             self._locked_at = None
         self.talking = True
+        self._awaiting_kernel_listening = True
         self._talk_started_unlocked = not self.locked
         self._saw_page_listens = False
         if self.screen_off:
@@ -1116,7 +1214,9 @@ class ScreenGuard:
     _talk_pressed_ms = None
     _last_talk_pressed_ms = 0
     _talk_stop_ms = None
+    _talk_cancel_ms = None
     _last_wake_talk_ms = None
+    _last_talk_state_key = None
 
     def __init__(self, *, lock_state_path=None, screen_state_path=None):
         from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
@@ -1159,6 +1259,7 @@ class ScreenGuard:
             schedule_unlocked_blank=self._schedule_unlocked_blank,
             cancel_unlocked_blank=self._cancel_unlocked_blank,
             stop_talk=self._stop_talk,
+            cancel_talk=self._cancel_talk,
         )
         self.use = ScreenUse(self._write_state)
         self._write_state()
@@ -1166,6 +1267,7 @@ class ScreenGuard:
         self.controller.set_initial_lock(locked, pin_configured, time.monotonic())
         self._watch_lock_file()
         self._watch_wake_talk_file()
+        self._watch_talk_state_file()
         self._attach_input_devices()
         self._watch_incoming_calls()
         self._use_watch = UseWatch(Gio, GLib, self.use)
@@ -1210,6 +1312,7 @@ class ScreenGuard:
             use=use,
             talk_pressed_ms=self._talk_pressed_ms,
             talk_stop_ms=self._talk_stop_ms,
+            talk_cancel_ms=self._talk_cancel_ms,
         )
 
     def _talk(self, on):
@@ -1218,6 +1321,8 @@ class ScreenGuard:
             self._talk_pressed_ms = max(now_ms, self._last_talk_pressed_ms + 1)
             self._last_talk_pressed_ms = self._talk_pressed_ms
         else:
+            if self._talk_pressed_ms is None:
+                return
             self._talk_pressed_ms = None
         self._write_state()
 
@@ -1225,8 +1330,80 @@ class ScreenGuard:
         now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
         if self._talk_stop_ms is not None and now_ms <= self._talk_stop_ms:
             now_ms = self._talk_stop_ms + 1
+        self._talk_pressed_ms = None
         self._talk_stop_ms = now_ms
         self._write_state()
+
+    def _cancel_talk(self):
+        now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        floor_ms = max(self._talk_stop_ms or 0, self._talk_cancel_ms or 0)
+        if now_ms <= floor_ms:
+            now_ms = floor_ms + 1
+        self._talk_pressed_ms = None
+        self._talk_cancel_ms = now_ms
+        self._write_state()
+
+    def _talk_state_path(self):
+        return self.screen_state_path.with_name("chariox-kiosk-talk-state")
+
+    def _sync_talk_state_file(self, *_):
+        try:
+            data = json.loads(self._talk_state_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        pid = data.get("pid")
+        if isinstance(pid, int) and pid > 0 and not Path(f"/proc/{pid}").exists():
+            self._last_talk_state_key = ("dead", pid)
+            self.controller.on_kernel_talk_state(False, False, time.monotonic())
+            return
+        listening = bool(data.get("listening", data.get("active", False)))
+        active = bool(data.get("active", listening))
+        file_press_ms = data.get("talk_pressed_ms")
+        # Drop stale non-listening snapshots belonging to an older turn while a newer double press is pending.
+        if (
+            not listening
+            and self._talk_pressed_ms is not None
+            and isinstance(file_press_ms, int)
+            and file_press_ms < self._talk_pressed_ms
+        ):
+            return
+        updated_ms = data.get("updated_ms")
+        key = (pid, updated_ms, listening, active, file_press_ms)
+        if key == self._last_talk_state_key:
+            return
+        self._last_talk_state_key = key
+        self.controller.on_kernel_talk_state(
+            listening,
+            active,
+            time.monotonic(),
+            kernel_press_ms=file_press_ms if isinstance(file_press_ms, int) else None,
+        )
+
+    def _watch_talk_state_file(self):
+        Gio = self._Gio
+        target = self._talk_state_path()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            monitor = Gio.File.new_for_path(str(target.parent)).monitor_directory(
+                Gio.FileMonitorFlags.NONE, None
+            )
+            monitor.connect("changed", self._on_talk_state_dir_event)
+            self._file_monitors.append(monitor)
+        except Exception as error:
+            print("Cannot watch talk state directory:", error, file=sys.stderr)
+        self._sync_talk_state_file()
+
+    def _on_talk_state_dir_event(self, _monitor, file_obj, other_file, _event_type):
+        target_name = self._talk_state_path().name
+        names = set()
+        if file_obj is not None:
+            names.add(file_obj.get_basename())
+        if other_file is not None:
+            names.add(other_file.get_basename())
+        if target_name in names:
+            self._sync_talk_state_file()
 
     def _wake_talk_path(self):
         return self.screen_state_path.with_name("chariox-kiosk-wake-talk")

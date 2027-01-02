@@ -613,6 +613,7 @@ impl KernelRuntimeState {
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
         let mut finish_tx = Some(finish_tx);
         let mut finished_by_button = false;
+        let mut power_stop_at: Option<Instant> = None;
         let listen_started = Instant::now();
         let listen = async {
             let _mic_guard = mic_owner.lock().await;
@@ -632,14 +633,17 @@ impl KernelRuntimeState {
                     }
                     let source = talk_stops.borrow_and_update().1;
                     match source {
-                        TalkStopSource::Button if !finished_by_button => {
+                        TalkStopSource::Button | TalkStopSource::Power if !finished_by_button => {
                             finished_by_button = true;
+                            if source == TalkStopSource::Power {
+                                power_stop_at = Some(Instant::now());
+                            }
                             if let Some(tx) = finish_tx.take() {
                                 let _ = tx.send(());
                             }
                         }
-                        TalkStopSource::Button => {}
-                        TalkStopSource::Power | TalkStopSource::DarkScreen => {
+                        TalkStopSource::Button | TalkStopSource::Power => {}
+                        TalkStopSource::PowerCancel | TalkStopSource::DarkScreen => {
                             log_talk_end(
                                 "listening",
                                 "double_press",
@@ -652,7 +656,9 @@ impl KernelRuntimeState {
                     }
                 }
                 heard = &mut listen => {
-                    let reason = if finished_by_button {
+                    let reason = if power_stop_at.is_some() {
+                        "power"
+                    } else if finished_by_button {
                         "button"
                     } else {
                         listening_result_reason(heard.state)
@@ -662,32 +668,54 @@ impl KernelRuntimeState {
                 }
             }
         };
+        if let Some(stop_at) = power_stop_at {
+            if await_power_cancel_callback(stop_at, &mut talk_stops).await {
+                log_talk_end(
+                    "listening",
+                    "double_press",
+                    "power_cancel_callback",
+                    listen_started.elapsed(),
+                );
+                device.show_talk(None);
+                return;
+            }
+        }
         let answer = async {
             if heard.state == LockTalkState::Heard {
                 let reading_started = Instant::now();
                 let speak = self.answer_spoken(&owner, &agent, heard.words.clone(), true);
                 tokio::pin!(speak);
-                tokio::select! {
-                    biased;
-                    changed = talk_stops.changed() => {
-                        if changed.is_ok() {
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = talk_stops.changed() => {
+                            if changed.is_err() {
+                                device.show_talk(None);
+                                break;
+                            }
                             let source = talk_stops.borrow_and_update().1;
+                            // Cell 5: blanking the screen while agent speaks/works only toggles the screen.
+                            if source == TalkStopSource::DarkScreen {
+                                continue;
+                            }
                             log_talk_end(
                                 "reading",
                                 "double_press",
                                 source.as_str(),
                                 reading_started.elapsed(),
                             );
+                            device.show_talk(None);
+                            break;
                         }
-                        device.show_talk(None);
-                    }
-                    () = &mut speak => {
-                        log_talk_end(
-                            "reading",
-                            "double_press",
-                            "finished",
-                            reading_started.elapsed(),
-                        );
+                        () = &mut speak => {
+                            log_talk_end(
+                                "reading",
+                                "double_press",
+                                "finished",
+                                reading_started.elapsed(),
+                            );
+                            break;
+                        }
                     }
                 }
             } else {
@@ -752,6 +780,7 @@ impl KernelRuntimeState {
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
         let mut finish_tx = Some(finish_tx);
         let mut finished_by_button = false;
+        let mut power_stop_at: Option<Instant> = None;
         let listen_started = Instant::now();
         // No owner-voice gate while unlocked; if the phone locks before the person finishes
         // speaking, stop listening immediately so unverified speech never runs under locked rules.
@@ -774,14 +803,17 @@ impl KernelRuntimeState {
                     }
                     let source = talk_stops.borrow_and_update().1;
                     match source {
-                        TalkStopSource::Button if !finished_by_button => {
+                        TalkStopSource::Button | TalkStopSource::Power if !finished_by_button => {
                             finished_by_button = true;
+                            if source == TalkStopSource::Power {
+                                power_stop_at = Some(Instant::now());
+                            }
                             if let Some(tx) = finish_tx.take() {
                                 let _ = tx.send(());
                             }
                         }
-                        TalkStopSource::Button => {}
-                        TalkStopSource::Power | TalkStopSource::DarkScreen => {
+                        TalkStopSource::Button | TalkStopSource::Power => {}
+                        TalkStopSource::PowerCancel | TalkStopSource::DarkScreen => {
                             log_talk_end(
                                 "listening",
                                 "double_press_unlocked",
@@ -794,7 +826,9 @@ impl KernelRuntimeState {
                     }
                 }
                 heard = &mut listen => {
-                    let reason = if finished_by_button {
+                    let reason = if power_stop_at.is_some() {
+                        "power"
+                    } else if finished_by_button {
                         "button"
                     } else {
                         listening_result_reason(heard.state)
@@ -804,6 +838,18 @@ impl KernelRuntimeState {
                 }
             }
         };
+        if let Some(stop_at) = power_stop_at {
+            if await_power_cancel_callback(stop_at, &mut talk_stops).await {
+                log_talk_end(
+                    "listening",
+                    "double_press_unlocked",
+                    "power_cancel_callback",
+                    listen_started.elapsed(),
+                );
+                device.show_talk(None);
+                return;
+            }
+        }
         if device.is_locked() {
             device.show_talk(None);
             return;
@@ -816,20 +862,32 @@ impl KernelRuntimeState {
                 device.show_talk(Some(heard));
             }
         };
+        tokio::pin!(answered);
         let mut stopped_during_answer = false;
-        tokio::select! {
-            biased;
-            () = &mut locked_in_between => {
-                device.show_talk(None);
-                return;
-            }
-            changed = talk_stops.changed() => {
-                if changed.is_ok() {
-                    let _ = *talk_stops.borrow_and_update();
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut locked_in_between => {
+                    device.show_talk(None);
+                    return;
                 }
-                stopped_during_answer = true;
+                changed = talk_stops.changed() => {
+                    if changed.is_err() {
+                        stopped_during_answer = true;
+                        break;
+                    }
+                    let source = talk_stops.borrow_and_update().1;
+                    // Cell 5: blanking the screen while agent speaks/works only toggles the screen.
+                    if source == TalkStopSource::DarkScreen {
+                        continue;
+                    }
+                    stopped_during_answer = true;
+                    break;
+                }
+                () = &mut answered => {
+                    break;
+                }
             }
-            () = answered => {}
         }
         drop(read_aloud_pause);
         if stopped_during_answer {
@@ -1279,7 +1337,7 @@ impl KernelRuntimeState {
         }
         let prompt = crate::session::PromptQueueItem::new(
             prompt_id,
-            attachment_id,
+            attachment_id.clone(),
             agent_id,
             words,
             crate::session::PromptStatus::Queued,
@@ -1289,7 +1347,78 @@ impl KernelRuntimeState {
         } else {
             SPOKEN_ANSWER_BRIEF
         });
-        self.submit_app_agent_prompt(session_id, prompt).await
+        let mut submission = self
+            .submit_prepared_agent_trigger_prompt(
+                crate::app::KernelPreparedPromptSubmission {
+                    session_id: session_id.clone(),
+                    prompt,
+                    force_queue: false,
+                    refresh_projection: true,
+                },
+                None,
+            )
+            .await?;
+        let (submitted_id, was_queued) = match &submission.outcome {
+            crate::session::PromptSubmissionOutcome::Started { prompt } => {
+                if let Some(runtime_dispatch) = submission.dispatch.as_ref() {
+                    self.start_active_turn_with_trace_id(
+                        &runtime_dispatch.session_id,
+                        &runtime_dispatch.agent_id,
+                        prompt.id(),
+                        &runtime_dispatch.provider_run_id,
+                        "app-agent-prompt",
+                    );
+                }
+                (prompt.id().to_owned(), false)
+            }
+            crate::session::PromptSubmissionOutcome::Queued { prompt } => {
+                (prompt.id().to_owned(), true)
+            }
+        };
+        if let Some(runtime_dispatch) = submission.dispatch.take() {
+            self.spawn_prompt_dispatch(runtime_dispatch, self.provider_runtime_lanes.clone());
+        }
+        if let Some(remote_dispatch) = submission.remote_dispatch.take() {
+            self.spawn_remote_prompt_dispatch(remote_dispatch);
+        }
+        // Row 3423 (Cells 6 & 7): if a turn was already running, steer these words INTO the
+        // running turn via the product's existing steer path instead of leaving them queued behind it.
+        // Return the active running turn's prompt_id so `follow_reply` streams the steered reply.
+        if was_queued {
+            match self
+                .steer_queued_prompt_with_external_authority(
+                    &session_id,
+                    agent_id,
+                    &attachment_id,
+                    &submitted_id,
+                    None,
+                )
+                .await
+            {
+                Ok(steered) => {
+                    if let Some(active_id) = steered
+                        .session
+                        .active_prompt_for_agent(agent_id)
+                        .map(|prompt| prompt.id().to_owned())
+                    {
+                        return Ok(active_id);
+                    }
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "voice.press_to_talk",
+                        "spoken steer fell back to queued prompt",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                            "prompt_id": submitted_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+        Ok(submitted_id)
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -1552,6 +1681,51 @@ impl KernelRuntimeState {
     }
 }
 
+/// Matches `TALK_SECOND_PRESS_SECS` (350 ms) in `kiosk_screen.py` plus a 30 ms IPC margin.
+/// Sending starts immediately on Press 1 (audio capture ends and ASR runs in parallel with this
+/// window), and dispatch to the agent is gated on this callback window so a second press within
+/// 350 ms always cancels BEFORE anything reaches the agent (tracker #2164 12:53Z).
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const DOUBLE_PRESS_CANCEL_WINDOW: std::time::Duration = std::time::Duration::from_millis(380);
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(super) async fn await_power_cancel_callback(
+    power_stop_at: Instant,
+    talk_stops: &mut tokio::sync::watch::Receiver<(u64, TalkStopSource)>,
+) -> bool {
+    if talk_stops.has_changed().unwrap_or(false) {
+        let source = talk_stops.borrow_and_update().1;
+        if matches!(
+            source,
+            TalkStopSource::PowerCancel | TalkStopSource::DarkScreen
+        ) {
+            return true;
+        }
+    }
+    let remaining = DOUBLE_PRESS_CANCEL_WINDOW.saturating_sub(power_stop_at.elapsed());
+    if remaining.is_zero() {
+        return false;
+    }
+    let deadline = tokio::time::Instant::now() + remaining;
+    loop {
+        tokio::select! {
+            biased;
+            changed = talk_stops.changed() => {
+                if changed.is_err() {
+                    return true;
+                }
+                let source = talk_stops.borrow_and_update().1;
+                if matches!(source, TalkStopSource::PowerCancel | TalkStopSource::DarkScreen) {
+                    return true;
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
 mod row_2557_finishable_audio_tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1574,5 +1748,38 @@ mod row_2557_finishable_audio_tests {
             .expect("FinishableAudio must not block after finish signal")
             .unwrap();
         assert_eq!(eof, 0);
+    }
+
+    #[tokio::test]
+    async fn power_cancel_callback_aborts_before_dispatch_and_adds_zero_wait_after_window() {
+        use crate::device::TalkStopSource;
+
+        // Case 1: 2nd press arrives 50 ms after Press 1 -> called back immediately before dispatch.
+        let (tx, mut rx) = tokio::sync::watch::channel((0_u64, TalkStopSource::Power));
+        let stop_at = std::time::Instant::now();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tx.send_modify(|(seq, kind)| {
+                *seq += 1;
+                *kind = TalkStopSource::PowerCancel;
+            });
+        });
+        let cancelled = super::await_power_cancel_callback(stop_at, &mut rx).await;
+        cancel_task.await.unwrap();
+        assert!(
+            cancelled,
+            "double press within 350 ms must call back send before agent dispatch"
+        );
+
+        // Case 2: ASR took >= 380 ms -> single press adds 0 ms wait.
+        let (_tx2, mut rx2) = tokio::sync::watch::channel((0_u64, TalkStopSource::Power));
+        let old_stop = std::time::Instant::now() - std::time::Duration::from_millis(450);
+        let check_start = std::time::Instant::now();
+        let cancelled2 = super::await_power_cancel_callback(old_stop, &mut rx2).await;
+        assert!(!cancelled2, "single press with no 2nd press must proceed");
+        assert!(
+            check_start.elapsed() < std::time::Duration::from_millis(20),
+            "single press after window must add zero wait"
+        );
     }
 }

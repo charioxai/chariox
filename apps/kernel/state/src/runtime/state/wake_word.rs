@@ -420,6 +420,7 @@ impl KernelRuntimeState {
             let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
             let mut finish_tx = Some(finish_tx);
             let mut finished_by_button = false;
+            let mut power_stop_at: Option<Instant> = None;
             let listen_started = Instant::now();
             let stream = FinishableAudio::new(PreRollAudio::new(pre_roll, recorder), finish_rx);
             // Re-verify the whole spoken sentence ("Hey phone" + request, up to 5 s) at the
@@ -455,7 +456,9 @@ impl KernelRuntimeState {
                 .await
                 {
                     PostWakeOutcome::Finished(heard) => {
-                        let reason = if finished_by_button {
+                        let reason = if power_stop_at.is_some() {
+                            "power"
+                        } else if finished_by_button {
                             "button"
                         } else {
                             listening_result_reason(heard.state)
@@ -477,13 +480,18 @@ impl KernelRuntimeState {
                         device.show_talk(None);
                         break None;
                     }
-                    PostWakeOutcome::Stopped(TalkStopSource::Button) if !finished_by_button => {
+                    PostWakeOutcome::Stopped(TalkStopSource::Button | TalkStopSource::Power)
+                        if !finished_by_button =>
+                    {
                         finished_by_button = true;
+                        if matches!(talk_stops.borrow().1, TalkStopSource::Power) {
+                            power_stop_at = Some(Instant::now());
+                        }
                         if let Some(tx) = finish_tx.take() {
                             let _ = tx.send(());
                         }
                     }
-                    PostWakeOutcome::Stopped(TalkStopSource::Button) => {}
+                    PostWakeOutcome::Stopped(TalkStopSource::Button | TalkStopSource::Power) => {}
                     PostWakeOutcome::Stopped(source) => {
                         log_talk_end(
                             "listening",
@@ -504,6 +512,20 @@ impl KernelRuntimeState {
             };
             // Release microphone ownership as soon as dictation ends or is cancelled.
             drop(mic_guard);
+
+            if let Some(stop_at) = power_stop_at {
+                if super::press_to_talk::await_power_cancel_callback(stop_at, &mut talk_stops).await
+                {
+                    log_talk_end(
+                        "listening",
+                        "hey_phone",
+                        "power_cancel_callback",
+                        listen_started.elapsed(),
+                    );
+                    device.show_talk(None);
+                    continue;
+                }
+            }
 
             if let Some(heard) = talk_result {
                 if presses.borrow().is_some() {
