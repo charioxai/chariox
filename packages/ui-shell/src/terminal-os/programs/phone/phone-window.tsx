@@ -31,6 +31,7 @@ import { useRecentCallDetail } from "../../data/use-call-transcript.js"
 import { useContactsData } from "../../data/use-contacts-client.js"
 import { ContactPhotosContext } from "../../data/use-contact-photo.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "../../page-screen-blank.js"
 import { useHandsetService } from "../../data/use-phone-status.js"
 import { useOtherCallingMachines, usePhoneData } from "../../data/use-phone-client.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
@@ -224,8 +225,9 @@ export const PhoneWindow = memo(function PhoneWindow({
   useEffect(() => {
     if (!activeCall || activeCall.state !== "active") return
     let timer: ReturnType<typeof setInterval> | undefined
+    const hidden = () => (typeof document !== "undefined" && document.hidden) || pageScreenIsBlanked()
     const start = () => {
-      if (timer || (typeof document !== "undefined" && document.hidden)) return
+      if (timer || hidden()) return
       timer = setInterval(() => setClockMs(now()), 1000)
     }
     const stop = () => {
@@ -234,14 +236,16 @@ export const PhoneWindow = memo(function PhoneWindow({
       timer = undefined
     }
     const onVisibility = () => {
-      if (typeof document !== "undefined" && document.hidden) stop()
+      if (hidden()) stop()
       else { setClockMs(now()); start() }
     }
     setClockMs(now())
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    const stopBlanked = onPageScreenBlanked(onVisibility)
     start()
     return () => {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stopBlanked()
       stop()
     }
   }, [activeCall?.call_id, activeCall?.state, now])
