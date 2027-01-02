@@ -115,7 +115,7 @@ export interface RoomSession {
   readImage(agentId: string, reference: string): Promise<RoomImage>
   readVisual(agentId: string, reference: string): Promise<RoomVisual>
   /** An upward gesture at the top can ask for the page after the one still arriving. */
-  pageOlder(agentId: string, trigger?: "boundary" | "ahead"): Promise<void>
+  pageOlder(agentId: string, trigger?: "boundary" | "ahead" | "refill"): Promise<void>
   /** A pane whose reader has left the end holds the loaded turns: however many new ones begin while the page is away, those read stay. Call the result when the reader is back at the end or the pane goes. */
   holdPlace(agentId: string): () => void
   /** A window holds a lease for its visible sub-agent transcripts; all windows' requested agents stay followed until their last lease leaves. */
@@ -1204,7 +1204,9 @@ export function startRoomSession(deps: {
     const before = state.get().transcripts[agentId]
     if (!link || !before?.cursor || state.get().phase !== "ready") return
     if (before.paging) {
-      if (trigger === "boundary") queuedOlder.add(agentId)
+      // Coalesce continued upward input into one next read. Start it as soon
+      // as this cursor advances, before the pane lays out the new turns.
+      if (trigger === "boundary" || trigger === "refill") queuedOlder.add(agentId)
       return
     }
     const epoch = generation
@@ -1214,9 +1216,10 @@ export function startRoomSession(deps: {
       // prepend so a fast reader does not have to wait for layout after every request.
       const pages: SessionHistoryOutlineAgent[] = []
       let cursor = before.cursor
-      const count = trigger === "ahead" ? 4 : 1
+      const ahead = trigger === "ahead" || trigger === "refill"
+      const count = ahead ? 4 : 1
       for (let i = 0; i < count; i++) {
-        const response = await link.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], trigger ? 20 : 4, cursor, trigger !== "ahead" && memberAgentIds.has(agentId)))
+        const response = await link.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], trigger ? 20 : 4, cursor, !ahead && memberAgentIds.has(agentId)))
         if (!current(epoch) || state.get().transcripts[agentId]?.cursor?.before_sequence !== before.cursor.before_sequence) return
         const part = parseSessionHistoryOutlineResponse(response).agents?.find(agent => agent.agent_id === agentId)
         if (!part || (part.next_cursor && part.next_cursor.before_sequence >= cursor.before_sequence)) throw new Error("The earlier history did not advance. Retry loading it.")

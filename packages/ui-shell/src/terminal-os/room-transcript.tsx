@@ -30,6 +30,7 @@ import { activityRunLabel, partitionActivity, thoughtMember, type ActivityMember
 import { PaneImage } from "./pane-images.js"
 import { HtmlVisual, isVisualShow, shownVisual } from "./pane-visual.js"
 import { useVisibleOutput, watchOutput } from "./output-visibility.js"
+import { useTurnWindow } from "./use-turn-window.js"
 import { completePane, PANE_COMPLETE, PANE_NAVIGATE } from "./use-pane-scroll.js"
 import { useUsageLimitAlternatives, useUsageLimitDecision } from "./data/use-usage-limit.js"
 
@@ -113,7 +114,8 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     host.addEventListener("copy", all, true)
     return () => { host.removeEventListener(PANE_COMPLETE, all); host.removeEventListener("copy", all, true) }
   }, [whole])
-  const showStart = !transcript.cursor && !transcript.partial
+  const windowed = useTurnWindow(mark, transcript.turns, whole && !wholeAnswers)
+  const showStart = !windowed.before && !transcript.cursor && !transcript.partial
   const leadingNotices = useMemo(() => {
     const byIndex = new Map<number, SessionHistoryPageEntry>()
     for (const notice of roomNotices ?? []) byIndex.set(notice.entry_index, notice)
@@ -150,8 +152,11 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
   return <PaneMentionContext.Provider value={context}><PaneOpenRowsContext.Provider value={session}>
     {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${dayAndClockTime(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
     {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <div key={entry.key} data-entry-key={entry.key} className="ap-error-final" role="alert"><p>{entry.text}</p></div> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
-    {whole ? null : <span hidden ref={mark} data-transcript-progress />}
-    {transcript.turns.map(turn => {
+    <span hidden ref={mark} data-transcript-progress={!whole || undefined} />
+    {windowed.before > 0 ? <div key={transcript.turns[0]!.turn_id} aria-hidden="true" style={{ height: windowed.before }} /> : null}
+    {transcript.turns.map((turn, index) => {
+      if (index < windowed.start || (index > windowed.end && index < windowed.last)) return null
+      if (index === windowed.end && windowed.after) return <div key="after" aria-hidden="true" style={{ height: windowed.after }} />
       if (!whole && !limits.has(turn.turn_id)) return null
       const isLatest = transcript.turns.at(-1)?.turn_id === turn.turn_id
       const isUsageTurn = turn.turn_id === activeUsageTurnId

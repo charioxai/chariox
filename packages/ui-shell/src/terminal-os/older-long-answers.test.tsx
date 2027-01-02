@@ -24,9 +24,10 @@ const longRow = (sequence: number, kind: string, whole: string) => ({
 })
 
 /** Five settled turns with long answers; the page brought the whole text of the fourth along, as the kernel's 1 MB of prefetched text does. */
-async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), waitForOlder?: Promise<void>, inline = false) {
+async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), waitForOlder?: Promise<void>, inline = false, count = 5) {
   const contents = new Map<string, unknown>()
-  const turns = [1, 2, 3, 4, 5].map(turn => {
+  const turns = Array.from({ length: count }, (_, index) => {
+    const turn = index + 1
     const reply = longRow(turn * 10 + 1, "provider_output", answer(turn))
     const prompt = longRow(turn * 10, "user_prompt", text(`Prompt ${turn} begins`, `Prompt ${turn} ends`))
     contents.set(reply.blob.blob_id, reply.content)
@@ -81,7 +82,7 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
   await act(async () => { page.kernel.setStatus({ state: "ready", protocol: 1051 }) })
   await page.openRoom()
   const turn = (number: number) => page.doc.querySelector<HTMLElement>(`[data-room-pane='agent-1'] [data-turn-id='turn-${number}']`)
-  for (let i = 0; i < 50 && !turn(5)?.textContent?.includes("Answer 5 ends"); i += 1) await settle()
+  for (let i = 0; i < 50 && !turn(count)?.textContent?.includes(`Answer ${count} ends`); i += 1) await settle()
   // The reader's first gesture has the turns above drawn, too; a pane that opens begins with the newest.
   await act(async () => { completePane(page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal")) })
   await settle()
@@ -419,4 +420,36 @@ test("row 2815: reconnect starts a fresh read even after the last automatic try"
     assert.ok(view.said(2).includes("Answer 2 ends"))
     assert.doesNotMatch(view.said(2), /The rest of this answer could not be loaded/)
   } finally { t.mock.timers.reset() }
+})
+
+test("a long pane retains the visible article across window moves and brings back distant prompts for Select All", async t => {
+  const view = await openConversation(t, undefined, undefined, undefined, undefined, true, 240)
+  const { pane, turn } = view
+  const win = pane.ownerDocument.defaultView!
+  Object.defineProperty(pane, "clientHeight", { value: 640 })
+  const scrollToTurn = async (target: number) => {
+    for (const article of pane.querySelectorAll<HTMLElement>("article[data-turn-id]")) {
+      const n = Number(article.dataset.turnId!.slice(5))
+      article.getBoundingClientRect = () => new win.DOMRect(0, (n - target) * 176, 800, 148)
+    }
+    await act(async () => {
+      pane.dispatchEvent(new win.WheelEvent("wheel", { bubbles: true, deltaY: -120 }))
+      pane.dispatchEvent(new win.Event("scroll"))
+    })
+  }
+  await scrollToTurn(185)
+  assert.ok(pane.querySelectorAll("article[data-turn-id]").length < 150)
+  assert.equal(turn(1), null)
+  const prompt = turn(140)!
+  assert.ok(prompt)
+  await scrollToTurn(140)
+  assert.ok(turn(140) === prompt)
+  await scrollToTurn(1)
+  assert.ok(turn(1))
+  assert.ok(turn(240))
+  await scrollToTurn(180)
+  assert.ok(turn(180))
+  await view.press("a")
+  assert.equal(pane.querySelectorAll("article[data-turn-id]").length, 240)
+  assert.ok(pane.ownerDocument.getSelection()?.toString().includes("Question 1"))
 })

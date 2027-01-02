@@ -21,9 +21,9 @@ export function disclose(row: HTMLElement) {
  * effect, where React cannot flush) draws it with the next commit instead of at once.
  */
 export const PANE_COMPLETE = "pane-complete"
-export function completePane(element: Element | null | undefined, sync = true) {
+export function completePane(element: Element | null | undefined, sync = true, scope: "all" | "initial" = "all") {
   const view = element?.ownerDocument.defaultView
-  if (element && view) element.dispatchEvent(new view.CustomEvent(PANE_COMPLETE, { bubbles: true, detail: { sync } }))
+  if (element && view) element.dispatchEvent(new view.CustomEvent(PANE_COMPLETE, { bubbles: true, detail: { sync, progressiveOnly: scope === "initial" } }))
 }
 
 /** Within this many pixels of the content's end the reader counts as being at the end. */
@@ -439,10 +439,10 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     previous.current = { outputRevision, turnId, live }
   }, [revision, turnId, live, outputRevision, onlyTurn])
   // A scroll gesture; clicks and text selection in the transcript are not one and leave the pending follow alone.
-  // The reader's own gesture ends a newly opened pane's progressive draw: what they scroll, and the place saved of it, is the whole transcript.
+  // Finish the initial progressive draw without mounting every distant turn on each wheel event.
   const person = (force = true) => {
     const now = Date.now()
-    if (force || now - intent.current >= 120) completePane(area.current)
+    if (force || now - intent.current >= 120) completePane(area.current, true, "initial")
     moved.current?.()
     touched.current = true
     intent.current = now
@@ -554,7 +554,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
         // editable transcript content own these keys, including native End.
         if (event.defaultPrevented || !event.currentTarget.contains(target) || target.closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=dialog]")) return
         // Reading up, or moving between prompts, reaches turns a newly opened pane may not have drawn yet.
-        if (["ArrowUp", "PageUp", "Home"].includes(event.key) || event.altKey && event.key === "ArrowDown") completePane(event.currentTarget)
+        if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) completePane(event.currentTarget)
         if (SCROLL_KEYS.has(event.key)) { if (!event.altKey && ["ArrowUp", "PageUp", "Home"].includes(event.key)) up(); else person() }
         if (event.key === "End" && !event.altKey) { event.preventDefault(); latest() }
         if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {

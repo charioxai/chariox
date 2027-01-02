@@ -175,3 +175,18 @@ test("reading ahead adds one contiguous batch without replacing the visible turn
     assert.equal(room.state.get().transcripts.a1!.cursor, null)
   } finally { await room.close() }
 })
+
+test("continued upward input queues one refill while the previous batch is still in flight", async () => {
+  const kernel = growingKernel(300)
+  const room = await openScrolledUp(kernel)
+  try {
+    const initial = ids(room)
+    const first = room.pageOlder("a1", "ahead")
+    for (let i = 0; i < 10; i++) void room.pageOlder("a1", "refill")
+    await first
+    await settle()
+    assert.equal(kernel.earlierPages, 8)
+    assert.deepEqual(ids(room), upTo(300, 300 - initial.length - 160))
+    assert.equal(room.state.get().transcripts.a1!.paging, false)
+  } finally { await room.close() }
+})
