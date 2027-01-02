@@ -68,57 +68,68 @@ async fn kernel_cloud_request<T: serde::de::DeserializeOwned + Send + 'static>(
     path: &'static str,
     body: Option<Value>,
 ) -> Result<T, DaemonError> {
-    let profile = profile.clone();
-    tokio::task::spawn_blocking(move || {
-        // A machine enrolled with its machine credential alone has no kernel credential; for
-        // account copy it asks the directory with that credential instead.
-        let (header, credential) = match (
-            profile
-                .kernel_credential
-                .as_deref()
-                .filter(|v| !v.is_empty()),
-            profile
-                .machine_credential
-                .as_deref()
-                .filter(|v| !v.is_empty()),
-        ) {
-            (Some(kernel), _) => ("x-chariox-kernel-credential", kernel),
-            (None, Some(machine)) if path == ACCOUNT_COPY_PEERS_ENDPOINT => {
-                ("x-chariox-machine-credential", machine)
-            }
-            _ => return Err(admission_error("Kernel enrollment credential is required")),
-        };
-        let agent = crate::outbound_dial::agent_builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .redirects(0)
-            .build();
-        let url = format!("{}{}", profile.api_url.trim_end_matches('/'), path);
-        let response = if let Some(body) = body {
-            agent
-                .post(&url)
-                .set(header, credential)
-                .set("content-type", "application/json")
-                .send_string(&body.to_string())
-        } else {
-            agent.get(&url).set(header, credential).call()
+    // A machine enrolled with its machine credential alone has no kernel credential; for
+    // account copy it asks the directory with that credential instead.
+    let (header, credential) = match (
+        profile
+            .kernel_credential
+            .as_deref()
+            .filter(|v| !v.is_empty()),
+        profile
+            .machine_credential
+            .as_deref()
+            .filter(|v| !v.is_empty()),
+    ) {
+        (Some(kernel), _) => ("x-chariox-kernel-credential", kernel.to_string()),
+        (None, Some(machine)) if path == ACCOUNT_COPY_PEERS_ENDPOINT => {
+            ("x-chariox-machine-credential", machine.to_string())
         }
-        .map_err(|error| {
-            cloud_authorization_error(match error {
-                ureq::Error::Transport(_) => true,
-                ureq::Error::Status(status, _) => {
-                    crate::logging::warn_with_fields(
-                        "daemon.managed_context.owner",
-                        "MP-08 owner directory request refused",
-                        json!({"status": status}),
-                    );
-                    status == 408 || status == 429 || status >= 500
-                }
-            })
-        })?;
-        // Bounded, typed response; raw API errors never appear in runtime notices.
-        let reader = std::io::Read::take(response.into_reader(), 256 * 1024);
-        serde_json::from_reader(reader).map_err(|_| cloud_authorization_error(true))
-    })
+        _ => return Err(admission_error("Kernel enrollment credential is required")),
+    };
+    let url = format!("{}{}", profile.api_url.trim_end_matches('/'), path);
+    let serialized_body = body.map(|value| value.to_string());
+    let url_for_req = url.clone();
+    crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+        &url,
+        crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
+            crate::runtime::cloud_api_client::CloudHttpPriority::Background,
+        ),
+        "owner directory request",
+        move || {
+            let agent = crate::outbound_dial::agent_builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .redirects(0)
+                .build();
+            if let Some(ref serialized) = serialized_body {
+                agent
+                    .post(&url_for_req)
+                    .set(header, &credential)
+                    .set("content-type", "application/json")
+                    .send_string(serialized)
+            } else {
+                agent.get(&url_for_req).set(header, &credential).call()
+            }
+            .map_err(Box::new)
+        },
+        |result| {
+            let response = result.map_err(|error| {
+                cloud_authorization_error(match *error {
+                    ureq::Error::Transport(_) => true,
+                    ureq::Error::Status(status, _) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.managed_context.owner",
+                            "MP-08 owner directory request refused",
+                            json!({"status": status}),
+                        );
+                        status == 408 || status == 429 || status >= 500
+                    }
+                })
+            })?;
+            // Bounded, typed response; raw API errors never appear in runtime notices.
+            let reader = std::io::Read::take(response.into_reader(), 256 * 1024);
+            serde_json::from_reader(reader).map_err(|_| cloud_authorization_error(true))
+        },
+    )
     .await
     .map_err(|_| cloud_authorization_error(true))?
 }

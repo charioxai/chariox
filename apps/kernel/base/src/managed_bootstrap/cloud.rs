@@ -159,12 +159,23 @@ impl HttpBootstrapCloudClient {
     ) -> Result<T, PostError> {
         let body = serde_json::to_string(request)
             .map_err(|error| PostError::Failure(cloud_error(error.to_string())))?;
-        let response = self
-            .agent
-            .post(&format!("{api_url}{path}"))
-            .set("content-type", "application/json")
-            .send_string(&body)
-            .map_err(map_http_error)?;
+        let url = format!("{api_url}{path}");
+        let response = crate::runtime::cloud_api_client::run_cloud_ureq_blocking_with_429_retry(
+            &url,
+            crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+            Duration::from_secs(20),
+            "managed kernel Cloud bootstrap",
+            |io_budget| {
+                self.agent
+                    .post(&url)
+                    .timeout(io_budget)
+                    .set("content-type", "application/json")
+                    .send_string(&body)
+                    .map_err(Box::new)
+            },
+        )
+        .map_err(PostError::Failure)?
+        .map_err(|e| map_http_error(*e))?;
         let mut bytes = Vec::new();
         response
             .into_reader()

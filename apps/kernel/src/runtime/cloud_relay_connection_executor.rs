@@ -15,7 +15,8 @@ use crate::local::{
     ConnectCloudRelayRequest, LocalDaemonResponse, ResolveKernelClientConnectionRequest,
 };
 use crate::runtime::cloud_api_client::{
-    cloud_profile_from_persisted, issue_cloud_runtime_token, CloudRuntimeTokenRequestOptions,
+    cloud_profile_from_persisted, issue_cloud_runtime_token, CloudHttpPriority,
+    CloudRuntimeTokenRequestOptions,
 };
 use crate::runtime::cloud_machine_rebind::rebind_machine_if_moved;
 #[cfg(test)]
@@ -245,6 +246,7 @@ pub(crate) async fn execute_connect_cloud_relay_request(
         CloudRuntimeTokenRequestOptions {
             machine_id: token_subject.machine_id,
             public_key_thumbprint: Some(public_key_thumbprint),
+            priority: CloudHttpPriority::Immediate,
             ..CloudRuntimeTokenRequestOptions::default()
         },
     )

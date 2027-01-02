@@ -1,25 +1,60 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn cloud_fixture(status: u16) -> (PersistedCloudRelayProfile, tokio::task::JoinHandle<()>) {
+async fn cloud_fixture(
+    status: u16,
+) -> (
+    PersistedCloudRelayProfile,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile = PersistedCloudRelayProfile {
         api_url: format!("http://{}", listener.local_addr().unwrap()),
         kernel_credential: Some("synthetic-private-credential".into()),
         ..Default::default()
     };
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    // Serve `status` once (or 1 + CLOUD_HTTP_MAX_429_RETRIES times for HTTP 429
+    // automatic retries), then 403 on any unexpected extra call (same or fallback route).
+    let expected_attempts = if status == 429 {
+        1 + crate::runtime::cloud_api_client::CLOUD_HTTP_MAX_429_RETRIES
+    } else {
+        1
+    };
+    let mut codes = vec![status; expected_attempts];
+    codes.push(403);
     let server = tokio::spawn(async move {
-        // A second response lets the old exporter fall back, exposing lost retryability.
-        for code in [status, 403] {
-            let (mut stream, _) = listener.accept().await.unwrap();
+        for code in codes {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
             let mut request = [0; 16384];
             assert!(stream.read(&mut request).await.unwrap() > 0);
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let extra_headers = if code == 429 {
+                "Retry-After: 0\r\n"
+            } else {
+                ""
+            };
             let body =
                 r#"{"error":{"code":"fixture_failure","message":"synthetic-private-payload"}}"#;
-            stream.write_all(format!("HTTP/1.1 {code} Failure\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {code} Failure\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
         }
     });
-    (profile, server)
+    (profile, hits, server)
 }
 
 fn assert_safe_retry(error: DaemonError, expected: bool) {
@@ -32,7 +67,7 @@ fn assert_safe_retry(error: DaemonError, expected: bool) {
 #[tokio::test]
 async fn owner_cloud_temporary_http_and_connection_failures_remain_retryable() {
     for status in [408, 429, 500, 503, 403] {
-        let (profile, server) = cloud_fixture(status).await;
+        let (profile, hits, server) = cloud_fixture(status).await;
         let result = kernel_cloud_request::<Directory>(
             &profile,
             "/v1/owner-managed-context-tickets/peers",
@@ -40,6 +75,16 @@ async fn owner_cloud_temporary_http_and_connection_failures_remain_retryable() {
         )
         .await;
         server.abort();
+        let expected_hits = if status == 429 {
+            1 + crate::runtime::cloud_api_client::CLOUD_HTTP_MAX_429_RETRIES
+        } else {
+            1
+        };
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            expected_hits,
+            "unexpected attempt count for HTTP {status}"
+        );
         assert_safe_retry(result.err().unwrap(), status != 403);
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -66,7 +111,7 @@ async fn owner_cloud_temporary_http_and_connection_failures_remain_retryable() {
 #[tokio::test]
 async fn owner_cloud_export_propagates_temporary_consumed_binding_failure() {
     for status in [429, 503] {
-        let (mut profile, server) = cloud_fixture(status).await;
+        let (mut profile, hits, server) = cloud_fixture(status).await;
         profile.realm_id = "realm".into();
         profile.machine_id = Some("source-machine".into());
         let mut config = DaemonConfig::for_tests();
@@ -102,6 +147,16 @@ async fn owner_cloud_export_propagates_temporary_consumed_binding_failure() {
         .await
         .expect_err("outage must not authorize");
         server.abort();
+        let expected_hits = if status == 429 {
+            1 + crate::runtime::cloud_api_client::CLOUD_HTTP_MAX_429_RETRIES
+        } else {
+            1
+        };
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            expected_hits,
+            "unexpected attempt count for HTTP {status}"
+        );
         assert_safe_retry(error, true);
     }
 }

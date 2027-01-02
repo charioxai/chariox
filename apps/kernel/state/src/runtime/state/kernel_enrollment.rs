@@ -58,29 +58,12 @@ pub struct Waiting {
     pub expires_at: String,
 }
 
-pub fn cloud_call(
-    profile: &crate::config::PersistedCloudRelayProfile,
-    method: &str,
+fn decode_enrollment_response(
+    api_url: &str,
     path_and_query: &str,
-    body: Option<serde_json::Value>,
+    sent: Result<ureq::Response, Box<ureq::Error>>,
 ) -> Result<serde_json::Value, DaemonError> {
-    crate::boundary_helpers::admit_api_url(&profile.api_url)?;
-    let credential = profile.kernel_credential.as_deref().unwrap_or_default();
-    let request = crate::outbound_dial::agent_builder()
-        .redirects(0)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .request(
-            method,
-            &format!("{}{path_and_query}", profile.api_url.trim_end_matches('/')),
-        )
-        .set("x-chariox-kernel-credential", credential);
-    let sent = match body {
-        Some(body) => request
-            .set("content-type", "application/json")
-            .send_string(&body.to_string()),
-        None => request.call(),
-    };
+    let sent = sent.map_err(|e| *e);
     let route = path_and_query.split('?').next().unwrap_or_default();
     match sent {
         // Cloud never redirects its API, so a redirect is a gate in front of it.
@@ -94,7 +77,7 @@ pub fn cloud_call(
                 "enrollment_unreachable",
                 format!(
                     "Chariox Cloud at {} sent {route} to a sign-in page at {target} instead of answering, so this kernel cannot approve kernels there; whoever runs that Cloud must let kernels reach {route} without a browser sign-in",
-                    profile.api_url
+                    api_url
                 ),
             ))
         }
@@ -118,7 +101,7 @@ pub fn cloud_call(
                     "enrollment_unreachable",
                     format!(
                         "Chariox Cloud at {} answered {route} with HTTP {status} {content_type} instead of its JSON, so this kernel cannot approve kernels there; check that this address serves Chariox Cloud's {route}",
-                        profile.api_url
+                        api_url
                     ),
                 )
             })
@@ -164,14 +147,43 @@ pub async fn blocking_call(
     path_and_query: String,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, DaemonError> {
-    tokio::task::spawn_blocking(move || cloud_call(&profile, method, &path_and_query, body))
-        .await
-        .map_err(|_| {
-            enrollment_error(
-                "enrollment_unavailable",
-                "Chariox did not answer; ask again in a moment",
-            )
-        })?
+    crate::boundary_helpers::admit_api_url(&profile.api_url)?;
+    let credential = profile.kernel_credential.clone().unwrap_or_default();
+    let url = format!("{}{path_and_query}", profile.api_url.trim_end_matches('/'));
+    let serialized = body.map(|value| value.to_string());
+    let req_url = url.clone();
+    let api_url_for_decode = profile.api_url.clone();
+    let path_for_decode = path_and_query.clone();
+    crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+        &url,
+        crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
+            crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+        ),
+        "kernel enrollment",
+        move || {
+            let request = crate::outbound_dial::agent_builder()
+                .redirects(0)
+                .timeout(Duration::from_secs(30))
+                .build()
+                .request(method, &req_url)
+                .set("x-chariox-kernel-credential", &credential);
+            match &serialized {
+                Some(payload) => request
+                    .set("content-type", "application/json")
+                    .send_string(payload),
+                None => request.call(),
+            }
+            .map_err(Box::new)
+        },
+        move |sent| decode_enrollment_response(&api_url_for_decode, &path_for_decode, sent),
+    )
+    .await
+    .map_err(|_| {
+        enrollment_error(
+            "enrollment_unavailable",
+            "Chariox did not answer; ask again in a moment",
+        )
+    })?
 }
 
 pub fn normalized_code(value: &str) -> Option<String> {

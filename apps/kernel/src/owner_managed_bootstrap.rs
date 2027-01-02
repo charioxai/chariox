@@ -132,29 +132,42 @@ async fn enrollment_exchange<T: DeserializeOwned + Send + 'static>(
     expected_status: u16,
     body: Value,
 ) -> Result<T, DaemonError> {
-    tokio::task::spawn_blocking(move || {
-        let response = crate::outbound_dial::agent_builder()
-            .redirects(0)
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .post(&format!("{api_url}{path}"))
-            .set("content-type", "application/json")
-            .send_string(&body.to_string())
-            .map_err(|_| error())?;
-        if response.status() != expected_status {
-            return Err(error());
-        }
-        let mut bytes = Zeroizing::new(Vec::new());
-        response
-            .into_reader()
-            .take(65537)
-            .read_to_end(&mut bytes)
-            .map_err(|_| error())?;
-        if bytes.len() > 65536 {
-            return Err(error());
-        }
-        serde_json::from_slice(&bytes).map_err(|_| error())
-    })
+    let url = format!("{api_url}{path}");
+    let serialized = body.to_string();
+    let req_url = url.clone();
+    crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+        &url,
+        crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
+            crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+        ),
+        "owner managed bootstrap",
+        move || {
+            crate::outbound_dial::agent_builder()
+                .redirects(0)
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .post(&req_url)
+                .set("content-type", "application/json")
+                .send_string(&serialized)
+                .map_err(Box::new)
+        },
+        move |result| {
+            let response = result.map_err(|_| error())?;
+            if response.status() != expected_status {
+                return Err(error());
+            }
+            let mut bytes = Zeroizing::new(Vec::new());
+            response
+                .into_reader()
+                .take(65537)
+                .read_to_end(&mut bytes)
+                .map_err(|_| error())?;
+            if bytes.len() > 65536 {
+                return Err(error());
+            }
+            serde_json::from_slice(&bytes).map_err(|_| error())
+        },
+    )
     .await
     .map_err(|_| error())?
 }

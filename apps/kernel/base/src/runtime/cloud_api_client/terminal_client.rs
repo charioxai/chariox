@@ -7,7 +7,8 @@ use crate::error::DaemonError;
 
 use super::{
     issue_cloud_account_client_runtime_token, issue_cloud_runtime_token, post_cloud_json,
-    request_account_pairing_token, CloudRuntimeTokenRequestOptions, CloudRuntimeTokenResponse,
+    request_account_pairing_token, CloudHttpPriority, CloudRuntimeTokenRequestOptions,
+    CloudRuntimeTokenResponse,
 };
 
 #[derive(Default)]
@@ -52,6 +53,7 @@ pub async fn issue_cloud_terminal_client_token(
                 allow_unpaired_client_subject: true,
                 allowed_targets: Some(vec![target_daemon_id.to_string()]),
                 public_key_thumbprint: Some(key),
+                priority: CloudHttpPriority::Immediate,
                 ..Default::default()
             },
         )
@@ -112,6 +114,7 @@ pub async fn issue_cloud_terminal_client_token(
         allowed_targets: Some(vec![target_daemon_id.to_string()]),
         session_id: options.session_id,
         public_key_thumbprint: options.public_key_thumbprint,
+        priority: CloudHttpPriority::Immediate,
         ..CloudRuntimeTokenRequestOptions::default()
     };
     let issued = if account_authority {

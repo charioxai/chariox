@@ -71,29 +71,58 @@ fn ticket_request_body() -> serde_json::Value {
     json!({"purpose":"owner_managed_machine","ttl_seconds":TICKET_SECONDS})
 }
 
-fn issue_blocking(
+async fn issue_ticket(
     profile: &crate::config::PersistedCloudRelayProfile,
 ) -> Result<Ticket, DaemonError> {
     crate::boundary_helpers::admit_api_url(&profile.api_url)?;
-    let credential = profile.kernel_credential.as_deref().unwrap_or_default();
-    let response = crate::outbound_dial::agent_builder()
-        .redirects(0)
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .post(&format!("{}/v1/kernel-enrollment-tickets", profile.api_url.trim_end_matches('/')))
-        .set("x-chariox-kernel-credential", credential)
-        .set("content-type", "application/json")
-        .send_string(&ticket_request_body().to_string())
-        .map_err(|_| error("Chariox refused to issue an enrollment ticket; check this kernel's sign-in and retry"))?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    response
-        .into_reader()
-        .take(8193)
-        .read_to_end(&mut bytes)
-        .map_err(|_| error("the enrollment ticket response was unreadable"))?;
-    if bytes.len() > 8192 {
-        return Err(error("the enrollment ticket response was too large"));
-    }
+    let credential = profile.kernel_credential.clone().unwrap_or_default();
+    let url = format!(
+        "{}/v1/kernel-enrollment-tickets",
+        profile.api_url.trim_end_matches('/')
+    );
+    let body = ticket_request_body().to_string();
+    let req_url = url.clone();
+    let bytes = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+        &url,
+        crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
+            crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+        ),
+        "own machine enrollment",
+        move || {
+            crate::outbound_dial::agent_builder()
+                .redirects(0)
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .post(&req_url)
+                .set("x-chariox-kernel-credential", &credential)
+                .set("content-type", "application/json")
+                .send_string(&body)
+                .map_err(Box::new)
+        },
+        |result| {
+            let response = result.map_err(|_| {
+                error(
+                    "Chariox refused to issue an enrollment ticket; check this kernel's sign-in and retry",
+                )
+            })?;
+            let mut bytes = Zeroizing::new(Vec::new());
+            response
+                .into_reader()
+                .take(8193)
+                .read_to_end(&mut bytes)
+                .map_err(|_| error("the enrollment ticket response was unreadable"))?;
+            if bytes.len() > 8192 {
+                return Err(error("the enrollment ticket response was too large"));
+            }
+            Ok(bytes)
+        },
+    )
+    .await
+    .map_err(|_| {
+        error(
+            "Chariox refused to issue an enrollment ticket; check this kernel's sign-in and retry",
+        )
+    })??;
     // Parse the public ID on its own: a malformed ticket must still be revoked.
     let issued = serde_json::from_slice::<IssuedId>(&bytes)
         .ok()
@@ -103,34 +132,48 @@ fn issue_blocking(
         Ok(ticket) => Ok(ticket),
         Err(_) => {
             if let Some(id) = issued {
-                revoke_blocking(profile, &id)?;
+                revoke_ticket(profile, &id).await?;
             }
             Err(error("the enrollment ticket response was invalid"))
         }
     }
 }
 
-fn revoke_blocking(
+async fn revoke_ticket(
     profile: &crate::config::PersistedCloudRelayProfile,
     id: &str,
 ) -> Result<(), DaemonError> {
-    let credential = profile.kernel_credential.as_deref().unwrap_or_default();
-    let response = crate::outbound_dial::agent_builder()
-        .redirects(0)
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .delete(&format!(
-            "{}/v1/kernel-enrollment-tickets/{}",
-            profile.api_url.trim_end_matches('/'),
-            crate::runtime::cloud_api_client::cloud_url_component(id)
-        ))
-        .set("x-chariox-kernel-credential", credential)
-        .call();
-    match response {
-        Ok(r) if matches!(r.status(), 200 | 204) => Ok(()),
-        Err(ureq::Error::Status(404, _)) => Ok(()),
-        _ => Err(error("the unusable enrollment ticket could not be revoked; revoke it in Chariox before retrying")),
-    }
+    let credential = profile.kernel_credential.clone().unwrap_or_default();
+    let url = format!(
+        "{}/v1/kernel-enrollment-tickets/{}",
+        profile.api_url.trim_end_matches('/'),
+        crate::runtime::cloud_api_client::cloud_url_component(id)
+    );
+    let req_url = url.clone();
+    crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+        &url,
+        crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
+            crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
+        ),
+        "own machine enrollment",
+        move || {
+            crate::outbound_dial::agent_builder()
+                .redirects(0)
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .delete(&req_url)
+                .set("x-chariox-kernel-credential", &credential)
+                .call()
+                .map_err(Box::new)
+        },
+        |response| match response {
+            Ok(r) if matches!(r.status(), 200 | 204) => Ok(()),
+            Err(err) if matches!(*err, ureq::Error::Status(404, _)) => Ok(()),
+            _ => Err(error("the unusable enrollment ticket could not be revoked; revoke it in Chariox before retrying")),
+        },
+    )
+    .await
+    .map_err(|_| error("the unusable enrollment ticket could not be revoked; revoke it in Chariox before retrying"))?
 }
 
 fn quote(value: &str) -> String {
@@ -190,10 +233,10 @@ fn checked_expiry(expires_at: &str, now: chrono::DateTime<chrono::Utc>) -> Resul
     Ok(())
 }
 
-fn issue_command(
+async fn issue_command(
     profile: &crate::config::PersistedCloudRelayProfile,
 ) -> Result<OwnMachineEnrollmentCommand, DaemonError> {
-    let ticket = issue_blocking(profile)?;
+    let ticket = issue_ticket(profile).await?;
     let built = checked_expiry(&ticket.expires_at, chrono::Utc::now()).and_then(|()| {
         let install_url = ticket
             .setup_install_url
@@ -207,7 +250,7 @@ fn issue_command(
             expires_at: ticket.expires_at.clone(),
         }),
         Err(refused) => {
-            revoke_blocking(profile, &ticket.ticket_id)?;
+            revoke_ticket(profile, &ticket.ticket_id).await?;
             Err(refused)
         }
     }
@@ -219,9 +262,7 @@ pub async fn execute(
     _request: crate::local::IssueOwnMachineEnrollmentRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let profile = owner_profile(&config, command)?.clone();
-    let enrollment = tokio::task::spawn_blocking(move || issue_command(&profile))
-        .await
-        .map_err(|_| error("the enrollment task failed"))??;
+    let enrollment = issue_command(&profile).await?;
     Ok(LocalDaemonResponse::OwnMachineEnrollment { enrollment })
 }
 

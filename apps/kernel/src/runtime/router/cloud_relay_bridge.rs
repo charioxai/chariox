@@ -116,6 +116,11 @@ impl CommandRouter {
                 }
                 Ok(())
             }
+            Err(DaemonError::LocalTransport { message, .. })
+                if message.contains("superseded by a newer periodic Cloud request") =>
+            {
+                Ok(())
+            }
             Err(error) => {
                 if let Some(removal) =
                     record_cloud_kernel_removal(&self.runtime_state, profile, &error).await?
