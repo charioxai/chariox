@@ -1464,6 +1464,30 @@ export default handlers;
     assert!(add.ok, "{add:?}");
     assert_eq!(add.payload, serde_json::json!({"meals":["Mango"]}));
 
+    let edit = "Change the heading in my Nutrition App.";
+    {
+        let mut app = app.lock().await;
+        app.prompt_owner_complete_active_prompt_only(room.id(), agent.id())
+            .unwrap();
+        app.submit_prompt(
+            room.id(),
+            attachment.id(),
+            Some(agent.id()),
+            edit,
+            Vec::new(),
+        )
+        .unwrap();
+    }
+    let resume = state
+        .dispatch_authenticated_runtime_tool_call(
+            auth,
+            "app_create",
+            serde_json::json!({"name":"Nutrition","request":edit,"app_id":manifest.app_id}),
+        )
+        .await
+        .expect("a new turn should open the installed personal project");
+    assert_eq!(resume.payload["directory"], first.payload["directory"]);
+    let request = serde_json::json!({"request":edit,"app_id":manifest.app_id});
     std::fs::write(
         source.join("bundle/ui/view.js"),
         "document.getElementById('app').textContent = 'New meals';",
@@ -1490,6 +1514,28 @@ export default handlers;
         .unwrap();
     assert!(list.ok, "{list:?}");
     assert_eq!(list.payload, add.payload);
+
+    // Changing the same App to request additional access needs the usual Inbox decision.
+    let mut extra = serde_json::to_value(&manifest).unwrap();
+    extra["capabilities"] = serde_json::json!({"clipboard":["read"]});
+    std::fs::write(&file, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let review = build(request.clone()).await.unwrap();
+    let update_id = review.payload["AppInstallOperationStatus"]["operation"]["request_id"]
+        .as_str()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            state.app_control().installs().pump(state).await;
+            let op = store.first_app_install_status(owner, update_id).unwrap();
+            assert!(!op.approved, "extra rights must not inherit owner-turn consent");
+            if op.interaction_id.is_some() {
+                assert_eq!(op.phase, crate::durable_state::app_installation_operations::InstallPhase::AwaitingApproval);
+                break;
+            }
+            assert!(op.failure.is_none(), "{:?}", op.failure);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }).await.expect("missing permission request");
     assert!(!state.app_dev_push_available(&agent).unwrap());
     app.lock()
         .await
