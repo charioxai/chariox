@@ -3,6 +3,10 @@
 // Shared iOS-style Contacts view (row 1145): renders identically as the Contacts tab inside the
 // Phone app and as the standalone Contacts app, over the person's contacts (`PersonContacts`).
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { FileInput } from "../../../design-system/FileInput.js"
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { SearchInput } from "../../../design-system/SearchInput.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import {
   CONTACT_INDEX_LETTERS,
   contactDisplayName,
@@ -295,9 +299,9 @@ const ContactsScreens = memo(function ContactsScreens({
         <div className="contacts-root" data-contacts-view data-mode={mode}>
           <div className="contacts-empty-box">
             <p>This contact is no longer here.</p>
-            <button type="button" className="contacts-pill-btn" onClick={leaveDetail}>
+            <OpenArea className="contacts-pill-btn" onClick={leaveDetail}>
               {initialDetailId ? "Back to Recents" : "Back to Contacts"}
-            </button>
+            </OpenArea>
           </div>
         </div>
       )
@@ -307,7 +311,7 @@ const ContactsScreens = memo(function ContactsScreens({
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
-            <button type="button" className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</button>
+            <OpenArea className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</OpenArea>
           </div>
         ) : null}
         <ContactDetailView
@@ -333,7 +337,7 @@ const ContactsScreens = memo(function ContactsScreens({
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
-            <button type="button" className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</button>
+            <OpenArea className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</OpenArea>
           </div>
         ) : null}
         <ContactEditorView
@@ -357,7 +361,7 @@ const ContactsScreens = memo(function ContactsScreens({
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
-            <button type="button" className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</button>
+            <OpenArea className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</OpenArea>
           </div>
         ) : null}
         <ContactPairsView pairs={pairs} busy={busy} onBack={() => setScreen({ kind: "list" })} onAnswer={handleAnswerPair} />
@@ -371,7 +375,7 @@ const ContactsScreens = memo(function ContactsScreens({
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
-            <button type="button" className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</button>
+            <OpenArea className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</OpenArea>
           </div>
         ) : null}
         <ContactImportPreviewView
@@ -388,21 +392,19 @@ const ContactsScreens = memo(function ContactsScreens({
   const myCard = allGrouped.myCard
   const menu = (
     <div ref={menuRef} className="contacts-menu-anchor">
-      <button
-        type="button"
+      <ToolbarButton
         className="contacts-circle-btn"
         data-action="contacts-menu"
-        aria-label="Contacts actions"
+        label="Contacts actions"
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         onClick={() => setMenuOpen(open => !open)}
       >
         <Icon name="more-vertical" />
-      </button>
+      </ToolbarButton>
       {menuOpen ? (
         <div className="contacts-menu-popover" role="menu" aria-label="Contacts actions">
-          <button
-            type="button"
+          <OpenArea
             role="menuitem"
             className="contacts-menu-item"
             data-action="contacts-import"
@@ -414,9 +416,8 @@ const ContactsScreens = memo(function ContactsScreens({
           >
             <Icon name="upload" />
             <span>Import…</span>
-          </button>
-          <button
-            type="button"
+          </OpenArea>
+          <OpenArea
             role="menuitem"
             className="contacts-menu-item"
             data-action="contacts-export"
@@ -425,10 +426,9 @@ const ContactsScreens = memo(function ContactsScreens({
           >
             <Icon name="download" />
             <span>Export… (.vcf)</span>
-          </button>
+          </OpenArea>
           {data.book?.state === "taken_over" || data.book?.state === "many_gone" ? (
-            <button
-              type="button"
+            <OpenArea
               role="menuitem"
               className="contacts-menu-item"
               data-action="contacts-book-put-back"
@@ -440,10 +440,9 @@ const ContactsScreens = memo(function ContactsScreens({
             >
               <Icon name="history" />
               <span>Restore phone's address book…</span>
-            </button>
+            </OpenArea>
           ) : data.book?.state === "put_back" ? (
-            <button
-              type="button"
+            <OpenArea
               role="menuitem"
               className="contacts-menu-item"
               data-action="contacts-book-take-over"
@@ -455,7 +454,7 @@ const ContactsScreens = memo(function ContactsScreens({
             >
               <Icon name="people" />
               <span>Add phone's address book</span>
-            </button>
+            </OpenArea>
           ) : null}
         </div>
       ) : null}
@@ -465,9 +464,8 @@ const ContactsScreens = memo(function ContactsScreens({
   return (
     <div ref={listRootRef} className="contacts-root" data-contacts-view data-phone-contacts data-mode={mode}>
 
-      <input
+      <FileInput
         ref={fileInputRef}
-        type="file"
         accept=".vcf,text/vcard,text/x-vcard"
         hidden
         data-contacts-import-input
@@ -481,15 +479,14 @@ const ContactsScreens = memo(function ContactsScreens({
       <header className="contacts-header">
         <div className="contacts-header-left">
           {onBack ? (
-            <button
-              type="button"
+            <ToolbarButton
               className="contacts-circle-btn"
               data-action="contacts-list-back"
-              aria-label="Back"
+              label="Back"
               onClick={onBack}
             >
               <Icon name="chevron" className="contacts-back-icon" />
-            </button>
+            </ToolbarButton>
           ) : menu}
         </div>
 
@@ -497,11 +494,10 @@ const ContactsScreens = memo(function ContactsScreens({
 
         <div className="contacts-header-right">
           {onBack ? menu : null}
-          <button
-            type="button"
+          <ToolbarButton
             className="contacts-circle-btn"
             data-action="contacts-create"
-            aria-label="New Contact"
+            label="New Contact"
             disabled={busy || !data.client}
             onClick={() => {
               setActionError(null)
@@ -509,14 +505,14 @@ const ContactsScreens = memo(function ContactsScreens({
             }}
           >
             <Icon name="plus" />
-          </button>
+          </ToolbarButton>
         </div>
       </header>
 
       {actionError ? (
         <div className="contacts-notice" data-tone="danger" role="alert" data-contacts-error>
           <span>{actionError}</span>
-          <button type="button" className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</button>
+          <OpenArea className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</OpenArea>
         </div>
       ) : null}
 
@@ -533,9 +529,8 @@ const ContactsScreens = memo(function ContactsScreens({
             This phone's address book becomes as it was before Chariox, and later changes are no longer shared with it. The contacts here stay.
           </span>
           <div className="contacts-notice-actions">
-            <button type="button" className="contacts-pill-btn" disabled={busy} onClick={() => setConfirmPutBack(false)}>Cancel</button>
-            <button
-              type="button"
+            <OpenArea className="contacts-pill-btn" disabled={busy} onClick={() => setConfirmPutBack(false)}>Cancel</OpenArea>
+            <OpenArea
               className="contacts-pill-btn"
               data-action="contacts-book-confirm-put-back"
               data-primary="true"
@@ -546,7 +541,7 @@ const ContactsScreens = memo(function ContactsScreens({
               })}
             >
               Restore
-            </button>
+            </OpenArea>
           </div>
         </div>
       ) : null}
@@ -556,7 +551,7 @@ const ContactsScreens = memo(function ContactsScreens({
           <span>
             {keptAfterUndo === 1 ? "1 imported contact stays: it was" : `${keptAfterUndo} imported contacts stay: they were`} changed since.
           </span>
-          <button type="button" className="contacts-pill-btn" onClick={() => setKeptAfterUndo(0)}>Dismiss</button>
+          <OpenArea className="contacts-pill-btn" onClick={() => setKeptAfterUndo(0)}>Dismiss</OpenArea>
         </div>
       ) : null}
 
@@ -566,8 +561,7 @@ const ContactsScreens = memo(function ContactsScreens({
             Imported {lastImport.created} new{lastImport.merged > 0 ? `, ${lastImport.merged} merged` : ""}.
           </span>
           <div className="contacts-notice-actions">
-            <button
-              type="button"
+            <OpenArea
               className="contacts-pill-btn"
               data-action="contacts-undo-import"
               data-primary="true"
@@ -575,15 +569,14 @@ const ContactsScreens = memo(function ContactsScreens({
               onClick={handleUndoImport}
             >
               Undo
-            </button>
-            <button
-              type="button"
+            </OpenArea>
+            <ToolbarButton
               className="contacts-circle-btn"
-              aria-label="Dismiss"
+              label="Dismiss"
               onClick={() => setLastImport(null)}
             >
               <Icon name="close" />
-            </button>
+            </ToolbarButton>
           </div>
         </div>
       ) : null}
@@ -592,9 +585,8 @@ const ContactsScreens = memo(function ContactsScreens({
         <div className="contacts-search-bar" data-contacts-search-bar>
           <div className="contacts-search-field">
             <Icon name="search" />
-            <input
+            <SearchInput
               ref={searchInputRef}
-              type="search"
               className="contacts-search-input"
               aria-label="Search contacts"
               placeholder="Search"
@@ -602,18 +594,16 @@ const ContactsScreens = memo(function ContactsScreens({
               onChange={event => setQuery(event.target.value)}
             />
             {query ? (
-              <button
-                type="button"
+              <ToolbarButton
                 className="contacts-search-clear"
-                aria-label="Clear search"
+                label="Clear search"
                 onClick={() => setQuery("")}
               >
                 <Icon name="close" />
-              </button>
+              </ToolbarButton>
             ) : null}
           </div>
-          <button
-            type="button"
+          <OpenArea
             className="contacts-pill-btn"
             data-action="contacts-search-cancel"
             onClick={() => {
@@ -622,15 +612,14 @@ const ContactsScreens = memo(function ContactsScreens({
             }}
           >
             Cancel
-          </button>
+          </OpenArea>
         </div>
       ) : null}
 
       <div className="contacts-list-wrap">
         <div ref={scrollRef} className="contacts-scroll" data-contacts-scroll>
           {!isSearching && !(data.loading && data.contacts.length === 0) ? (
-            <button
-              type="button"
+            <OpenArea
               className="contacts-mycard-btn"
               data-contacts-mycard={myCard ? myCard.id : "empty"}
               disabled={!data.client}
@@ -649,12 +638,11 @@ const ContactsScreens = memo(function ContactsScreens({
                 </span>
                 <span className="contacts-mycard-sub">My Card</span>
               </span>
-            </button>
+            </OpenArea>
           ) : null}
 
           {!isSearching && pairs.length > 0 ? (
-            <button
-              type="button"
+            <OpenArea
               className="contacts-row"
               data-action="contacts-open-pairs"
               onClick={() => setScreen({ kind: "pairs" })}
@@ -665,7 +653,7 @@ const ContactsScreens = memo(function ContactsScreens({
                 </span>
               </span>
               <Icon name="chevron" />
-            </button>
+            </OpenArea>
           ) : null}
 
           {!isSearching && grouped.favorites.length > 0 ? (
@@ -673,16 +661,15 @@ const ContactsScreens = memo(function ContactsScreens({
               <div className="contacts-section-letter">Favourites</div>
               <div className="contacts-favorites-row">
                 {grouped.favorites.map(contact => (
-                  <button
+                  <OpenArea
                     key={contact.id}
-                    type="button"
                     className="contacts-favorite-chip"
                     data-contact-favorite={contact.id}
                     onClick={() => openDetail(contact)}
                   >
                     <ContactAvatar contact={contact} size="xs" />
                     <span>{contactDisplayName(contact)}</span>
-                  </button>
+                  </OpenArea>
                 ))}
               </div>
             </section>
@@ -700,14 +687,13 @@ const ContactsScreens = memo(function ContactsScreens({
             <div className="contacts-empty-box" data-phone-contacts-empty>
               <p>{isSearching ? "No matching contacts." : "No contacts yet."}</p>
               {!isSearching && data.client ? (
-                <button
-                  type="button"
+                <OpenArea
                   className="contacts-pill-btn"
                   data-action="contacts-empty-import"
                   onClick={() => fileInputRef.current?.click()}
                 >
                   Import from iPhone or Android (.vcf)
-                </button>
+                </OpenArea>
               ) : null}
             </div>
           ) : (
@@ -723,9 +709,8 @@ const ContactsScreens = memo(function ContactsScreens({
                   {section.contacts.map(contact => {
                     const display = contactDisplayName(contact)
                     return (
-                      <button
+                      <OpenArea
                         key={contact.id}
-                        type="button"
                         role="listitem"
                         className="contacts-row"
                         data-phone-contact={contact.id}
@@ -743,7 +728,7 @@ const ContactsScreens = memo(function ContactsScreens({
                             <Icon name="star" />
                           </span>
                         ) : null}
-                      </button>
+                      </OpenArea>
                     )
                   })}
                 </section>
@@ -771,32 +756,30 @@ const ContactsScreens = memo(function ContactsScreens({
             }}
           >
             {CONTACT_INDEX_LETTERS.map(letter => (
-              <button
+              <ToolbarButton
                 key={letter}
-                type="button"
                 className="contacts-index-btn"
                 data-index-letter={letter}
                 data-has-items={grouped.availableLetters.has(letter) ? "true" : "false"}
-                aria-label={`Jump to ${letter}`}
+                label={`Jump to ${letter}`}
                 onClick={() => jumpToLetter(letter)}
               >
                 {letter}
-              </button>
+              </ToolbarButton>
             ))}
           </nav>
         ) : null}
       </div>
 
       {mode === "standalone" && !searchOpen ? (
-        <button
-          type="button"
+        <ToolbarButton
           className="contacts-standalone-search-fab"
           data-action="contacts-open-search"
-          aria-label="Search contacts"
+          label="Search contacts"
           onClick={() => setSearchOpen(true)}
         >
           <Icon name="search" />
-        </button>
+        </ToolbarButton>
       ) : null}
     </div>
   )
