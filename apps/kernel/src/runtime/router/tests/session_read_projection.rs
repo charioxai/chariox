@@ -1283,14 +1283,16 @@ async fn row2841_frozen_sqlite_and_fenced_writer_still_serve_read_only_queries_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn row2841_persist_current_local_agent_profile_does_not_hold_agent_store_lock_or_starve_tokio_worker(
 ) {
-    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
     let (_session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(CreateSessionRequest::new("workspace", "worktree"))
         .expect("session should be created");
     let agent_id = agent.id().to_string();
+    let provider = agent.provider().to_string();
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 16);
 
-    // Hold the durable SQLite connection so persist_agent_profile_record blocks on the writer.
+    // Hold the durable SQLite connection so writer commits stall while enqueues succeed.
     let store = router.runtime_state().durable_state_store().clone();
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1309,19 +1311,45 @@ async fn row2841_persist_current_local_agent_profile_does_not_hold_agent_store_l
         owned.persist_current_local_agent_profile(&persist_agent_id)
     });
 
-    // Wait briefly so persist_current_local_agent_profile is blocked in persist_agent_profile_record,
-    // then verify agent_store is NOT held across the durable write.
+    // Wait briefly so persist_current_local_agent_profile has enqueued under agent_store.read(),
+    // dropped the lock, and is waiting on the stalled durable writer. A concurrent native
+    // confirmation must acquire agent_store.write() immediately, enqueue after agent.updated,
+    // and survive restart without being overwritten by the older agent.updated record.
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     let agent_store = router.runtime_state().owned.agent_store.clone();
+    let durable_store = router.runtime_state().durable_state_store().clone();
+    let concurrent_agent_id = agent_id.clone();
+    let concurrent_provider = provider.clone();
+    let (native_enqueued_tx, native_enqueued_rx) = std::sync::mpsc::channel();
+    let native_handle = tokio::task::spawn_blocking(move || {
+        let result = agent_store.set_agent_runtime_profile_durably(
+            &durable_store,
+            &concurrent_agent_id,
+            &concurrent_provider,
+            Some("concurrent-confirmed-model".to_string()),
+            None,
+            None,
+            crate::provider::ProviderResumeState::from_codex_thread_id("native-conv-row2841"),
+            Some("provider-run-row2841"),
+            Some("native confirmation during stalled persist"),
+        );
+        let _ = native_enqueued_tx.send(());
+        result
+    });
+
+    // Verify neither persist_current_local_agent_profile nor set_agent_runtime_profile_durably
+    // holds agent_store across durable writer waiting.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let probe_store = router.runtime_state().owned.agent_store.clone();
     let lock_acquired = tokio::time::timeout(
         std::time::Duration::from_millis(500),
         tokio::task::spawn_blocking(move || {
-            let guard = agent_store.write();
+            let guard = probe_store.write();
             drop(guard);
         }),
     )
     .await
-    .expect("agent_store write lock must not block while persist_current_local_agent_profile waits on durable writer");
+    .expect("agent_store write lock must not block while durable profile commits wait on writer");
     lock_acquired.expect("agent_store write lock task should join");
 
     let _ = release_tx.send(());
@@ -1333,4 +1361,27 @@ async fn row2841_persist_current_local_agent_profile_does_not_hold_agent_store_l
         .expect("persist task should join")
         .expect("persist_current_local_agent_profile should succeed");
     assert_eq!(persisted.id(), agent_id);
+
+    let native_updated = tokio::time::timeout(std::time::Duration::from_secs(3), native_handle)
+        .await
+        .expect("native confirmation must finish once durable writer unblocks")
+        .expect("native confirmation task should join")
+        .expect("set_agent_runtime_profile_durably should succeed");
+    assert_eq!(native_updated.model(), Some("concurrent-confirmed-model"));
+    let _ = native_enqueued_rx.recv();
+
+    // Restart from durable SQLite and verify the native confirmation's model and conversation
+    // binding are preserved (FIFO order kept agent.updated ahead of agent.runtime_profile_updated).
+    drop(router);
+    let restarted = DaemonApp::bootstrap(config).expect("daemon should restart from durable state");
+    let replayed = restarted
+        .agents()
+        .get_agent(&agent_id)
+        .expect("restarted daemon should replay agent");
+    assert_eq!(replayed.model(), Some("concurrent-confirmed-model"));
+    assert_eq!(
+        replayed.provider_resume_state().codex_thread_id(),
+        Some("native-conv-row2841"),
+        "native conversation binding must survive restart after concurrent profile persist"
+    );
 }

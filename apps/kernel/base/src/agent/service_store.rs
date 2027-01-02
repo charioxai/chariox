@@ -144,19 +144,23 @@ impl AgentServiceStore {
         old: &str,
         stored: &AgentInstance,
     ) -> Result<(), DaemonError> {
-        let mut agents = self.write();
-        agents.enroll_agent_owner(stored.id(), old, stored.owner_user_id());
-        match agents.get_agent(stored.id()) {
-            Ok(current) if current != *stored => durable_state_store
-                .append_event(
+        let pending = {
+            let mut agents = self.write();
+            agents.enroll_agent_owner(stored.id(), old, stored.owner_user_id());
+            match agents.get_agent(stored.id()) {
+                Ok(current) if current != *stored => Some(durable_state_store.enqueue_event(
                     "agent.updated",
                     Some(stored.id().to_owned()),
                     serde_json::json!({ "agent": &current }),
-                )
-                .map(|_| ()),
-            // The same, or removed meanwhile.
-            _ => Ok(()),
+                )?),
+                // The same, or removed meanwhile.
+                _ => None,
+            }
+        };
+        if let Some(pending) = pending {
+            pending.wait()?;
         }
+        Ok(())
     }
 
     pub fn assign_missing_default_aliases(&self) -> usize {
@@ -415,12 +419,23 @@ impl AgentServiceStore {
         if let Some(reason) = reason {
             payload["reason"] = serde_json::Value::String(reason.to_string());
         }
-        if let Err(error) = durable_state_store.append_event(
+        let pending = match durable_state_store.enqueue_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             payload,
         ) {
-            agents.restore_agent(previous);
+            Ok(pending) => pending,
+            Err(error) => {
+                agents.restore_agent(previous);
+                return Err(error);
+            }
+        };
+        drop(agents);
+        if let Err(error) = pending.wait() {
+            let mut agents = self.write();
+            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
+                agents.restore_agent(previous);
+            }
             return Err(error);
         }
         Ok(updated)
@@ -509,12 +524,23 @@ impl AgentServiceStore {
         if updated == previous {
             return Ok(updated);
         }
-        if let Err(error) = durable_state_store.append_event(
+        let pending = match durable_state_store.enqueue_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated, "provider_run_id": run.id() }),
         ) {
-            agents.restore_agent(previous);
+            Ok(pending) => pending,
+            Err(error) => {
+                agents.restore_agent(previous);
+                return Err(error);
+            }
+        };
+        drop(agents);
+        if let Err(error) = pending.wait() {
+            let mut agents = self.write();
+            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
+                agents.restore_agent(previous);
+            }
             return Err(error);
         }
         Ok(updated)
@@ -546,12 +572,23 @@ impl AgentServiceStore {
         if updated == previous {
             return Ok(updated);
         }
-        if let Err(error) = durable_state_store.append_event(
+        let pending = match durable_state_store.enqueue_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated }),
         ) {
-            agents.restore_agent(previous);
+            Ok(pending) => pending,
+            Err(error) => {
+                agents.restore_agent(previous);
+                return Err(error);
+            }
+        };
+        drop(agents);
+        if let Err(error) = pending.wait() {
+            let mut agents = self.write();
+            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
+                agents.restore_agent(previous);
+            }
             return Err(error);
         }
         Ok(updated)
@@ -582,12 +619,23 @@ impl AgentServiceStore {
         if updated == previous {
             return Ok(updated);
         }
-        if let Err(error) = durable_state_store.append_event(
+        let pending = match durable_state_store.enqueue_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({ "agent": &updated, "provider_run_id": provider_run_id }),
         ) {
-            agents.restore_agent(previous);
+            Ok(pending) => pending,
+            Err(error) => {
+                agents.restore_agent(previous);
+                return Err(error);
+            }
+        };
+        drop(agents);
+        if let Err(error) = pending.wait() {
+            let mut agents = self.write();
+            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
+                agents.restore_agent(previous);
+            }
             return Err(error);
         }
         Ok(updated)
@@ -626,12 +674,23 @@ impl AgentServiceStore {
         if let Some(reason) = reason {
             payload["reason"] = serde_json::Value::String(reason.to_string());
         }
-        if let Err(error) = durable_state_store.append_event(
+        let pending = match durable_state_store.enqueue_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             payload,
         ) {
-            agents.restore_agent(previous);
+            Ok(pending) => pending,
+            Err(error) => {
+                agents.restore_agent(previous);
+                return Err(error);
+            }
+        };
+        drop(agents);
+        if let Err(error) = pending.wait() {
+            let mut agents = self.write();
+            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
+                agents.restore_agent(previous);
+            }
             return Err(error);
         }
         Ok(updated)
@@ -672,7 +731,7 @@ impl AgentServiceStore {
             .provider_resume_state()
             .without_provider_session_id(provider);
         let updated = agents.set_agent_provider_resume_state(agent_id, replacement_resume_state)?;
-        if let Err(error) = durable_state_store.append_event(
+        let pending = match durable_state_store.enqueue_event(
             "agent.runtime_profile_updated",
             Some(updated.id().to_string()),
             serde_json::json!({
@@ -681,7 +740,18 @@ impl AgentServiceStore {
                 "reason": reason,
             }),
         ) {
-            agents.restore_agent(previous);
+            Ok(pending) => pending,
+            Err(error) => {
+                agents.restore_agent(previous);
+                return Err(error);
+            }
+        };
+        drop(agents);
+        if let Err(error) = pending.wait() {
+            let mut agents = self.write();
+            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
+                agents.restore_agent(previous);
+            }
             return Err(error);
         }
         Ok(ProviderResumeClearOutcome::Cleared)
@@ -815,12 +885,23 @@ impl AgentServiceStore {
         let Some(updated) = agents.change_usage_limit_stop(agent_id, |_| next(&previous))? else {
             return Ok(None);
         };
-        if let Err(error) = durable_state_store.append_event(
+        let pending = match durable_state_store.enqueue_event(
             "agent.updated",
             Some(agent_id.to_string()),
             serde_json::json!({ "agent": &updated }),
         ) {
-            agents.restore_agent(previous);
+            Ok(pending) => pending,
+            Err(error) => {
+                agents.restore_agent(previous);
+                return Err(error);
+            }
+        };
+        drop(agents);
+        if let Err(error) = pending.wait() {
+            let mut agents = self.write();
+            if agents.get_agent(agent_id).is_ok_and(|cur| cur == updated) {
+                agents.restore_agent(previous);
+            }
             return Err(error);
         }
         Ok(Some(updated))

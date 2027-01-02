@@ -564,6 +564,36 @@ pub struct DurableStateEvent {
     pub payload: serde_json::Value,
 }
 
+/// An event already enqueued in FIFO order on the durable writer; callers can
+/// drop in-memory locks before waiting for the commit without losing ordering.
+pub struct PendingDurableEvent {
+    store: DurableKernelStateStore,
+    event_id: String,
+    kind: String,
+    subject_id: Option<String>,
+    timestamp_ms: u64,
+    payload: serde_json::Value,
+    response_rx: mpsc::Receiver<Result<u64, DurableWriteError>>,
+}
+
+impl PendingDurableEvent {
+    pub fn wait(self) -> Result<DurableStateEvent, DaemonError> {
+        let sequence = self.store.writer.finish_execute(self.response_rx)?;
+        let event = DurableStateEvent {
+            sequence,
+            event_id: self.event_id,
+            kind: self.kind,
+            subject_id: self.subject_id,
+            timestamp_ms: self.timestamp_ms,
+            payload: self.payload,
+        };
+        if self.store.appended_events.receiver_count() > 0 {
+            let _ = self.store.appended_events.send(event.clone());
+        }
+        Ok(event)
+    }
+}
+
 impl DurableStateEvent {
     /// The inbox owns queued messages. Ignore persisted copies of its Room
     /// projection before replay decodes any session.
@@ -1002,12 +1032,12 @@ impl DurableKernelStateStore {
         self.app_wake_poll_count.load(Ordering::Acquire)
     }
 
-    pub fn append_event(
+    pub fn enqueue_event(
         &self,
         kind: impl Into<String>,
         subject_id: Option<String>,
         payload: serde_json::Value,
-    ) -> Result<DurableStateEvent, DaemonError> {
+    ) -> Result<PendingDurableEvent, DaemonError> {
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", rand_suffix());
         let kind = kind.into();
@@ -1016,25 +1046,31 @@ impl DurableKernelStateStore {
                 operation: "durable_state.encode_event",
                 message: error.to_string(),
             })?;
-        let sequence = self.writer.execute(DurableWriteOperation::Event {
+        let response_rx = self.writer.enqueue_execute(DurableWriteOperation::Event {
             event_id: event_id.clone(),
             kind: kind.clone(),
             subject_id: subject_id.clone(),
             timestamp_ms,
             payload_json,
         })?;
-        let event = DurableStateEvent {
-            sequence,
+        Ok(PendingDurableEvent {
+            store: self.clone(),
             event_id,
             kind,
             subject_id,
             timestamp_ms,
             payload,
-        };
-        if self.appended_events.receiver_count() > 0 {
-            let _ = self.appended_events.send(event.clone());
-        }
-        Ok(event)
+            response_rx,
+        })
+    }
+
+    pub fn append_event(
+        &self,
+        kind: impl Into<String>,
+        subject_id: Option<String>,
+        payload: serde_json::Value,
+    ) -> Result<DurableStateEvent, DaemonError> {
+        self.enqueue_event(kind, subject_id, payload)?.wait()
     }
 
     /// Queues an event nobody waits for; it commits with the writer's next batch and is
@@ -2086,14 +2122,24 @@ impl DurableStateWriter {
         })
     }
 
-    pub fn execute(&self, operation: DurableWriteOperation) -> Result<u64, DaemonError> {
+    pub fn enqueue_execute(
+        &self,
+        operation: DurableWriteOperation,
+    ) -> Result<mpsc::Receiver<Result<u64, DurableWriteError>>, DaemonError> {
         let (response_tx, response_rx) = mpsc::channel();
         let observation = crate::runtime::request_metrics::RequestObservation::current();
         self.enqueue(DurableWriterRequest::Ordinary(DurableWriteRequest {
-            observation: observation.clone(),
+            observation,
             operation,
             response: response_tx,
         }))?;
+        Ok(response_rx)
+    }
+
+    pub fn finish_execute(
+        &self,
+        response_rx: mpsc::Receiver<Result<u64, DurableWriteError>>,
+    ) -> Result<u64, DaemonError> {
         // The commit includes an fsync. Hand this Tokio worker's queue to another
         // thread while waiting so a slow disk cannot stall unrelated tasks.
         let reply = self.await_response(response_rx);
@@ -2116,6 +2162,11 @@ impl DurableStateWriter {
                     message,
                 },
             })
+    }
+
+    pub fn execute(&self, operation: DurableWriteOperation) -> Result<u64, DaemonError> {
+        let response_rx = self.enqueue_execute(operation)?;
+        self.finish_execute(response_rx)
     }
 
     pub fn enqueue(&self, request: DurableWriterRequest) -> Result<(), DaemonError> {
