@@ -365,13 +365,13 @@ impl KernelRuntimeState {
 
     /// One durable urgent event per ended limit, to the nearest living ancestor: a reload, a
     /// restart or a repeated refusal re-reads the same occurrence instead of raising another.
-    pub async fn send_limit_ended_notice(
+    fn record_limit_ended_notice(
         &self,
         deadline: &AgentDeadline,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<Option<(String, String)>, DaemonError> {
         let child = self.owned.agent_store.get_agent(&deadline.agent_id)?;
         let Some(parent) = self.living_ancestor(&child) else {
-            return Ok(());
+            return Ok(None);
         };
         let source = format!("deadline:{}", deadline.agent_id);
         let occurrence_id = format!("{}:ended", deadline.deadline_ms);
@@ -403,9 +403,30 @@ impl KernelRuntimeState {
                 .durable_state_store
                 .agent_lifecycle(Operation::Occur(event))?;
         }
+        Ok(Some((deadline.session_id.clone(), parent.id().to_owned())))
+    }
+
+    /// Stores the durable limit-ended notice in line and delivers the parent's inbox in the
+    /// background so `tick_agent_deadlines` never holds `agent_deadline_edit` or the wake loop
+    /// across turn admission.
+    pub fn schedule_limit_ended_notice(&self, deadline: &AgentDeadline) -> Result<(), DaemonError> {
+        let Some((room, parent)) = self.record_limit_ended_notice(deadline)? else {
+            return Ok(());
+        };
+        self.schedule_inbox_delivery(room, parent);
+        Ok(())
+    }
+
+    pub async fn send_limit_ended_notice(
+        &self,
+        deadline: &AgentDeadline,
+    ) -> Result<(), DaemonError> {
+        let Some((room, parent)) = self.record_limit_ended_notice(deadline)? else {
+            return Ok(());
+        };
         // Boxed: the delivery of this notice can itself be refused by the parent's own ended
         // limit, which walks further up instead of recursing here.
-        Box::pin(self.deliver_agent_inbox(&deadline.session_id, parent.id())).await?;
+        Box::pin(self.deliver_agent_inbox(&room, &parent)).await?;
         Ok(())
     }
 

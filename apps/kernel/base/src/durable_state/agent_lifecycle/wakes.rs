@@ -45,6 +45,9 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_wakes_room ON agent_wakes(room_id);
     CREATE INDEX IF NOT EXISTS agent_wakes_room_armed ON agent_wakes(room_id)
         WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling');
+    CREATE INDEX IF NOT EXISTS agent_wakes_interaction_armed ON agent_wakes(room_id)
+        WHERE json_extract(payload,'$.kind')='interaction'
+          AND json_extract(payload,'$.state') IN ('starting','running');
     CREATE INDEX IF NOT EXISTS agent_wakes_state ON agent_wakes(json_extract(payload,'$.state'));
     CREATE INDEX IF NOT EXISTS agent_wakes_live_task ON agent_wakes(task_id)
         WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running');
@@ -315,6 +318,28 @@ impl DurableKernelStateStore {
         let mut q = db.prepare("SELECT payload FROM agent_wakes WHERE json_extract(payload,'$.state')='scheduled' AND json_extract(payload,'$.kind')='timer'").map_err(sql)?;
         let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
         rows.map(|row| decode(&row.map_err(sql)?)).collect()
+    }
+
+    /// Armed interaction wakes (`kind = 'interaction'` and `state IN ('starting', 'running')`),
+    /// read by partial index so the 1 s wake tick never scans historical or non-interaction rows.
+    pub fn agent_armed_interaction_wakes(&self) -> Result<Vec<AgentWake>, DaemonError> {
+        let payloads = {
+            let db = self.lock_connection("agent.lifecycle.interaction_wakes")?;
+            let mut q = db
+                .prepare_cached(
+                    "SELECT payload FROM agent_wakes INDEXED BY agent_wakes_interaction_armed \
+                     WHERE json_extract(payload,'$.kind')='interaction' \
+                       AND json_extract(payload,'$.state') IN ('starting','running') \
+                     ORDER BY rowid",
+                )
+                .map_err(sql)?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        payloads
+            .into_iter()
+            .map(|payload| decode(&payload))
+            .collect()
     }
 }
 
@@ -755,6 +780,13 @@ fn fire_one(
     due: u64,
     now: u64,
 ) -> Result<Option<AgentWake>, DaemonError> {
+    // An agent whose time limit has already ended must never have a due wake fired afterwards,
+    // including when the dead-man sweep rescues due timers before deadline cleanup runs.
+    if super::deadlines::get(tx, &wake.room_id, &wake.agent_id)?.is_some_and(|deadline| {
+        deadline.state == crate::local::AgentDeadlineState::Reached || deadline.deadline_ms <= now
+    }) {
+        return Ok(None);
+    }
     let t = load(tx, &wake.task_id)?;
     // A timer armed in a turn that ended without waiting outlives it (`outlives_turn`) and wakes
     // the agent. A recurring one is a schedule the agent made on itself (row 619): it keeps waking

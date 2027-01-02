@@ -499,12 +499,18 @@ impl KernelRuntimeState {
         // the holder's next delivery repeats: the child-decision event is already stored. A holder whose
         // turn cannot start yet (publication preparation pending, account not signed in) must not fail
         // the creation of a card that is already on screen (row 717).
-        if let Err(error) = self.announce_child_decision(session_id, &id).await {
-            tracing::warn!(
-                interaction_id = %id,
-                %error,
-                "the holder of a new decision could not be told yet; its next delivery will"
-            );
+        match self.owned.record_child_decision_event(session_id, &id) {
+            Ok(Some((holder_room, holder))) => {
+                self.schedule_inbox_delivery(holder_room, holder);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    interaction_id = %id,
+                    %error,
+                    "the holder of a new decision could not be told yet; its next delivery will"
+                );
+            }
         }
         Ok(rx)
     }

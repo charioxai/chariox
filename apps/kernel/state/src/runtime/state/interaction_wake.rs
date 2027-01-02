@@ -318,7 +318,31 @@ impl KernelRuntimeState {
     /// Runs on the existing scheduler. Both answered and cancelled cards can
     /// survive a crash between the ledger commit and projection cleanup.
     pub fn tick_interaction_wakes(&self, now: u64) -> Result<(), DaemonError> {
-        for wake in self.owned.durable_state_store.agent_wakes(None, None)? {
+        let mut seen = BTreeSet::new();
+        for wake in self
+            .owned
+            .durable_state_store
+            .agent_armed_interaction_wakes()?
+        {
+            seen.insert(wake.id.clone());
+            if let Err(error) = self.tick_interaction_wake(&wake, now) {
+                tracing::warn!(wake_id=%wake.id, error=%crate::secret_redaction::redact_secrets(&error.to_string()),
+                    "MP-08/MP-09/MP-10/MP-11: question reconciliation failed; other wakes continue");
+            }
+        }
+        // Finished interaction wakes only need reconciliation if a stale card is still in memory.
+        let pending_ids: Vec<String> = self
+            .owned
+            .pending_interactions
+            .write()
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .cloned()
+            .collect();
+        for id in pending_ids {
+            let Some(wake) = self.owned.durable_state_store.agent_wake(&id)? else {
+                continue;
+            };
             if wake.kind != KIND {
                 continue;
             }

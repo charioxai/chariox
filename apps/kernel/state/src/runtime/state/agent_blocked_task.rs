@@ -237,20 +237,21 @@ fn question_refusal(
 impl KernelRuntimeState {
     /// Tells the agent that started the blocked task's agent. A root agent has no parent: its row is
     /// the only place, and the person acts from there.
-    pub async fn announce_blocked_task(
+    /// Records the durable `child_blocked` inbox event for the parent and returns its `(room, id)`.
+    fn record_blocked_task_event(
         &self,
         task: &AgentTaskExecution,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<Option<(String, String)>, DaemonError> {
         let owned = &self.owned;
         let Ok(child) = owned.agent_store.get_agent(&task.agent_id) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(parent) = child
             .parent_agent_id()
             .and_then(|id| owned.agent_store.get_agent(id).ok())
             .filter(|parent| !parent.archived() && !child.answers_visitor())
         else {
-            return Ok(());
+            return Ok(None);
         };
         let occurrence = format!("child-blocked-{}-{}", task.task_id, task.blocked_revision);
         // Told once, in the words of that moment: what unblocks the task can read differently
@@ -291,7 +292,33 @@ impl KernelRuntimeState {
                 .durable_state_store
                 .agent_lifecycle(Operation::Occur(event))?;
         }
-        Box::pin(self.deliver_agent_inbox(parent.session_id(), parent.id())).await
+        Ok(Some((
+            parent.session_id().to_owned(),
+            parent.id().to_owned(),
+        )))
+    }
+
+    /// Stores the durable `child_blocked` event in line and delivers the parent's inbox in the
+    /// background so the lifecycle sweep never waits inline on turn admission.
+    pub fn schedule_blocked_task_notice(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<(), DaemonError> {
+        let Some((room, parent)) = self.record_blocked_task_event(task)? else {
+            return Ok(());
+        };
+        self.schedule_inbox_delivery(room, parent);
+        Ok(())
+    }
+
+    pub async fn announce_blocked_task(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<(), DaemonError> {
+        let Some((room, parent)) = self.record_blocked_task_event(task)? else {
+            return Ok(());
+        };
+        Box::pin(self.deliver_agent_inbox(&room, &parent)).await
     }
 
     /// `agent resume` / `agent resume cancel` on an agent that has no usage stop: settles its
