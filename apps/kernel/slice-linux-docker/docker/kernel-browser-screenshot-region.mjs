@@ -51,7 +51,7 @@ async function assertFullPageProtection(host, tab, connection, sessionId) {
   } catch { throw new AgentToolRefusal('full_page_protected'); }
 }
 
-async function fullPage(host, tab) {
+async function fullPage(host, tab, { preservePng = false } = {}) {
   const { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id);
   await assertCurrentDocument(connection, sessionId, tab.target_id, tab.document_id);
   const metrics = await connection.send('Page.getLayoutMetrics', {}, sessionId);
@@ -76,11 +76,15 @@ async function fullPage(host, tab) {
   }, sessionId);
   const taken = await host.sampleLane(tab).run('capture', () => host.browser.inputCapture.run(connection, sessionId, async () => {
     await assertFullPageProtection(host, tab, connection, sessionId);
+    let fullPng = null;
     for (const attempt of FULL_PAGE_ATTEMPTS) {
       const shot = await shoot(attempt);
+      if (preservePng && attempt.format === 'png' && typeof shot?.data === 'string' && fullPng === null) {
+        fullPng = shot.data;
+      }
       if (typeof shot?.data === 'string' && shot.data.length <= IMAGE_LIMIT) {
         await assertFullPageProtection(host, tab, connection, sessionId);
-        return { ...attempt, data: shot.data };
+        return { ...attempt, data: shot.data, ...(preservePng && attempt.format !== 'png' && fullPng ? { fileBase64: fullPng } : {}) };
       }
     }
     return null;
@@ -88,6 +92,7 @@ async function fullPage(host, tab) {
   await assertCurrentDocument(connection, sessionId, tab.target_id, tab.document_id);
   if (!taken) throw new AgentToolRefusal('image_too_large');
   return { generation: host.generation, tab_id: tab.tab_id, document_id: tab.document_id, mime_type: `image/${taken.format}`, data_base64: taken.data,
+    ...(taken.fileBase64 ? { _file_base64: taken.fileBase64 } : {}),
     width: Math.round(width * taken.factor), height: Math.round(height * taken.factor), page_height: pageHeight,
     ...(taken.factor < 1 ? { scale: taken.factor } : {}), ...(pageHeight > height ? { truncated: true } : {}) };
 }
@@ -97,7 +102,7 @@ export async function regionScreenshot(host, tab, command) {
   if (chosen.length !== 1) throw new AgentToolRefusal('region_conflict');
   if (chosen[0] === 'full_page') {
     if (command.full_page !== true) throw new AgentToolRefusal('region_conflict');
-    return fullPage(host, tab);
+    return fullPage(host, tab, { preservePng: command.path !== undefined });
   }
   const page = host.pageSize(tab.tab_id);
   const clip = chosen[0] === 'clip' ? checkedClip(command.clip, page) : await elementClip(host, tab, command.node_ref, page);

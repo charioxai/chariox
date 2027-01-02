@@ -163,3 +163,154 @@ test('Row 1449: the viewer-density still of a scrolled page asks Chrome for the 
  assert.deepEqual(shot.params.clip, { x: 0, y: 1200, width: 300, height: 120, scale: 2 });
  assert.equal(cdpCalls.filter(call => call.method === 'Page.getLayoutMetrics').length, 2, 'only the checks around the capture read the scroll position');
 });
+
+test('Row 3250: screenshot with path writes the captured PNG inside the workspace and refuses escapes', async () => {
+ const { mkdtemp, mkdir, readFile, rm, symlink, writeFile } = await import('node:fs/promises');
+ const { tmpdir } = await import('node:os');
+ const path = await import('node:path');
+ const root = await mkdtemp(path.join(tmpdir(), 'kernel-shot-path-'));
+ const workspace = path.join(root, 'workspace');
+ const outside = path.join(root, 'outside');
+ await mkdir(workspace);
+ await mkdir(outside);
+ await symlink(outside, path.join(workspace, 'escape-link'));
+ await writeFile(path.join(outside, 'target.png'), 'keep');
+ const pngBase64 = pngHeader(300, 120);
+ const expectedBytes = Buffer.from(pngBase64, 'base64');
+ const tab = { tab_id: 'tab-1', target_id: 'target', document_id: 'doc-1' };
+ const host = Object.assign(Object.create(KernelBrowserHost.prototype), {
+  generation: 2,
+  browser: {},
+  scales: new Map([['tab-1', 1]]),
+  layouts: new Map([['tab-1', { width: 300, height: 120 }]]),
+  viewport: () => ({ device_scale_factor: 1 }),
+  protection: { unknown: false, values: [], targets: [] },
+  displays: new Map(),
+  tabs: new Map([['tab-1', tab]]),
+  deferredRestoreTabs: new Set(),
+  unloadedTabs: new Set(),
+  agentBusy: new Map(),
+  noteAgentTabActivity: () => {},
+  isDeferredUnloaded: () => false,
+  start: async () => {},
+  target: async () => tab,
+  wakeTarget: async () => {},
+  holdBackground: async () => {},
+  screenshot: async () => ({
+   generation: 2,
+   tab_id: 'tab-1',
+   document_id: 'doc-1',
+   mime_type: 'image/png',
+   data_base64: pngBase64,
+   width: 300,
+   height: 120,
+  }),
+  displayScreenshot: async () => ({
+   generation: 2,
+   tab_id: 'tab-1',
+   document_id: 'doc-1',
+   mime_type: 'image/png',
+   data_base64: pngBase64,
+   width: 300,
+   height: 120,
+  }),
+  observe: (result) => result,
+ });
+ try {
+  const saved = await KernelBrowserHost.prototype.requestNow.call(
+   host,
+   { op: 'screenshot', tab_id: 'tab-1', generation: 2, focused_agent: true, path: 'qa/shot.png', _save_roots: [workspace] },
+  );
+  assert.equal(saved.path, 'qa/shot.png');
+  assert.equal(saved.bytes, expectedBytes.length);
+  assert.equal(saved.data_base64, pngBase64);
+  assert.deepEqual(await readFile(path.join(workspace, 'qa/shot.png')), expectedBytes);
+
+  for (const badPath of ['../outside/p.png', path.join(outside, 'abs.png'), 'escape-link/p.png']) {
+   await assert.rejects(
+    () => KernelBrowserHost.prototype.requestNow.call(
+     host,
+     { op: 'screenshot', tab_id: 'tab-1', generation: 2, focused_agent: true, path: badPath, _save_roots: [workspace] },
+    ),
+    error => error?.code === 'user_domain_not_granted',
+    `must refuse escape path ${badPath}`,
+   );
+  }
+  assert.equal(await readFile(path.join(outside, 'target.png'), 'utf8'), 'keep');
+ } finally {
+  await rm(root, { recursive: true, force: true });
+ }
+});
+
+
+test('Row 3250: full_page screenshot with path writes PNG bytes even when inline return falls back to JPEG', async () => {
+ const { mkdtemp, mkdir, readFile, rm } = await import('node:fs/promises');
+ const { tmpdir } = await import('node:os');
+ const path = await import('node:path');
+ const root = await mkdtemp(path.join(tmpdir(), 'kernel-shot-fullpage-png-'));
+ const workspace = path.join(root, 'workspace');
+ await mkdir(workspace);
+ const pngPrefix = Buffer.from(pngHeader(1200, 3000), 'base64');
+ const largePngBytes = Buffer.concat([pngPrefix, Buffer.alloc(3_200_000, 0x42)]);
+ const largePngBase64 = largePngBytes.toString('base64');
+ assert.ok(largePngBase64.length > 4 * 1024 * 1024, 'fixture PNG must exceed inline 4 MiB base64 cap');
+ const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0xff, 0xd9]);
+ const jpegBase64 = jpegBytes.toString('base64');
+ const tab = { tab_id: 'tab-1', target_id: 'target-1', document_id: 'doc-1' };
+ const formatsSeen = [];
+ const connection = {
+  async send(method, params) {
+   if (method === 'Runtime.evaluate') return { result: { value: 'doc-1' } };
+   if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'target-1', loaderId: 'doc-1' } } };
+   if (method === 'Page.getLayoutMetrics') return { cssContentSize: { width: 1200, height: 3000 }, cssVisualViewport: { pageX: 0, pageY: 0 } };
+   if (method === 'Page.captureScreenshot') {
+    formatsSeen.push(params.format);
+    return { data: params.format === 'png' ? largePngBase64 : jpegBase64 };
+   }
+   return {};
+  },
+ };
+ const host = Object.assign(Object.create(KernelBrowserHost.prototype), {
+  generation: 3,
+  browser: {
+   resolvePageTarget: async () => ({ connection, sessionId: 'sess-1' }),
+   inputCapture: { run: async (_conn, _sid, fn) => fn() },
+   fillTargets: new Map(),
+  },
+  scales: new Map([['tab-1', 1]]),
+  layouts: new Map([['tab-1', { width: 1200, height: 800 }]]),
+  viewport: () => ({ device_scale_factor: 1 }),
+  pageSize: () => ({ width: 1200, height: 800 }),
+  protection: { unknown: false, values: [], targets: [] },
+  sampleLane: () => ({ run: (_kind, fn) => fn() }),
+  displays: new Map(),
+  tabs: new Map([['tab-1', tab]]),
+  deferredRestoreTabs: new Set(),
+  unloadedTabs: new Set(),
+  agentBusy: new Map(),
+  noteAgentTabActivity: () => {},
+  isDeferredUnloaded: () => false,
+  start: async () => {},
+  target: async () => tab,
+  wakeTarget: async () => {},
+  holdBackground: async () => {},
+  observe: (result) => result,
+ });
+ try {
+  const saved = await KernelBrowserHost.prototype.requestNow.call(
+   host,
+   { op: 'screenshot', tab_id: 'tab-1', generation: 3, focused_agent: true, full_page: true, path: 'qa/full.png', _save_roots: [workspace] },
+  );
+  assert.deepEqual(formatsSeen, ['png', 'jpeg']);
+  assert.equal(saved.mime_type, 'image/jpeg');
+  assert.equal(saved.data_base64, jpegBase64);
+  assert.equal(saved._file_base64, undefined);
+  assert.equal(saved.path, 'qa/full.png');
+  assert.equal(saved.bytes, largePngBytes.length);
+  const onDisk = await readFile(path.join(workspace, 'qa/full.png'));
+  assert.deepEqual(onDisk.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  assert.deepEqual(onDisk, largePngBytes);
+ } finally {
+  await rm(root, { recursive: true, force: true });
+ }
+});
