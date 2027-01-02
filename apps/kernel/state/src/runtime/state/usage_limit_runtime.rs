@@ -571,7 +571,7 @@ impl KernelRuntimeState {
                     // first, that turn runs now or already ended, and sending again would repeat
                     // finished work; otherwise the resume is due now. The agent's own record of
                     // when its last turn started is the receipt: it is saved with the turn.
-                    let admitted = self.agent_has_turn(&agent)
+                    let admitted = self.agent_has_active_turn(&agent)
                         || agent
                             .last_prompt_sent_at_ms()
                             .is_some_and(|started_ms| started_ms >= since_ms);
@@ -594,7 +594,7 @@ impl KernelRuntimeState {
                     }
                 }
                 UsageLimitStopState::Resuming { sent: true, .. }
-                    if !self.agent_has_turn(&agent) =>
+                    if !self.agent_has_active_turn(&agent) =>
                 {
                     // The turn it started ended without the limit, once it has run a while: the
                     // agent is back.
@@ -696,7 +696,7 @@ impl KernelRuntimeState {
                     }
                 }
                 let ended = self.resume_send_ended(&agent).await;
-                let has_turn = self.agent_has_turn(&agent);
+                let has_turn = self.agent_has_active_turn(&agent);
                 if has_turn || !ended {
                     return Ok(has_turn);
                 }
@@ -775,7 +775,10 @@ impl KernelRuntimeState {
             .contains(agent.id())
     }
 
-    fn agent_has_turn(&self, agent: &crate::agent::AgentInstance) -> bool {
+    /// Whether the agent currently has an active running turn. Queued follow-up prompts held
+    /// behind a usage-limit stop must not block automatic/manual resume or count as a resumed
+    /// turn already admitted across restart.
+    fn agent_has_active_turn(&self, agent: &crate::agent::AgentInstance) -> bool {
         let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
             return false;
         };
@@ -783,11 +786,6 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .active_prompt_for_agent(&session, agent.id())
             .is_some()
-            || self
-                .owned
-                .prompt_state_owner
-                .queued_prompt_count_for_agent(&session, agent.id())
-                > 0
     }
 
     /// Takes the resume of a stopped agent: marks it as going on, so no other tick or decision
@@ -823,7 +821,7 @@ impl KernelRuntimeState {
         reason: ResumeReason<'_>,
     ) -> Result<Option<(UsageLimitStop, u64)>, DaemonError> {
         // A person's own prompt is running: usage is back for it, or it ends the stop itself.
-        if self.agent_has_turn(agent) {
+        if self.agent_has_active_turn(agent) {
             return Ok(None);
         }
         let current = self.owned.agent_store.get_agent(agent.id())?;
@@ -1070,7 +1068,12 @@ impl KernelRuntimeState {
         }
         let attachment = self.ensure_agent_message_attachment(agent.session_id(), agent)?;
         let mut prompt = crate::session::PromptQueueItem::new(
-            format!("usage-resume-{}-{}", agent.id(), crate::session::unix_epoch_ms()),
+            format!(
+                "{}{}-{}",
+                crate::runtime::prompt_state::USAGE_RESUME_PROMPT_PREFIX,
+                agent.id(),
+                crate::session::unix_epoch_ms()
+            ),
             &attachment,
             agent.id(),
             "[Chariox usage resume] Trying again after the provider usage limit pause. Continue the work you were doing when it stopped. Do not repeat completed work.",

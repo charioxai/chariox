@@ -4074,4 +4074,45 @@ async fn row2448_usage_limit_stop_holds_queued_followup_prompt() {
         promoted.is_none(),
         "advance_next_queued_prompt must hold queued prompts while usage_limit_wait is active: {promoted:?}"
     );
+
+    // Owner later chooses ResumeWhenBack -> arms the stop; when the resume window opens,
+    // `tick_usage_limit_stops` MUST claim and start the resume turn even though the follow-up
+    // prompt is still held in the queue (no deadlock).
+    let armed = team
+        .decide(0, crate::local::UsageLimitStopAction::ResumeWhenBack)
+        .await
+        .expect("resume_when_back must arm the Declined stop");
+    let due_at = match armed.usage_limit_stop().map(|stop| &stop.state) {
+        Some(UsageLimitStopState::Armed { at_ms }) => *at_ms,
+        other => panic!("expected Armed stop after resume_when_back, got {other:?}"),
+    };
+    let sends = team
+        .rt()
+        .tick_usage_limit_stops(due_at.saturating_add(1))
+        .await
+        .expect("tick_usage_limit_stops must not error");
+    assert_eq!(
+        sends.len(),
+        1,
+        "due Armed stop with a held queued follow-up must claim and spawn resume instead of deadlocking"
+    );
+    for send in sends {
+        send.await.expect("resume send task must finish");
+    }
+    let after_resume = team
+        .rt()
+        .owned
+        .session_snapshot(&session_id)
+        .expect("session snapshot after resume");
+    assert!(
+        after_resume.active_prompt_for_agent(&agent_id).is_some(),
+        "usage-limit resume turn must start ahead of the held queued follow-up"
+    );
+    assert_eq!(
+        after_resume
+            .queued_prompts_for_agent(&agent_id)
+            .map_or(0, |queued| queued.len()),
+        1,
+        "held follow-up stays queued behind the resumed turn until that turn finishes"
+    );
 }
