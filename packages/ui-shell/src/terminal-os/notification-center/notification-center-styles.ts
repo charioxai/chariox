@@ -3,7 +3,7 @@
 // The Notification center lays out a tiled canvas of uniform-height cards (header / title / scrollable message / actions),
 // standard prototype tokens, two type sizes inherited from prototype-styles.ts, zero red anywhere, and one-row card buttons.
 export const notificationCenterStyles = `
-.terminal-os .center-view .machines-tabs .window-action { width:var(--density-row-compact); height:var(--density-row-compact); margin-bottom:var(--density-pad-block); border:var(--rule); border-color:transparent; border-radius:var(--density-radius); background:transparent; color:var(--muted); }
+.terminal-os .center-view .machines-tabs .window-action { width:var(--density-row-compact); height:var(--density-row-compact); margin-bottom:0; border:var(--rule); border-color:transparent; border-radius:var(--density-radius); background:transparent; color:var(--muted); }
 .terminal-os .center-view .machines-tabs .window-action:hover { background:var(--surface-hover); color:var(--ink); }
 .terminal-os .center-view .machines-tabs .window-action .icon { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); }
 .terminal-os .center-view > .placeholder-view { flex:1 1 auto; min-height:0; background:transparent; }
@@ -164,6 +164,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-filters .center-group-toggle[aria-pressed="true"] { background:var(--surface-selected); color:var(--ink); }
 .terminal-os .center-filters .center-group-toggle .icon { width:var(--nav-compact-icon-size); height:var(--nav-compact-icon-size); }
 @media (max-width: 700px) {
+  .terminal-os .center-view .machines-tablist { min-height:var(--touch-target); }
   .terminal-os .center-view .machines-tabs .window-action,
   .terminal-os .center-filters .center-group-toggle {
     width:var(--touch-target);

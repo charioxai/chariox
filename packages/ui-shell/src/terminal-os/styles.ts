@@ -316,7 +316,7 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .device-settings-row-actions { display: flex; flex-wrap: wrap; gap: var(--density-gap); align-items: center; margin-left: auto; flex: 0 0 auto; }
 .terminal-os .device-slider-row { display: grid; gap: var(--density-pad-block); padding: var(--density-pad-block) var(--density-pad-inline); }
 .terminal-os .device-slider-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--density-gap); }
-.terminal-os .device-slider-value { color: var(--muted); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+.terminal-os .device-slider-value { color: var(--muted); font-variant-numeric: tabular-nums; flex: 0 0 auto; min-width: 4ch; text-align: right; }
 .terminal-os .device-slider { width: 100%; margin: 0; accent-color: var(--accent); }
 .terminal-os .device-setting-row { display: grid; gap: calc(var(--density-pad-block) / 2); }
 .terminal-os .device-switch-row { padding: 0 var(--density-pad-inline); }

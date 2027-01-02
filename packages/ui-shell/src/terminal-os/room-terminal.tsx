@@ -396,13 +396,17 @@ const TerminalTabs = memo(function TerminalTabs({ host, offlineLine, visible, li
         </div>
       ) : null}
       {phone && asked && visible ? <Overlay label={`Close ${asked.title}`} className="phone-terminal-confirm" deferFocus="after-transition" onClose={dismiss}>{confirm}</Overlay> : confirm}
+      {offlineLine && terminals.length === 0 ? <section className="agent-work-stack" data-terminal-status-overlay aria-label="Machine offline"><article className="agent-work-item">
+        <span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
+      </article></section> : state.loadFailed && terminals.length === 0 ? <section className="agent-work-stack" data-terminal-status-overlay aria-label="Terminals not loaded"><article className="agent-work-item">
+        <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
+        <span className="work-actions"><ActionControl action="room.terminal"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void list.refresh()}><Icon name="return" /></button></ActionControl></span>
+      </article></section> : null}
     </div>
     {refusals.length > 0 ? <section className="agent-work-stack" aria-label="Terminal refused">{refusals.map(text => <article key={text} className="agent-work-item">
       <span className="work-kind">Refused</span><span className="work-copy" data-terminal-refusal data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
     </article>)}</section> : null}
-    {offlineLine && terminals.length === 0 ? <section className="agent-work-stack" aria-label="Machine offline"><article className="agent-work-item">
-      <span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
-    </article></section> : state.loadFailed ? <section className="agent-work-stack" aria-label="Terminals not loaded"><article className="agent-work-item">
+    {state.loadFailed && terminals.length > 0 ? <section className="agent-work-stack" aria-label="Terminals not loaded"><article className="agent-work-item">
       <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
       <span className="work-actions"><ActionControl action="room.terminal"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void list.refresh()}><Icon name="return" /></button></ActionControl></span>
     </article></section> : null}
@@ -882,16 +886,16 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
         </div>
       ) : null}
       {phone && asked && visible ? <Overlay label={`Close ${asked.terminal.title}`} className="phone-terminal-confirm" deferFocus="after-transition" onClose={dismiss}>{confirm}</Overlay> : confirm}
+      {offlineLine && entries.length === 0 ? <section className="agent-work-stack" data-terminal-status-overlay aria-label="Machine offline"><article className="agent-work-item">
+        <span className="work-kind">{footerOutdated ? "Update" : "Offline"}</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
+      </article></section> : pool?.list.state.loadFailed && entries.length === 0 ? <section className="agent-work-stack" data-terminal-status-overlay aria-label="Terminals not loaded"><article className="agent-work-item">
+        <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
+        <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void pool?.list.refresh()}><Icon name="return" /></button></span>
+      </article></section> : null}
     </div>
     {refusals.length > 0 ? <section className="agent-work-stack" aria-label="Terminal refused">{refusals.map(text => <article key={text} className="agent-work-item">
       <span className="work-kind">Refused</span><span className="work-copy" data-terminal-refusal data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
     </article>)}</section> : null}
-    {offlineLine && entries.length === 0 ? <section className="agent-work-stack" aria-label="Machine offline"><article className="agent-work-item">
-      <span className="work-kind">{footerOutdated ? "Update" : "Offline"}</span><span className="work-copy" data-terminal-unreachable><span>{offlineLine}</span></span>
-    </article></section> : pool?.list.state.loadFailed && entries.length === 0 ? <section className="agent-work-stack" aria-label="Terminals not loaded"><article className="agent-work-item">
-      <span className="work-kind">Not loaded</span><span className="work-copy" data-terminal-load-failed><span>The terminals couldn't be loaded.</span></span>
-      <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-retry aria-label="Try again" data-tooltip="Try again" data-tooltip-placement="top" onClick={() => void pool?.list.refresh()}><Icon name="return" /></button></span>
-    </article></section> : null}
     {active && active.terminal.status.state === "ended" ? <section className="agent-work-stack" aria-label="Terminal state"><article className="agent-work-item">
       <span className="work-kind">Ended</span><span className="work-copy" data-tooltip={active.terminal.status.description || undefined} data-tooltip-overflow={active.terminal.status.description === endedWord(active.terminal.status) ? "span" : undefined}><span>{endedWord(active.terminal.status)}</span></span>
       <span className="work-actions"><button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" onClick={() => openOnKernel(active.kernel.id)}><Icon name="plus" /></button></span>

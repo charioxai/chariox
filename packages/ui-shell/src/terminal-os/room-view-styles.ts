@@ -340,6 +340,13 @@ display: grid;
 min-height: 0;
 background: var(--pane-terminal-surface);
 }
+.terminal-os .room-terminal-screens > .agent-work-stack[data-terminal-status-overlay] {
+position: absolute;
+inset-inline: 0;
+bottom: 0;
+z-index: 1;
+max-height: none;
+}
 .terminal-os .room-terminal-screens > .terminal-screen {
 position: relative;
 padding: 0;
