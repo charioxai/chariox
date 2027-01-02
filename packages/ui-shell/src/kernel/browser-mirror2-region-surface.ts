@@ -950,7 +950,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
-    const holdInPlaceVideo = Boolean(!preserveFrame && originalVideo && !holdDirectVideo && stream && shownAt && element.isConnected)
+    const holdInPlaceVideo = Boolean(!preserveFrame && !overlay && originalVideo && !holdDirectVideo && stream && shownAt && element.isConnected)
     const heldBox = (): { doc: Document; box: PatchBox } | null => {
       if (!element.isConnected) return null
       const r = rootRect(element, owner), view = r.doc.defaultView

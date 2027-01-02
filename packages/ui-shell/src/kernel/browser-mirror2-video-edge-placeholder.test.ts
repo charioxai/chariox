@@ -657,3 +657,36 @@ test('Row 3058 / Row 3049: Mirror2RegionSlots.suspendForScroll stays suspended m
     h.cleanup()
   }
 })
+
+test('Row 3058 / #5156: composited overlay <video> with page text over it does not paint its composited frame into in-place background-image on close', async () => {
+  const h = makeHarness({ compositedVideo: true, withWorkerTrack: true })
+  try {
+    const vid = h.doc.createElement('video')
+    vid.videoWidth = 600
+    vid.videoHeight = 400
+    vid.readyState = 4
+    vid.getBoundingClientRect = () => ({ left: 0, top: 0, right: 600, bottom: 400, width: 600, height: 400, x: 0, y: 0 })
+    h.body.append(vid)
+
+    const surface = await openMirror2RegionSurface(vid, [600, 400], h.owner, () => () => {}, undefined, true)
+    surface.present(
+      { width: 600, height: 400 } as any,
+      { x: 0, y: 0, width: 600, height: 400, scale: 1, layered: true },
+      { sequence: 1, stream: 1, writtenAt: 10, mediaTimestamp: 100 },
+    )
+    surface.close(false)
+
+    assert.equal(
+      vid.dataset.charioxVideoHeld,
+      undefined,
+      'composited overlay <video> must not set inPlaceHeld (its composited frame already contains overlaid page text)',
+    )
+    assert.equal(
+      vid.style.getPropertyValue('background-image').includes('data:image/'),
+      false,
+      `composited overlay <video> must not paint a composited JPEG into background-image behind real DOM text, got: ${vid.style.getPropertyValue('background-image')}`,
+    )
+  } finally {
+    h.cleanup()
+  }
+})
