@@ -29,6 +29,8 @@ export const settingsWindowStyles = `
 .terminal-os [data-owner-voice] .status-row { min-height: calc(var(--ui-text) * 3 + var(--density-pad-block) * 2); }
 .terminal-os [data-dictation-settings] .nav-row-compact > .nav-row-count, .terminal-os [data-empty-apps] { color: var(--muted); }
 .terminal-os [data-empty-apps] { text-align: left; }
+.terminal-os [data-settings-app="browser"] [data-settings-app-state] { min-width: 11ch; min-height: 1em; text-align: right; }
+.terminal-os [data-settings-app="browser"] [data-action="restart-browser"] { min-width: 9ch; justify-content: center; }
 .terminal-os [data-dictation-settings] [role="status"].nav-row { border-bottom: 0; color: var(--muted); }
 .terminal-os [data-dictation-settings] [role="status"].nav-row:hover { background: transparent; }
 .terminal-os .settings-kernel-management-row button[aria-label^="Remove "] { color: var(--danger); }
