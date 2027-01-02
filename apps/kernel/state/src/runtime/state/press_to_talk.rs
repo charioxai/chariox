@@ -1177,6 +1177,56 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) async fn listen_hey_phone_on_lock_screen_from<S: tokio::io::AsyncRead + Unpin>(
+        &self,
+        agent: &str,
+        recorder: S,
+        voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+        initial_noise_floor_dbfs: Option<f32>,
+        external_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> crate::voice::press_to_talk::WakeListenOutcome {
+        use crate::voice::press_to_talk::{listen_hey_phone, WakeListenOutcome};
+        let device = self.device_services();
+        let named = |talk| LockTalk {
+            agent: agent.to_owned(),
+            ..talk
+        };
+        let dictation = self.dictation_service();
+        if !dictation.model_ready() {
+            return WakeListenOutcome {
+                talk: named(LockTalk::new(LockTalkState::NoSpeechModel)),
+                dropped_at_limit: false,
+            };
+        }
+        let owner = self.kernel_owner_user_id();
+        let owner_filter = self
+            .owned
+            .calls
+            .owner_voice()
+            .and_then(|ov| ov.check_for_dictation_filter(&owner));
+        let transcriber: Arc<dyn crate::calls::CallTranscriber> = Arc::new(
+            crate::calls::LocalCallTranscriber::for_phone_call(dictation, &owner),
+        );
+        let locked = self.device_services_arc();
+        self.load_speech(voice.clone(), move || locked.is_locked());
+        let show = |talk| device.show_talk(Some(named(talk)));
+        let outcome = listen_hey_phone(
+            recorder,
+            transcriber,
+            voice,
+            owner_filter,
+            initial_noise_floor_dbfs,
+            external_stop,
+            show,
+        )
+        .await;
+        WakeListenOutcome {
+            talk: named(outcome.talk),
+            dropped_at_limit: outcome.dropped_at_limit,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn load_speech(
         &self,
         check: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,

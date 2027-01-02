@@ -1693,3 +1693,122 @@ async fn row_2557_locked_listen_with_only_stranger_shows_another_voice_and_sends
         "stranger words must never be returned as heard text"
     );
 }
+
+/// Row 3204 Part 1: hitting the 30 s `LONGEST` limit in `listen_hey_phone` drops silently
+/// (`dropped_at_limit == true`, `NothingHeard` with empty words, never showing `Understanding` or
+/// `Heard`), while Done/Stop before or on the 30 s tie (`external_stop == true`), 6 s silence
+/// (`NOBODY_SPEAKS`), and double-press (`listen_with_owner_filter_and_noise_floor`) keep their
+/// existing paths.
+#[tokio::test(start_paused = true)]
+async fn row_3204_part1_hey_phone_hitting_longest_drops_silently_while_stop_and_press_keep_working()
+{
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::AsyncWriteExt as _;
+
+    struct FixedAutoStt;
+    impl CallTranscriber for FixedAutoStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+            Box::pin(async { Ok("room conversation".to_owned()) })
+        }
+    }
+
+    let spawn_continuous_speech = || {
+        let (mut w, r) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let mut frame = Vec::with_capacity(VAD_FRAME_BYTES);
+            for i in 0..(VAD_FRAME_BYTES / 2) {
+                let s = ((i as f32 * 0.25).sin() * 6_000.0) as i16;
+                frame.extend_from_slice(&s.to_le_bytes());
+            }
+            for _ in 0..1_800 {
+                if w.write_all(&frame).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        (r, task)
+    };
+
+    // 1. Continuous room speech hits 30 s LONGEST in Hey phone -> drops silently.
+    let (r_lim, w_lim) = spawn_continuous_speech();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let s1 = Arc::clone(&shown);
+    let outcome = listen_hey_phone(
+        r_lim,
+        Arc::new(FixedAutoStt),
+        None,
+        None,
+        None,
+        None,
+        move |t| s1.lock().unwrap().push(t),
+    )
+    .await;
+    w_lim.abort();
+    assert!(outcome.dropped_at_limit);
+    assert_eq!(outcome.talk.state, LockTalkState::NothingHeard);
+    assert!(outcome.talk.words.is_empty());
+    assert!(
+        shown
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|t| !matches!(t.state, LockTalkState::Understanding | LockTalkState::Heard)),
+        "30 s Hey phone limit must never show Understanding or Heard"
+    );
+
+    // 2. Done/Stop already set on a tie with LONGEST -> still hands over spoken words.
+    let ext_stop = Arc::new(AtomicBool::new(true));
+    let (r_tie, w_tie) = spawn_continuous_speech();
+    let tie = listen_hey_phone(
+        r_tie,
+        Arc::new(FixedAutoStt),
+        None,
+        None,
+        None,
+        Some(ext_stop),
+        |_| {},
+    )
+    .await;
+    w_tie.abort();
+    assert!(!tie.dropped_at_limit);
+    assert_eq!(tie.talk.state, LockTalkState::Heard);
+    assert_eq!(tie.talk.words, "room conversation");
+
+    // 3. 6 s silence (NOBODY_SPEAKS) -> NothingHeard, NOT dropped_at_limit.
+    let silence_parts = [(ROOM, 7_000)];
+    let (r_silent, _) = microphone(&silence_parts);
+    let silent = listen_hey_phone(
+        r_silent,
+        Arc::new(FixedAutoStt),
+        None,
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(!silent.dropped_at_limit);
+    assert_eq!(silent.talk.state, LockTalkState::NothingHeard);
+
+    // 4. Double-press (listen_with_owner_filter_and_noise_floor) hitting 30 s LONGEST still hands over.
+    let (r_press, w_press) = spawn_continuous_speech();
+    let press = listen_with_owner_filter_and_noise_floor(
+        r_press,
+        Arc::new(FixedAutoStt),
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .await;
+    w_press.abort();
+    assert_eq!(press.state, LockTalkState::Heard);
+    assert_eq!(press.words, "room conversation");
+}
