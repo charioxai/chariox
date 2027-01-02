@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // One text in a conversation. A long press (phone), a right-click or Enter opens its actions: Copy and Delete.
 import { memo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react"
+import { ActionButton } from "../../../design-system/ActionButton.js"
+import { NavRowButton } from "../../../design-system/NavRowButton.js"
 import type { SmsMessageRecord } from "@chariox/terminal-domain"
 import { DictationMenu } from "../../dictation-menu.js"
 import { Overlay } from "../../overlay.js"
@@ -67,17 +69,17 @@ export const MessageBubble = memo(function MessageBubble({ message, newest, disa
     {children}
     {panel === "menu" && bubble.current && <DictationMenu trigger={bubble.current} label="Message actions" below
       align={message.direction === "inbound" ? "left" : "right"} close={close}>
-      {message.text_locked ? null : <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="messages-copy-message" onClick={copy}>Copy</button>}
-      <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="messages-delete-message" disabled={disabled}
-        onClick={() => { bubble.current?.focus(); setPanel("confirm") }}>Delete</button>
+      {message.text_locked ? null : <NavRowButton className="nav-row-primary" role="menuitem" data-action="messages-copy-message" onClick={copy}>Copy</NavRowButton>}
+      <NavRowButton className="nav-row-primary danger" role="menuitem" data-action="messages-delete-message" disabled={disabled}
+        onClick={() => { bubble.current?.focus(); setPanel("confirm") }}>Delete</NavRowButton>
     </DictationMenu>}
     {panel === "confirm" && <Overlay label="Delete message" className="app-popup short-sheet" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={close}>
       <div className="app-popup-body">
         <p>Delete this message? This can’t be undone.</p>
         <div className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus data-action="messages-cancel-delete-message" onClick={close}>Cancel</button>
-          <button type="button" className="button-danger" data-solid="true" data-action="messages-confirm-delete-message" disabled={disabled}
-            onClick={() => { close(); remove(message.message_id) }}>Delete</button>
+          <ActionButton kind="secondary" data-autofocus data-action="messages-cancel-delete-message" onClick={close}>Cancel</ActionButton>
+          <ActionButton kind="danger" data-solid="true" data-action="messages-confirm-delete-message" disabled={disabled}
+            onClick={() => { close(); remove(message.message_id) }}>Delete</ActionButton>
         </div>
       </div>
     </Overlay>}

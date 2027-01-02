@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useRef } from "react"
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import { contactDisplayName, type ContactImportPreview } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { useCompact } from "../../use-compact.js"
@@ -28,8 +29,7 @@ export const ContactImportPreviewView = memo(function ContactImportPreviewView({
     <div ref={rootRef} className="contacts-root" data-contacts-import-preview>
       <header className="contacts-header">
         <div className="contacts-header-left">
-          <button
-            type="button"
+          <OpenArea
             className="contacts-pill-btn"
             data-action="contacts-import-cancel"
             data-phone-page-back
@@ -37,12 +37,11 @@ export const ContactImportPreviewView = memo(function ContactImportPreviewView({
             onClick={onCancel}
           >
             Cancel
-          </button>
+          </OpenArea>
         </div>
         <h2 className="contacts-header-title">Contacts</h2>
         <div className="contacts-header-right">
-          <button
-            type="button"
+          <OpenArea
             className="contacts-pill-btn"
             data-action="contacts-import-confirm"
             data-primary="true"
@@ -50,7 +49,7 @@ export const ContactImportPreviewView = memo(function ContactImportPreviewView({
             onClick={onConfirm}
           >
             Import ({actionableCount})
-          </button>
+          </OpenArea>
         </div>
       </header>
 

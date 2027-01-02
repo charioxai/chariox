@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The contacts that may be one person each, and the person's answer to every pair. Chariox joins none of them by itself.
 import { memo, useRef } from "react"
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { contactDisplayName, type Contact, type ContactPair } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
@@ -44,16 +46,15 @@ export const ContactPairsView = memo(function ContactPairsView({
     <div ref={rootRef} className="contacts-root" data-contacts-pairs>
       <header className="contacts-header">
         <div className="contacts-header-left">
-          <button
-            type="button"
+          <ToolbarButton
             className="contacts-circle-btn"
             data-action="contacts-pairs-back"
             data-phone-page-back
-            aria-label="Back to Contacts"
+            label="Back to Contacts"
             onClick={onBack}
           >
             <Icon name="chevron" className="contacts-back-icon" />
-          </button>
+          </ToolbarButton>
         </div>
         <h2 className="contacts-header-title">Duplicates</h2>
         <div className="contacts-header-right" />
@@ -68,17 +69,15 @@ export const ContactPairsView = memo(function ContactPairsView({
             <div className="contacts-confirm-row">
               <span>The same person?</span>
               <div className="contacts-notice-actions">
-                <button
-                  type="button"
+                <OpenArea
                   className="contacts-pill-btn"
                   data-action="contact-pair-apart"
                   disabled={busy}
                   onClick={() => onAnswer(pair, false)}
                 >
                   No
-                </button>
-                <button
-                  type="button"
+                </OpenArea>
+                <OpenArea
                   className="contacts-pill-btn"
                   data-action="contact-pair-same"
                   data-primary="true"
@@ -86,7 +85,7 @@ export const ContactPairsView = memo(function ContactPairsView({
                   onClick={() => onAnswer(pair, true)}
                 >
                   Yes, join them
-                </button>
+                </OpenArea>
               </div>
             </div>
           </section>

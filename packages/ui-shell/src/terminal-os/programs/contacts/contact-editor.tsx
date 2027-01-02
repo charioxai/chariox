@@ -3,6 +3,7 @@
 import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { Checkbox } from "../../../design-system/Checkbox.js"
 import { CardActionButton } from "../../../design-system/CardActionButton.js"
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import { ChoiceRow } from "../../choice-row.js"
 import { memo, useRef, useState } from "react"
 import type { Contact, ContactDraft, ContactEmailLabel, ContactPhoneLabel } from "@chariox/terminal-domain"
@@ -87,8 +88,7 @@ export const ContactEditorView = memo(function ContactEditorView({
     <form ref={formRef} className="contacts-root" data-contacts-editor onSubmit={handleSubmit}>
       <header className="contacts-header">
         <div className="contacts-header-left">
-          <button
-            type="button"
+          <OpenArea
             className="contacts-pill-btn"
             data-action="contacts-editor-cancel"
             data-phone-page-back
@@ -96,7 +96,7 @@ export const ContactEditorView = memo(function ContactEditorView({
             onClick={onCancel}
           >
             Cancel
-          </button>
+          </OpenArea>
         </div>
         <h2 className="contacts-header-title">
           {initial ? "Edit Contact" : defaultMyCard ? "My Card" : "New Contact"}

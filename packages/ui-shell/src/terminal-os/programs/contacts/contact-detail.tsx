@@ -60,15 +60,14 @@ export const ContactDetailView = memo(function ContactDetailView({
         </div>
         <h2 className="contacts-header-title">{contact.is_me ? "My Card" : "Contact"}</h2>
         <div className="contacts-header-right">
-          <button
-            type="button"
+          <OpenArea
             className="contacts-pill-btn"
             data-action="contacts-detail-edit"
             disabled={busy}
             onClick={onEdit}
           >
             Edit
-          </button>
+          </OpenArea>
         </div>
       </header>
 
@@ -141,15 +140,14 @@ export const ContactDetailView = memo(function ContactDetailView({
               <div key={`${phone.number}-${index}`} className="contacts-card-row">
                 <div className="contacts-card-field">
                   <span className="contacts-card-label">{phone.label ?? "phone"}</span>
-                  <button
-                    type="button"
+                  <OpenArea
                     className="contacts-card-value"
                     data-action="contact-phone-call"
                     disabled={busy || !onCall}
                     onClick={() => onCall?.(phone.number)}
                   >
                     {formatDialNumber(phone.number)}
-                  </button>
+                  </OpenArea>
                 </div>
                 {onMessage ? (
                   <ToolbarButton
@@ -243,23 +241,21 @@ export const ContactDetailView = memo(function ContactDetailView({
             <div className="contacts-confirm-row" data-contact-delete-confirm>
               <span>Delete {displayName}?</span>
               <div className="contacts-notice-actions">
-                <button
-                  type="button"
+                <OpenArea
                   className="contacts-pill-btn"
                   disabled={busy}
                   onClick={() => setConfirmDelete(false)}
                 >
                   Cancel
-                </button>
-                <button
-                  type="button"
+                </OpenArea>
+                <OpenArea
                   className="contacts-pill-btn"
                   data-action="contact-confirm-delete"
                   disabled={busy}
                   onClick={onDelete}
                 >
                   Delete
-                </button>
+                </OpenArea>
               </div>
             </div>
           ) : (

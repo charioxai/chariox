@@ -3,6 +3,7 @@
 // Incoming-SMS rules editor (row 1039): default rule (off | ask_me | auto_reply + instruction),
 // optional per-contact E.164 rules, and optional default agent selection.
 import { memo, useState } from "react"
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import { ChoiceRow } from "../../choice-row.js"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import type {
@@ -83,21 +84,20 @@ export const MessagesRulesPanel = memo(function MessagesRulesPanel({
   return (
     <div className="messages-main" data-messages-rules>
       <div className="messages-thread-header">
-        <button type="button" className="messages-btn" data-action="messages-rules-back" onClick={onBack}>
+        <OpenArea className="messages-btn" data-action="messages-rules-back" onClick={onBack}>
           Back
-        </button>
+        </OpenArea>
         <div className="messages-thread-title-group">
           <h3 className="messages-thread-title">Incoming text rules</h3>
         </div>
-        <button
-          type="button"
+        <OpenArea
           className="messages-btn messages-btn-primary"
           data-action="messages-rules-save"
           disabled={busy || missingAgent}
           onClick={() => { void handleSave() }}
         >
           Save
-        </button>
+        </OpenArea>
       </div>
 
       <div className="messages-panel">
@@ -138,14 +138,13 @@ export const MessagesRulesPanel = memo(function MessagesRulesPanel({
                   <strong>{formatDialNumber(rule.peer)}</strong> · {MODE_LABELS[rule.mode]}
                   {rule.instruction ? <div className="messages-thread-sub">{rule.instruction}</div> : null}
                 </div>
-                <button
-                  type="button"
+                <OpenArea
                   className="messages-btn messages-btn-danger"
                   data-action="messages-rule-remove"
                   onClick={() => removeContactRule(rule.peer)}
                 >
                   Remove
-                </button>
+                </OpenArea>
               </div>
             ))
           )}
@@ -169,15 +168,14 @@ export const MessagesRulesPanel = memo(function MessagesRulesPanel({
               value={newInstruction}
               onChange={e => setNewInstruction(e.target.value)}
             />
-            <button
-              type="button"
+            <OpenArea
               className="messages-btn"
               data-action="messages-rule-add"
               disabled={!newPeer.trim()}
               onClick={addContactRule}
             >
               Add contact rule
-            </button>
+            </OpenArea>
           </div>
         </div>
 
