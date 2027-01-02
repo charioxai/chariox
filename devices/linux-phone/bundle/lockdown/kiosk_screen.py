@@ -32,6 +32,10 @@ LOCK_COVER_MIN_LOCK_AGE_SECS = 3.5
 LOCK_COVER_WAKE_PAINT_SECS = 1.0
 # Row 1617: how long the glass may stay black for a page that has not drawn the lock or call screen yet.
 NEUTRAL_AFTER_SECS = 1.0
+# Row 3294: how long the neutral cover may hold a live locked page that never draws the lock screen
+# before asking kiosk-start to reload only the browser page (leaving chariox-kernel and Vault untouched).
+NEUTRAL_RECOVER_AFTER_SECS = 4.0
+NEUTRAL_RECOVER_COOLDOWN_SECS = 30.0
 # From the page's word that a frame is out until the compositor has it on the glass.
 GLASS_SETTLE_SECS = 0.05
 LOCK_POWER_WAKE_COOLDOWN_SECS = 0.25
@@ -452,6 +456,9 @@ class ScreenController:
         schedule_unlocked_blank=lambda secs: None,
         cancel_unlocked_blank=lambda: None,
         stop_talk=lambda: None,
+        recover_page=lambda: None,
+        schedule_neutral_recover=lambda secs: None,
+        cancel_neutral_recover=lambda: None,
         idle_secs=LOCK_IDLE_OFF_SECS,
         short_press_max_secs=SHORT_PRESS_MAX_SECS,
         wake_absorb_secs=WAKE_ABSORB_SECS,
@@ -471,6 +478,9 @@ class ScreenController:
         self._schedule_unlocked_blank = schedule_unlocked_blank
         self._cancel_unlocked_blank = cancel_unlocked_blank
         self._stop_talk = stop_talk
+        self._recover_page = recover_page
+        self._schedule_neutral_recover = schedule_neutral_recover
+        self._cancel_neutral_recover = cancel_neutral_recover
         self.idle_secs = float(idle_secs)
         self.short_press_max_secs = float(short_press_max_secs)
         self.wake_absorb_secs = float(wake_absorb_secs)
@@ -507,6 +517,8 @@ class ScreenController:
         self._blanked_by_lock_at = None
         self._idle_deadline = None
         self._cover_release_deadline = None
+        self._neutral_recover_deadline = None
+        self._last_neutral_recover_at = None
         self._unlocked_blank_deadline = None
         self._absorb_until = 0.0
         self._last_touch_reset = -1e9
@@ -535,6 +547,42 @@ class ScreenController:
         self.cover_neutral = True
         self._show_neutral(self.ringing_in)
         self._arm_idle(now)
+        if self.locked and self.page_reports and not self.page_lock and not self.page_call and not self.in_call:
+            self._arm_neutral_recover(now)
+
+    def _arm_neutral_recover(self, now):
+        if self._neutral_recover_deadline is not None:
+            return
+        self._neutral_recover_deadline = now + NEUTRAL_RECOVER_AFTER_SECS
+        self._schedule_neutral_recover(NEUTRAL_RECOVER_AFTER_SECS)
+
+    def _cancel_neutral_recover_timer(self):
+        if self._neutral_recover_deadline is not None:
+            self._neutral_recover_deadline = None
+            self._cancel_neutral_recover()
+
+    def on_neutral_recover_timeout(self, now):
+        if self._neutral_recover_deadline is None or now + 1e-6 < self._neutral_recover_deadline:
+            return None
+        self._neutral_recover_deadline = None
+        if not (
+            self.cover_neutral
+            and self.locked
+            and self.page_reports
+            and not self.page_lock
+            and not self.page_call
+            and not self.in_call
+            and not self.screen_off
+        ):
+            return None
+        if (
+            self._last_neutral_recover_at is not None
+            and (now - self._last_neutral_recover_at) < NEUTRAL_RECOVER_COOLDOWN_SECS
+        ):
+            return None
+        self._last_neutral_recover_at = now
+        self._recover_page()
+        return "recover_page"
 
     def _release_when_drawn(self, now):
         """The page has drawn what belongs on the glass."""
@@ -574,6 +622,7 @@ class ScreenController:
 
     def _hide_cover_now(self):
         self._cancel_release()
+        self._cancel_neutral_recover_timer()
         if self.cover_visible:
             self.cover_visible = False
             self.cover_committed = False
@@ -597,6 +646,7 @@ class ScreenController:
         self._end_talk()
         self._disarm_idle()
         self._cancel_release()
+        self._cancel_neutral_recover_timer()
         self.screen_off = True
         self._uncovered_for_call = False
         if self.cover_neutral:
@@ -1115,7 +1165,7 @@ class ScreenGuard:
     _talk_stop_ms = None
     _last_wake_talk_ms = None
 
-    def __init__(self, *, lock_state_path=None, screen_state_path=None):
+    def __init__(self, *, lock_state_path=None, screen_state_path=None, on_recover_page=None):
         from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
 
         self._Gdk = Gdk
@@ -1123,6 +1173,7 @@ class ScreenGuard:
         self._GLib = GLib
         self._Gtk = Gtk
         self._Layer = Layer
+        self._on_recover_page = on_recover_page
 
         self.lock_state_path = Path(lock_state_path) if lock_state_path else _default_lock_state_path()
         self.screen_state_path = Path(screen_state_path) if screen_state_path else _default_screen_state_path()
@@ -1130,6 +1181,7 @@ class ScreenGuard:
         self.output_power = OutputPowerClient()
         self._idle_source = None
         self._release_source = None
+        self._neutral_recover_source = None
         self._unlocked_blank_source = None
         self._commit_fallback_source = None
         self._commit_idle_source = None
@@ -1156,6 +1208,9 @@ class ScreenGuard:
             schedule_unlocked_blank=self._schedule_unlocked_blank,
             cancel_unlocked_blank=self._cancel_unlocked_blank,
             stop_talk=self._stop_talk,
+            recover_page=self._recover_wedged_page,
+            schedule_neutral_recover=self._schedule_neutral_recover,
+            cancel_neutral_recover=self._cancel_neutral_recover,
         )
         self.use = ScreenUse(self._write_state)
         self._write_state()
@@ -1295,6 +1350,29 @@ class ScreenGuard:
                 pass
         self._commit_frame_clock = None
         self._commit_after_paint_id = None
+
+    def set_recover_page(self, callback):
+        self._on_recover_page = callback
+
+    def _recover_wedged_page(self):
+        if callable(self._on_recover_page):
+            self._on_recover_page()
+
+    def _cancel_neutral_recover(self):
+        if self._neutral_recover_source is not None:
+            self._GLib.source_remove(self._neutral_recover_source)
+            self._neutral_recover_source = None
+
+    def _schedule_neutral_recover(self, secs):
+        self._cancel_neutral_recover()
+        ms = max(1, int(round(secs * 1000)))
+
+        def fire():
+            self._neutral_recover_source = None
+            self.controller.on_neutral_recover_timeout(time.monotonic())
+            return False
+
+        self._neutral_recover_source = self._GLib.timeout_add(ms, fire)
 
     def _cancel_cover_release(self):
         if self._release_source is not None:
