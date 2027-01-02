@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { FileInput } from "../design-system/FileInput.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } from "./workflows/workflow-node-name.js"
 import { AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, LazySentAttachmentStrip, NewRoomPromptSettings, PromptAttachmentTiles, PromptPlusMenu, PromptSound, PromptVoiceConversation } from "./lazy-surfaces.js"
@@ -25,7 +28,7 @@ const PromptFileInput = memo(function PromptFileInput({ inputRef, onFiles }: {
   readonly inputRef: RefObject<HTMLInputElement | null>
   readonly onFiles: (files: File[]) => void
 }) {
-  return <input ref={inputRef} type="file" multiple hidden aria-label="Attach files" className="prompt-file-input" onChange={event => { onFiles(Array.from(event.target.files ?? [])); event.target.value = "" }} />
+  return <FileInput ref={inputRef} multiple hidden aria-label="Attach files" className="prompt-file-input" onChange={event => { onFiles(Array.from(event.target.files ?? [])); event.target.value = "" }} />
 })
 
 import type { MachineContributions, MachineRoomDraft, NewMachineSetup, MachineRoomLaunchProps, MachineRoomLaunchState } from "./machine-contributions.js"
@@ -2937,13 +2940,12 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         {voiceConversationState ? (() => {
           const stateText = voiceConversationState === "connecting" ? "Connecting" : voiceConversationState === "reconnecting" ? "Reconnecting" : voiceConversationState === "listening" ? "Listening" : voiceConversationState === "thinking" ? "Thinking" : "Speaking"
           return (
-            <button
-              type="button"
+            <ToolbarButton
               className="phone-folded-voice"
               data-action="end-voice-conversation"
               data-voice-state={voiceConversationState}
               data-voice-speaker={voiceConversationSpeaker === null ? undefined : voiceConversationSpeaker ? "on" : "muted"}
-              aria-label={`End live voice conversation (${stateText})`}
+              label={`End live voice conversation (${stateText})`}
               onMouseDown={event => { event.preventDefault() }}
               onPointerDown={event => { event.preventDefault() }}
               onClick={() => { voiceConversationEndRef.current?.() }}
@@ -2957,10 +2959,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
               </svg>
               <span className="phone-folded-voice-state">{stateText}</span>
               <span className="phone-folded-voice-end">End</span>
-            </button>
+            </ToolbarButton>
           )
         })() : null}
-        <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { flushSync(() => phone.fold(false)); input.current?.focus() }}>Show prompt</button>
+        <OpenArea className="phone-show-prompt" data-action="show-prompt" onClick={() => { flushSync(() => phone.fold(false)); input.current?.focus() }}>Show prompt</OpenArea>
       </>
     ) : null}
     {!desktopHidden || desktopFloating ? <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} /> : null}
@@ -3015,9 +3017,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       onBlur={event => { flushPersist(); if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
     >
       {!compact && !desktopHidden && onDesktopPromptHiddenChange ? (
-        <ActionControl action="prompt.hide"><button type="button" className="prompt-hide-toggle" data-action="hide-prompt-bar" data-tooltip="Hide prompt area" aria-label="Hide prompt area" onPointerEnter={() => { void loadFloatingPromptRuntime() }} onFocus={() => { void loadFloatingPromptRuntime() }} onClick={() => { setDesktopPromptHidden(true) }}>
+        <ActionControl action="prompt.hide"><ToolbarButton className="prompt-hide-toggle" data-action="hide-prompt-bar" data-tooltip="Hide prompt area" label="Hide prompt area" onPointerEnter={() => { void loadFloatingPromptRuntime() }} onFocus={() => { void loadFloatingPromptRuntime() }} onClick={() => { setDesktopPromptHidden(true) }}>
           <Icon name="chevrons-down" />
-        </button></ActionControl>
+        </ToolbarButton></ActionControl>
       ) : null}
       {showResizeHandle ? <div role="separator" aria-orientation="horizontal" aria-label="Resize prompt input" aria-controls={composerId} aria-valuemin={1} aria-valuemax={phone.active ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS} aria-valuenow={1} aria-valuetext="1 line" tabIndex={0} className="prompt-resize-handle" data-prompt-resize-handle data-dragging={resizingPrompt ? "true" : undefined} onPointerDown={onResizePointerDown} onKeyDown={onResizeKeyDown} onDoubleClick={() => resetPromptHeight()} /> : null}
       {hasAttachments ? <PromptAttachmentTiles attachments={current.attachments} pendingCaptures={visiblePendingCaptures} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => { const removed = current.attachments[index]; put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) }); if (removed) releaseUploadFileIfUnused(removed.url) }} onCancelPending={pendingId => { const item = pendingCaptures.find(candidate => candidate.id === pendingId); setPendingCaptures(prev => prev.filter(candidate => candidate.id !== pendingId)); item?.abort() }} /> : null}
@@ -3062,8 +3064,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         }} />
       <div className="prompt-controls">
         {dictationLive
-          ? <button type="button" className="prompt-icon-button prompt-plus" data-action="cancel-dictation" data-tooltip="Cancel dictation" aria-label="Cancel dictation" onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={cancelDictationSession}><Icon name="close" /></button>
-          : <button type="button" ref={plus} className="prompt-icon-button prompt-plus" data-action="prompt-plus" data-tooltip="Add to the prompt" aria-label="Add to the prompt" aria-haspopup="menu" aria-expanded={panel === "plus"} onClick={() => { setPlusOrigin("button"); setPanel(panel === "plus" ? null : "plus") }}><Icon name="plus" /></button>}
+          ? <ToolbarButton className="prompt-icon-button prompt-plus" data-action="cancel-dictation" data-tooltip="Cancel dictation" label="Cancel dictation" onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={cancelDictationSession}><Icon name="close" /></ToolbarButton>
+          : <ToolbarButton ref={plus} className="prompt-icon-button prompt-plus" data-action="prompt-plus" data-tooltip="Add to the prompt" label="Add to the prompt" aria-haspopup="menu" aria-expanded={panel === "plus"} onClick={() => { setPlusOrigin("button"); setPanel(panel === "plus" ? null : "plus") }}><Icon name="plus" /></ToolbarButton>}
         <div className="prompt-controls-settings">
           {matchedAssistant ? <span className="prompt-recipient" data-prompt-recipient={matchedAssistantName} data-tooltip={`Talking to ${matchedAssistantName}`} data-tooltip-overflow>{matchedAssistantName}</span> : desktopFloating && name ? <span className="prompt-recipient" data-prompt-recipient={name} data-tooltip={`Message ${name}`} data-tooltip-overflow>{name}</span> : null}
           {target.kind === "newRoom" ? <NewRoomPromptSettings assistantMode={firstDefaultAssistantMode} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} openNewRoom={openNewRoomSettings} navigator={navigator} preferred={target.kernelId ?? selectedMachine} selection={newRoomSelection} change={setNewRoomSelection} picked={onNewRoomPicked} /> : null}
@@ -3083,23 +3085,23 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           <PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} targetName={matchedAssistantName || agentDisplayName || undefined} phone={phone.active} onBeforeStart={() => { if (phone.active) input.current?.blur(); setDeferReadAloudAfterDoublePress(false); markVoiceQuestion(); setVoiceConversationActive(true); setVoiceConversationState("connecting"); setVoiceConversationProblem(null); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} onStateChange={setVoiceConversationState} onSpeakerChange={setVoiceConversationSpeaker} speakerControlRef={voiceConversationSpeakerControlRef} onMicMutedChange={setVoiceConversationMicMuted} micMuteControlRef={voiceConversationMicMuteControlRef} onProblem={setVoiceConversationProblem} endRef={voiceConversationEndRef} notify={notify} audioDriver={voiceAudioDriver} />
           {phone.active ? <PhonePromptLayoutSlot bar={phone.bar} navigator={navigator} kernelId={dictationKernel} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null}
           {voiceConversationMicMuted !== null ? (
-            <button ref={microphone} type="button" className={`prompt-icon-button${voiceConversationMicMuted ? " muted" : ""}`} data-action="toggle-microphone" data-voice-mic-muted={voiceConversationMicMuted ? "true" : "false"} data-tooltip={voiceConversationMicMuted ? "Unmute microphone" : "Mute microphone"} aria-label={voiceConversationMicMuted ? "Unmute microphone" : "Mute microphone"} aria-pressed={voiceConversationMicMuted} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={() => { voiceConversationMicMuteControlRef.current?.(!voiceConversationMicMuted) }}>
+            <ToolbarButton ref={microphone} className={`prompt-icon-button${voiceConversationMicMuted ? " muted" : ""}`} data-action="toggle-microphone" data-voice-mic-muted={voiceConversationMicMuted ? "true" : "false"} data-tooltip={voiceConversationMicMuted ? "Unmute microphone" : "Mute microphone"} label={voiceConversationMicMuted ? "Unmute microphone" : "Mute microphone"} aria-pressed={voiceConversationMicMuted} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={() => { voiceConversationMicMuteControlRef.current?.(!voiceConversationMicMuted) }}>
               <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
                 <rect x="9" y="3" width="6" height="11" rx="3" />
                 <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
                 {voiceConversationMicMuted ? <path d="m4 4 16 16" /> : null}
               </svg>
-            </button>
+            </ToolbarButton>
           ) : (
-            <button ref={microphone} type="button" className={`prompt-icon-button${dictationLive ? " active" : ""}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
+            <ToolbarButton ref={microphone} className={`prompt-icon-button${dictationLive ? " active" : ""}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></ToolbarButton>
           )}
           {unlockedTalkRunning ? (
-            <button type="button" className="send-button" data-action="unlocked-talk-stop" data-tooltip={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} aria-label={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} disabled={stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={stopUnlockedTalk}><Icon name="stop" /></button>
+            <ToolbarButton className="send-button" data-action="unlocked-talk-stop" data-tooltip={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} label={unlockedTalk?.talk.state === "listening" ? "Done speaking" : "Stop"} disabled={stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={stopUnlockedTalk}><Icon name="stop" /></ToolbarButton>
           ) : <>
             {phoneStopBesideSend ? (
-              <button type="button" className="prompt-icon-button prompt-stop-button" data-action="stop-turn" data-tooltip={stopLabel} aria-label={stopLabel} aria-busy={stopTurn.stopping || undefined} disabled={targetRestarted} onClick={() => { if (targetRestarted) return; stopAsked.press() }}><Icon name="stop" /></button>
+              <ToolbarButton className="prompt-icon-button prompt-stop-button" data-action="stop-turn" data-tooltip={stopLabel} label={stopLabel} aria-busy={stopTurn.stopping || undefined} disabled={targetRestarted} onClick={() => { if (targetRestarted) return; stopAsked.press() }}><Icon name="stop" /></ToolbarButton>
             ) : null}
-            <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend || hasWaitingSend) || undefined} disabled={targetRestarted || (stopMode ? false : flushingSend || target.kind === "none" || !hasDraftOrDictation || readingBlocksSend)} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void submitPromptDraft() }}><Icon name={stopMode ? "stop" : "send"} /></button>
+            <ToolbarButton className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend || hasWaitingSend) || undefined} disabled={targetRestarted || (stopMode ? false : flushingSend || target.kind === "none" || !hasDraftOrDictation || readingBlocksSend)} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void submitPromptDraft() }}><Icon name={stopMode ? "stop" : "send"} /></ToolbarButton>
           </>}
         </span>
       </div>
@@ -3113,7 +3115,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         const promptText = (drafts.current.get(draft.draftId) ?? readPromptDraft(storage, principal, draft.draftId)).text.trim()
         const detail = draft.alias.trim() || (promptText ? promptText.slice(0, 32) : "") || plan?.label || `Draft ${index + 1}`
         const label = resumable.length === 1 ? "Resume returned draft" : `Resume returned draft: ${detail}`
-        return <button key={draft.draftId} type="button" className="link-button" data-action="reopen-returned-draft" data-draft-id={draft.draftId} onClick={() => { sendFirstPrompt.current = false; setSheet(null); setActiveReturnedDraftId(draft.draftId); setPanel("newRoom") }}>{label}</button>
+        return <OpenArea key={draft.draftId} className="link-button" data-action="reopen-returned-draft" data-draft-id={draft.draftId} onClick={() => { sendFirstPrompt.current = false; setSheet(null); setActiveReturnedDraftId(draft.draftId); setPanel("newRoom") }}>{label}</OpenArea>
       })}</p>
     })()}
     {panel === "plus" && plus.current ? <PromptPlusMenu
