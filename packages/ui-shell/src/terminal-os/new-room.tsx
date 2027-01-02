@@ -15,6 +15,9 @@ import { createPortal } from "react-dom"
 import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, listedKernelIds, readNewRoomPicks, roomsOf, type KernelRooms, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
+import { ActionButton } from "../design-system/ActionButton.js"
+import { NavRowButton } from "../design-system/NavRowButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { KeepMachineQuestion } from "./machines/keep-machine-question.js"
@@ -313,8 +316,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
           <div className="new-room-scroll">
             {hasSetupActions && machineRow ? (
               <div className="room-setup-list">
-                <button
-                  type="button"
+                <OpenArea
                   className="room-setup-row"
                   data-row="machine"
                   data-autofocus
@@ -326,23 +328,22 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
                   <span className="room-setup-label">{machineRow.label}</span>
                   <strong>{machineRow.display}</strong>
                   <Icon name="chevron" />
-                </button>
+                </OpenArea>
               </div>
             ) : null}
             {openMachines ? (
-              <button
-                type="button"
-                className="nav-row nav-row-primary"
+              <NavRowButton
+                className="nav-row-primary"
                 data-action="add-this-machine"
                 {...(!hasSetupActions ? { "data-autofocus": true } : {})}
                 onClick={openAddMachine}
               >
                 <Icon name="plus" />
                 <span>Add this machine</span>
-              </button>
+              </NavRowButton>
             ) : null}
           </div>
-          {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine">{<PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choiceOptions.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={false} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span" disabled={option.disabled === true} className="agent-option-choice" onClick={() => selectChoice(option.value)}>{"icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</button>)}</div></div>, choice.trigger.closest(".shell-overlay")!) : null}
+          {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine">{<PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choiceOptions.map(option => <OpenArea key={option.value} role="menuitemradio" aria-checked={false} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span" disabled={option.disabled === true} className="agent-option-choice" onClick={() => selectChoice(option.value)}>{"icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</OpenArea>)}</div></div>, choice.trigger.closest(".shell-overlay")!) : null}
         </div>
       </Overlay>
       </>
@@ -381,18 +382,17 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
             if (row.key === "alias" || row.key === "agentName" || row.key === "workspace") return <div key={row.key} role="button" tabIndex={0} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined} aria-describedby={rowErrorId}
               onClick={event => { cancelledEditor.current = false; setEditor({ key: row.key as "alias" | "agentName" | "workspace", value: row.key === "alias" ? alias : row.key === "agentName" ? agentName : workspacePath }); if (row.key === "workspace") setChoice({ key: "workspace", trigger: event.currentTarget }); else setChoice(null) }}
               onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.currentTarget.click() } }}>{icon}{label}{value}{errorEl}{hasChoices ? <Icon name="chevron" /> : null}</div>
-            return <button key={row.key} type="button" className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined} aria-describedby={rowErrorId}
+            return <OpenArea key={row.key} className="room-setup-row" data-row={row.key} data-invalid={rowError ? "true" : undefined} aria-describedby={rowErrorId}
               {...(row.key === (focusMachine ? "machine" : "project") ? { "data-autofocus": true } : {})}
               {...(hasChoices ? { "aria-haspopup": "menu" as const, "aria-expanded": choice?.key === row.key } : {})}
               onClick={event => {
                 setEditor(null)
                 if (providerSetup) { setupAccounts(); return }
                 if (hasChoices) { setPerson(null); setChoice(choice?.key === row.key ? null : { key: row.key, trigger: event.currentTarget }) }
-              }}>{icon}{label}{value}{errorEl}{hasChoices || providerSetup ? <Icon name="chevron" /> : null}</button>
+              }}>{icon}{label}{value}{errorEl}{hasChoices || providerSetup ? <Icon name="chevron" /> : null}</OpenArea>
           })}
           {!kernelEntrySupportsServiceTier(present) && picks.serviceTier ? (
-            <button
-              type="button"
+            <OpenArea
               className="room-setup-row"
               data-row="serviceTier"
               data-tooltip="This machine needs an update before speed tiers can be set. Click to clear to Standard."
@@ -401,24 +401,24 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
               <Icon name="bolt" />
               <span className="room-setup-label">Speed</span>
               <strong>{`${formatServiceTierLabel([], picks.serviceTier)} · Reset to Standard`}</strong>
-            </button>
+            </OpenArea>
           ) : null}
         </div>
         {picks.project === "new" ? <label className="work-editor-field"><span>Name</span><input aria-label="Name" value={picks.projectName ?? ""} onChange={event => { setPicks({ ...picks, projectName: event.target.value }) }} onKeyDown={event => { if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur() } }} /></label> : null}
         </div>
-        {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label={person ? `Collaboration level for ${person.name}` : `Choose ${choiceRow?.label.toLowerCase()}`}>{!editingWorkspace && <PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choice.key === "collaborations" && navigator.prompts.canInviteByLink && !person && !people.length && peopleRead ? <button type="button" role="menuitem" className="agent-option-choice" disabled><span>No collaborators</span></button> : null}{choiceOptions.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value)} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span"
-          disabled={option.disabled === true} className={`agent-option-choice${option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value) ? " selected" : ""}`} onClick={() => selectChoice(option.value)}>{choice.key === "provider" ? <ProviderIcon provider={option.value} /> : choice.key === "permission" && option.value === "yolo" ? <Icon name="unlock" /> : "icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</button>)}{choice.key === "account" ? <ActionControl action="settings.open"><button type="button" role="menuitem" className="agent-option-choice" onClick={setupAccounts}><span>Link a new account</span></button></ActionControl> : null}</div></div>, (editingWorkspace && choice.trigger.closest("[data-phone-sheet]")) || choice.trigger.closest(".shell-overlay")!) : null}
+        {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label={person ? `Collaboration level for ${person.name}` : `Choose ${choiceRow?.label.toLowerCase()}`}>{!editingWorkspace && <PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choice.key === "collaborations" && navigator.prompts.canInviteByLink && !person && !people.length && peopleRead ? <OpenArea role="menuitem" className="agent-option-choice" disabled><span>No collaborators</span></OpenArea> : null}{choiceOptions.map(option => <OpenArea key={option.value} role="menuitemradio" aria-checked={option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value)} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span"
+          disabled={option.disabled === true} className={`agent-option-choice${option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value) ? " selected" : ""}`} onClick={() => selectChoice(option.value)}>{choice.key === "provider" ? <ProviderIcon provider={option.value} /> : choice.key === "permission" && option.value === "yolo" ? <Icon name="unlock" /> : "icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</OpenArea>)}{choice.key === "account" ? <ActionControl action="settings.open"><OpenArea role="menuitem" className="agent-option-choice" onClick={setupAccounts}><span>Link a new account</span></OpenArea></ActionControl> : null}</div></div>, (editingWorkspace && choice.trigger.closest("[data-phone-sheet]")) || choice.trigger.closest(".shell-overlay")!) : null}
         <div className="new-room-actions">
         {setupActions?.refusal ? <p className="machine-setup-error" role="alert">{setupActions.refusal.message}</p> : pendingMachine && setupActions?.busy ? <p className="machine-setup-error" role="alert">Another new machine is already starting. Wait for it or cancel it first.</p> : null}
         {!pendingMachine && launch.catalog !== null && launch.refreshing ? <p className="new-room-status" data-new-room-status="refreshing">Refreshing…</p> : null}
-        {!pendingMachine && launch.catalog === null && !loading && kernel !== "" && !needsProvider ? <p className="new-room-status" data-new-room-status="cold-retry"><span>Providers not ready yet.</span><button type="button" className="new-room-retry" data-new-room-retry onClick={retryCatalog}>Retry</button></p> : null}
-        {unreadyReason ? <p id={unreadyId} className="new-room-status" role="status" data-new-room-status="unready"><span>{unreadyReason}</span>{form.createAction === "accounts" ? <ActionControl action="settings.open"><button type="button" className="new-room-retry" data-new-room-accounts onClick={setupAccounts}>Accounts</button></ActionControl> : null}</p> : null}
+        {!pendingMachine && launch.catalog === null && !loading && kernel !== "" && !needsProvider ? <p className="new-room-status" data-new-room-status="cold-retry"><span>Providers not ready yet.</span><OpenArea className="new-room-retry" data-new-room-retry onClick={retryCatalog}>Retry</OpenArea></p> : null}
+        {unreadyReason ? <p id={unreadyId} className="new-room-status" role="status" data-new-room-status="unready"><span>{unreadyReason}</span>{form.createAction === "accounts" ? <ActionControl action="settings.open"><OpenArea className="new-room-retry" data-new-room-accounts onClick={setupAccounts}>Accounts</OpenArea></ActionControl> : null}</p> : null}
         <button type="submit" className="create-room-button" disabled={waiting} aria-describedby={unreadyReason ? unreadyId : undefined}><Icon name="plus" /><span>Create Room</span></button>
         </div>
       </form>
     </Overlay>
     {leavingMachine && setupActions?.leaveUnfinished ? <KeepMachineQuestion note={setupActions.keepQuestion} name={leavingMachine} onDelete={() => setupActions.leaveUnfinished!("delete").then(left => { setLeavingMachine(null); const next = pendingCreate; setPendingCreate(null); if (left) { if (next) next(); else close() } })} onKeep={() => void setupActions.leaveUnfinished!("keep").then(left => { setLeavingMachine(null); const next = pendingCreate; setPendingCreate(null); if (left) { if (next) next(); else close() } })} onClose={() => { setLeavingMachine(null); setPendingCreate(null) }} /> : null}
-    {confirmSavedRetry ? <Overlay label={`A Room may already exist on ${confirmSavedRetry}`} className="health-confirmation" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}><p><strong>A Room may already exist on {confirmSavedRetry}.</strong></p><p>Check the Sidebar first so you do not create a duplicate Room. The saved machine will stay intact.</p><div className="health-confirmation-actions"><button type="button" className="workflow-settings-button" onClick={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}>Cancel</button><button type="button" className="button-inverted" onClick={() => { const next = pendingCreate; setConfirmSavedRetry(null); setPendingCreate(null); next?.() }}>Create another Room</button></div></Overlay> : null}
+    {confirmSavedRetry ? <Overlay label={`A Room may already exist on ${confirmSavedRetry}`} className="health-confirmation" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}><p><strong>A Room may already exist on {confirmSavedRetry}.</strong></p><p>Check the Sidebar first so you do not create a duplicate Room. The saved machine will stay intact.</p><div className="health-confirmation-actions"><OpenArea className="workflow-settings-button" onClick={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}>Cancel</OpenArea><ActionButton kind="inverted" onClick={() => { const next = pendingCreate; setConfirmSavedRetry(null); setPendingCreate(null); next?.() }}>Create another Room</ActionButton></div></Overlay> : null}
     </>
   )
 })
