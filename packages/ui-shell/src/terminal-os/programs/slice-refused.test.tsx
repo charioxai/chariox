@@ -155,12 +155,12 @@ test("row 3136: locked-Vault repair refusal names the Vault inline without admin
   assert.doesNotMatch(errText, /administrator|sudo|chariox-setup/i)
   cleanup()
 
-  // Non-admission failure (disk full) must NOT show a Repair button.
-  const diskFull = machine(
+  // Non-admission failure (no space left) must NOT show a Repair button.
+  const storageFull = machine(
     () => ({ Error: { message: "no space left on device" } }),
     { id: "s1", name: "check-320", status: "unhealthy", last_operation: "start", last_error: "no space left on device" },
   )
-  const page2 = await open(diskFull.navigator)
+  const page2 = await open(storageFull.navigator)
   assert.equal(page2.view.container.querySelectorAll("[data-slice-action='repair']").length, 0)
 })
 
