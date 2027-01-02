@@ -12,6 +12,7 @@ import { deferredChunk } from "./deferred-chunk.js"
 import { memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ActionControl } from "./action-control.js"
 import { PhoneLocalButton } from "./phone-local-button.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -412,11 +413,11 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
         {editor ? <editor.CustomizeTree look={services.look} node={node} phone={phone} onNode={selectNode} onBack={exitCustomize} /> : <nav className="inner-panel-tabs" aria-label="Settings sections">
           {leadingUpdateSection ? (
             <div key={leadingUpdateSection.id} className="nav-row-action">
-              <ActionControl action="settings.open"><button type="button" className={`nav-row nav-row-primary${effectiveSection === leadingUpdateSection.id ? " active" : ""}`} data-settings-section={leadingUpdateSection.id} aria-label={`${leadingUpdateSection.label}, ${selectedUpdateCount} ${selectedUpdateCount === 1 ? "update" : "updates"}`} aria-current={effectiveSection === leadingUpdateSection.id ? "true" : undefined} onClick={() => chooseSection(leadingUpdateSection.id)}>
+              <ActionControl action="settings.open"><NavRowButton className={`nav-row-primary${effectiveSection === leadingUpdateSection.id ? " active" : ""}`} data-settings-section={leadingUpdateSection.id} aria-label={`${leadingUpdateSection.label}, ${selectedUpdateCount} ${selectedUpdateCount === 1 ? "update" : "updates"}`} aria-current={effectiveSection === leadingUpdateSection.id ? "true" : undefined} onClick={() => chooseSection(leadingUpdateSection.id)}>
                 <Icon name={leadingUpdateSection.icon} />
                 <span data-owner-view-row>{leadingUpdateSection.label}</span>
                 <TileBadge count={selectedUpdateCount} inline />
-              </button></ActionControl>
+              </NavRowButton></ActionControl>
             </div>
           ) : null}
           {selectedKernel ? (
@@ -425,10 +426,10 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
                 <div key={entry.id} className="nav-row-action">
                   {localWifi && entry.id === "wifi" ? <LocalWifiButton>
                     <Icon name={entry.icon} /><span data-owner-view-row>{entry.label}</span>
-                  </LocalWifiButton> : <ActionControl action="settings.open"><button type="button" className={`nav-row nav-row-primary${(mode?.id ?? effectiveSection) === entry.id ? " active" : ""}`} data-settings-section={entry.id} data-device-settings-section={entry.id} data-phone-settings-section={entry.id} aria-current={(mode?.id ?? effectiveSection) === entry.id ? "true" : undefined} onClick={() => chooseSection(entry.id)}>
+                  </LocalWifiButton> : <ActionControl action="settings.open"><NavRowButton className={`nav-row-primary${(mode?.id ?? effectiveSection) === entry.id ? " active" : ""}`} data-settings-section={entry.id} data-device-settings-section={entry.id} data-phone-settings-section={entry.id} aria-current={(mode?.id ?? effectiveSection) === entry.id ? "true" : undefined} onClick={() => chooseSection(entry.id)}>
                     <Icon name={entry.icon} />
                     <span data-owner-view-row>{entry.label}</span>
-                  </button></ActionControl>}
+                  </NavRowButton></ActionControl>}
                 </div>
               ))}
               <hr className="settings-window-rule" />
@@ -439,7 +440,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
             const active = activeExtensionSection ? activeExtensionSection.id === entry.id : (mode?.id ?? effectiveSection) === entry.id
             return (
               <div key={entry.id} className="nav-row-action">
-                <ActionControl action="settings.open"><button type="button" className={`nav-row nav-row-primary${active ? " active" : ""}`} data-settings-section={entry.id} aria-current={active ? "true" : undefined} onClick={() => chooseSection(entry.id)}>{"Icon" in entry ? <entry.Icon className="icon" aria-hidden /> : <Icon name={entry.icon} />}<span data-owner-view-row>{entry.label}</span></button></ActionControl>
+                <ActionControl action="settings.open"><NavRowButton className={`nav-row-primary${active ? " active" : ""}`} data-settings-section={entry.id} aria-current={active ? "true" : undefined} onClick={() => chooseSection(entry.id)}>{"Icon" in entry ? <entry.Icon className="icon" aria-hidden /> : <Icon name={entry.icon} />}<span data-owner-view-row>{entry.label}</span></NavRowButton></ActionControl>
               </div>
             )
           })}

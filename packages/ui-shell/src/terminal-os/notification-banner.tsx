@@ -8,6 +8,8 @@ import { storeCatalogResource, type ClientStorage, type KernelId } from "@chario
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import { isSavingStopped, type InboxEntry } from "./data/use-person-inbox.js"
 import { useOptionalResource } from "./data/use-resource.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import type { OpenAppItem } from "./pane-turn-info.js"
 import { AppIconArtwork } from "./app-icon.js"
@@ -373,8 +375,7 @@ export const NotificationBanner = memo(function NotificationBanner({
             if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setPaused(false)
           }}
         >
-          <button
-            type="button"
+          <OpenArea
             className="notification-banner-body"
             data-action="open-notification-banner"
             onClick={() => {
@@ -395,25 +396,24 @@ export const NotificationBanner = memo(function NotificationBanner({
               <span className="notification-banner-title" data-banner-title>{content.title}</span>
               {content.preview ? <small className="notification-banner-preview" data-banner-preview>{content.preview}</small> : null}
             </span>
-          </button>
-          <button
-            type="button"
+          </OpenArea>
+          <ToolbarButton
             className="notification-banner-close"
             data-action="close-notification-banner"
-            aria-label="Hide notification banner"
+            label="Hide notification banner"
             onClick={() => onClose(entry.key)}
           >
             <Icon name="close" />
-          </button>
+          </ToolbarButton>
           {question ? <div className="notification-banner-answers" data-banner-answers>
-            <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice primary" data-action="notice-action" disabled={answering || !entry.answerable} onClick={() => {
+            <ActionControl action="notifications.card"><OpenArea className="work-icon-action work-choice primary" data-action="notice-action" disabled={answering || !entry.answerable} onClick={() => {
               setAnswering(true)
               void targets?.turnOnBatterySaving?.(entry.kernel.id).then(done => { if (done) onClose(entry.key) }).finally(() => setAnswering(false))
-            }}>{question.label}</button></ActionControl>
-            <ActionControl action="notifications.card"><button type="button" className="work-icon-action work-choice" data-action="dismiss-notice" disabled={answering || !entry.answerable} onClick={() => {
+            }}>{question.label}</OpenArea></ActionControl>
+            <ActionControl action="notifications.card"><OpenArea className="work-icon-action work-choice" data-action="dismiss-notice" disabled={answering || !entry.answerable} onClick={() => {
               targets?.onDismiss?.(entry)
               onClose(entry.key)
-            }}>{question.dismissLabel}</button></ActionControl>
+            }}>{question.dismissLabel}</OpenArea></ActionControl>
           </div> : null}
         </div>
       </div>

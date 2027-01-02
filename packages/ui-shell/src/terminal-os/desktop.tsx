@@ -9,6 +9,8 @@ import { createPortal } from "react-dom"
 
 import { activeTabForFrame, desktopLayout, displayedTabArrangement, frameMachineOwner, isFramePutAway, tabsForFrame, type Desk, type PlacedWindow, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import type { MachineAppEntry } from "./machine-apps.js"
 import type { FavoriteEntries } from "./favorite-entries.js"
@@ -138,9 +140,9 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ visible, kept, badges, a
         const key = `project:${kernel.id}:${project.id}`
         return <div key={key} className="desktop-tile desktop-favorite-tile desktop-project-tile" data-desktop-tile-key={key} data-desktop-project={project.id!}>
           <span className="desktop-icon-bubble desktop-project-icon"><Icon name="folder" /></span>
-          <span className="desktop-tile-caption"><strong>{project.name}</strong><ActionControl action="project.pin"><button type="button" className="desktop-tile-star" aria-label={`Remove from favorites: ${project.name}`} onClick={() => onFavoriteActions().toggleProjectPin(kernel, project)}><Icon name="star" /></button></ActionControl></span>
+          <span className="desktop-tile-caption"><strong>{project.name}</strong><ActionControl action="project.pin"><ToolbarButton className="desktop-tile-star" label={`Remove from favorites: ${project.name}`} onClick={() => onFavoriteActions().toggleProjectPin(kernel, project)}><Icon name="star" /></ToolbarButton></ActionControl></span>
           {/* The tile's open action and its star are two buttons side by side, never one inside the other. */}
-          <ActionControl action="project.open"><button type="button" className="desktop-tile-open" data-action="open-favorite"
+          <ActionControl action="project.open"><OpenArea className="desktop-tile-open" data-action="open-favorite"
             onContextMenu={phone ? event => {
               event.preventDefault()
               revealUnpin(event.currentTarget)
@@ -162,9 +164,9 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ visible, kept, badges, a
         const key = `room:${kernel.id}:${entry.room.id}`
         return <div key={key} className="desktop-tile desktop-favorite-tile desktop-room-tile" data-desktop-tile-key={key} data-desktop-room={entry.room.id}>
           <span className="desktop-icon-bubble desktop-room-icon"><Icon name="room" /></span>
-          <span className="desktop-tile-caption"><strong>{entry.room.title}</strong><ActionControl action="room.star"><button type="button" className="desktop-tile-star" aria-label={`Remove from favorites: ${entry.room.title}`} onClick={() => onFavoriteActions().toggleRoomFavorite(kernel, entry)}><Icon name="star" /></button></ActionControl></span>
+          <span className="desktop-tile-caption"><strong>{entry.room.title}</strong><ActionControl action="room.star"><ToolbarButton className="desktop-tile-star" label={`Remove from favorites: ${entry.room.title}`} onClick={() => onFavoriteActions().toggleRoomFavorite(kernel, entry)}><Icon name="star" /></ToolbarButton></ActionControl></span>
           {/* The tile's open action and its star are two buttons side by side, never one inside the other. */}
-          <ActionControl action="room.open"><button type="button" className="desktop-tile-open" data-action="open-favorite"
+          <ActionControl action="room.open"><OpenArea className="desktop-tile-open" data-action="open-favorite"
             onContextMenu={phone ? event => {
               event.preventDefault()
               revealUnpin(event.currentTarget)

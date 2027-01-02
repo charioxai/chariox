@@ -5,6 +5,7 @@
 import { memo } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { addressAudienceLabel, type KernelAddress } from "@chariox/terminal-domain/dist/room/kernel-addresses.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { DelayedLoadingMark } from "./programs/files/delayed-loading-mark.js"
 import { useKernelAddresses } from "./data/use-kernel-addresses.js"
@@ -41,17 +42,16 @@ export const SettingsAddresses = memo(function SettingsAddresses({
                 <small>{detailOf(row)}</small>
               </span>
               <ActionControl action="agent.trigger">
-                <button
-                  type="button"
+                <ToolbarButton
                   role="switch"
                   aria-checked={row.enabled}
-                  aria-label={`${row.agentName} in ${row.roomName}`}
+                  label={`${row.agentName} in ${row.roomName}`}
                   className="workflow-settings-button"
                   data-address-toggle={row.id}
                   onClick={() => { void toggle.run(row) }}
                 >
                   {row.enabled ? "On" : "Off"}
-                </button>
+                </ToolbarButton>
               </ActionControl>
             </div>
           ))}

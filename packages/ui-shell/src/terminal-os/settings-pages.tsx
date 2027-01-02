@@ -5,6 +5,11 @@ import { clientTokenPlaceholder, parseTerminalPairingLink } from "@chariox/contr
 import { agentsOfRoom, listedKernels, navigatorOutline, roomsOf, type AgentsState, type KernelId, type KernelsState, type Navigator, type OutlineKernel, type RoomsState } from "@chariox/terminal-domain"
 import type { KernelVoice } from "@chariox/terminal-domain/voice"
 import type { SettingsSection } from "@chariox/terminal-os-model"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { NavRowButton } from "../design-system/NavRowButton.js"
+import { TextAreaField } from "../design-system/TextAreaField.js"
+import { TextField } from "../design-system/TextField.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { AppearancePage } from "./appearance/appearance-page.js"
 import type { useArchivedRooms } from "./data/use-archived-rooms.js"
@@ -225,7 +230,7 @@ const Machines = memo(function Machines({ services, navigator, phone, updateKern
         </div>
       ) : null}
       {beforeList.map(item => <Fragment key={item.id}>{item.render(slotContext)}</Fragment>)}
-      {kernelSetup && <ActionControl action="settings.add_machine"><button type="button" className="nav-row nav-row-primary" data-action="add-this-machine" onClick={() => setAddingMachine(true)}><Icon name="plus" /><span>Add this machine</span></button></ActionControl>}
+      {kernelSetup && <ActionControl action="settings.add_machine"><NavRowButton className="nav-row-primary" data-action="add-this-machine" onClick={() => setAddingMachine(true)}><Icon name="plus" /><span>Add this machine</span></NavRowButton></ActionControl>}
       {addingMachine && kernelSetup && <Overlay label="Add this machine" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={closeEnrollment}>
         <div className="app-popup-body">
           <AddKernel setup={kernelSetup} onAdded={closeEnrollment} onCancel={closeEnrollment} />
@@ -277,7 +282,7 @@ const SetupRows = memo(function SetupRows({ kernels, all, setup, restart }: { re
               <span className="settings-kernel-name">{entry.name}</span>
               <small className="nav-row-count">{pairingLabel(entry)}</small>
             </div>
-            <ActionControl action="settings.kernel"><button type="button" className="nav-row-trailing-action" data-action="remove-kernel" aria-label={`Remove ${entry.name}`} title={`Remove ${entry.name}`} onClick={() => remove(entry.kernelId)}><Icon name="trash" /></button></ActionControl>
+            <ActionControl action="settings.kernel"><ToolbarButton className="nav-row-trailing-action" data-action="remove-kernel" label={`Remove ${entry.name}`} title={`Remove ${entry.name}`} onClick={() => remove(entry.kernelId)}><Icon name="trash" /></ToolbarButton></ActionControl>
           </div>
         )
       })}
@@ -312,17 +317,17 @@ const AddKernel = memo(function AddKernel({ setup, onAdded, onCancel }: { readon
         <div className="room-setup-row">
           <Icon name="popout" />
           <label className="room-setup-label" htmlFor="pairing-link">Terminal pairing link</label>
-          <textarea id="pairing-link" className="ui-textarea" data-autofocus value={link} onChange={event => setLink(event.target.value)} rows={3} spellCheck={false} placeholder="Paste the pairing link the machine created (chariox-terminal-pair-v1.…)" />
+          <TextAreaField id="pairing-link" data-autofocus value={link} onChange={event => setLink(event.target.value)} rows={3} spellCheck={false} placeholder="Paste the pairing link the machine created (chariox-terminal-pair-v1.…)" />
         </div>
         <div className="room-setup-row">
           <Icon name="vault" />
           <label className="room-setup-label" htmlFor="relay-client-token">Relay client token<small>(scoped relays only)</small></label>
-          <input id="relay-client-token" className="ui-input" type="password" autoComplete="off" value={clientToken} onChange={event => setClientToken(event.target.value)} />
+          <TextField id="relay-client-token" type="password" autoComplete="off" value={clientToken} onChange={event => setClientToken(event.target.value)} />
         </div>
       </div>
       <footer className="dialog-actions">
-        <ActionControl action="settings.add_machine"><button type="button" className="button-secondary" onClick={onCancel}>Cancel</button></ActionControl>
-        <ActionControl action="settings.add_machine"><button type="submit" className="button-inverted" disabled={!addable}><Icon name="plus" /><span>Add machine</span></button></ActionControl>
+        <ActionControl action="settings.add_machine"><ActionButton kind="secondary" onClick={onCancel}>Cancel</ActionButton></ActionControl>
+        <ActionControl action="settings.add_machine"><ActionButton type="submit" kind="inverted" disabled={!addable}><Icon name="plus" /><span>Add machine</span></ActionButton></ActionControl>
       </footer>
     </form>
   )
