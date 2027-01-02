@@ -1151,8 +1151,8 @@ fn attach_available_app_find_hints(
             "granted": false,
             "matching_tools": matching_tools,
             "next_step": format!(
-                "{} is installed, and this agent does not have access yet. Request access by calling {request_tool} (or via {find_tool} call) with {{\"kind\":\"app\",\"name\":\"{}\",\"reason\":\"<why>\"}}; once granted, its tools work directly without needing an open screen.",
-                app.app_name, app.installation_id
+                "{} is installed, and this agent does not have access to its tools yet. To only open or show it on screen, call chariox.ui_invoke with action \"app.open_installed\" and {{\"app\":\"{}\"}} (no access request needed). To use its tools directly without needing an open screen, request access by calling {request_tool} (or via {find_tool} call) with {{\"kind\":\"app\",\"name\":\"{}\",\"reason\":\"<why>\"}}.",
+                app.app_name, app.installation_id, app.installation_id
             ),
         }));
         if matched.len() >= 16 {

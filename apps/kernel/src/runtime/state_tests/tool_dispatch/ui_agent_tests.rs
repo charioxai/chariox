@@ -3021,16 +3021,33 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
     run_in_large_stack(async {
         let world = world_of(true);
         let state = world.router.runtime_state();
+        crate::durable_state::app_state::fixture_room_event_catalog(
+            &state.owned.durable_state_store,
+            OWNER,
+        );
         world.person_prompts("relay-client-7").await;
 
         // Phone is locked with no UI surface open.
         state.device_services().set_shell_lock_for_test(true);
 
-        // 1. `app.open` for an App (e.g. mail) defers to unlock instead of failing with UI_CLIENT_NOT_OPEN.
+        // 0. Unknown App must be refused immediately, NOT falsely promised for unlock.
+        let (bad_ok, bad_payload) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open_installed", "input": {"app": "no-such-app-xyz"}}),
+            )
+            .await;
+        assert!(
+            !bad_ok,
+            "unknown App must be refused before deferring: {bad_payload}"
+        );
+        assert_eq!(bad_payload["code"], "app_not_found", "{bad_payload}");
+
+        // 1. `app.open` for a built-in App (e.g. messages) defers to unlock instead of failing with UI_CLIENT_NOT_OPEN.
         let (ok, payload) = world
             .tool(
                 "chariox.ui_invoke",
-                json!({"action": "app.open", "input": {"app": "mail"}}),
+                json!({"action": "app.open", "input": {"app": "messages"}}),
             )
             .await;
         assert!(
@@ -3038,6 +3055,14 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
             "app.open on a locked phone must defer to unlock rather than refusing UI_CLIENT_NOT_OPEN: {payload}"
         );
         assert_eq!(payload["value"]["will_show_on_unlock"], true, "{payload}");
+        assert_eq!(payload["value"]["expires_in_seconds"], 900, "{payload}");
+        assert!(
+            payload["value"]["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("15 minutes"),
+            "deferred note must state the 15-minute limit: {payload}"
+        );
 
         // Unlocking the phone and registering its UI surface delivers `app.open` ONCE.
         state.device_services().set_shell_lock_for_test(false);
@@ -3079,7 +3104,7 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
             other => panic!("expected UiActionRequested, got {other:?}"),
         };
         assert_eq!(action, "app.open");
-        assert_eq!(input["app"], "mail");
+        assert_eq!(input["app"], "messages");
         state
             .ui_surfaces()
             .answer(
@@ -3087,7 +3112,7 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
                 AnswerUiActionRequest {
                     call_id,
                     ok: true,
-                    value: Some(json!({"opened": "mail"})),
+                    value: Some(json!({"opened": "messages"})),
                     code: None,
                     message: None,
                 },
@@ -3099,12 +3124,12 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
             .unwrap();
         drop(unlocked);
 
-        // 2. Lock again and verify `app.open_installed` also defers and delivers ONCE on unlock.
+        // 2. Lock again and verify `app.open_installed` for a real installed App also defers and delivers ONCE on unlock.
         state.device_services().set_shell_lock_for_test(true);
         let (ok2, payload2) = world
             .tool(
                 "chariox.ui_invoke",
-                json!({"action": "app.open_installed", "input": {"app": "com.example.pigeonpost"}}),
+                json!({"action": "app.open_installed", "input": {"app": "installed"}}),
             )
             .await;
         assert!(
@@ -3146,7 +3171,7 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
             other => panic!("expected UiActionRequested, got {other:?}"),
         };
         assert_eq!(action2, "app.open_installed");
-        assert_eq!(input2["app"], "com.example.pigeonpost");
+        assert_eq!(input2["app"], "installed");
         state
             .ui_surfaces()
             .answer(
@@ -3154,7 +3179,7 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
                 AnswerUiActionRequest {
                     call_id: call_id2,
                     ok: true,
-                    value: Some(json!({"opened": "com.example.pigeonpost"})),
+                    value: Some(json!({"opened": "installed"})),
                     code: None,
                     message: None,
                 },
@@ -3176,7 +3201,7 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
         let (guest_ok, guest_payload) = world
             .tool(
                 "chariox.ui_invoke",
-                json!({"action": "app.open", "input": {"app": "mail"}}),
+                json!({"action": "app.open", "input": {"app": "messages"}}),
             )
             .await;
         assert!(
@@ -3186,6 +3211,268 @@ fn row_3425_locked_phone_defers_app_open_and_open_installed_until_unlock() {
         assert_eq!(
             guest_payload["code"], "UI_CLIENT_NOT_OPEN",
             "{guest_payload}"
+        );
+    });
+}
+
+#[test]
+fn row_3425_locked_phone_opens_page_and_multiple_apps_in_order_each_once() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let state = world.router.runtime_state();
+        let _root = person_browser(&world);
+        crate::durable_state::app_state::fixture_room_event_catalog(
+            &state.owned.durable_state_store,
+            OWNER,
+        );
+        world.person_prompts("relay-client-7").await;
+        state.device_services().set_shell_lock_for_test(true);
+
+        // 1. Open a page for the person, then a built-in app, then an installed App in one locked turn.
+        let (page_ok, page_payload) = assistant_asks_for_a_page(&world).await;
+        assert!(page_ok, "page open must defer: {page_payload}");
+        assert_eq!(page_payload["value"]["will_show_on_unlock"], true);
+
+        let (app1_ok, app1_payload) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "messages"}}),
+            )
+            .await;
+        assert!(app1_ok, "first app.open must defer: {app1_payload}");
+        assert_eq!(app1_payload["value"]["will_show_on_unlock"], true);
+
+        let (app2_ok, app2_payload) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open_installed", "input": {"app": "installed"}}),
+            )
+            .await;
+        assert!(
+            app2_ok,
+            "second app.open_installed must defer: {app2_payload}"
+        );
+        assert_eq!(app2_payload["value"]["will_show_on_unlock"], true);
+
+        // 2. Unlock phone and register phone surface -> all 3 must arrive in exact FIFO order, each once.
+        state.device_services().set_shell_lock_for_test(false);
+        let phone_client = owners_client("relay-client-7");
+        let phone_regs: Vec<_> = catalogue()
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.name.as_str(),
+                    "browser.tab_show" | "app.open" | "app.open_installed"
+                )
+            })
+            .cloned()
+            .collect();
+        let mut unlocked = state
+            .ui_surfaces()
+            .open_stream("sub-r3425-order", &phone_client, "key-r3425-order")
+            .unwrap();
+        let _surface = state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-r3425-order".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs,
+                    state: json!({"focused_at_ms": 100}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+
+        let mut received = Vec::new();
+        for expected in ["browser.tab_show", "app.open", "app.open_installed"] {
+            let event = tokio::time::timeout(Duration::from_secs(5), unlocked.events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("expected deferred action `{expected}` after unlock"))
+                .expect("stream stays open");
+            let (call_id, action, input) = match event {
+                KernelEvent::UiActionRequested {
+                    call_id,
+                    action,
+                    input,
+                    ..
+                } => (call_id, action, input),
+                other => panic!("expected UiActionRequested for {expected}, got {other:?}"),
+            };
+            received.push((action, input));
+            state
+                .ui_surfaces()
+                .answer(
+                    &phone_client,
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": true})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(received[0].0, "browser.tab_show");
+        assert_eq!(received[1].0, "app.open");
+        assert_eq!(received[1].1["app"], "messages");
+        assert_eq!(received[2].0, "app.open_installed");
+        assert_eq!(received[2].1["app"], "installed");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), unlocked.events.recv())
+                .await
+                .is_err(),
+            "each deferred item must open only once"
+        );
+    });
+}
+
+#[test]
+fn row_3425_locked_phone_refuses_deferral_for_background_turn_without_origin() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let state = world.router.runtime_state();
+        // Start a turn with NO UI client origin (watcher, workflow step, or agent-to-agent message).
+        let bg_prompt = crate::session::PromptQueueItem::new(
+            "prompt-bg-no-origin",
+            &world.attachment,
+            &world.agent,
+            "background watcher wakeup",
+            crate::session::PromptStatus::Queued,
+        );
+        let session = state
+            .owned
+            .session_store
+            .get_session(&world.room)
+            .expect("session should exist");
+        state
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, bg_prompt, false)
+            .expect("background prompt should start turn");
+        assert!(
+            state
+                .ui_surfaces()
+                .origin_client(&world.attachment)
+                .is_none(),
+            "background turn must have no UI origin client"
+        );
+
+        state.device_services().set_shell_lock_for_test(true);
+        let (ok, payload) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "messages"}}),
+            )
+            .await;
+        assert!(
+            !ok,
+            "background turn without UI origin must NOT defer app.open on locked phone: {payload}"
+        );
+        assert_eq!(payload["code"], "UI_CLIENT_NOT_OPEN", "{payload}");
+    });
+}
+
+#[test]
+fn row_3425_locked_phone_stop_and_agent_removal_drop_waiting_openings() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let state = world.router.runtime_state();
+        world.person_prompts("relay-client-7").await;
+        state.device_services().set_shell_lock_for_test(true);
+
+        // 1. Defer app.open while locked, then Stop the turn before unlock.
+        let (ok, payload) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "messages"}}),
+            )
+            .await;
+        assert!(ok, "app.open must defer: {payload}");
+        assert_eq!(payload["value"]["will_show_on_unlock"], true, "{payload}");
+
+        world.person_request("relay-client-7", world.stop()).await;
+
+        state.device_services().set_shell_lock_for_test(false);
+        let phone_client = owners_client("relay-client-7");
+        let phone_regs: Vec<_> = catalogue()
+            .iter()
+            .filter(|a| matches!(a.name.as_str(), "app.open" | "app.open_installed"))
+            .cloned()
+            .collect();
+        let mut unlocked = state
+            .ui_surfaces()
+            .open_stream("sub-r3425-stop", &phone_client, "key-r3425-stop")
+            .unwrap();
+        let surface = state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-r3425-stop".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs.clone(),
+                    state: json!({"focused_at_ms": 100}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), unlocked.events.recv())
+                .await
+                .is_err(),
+            "Stop must drop the waiting opening before unlock"
+        );
+        state
+            .ui_surfaces()
+            .unregister(&phone_client, &surface)
+            .unwrap();
+        drop(unlocked);
+
+        // 2. Start a fresh turn, defer app.open while locked, then destroy the agent before unlock.
+        world.drain_stopped_turn().await;
+        world.person_prompts("relay-client-7").await;
+        state.device_services().set_shell_lock_for_test(true);
+        let (ok2, payload2) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "messages"}}),
+            )
+            .await;
+        assert!(ok2, "app.open must defer: {payload2}");
+        state
+            .destroy_agent(&world.agent, OWNER)
+            .await
+            .expect("destroy_agent should succeed");
+
+        state.device_services().set_shell_lock_for_test(false);
+        let mut unlocked2 = state
+            .ui_surfaces()
+            .open_stream("sub-r3425-rm", &phone_client, "key-r3425-rm")
+            .unwrap();
+        let _surface2 = state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-r3425-rm".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs,
+                    state: json!({"focused_at_ms": 200}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), unlocked2.events.recv())
+                .await
+                .is_err(),
+            "removing the agent must drop the waiting opening before unlock"
         );
     });
 }
