@@ -973,6 +973,10 @@ pub enum Operation {
         original_task: String,
         repeat_task: String,
     },
+    ContinuedAfterMessage {
+        run: String,
+        through: u64,
+    },
     Send {
         task: String,
         prompt: String,

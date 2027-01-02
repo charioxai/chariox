@@ -535,6 +535,52 @@ pub fn task_public_output_entries<'a>(
         .collect()
 }
 
+/// A single closing answer (possibly streamed) is expected after sending
+/// the result. A separate message, reasoning or another tool means the
+/// sender kept working. The send's own provider receipt can arrive late.
+pub(super) fn worked_after_message(
+    entries: &[crate::history::SessionHistoryEntry],
+    prompt: &str,
+    run: &str,
+    arrived: u64,
+) -> bool {
+    use crate::history::SessionHistoryEntryKind as Kind;
+    let run = task_answer_history_run(Some(run));
+    let mut answer = None;
+    for entry in task_public_output_entries(entries, prompt, run) {
+        if entry.timestamp_ms > arrived && !entry.text.trim().is_empty() {
+            let key = entry.merge_key.as_deref();
+            if answer.replace(key).is_some_and(|previous| previous != key) {
+                return true;
+            }
+        }
+    }
+    prompt_turn_entries(entries, prompt).into_iter().any(|entry| {
+        if entry.timestamp_ms <= arrived
+            || task_answer_history_run(entry.provider_run_id.as_deref()) != run
+        {
+            return false;
+        }
+        match entry.kind {
+            Kind::ProviderReasoning => !entry.text.trim().is_empty(),
+            Kind::ProviderTool => {
+                let Ok(tool) = serde_json::from_str::<serde_json::Value>(&entry.text) else {
+                    return true;
+                };
+                let name = ["tool", "name", "tool_name", "title"]
+                    .into_iter()
+                    .find_map(|field| tool[field].as_str());
+                !matches!(
+                    name,
+                    Some("chariox.send_agent_message" | "chariox_send_agent_message"
+                        | "mcp__chariox__chariox_send_agent_message" | "send_agent_message")
+                )
+            }
+            _ => false,
+        }
+    })
+}
+
 /// The answer a turn ended with: its last message, not what the agent said between its tool calls.
 /// Behind a short last message the ones before it belong to the answer too.
 pub fn final_answer(
@@ -887,6 +933,24 @@ mod tests {
             "provider_run_id":"run","text":text,"timestamp_ms":1}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_a_closing_answer_can_follow_an_urgent_result() {
+        let prompt = said("user_prompt", Some("prompt:p"), "task");
+        let answer = said("provider_output", Some("last"), "done");
+        for (middle, continued) in [
+            (said("provider_output", Some("last"), "All "), false),
+            (said("provider_output", Some("status"), "Checking"), true),
+            (said("provider_reasoning", None, "One more step"), true),
+            (said("provider_tool", None, r#"{"name":"read"}"#), true),
+            (said("provider_tool", None, r#"{"name":"chariox.send_agent_message"}"#), false),
+        ] {
+            let entries = [prompt.clone(), middle, answer.clone()];
+            assert_eq!(worked_after_message(&entries, "p", "run", 0), continued);
+            assert!(!worked_after_message(&entries, "p", "run", 1));
+            assert!(!worked_after_message(&entries, "p", "other", 0));
+        }
     }
 
     #[test]

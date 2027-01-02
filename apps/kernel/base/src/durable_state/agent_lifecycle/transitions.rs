@@ -699,6 +699,9 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let mut selected = vec![];
             for r in regs.iter().filter(|r| ids.contains(&r.id)) {
                 let pending:i64=tx.query_row("SELECT count(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND sequence>?4 AND json_extract(payload,'$.state') NOT IN ('handled','expired','failed') AND json_extract(payload,'$.kind') IN ('source_completed','source_lost','peer_event')",params![t.room_id,t.agent_id,r.source_id,sql_integer(cursor)?],|row|row.get(0)).map_err(sql)?;
+                if r.peer && pending > 0 {
+                    super::finish_notice::wake_pending_peer(tx, &t, &r.source_id, cursor)?;
+                }
                 if r.live || pending > 0 {
                     selected.push(r);
                 }
@@ -1038,6 +1041,14 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 task: t,
                 correction,
             })
+        }
+        Operation::ContinuedAfterMessage { run, through } => {
+            tx.execute(
+                "DELETE FROM agent_result_messages WHERE run_id=?1 AND sequence<=?2",
+                params![run, sql_integer(through)?],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
         }
         op @ (Operation::Send { .. }
         | Operation::WithdrawReply { .. }

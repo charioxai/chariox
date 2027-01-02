@@ -417,6 +417,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             }
             let admitted = event(tx, e)?;
             tx.execute("INSERT INTO agent_delegation_messages VALUES(?1,?2,?3) ON CONFLICT(sequence) DO NOTHING",params![sql_integer(admitted.sequence)?,t.task_id,t.prompt_id]).map_err(sql)?;
+            if admitted.urgent {
+                tx.execute(
+                    "UPDATE agent_result_messages SET run_id=?1 WHERE sequence=?2 AND run_id IS NULL",
+                    params![t.provider_run_id, sql_integer(admitted.sequence)?],
+                )
+                .map_err(sql)?;
+            }
             if admitted.reply_requested {
                 let id = format!("reply-{}", admitted.sequence);
                 if !t.obligations.iter().any(|o| o.id == id) {

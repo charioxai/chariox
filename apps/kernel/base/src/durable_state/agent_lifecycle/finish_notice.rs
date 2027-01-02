@@ -52,64 +52,56 @@ pub(super) fn retain_decision(previous: &InboxEvent, incoming: &mut InboxEvent) 
     }
 }
 
-fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
-    // Only an urgent delivery at the end of this turn can stand in for
-    // its result. Compare arrival and finish on the receiving clock.
-    let now = sql_integer(crate::session::unix_epoch_ms())?;
-    let since = now.saturating_sub(10_000);
-    if e.kind == "peer_event" && e.source_id.contains('/') {
-        let mut parts = e.source_id.splitn(3, '/');
-        let (Some(kernel), Some(room), Some(agent), Some(prompt)) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            e.payload["turn"]["turn_ref"].as_str(),
-        ) else {
-            return Ok(false);
-        };
-        return tx
-            .query_row(
-                "SELECT EXISTS(
-            SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3
-            AND json_valid(payload) AND json_extract(payload,'$.kind')='message'
-            AND json_extract(payload,'$.payload.sender_room_id')=?4
-            AND json_extract(payload,'$.payload.sender_prompt_id')=?5
-            AND json_extract(payload,'$.urgent')=1
-            AND json_extract(payload,'$.arrived_at_ms') BETWEEN ?6 AND ?7
-            AND json_extract(payload,'$.state') NOT IN ('failed','expired'))",
-                params![
-                    e.room_id,
-                    e.agent_id,
-                    format!("peer:{kernel}:{agent}"),
-                    room,
-                    prompt,
-                    since,
-                    now
-                ],
-                |r| r.get(0),
-            )
-            .map_err(sql);
-    }
-    let Some(task) = e.payload["child_task_id"].as_str() else {
+// A follow is normally passive. Only a wait naming this registration
+// asks for delivery even when the sender chose inbox-only for the task.
+fn waits_for_peer(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
+    if e.kind != "peer_event" || e.payload["waiting"] == true {
         return Ok(false);
-    };
-    // A task can span many turns. A message on a previous turn does not
-    // replace this turn's result. The recipient can be in a different Room.
+    }
     tx.query_row(
-        "SELECT EXISTS (
-        SELECT 1 FROM agent_delegation_messages sent
-        JOIN agent_tasks t ON t.task_id=sent.task_id AND t.prompt_id=sent.prompt_id
-        JOIN agent_inbox i ON i.sequence=sent.sequence
-        WHERE sent.task_id=?1 AND i.room_id=?2 AND i.agent_id=?3 AND i.source_id=?4
-        AND json_extract(i.payload,'$.kind')='message'
-        AND json_extract(i.payload,'$.urgent')=1
-        AND json_extract(i.payload,'$.arrived_at_ms') BETWEEN ?5 AND ?6
-        AND json_extract(t.payload,'$.last_progress_at_ms')<=json_extract(i.payload,'$.arrived_at_ms')
-        AND json_extract(i.payload,'$.state') NOT IN ('failed','expired'))",
-        params![task, e.room_id, e.agent_id, e.source_id, since, now],
+        "SELECT EXISTS(
+            SELECT 1 FROM agent_registrations r JOIN agent_tasks t ON t.task_id=r.task_id
+            JOIN json_each(t.payload,'$.wait.registration_ids') w ON w.value=r.id
+            WHERE r.source_id=?1 AND t.room_id=?2 AND t.agent_id=?3
+              AND t.state IN ('working','waiting') AND json_extract(r.payload,'$.peer')=1)",
+        params![e.source_id, e.room_id, e.agent_id],
         |row| row.get(0),
     )
     .map_err(sql)
+}
+
+// A result can arrive between subscribe and yield. Promote the pending
+// receipt itself so a replay still refers to the same inbox sequence.
+pub(super) fn wake_pending_peer(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+    source: &str,
+    cursor: u64,
+) -> Result<(), DaemonError> {
+    let pending: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM agent_inbox
+             WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND sequence>?4
+               AND json_valid(payload) AND json_extract(payload,'$.state')='pending'
+               AND json_extract(payload,'$.kind')='peer_event'
+               AND coalesce(json_extract(payload,'$.payload.waiting'),0)=0
+               AND coalesce(json_extract(payload,'$.payload.replaced'),0)=0
+             ORDER BY sequence LIMIT 1",
+            params![task.room_id, task.agent_id, source, sql_integer(cursor)?],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if let Some(raw) = pending {
+        let mut event: InboxEvent = decode(&raw)?;
+        if event.quiet_notice() {
+            if let Some(fields) = event.payload.as_object_mut() {
+                fields.remove("quiet");
+            }
+            save_event(tx, &event)?;
+        }
+    }
+    Ok(())
 }
 
 /// A turn may have begun with a batch, received a steer, or read a
@@ -306,11 +298,12 @@ pub(super) fn record(tx: &Transaction<'_>, e: &mut InboxEvent) -> Result<(), Dae
             (true, "waiting in a newer task")
         }
         _ if p["success"] == false || p["deadline_reached"] == true => (false, outcome_label(p)),
+        _ if waits_for_peer(tx, e)? => (false, "result"),
         _ if p["worked_since"] == true && assignment(tx, e)?.is_none() => {
             (true, "earlier turn ended")
         }
         _ if already_told_turn(tx, e)? => (true, "turn already reported"),
-        _ if already_sent(tx, e)? => (true, "result sent by message"),
+        _ if super::result_messages::already_sent(tx, e)? => (true, "result sent by message"),
         _ => {
             let assignment = assignment(tx, e)?;
             let assigned = assignment.is_some();

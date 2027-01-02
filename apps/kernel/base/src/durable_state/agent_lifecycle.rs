@@ -86,6 +86,7 @@ mod queued_message_tests;
 pub mod replies;
 #[cfg(test)]
 mod reply_terminal_tests;
+mod result_messages;
 #[cfg(test)]
 mod result_wakes;
 mod settled_waits;
@@ -190,6 +191,8 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE UNIQUE INDEX IF NOT EXISTS agent_task_turn ON agent_tasks(room_id,agent_id,prompt_id);
     CREATE TABLE IF NOT EXISTS agent_progress_receipts(task_id TEXT NOT NULL,receipt_id TEXT NOT NULL,recorded_at_ms INTEGER NOT NULL,PRIMARY KEY(task_id,receipt_id));
     CREATE TABLE IF NOT EXISTS agent_delegation_messages(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,prompt_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_result_messages(sequence INTEGER PRIMARY KEY,run_id TEXT,arrived INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS agent_result_messages_run ON agent_result_messages(run_id);
     CREATE TABLE IF NOT EXISTS agent_reply_turns(sequence INTEGER PRIMARY KEY,task_id TEXT NOT NULL,started_by_request INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS agent_reply_turns_by_task ON agent_reply_turns(task_id);
     CREATE TABLE IF NOT EXISTS agent_reply_turn_outcomes(sequence INTEGER PRIMARY KEY,success INTEGER NOT NULL,public_answer TEXT NOT NULL,seen INTEGER NOT NULL,reread INTEGER NOT NULL);
@@ -3174,8 +3177,12 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     }
     tx.execute("INSERT INTO agent_inbox(room_id,agent_id,source_id,occurrence_id,payload) VALUES(?1,?2,?3,?4,'{}')",params![e.room_id,e.agent_id,e.source_id,e.occurrence_id]).map_err(sql)?;
     e.sequence = tx.last_insert_rowid() as u64;
-    e.arrived_at_ms = Some(crate::session::unix_epoch_ms());
+    let now = crate::session::unix_epoch_ms();
+    e.arrived_at_ms = Some(now);
     save_event(tx, &e)?;
+    if e.kind == "message" && e.urgent {
+        result_messages::remember_urgent(tx, e.sequence, now)?;
+    }
     // An explicit wait still needs its own wake when the finish was only filed.
     if let Some(task) = e
         .occurrence_id
