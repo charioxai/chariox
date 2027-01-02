@@ -66,11 +66,17 @@ export function cycleWaitingRoomFocusedValue(
     })
   }
   if (state.focus === "provider") {
-    const providerIds = backendProviderIds()
+    // Row 3419: Claude's Standard/Interactive mode lives on the Claude account in Settings, so offer Claude once.
+    const allProviderIds = backendProviderIds()
+    const hasCanonicalClaude = allProviderIds.includes("claude-p")
+    const providerIds = hasCanonicalClaude
+      ? allProviderIds.filter((id) => id !== "claude-headless")
+      : allProviderIds
     if (providerIds.length === 0) {
       return state
     }
-    const index = Math.max(0, providerIds.indexOf(state.providerId))
+    const activeId = state.providerId === "claude-headless" && hasCanonicalClaude ? "claude-p" : state.providerId
+    const index = Math.max(0, providerIds.indexOf(activeId))
     return context.normalizeState({
       ...state,
       providerId: providerIds[modulo(index + delta, providerIds.length)]!,

@@ -22,7 +22,7 @@ test("the CLI's providers are the kernel's: ids, labels and default backend come
   registerKernelProviders()
   assert.deepEqual(backendProviderIds(), ["antigravity", "claude-p", "claude-headless", "codex", "opencode"])
   assert.equal(backendProviderLabel("claude-p"), "Claude")
-  assert.equal(backendProviderLabel("claude-headless"), "Claude interactive")
+  assert.equal(backendProviderLabel("claude-headless"), "Claude")
   assert.equal(normalizeBackendProviderId("claude"), "claude-p")
   assert.equal(normalizeBackendProviderId("codex"), "codex")
   // A provider the kernel adds later needs no CLI change, and an id the CLI does not know is not turned into another provider.

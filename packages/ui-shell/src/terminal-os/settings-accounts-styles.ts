@@ -14,7 +14,7 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account { border-bottom: var(--rule); container-type: inline-size; min-width: 0; }
 .terminal-os .settings-account-head { position: relative; min-width: 0; }
 .terminal-os .settings-account .status-row.settings-account-body { box-sizing: border-box; max-width: 100%; border-bottom: 0; }
-.terminal-os .room-window-settings-menu[data-account-menu] { background: var(--paper); }
+.terminal-os .room-window-settings-menu[data-account-menu] { width: var(--panel-compact); background: var(--paper); }
 .terminal-os .settings-account-body { align-items: flex-start; padding-block: var(--density-gap); }
 .terminal-os .settings-account-body .provider-icon { width: calc(var(--density-gap) * 2); height: calc(var(--density-gap) * 2); flex: 0 0 auto; margin-top: calc(var(--density-pad-block) / 2); }
 .terminal-os .settings-account-main { display: flex; flex: 1 1 0; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: var(--density-gap); row-gap: calc(var(--density-pad-block) * 1.5); }
@@ -44,7 +44,7 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-bar { display: block; width: 38%; height: var(--density-gap); border-radius: var(--density-pad-block); background: color-mix(in srgb, var(--ink) 9%, transparent); }
 @keyframes settings-account-placeholder { to { opacity: 1; } }
 .terminal-os .settings-account-fixed { grid-column: 3 / -1; }
-.terminal-os .settings-account-popup .room-setup-row { grid-template-columns: calc(var(--room-panel-w) * 0.6) minmax(0, 1fr); padding-inline: var(--density-pad-inline); }
+.terminal-os .settings-account-popup .room-setup-row { grid-template-columns: minmax(4.5rem, auto) minmax(0, 1fr); padding-inline: var(--density-pad-inline); }
 .terminal-os .settings-account-popup .room-setup-row .settings-account-fixed { grid-column: 2 / -1; }
 .terminal-os .settings-account-popup .room-setup-list { margin-bottom: var(--ap-gap); }
 .terminal-os .settings-account-popup p { margin: 0 0 var(--ap-kind); }
@@ -71,7 +71,22 @@ export const settingsAccountsStyles = `
 .terminal-os .account-alert-btn { padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); }
 .terminal-os .account-alert-btn:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .account-alert-error { color: var(--danger); margin: 0; }
+.terminal-os .account-rename-form { display: grid; gap: var(--density-pad-block); padding: var(--density-pad-block); }
+.terminal-os .account-rename-form .device-switch-row { padding-inline: 0; }
+.terminal-os .account-rename-form .device-switch-row label { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--density-row-compact); cursor: var(--cursor-pointer); }
+.terminal-os .account-rename-actions { display: flex; justify-content: flex-end; }
 .terminal-os .settings-account-send { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
+.terminal-os .settings-account-claude-mode { display: flex; flex-wrap: wrap; align-items: center; column-gap: calc(var(--density-gap) * 2); row-gap: var(--density-pad-block); padding: 0 var(--density-pad-inline) var(--density-gap) calc(var(--density-pad-inline) + var(--density-gap) * 3 + var(--px) * 2); }
+.terminal-os .settings-account-claude-option { display: inline-flex; align-items: center; gap: calc(var(--density-pad-block) / 2); }
+.terminal-os .settings-account-claude-choice { display: inline-flex; align-items: center; gap: var(--density-gap); min-height: var(--density-row-compact); margin: 0; color: var(--ink); cursor: var(--cursor-pointer); }
+.terminal-os .settings-accounts-note { margin: var(--density-gap) 0 0; color: var(--muted); }
+.terminal-os .settings-account-nowrap { white-space: nowrap; }
+@container (max-width: 28rem) {
+  .terminal-os .settings-account-claude-mode { padding-left: var(--density-pad-inline); }
+}
+@media (max-width: 700px) {
+  .terminal-os .settings-account-claude-choice { min-height: var(--touch-target); }
+}
 `
 
 export function ensureSettingsAccountsStyles() {

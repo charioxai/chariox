@@ -4,25 +4,16 @@
 import {
   accessModeConfig,
   createWorktreeValue,
-  launchCatalogScopeKey,
-  modelIdForBackend,
   normalizeBackendProviderId,
-  selectConfiguredModel,
   type AccessMode,
   type AgentRef,
   type BackendProviderId,
-  type KernelLaunch,
   type Navigator,
   type ProfileField,
   type PromptAgentConfiguration,
 } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
 import type { AgentMenuField } from "./agent-settings.js"
-
-const baseCatalogOf = (launch: KernelLaunch, workerKernelId?: string) =>
-  workerKernelId
-    ? launch.accountCatalogs?.[launchCatalogScopeKey({ provider: "", account: "", workerKernelId })] ?? null
-    : launch.catalog
 
 /** A setting written the way the menu writes it: it shows at once and the kernel's answer settles it (UI-OPTIMISTIC-01). */
 function applyAgentSetting(navigator: Navigator, agent: AgentRef, field: ProfileField, value: string): Promise<void> {
@@ -52,25 +43,6 @@ export async function writeAgentModel(
   if (sameProvider && (choice.model === config.model || choice.catalogId === config.model)) return
   try {
     await navigator.prompts.updateProfile(agent, sameProvider ? { model: choice.model } : { provider: choice.provider, model: choice.model })
-  } catch (error) { reportUiError("agent-settings.write", error) }
-}
-
-export async function writeAgentExecutionMode(
-  navigator: Navigator,
-  agent: AgentRef,
-  launch: KernelLaunch,
-  config: PromptAgentConfiguration,
-  provider: BackendProviderId,
-): Promise<void> {
-  if (normalizeBackendProviderId(provider) === normalizeBackendProviderId(config.provider)) return
-  const scoped = config.accountProfile
-    ? launch.accountCatalogs?.[launchCatalogScopeKey({ provider, account: config.accountProfile, workerKernelId: config.workerKernelId })]?.catalog ?? null
-    : null
-  const targetCatalog = scoped ?? baseCatalogOf(launch, config.workerKernelId)?.catalog ?? null
-  const matched = config.model ? selectConfiguredModel(targetCatalog, modelIdForBackend(config.model, config.provider), provider) : null
-  const nextModel = matched ? modelIdForBackend(matched.id, provider) : (!targetCatalog ? config.model : undefined)
-  try {
-    await navigator.prompts.updateProfile(agent, { provider, ...(nextModel ? { model: nextModel } : {}) })
   } catch (error) { reportUiError("agent-settings.write", error) }
 }
 

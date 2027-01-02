@@ -497,6 +497,9 @@ function canonicalCatalogBackendProviderId(value: string): string {
 
 export function formatBackendProviderLabel(providerId: string): string {
   const backendId = canonicalCatalogBackendProviderId(providerId)
+  // Claude's mode belongs to the account in Settings; everywhere else it is simply "Claude".
+  const entry = entryByBackend.get(backendId)
+  if (entry?.id === "claude") return entry.display_name
   // An id the kernel does not list (the placeholder `default`, or none) is no provider the web can name.
   const label = backendLabelById.get(backendId)
   return label ? label.replace(/\s+-p$/i, "") : "No provider selected"
@@ -524,11 +527,13 @@ function capitalizeModeLabel(value: string): string {
   return `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`
 }
 
-/** Short human-readable mode badge for a non-default execution backend (e.g. `Interactive`), or null for the default mode. */
+/** Short human-readable mode badge for a non-default execution backend, or null for the default mode (and for Claude, whose mode lives on the account in Settings). */
 export function backendExecutionModeLabel(providerId: string): string | null {
   const backendId = canonicalCatalogBackendProviderId(providerId).trim()
   if (!backendId) return null
+  if (backendId === "claude" || backendId === "claude-p" || backendId === "claude-headless") return null
   const entry = entryByBackend.get(backendId)
+  if (entry?.id === "claude") return null
   if (entry && entry.backends.length > 1) {
     if (entry.backends[0]?.id === backendId) return null
     const formatted = formatBackendProviderLabel(backendId)
@@ -544,7 +549,6 @@ export function backendExecutionModeLabel(providerId: string): string | null {
     }
     return formatted || backendId
   }
-  if (backendId.toLowerCase().endsWith("-headless")) return "Interactive"
   return null
 }
 
@@ -567,7 +571,7 @@ export function providerExecutionModeOptions(
   if (!catalog) return []
   const backendId = canonicalCatalogBackendProviderId(providerId)
   const entry = entryByBackend.get(backendId) ?? entryByIdOrBackend.get(providerId.trim().toLowerCase())
-  if (!entry || entry.backends.length <= 1) return []
+  if (!entry || entry.id === "claude" || entry.backends.length <= 1) return []
   const offered = new Set(providerCatalogBackendOptions(catalog))
   const modes: ProviderExecutionModeOption[] = []
   for (let index = 0; index < entry.backends.length; index += 1) {

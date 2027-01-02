@@ -3,7 +3,7 @@
 // An agent's settings as menu rows: the pane's options, a Room agent's menu, the Room contents flyout and the Prompt bar's collapsed menu
 // draw them after a click, so they load with those menus and not with the first paint (agent-settings.tsx).
 import { memo } from "react"
-import { accessModeOf, backendExecutionModeLabel } from "@chariox/terminal-domain"
+import { accessModeOf } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { accessModeIcon, hasNamedProvider, settingLabels, settingValue, applicablePromptFields, type AgentMenuField, type AgentSettings, type ReportedSettings, type SettingField } from "./agent-settings.js"
 import { Icon } from "./icon.js"
@@ -19,13 +19,11 @@ export const AgentSettingRows = memo(function AgentSettingRows({ settings, promp
   const fields: readonly AgentMenuField[] = prompt
     ? applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).filter(field => !assistantMode || field === "model" || field === "account")
     : profileFields
-  const modeLabel = prompt && hasNamedProvider(settings.config.provider) ? backendExecutionModeLabel(settings.config.provider) : null
   return <>{fields.map(field => {
     const labelText = settings.label(field)
-    const fieldMode = field === "model" ? modeLabel : null
-    const ariaValue = labelText ? (fieldMode ? `${labelText} (${fieldMode})` : labelText) : "Loading…"
+    const ariaValue = labelText ?? "Loading…"
     return <ActionControl key={field} action="agent.setting"><button key={field} type="button" role={menu ? "menuitem" : undefined} className="agent-option-row" data-agent-config-field={field} {...(prompt ? { "data-prompt-config-field": field } : {})} aria-label={`${settingLabels[field]}: ${ariaValue}`} aria-haspopup="menu" aria-expanded={settings.open?.field === field}
-      onPointerEnter={prompt ? undefined : event => settings.show(field, event.currentTarget, false)} onClick={event => settings.show(field, event.currentTarget, true, prompt && field === "model")}><span>{settingLabels[field]}</span><strong>{prompt && field === "model" && hasNamedProvider(settings.config!.provider) ? <ProviderIcon provider={settings.config!.provider} /> : null}{prompt && field === "account" ? <Icon name="agent" /> : null}{prompt && field === "effort" ? <Icon name={settings.config?.serviceTier && settings.config.serviceTier !== "standard" ? "bolt" : "sliders"} /> : null}{!prompt && field === "effort" && settings.config?.serviceTier && settings.config.serviceTier !== "standard" ? <Icon name="bolt" /> : null}{field === "permissions" && settings.config?.permission === "yolo" ? <Icon name="unlock" /> : null}{field === "access" ? <Icon name={accessModeIcon(accessModeOf(settings.config!.mode, settings.config!.permission))} /> : null}{labelText != null ? <span className="agent-option-value">{labelText}</span> : <span className="agent-inline-pending" aria-hidden="true" />}{fieldMode ? <small className="prompt-model-mode" data-execution-mode-badge>{fieldMode}</small> : null}</strong>{settings.afterTurn(field) ? <small className="agent-option-after-turn" data-after-turn={field}>applies after this turn</small> : null}<Icon name="chevron" /></button></ActionControl>
+      onPointerEnter={prompt ? undefined : event => settings.show(field, event.currentTarget, false)} onClick={event => settings.show(field, event.currentTarget, true, prompt && field === "model")}><span>{settingLabels[field]}</span><strong>{prompt && field === "model" && hasNamedProvider(settings.config!.provider) ? <ProviderIcon provider={settings.config!.provider} /> : null}{prompt && field === "account" ? <Icon name="agent" /> : null}{prompt && field === "effort" ? <Icon name={settings.config?.serviceTier && settings.config.serviceTier !== "standard" ? "bolt" : "sliders"} /> : null}{!prompt && field === "effort" && settings.config?.serviceTier && settings.config.serviceTier !== "standard" ? <Icon name="bolt" /> : null}{field === "permissions" && settings.config?.permission === "yolo" ? <Icon name="unlock" /> : null}{field === "access" ? <Icon name={accessModeIcon(accessModeOf(settings.config!.mode, settings.config!.permission))} /> : null}{labelText != null ? <span className="agent-option-value">{labelText}</span> : <span className="agent-inline-pending" aria-hidden="true" />}</strong>{settings.afterTurn(field) ? <small className="agent-option-after-turn" data-after-turn={field}>applies after this turn</small> : null}<Icon name="chevron" /></button></ActionControl>
   })}</>
 })
 

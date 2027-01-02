@@ -402,18 +402,13 @@ test("row 1416: providerModelChoices deduplicates multi-backend families and pro
       },
     ])
 
+    // Row 3419: Claude Standard/Interactive lives on the Claude account in Settings, not as a prompt/menu execution mode.
     assert.equal(backendExecutionModeLabel("claude-p"), null)
     assert.equal(backendExecutionModeLabel("claude"), null)
     assert.equal(backendExecutionModeLabel("codex"), null)
-    assert.equal(backendExecutionModeLabel("claude-headless"), "Interactive")
+    assert.equal(backendExecutionModeLabel("claude-headless"), null)
 
-    assert.deepEqual(
-      providerExecutionModeOptions(dualClaudeCatalog, "claude-p").map(mode => ({ id: mode.id, label: mode.label, isDefault: mode.isDefault })),
-      [
-        { id: "claude-p", label: "Standard", isDefault: true },
-        { id: "claude-headless", label: "Interactive", isDefault: false },
-      ],
-    )
+    assert.deepEqual(providerExecutionModeOptions(dualClaudeCatalog, "claude-p"), [])
     assert.deepEqual(providerExecutionModeOptions(dualClaudeCatalog, "codex"), [])
   } finally {
     setProviderRegistry(savedRegistry)
@@ -472,12 +467,12 @@ test("row 1416 follow-ups: cold-boot/reconnect keeps Interactive badge without f
   })
   assert.equal(resolved.rows.find(row => row.key === "provider")?.value, "codex")
 
-  // 5. Cold boot / reconnect before providerRegistry populates: claude-headless matches the authoritative kernel label ("Interactive") with zero badge flicker, reports isAlternateBackendProvider=true, and defaultCatalogBackendProvider skips it.
+  // 5. Cold boot / reconnect before providerRegistry populates: claude-headless still reports isAlternateBackendProvider=true, defaultCatalogBackendProvider skips it, and backendExecutionModeLabel stays null (Row 3419).
   const saved = registeredProviders()
   try {
     clearProviderRegistry()
     assert.equal(isAlternateBackendProvider("claude-headless"), true)
-    assert.equal(backendExecutionModeLabel("claude-headless"), "Interactive")
+    assert.equal(backendExecutionModeLabel("claude-headless"), null)
     assert.equal(defaultCatalogBackendProvider(dualClaudeCatalog), "claude-p")
   } finally {
     setProviderRegistry(saved)

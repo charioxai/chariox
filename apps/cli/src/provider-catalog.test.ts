@@ -59,7 +59,7 @@ test("catalogModelOptions uses remote machine qualified provider names", () => {
 test("a kernel catalog exposes Claude interactive and Claude as isolated backends", () => {
   const catalog = kernelShapedCatalog()
 
-  assert.equal(backendProviderLabel("claude-headless"), "Claude interactive")
+  assert.equal(backendProviderLabel("claude-headless"), "Claude")
   assert.equal(backendProviderLabel("claude-p"), "Claude")
   assert.equal(normalizeBackendProviderId("claude"), "claude-p")
 

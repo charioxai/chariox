@@ -167,7 +167,7 @@ export function providerAccountWarning(
     : accounts.find((profile) => profile.profile_id === accountProfileId)
   if (!selected) {
     if ((!accountProfileId || accountProfileId === "default") && providerAccountFamily(provider) === "opencode" && isFreeOpenCodeModel(model)) return null
-    return `${accountProfileId ?? "default"} is not available on this machine. Sign in on this machine, or copy login from the machine that owns the account.`
+    return `${accountProfileId ?? "default"} is not available on this machine. Use it from the machine that has it, or sign in here.`
   }
   if (openCodeNeedsNoSignIn(selected, model)) return null
   if (selected.auth_state === "authenticated") {

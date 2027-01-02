@@ -43,7 +43,7 @@ test("provider catalog projection owns backend grouping and labels", () => {
   assert.equal(formatBackendProviderLabel("codex"), "Codex")
   assert.equal(formatBackendProviderLabel("opencode"), "OpenCode")
   assert.equal(formatBackendProviderLabel("antigravity"), "Antigravity")
-  assert.equal(formatBackendProviderLabel("claude-headless"), "Claude interactive")
+  assert.equal(formatBackendProviderLabel("claude-headless"), "Claude")
   assert.equal(formatBackendProviderLabel("claude-p"), "Claude")
   assert.equal(formatBackendProviderLabel("claude"), "Claude")
   assert.equal(isBackendProviderId("claude-p"), true)

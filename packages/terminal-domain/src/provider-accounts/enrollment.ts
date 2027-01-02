@@ -95,10 +95,11 @@ export async function enrollProviderAccount(
 ): Promise<{ readonly login: EnrolledProviderLogin; readonly kernelRef: string }> {
   requireProviderAccountScope(dependencies)
   const created = await dependencies.send(createProviderAccountProfileRequest(request.provider, request.label))
-  const profile = responseField<{ provider: string; profile_id: string }>(created, "ProviderAccountProfile", "profile")
+  const profile = responseField<{ provider: string; profile_id: string; label?: string }>(created, "ProviderAccountProfile", "profile")
   requireProviderAccountScope(dependencies)
   if (profile.provider !== request.provider || typeof profile.profile_id !== "string" || !profile.profile_id) throw Error("Machine returned an invalid provider account profile.")
-  const login = await signInProviderAccount(dependencies, { ...profile, label: request.label }, request.method)
+  const resolvedLabel = typeof profile.label === "string" && profile.label.trim() ? profile.label.trim() : request.label
+  const login = await signInProviderAccount(dependencies, { provider: profile.provider, profile_id: profile.profile_id, label: resolvedLabel }, request.method)
   return { login, kernelRef: dependencies.kernelRef }
 }
 

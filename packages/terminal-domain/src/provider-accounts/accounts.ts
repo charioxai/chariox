@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { registeredProviders } from "../launch/provider-catalog.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import type { ProviderAccountIdentity, ProviderAccountProfile, ProviderAccountRequestPort, ProviderAccountPort, ProviderAccountsGroup, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
-import { listProviderAccountProfilesRequest, removeProviderAccountProfileRequest, renameProviderAccountProfileRequest, setDefaultProviderAccountProfileRequest, startProviderLoginRequest, getProviderLoginStatusRequest, sendProviderLoginInputRequest, sendProviderLoginVaultEntryRequest, cancelProviderLoginRequest } from "@chariox/kernel-transport/provider-account-requests"
+import type { ClaudeAccountMode, ProviderAccountIdentity, ProviderAccountProfile, ProviderAccountRequestPort, ProviderAccountPort, ProviderAccountsGroup, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
+import { listProviderAccountProfilesRequest, removeProviderAccountProfileRequest, renameProviderAccountProfileRequest, setDefaultProviderAccountProfileRequest, setProviderAccountClaudeModeRequest, startProviderLoginRequest, getProviderLoginStatusRequest, sendProviderLoginInputRequest, sendProviderLoginVaultEntryRequest, cancelProviderLoginRequest } from "@chariox/kernel-transport/provider-account-requests"
 
 /** Providers the existing account editor can add or sign in to: the ones the kernel lists. */
 export function providerAccountProviders(): readonly { readonly id: string; readonly label: string }[] {
@@ -27,6 +27,10 @@ export function providerAccountGroups(kernelId: KernelId, profiles: readonly Pro
       plan: providerAccountPlan(profile),
       managementUrl: openCodeManagementUrl(profile),
       preferredLoginMethod: profile.preferred_login_method ?? null,
+      pendingRenamePeers: Array.isArray(profile.pending_rename_peers)
+        ? profile.pending_rename_peers.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+        : [],
+      claudeMode: profile.claude_mode === "interactive" ? "interactive" : "standard",
     })
     groups.set(profile.provider, accounts)
   }
@@ -85,8 +89,18 @@ export async function chooseProviderAccount(port: ProviderAccountRequestPort, ac
   accountResponse(response, "ProviderAccountProfile", account)
 }
 
-export async function renameProviderAccount(port: ProviderAccountRequestPort, account: ProviderAccountIdentity, label: string): Promise<void> {
-  const response = await port.send(renameProviderAccountProfileRequest(account.provider, account.profile_id, label))
+export async function renameProviderAccount(port: ProviderAccountRequestPort, account: ProviderAccountIdentity, label: string, everywhere = true): Promise<void> {
+  const response = await port.send(renameProviderAccountProfileRequest(account.provider, account.profile_id, label, everywhere))
+  accountResponse(response, "ProviderAccountProfile", account)
+}
+
+export async function setProviderAccountClaudeMode(
+  port: ProviderAccountRequestPort,
+  account: ProviderAccountIdentity,
+  claudeMode: ClaudeAccountMode,
+  everywhere = true,
+): Promise<void> {
+  const response = await port.send(setProviderAccountClaudeModeRequest(account.provider, account.profile_id, claudeMode, everywhere))
   accountResponse(response, "ProviderAccountProfile", account)
 }
 

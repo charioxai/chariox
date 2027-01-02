@@ -184,9 +184,30 @@ test("WT-12 a new name shows at once, reaches the machine as a rename, and a ref
   assert.equal(idsOf(h, "codex").find(a => a.identity.profile_id === "two")?.identity.label, "two")
   h.port.send = send
   await h.model.rename(profile("two"), " Work ")
-  assert.deepEqual(h.requests.find(r => "RenameProviderAccountProfile" in r), { RenameProviderAccountProfile: { provider: "codex", account_profile: "two", label: "Work" } })
+  assert.deepEqual(h.requests.find(r => "RenameProviderAccountProfile" in r), { RenameProviderAccountProfile: { provider: "codex", account_profile: "two", label: "Work", everywhere: true } })
   assert.equal(idsOf(h, "codex").find(a => a.identity.profile_id === "two")?.identity.label, "Work")
+  await h.model.rename(profile("two"), "Local only", false)
+  assert.deepEqual(h.requests.filter(r => "RenameProviderAccountProfile" in r).at(-1), { RenameProviderAccountProfile: { provider: "codex", account_profile: "two", label: "Local only", everywhere: false } })
   await assert.rejects(h.model.rename(profile("two"), "   "), /Name the account/)
+})
+
+test("row 3288: blank label add uses kernel-assigned label and surfaces pendingRenamePeers", async () => {
+  const h = harness()
+  const baseSend = h.port.send
+  h.port.send = async request => {
+    const r = request as Record<string, Record<string, string>>
+    if ("CreateProviderAccountProfile" in r && r.CreateProviderAccountProfile!.label === "") {
+      const p = { ...profile("auto-1", r.CreateProviderAccountProfile!.provider), label: "chatgpt1", pending_rename_peers: ["Studio Mac"] }
+      return { ProviderAccountProfile: { profile: p } }
+    }
+    if ("ListProviderAccountProfiles" in r) {
+      return { ProviderAccountProfilesListed: { profiles: [{ ...profile("auto-1", "codex", true), label: "chatgpt1", pending_rename_peers: ["Studio Mac"] }] } }
+    }
+    return baseSend(request)
+  }
+  const login = await h.model.add({ provider: "codex", label: "", method: "device_code" })
+  assert.equal(login.account_profile, "auto-1")
+  assert.deepEqual(h.model.state.get().providers[0]?.accounts[0]?.pendingRenamePeers, ["Studio Mac"])
 })
 
 test("WT-12 another change can start while the list is read again after the first", async () => {

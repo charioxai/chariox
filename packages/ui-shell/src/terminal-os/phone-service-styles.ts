@@ -7,7 +7,7 @@ export const phoneServiceStyles = `
   .terminal-os .shell .phone-service-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-height: var(--touch-target); height: auto; overflow-wrap: anywhere; white-space: normal; }
   .terminal-os .shell .phone-service-row > span { flex: 1 1 auto; min-width: 0; text-align: left; }
   .terminal-os .shell .phone-service-row > .icon { flex: none; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
-  .terminal-os .phone-service-section :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
+  .terminal-os .phone-service-section :is(button,input:not([type=checkbox],[type=radio]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .phone-service-section :is(dl > div,.workflow-edge-turn-schema) { display: flex; justify-content: space-between; gap: var(--density-gap); overflow-wrap: anywhere; }
   .terminal-os .shell .skills-design :is(.skills-button,.skills-state,.skills-row-main,.window-action,.skills-tab) { min-height: var(--touch-target); }
   .terminal-os .shell .skills-design :is(.skills-row,.skills-group-head) { grid-template-columns: minmax(0,1fr) calc(var(--px) * 100) var(--touch-target); }
@@ -50,7 +50,7 @@ export const phoneServiceStyles = `
   .terminal-os .settings-shell [data-phone-page-back]:focus-visible { outline-offset: calc(var(--px) * -2); }
   .terminal-os .settings-shell [data-phone-page-back] .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-page-back] .icon { transform: rotate(180deg); }
-  .terminal-os .shell .settings-shell :is(.nav-row,.nav-row-trailing-action,.theme-card,summary,.settings-accounts-kernel,button:not(.settings-app-action),.button-compact.button-compact,input:not([type=checkbox]),select,.device-switch-row) { min-height: var(--touch-target); max-width: 100%; }
+  .terminal-os .shell .settings-shell :is(.nav-row,.nav-row-trailing-action,.theme-card,summary,.settings-accounts-kernel,button:not(.settings-app-action),.button-compact.button-compact,input:not([type=checkbox],[type=radio]),select,.device-switch-row) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .shell .settings-shell .settings-kernel-management-row { flex-wrap: wrap; }
   .terminal-os .shell .settings-shell .theme-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .shell .settings-shell .appearance-row { flex-wrap: wrap; }
@@ -94,7 +94,7 @@ export const phoneServiceStyles = `
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] .workflow-inspector-body { overflow: visible; height: auto; max-height: none; }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] .workflow-inspector-body > .workflow-settings > .workflow-settings-tabs { top: calc(var(--touch-target) + var(--density-pad-inline) - var(--density-gap) * 1.5); z-index: var(--z-raised); background: var(--panel); }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] .workflow-inspector-body > .workflow-settings > .workflow-settings-tabs::before { background: color-mix(in srgb, var(--ink) 6%, var(--panel)); }
-  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
+  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(button,input:not([type=checkbox],[type=radio]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(input,textarea,pre) { min-width: 0; max-width: 100%; box-sizing: border-box; }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(pre,p,dd) { white-space: pre-wrap; overflow-wrap: anywhere; }
   .terminal-os .shell .center-build { display: flex; flex-direction: column; }
@@ -105,7 +105,7 @@ export const phoneServiceStyles = `
   .terminal-os .shell .settings-shell [data-wifi-settings] .settings-kernel-management-row { flex-wrap: wrap; }
   .terminal-os .app-popup :is([data-wifi-password-sheet],[data-wifi-detail-sheet],[data-wifi-forget-sheet]) :is(button,input.ui-input,select.ui-select) { height: auto; min-height: calc(var(--px) * 44); }
   .terminal-os .app-popup :is([data-wifi-password-sheet],[data-wifi-forget-sheet]) { padding-top: calc(var(--density-gap) * 2); }
-  .terminal-os .shell [data-lock-settings] :is(button.button-secondary,button.button-inverted,button.button-danger,button,input:not([type=checkbox])), .terminal-os .shell [data-lock-pin-sheet] :is(button.button-secondary,button.button-inverted,button.button-danger,button,input.ui-input) { height: auto; min-height: calc(var(--px) * 44); }
+  .terminal-os .shell [data-lock-settings] :is(button.button-secondary,button.button-inverted,button.button-danger,button,input:not([type=checkbox],[type=radio])), .terminal-os .shell [data-lock-pin-sheet] :is(button.button-secondary,button.button-inverted,button.button-danger,button,input.ui-input) { height: auto; min-height: calc(var(--px) * 44); }
   .terminal-os .shell > .owner-view-indicator { position: fixed; z-index: var(--z-call); top: auto; bottom: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-gap) * 2); right: var(--density-gap); max-width: calc(100vw - var(--density-gap) * 2); border-radius: var(--density-radius); }
   .terminal-os .shell > .owner-view-indicator > div > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .terminal-os .shell[data-phone-window="true"] > .owner-view-indicator { bottom: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--touch-target) + var(--density-gap) * 4); }

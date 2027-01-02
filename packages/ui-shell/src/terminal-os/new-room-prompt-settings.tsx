@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, catalogModelDisplayName, defaultKernel, formatServiceTierLabel, launchCatalogScopeKey, launchOf, listedKernelIds, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, catalogModelDisplayName, defaultKernel, formatServiceTierLabel, launchOf, listedKernelIds, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
 import { accessModeIcon, renderAccessChoice } from "./agent-settings.js"
 import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
@@ -122,27 +122,10 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       serviceTier: undefined,
     })
   }
-  const chooseExecutionMode = (nextProvider: BackendProviderId) => {
-    if (normalizeBackendProviderId(nextProvider) === normalizeBackendProviderId(provider)) {
-      setOpen(null)
-      return
-    }
-    const scopedCatalog = account ? launch.accountCatalogs?.[launchCatalogScopeKey({ provider: nextProvider, account })]?.catalog ?? null : null
-    const targetCatalog = scopedCatalog ?? launch.catalog?.catalog ?? null
-    const matched = modelRow.value ? selectConfiguredModel(targetCatalog, modelIdForBackend(modelRow.value, provider), nextProvider) : null
-    applyPicks({
-      ...selection.picks,
-      provider: nextProvider,
-      model: matched?.id,
-      variant: undefined,
-      serviceTier: undefined,
-    })
-  }
   const chooseServiceTier = (tierId: string) => {
     const nextTier = !supportsServiceTier && tierId === "standard" ? undefined : tierId || undefined
     applyPicks({ ...selection.picks, serviceTier: nextTier }, "serviceTier")
   }
-  const modeLabel = provider ? backendExecutionModeLabel(provider) : null
   const stripLabel = assistantMode ? "Assistant prompt configuration" : "New Room prompt configuration"
 
   if (noMachine || listComing || offlineWithoutValues) {
@@ -173,7 +156,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
     const effortSummary = variantRow.value || (variantOptions.length ? variantRow.display : null) || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
     const summary = assistantMode ? "" : [accessModeLabel(access), effortSummary].filter(Boolean).join(" / ")
     const fast = !assistantMode && supportsServiceTier && ["fast", "priority", "ultrafast"].includes(activeServiceTier)
-    const ariaDetails = [modeLabel, summary, fast ? "fast mode" : null].filter(Boolean).join(" · ")
+    const ariaDetails = [summary, fast ? "fast mode" : null].filter(Boolean).join(" · ")
 
     return <span className="prompt-settings prompt-settings-new-room prompt-settings-phone" aria-label="New Room prompt configuration">
       <button
@@ -188,7 +171,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       >
         {provider ? <ProviderIcon provider={provider} /> : null}
         <span className="phone-model-trigger-name">{modelLabel}</span>
-        <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessModeLabel(access)} variant={assistantMode ? null : effortSummary} fast={fast} />
+        <PhoneModelDetails access={assistantMode ? null : accessModeLabel(access)} variant={assistantMode ? null : effortSummary} fast={fast} />
       </button>
       {phoneSheetOpen ? (
         <PhoneModelSheet
@@ -232,8 +215,8 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
         : key === "model" ? !provider && !launch.catalog?.catalog.connected.length
         : key === "variant" ? variantOptions.length === 0 && !activeServiceTier && !modelRow.value
         : !row.options.length
-      const tipDisplay = key === "model" && modeLabel ? `${display} (${modeLabel})` : (key === "workspace" ? row.display : display)
-      return <button key={key} type="button" className={`prompt-setting prompt-setting-${key}`} data-new-room-config-field={key} aria-label={`${row.label}: ${key === "model" && modeLabel ? `${display} (${modeLabel})` : display}`} aria-busy={row.display === null && loading || undefined} aria-haspopup="menu" aria-expanded={open?.key === key} disabled={disabled} data-tooltip={`${row.label}: ${tipDisplay}`} onClick={event => { if (key === "workspace") openNewRoom(); else setOpen(open?.key === key ? null : { key, anchor: event.currentTarget }) }}>
+      const tipDisplay = key === "workspace" ? row.display : display
+      return <button key={key} type="button" className={`prompt-setting prompt-setting-${key}`} data-new-room-config-field={key} aria-label={`${row.label}: ${display}`} aria-busy={row.display === null && loading || undefined} aria-haspopup="menu" aria-expanded={open?.key === key} disabled={disabled} data-tooltip={`${row.label}: ${tipDisplay}`} onClick={event => { if (key === "workspace") openNewRoom(); else setOpen(open?.key === key ? null : { key, anchor: event.currentTarget }) }}>
         {key === "workspace" ? <Icon name="folder" /> : key === "worktree" ? <Icon name="branch" /> : key === "model" && provider ? <ProviderIcon provider={provider} /> : key === "account" ? <Icon name="agent" /> : key === "variant" ? <Icon name="sliders" /> : null}
         {key === "variant" && speedLabel ? (
           <>
@@ -242,15 +225,12 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
             <FitName className="prompt-speed-word">{speedLabel}</FitName>
           </>
         ) : (
-          <>
-            <FitName>{display}</FitName>
-            {key === "model" && modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
-          </>
+          <FitName>{display}</FitName>
         )}
       </button>
     })}
   </span>
-    {open?.key === "model" ? <ModelChooser anchor={open.anchor} label="Choose model" launch={launch} selectedProvider={provider} selectedAccount={account} selectedModel={modelRow.value} onClose={() => setOpen(null)} onChoose={chooseModel} onChooseExecutionMode={chooseExecutionMode} />
+    {open?.key === "model" ? <ModelChooser anchor={open.anchor} label="Choose model" launch={launch} selectedProvider={provider} selectedAccount={account} selectedModel={modelRow.value} onClose={() => setOpen(null)} onChoose={chooseModel} />
       : open?.key === "variant" ? <VariantChooser anchor={open.anchor} label="Choose variant" launch={launch} provider={provider} accountProfile={account} model={modelRow.value} variants={variantOptions} selectedVariant={variantRow.value} selectedServiceTier={activeServiceTier} supportsServiceTier={supportsServiceTier} includeProviderDefault={supportsServiceTier} onClose={() => setOpen(null)} onChooseVariant={choose} onChooseServiceTier={chooseServiceTier} />
       : open?.key === "access" ? <OptionChooser anchor={open.anchor} label="Choose mode" selected={access} choices={accessModeChoices} renderLabel={renderAccessChoice} onClose={() => setOpen(null)} onChoose={choose} />
       : open && openRow ? <OptionChooser anchor={open.anchor} label={`Choose ${openRow.label.toLowerCase()}`} selected={openRow.value} choices={openRow.options} onClose={() => setOpen(null)} onChoose={choose} /> : null}
