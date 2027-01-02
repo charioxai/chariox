@@ -390,6 +390,8 @@ test("row 3288: optional AddDialog name, push-only Use on another machine menu, 
   assert.doesNotMatch(renameForm.textContent!, /confirmation modal|connected machines/i)
   const sw = renameForm.querySelector<HTMLInputElement>('input[role="switch"][data-account-rename-everywhere]')!
   assert.equal(sw.checked, true, "Change it everywhere must be ticked ON from the start")
+  const saveBtn = renameForm.querySelector<HTMLButtonElement>('button[data-action="save-account-rename"]')!
+  assert.ok(saveBtn.classList.contains("ds-button") && saveBtn.type === "submit", "rename Save uses design-system Button with type=submit")
   const renameInput = renameForm.querySelector<HTMLInputElement>('input[name="label"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(renameInput), "value")!.set!.call(renameInput, "Work Claude")

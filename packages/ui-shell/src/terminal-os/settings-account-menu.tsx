@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The options of one account, opened from its ⋮ and placed beside it: Use by default, Sign in, Usage alert, Use on another machine, Rename and Remove.
 // Renaming, Usage alert and Use on another machine turn the menu in place, as the Room's "Edit name" does.
+import { Button } from "../design-system/Button.js"
 import { NavRowButton } from "../design-system/NavRowButton.js"
 import { Switch } from "../design-system/Switch.js"
 import { memo, useEffect, useRef, useState } from "react"
@@ -83,7 +84,7 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
             </label>
           </div>
           <div className="account-rename-actions">
-            <button type="submit" className="account-alert-btn" data-action="save-account-rename">Save</button>
+            <Button type="submit" variant="secondary" className="account-alert-btn" data-action="save-account-rename">Save</Button>
           </div>
         </form>
       ) : shown === "alert" && onSetAlert ? (
