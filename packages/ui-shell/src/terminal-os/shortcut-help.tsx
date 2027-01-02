@@ -6,6 +6,7 @@ import { reportUiError } from "./ui-error.js"
 
 import { formatShortcut, shortcutFromKey, shortcutLabels, type ShortcutAction } from "@chariox/terminal-os-model"
 
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
@@ -42,7 +43,7 @@ export const ShortcutHelp = memo(function ShortcutHelp({ shortcuts, initialQuery
           <div key={action} className="shortcut-row" data-action-name={action}>
             <span>{label}</span>
             <ActionControl action="shortcuts.rebind">
-              <button type="button" className="key-binding" data-action="change-shortcut" aria-label={`Change ${label}`} data-tooltip="Click, then press a new shortcut"
+              <ToolbarButton className="key-binding" data-action="change-shortcut" label={`Change ${label}`} data-tooltip="Click, then press a new shortcut"
                 onClick={() => { setCapturing(action); onCapture(true) }}
                 onKeyDown={event => {
                   if (capturing !== action) return
@@ -54,7 +55,7 @@ export const ShortcutHelp = memo(function ShortcutHelp({ shortcuts, initialQuery
                 }}
                 onBlur={() => { if (capturing === action) stop() }}>
                 {capturing === action ? "Press the new keys…" : bindingLabel(shortcuts.bindings[action])}
-              </button>
+              </ToolbarButton>
             </ActionControl>
           </div>
         ))}

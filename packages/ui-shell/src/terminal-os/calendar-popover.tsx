@@ -148,11 +148,11 @@ export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, 
           {monthCells.map(cell => {
             const selected = date.getDate() === cell.index + 1
             const current = cell.time === todayMs
-            return <button type="button" key={cell.index} aria-current={current ? "date" : undefined} aria-pressed={selected}
+            return <NavRowButton key={cell.index} aria-current={current ? "date" : undefined} aria-pressed={selected}
               aria-label={cell.label}
-              className={selected ? "nav-row nav-row-primary active" : "nav-row nav-row-primary"}
+              className={selected ? "nav-row-primary active" : "nav-row-primary"}
               style={{ justifyContent: "center", gridColumn: cell.column }}
-              onClick={() => setPicked(cell.day)}>{current ? <strong>{cell.index + 1}</strong> : cell.index + 1}</button>
+              onClick={() => setPicked(cell.day)}>{current ? <strong>{cell.index + 1}</strong> : cell.index + 1}</NavRowButton>
           })}
         </div>
         <div className="room-settings-section" aria-live="polite">

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useCallback, useMemo, useState, type ComponentProps } from "react"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import type { Navigator } from "@chariox/terminal-domain"
 import type { MachineAppEntry } from "./machine-apps.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
@@ -31,9 +32,9 @@ const CalendarClock = memo(function CalendarClock({ navigator, app, openCalendar
   const [button, setButton] = useState<HTMLElement | null>(null)
   const dismiss = useCallback(() => setOpen(false), [])
   return <>
-    <button ref={setButton} className="calendar-clock" type="button" aria-label={time + ", " + compactDate(now) + ", Calendar"} aria-haspopup="dialog" aria-expanded={open} onPointerEnter={loadCalendar} onClick={() => setOpen(value => !value)}>
+    <ToolbarButton ref={setButton} className="calendar-clock" label={time + ", " + compactDate(now) + ", Calendar"} aria-haspopup="dialog" aria-expanded={open} onPointerEnter={loadCalendar} onClick={() => setOpen(value => !value)}>
       <StatusTime now={now} time={time} />
-    </button>
+    </ToolbarButton>
     {open && <calendarPopover.Surface anchor={button} navigator={navigator} app={app} now={now} openCalendar={openCalendar} onDismiss={dismiss} />}
   </>
 })

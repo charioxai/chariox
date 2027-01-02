@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import type { AgentStatus, ClientStorage } from "@chariox/terminal-domain"
 import { AgentDot } from "./agent-pane.js"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -49,10 +51,10 @@ const SwitchMenu = memo(function SwitchMenu({ anchor, hide, opensUp, assistants,
   useChoiceMenu(anchor, menu, hide, assistants, opensUp ? "above" : "auto")
   useFastTouchTap(menu, compact, '[role="menuitemradio"]', ".phone-assistant-menu")
   return <div role="menu" aria-label="Assistants" ref={menu} className="phone-assistant-menu">
-    {assistants.map(row => <button key={row.id} type="button" role="menuitemradio" aria-checked={row.id === selectedId} aria-description={stateLabel[row.status]}
+    {assistants.map(row => <OpenArea key={row.id} role="menuitemradio" aria-checked={row.id === selectedId} aria-description={stateLabel[row.status]}
       onClick={() => { anchor.focus(); hide(); onSelect(row.id) }}>
       <AssistantName assistant={row} showIdle />
-    </button>)}
+    </OpenArea>)}
   </div>
 })
 
@@ -78,7 +80,7 @@ const PhoneAssistantWindow = memo(function PhoneAssistantWindow({ assistants, se
 
   const label = assistant.name + ", " + stateLabel[assistant.status]
   const switcher = ({ tab, full, setMode, setDock }: FloatingControls) => {
-    return <button key="switch" ref={switchButton} type="button" className="assistant-switch" aria-label="Switch assistant" aria-haspopup="menu"
+    return <ToolbarButton key="switch" ref={switchButton} className="assistant-switch" label="Switch assistant" aria-haspopup="menu"
       aria-expanded={!!anchor} aria-description={label} onClick={event => setAnchor(anchor ? null : event.currentTarget)}
       onKeyDown={event => {
         if (anchor) return
@@ -95,7 +97,7 @@ const PhoneAssistantWindow = memo(function PhoneAssistantWindow({ assistants, se
       {tab
         ? assistant.status === "idle" ? <Icon name="down" /> : <AgentDot status={assistant.status} />
         : <><AssistantName assistant={assistant} /><Icon name="down" /></>}
-    </button>
+    </ToolbarButton>
   }
 
   return (

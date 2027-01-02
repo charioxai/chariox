@@ -5,6 +5,7 @@ import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { leaveMoving, stopLeaving } from "./phone-leave.js"
 import { acquirePhoneOverlay } from "./phone-overlay.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { Icon } from "./icon.js"
@@ -345,7 +346,7 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, onHome, open
       onPointerUp={dragRef.current.onPointerUp}
       onPointerCancel={dragRef.current.onPointerCancel}
       onLostPointerCapture={dragRef.current.onLostPointerCapture}>
-      {back && <ActionControl action="window.focus_previous"><button type="button" aria-label="Back" data-sheet-back onClick={back}><Icon name="chevron" />Back</button></ActionControl>}
+      {back && <ActionControl action="window.focus_previous"><ToolbarButton label="Back" data-sheet-back onClick={back}><Icon name="chevron" />Back</ToolbarButton></ActionControl>}
     </div>
 })
 export default PhoneSheetControls

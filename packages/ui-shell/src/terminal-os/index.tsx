@@ -76,6 +76,8 @@ import { withWindowDecoders } from "./data/window-decoders.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { hasContributedEnrollment, sortedByOrder, sortedTopBarRightItems, type ShellOverlayContext, type TerminalOsExtensions, type TopBarSlotContext } from "./extensions.js"
 import type { RoomFavorite } from "./room-settings.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { Desktop, type DesktopActions, type DesktopBuiltins } from "./desktop.js"
 import { agentPaneCommandIn, paneControl, roomControl, roomPaneCommand, roomPaneCommandIn, roomTerminalCommandIn, windowControl } from "./header-shortcuts.js"
@@ -1874,7 +1876,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         focusOverlay(false)
       }
     }} onClickCapture={personActed} onKeyDownCapture={personActed} onInputCapture={personActed} data-phone-window={phoneFrame ? "true" : undefined} data-phone-resized={phoneResized ? "true" : undefined} data-local-restarted={localRestarted ? "true" : undefined} data-shell-locked={screenLocked ? "true" : undefined} inert={screenLocked && !compact || undefined} aria-hidden={screenLocked || undefined} className={`shell variant-a${popouts.child ? " browser-popout-shell" : ""}${!compact && topBarAutoHide ? " topbar-auto-hide" : ""}${topBarMenuCount > 0 ? " top-bar-menu-open" : ""}${!compact && headersHidden ? " headers-hidden" : ""}${effectiveDesktopPromptHidden ? " prompt-hidden" : ""}${dock.preferences.hidden ? " dock-hidden" : ""}${agentsPanel.beside ? " agents-panel-beside" : ""}`}>
-      {session.status === "ready" && (!popouts.child || shown) ? <button type="button" className="skip-to-prompt" data-action="skip-to-prompt" onClick={focusPrompt}>Skip to prompt</button> : null}
+      {session.status === "ready" && (!popouts.child || shown) ? <OpenArea className="skip-to-prompt" data-action="skip-to-prompt" onClick={focusPrompt}>Skip to prompt</OpenArea> : null}
       {floating && !enforcedLock && session.status === "ready" && phoneAssistant && phoneRow &&
         <PhoneAssistantHostSlot rows={assistantRows} navigator={navigator} storage={storage}
           selectedId={phoneAssistant.key} openSequence={phoneAssistant.sequence} parkSequence={phoneAssistant.parkSequence} focused={phoneAssistant.focused}
@@ -1903,7 +1905,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         status={<><BatterySavingSign navigator={navigator} kernel={localKernelId} /><AgentPresencePill presence={uiPresence} /><CameraInUsePill navigator={navigator} kernelId={selectedUpdateKernel} />{audibleSources.length > 0 ? <Suspense fallback={null}><LazyBrowserAudioPill sources={audibleSources} onReveal={revealAudibleSource} onMuteAll={muteAllBrowserAudio} /></Suspense> : null}</>} isPoppedOut={popouts.isPoppedOut} navigator={navigator} storage={storage} principal={session.status === "ready" ? session.principal : null} kernels={kernelChoicesOutline} updateBadge={componentUpdates.countForKernel} desk={shown ? activeDesk(shown) : null} deskOverviewOpen={overlay === "desks"} windowAudio={windowAudioFor} hiddenDeskAudio={hiddenDeskAudio}
         topBarAutoHide={topBarAutoHide} onToggleTopBar={toggleTopBar} headersHidden={headersHidden} onToggleHeaders={toggleHeaders} fullscreen={fullscreen.active} onToggleFullscreen={fullscreen.toggle}
         onClose={windowClose.requestClose} onReveal={windowId => { if (!popouts.focus(windowId)) change?.(state => revealWindow(state, windowId)) }} onDesks={() => setOverlay("desks")} onShortcuts={() => setOverlay("shortcuts")} dockHidden={dock.preferences.hidden} onToggleDock={dock.toggleHidden} topBarRight={topBarRight} topBarSlotContext={topBarSlotContext} />}
-      {!compact && topBarAutoHide ? <ActionControl action="bar.fixed"><button type="button" className="transient-chrome-reveal" aria-label="Show top bar"><span className="transient-chrome-pill" /></button></ActionControl> : null}
+      {!compact && topBarAutoHide ? <ActionControl action="bar.fixed"><ToolbarButton className="transient-chrome-reveal" label="Show top bar"><span className="transient-chrome-pill" /></ToolbarButton></ActionControl> : null}
       <DockLayer dock={dock} host={host} open={openDock} badges={badges} audioApps={dockAudioApps} totals={totals} panelOpen={agentsPanel.open}
         installedApps={machineApps}
         openApp={onDockOpenApp}

@@ -154,16 +154,16 @@ function SubAgentList({
           <li key={row.id} className="project-tree-item" data-sub-agent-id={row.id}>
             <div className="sub-agent-entry">
               <div className="project-tree-row nav-row" data-sub-agent-word={rowUnreachable ? "unreachable" : row.word} data-sub-agent-status={status} data-dimmed={row.dimmed ? "" : undefined}>
-                <ActionControl action="agent.sub_agents"><button type="button" className="project-tree-open" data-action="open-sub-agent" aria-label={`Open ${row.name}, ${status}`} onClick={() => open(row.id)}>
+                <ActionControl action="agent.sub_agents"><ToolbarButton className="project-tree-open" data-action="open-sub-agent" label={`Open ${row.name}, ${status}`} onClick={() => open(row.id)}>
                   <span className="tree-name">{row.name}{row.startedBy ? ` · Started by ${row.startedBy}` : ""}{row.roomId ? ` · ${row.roomName ?? row.roomId}` : ""}</span>
-                </button></ActionControl>
+                </ToolbarButton></ActionControl>
                 <span className="project-tree-actions">
                   <span className="project-session-count">
                     <span className={`agent-dot ${iconState}`} role="img" aria-label={status} data-tooltip={status !== "running" && status !== "done" && status !== "waiting" ? status : undefined} />
                   </span>
                   {!row.roomId ? <ActionControl action="agent.reparent"><ToolbarButton className="project-disclosure" data-action="move-sub-agent" data-tooltip="Move under another agent" label={`Move ${row.name} under another agent`} aria-haspopup="menu" aria-expanded={moving?.id === row.id} onClick={event => setMoving(moving?.id === row.id ? null : { id: row.id, anchor: event.currentTarget })}><Icon name="branch" /></ToolbarButton></ActionControl> : null}
                   {children.length > 0
-                    ? <ActionControl action="agent.sub_agents"><button type="button" className={`project-disclosure${expanded ? " expanded" : ""}`} data-action="toggle-sub-agents" aria-expanded={expanded} aria-label={`${expanded ? "Collapse" : "Expand"} ${row.name} sub-agents, ${children.length}`} onClick={() => fold(row.id)}><span>{children.length}</span><Icon name="chevron" /></button></ActionControl>
+                    ? <ActionControl action="agent.sub_agents"><ToolbarButton className={`project-disclosure${expanded ? " expanded" : ""}`} data-action="toggle-sub-agents" aria-expanded={expanded} label={`${expanded ? "Collapse" : "Expand"} ${row.name} sub-agents, ${children.length}`} onClick={() => fold(row.id)}><span>{children.length}</span><Icon name="chevron" /></ToolbarButton></ActionControl>
                     : <span className="project-disclosure" aria-hidden="true" />}
                 </span>
               </div>

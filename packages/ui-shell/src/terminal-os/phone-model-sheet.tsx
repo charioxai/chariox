@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { SheetRow } from "../design-system/SheetRow.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
@@ -309,9 +310,9 @@ const WorkspaceSubView = memo(function WorkspaceSubView({ editor, onDone }: { re
             }
           }}
         />
-        <button type="button" disabled={!canApply && !canCreate} onClick={() => apply(path, canCreate && !canApply)}>
+        <OpenArea disabled={!canApply && !canCreate} onClick={() => apply(path, canCreate && !canApply)}>
           {canCreate && !canApply ? "Create" : "Use"}
-        </button>
+        </OpenArea>
       </div>
       {canCreate || options.length > 0 ? (
         <div role="menu" aria-label="Workspace directories">
