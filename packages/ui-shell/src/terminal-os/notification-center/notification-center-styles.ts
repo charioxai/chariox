@@ -124,7 +124,6 @@ export const notificationCenterStyles = `
 .terminal-os .center-view [data-inventory-table] tbody tr > td:nth-child(5) { font-variant-numeric:tabular-nums; }
 .terminal-os .center-view [data-inventory-table] .window-action { color:color-mix(in srgb, var(--ink) 80%, var(--muted)); }
 .terminal-os .center-view .machines-status-paused { color:var(--muted); }
-.terminal-os .center-view [data-inventory-table] tbody tr[aria-selected="true"] > :is(th, td:first-child) { font-weight:600; }
 .terminal-os .center-view tr[data-select] { cursor:var(--cursor-pointer); }
 .terminal-os .center-row-open { display:block; width:100%; padding:0; border:0; background:transparent; color:inherit; font:inherit; text-align:left; cursor:var(--cursor-pointer); }
 .terminal-os .center-row-open:focus-visible { outline:calc(var(--density-pad-block) / 2) solid var(--accent); outline-offset:calc(var(--density-pad-block) / 2); border-radius:var(--density-pad-block); }
@@ -146,7 +145,6 @@ export const notificationCenterStyles = `
   .terminal-os .center-view [data-inventory-table] > tbody > tr { --center-value-gap:calc(var(--density-pad-inline) * 2 + var(--size-6)); flex-wrap:wrap; align-items:center; gap:var(--density-pad-block) var(--center-value-gap); padding:var(--density-gap) var(--density-pad-inline); border-radius:var(--density-radius); overflow:clip; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > :is(th, td:first-child) { display:block; flex:1 1 0; order:0; min-width:0; padding:0; border:0; color:var(--ink); font-weight:500; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > th > .phone-service-row { padding:0; }
-  .terminal-os .center-view [data-inventory-table] > tbody > tr[aria-selected="true"] > :is(th, td:first-child) { font-weight:600; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:last-child { display:flex; align-items:center; flex:0 0 auto; order:1; margin-left:calc(var(--density-gap) - var(--center-value-gap)); padding:0; border:0; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(2):not(:last-child) { display:block; flex:1 0 100%; order:2; padding:0; border:0; color:var(--muted); }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(n+3):not(:last-child) { position:relative; display:inline-flex; align-items:baseline; gap:var(--density-gap); order:3; padding:0; border:0; color:var(--muted); line-height:1.45; }
