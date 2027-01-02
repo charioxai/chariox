@@ -11,10 +11,16 @@ import type { RoomInteraction, RoomSudoWindow } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
+import { useHeadStyle } from "./head-style.js"
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { formatLocaleTime } from "./locale-format.js"
 import { PasskeyStripes } from "./passkey-stripes.js"
 import { useQuarterMinuteNow } from "./minute-tick.js"
+
+export const sudoStripeStyles = `
+.terminal-os [data-sudo-extend] { min-width: 12ch; justify-content: center; }
+.terminal-os [data-sudo-revoke] { min-width: 12ch; justify-content: center; }
+`
 
 export type InteractionActions = {
   readonly browser?: InteractionBrowser
@@ -48,6 +54,7 @@ export const InteractionStripes = memo(function InteractionStripes({ sudoWindows
 
 /** The deadline reads in minutes and the kernel owns it, so this only counts down what the kernel last said. */
 const SudoStripe = memo(function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; readonly actions: InteractionActions }) {
+  useHeadStyle("sudo-stripe", sudoStripeStyles)
   const now = useQuarterMinuteNow(true)
   const [busy, setBusy] = useState<"extend" | "revoke" | null>(null)
   const minutes = Math.max(0, Math.ceil((window.expiresAtMs - now) / 60_000))
