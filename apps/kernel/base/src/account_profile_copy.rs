@@ -793,11 +793,13 @@ impl ProviderAccountProfileRegistry {
             source_machine_label: clean_machine.clone(),
         });
         let target_index = if let Some(index) = existing {
-            let can_update_label = next.profiles[index]
-                .label_source
-                .is_none_or(|source| source.is_automatic())
-                || is_generated_copy_label(&public.label, &profile_id)
-                || is_legacy_provider_copy_label(&public.label, &binding.provider)
+            let can_update_label = (next.profiles[index].label_source
+                != Some(ProviderAccountLabelSource::Explicit)
+                && (next.profiles[index]
+                    .label_source
+                    .is_none_or(|source| source.is_automatic())
+                    || is_generated_copy_label(&public.label, &profile_id)
+                    || is_legacy_provider_copy_label(&public.label, &binding.provider)))
                 || meta_label_stamp.as_ref().is_some_and(|incoming| {
                     next.profiles[index].label_stamp.as_ref() < Some(incoming)
                 });
@@ -896,11 +898,13 @@ impl ProviderAccountProfileRegistry {
                 changed = true;
             }
         }
-        let can_relabel = document.profiles[index]
-            .label_source
-            .is_none_or(|source| source.is_automatic())
-            || is_generated_copy_label(&document.profiles[index].public.label, profile_id)
-            || is_legacy_provider_copy_label(&document.profiles[index].public.label, provider);
+        let can_relabel = document.profiles[index].label_source
+            != Some(ProviderAccountLabelSource::Explicit)
+            && (document.profiles[index]
+                .label_source
+                .is_none_or(|source| source.is_automatic())
+                || is_generated_copy_label(&document.profiles[index].public.label, profile_id)
+                || is_legacy_provider_copy_label(&document.profiles[index].public.label, provider));
         if can_relabel {
             let effective_account = clean_account
                 .or_else(|| {
@@ -929,22 +933,37 @@ impl ProviderAccountProfileRegistry {
             } else {
                 next_automatic_label(&document, owner, provider)
             };
+            let before_labels: Vec<String> = document
+                .profiles
+                .iter()
+                .map(|stored| stored.public.label.clone())
+                .collect();
+            let before_source = document.profiles[index].label_source;
             let unique =
                 unique_automatic_profile_label(&document, owner, provider, &desired, Some(index));
-            if document.profiles[index].public.label != unique {
-                document.profiles[index].public.label = unique;
-                changed = true;
-            }
+            document.profiles[index].public.label = unique;
             if effective_account.is_some() {
-                let next_source = Some(inferred_copied_label_source(
-                    &document.profiles[index].public.label,
+                document.profiles[index].label_source = Some(inferred_copied_label_source(
+                    &desired,
                     provider,
                     document.profiles[index].public.identity_summary.as_deref(),
                 ));
-                if document.profiles[index].label_source != next_source {
-                    document.profiles[index].label_source = next_source;
-                    changed = true;
-                }
+            }
+            if document.profiles[index]
+                .label_source
+                .is_some_and(|source| source.is_automatic())
+                && document.profiles[index].public.identity_summary.is_some()
+            {
+                refresh_automatic_label(&mut document, index, None);
+            }
+            if document.profiles[index].label_source != before_source
+                || document
+                    .profiles
+                    .iter()
+                    .map(|stored| stored.public.label.as_str())
+                    .ne(before_labels.iter().map(String::as_str))
+            {
+                changed = true;
             }
         }
         if changed {
