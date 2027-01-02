@@ -6,8 +6,13 @@ import { DictationRecorderError, type DictationRecorder, type DictationRecording
 import { dictationMessage } from "@chariox/terminal-domain/dictation"
 import { VoiceServiceError, type KernelVoice, type VoiceStatus } from "@chariox/terminal-domain/voice"
 
+import { useHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { reportUiError } from "./ui-error.js"
+
+export const ownerVoiceSettingsStyles = `
+.terminal-os [data-owner-voice] [data-action="record-owner-voice"] { min-width: 17ch; justify-content: center; }
+`
 
 /** The machine needs 20 s of speech; pauses do not count. */
 const ENOUGH_SECONDS = 30
@@ -36,6 +41,7 @@ export const OwnerVoiceSettings = memo(function OwnerVoiceSettings({ voice, micr
   readonly refresh: () => void
   readonly changed: (status: VoiceStatus) => void
 }) {
+  useHeadStyle("owner-voice-settings", ownerVoiceSettingsStyles)
   const [phase, setPhase] = useState<"idle" | "starting" | "recording" | "saving">("idle")
   const [seconds, setSeconds] = useState(0)
   const [failure, setFailure] = useState<string | null>(null)
