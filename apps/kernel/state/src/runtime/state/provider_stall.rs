@@ -5,7 +5,7 @@
 //! A turn stalls in two ways: its provider went quiet, or a command it runs stands still
 //! (row 1964). Each is one decision in the agent's pane, told to the agent above it.
 use super::*;
-use crate::runtime::process_resources::StillCommand;
+use crate::runtime::process_resources::{background, StillCommand};
 use crate::runtime::projection::{AgentPromptRuntimeStatus, AgentWaitKind, STALLED_AFTER_MS};
 use crate::session::{RuntimeInteraction, RuntimeSession};
 
@@ -105,7 +105,7 @@ impl KernelRuntimeState {
         };
         let previous = self.owned.provider_stalls.lock().unwrap().clone();
         let silenced = {
-            let mut snapshot = self.owned.silenced_still_commands.lock().unwrap().clone();
+            let snapshot = self.owned.silenced_still_commands.lock().unwrap().clone();
             if !snapshot.is_empty() {
                 let stale: Vec<_> = snapshot
                     .iter()
@@ -129,7 +129,8 @@ impl KernelRuntimeState {
                     let mut guard = self.owned.silenced_still_commands.lock().unwrap();
                     for entry in &stale {
                         guard.remove(entry);
-                        snapshot.remove(entry);
+                        // A tool that moved to the background may have outlived its prompt.
+                        // Honour the answer in this sweep before dropping the old notice.
                     }
                 }
             }
@@ -168,25 +169,97 @@ impl KernelRuntimeState {
                     &room,
                     agent.id(),
                     current,
-                    last_output_at_ms,
-                    last_output_line,
+                    (last_output_at_ms, last_output_line),
                     now,
+                    previous.get(agent.id()),
+                    &silenced,
                 )
-                .filter(|notice| notice.still.is_some() || current.liveness.stalled)
-                .filter(|notice| {
-                    !notice.still.as_ref().is_some_and(|still| {
-                        silenced.contains(&SilencedStillCommand {
-                            room: notice.room.clone(),
-                            agent: notice.agent.clone(),
-                            prompt: notice.prompt.clone(),
-                            process_id: still.process_id.clone(),
-                        })
-                    })
-                });
+                .filter(|notice| notice.still.is_some() || current.liveness.stalled);
                 if let Some(notice) = notice {
                     stalled.insert(agent.id().to_owned(), notice);
                 }
             }
+        }
+
+        // OpenCode's foreground wait ends on timeout. Even if the turn already
+        // settled, its child can still need the very same decision.
+        let mut shells = BTreeMap::new();
+        for active in background::active(now) {
+            let background::ActiveShell {
+                shell,
+                process_id,
+                still,
+            } = active;
+            // The provider handed off to this command during the active turn. Silence
+            // alone in that same turn does not mean the provider needs recovery, including
+            // after Keep waiting; a shell left running from an earlier turn must never
+            // suppress provider-stall detection on later turns of the reused run.
+            if shell.prompt.as_deref().is_some_and(|prompt| {
+                stalled.get(&shell.agent).is_some_and(|n| {
+                    n.run.as_deref() == Some(shell.run.as_str())
+                        && n.prompt == prompt
+                        && n.still.is_none()
+                })
+            }) {
+                stalled.remove(&shell.agent);
+            }
+            // Honour a Keep waiting answer clicked before OpenCode's foreground timeout
+            // even after the prompt settles and removes the per-prompt silence entry.
+            let call_question_id = format!("call-{}", shell.call);
+            if silenced.iter().any(|s| {
+                s.agent == shell.agent
+                    && (s.process_id == process_id || s.process_id == call_question_id)
+            }) {
+                background::announced(&shell);
+                continue;
+            }
+            let Some(still) = still else {
+                continue;
+            };
+            let prev = previous.get(&shell.agent).map(|p| &p.notice).filter(|n| {
+                n.run.as_deref() == Some(shell.run.as_str())
+                    && n.still
+                        .as_ref()
+                        .is_some_and(|s| s.process_id == still.process_id)
+            });
+            if stalled
+                .get(&shell.agent)
+                .and_then(|n| n.still.as_ref())
+                .is_some_and(|s| s.process_id == still.process_id)
+            {
+                // A later tool in the same process domain cannot claim this command.
+                stalled.remove(&shell.agent);
+            }
+            if shell.announced && prev.is_none() {
+                continue;
+            }
+            if prev.is_none() && stalled.contains_key(&shell.agent) {
+                continue;
+            }
+            let Ok(room) = self.stall_room(&shell.room) else {
+                continue;
+            };
+            if !tracks_stalls(&room)
+                || !room
+                    .agents()
+                    .iter()
+                    .any(|a| a.id() == shell.agent && !a.archived())
+                || room
+                    .active_interaction_for_agent(&shell.agent)
+                    .is_some_and(|i| !is_provider_stall_decision(i))
+            {
+                continue;
+            }
+            let notice = StallNotice {
+                room: shell.room.clone(),
+                agent: shell.agent.clone(),
+                prompt: prev.map_or_else(|| shell.call.clone(), |n| n.prompt.clone()),
+                run: Some(shell.run.clone()),
+                quiet_since_ms: still.since_ms,
+                still: Some(still),
+            };
+            stalled.insert(shell.agent.clone(), notice);
+            shells.insert(shell.agent.clone(), shell);
         }
 
         for (agent, published) in &previous {
@@ -214,10 +287,12 @@ impl KernelRuntimeState {
                 )
                 .await
             {
-                Ok(Some(recipient)) => {
-                    recipients.insert(recipient);
+                Ok(recipient) => {
+                    if let Some(shell) = shells.get(&agent) {
+                        background::announced(shell);
+                    }
+                    recipients.extend(recipient);
                 }
-                Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(%error, agent_id = %agent, "provider stall decision could not be published");
                 }
@@ -332,24 +407,32 @@ impl KernelRuntimeState {
         let age = format_duration_minutes(age_minutes);
         let quiet = format_duration_minutes(quiet_minutes);
         let reason = if still.quiet_without_output {
-            format!("has produced no output for {quiet}")
+            format!("It has printed nothing for {quiet}.")
         } else {
-            format!("has not run for {quiet}")
+            format!("It has done nothing for {quiet}.")
         };
         let last_output = match still.last_output_line.as_deref() {
             Some(line) => format!(" Last output: {line}."),
             None => " No output yet.".to_owned(),
         };
+        let command = match still.command.as_str() {
+            "" => String::new(),
+            command => format!(": {command}"),
+        };
+        let end = if still.can_end {
+            "It may be waiting for something that never comes."
+        } else {
+            "It may be waiting for something that never comes. Which of the running programs belongs to it is not certain, so it cannot be ended here."
+        };
         let message = format!(
-            "{name} is waiting for a command running for {age} that {reason}: {}.{} It may be waiting for something that never comes.",
-            still.command, last_output
+            "{name} is waiting for a command started {age} ago{command}. {reason}{last_output} {end}"
         );
         self.ask_stall_decision(
             notice,
             agent,
             "Command stands still",
             &message,
-            actions::RecoveryAction::command_choices(),
+            actions::RecoveryAction::command_choices(still.can_end),
             crate::session::RuntimeInteractionLevel::Warning,
         )
         .await
@@ -449,16 +532,25 @@ pub fn stall_notice(
     activity: &crate::runtime::projection::AgentRuntimeActivity,
     now: u64,
 ) -> Option<StallNotice> {
-    stall_notice_with_tool_output(room, agent, activity, None, None, now)
+    stall_notice_with_tool_output(
+        room,
+        agent,
+        activity,
+        (None, None),
+        now,
+        None,
+        &BTreeSet::new(),
+    )
 }
 
 pub fn stall_notice_with_tool_output(
     room: &RuntimeSession,
     agent: &str,
     activity: &crate::runtime::projection::AgentRuntimeActivity,
-    tool_last_output_at_ms: Option<u64>,
-    tool_last_output_line: Option<String>,
+    output: (Option<u64>, Option<String>),
     now: u64,
+    previous: Option<&PublishedStall>,
+    silenced: &BTreeSet<SilencedStillCommand>,
 ) -> Option<StallNotice> {
     let turn = activity.active_turn.as_ref()?;
     let wait = activity.liveness.waiting_on.as_ref()?;
@@ -482,9 +574,26 @@ pub fn stall_notice_with_tool_output(
             let still = crate::runtime::process_resources::still_command_for_key_with_output(
                 turn.provider_run_id.as_deref()?,
                 wait.since_ms.saturating_sub(TOOL_START_SLACK_MS),
-                tool_last_output_at_ms,
-                tool_last_output_line,
+                output.0,
+                output.1,
                 now,
+                &crate::runtime::process_resources::CommandDecisions {
+                    pending: previous
+                        .map(|p| &p.notice)
+                        .filter(|n| {
+                            n.room == room.id()
+                                && n.prompt == prompt.id()
+                                && n.run == turn.provider_run_id
+                        })
+                        .and_then(|n| n.still.as_ref()),
+                    silenced: silenced
+                        .iter()
+                        .filter(|s| {
+                            s.room == room.id() && s.agent == agent && s.prompt == prompt.id()
+                        })
+                        .map(|s| s.process_id.as_str())
+                        .collect(),
+                },
             )?;
             (still.since_ms, Some(still))
         }

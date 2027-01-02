@@ -247,7 +247,7 @@ pub unsafe fn adopt(
     let resource_unit = run.agent_instance_id().unwrap_or(run.id()).to_string();
     let resources = PreparedDomain::adopted(&resource_unit, handover.cgroup.as_deref())
         .and_then(|domain| domain.start(handover.pid))?;
-    resources.bind_key(run.id());
+    resources.bind_adopted_provider_key(run.id());
     // Start held until `submit_antigravity_prompt` binds the recovered prompt.
     let output = AntigravityOutput::start(
         stdout,

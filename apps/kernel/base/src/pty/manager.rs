@@ -907,7 +907,7 @@ impl PtyManager {
         self.finish_retiring_target(&process_key, run.id())?;
         if let Some(process) = self.processes.get_mut(&process_key) {
             process.reference_count += 1;
-            process.resources.bind_key(run.id());
+            process.resources.bind_provider_key(run.id());
             self.process_aliases
                 .insert(run.id().to_string(), process_key.clone());
             self.output_signal
@@ -1053,7 +1053,9 @@ impl PtyManager {
         self.finish_retiring_target(&request.process_key, &request.provider_run_id)?;
         if let Some(process) = self.processes.get_mut(&request.process_key) {
             process.reference_count += 1;
-            process.resources.bind_key(&request.provider_run_id);
+            process
+                .resources
+                .bind_provider_key(&request.provider_run_id);
             self.process_aliases
                 .insert(request.provider_run_id.clone(), request.process_key.clone());
             self.output_signal
@@ -1142,7 +1144,7 @@ impl PtyManager {
             }
         };
 
-        resources.bind_key(&request.provider_run_id);
+        resources.bind_provider_key(&request.provider_run_id);
         self.attach(
             request.process_key,
             request.provider_run_id,
@@ -1411,7 +1413,11 @@ impl PtyManager {
         .map(|domain| domain.launched_by(handover.submissions.clone()))
         .and_then(|domain| domain.start(handover.pid))
         .map_err(|e| failed(e.to_string()))?;
-        resources.bind_key(&process_key);
+        if handover.agent.is_some() {
+            resources.bind_adopted_provider_key(&process_key);
+        } else {
+            resources.bind_key(&process_key);
+        }
         let child = AdoptedChild::new(handover.pid);
         self.attach(
             process_key.clone(),

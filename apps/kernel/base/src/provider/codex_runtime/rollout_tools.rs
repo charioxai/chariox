@@ -243,6 +243,10 @@ mod tests {
             json!({"id":"call-exec-1","tool":"exec","status":"running"})
         );
         assert_eq!(tracker.active_tool_count(), 1);
+        // Row 3125: its own commands stay untold, so a hung one must still be looked for.
+        let mut prompt = crate::app::ActivePromptState::default();
+        prompt.observe_provider_tool(None, &started[0].bytes);
+        assert_eq!(prompt.open_tools().unwrap().len(), 1);
 
         append_line(
             &path,

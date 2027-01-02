@@ -1319,7 +1319,8 @@ impl KernelRuntimeOwnedState {
             }
         }
         self.active_turns.clear(provider_run_id);
-        crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, false, false);
+        crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, None, false);
+        crate::runtime::process_resources::background::set_active_prompt(provider_run_id, None);
         let released_claim = self.prompt_workspace_claims.remove(provider_run_id);
         // Prompt state is mirrored before settlement history is appended. The active turn is
         // the reporter's barrier across that window, so publish a second change only after the
@@ -1471,6 +1472,10 @@ impl KernelRuntimeOwnedState {
                 );
             }
             let activity_mutation = self.begin_managed_activity_mutation();
+            crate::runtime::process_resources::background::set_active_prompt(
+                provider_run_id,
+                Some(&turn.prompt_id),
+            );
             self.active_turns.start(turn);
             self.active_turns
                 .mark_awaiting_first_output(provider_run_id);
@@ -1539,8 +1544,20 @@ impl KernelRuntimeOwnedState {
     /// Antigravity's ephemeral background entries no longer hold the turn open. Output alone is
     /// not this: a metadata-only update or the launch's own tool chunk must not clear them.
     pub fn note_prompt_turn_progress(&self, provider_run_id: &str) {
-        if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
-            state.clear_ephemeral_background_tools();
+        let open_tools = self
+            .prompt_activity
+            .write()
+            .get_mut(provider_run_id)
+            .and_then(|state| {
+                let resumed = state.clear_ephemeral_background_tools();
+                resumed.then(|| state.open_tools())
+            });
+        if let Some(open_tools) = open_tools {
+            crate::runtime::process_resources::set_open_tools_for_key(
+                provider_run_id,
+                open_tools,
+                false,
+            );
         }
     }
 
@@ -1554,11 +1571,11 @@ impl KernelRuntimeOwnedState {
             let mut prompt_activity = self.prompt_activity.write();
             if let Some(state) = prompt_activity.get_mut(provider_run_id) {
                 let opened = state.observe_provider_tool(merge_key, bytes);
-                let has_open_tools = !state.active_tools.is_empty();
+                let open_tools = state.open_tools();
                 drop(prompt_activity);
                 crate::runtime::process_resources::set_open_tools_for_key(
                     provider_run_id,
-                    has_open_tools,
+                    open_tools,
                     opened,
                 );
                 return;
@@ -1580,7 +1597,7 @@ impl KernelRuntimeOwnedState {
                     .map(|prompt| prompt.id().to_owned())
             });
         if let Some(prompt_id) = active_prompt_id {
-            let (opened, has_open_tools) = {
+            let (opened, open_tools) = {
                 let mut prompt_activity = self.prompt_activity.write();
                 let entry = prompt_activity
                     .entry(provider_run_id.to_string())
@@ -1589,11 +1606,11 @@ impl KernelRuntimeOwnedState {
                     entry.prompt_id = Some(prompt_id);
                 }
                 let opened = entry.observe_provider_tool(merge_key, bytes);
-                (opened, !entry.active_tools.is_empty())
+                (opened, entry.open_tools())
             };
             crate::runtime::process_resources::set_open_tools_for_key(
                 provider_run_id,
-                has_open_tools,
+                open_tools,
                 opened,
             );
         }

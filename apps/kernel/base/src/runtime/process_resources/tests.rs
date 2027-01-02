@@ -417,7 +417,10 @@ fn watchdog_counts_an_owners_workloads_together() {
 /// table the sampler published, and the kernel warms the sampler at startup, so
 /// the first sample here waits for it too instead of failing with `Short`.
 #[cfg(unix)]
-fn sample_until_listed(tree: &mut sampling::ProcessTree, pid: u32) -> Vec<ProcessSample> {
+pub(super) fn sample_until_listed(
+    tree: &mut sampling::ProcessTree,
+    pid: u32,
+) -> Vec<ProcessSample> {
     sampling::warm_up().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -1393,7 +1396,7 @@ fn row_2383_open_tool_caps_backoff_and_catches_late_busy_child() {
         .unwrap();
     let domain = prepared.start(child.id()).unwrap();
     domain.bind_key(&key);
-    set_open_tools_for_key(&key, true, true);
+    set_open_tools_for_key(&key, Some(vec![]), true);
 
     let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
     while samples_for_key(&key).is_empty() && std::time::Instant::now() < ready_deadline {
@@ -1442,7 +1445,7 @@ fn row_2383_open_tool_caps_backoff_and_catches_late_busy_child() {
         .unwrap_or(0);
     let seen = count_distinct_samples_after(&key, busy_baseline, Duration::from_millis(1600));
 
-    set_open_tools_for_key(&key, false, false);
+    set_open_tools_for_key(&key, None, false);
     let _ = child.kill();
     let _ = child.wait();
     drop(domain);
@@ -1450,5 +1453,104 @@ fn row_2383_open_tool_caps_backoff_and_catches_late_busy_child() {
     assert!(
         seen >= 4,
         "watch did not hold full cadence after late busy child started (saw {seen} samples in 1.6s)"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn row3125_parallel_tools_leave_an_open_question_in_place() {
+    let (a, b) = provider_keys();
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", "cat -v; true"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let domain = PreparedDomain::for_tests().start(provider.id()).unwrap();
+    domain.bind_provider_key(&a);
+    domain.bind_provider_key(&b);
+    let mut calls = crate::app::ActivePromptState::default();
+    calls.observe_provider_tool(
+        None,
+        br#"{"id":"one","tool":"bash","status":"running","input":{"command":"cat -v"}}"#,
+    );
+    set_open_tools_for_key(&a, calls.open_tools(), true);
+    let later = crate::session::unix_epoch_ms() + QUIET_AFTER_MS + 60_000;
+    let still = || still_command_for_key(&a, 0, later);
+    for _ in 0..80 {
+        if still().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let paused = pause_sampling_for_key(&a);
+    let first = still().expect("first command was reported");
+    let mut other = crate::app::ActivePromptState::default();
+    let event = br#"{"id":"two","tool":"bash","status":"running","input":{"command":"cat -u"}}"#;
+    other.observe_provider_tool(None, event);
+    set_open_tools_for_key(&b, other.open_tools(), true);
+    assert_eq!(still().as_ref(), Some(&first), "another run opened a call");
+    calls.observe_provider_tool(None, event);
+    set_open_tools_for_key(&a, calls.open_tools(), true);
+    assert_eq!(
+        still().as_ref(),
+        Some(&first),
+        "same run opened a parallel call"
+    );
+    calls.observe_provider_tool(None, br#"{"id":"two","status":"completed"}"#);
+    set_open_tools_for_key(&a, calls.open_tools(), false);
+    set_open_tools_for_key(&b, None, false);
+    assert_eq!(still().as_ref(), Some(&first), "both other calls ended");
+    set_open_tools_for_key(&a, None, false);
+    assert!(still().is_none());
+    drop(paused);
+    drop(provider.stdin.take());
+    provider.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn provider_keys() -> (String, String) {
+    let id = rand::random::<u64>();
+    (format!("row3125-a-{id}"), format!("row3125-b-{id}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn row3125_a_shared_provider_cannot_reassign_a_returned_calls_child() {
+    let (a, b) = provider_keys();
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", "cat -v; true"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let domain = PreparedDomain::for_tests().start(provider.id()).unwrap();
+    domain.bind_provider_key(&a);
+    domain.bind_provider_key(&b);
+    let paused = pause_sampling_for_key(&a);
+    let mut calls = crate::app::ActivePromptState::default();
+    calls.observe_provider_tool(
+        None,
+        br#"{"id":"one","tool":"bash","status":"running","input":{"command":"cat -v"}}"#,
+    );
+    set_open_tools_for_key(&a, calls.open_tools(), true);
+    set_open_tools_for_key(&b, calls.open_tools(), true);
+    // B returns before even the first look, leaving its process behind.
+    set_open_tools_for_key(&b, None, false);
+    drop(paused);
+    for _ in 0..40 {
+        if samples_for_key(&a).iter().any(|p| p.command == "cat") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(samples_for_key(&a).iter().any(|p| p.command == "cat"));
+    std::thread::sleep(Duration::from_millis(1000));
+    let later = crate::session::unix_epoch_ms() + QUIET_AFTER_MS + 60_000;
+    let wrong = still_command_for_key(&a, 0, later);
+    set_open_tools_for_key(&a, None, false);
+    drop(provider.stdin.take());
+    provider.wait().unwrap();
+    assert!(
+        wrong.as_ref().is_none_or(|asked| !asked.can_end),
+        "shared domain reassigned B's child to A: {wrong:?}"
     );
 }

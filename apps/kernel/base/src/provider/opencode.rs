@@ -129,9 +129,6 @@ pub fn peek_opencode_executable_unlocked() -> Option<PathBuf> {
     resolve_default_opencode_candidate()
 }
 
-/// A command waiting for room still counts against the bash tool's own
-/// timeout (2 minutes by default): give it the time a queued build needs.
-const BASH_TIMEOUT: (&str, &str) = ("OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS", "1800000");
 const OPENCODE_DISABLE_AUTOUPDATE: (&str, &str) = ("OPENCODE_DISABLE_AUTOUPDATE", "true");
 
 fn chariox_managed_opencode_path() -> Option<PathBuf> {
@@ -365,7 +362,6 @@ fn managed_launch(
         env
     };
     let mut pty_env = pty_env;
-    pty_env.insert(BASH_TIMEOUT.0.into(), BASH_TIMEOUT.1.into());
     // Row 989: the person decides when OpenCode updates; it never updates itself under the kernel.
     pty_env.insert(
         OPENCODE_DISABLE_AUTOUPDATE.0.into(),
@@ -476,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_command_waiting_for_room_gets_the_bash_timeout_a_queued_build_needs() {
+    fn opencode_two_does_not_get_the_removed_shell_timeout_setting() {
         let launch = super::managed_launch(
             std::path::PathBuf::from("opencode"),
             4096,
@@ -485,13 +481,9 @@ mod tests {
             std::collections::BTreeMap::new(),
             Vec::new(),
         );
-        assert_eq!(
-            launch
-                .pty_env
-                .get("OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS")
-                .map(String::as_str),
-            Some("1800000")
-        );
+        assert!(!launch
+            .pty_env
+            .contains_key("OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS"));
     }
 
     #[test]

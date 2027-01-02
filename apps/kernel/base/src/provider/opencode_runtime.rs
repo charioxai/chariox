@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+mod background;
 #[cfg(test)]
 mod cancellation_tests;
 mod drain;
@@ -138,6 +139,48 @@ mod native_retryability_fixture {
             },
         )
     }
+}
+
+/// Replay the two separate updates a timed-out shell sends through the real adapter.
+#[cfg(any(test, feature = "test-support"))]
+pub fn opencode_shell_updates_for_test(
+    run: &crate::provider::RuntimeProviderRun,
+    pid: u32,
+    started: u64,
+    background: bool,
+) -> Vec<Vec<u8>> {
+    use crate::provider::{OpenCodeEvent, OpenCodeEventSubscription};
+    use serde_json::json;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut state = OpenCodeRuntimeState::new(
+        native_retryability_fixture::busy_native_endpoint(),
+        "session-1".into(),
+        OpenCodeEventSubscription::for_tests(rx),
+    );
+    state.note_prompt_submitted("user".into());
+    tx.send(OpenCodeEvent::MessageUpdated {
+        info: serde_json::from_value(json!({"id":"reply","sessionID":"session-1",
+            "role":"assistant","parentID":"user","finish":"tool-calls","time":{"completed":1}}))
+        .unwrap(),
+    })
+    .unwrap();
+    let mut updates = Vec::new();
+    for status in ["running", "completed"] {
+        let done = status == "completed";
+        tx.send(OpenCodeEvent::MessagePartUpdated {
+            part: Box::new(serde_json::from_value(json!({
+                "type":"tool","id":"shell-call","sessionID":"session-1","messageID":"reply",
+                "tool":"bash","state":{"status":status,
+                    "input":{"command":"cat","background":background,"timeout":600000},
+                    "time":{"start":started, "end":done.then_some(started+600000)},
+                    "metadata":done.then(||json!({"status":"running","shellID":"sh_rose","pid":pid}))}
+            })).unwrap()),
+        })
+        .unwrap();
+        let drained = drain_opencode_events(run, &mut state, None).unwrap();
+        updates.extend(drained.chunks.into_iter().map(|chunk| chunk.bytes));
+    }
+    updates
 }
 
 #[cfg(test)]

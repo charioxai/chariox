@@ -245,6 +245,8 @@ pub use opencode_client::{
     OpenCodeProviderModel, OpenCodeProviderModelLimit, OpenCodeSelectedModel,
     OpenCodeSessionSnapshot, OpenCodeToolState, ProviderModelServiceTier,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use opencode_runtime::opencode_shell_updates_for_test;
 pub use opencode_runtime::OPENCODE_EMPTY_IDLE_ASSISTANT_FAILURE;
 #[cfg(unix)]
 pub use opencode_runtime::{hand_over_opencode_turn, OpenCodeHandover};

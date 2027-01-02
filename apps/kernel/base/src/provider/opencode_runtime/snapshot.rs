@@ -6,7 +6,6 @@ use crate::provider::{OpenCodeClient, OpenCodeMessage, OpenCodeMessageInfo};
 use crate::terminal::TerminalOutputKind;
 
 use super::parts::emit_authoritative_part_text;
-use super::transcript::render_tool_transcript_update;
 use super::{OpenCodeAssistantCompletion, OpenCodeOutputChunk, OpenCodeRuntimeState};
 
 pub struct SnapshotRenderResult {
@@ -213,18 +212,12 @@ pub fn render_snapshot_output_chunks(
                     }
                 }
                 "tool" => {
-                    let summary = render_tool_transcript_update(part, remote_extension_manifest);
-                    let previous = state.emitted_tool_summaries.get(&part.id);
-                    if previous.map(String::as_str) != Some(summary.as_str()) {
-                        state
-                            .emitted_tool_summaries
-                            .insert(part.id.clone(), summary.clone());
-                        chunks.push(OpenCodeOutputChunk {
-                            kind: TerminalOutputKind::ProviderTool,
-                            merge_key: Some(part.id.clone()),
-                            bytes: summary.into_bytes(),
-                        });
-                    }
+                    super::parts::emit_tool_summary(
+                        state,
+                        remote_extension_manifest,
+                        part,
+                        &mut chunks,
+                    );
                 }
                 _ => {}
             }

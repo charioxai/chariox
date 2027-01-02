@@ -62,6 +62,7 @@ struct Handover {
     // Jobs that workloads which ended left running stay their owners' (agent or
     // Room terminal): the next program watches them again.
     released_jobs: Vec<crate::runtime::process_resources::ReleasedJobs>,
+    background_shells: Vec<crate::runtime::process_resources::background::Shell>,
     // Processes agents watch keep their wakes: the next program supervises the
     // same processes again, from the pipes handed over with them.
     watched: Vec<WatchedHandover>,
@@ -113,6 +114,7 @@ impl Handover {
             providers: Vec::new(),
             attachments: Vec::new(),
             released_jobs: Vec::new(),
+            background_shells: Vec::new(),
             watched: Vec::new(),
             local_jobs: Vec::new(),
             admission: Vec::new(),
@@ -575,6 +577,9 @@ pub fn receive() {
     // Reading bootstrap environment must not start sampler/watchdog workers.
     // Activate these only after startup finishes consuming the environment.
     *lock(&RECEIVED_ADMISSION) = std::mem::take(&mut handover.admission);
+    crate::runtime::process_resources::background::restore(std::mem::take(
+        &mut handover.background_shells,
+    ));
     *lock(&RECEIVED_JOBS) = std::mem::take(&mut handover.released_jobs);
     *lock(&RECEIVED_PENDING_ENDS) = std::mem::take(&mut handover.pending_ends);
     *lock(&RECEIVED_WATCHED) = std::mem::take(&mut handover.watched);
@@ -2955,6 +2960,8 @@ fn replace_program() -> Option<String> {
     // Read last: everything has stopped, so no workload ends after this.
     hand_over_unclaimed_providers(&mut prepared.handover);
     hand_over_retiring(&mut prepared.handover);
+    prepared.handover.background_shells =
+        crate::runtime::process_resources::background::hand_over();
     prepared.handover.released_jobs = crate::runtime::process_resources::hand_over_released();
     prepared.handover.admission = crate::runtime::process_resources::hand_over_admission();
     // A run whose end its owner left pending ends first, as Stop ends it; one

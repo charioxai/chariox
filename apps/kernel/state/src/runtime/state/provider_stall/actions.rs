@@ -34,10 +34,12 @@ impl RecoveryAction {
             .collect()
     }
 
-    /// For a command that stands still: only the command ends, never the turn.
-    pub fn command_choices() -> Vec<RuntimeInteractionChoice> {
+    /// For a command that stands still: only the command ends, never the turn, and only where its
+    /// process is known.
+    pub fn command_choices(can_end: bool) -> Vec<RuntimeInteractionChoice> {
         Self::COMMAND_CHOICES
             .into_iter()
+            .filter(|(action, _, _)| can_end || *action != Self::EndCommand)
             .map(|(_, key, label)| RuntimeInteractionChoice::new(key, label, key, None))
             .collect()
     }
@@ -125,12 +127,15 @@ impl KernelRuntimeState {
                     prompt: notice.prompt.clone(),
                     process_id: still.process_id.clone(),
                 });
+            if let Some(run) = notice.run.as_deref() {
+                crate::runtime::process_resources::background::silence(run, &still.process_id);
+            }
             return Ok(());
         }
         let Some(run) = notice
             .run
             .clone()
-            .filter(|_| action == RecoveryAction::EndCommand)
+            .filter(|_| action == RecoveryAction::EndCommand && still.can_end)
         else {
             return Ok(());
         };
@@ -208,13 +213,11 @@ impl KernelRuntimeState {
                 .active_turns
                 .get(run_id)
                 .map(|turn| turn.started_at_ms);
-            if crate::runtime::process_resources::running_command_for_key(
+            if crate::runtime::process_resources::has_running_child_for_key(
                 run_id,
                 turn_started_at_ms,
                 crate::session::unix_epoch_ms(),
-            )
-            .is_some()
-            {
+            ) {
                 return true;
             }
         }

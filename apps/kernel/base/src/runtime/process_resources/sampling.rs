@@ -111,6 +111,12 @@ impl Owned {
             })
     }
 
+    pub(super) fn contains_birth(&self, identity: &ProcessIdentity) -> bool {
+        self.processes
+            .iter()
+            .any(|owned| same_birth(&owned.identity, identity))
+    }
+
     /// Drops `pid` so a damaged handover can never target the kernel itself.
     pub fn without_pid(&mut self, pid: u32) {
         self.processes.retain(|owned| owned.identity.pid != pid);
@@ -381,7 +387,8 @@ impl ProcessTree {
             // at once, is a command.
             current = match (children.next(), children.next()) {
                 (Some(child), None)
-                    if !shell(&launcher.command)
+                    if launcher.command != "opencode-pty"
+                        && !shell(&launcher.command)
                         && !shell(&child.command)
                         && launcher.age_ms.abs_diff(child.age_ms) <= LAUNCH_WINDOW_MS =>
                 {
@@ -817,13 +824,43 @@ impl ProcessTree {
         commands
     }
 
+    pub(super) fn provider_commands(
+        &self,
+        calls: &super::tool_commands::Calls,
+        samples: &[ProcessSample],
+        found: &mut super::tool_commands::MatchedCommands,
+    ) -> BTreeMap<u32, Vec<u32>> {
+        found.refresh(
+            calls,
+            samples,
+            super::tool_commands::Family {
+                root: self.root,
+                provider: self.workload,
+                harness: &self.harness,
+                parents: &self.parents,
+                ids: &self.ids,
+            },
+        );
+        for (&pid, command) in &mut found.roots {
+            command.effective = self.effective(pid, samples);
+        }
+        found.groups(&self.parents)
+    }
+
     /// The processes of each command the harness itself started, by its top process: a shell
     /// with all its jobs is one here, also where each job is a command of its own.
     pub fn whole_commands(&self, samples: &[ProcessSample]) -> BTreeMap<u32, Vec<u32>> {
         let mut commands = BTreeMap::<u32, Vec<u32>>::new();
+        // OpenCode 2 keeps this launcher alive across commands. A busy sibling must
+        // neither mask a waiting command nor be part of a decision to end it.
+        let daemons: std::collections::BTreeSet<_> = samples
+            .iter()
+            .filter(|s| s.command == "opencode-pty")
+            .map(|s| s.pid)
+            .collect();
         for sample in samples {
-            let top = self.top_through(sample.pid, true);
-            if !self.harness.contains(&top) {
+            let top = self.top_through(sample.pid, Some(&daemons));
+            if !self.harness.contains(&top) && !daemons.contains(&top) {
                 commands.entry(top).or_default().push(sample.pid);
             }
         }
@@ -832,17 +869,20 @@ impl ProcessTree {
 
     /// The command a process belongs to.
     fn top(&self, pid: u32) -> u32 {
-        self.top_through(pid, false)
+        self.top_through(pid, None)
     }
 
-    fn top_through(&self, pid: u32, launchers: bool) -> u32 {
+    fn top_through(&self, pid: u32, daemons: Option<&std::collections::BTreeSet<u32>>) -> u32 {
         let mut top = pid;
         for _ in 0..self.parents.len() {
             match self.parents.get(&top) {
                 Some(parent)
                     if !self.harness.contains(&top)
                         && !self.harness.contains(parent)
-                        && (launchers || !self.launchers.contains_key(parent))
+                        && daemons.map_or_else(
+                            || !self.launchers.contains_key(parent),
+                            |ids| !ids.contains(parent),
+                        )
                         && self.owned.contains_key(parent) =>
                 {
                     top = *parent
@@ -955,6 +995,16 @@ impl ProcessTree {
             .collect()
     }
 
+    pub(super) fn contains_birth(&self, identity: &ProcessIdentity) -> bool {
+        self.owned
+            .get(&identity.pid)
+            .is_some_and(|owned| same_birth(owned, identity))
+    }
+
+    pub(super) fn command_subtree(&self, command: u32) -> Vec<u32> {
+        self.subtree(command).into_iter().collect()
+    }
+
     pub fn is_root(&self, pid: u32) -> bool {
         pid == self.root || pid == self.workload
     }
@@ -979,7 +1029,7 @@ impl ProcessTree {
     }
 }
 
-fn shell(command: &str) -> bool {
+pub(super) fn shell(command: &str) -> bool {
     matches!(
         command
             .rsplit('/')

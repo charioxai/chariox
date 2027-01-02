@@ -450,7 +450,7 @@ pub fn adopted_resources(
         operation: "adopt_claude_runtime",
         message: error.to_string(),
     })?;
-    resources.bind_key(provider_run_id);
+    resources.bind_adopted_provider_key(provider_run_id);
     Ok(resources)
 }
 
