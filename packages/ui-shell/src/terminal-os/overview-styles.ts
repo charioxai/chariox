@@ -20,7 +20,7 @@ export const overviewStyles = `
 .terminal-os .window-status { flex: 0 0 auto; white-space: nowrap; margin-left: auto; padding: calc(var(--density-pad-block) / 2) var(--tooltip-offset); border: var(--rule); border-radius: var(--room-panel-w); color: var(--muted); text-transform: uppercase; }
 .terminal-os .window-card.minimized .window-status { border-color: var(--line); color: color-mix(in srgb, var(--accent) 80%, var(--ink)); }
 .terminal-os .window-card > strong { margin-top: calc(var(--density-pad-block) * 0.75); }
-.terminal-os .window-card > small { min-width: 0; max-width: 100%; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .window-card > small { min-width: 0; max-width: 100%; overflow: hidden; color: var(--muted); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .window-card.minimized .window-card-preview { opacity: .5; }
 .terminal-os .new-window-card { min-height: calc(var(--workflow-panel-w) + var(--density-gap)); place-content: center; justify-items: center; border-style: solid; color: var(--accent); text-align: center; }
 .terminal-os .overview-empty { grid-column: 1 / -1; padding: var(--prompt-h) calc(var(--density-gap) * 2.5); color: var(--muted); text-align: center; }
@@ -48,7 +48,7 @@ export const overviewStyles = `
 .terminal-os .desk-delete-confirmation { position: absolute; z-index: var(--z-raised); right: var(--tooltip-pad-inline); bottom: var(--tooltip-pad-inline); left: var(--tooltip-pad-inline); display: flex; min-height: calc(var(--density-row-compact) * 2); align-items: center; justify-content: space-between; gap: calc(var(--density-gap) + var(--density-pad-block) / 2); padding: var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--danger) 38%, var(--line)); border-radius: var(--density-radius); background: var(--paper); box-shadow: var(--window-shadow) !important; }
 .terminal-os .desk-delete-confirmation[hidden] { display: none; }
 .terminal-os .desk-delete-confirmation > span:first-child { display: grid; min-width: 0; gap: calc(var(--density-pad-block) / 2); }
-.terminal-os .desk-delete-confirmation small { color: var(--muted); }
+.terminal-os .desk-delete-confirmation small { color: var(--muted); font-variant-numeric: tabular-nums; }
 .terminal-os .desk-delete-actions { display: flex; flex: 0 0 auto; gap: var(--density-pad-block); }
 .terminal-os .desk-delete-actions button { height: calc(var(--density-row-compact) - var(--density-pad-block) * 0.75); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: transparent; color: var(--ink); }
 .terminal-os .desk-delete-actions .danger { border-color: var(--danger); background: var(--danger); color: var(--action-label); }
