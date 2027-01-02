@@ -37,7 +37,7 @@ export const messagesProgramStyles = `
 .terminal-os .messages-thread-header { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) * 2); border-bottom: var(--rule); background: var(--panel); flex: none; }
 .terminal-os .messages-thread-title-group { min-width: 0; flex: 1 1 auto; }
 .terminal-os .messages-thread-title { margin: 0; font: inherit; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.terminal-os .messages-thread-sub { color: var(--muted); }
+.terminal-os .messages-thread-sub { color: var(--muted); font-variant-numeric: tabular-nums; }
 .terminal-os .messages-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: calc(var(--density-gap) * 2); display: flex; flex-direction: column; gap: var(--density-gap); }
 .terminal-os .messages-scroll > time { align-self: center; }
 .terminal-os .messages-bubble-wrap { display: flex; flex-direction: column; max-width: 82%; }
@@ -49,7 +49,7 @@ export const messagesProgramStyles = `
 .terminal-os .messages-bubble-wrap[data-direction="outbound"] .messages-bubble { background: var(--ink); color: var(--paper); }
 .terminal-os .messages-bubble-wrap[data-state="uncertain"] .messages-bubble { background: var(--panel); border: var(--rule); color: var(--ink); }
 .terminal-os .messages-bubble-wrap[data-state="failed"] .messages-bubble { background: color-mix(in srgb, var(--danger) 10%, var(--panel)); border: var(--px) solid color-mix(in srgb, var(--danger) 36%, var(--line)); color: var(--ink); }
-.terminal-os .messages-bubble-meta { display: flex; align-items: center; gap: var(--density-gap); margin-top: calc(var(--px) * 3); color: var(--muted); }
+.terminal-os .messages-bubble-meta { display: flex; align-items: center; gap: var(--density-gap); margin-top: calc(var(--px) * 3); color: var(--muted); font-variant-numeric: tabular-nums; }
 .terminal-os .messages-uncertain-row { display: flex; align-items: center; gap: var(--density-gap); margin-top: var(--density-pad-block); color: var(--muted); }
 .terminal-os .messages-failed-row { display: flex; align-items: center; gap: var(--density-gap); margin-top: var(--density-pad-block); color: var(--danger); }
 .terminal-os .messages-composer { display: flex; align-items: flex-end; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) * 2); border-top: var(--rule); background: var(--panel); flex: none; }
