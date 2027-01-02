@@ -9599,3 +9599,211 @@ async fn workflow_origin_end_to_end_apply_rebuild_artifact_schema_step_and_resta
         "legacy unmarked schedule in guest Room must still tick and produce a guest-marked run"
     );
 }
+
+#[tokio::test]
+async fn human_guest_answering_plain_question_card_marks_owner_agents_turn_guest_and_next_owner_turn_clears(
+) {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+    use crate::session::{
+        RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionCustomChoice,
+        RuntimeInteractionKind, RuntimeInteractionLevel,
+    };
+
+    let f = fixture("guest-plain-card-answer", true).await;
+    let owned = f.runtime.owned.clone();
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+
+    // Owner starts a running turn on the owner's agent.
+    f.begin(&f.prompt_id);
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+
+    // The agent raises a plain question card (no kernel_operation_owner).
+    let card_id = "plain-question-card-guest-1";
+    let card = RuntimeInteraction::new(
+        card_id,
+        &f.agent,
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Info,
+        Some("Which branch?".into()),
+        "Pick an option",
+        vec![RuntimeInteractionChoice::new(
+            "a", "Option A", "Option A", None,
+        )],
+        Some(RuntimeInteractionCustomChoice::new(
+            "other", "Other", None, None, None,
+        )),
+        Some(300),
+        None,
+    )
+    .with_card_type("Question");
+    let reply_rx = f
+        .runtime
+        .create_runtime_interaction(
+            crate::runtime::state::InteractionSurface::named("Question"),
+            &f.room,
+            card,
+        )
+        .await
+        .expect("raise plain question card");
+
+    // A human guest in the Room answers the plain question card.
+    owned
+        .resolve_runtime_interaction(&f.room, card_id, "a", None, Some("human-guest-user"), false)
+        .unwrap();
+    let resolved = reply_rx.await.expect("card resolved");
+    assert_eq!(resolved.choice_id.as_deref(), Some("a"));
+
+    // The running owner turn is now marked as guest and owner-only requests are refused.
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::Guest
+    );
+    let list_req =
+        crate::local::LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    let mut cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "cmd-after-guest-card",
+        None,
+        None,
+        &list_req,
+    );
+    cmd.caller.connection_class = Some(crate::local::KernelConnectionClass::KernelAgent);
+    cmd.caller.metaagent_id = Some(f.agent.clone());
+    let err = f
+        .runtime
+        .authorize_guest_turn_command(&cmd, &list_req)
+        .expect_err("owner-only request must be refused after human guest answers plain card");
+    assert!(
+        err.to_string()
+            .contains("A guest asked for this. Only the owner can have it done."),
+        "{err}"
+    );
+
+    // Owner's next turn restores full owner authority.
+    owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let owner_att = f
+        .runtime
+        .attach(crate::attachment::AttachRequest::for_user(
+            &f.room,
+            "owner-after-guest-card",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        ))
+        .await
+        .unwrap();
+    let next_owner = crate::session::PromptQueueItem::new(
+        "owner-next-after-guest-card",
+        owner_att.id(),
+        &f.agent,
+        "owner follow-up",
+        crate::session::PromptStatus::Queued,
+    );
+    owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session(), next_owner, false)
+        .unwrap();
+    f.begin("owner-next-after-guest-card");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+    f.runtime
+        .authorize_guest_turn_command(&cmd, &list_req)
+        .expect("owner's next turn must restore full authority");
+}
+
+#[tokio::test]
+async fn human_guest_terminal_input_marks_owner_agents_turn_guest_and_next_owner_turn_clears() {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+    use base64::Engine as _;
+
+    let f = fixture("guest-terminal-input", true).await;
+    let owned = f.runtime.owned.clone();
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+
+    f.begin(&f.prompt_id);
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+
+    // A human guest attaches to the Room and sends input into the owner's agent's provider terminal.
+    let guest_att = f
+        .runtime
+        .attach(crate::attachment::AttachRequest::for_user(
+            &f.room,
+            "guest-terminal-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+            "human-guest-user",
+        ))
+        .await
+        .unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode("guest terminal line\n");
+    let _ = f
+        .runtime
+        .send_terminal_input(&f.room, guest_att.id(), Some(&f.run), &data)
+        .await;
+
+    // The agent's turn is now marked guest and owner-only requests are refused.
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::Guest
+    );
+    let list_req =
+        crate::local::LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    let mut cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "cmd-after-guest-term",
+        None,
+        None,
+        &list_req,
+    );
+    cmd.caller.connection_class = Some(crate::local::KernelConnectionClass::KernelAgent);
+    cmd.caller.metaagent_id = Some(f.agent.clone());
+    let err = f
+        .runtime
+        .authorize_guest_turn_command(&cmd, &list_req)
+        .expect_err("owner-only request must be refused after human guest terminal input");
+    assert!(
+        err.to_string()
+            .contains("A guest asked for this. Only the owner can have it done."),
+        "{err}"
+    );
+
+    // Owner's next turn restores full owner authority.
+    owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+    let owner_att = f
+        .runtime
+        .attach(crate::attachment::AttachRequest::for_user(
+            &f.room,
+            "owner-after-guest-term",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        ))
+        .await
+        .unwrap();
+    let next_owner = crate::session::PromptQueueItem::new(
+        "owner-next-after-guest-term",
+        owner_att.id(),
+        &f.agent,
+        "owner follow-up",
+        crate::session::PromptStatus::Queued,
+    );
+    owned
+        .prompt_state_owner
+        .submit_prepared_prompt(&session(), next_owner, false)
+        .unwrap();
+    f.begin("owner-next-after-guest-term");
+    assert_eq!(
+        f.runtime.owner_consent_of_agent(&f.agent),
+        OwnerConsent::OwnerAgentInTurn
+    );
+    f.runtime
+        .authorize_guest_turn_command(&cmd, &list_req)
+        .expect("owner's next turn must restore full authority");
+}
