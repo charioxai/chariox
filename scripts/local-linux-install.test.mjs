@@ -422,3 +422,71 @@ test("install-browser brings only the Browser, --check sees it without root, and
     for (const file of files) assert.ok(existsSync(p(h, file)), "the administrator's own installation stays")
   } finally { await rm(h.base, { recursive: true, force: true }) }
 })
+
+// Row 2977: Chariox Setup provisions Docker admission locks and their boot unit directly.
+test("install-slices provisions host-wide Docker admission locks and --check verifies mode 0444, parent, and units without root", { skip: !linux }, async () => {
+  const h = await harness()
+  try {
+    const check = () => h.run(["install-slices", "--check"], { HARNESS_UID: "1001" })
+    const locks = ["tmp/chariox-docker-memory-admission.lock", "tmp/chariox-docker-disk-admission.lock"]
+    const units = ["usr/libexec/chariox-docker-admission-locks", "etc/systemd/system/chariox-docker-admission-locks.service"]
+    assert.equal(check().status, 1, "missing locks and unit must fail --check")
+    for (const file of [...locks, ...units]) assert.ok(!existsSync(p(h, file)), `${file} must not be created by --check`)
+    assert.notEqual(h.run(["install-slices"], { HARNESS_UID: "1001" }).status, 0, "provisioning requires root")
+    const done = h.run(["install-slices"])
+    assert.equal(done.status, 0, done.out)
+    for (const file of [...locks, ...units]) assert.ok(existsSync(p(h, file)), file)
+    for (const lock of locks) assert.equal((await stat(p(h, lock))).mode & 0o777, 0o444)
+    assert.equal(check().status, 0, check().out)
+    assert.match(h.run(["install-slices"]).out, /unchanged/)
+    // Legacy unreadable 0600 or 0400 locks must fail --check and be repaired in place without replacing the inode.
+    for (const legacyMode of [0o600, 0o400]) {
+      const beforeIno = (await stat(p(h, locks[0]))).ino
+      await chmod(p(h, locks[0]), legacyMode)
+      assert.equal(check().status, 1, `mode ${legacyMode.toString(8)} lock must fail --check`)
+      const repaired = h.run(["install-slices"])
+      assert.equal(repaired.status, 0, repaired.out)
+      const after = await stat(p(h, locks[0]))
+      assert.equal(after.ino, beforeIno, "repair must chmod in place without replacing the live inode")
+      assert.equal(after.mode & 0o777, 0o444)
+      assert.equal(check().status, 0, check().out)
+    }
+    // Writable tmp without sticky bit must fail --check.
+    await chmod(p(h, "tmp"), 0o777)
+    assert.equal(check().status, 1, "non-sticky writable tmp must fail --check")
+    await chmod(p(h, "tmp"), 0o1777)
+    assert.equal(check().status, 0, check().out)
+    // Group-writable helper or unit must fail --check and be restored by install-slices.
+    await chmod(p(h, units[0]), 0o775)
+    assert.equal(check().status, 1, "group-writable helper must fail --check")
+    assert.equal(h.run(["install-slices"]).status, 0)
+    assert.equal(check().status, 0, check().out)
+    await chmod(p(h, units[1]), 0o664)
+    assert.equal(check().status, 1, "group-writable unit must fail --check")
+    assert.equal(h.run(["install-slices"]).status, 0)
+    assert.equal(check().status, 0, check().out)
+    await rm(p(h, locks[0]))
+    assert.equal(check().status, 1, "a missing lock must fail --check")
+    assert.equal(h.run(["install-slices"]).status, 0)
+    assert.equal(check().status, 0, check().out)
+
+    // macOS installer --check matches the same 0444/inode/unit guarantees against a staged root.
+    const macRoot = join(h.base, "macos-root")
+    await mkdir(macRoot, { recursive: true })
+    const macScript = join(repositoryRoot, "deploy/local-macos/install-docker-admission-locks.py")
+    const macCheck = () => spawnSync("python3", [macScript, "--root", macRoot, "--check"], { encoding: "utf8" })
+    const macInstall = () => spawnSync("python3", [macScript, "--root", macRoot], { encoding: "utf8" })
+    assert.equal(macCheck().status, 1, "fresh macOS root fails --check")
+    const macDone = macInstall()
+    assert.equal(macDone.status, 0, macDone.stderr || macDone.stdout)
+    assert.equal(macCheck().status, 0, macCheck().stderr)
+    const macLock = join(macRoot, locks[0])
+    const macIno = (await stat(macLock)).ino
+    await chmod(macLock, 0o600)
+    assert.equal(macCheck().status, 1, "macOS 0600 lock fails --check")
+    assert.equal(macInstall().status, 0)
+    assert.equal((await stat(macLock)).ino, macIno)
+    assert.equal((await stat(macLock)).mode & 0o777, 0o444)
+    assert.equal(macCheck().status, 0)
+  } finally { await rm(h.base, { recursive: true, force: true }) }
+})

@@ -20,7 +20,7 @@ SETUP_BROWSER=$STATE/setup-browser
 
 say() { printf '[chariox-install] %s\n' "$*"; }
 die() { printf '[chariox-install] error: %s\n' "$*" >&2; exit 1; }
-usage() { echo "usage: install-root.sh install --user NAME [--browser-archive FILE] [--dry-run] | uninstall --user NAME | uninstall --all | install-browser [--check] | uninstall-browser"; }
+usage() { echo "usage: install-root.sh install --user NAME [--browser-archive FILE] [--dry-run] | uninstall --user NAME | uninstall --all | install-browser [--check] | uninstall-browser | install-slices [--check]"; }
 
 dry_run=0
 # act DESCRIPTION COMMAND...: print a change, then make it unless --dry-run. A
@@ -35,8 +35,8 @@ act() {
 [[ $# -ge 1 ]] || { usage >&2; exit 2; }
 command=$1; shift
 case "$command" in
-  # Chariox Setup uses these two: only what the Browser needs, for any user of this machine.
-  install|uninstall|install-browser|uninstall-browser) ;;
+  # Chariox Setup uses these: only what the Browser or Slices need, for any user of this machine.
+  install|uninstall|install-browser|uninstall-browser|install-slices) ;;
   -h|--help|help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -46,7 +46,7 @@ while [[ $# -gt 0 ]]; do
     --user) users+=("${2:?--user needs a name}"); shift 2 ;;
     --browser-archive) browser_archive=${2:?--browser-archive needs a file}; shift 2 ;;
     --all) all=1; shift ;;
-    --check) [[ "$command" == install-browser ]] || { usage >&2; exit 2; }; check=1 dry_run=1; shift ;;
+    --check) [[ "$command" == install-browser || "$command" == install-slices ]] || { usage >&2; exit 2; }; check=1 dry_run=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     *) usage >&2; die "unknown argument: $1" ;;
   esac
@@ -236,21 +236,7 @@ install_all() {
     say "staged root; the user manager's memory protection (MemoryMin=2G on user.slice, the owner's slice and user@UID.service) is left to the host install"
   fi
 
-  # Preserve the host-wide admission inode shared with older root kernels.
-  # These contain no data; ordinary kernels flock the read-only descriptor.
-  act "provision host-wide Docker admission locks" \
-    python3 "$here/provision-docker-admission-locks.py" --root "${R:-/}"
-
-  put "$here/provision-docker-admission-locks.py" "$R/usr/libexec/chariox-docker-admission-locks" 0755 || true
-  if put "$here/chariox-docker-admission-locks.service" "$R/etc/systemd/system/chariox-docker-admission-locks.service" 0644 && [[ -z "$R" ]]; then
-    act "reload systemd units" systemctl daemon-reload
-  fi
-  if [[ -z "$R" ]]; then
-    systemctl is-enabled --quiet chariox-docker-admission-locks.service 2>/dev/null \
-      || act "enable Docker admission boot provisioning" systemctl enable --quiet chariox-docker-admission-locks.service
-  else
-    say "staged Docker admission boot unit; host systemd unchanged"
-  fi
+  docker_admission_locks_place
 
   browser_place
   # This installation owns the Browser's files from now on; a Setup uninstall leaves them.
@@ -268,6 +254,78 @@ install_all() {
   done
 
   say "done: ${users[*]} can run install-user.sh without root"
+}
+
+docker_admission_locks_place() {
+  # Preserve the host-wide admission inode shared with older root kernels.
+  # These contain no data; ordinary kernels flock the read-only descriptor.
+  act "provision host-wide Docker admission locks" \
+    python3 "$here/provision-docker-admission-locks.py" --root "${R:-/}"
+
+  put "$here/provision-docker-admission-locks.py" "$R/usr/libexec/chariox-docker-admission-locks" 0755 || true
+  if put "$here/chariox-docker-admission-locks.service" "$R/etc/systemd/system/chariox-docker-admission-locks.service" 0644 && [[ -z "$R" ]]; then
+    act "reload systemd units" systemctl daemon-reload
+  fi
+  if [[ -z "$R" ]]; then
+    systemctl is-enabled --quiet chariox-docker-admission-locks.service 2>/dev/null \
+      || act "enable Docker admission boot provisioning" systemctl enable --quiet chariox-docker-admission-locks.service
+  else
+    say "staged Docker admission boot unit; host systemd unchanged"
+  fi
+}
+
+# Are the host-wide Docker admission locks and boot unit in place? Changes nothing and needs no root.
+docker_admission_locks_check() {
+  python3 - "$R" <<'PY'
+import os, stat, sys
+from pathlib import Path
+root = Path(sys.argv[1] or "/")
+real_host = root == Path("/")
+try:
+    parent = (root / "tmp").resolve(strict=True)
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+try:
+    p_st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(p_st.st_mode):
+        sys.exit(1)
+    if real_host and p_st.st_uid != 0:
+        sys.exit(1)
+    if (p_st.st_mode & 0o022) and not (p_st.st_mode & stat.S_ISVTX):
+        sys.exit(1)
+    for name in ("chariox-docker-memory-admission.lock", "chariox-docker-disk-admission.lock"):
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            sys.exit(1)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != 0 or stat.S_IMODE(st.st_mode) != 0o444:
+            sys.exit(1)
+        if real_host and st.st_uid != 0:
+            sys.exit(1)
+finally:
+    os.close(dir_fd)
+
+for rel, require_exec in (
+    ("usr/libexec/chariox-docker-admission-locks", True),
+    ("etc/systemd/system/chariox-docker-admission-locks.service", False),
+):
+    try:
+        st = os.lstat(root / rel)
+    except OSError:
+        sys.exit(1)
+    if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022):
+        sys.exit(1)
+    if require_exec and not (st.st_mode & 0o111):
+        sys.exit(1)
+    if real_host and (st.st_uid != 0 or st.st_gid != 0):
+        sys.exit(1)
+PY
+  cmp -s -- "$here/provision-docker-admission-locks.py" "$R/usr/libexec/chariox-docker-admission-locks" || return 1
+  cmp -s -- "$here/chariox-docker-admission-locks.service" "$R/etc/systemd/system/chariox-docker-admission-locks.service" || return 1
+  if [[ -z "$R" ]]; then
+    systemctl is-enabled --quiet chariox-docker-admission-locks.service 2>/dev/null || return 1
+  fi
 }
 
 browser_place() {
@@ -340,6 +398,7 @@ uninstall_all() {
 case "$command" in
   install) install_all ;;
   install-browser) if (( check )); then browser_check; else install_browser; fi ;;
+  install-slices) if (( check )); then docker_admission_locks_check; else docker_admission_locks_place; fi ;;
   uninstall-browser) [[ ! -e "$SETUP_BROWSER" ]] || uninstall_all ;;
   uninstall)
     if (( all )); then uninstall_all

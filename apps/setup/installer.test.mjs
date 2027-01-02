@@ -15,6 +15,7 @@ import { privateUserGroup } from "./node.mjs"
 import { linuxNodeArtifact } from "../../scripts/build-chariox-setup.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { command, runMachine, requireUserManager } from "./machine/remote.mjs"
+import { MACOS_SLICE_FILES } from "./machine/host.mjs"
 import { availablePortPair } from "./machine/process-fixture.mjs"
 const extractorSource = await readFile(new URL("../../deploy/runtime-release/extract-release.py", import.meta.url), "utf8")
 const state = await realpath(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir())
@@ -978,4 +979,80 @@ test("row 2316: --upgrade on an unsigned-in machine says it must be signed in fi
   )
   assert.equal(await readFile(join(h.root, "install.json"), "utf8"), beforeMarker, "install marker unchanged")
   assert.equal(await readlink(join(h.root, "current")), beforeCurrent, "active release unchanged")
+})
+
+test("row 2977: Linux and macOS upgrade and repair run hostPreparation with sliceFiles", async t => {
+  for (const platform of ["linux-x64", "darwin-arm64"]) {
+    const h = await harness(t, { platform })
+    assert.equal((await installLocal(h.options)).status, "installed")
+    const nextDir = join(h.dir, `next-${platform}`); await mkdir(nextDir)
+    const next = await setupFixture(nextDir, { version: "0.2.0", platform, keys: h.f.keys })
+    await h.serve(next)
+    const readyKernel = async () => ({ kernelId: "k", machineId: "m", userId: "u", publicKeyThumbprint: "t", connected: true })
+    const sliceFiles = { stub: `slices-${platform}` }
+
+    // Upgrade passes through hostPreparation (once on macOS, before runMachine; Linux also runs it before runMachine).
+    let upgradePrepCalls = 0
+    let repairPrepCalls = 0
+    let removePrepCalls = 0
+    const upgraded = await installLocal({
+      ...h.options,
+      version: next.version,
+      action: "upgrade",
+      installOnly: false,
+      sliceFiles,
+      kernelCommand: readyKernel,
+      hostPreparation: async () => { upgradePrepCalls += 1 },
+    })
+    assert.equal(upgraded.status, "upgraded", platform)
+    assert.ok(upgradePrepCalls >= 1, `${platform} upgrade must run hostPreparation`)
+
+    // Repair runs hostPreparation on both Linux and macOS.
+    const repaired = await installLocal({
+      ...h.options,
+      version: next.version,
+      action: "repair",
+      installOnly: false,
+      ticket: "synthetic-single-use-code",
+      sliceFiles,
+      kernelCommand: readyKernel,
+      hostPreparation: async () => { repairPrepCalls += 1 },
+    })
+    assert.equal(repaired.status, "ready", platform)
+    assert.ok(repairPrepCalls >= 1, `${platform} repair must run hostPreparation`)
+
+    // Remove never runs hostPreparation.
+    await installLocal({
+      ...h.options,
+      version: next.version,
+      action: "remove",
+      installOnly: false,
+      sliceFiles,
+      hostPreparation: async () => { removePrepCalls += 1 },
+    })
+    assert.equal(removePrepCalls, 0, `${platform} remove must not run hostPreparation`)
+  }
+
+  // Default macOS hostPreparation (unmocked) runs macosSlicesReady with the bundled sliceFiles on --repair.
+  const mac = await harness(t, { platform: "darwin-arm64" })
+  assert.equal((await installLocal(mac.options)).status, "installed")
+  const checkLog = join(mac.dir, "macos-default-check")
+  const macSliceFiles = Object.fromEntries(MACOS_SLICE_FILES.map(name => [
+    name,
+    name.endsWith("install-docker-admission-locks.py")
+      ? `import pathlib, sys\nassert sys.argv[1:] == ["--check"]\npathlib.Path(${JSON.stringify(checkLog)}).write_text("checked")\n`
+      : "",
+  ]))
+  const readyKernel = async () => ({ kernelId: "k", machineId: "m", userId: "u", publicKeyThumbprint: "t", connected: true })
+  const { hostPreparation: _ignored, ...defaultPrepOptions } = mac.options
+  const macRepaired = await installLocal({
+    ...defaultPrepOptions,
+    action: "repair",
+    installOnly: false,
+    ticket: "synthetic-single-use-code",
+    sliceFiles: macSliceFiles,
+    kernelCommand: readyKernel,
+  })
+  assert.equal(macRepaired.status, "ready")
+  assert.equal(await readFile(checkLog, "utf8"), "checked", "default macOS --repair must pass sliceFiles into prepareMacosSlices")
 })

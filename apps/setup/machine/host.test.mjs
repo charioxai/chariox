@@ -7,7 +7,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { BROWSER_FILES, PREPARE, WITHDRAW, attachment, bubblewrapProfile, prepareBrowser, prepareHost, withdrawHost } from "./host.mjs"
+import { BROWSER_FILES, MACOS_SLICE_FILES, PREPARE, PREPARE_MACOS_SLICES, SLICE_FILES, WITHDRAW, attachment, browserReady, bubblewrapProfile, macosSlicesReady, prepareBrowser, prepareHost, prepareMacosSlices, slicesReady, withdrawHost } from "./host.mjs"
 
 async function folder(t) {
   const dir = await mkdtemp(join(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir(), "setup-host-"))
@@ -299,4 +299,175 @@ test("an uninstall takes the Browser out only where Setup brought it", async t =
   await writeFile(loaded, "")
   await withdrawHost(home, { ...host, path: s.bin })
   assert.ok(notices.at(-1).endsWith(`\napparmor_parser -R ${loaded}\nrm ${loaded}`), "its permission is named too")
+})
+
+// Row 2977: Setup prepares Docker admission locks for Slices behind the same one elevation.
+const sliceFiles = Object.fromEntries(SLICE_FILES.map(name => [name, `the slice text of ${name}`]))
+test("Setup prepares Docker for Slices behind the same single elevation and stays silent without Docker", async t => {
+  const works = { sandbox: true, linger: true }
+  // Without Docker on PATH and nothing else missing, Setup needs no elevation.
+  const noDocker = await machine(t, { state: works, slices: { files: sliceFiles }, slicesReady: async () => false })
+  await prepareHost(noDocker.host)
+  assert.deepEqual(noDocker.elevated, [])
+
+  // With Docker on PATH and missing locks, Setup elevates once with SLICE_FILES and skips Browser.
+  let ready = false
+  const withDocker = await machine(t, { state: works, slices: { files: sliceFiles }, slicesReady: async given => { assert.equal(given, sliceFiles); return ready } })
+  await tool(withDocker.host.path, "docker", "exit 0")
+  await prepareHost(withDocker.host)
+  assert.equal(withDocker.elevated.length, 1)
+  assert.deepEqual(withDocker.args().slice(7, 11), ["-", "-", "-", "-"])
+  assert.deepEqual(withDocker.args().slice(11), Object.values(sliceFiles))
+  assert.match(withDocker.notices[0], /prepare Docker for Slices/)
+  ready = true
+  await prepareHost({ ...withDocker.host, slices: { files: sliceFiles } })
+  assert.equal(withDocker.elevated.length, 1, "already provisioned locks need no second elevation")
+
+  // On a bare machine that already elevates for Bubblewrap/Browser, Slices piggyback on that same elevation.
+  const bare = await machine(t, { browser: { files, platform: "linux-x64" }, browserReady: async () => false, slices: { files: sliceFiles }, slicesReady: async () => false })
+  await prepareHost(bare.host)
+  assert.equal(bare.elevated.length, 1)
+  assert.deepEqual(bare.args().slice(7, 11), Object.values(files))
+  assert.deepEqual(bare.args().slice(11), Object.values(sliceFiles))
+  assert.match(bare.notices[0], /prepare Docker for Slices; bring Chrome/)
+})
+
+test("a Slice preparation failure never blocks Setup and never sends the person to an administrator", async t => {
+  const works = { sandbox: true, linger: true }
+  for (const [code, says] of [
+    [47, /Slices could not be prepared for Docker.*chariox-setup --repair/],
+    [1, /Setup could not finish preparing Docker for Slices yet.*chariox-setup --repair/],
+  ]) {
+    const m = await machine(t, { code, state: works, slices: { files: sliceFiles }, slicesReady: async () => false })
+    await tool(m.host.path, "docker", "exit 0")
+    await prepareHost(m.host)
+    await prepareHost(m.host)
+    assert.equal(m.elevated.length, 1)
+    assert.equal(m.notices.length, 2)
+    assert.match(m.notices[1], says)
+    assert.doesNotMatch(m.notices[1], /administrator/i)
+  }
+
+  // PREPARE runs install-root.sh install-slices, exits 47 on failure, and still runs Browser cleanly.
+  const s = await steps(t, "exit 0"), log = join(s.dir, "calls")
+  const okSlices = { ...sliceFiles, "install-root.sh": `echo "slices $* $(ls "$(dirname "$0")" | wc -l)" >>${log}` }
+  const args = ["-", "-", "-", s.profiles, "", "", "600", "-", "-", "-", "-"]
+  const good = s.run(PREPARE, [...args, ...SLICE_FILES.map(name => okSlices[name])])
+  assert.equal(good.status, 0, good.stderr)
+  assert.deepEqual(await s.calls(), ["slices install-slices 3"])
+
+  const badSlices = { ...sliceFiles, "install-root.sh": `echo '[chariox-install] error: unsafe lock' >&2; exit 1` }
+  const bad = s.run(PREPARE, [...args, ...SLICE_FILES.map(name => badSlices[name])])
+  assert.equal(bad.status, 47)
+  assert.match(bad.stderr, /unsafe lock/)
+  assert.doesNotMatch(bad.stderr, /chariox-install/)
+})
+
+test("CHARIOX_LOCAL_INSTALL_ROOT and BROWSER_LOCK in env cannot redirect PREPARE or spoof readiness checks", async t => {
+  const s = await steps(t, "exit 0"), log = join(s.dir, "calls")
+  const envCheckSlices = {
+    ...sliceFiles,
+    "install-root.sh": `printf 'root=%s lock=%s\\n' "\${CHARIOX_LOCAL_INSTALL_ROOT:-}" "\${CHARIOX_LOCAL_INSTALL_BROWSER_LOCK:-}" >>${log}; [ -z "\${CHARIOX_LOCAL_INSTALL_ROOT:-}" ] && [ -z "\${CHARIOX_LOCAL_INSTALL_BROWSER_LOCK:-}" ]`,
+  }
+  const args = ["-", "-", "-", s.profiles, "", "", "600", "-", "-", "-", "-"]
+  const prepared = spawnSync("/bin/sh", ["-c", `umask 077\n${PREPARE}`, "chariox-setup", ...args, ...SLICE_FILES.map(name => envCheckSlices[name])], {
+    encoding: "utf8",
+    timeout: 20_000,
+    env: { PATH: `${s.bin}:/usr/bin:/bin`, CHARIOX_LOCAL_INSTALL_ROOT: s.dir, CHARIOX_LOCAL_INSTALL_BROWSER_LOCK: join(s.dir, "fake.lock") },
+  })
+  assert.equal(prepared.status, 0, prepared.stderr)
+  assert.deepEqual(await s.calls(), ["root= lock="])
+
+  // Readiness checks must strip both test-only override variables from process.env before spawning bash/python3.
+  const prevRoot = process.env.CHARIOX_LOCAL_INSTALL_ROOT
+  const prevLock = process.env.CHARIOX_LOCAL_INSTALL_BROWSER_LOCK
+  process.env.CHARIOX_LOCAL_INSTALL_ROOT = s.dir
+  process.env.CHARIOX_LOCAL_INSTALL_BROWSER_LOCK = join(s.dir, "fake.lock")
+  t.after(() => {
+    if (prevRoot === undefined) delete process.env.CHARIOX_LOCAL_INSTALL_ROOT
+    else process.env.CHARIOX_LOCAL_INSTALL_ROOT = prevRoot
+    if (prevLock === undefined) delete process.env.CHARIOX_LOCAL_INSTALL_BROWSER_LOCK
+    else process.env.CHARIOX_LOCAL_INSTALL_BROWSER_LOCK = prevLock
+  })
+  const spoofCheckSh = `[ -n "\${CHARIOX_LOCAL_INSTALL_ROOT:-}\${CHARIOX_LOCAL_INSTALL_BROWSER_LOCK:-}" ]`
+  assert.equal(await slicesReady({ ...sliceFiles, "install-root.sh": spoofCheckSh }), false)
+  assert.equal(await browserReady({ ...files, "install-root.sh": spoofCheckSh }), false)
+  const macSpoofFiles = Object.fromEntries(MACOS_SLICE_FILES.map(name => [name, name.endsWith(".py") ? "import os, sys\nsys.exit(0 if os.environ.get('CHARIOX_LOCAL_INSTALL_ROOT') or os.environ.get('CHARIOX_LOCAL_INSTALL_BROWSER_LOCK') else 1)\n" : ""]))
+  assert.equal(await macosSlicesReady(macSpoofFiles), false)
+})
+
+const macosSliceFiles = Object.fromEntries(MACOS_SLICE_FILES.map(name => [name, `macos slice ${name}`]))
+test("macOS Setup prepares Docker admission locks behind one sudo when Docker is present and stays silent without Docker", async t => {
+  const dir = await folder(t), emptyBin = join(dir, "empty-bin"), dockerBin = join(dir, "docker-bin")
+  await mkdir(emptyBin); await mkdir(dockerBin)
+  await tool(dockerBin, "docker", "exit 0")
+
+  // Without Docker, macOS host preparation stays silent and does not elevate.
+  const noDockerElevated = []
+  await prepareMacosSlices({
+    uid: 501, path: emptyBin, dockerSearchPath: emptyBin, terminal: () => true,
+    slices: { files: macosSliceFiles }, macosSlicesReady: async () => false,
+    notice: () => { throw new Error("unexpected notice without Docker") },
+    elevate: async argv => { noDockerElevated.push(argv); return 0 },
+  })
+  assert.deepEqual(noDockerElevated, [])
+
+  // With Docker present and locks missing, macOS Setup elevates once with MACOS_SLICE_FILES.
+  let ready = false
+  const elevated = [], notices = []
+  const slices = { files: macosSliceFiles }
+  await prepareMacosSlices({
+    uid: 501, path: dockerBin, dockerSearchPath: dockerBin, terminal: () => true,
+    slices, macosSlicesReady: async given => { assert.equal(given, macosSliceFiles); return ready },
+    notice: msg => notices.push(msg),
+    elevate: async argv => { elevated.push(argv); ready = true; return 0 },
+  })
+  assert.equal(elevated.length, 1)
+  assert.equal(elevated[0][0], "sudo")
+  assert.deepEqual(elevated[0].slice(elevated[0].indexOf("chariox-setup") + 1), Object.values(macosSliceFiles))
+  assert.match(notices[0], /prepare Docker for Slices/)
+  assert.equal(slices.done, true)
+
+  // Already ready: no second elevation.
+  await prepareMacosSlices({
+    uid: 501, path: dockerBin, dockerSearchPath: dockerBin, terminal: () => true,
+    slices: { files: macosSliceFiles }, macosSlicesReady: async () => true,
+    notice: () => { throw new Error("unexpected notice when ready") },
+    elevate: async () => { throw new Error("unexpected elevation when ready") },
+  })
+
+  // Failure does not block Setup and never sends the person to an administrator.
+  for (const code of [47, 1]) {
+    const failNotices = []
+    await prepareMacosSlices({
+      uid: 501, path: dockerBin, dockerSearchPath: dockerBin, terminal: () => true,
+      slices: { files: macosSliceFiles }, macosSlicesReady: async () => false,
+      notice: msg => failNotices.push(msg),
+      elevate: async () => code,
+    })
+    assert.equal(failNotices.length, 2)
+    assert.match(failNotices[1], /chariox-setup --repair/)
+    assert.doesNotMatch(failNotices[1], /administrator/i)
+  }
+
+  // PREPARE_MACOS_SLICES writes all 3 files to the expected layout and unsets CHARIOX_LOCAL_INSTALL_ROOT.
+  const log = join(dir, "macos-calls")
+  const runnable = {
+    ...macosSliceFiles,
+    [MACOS_SLICE_FILES[0]]: `import os, pathlib, sys
+here = pathlib.Path(__file__).resolve().parents[1]
+assert not os.environ.get("CHARIOX_LOCAL_INSTALL_ROOT")
+assert not os.environ.get("CHARIOX_LOCAL_INSTALL_BROWSER_LOCK")
+assert (here / "local-linux/provision-docker-admission-locks.py").is_file()
+assert (here / "local-macos/dev.chariox.docker-admission-locks.plist").is_file()
+pathlib.Path(${JSON.stringify(log)}).write_text("macos-slices-ok")
+`,
+  }
+  const runMac = spawnSync("/bin/sh", ["-c", PREPARE_MACOS_SLICES, "chariox-setup", ...MACOS_SLICE_FILES.map(name => runnable[name])], {
+    encoding: "utf8",
+    timeout: 20_000,
+    env: { PATH: process.env.PATH, CHARIOX_LOCAL_INSTALL_ROOT: dir, CHARIOX_LOCAL_INSTALL_BROWSER_LOCK: join(dir, "fake.lock") },
+  })
+  assert.equal(runMac.status, 0, runMac.stderr)
+  assert.equal(await readFile(log, "utf8"), "macos-slices-ok")
 })
