@@ -223,6 +223,7 @@ type PromptBarProps = {
   readonly notify: (message: string) => void
   readonly unlockedTalk?: UnlockedTalk | null | undefined
   readonly unlockedTalkSurfaceKey?: string | undefined
+  readonly onPhone?: boolean | undefined
 }
 
 type PromptBarInnerProps = PromptBarProps & {
@@ -275,6 +276,7 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.notify === next.notify
     && prev.unlockedTalk === next.unlockedTalk
     && prev.unlockedTalkSurfaceKey === next.unlockedTalkSurfaceKey
+    && prev.onPhone === next.onPhone
 }
 
 export function PromptBar(props: PromptBarProps) {
@@ -371,7 +373,7 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, unlockedTalkSurfaceKey, currentShell, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus: frontAssistant, exposed, lockKernel, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, unlockedTalkSurfaceKey, onPhone = false, currentShell, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -2450,6 +2452,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         </span>
       </div>
     </div>
+    {unlockedTalkRunning && unlockedTalk?.talk.state === "listening" && !unlockedTalk.talk.auto_ends ? <p className="prompt-bar-note" role="status" data-unlocked-talk-hint>{onPhone ? "Press the power button or tap when done." : "Tap when done."}</p> : null}
     {stopAsked.confirmation}
     {(() => {
       const resumable = returnedMachineDrafts.filter(draft => panel !== "newRoom" || activeReturnedDraftId !== draft.draftId)

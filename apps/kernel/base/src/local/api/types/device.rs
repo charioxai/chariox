@@ -967,6 +967,10 @@ pub struct LockTalk {
     /// What it has answered so far, as it is said.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answer: String,
+    /// True when listening ends on its own after speech stops (e.g. "Hey phone"), so the UI
+    /// does not tell the person a press is needed to finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_ends: bool,
 }
 
 impl LockTalk {
@@ -977,6 +981,7 @@ impl LockTalk {
             levels: Vec::new(),
             agent: String::new(),
             answer: String::new(),
+            auto_ends: false,
         }
     }
 }

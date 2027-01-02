@@ -94,6 +94,7 @@ function parseTalk(value: unknown): LockTalk | undefined {
     ...(typeof value.words === "string" ? { words: value.words } : {}),
     ...(typeof value.agent === "string" ? { agent: value.agent } : {}),
     ...(typeof value.answer === "string" ? { answer: value.answer } : {}),
+    ...(value.auto_ends === true ? { auto_ends: true } : {}),
     ...(Array.isArray(value.levels) ? { levels: value.levels.filter(level => typeof level === "number") } : {}),
   }
 }

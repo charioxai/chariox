@@ -1299,3 +1299,96 @@ test("row 2942: an offline default yields to a newly marked local assistant", as
   assert.equal(target, undefined)
   await shell.dispose()
 })
+
+test("open listening after double press says what ends it on phone and non-phone, without jump, and hides on thinking/answering", async t => {
+  const { url } = phoneAssistants()
+  for (const [label, mountUrl, expectedHint] of [
+    ["phone (kiosk)", url, "Press the power button or tap when done."],
+    ["non-phone", "http://127.0.0.1:44123/terminal?local_ui=1", "Tap when done."],
+  ] as const) {
+    const shell = await mount(t, { compact: true, url: mountUrl })
+    let lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false, talk_while_locked: true }
+    const emitLock = async (next: Record<string, unknown>) => {
+      lock = next
+      await act(async () => {
+        shell.kernel.emit({
+          event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+          body: { snapshot: { data: { result: { op: "lock", lock } } } },
+        } as never)
+      })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    }
+    await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1125 }))
+    await shell.openRoom()
+    await shell.kernel.pushResources()
+    await emitLock(lock)
+
+    // Before listening: no hint.
+    assert.equal(shell.doc.querySelector("[data-unlocked-talk-hint]"), null, `${label}: no hint before listening`)
+
+    // First picture of listening: hint is already present using existing .prompt-bar-note (no delay / no jump).
+    await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [30, 50] } })
+    const hint = shell.doc.querySelector("[data-unlocked-talk-hint]")
+    assert.ok(hint, `${label}: hint must render on the first frame of listening`)
+    assert.equal(hint.className, "prompt-bar-note", `${label}: must reuse existing .prompt-bar-note`)
+    assert.equal(hint.textContent, expectedHint, `${label}: exact ending hint`)
+
+    // Partial words arriving while still listening keep the same hint in place.
+    await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "What time", levels: [45, 65] } })
+    assert.equal(shell.doc.querySelector("[data-unlocked-talk-hint]")?.textContent, expectedHint, `${label}: hint stays while listening`)
+
+    // Listening ends -> hint disappears on understanding, thinking, answering.
+    for (const nextState of ["understanding", "thinking", "answering"] as const) {
+      await emitLock({ ...lock, talk: { state: nextState, agent: "Sol", words: "What time is it?" } })
+      assert.equal(shell.doc.querySelector("[data-unlocked-talk-hint]"), null, `${label}: hint must disappear in ${nextState}`)
+    }
+
+    await shell.dispose()
+  }
+})
+
+test("Hey phone (auto_ends: true) never claims a press is needed while locked or open, and tap still stops it", async t => {
+  const { url } = phoneAssistants()
+  const shell = await mount(t, { compact: true, url })
+  const asked: Array<{ op?: string; action?: string; on?: boolean }> = []
+  let lock: Record<string, unknown> = { ...locked, talk_while_locked: true, hey_phone_while_locked: true }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: { op?: string; action?: string; on?: boolean } } }).Device?.command
+    if (command?.op !== "lock") return send<T>(request)
+    asked.push(command)
+    return { Device: { result: { op: "lock", lock } } } as T
+  }
+  const emitLock = async (next: Record<string, unknown>) => {
+    lock = next
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1125 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  await emitLock(lock)
+
+  // Locked double press (auto_ends false/absent) on phone: shows exact power-button sentence.
+  await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35] } })
+  assert.equal(shell.doc.querySelector(".device-lock-talk-hint")?.textContent, "Press the power button or tap when done.")
+
+  // Locked "Hey phone" (auto_ends: true): must NOT claim a press is needed, while tapping mic still stops it.
+  await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35], auto_ends: true } })
+  const lockedHeyHint = shell.doc.querySelector(".device-lock-talk-hint")?.textContent?.trim() ?? ""
+  assert.equal(lockedHeyHint.toLowerCase().includes("press"), false, `Hey phone locked must not claim a press is needed (got: ${lockedHeyHint})`)
+  assert.equal(lockedHeyHint.toLowerCase().includes("when done"), false, `Hey phone locked must not claim tap when done (got: ${lockedHeyHint})`)
+  await shell.click("[data-action='lock-talk-stop']")
+  assert.ok(asked.some(c => c.action === "talk" && c.on === false), "tapping mic still stops Hey phone listening")
+
+  // Open screen with auto_ends: true must also never show the press-needed sentence.
+  await emitLock({ ...lock, locked: false, chariox_locked: false, talk: { state: "listening", agent: "Sol", words: "", levels: [35], auto_ends: true } })
+  assert.equal(shell.doc.querySelector("[data-unlocked-talk-hint]"), null, "auto_ends listening on open screen must not show press-needed hint")
+
+  await shell.dispose()
+})

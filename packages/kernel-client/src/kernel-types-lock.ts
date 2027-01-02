@@ -116,6 +116,8 @@ export interface LockTalk {
   readonly agent?: string
   /** What it has answered so far. */
   readonly answer?: string
+  /** True when listening ends on its own after speech stops (e.g. "Hey phone"). */
+  readonly auto_ends?: boolean
 }
 
 export interface DeviceLockResponse {

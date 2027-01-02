@@ -473,6 +473,7 @@ impl KernelRuntimeState {
                 talk_owner,
                 Some(LockTalk {
                     agent: name.to_owned(),
+                    auto_ends: true,
                     ..LockTalk::new(LockTalkState::Listening)
                 }),
             );

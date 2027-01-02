@@ -2509,6 +2509,7 @@ impl KernelRuntimeState {
         let device = self.device_services();
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
+            auto_ends: true,
             ..talk
         };
         let dictation = self.dictation_service();
