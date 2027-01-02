@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../../design-system/ActionButton.js"
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import { CallTranscript } from "./call-transcript.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { describeCallEndCause, type CallAgentUnavailable, type CallSnapshot, type CallTranscriptLine, type KernelId } from "@chariox/terminal-domain"
@@ -136,8 +138,7 @@ export const PhoneInCall = memo(function PhoneInCall({
 
       {!isRingingIn ? (
         <div className="phone-incall-controls" role="group" aria-label="In-call controls">
-          <button
-            type="button"
+          <OpenArea
             className="phone-control-btn"
             data-action="phone-mute"
             aria-pressed={call.muted}
@@ -147,10 +148,9 @@ export const PhoneInCall = memo(function PhoneInCall({
           >
             <Icon name={call.muted ? "mic-off" : "mic"} />
             <span>{muteLabel(call)}</span>
-          </button>
+          </OpenArea>
           {allowKeypad ? (
-            <button
-              type="button"
+            <OpenArea
               className="phone-control-btn"
               data-action="phone-keypad"
               aria-pressed={showKeypad}
@@ -158,10 +158,9 @@ export const PhoneInCall = memo(function PhoneInCall({
             >
               <Icon name="grid" />
               <span>Keypad</span>
-            </button>
+            </OpenArea>
           ) : null}
-          <button
-            type="button"
+          <OpenArea
             className="phone-control-btn"
             data-action="phone-speaker"
             aria-pressed={call.speaker}
@@ -171,7 +170,7 @@ export const PhoneInCall = memo(function PhoneInCall({
           >
             <Icon name="speaker" />
             <span>Speaker</span>
-          </button>
+          </OpenArea>
         </div>
       ) : null}
 
@@ -212,49 +211,45 @@ export const PhoneInCall = memo(function PhoneInCall({
       <div className={isRingingIn ? "phone-incall-primary" : "phone-incall-primary phone-conversation-actions"}>
         {isRingingIn ? (
           <>
-            <button
-              type="button"
-              className="button-danger"
+            <ActionButton
+              kind="danger"
               data-solid="true"
               data-action="phone-decline"
               disabled={busy}
               onClick={onDecline}
             >
               <span>Decline</span>
-            </button>
-            <button
-              type="button"
-              className="button-success"
+            </ActionButton>
+            <ActionButton
+              kind="success"
               data-solid="true"
               data-action="phone-answer"
               disabled={busy}
               onClick={onAnswer}
             >
               <span>Answer</span>
-            </button>
+            </ActionButton>
           </>
         ) : (
           <>
             {isAgentHandled ? (
-              <button
-                type="button"
-                className="button-inverted"
+              <ActionButton
+                kind="inverted"
                 data-action="phone-take-over"
                 disabled={busy}
                 onClick={onTakeOver}
               >
                 <span>Take over</span>
-              </button>
+              </ActionButton>
             ) : personTalks && handOverUnavailable !== undefined ? (
-              <button
-                type="button"
-                className={handingOver ? "button-secondary" : "button-inverted"}
+              <ActionButton
+                kind={handingOver ? "secondary" : "inverted"}
                 data-action="phone-hand-to-agent"
                 disabled={busy || handingOver}
                 onClick={handOver}
               >
                 <span>Let agent take over</span>
-              </button>
+              </ActionButton>
             ) : null}
             <HangUpButton busy={hangingUp} onHangup={onHangup} />
           </>

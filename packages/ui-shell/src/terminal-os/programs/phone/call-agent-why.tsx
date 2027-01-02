@@ -4,6 +4,7 @@
 // or "Let agent answer" while the call agent cannot take the call; when unlocked and a settings page
 // helps, the line opens it. Reserved slots keep the call buttons from shifting.
 import { memo, useContext } from "react"
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import type { CallAgentUnavailable, KernelId } from "@chariox/terminal-domain"
 import { Icon } from "../../icon.js"
@@ -62,10 +63,10 @@ export const CallAgentWhy = memo(function CallAgentWhy({ unavailable, kind = "ac
   }
   if (!remedy || !openRemedy) return <p className="call-agent-why" role="status" data-call-agent-why>{reason}</p>
   return (
-    <button type="button" className="call-agent-why" data-call-agent-why data-action="open-call-agent-remedy" data-remedy={remedy}
+    <OpenArea className="call-agent-why" data-call-agent-why data-action="open-call-agent-remedy" data-remedy={remedy}
       onClick={() => { onLeave?.(); openRemedy(kernelId, remedy) }}>
       <span>{reason}</span>
       <Icon name="chevron" />
-    </button>
+    </OpenArea>
   )
 })

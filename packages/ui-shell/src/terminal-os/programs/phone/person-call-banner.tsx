@@ -4,6 +4,9 @@
 // Shows caller, live timer, origin phone name, and direct Mute / Speaker / Hang up controls without covering the workspace;
 // expands in place on click to reuse the full PhoneWindow / PhoneInCall view (glass c#1557).
 import { memo, useEffect, useRef, useState } from "react"
+import { ActionButton } from "../../../design-system/ActionButton.js"
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import {
   callHandOverUnavailable,
   type CallSnapshot,
@@ -262,16 +265,15 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             <span>On {kernel.name}</span>
           </small>
           {reconnecting ? <small className="call-banner-reconnecting" data-call-reconnecting>Reconnecting</small> : null}
-          <button
-            type="button"
+          <ToolbarButton
             className="person-call-banner-collapse"
             data-action="collapse-call-banner"
             aria-expanded="true"
-            aria-label="Collapse call panel"
+            label="Collapse call panel"
             onClick={() => setExpanded(false)}
           >
             Collapse
-          </button>
+          </ToolbarButton>
         </div>
         <PhoneWindow
           navigator={navigator}
@@ -300,12 +302,11 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     >
       <div className="person-call-banner-row" data-hand-over-blocked={lineIsText ? "" : undefined}>
         <div className="person-call-banner-lead" data-hand-over-blocked={lineIsText ? "" : undefined}>
-          <button
-            type="button"
+          <ToolbarButton
             className="person-call-banner-head"
             data-action="expand-call-banner"
             aria-expanded="false"
-            aria-label={`Expand call with ${caller} on ${kernel.name}`}
+            label={`Expand call with ${caller} on ${kernel.name}`}
             title="Expand call controls and keypad"
             onClick={() => setExpanded(true)}
           >
@@ -329,7 +330,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             <span className="person-call-banner-chevron" aria-hidden="true">
               <Icon name="down" />
             </span>
-          </button>
+          </ToolbarButton>
 
           {canHandOver && handOverAction.busy ? <CallAgentConnecting /> : canHandOver ? (
             <form className="person-call-banner-hand-over" onSubmit={event => { event.preventDefault(); handOver() }}>
@@ -341,8 +342,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
         </div>
 
         <div className="person-call-banner-actions" role="group" aria-label="Call controls">
-          <button
-            type="button"
+          <OpenArea
             className="person-call-control"
             data-action="phone-mute"
             aria-pressed={activeCall.muted}
@@ -367,9 +367,8 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
           >
             <Icon name={activeCall.muted ? "mic-off" : "mic"} />
             <span>{muteLabel(activeCall)}</span>
-          </button>
-          <button
-            type="button"
+          </OpenArea>
+          <OpenArea
             className="person-call-control"
             data-action="phone-speaker"
             aria-pressed={activeCall.speaker}
@@ -394,21 +393,19 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
           >
             <Icon name="speaker" />
             <span>Speaker</span>
-          </button>
+          </OpenArea>
           {personTalks && handOverUnavailable !== undefined ? (
-            <button
-              type="button"
+            <OpenArea
               className="person-call-control"
               data-action="phone-hand-to-agent"
               disabled={controlsDisabled || handOverAction.busy}
               onClick={handOver}
             >
               <span>Let agent take over</span>
-            </button>
+            </OpenArea>
           ) : null}
-          <button
-            type="button"
-            className="button-danger"
+          <ActionButton
+            kind="danger"
             data-solid="true"
             data-action="phone-hangup"
             aria-busy={hangupAction.busy || undefined}
@@ -420,7 +417,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
           >
             <Icon name="phone" />
             <span>Hang up</span>
-          </button>
+          </ActionButton>
         </div>
       </div>
 
