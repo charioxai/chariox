@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Machines → Account: what other accounts have on this device, and bringing them to the signed-in one (row 1900).
 // The approvals are the person's own, given in the browser: none of these controls is a UI action.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { Overlay } from "./overlay.js"
 import { ShellLink } from "./shell-link.js"
 import { useStore } from "./use-store.js"
@@ -32,9 +33,9 @@ export const BeforeSignIn = memo(function BeforeSignIn({ others, signIn, cancel 
   return <>
     <p>This device shows Rooms, agents, texts and Apps only to the account they were made with. With another account, {thingsText(others)} are not shown. They stay stored.</p>
     <div className="settings-account-login-links">
-      <button type="button" className="button-inverted" data-action="sign-in-bring-along" onClick={() => signIn(true)}>Sign in and bring everything along</button>
-      <button type="button" className="button-secondary" data-action="sign-in-without" onClick={() => signIn(false)}>Sign in without it</button>
-      <button type="button" className="button-secondary" data-action="cancel-before-sign-in" onClick={cancel}>Cancel</button>
+      <ActionButton kind="inverted" data-action="sign-in-bring-along" onClick={() => signIn(true)}>Sign in and bring everything along</ActionButton>
+      <ActionButton kind="secondary" data-action="sign-in-without" onClick={() => signIn(false)}>Sign in without it</ActionButton>
+      <ActionButton kind="secondary" data-action="cancel-before-sign-in" onClick={cancel}>Cancel</ActionButton>
     </div>
   </>
 })
@@ -58,7 +59,7 @@ export const NotShownHere = memo(function NotShownHere({ joining }: { readonly j
     {state.result && !state.open ? <p role="status">{resultText(state)}</p> : null}
     {others.length > 0 ? <>
       <p className="settings-accounts-note" data-not-shown-here>Not shown here: {thingsText(others)} from {number(others.length, "other account")}.</p>
-      <button type="button" className="button-secondary settings-accounts-refresh" data-action="bring-together" onClick={() => joining.open()}>Bring them together…</button>
+      <ActionButton kind="secondary" className="settings-accounts-refresh" data-action="bring-together" onClick={() => joining.open()}>Bring them together…</ActionButton>
     </> : null}
     {state.open ? <JoinDialog joining={joining} state={state} /> : null}
   </>
@@ -88,8 +89,8 @@ const JoinDialog = memo(function JoinDialog({ joining, state }: { readonly joini
           {state.joining ? <div className="settings-account-waiting" role="status"><span className="agent-dot working" aria-hidden="true" /><div className="settings-account-waiting-text"><p>Bringing everything together…</p><small className="settings-account-hint">Chariox restarts once. This page continues by itself.</small></div></div> : null}
         </>}
         <footer className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus data-action="close-account-join" disabled={state.joining} onClick={close}>{finished ? "Close" : "Cancel"}</button>
-          {finished ? null : <button type="button" className="button-inverted" data-action="join-accounts" disabled={state.joining || !isApproved(current) || approved.length === 0 || !isDecided(state)} onClick={() => { void joining.join() }}>Bring together</button>}
+          <ActionButton kind="secondary" data-autofocus data-action="close-account-join" disabled={state.joining} onClick={close}>{finished ? "Close" : "Cancel"}</ActionButton>
+          {finished ? null : <ActionButton kind="inverted" data-action="join-accounts" disabled={state.joining || !isApproved(current) || approved.length === 0 || !isDecided(state)} onClick={() => { void joining.join() }}>Bring together</ActionButton>}
         </footer>
       </div>
     </Overlay>
@@ -105,7 +106,7 @@ const JoinLine = memo(function JoinLine({ joining, state, line, name, own = fals
       <div className="settings-account-main">
         <span className="settings-account-text"><strong>{name}</strong><small>{own ? "The account you use now" : `${usedText(line)} · ${thingsText([line])}`}</small></span>
         {approval.state === "approved" ? <span className="settings-account-hint">Approved</span>
-          : <button type="button" className="button-secondary" data-action="approve-account" aria-label={`Approve ${name}`} disabled={asking || state.joining} onClick={() => { void joining.approve(line.account) }}>{asking ? "Getting a code…" : approval.state === "waiting" ? "New code" : "Approve"}</button>}
+          : <ActionButton kind="secondary" data-action="approve-account" aria-label={`Approve ${name}`} disabled={asking || state.joining} onClick={() => { void joining.approve(line.account) }}>{asking ? "Getting a code…" : approval.state === "waiting" ? "New code" : "Approve"}</ActionButton>}
       </div>
       {approval.state === "waiting" && !asking ? <>
         <p>Open the approval page, sign in there with this account and approve this code: <code className="settings-account-code">{approval.user_code}</code></p>

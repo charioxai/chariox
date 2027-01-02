@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1769: what agents may do in one App. The App names its groups and says what they do to the world; the person decides.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo } from "react"
 import type { AppActionLabel, AppAgentException, AppAgentGroup, AppAgentSwitch } from "@chariox/kernel-client/kernel-types"
 import type { AppInstallationRecord, KernelId, Navigator } from "@chariox/terminal-domain"
@@ -56,7 +57,7 @@ export const AppAgentRulesPopup = memo(function AppAgentRulesPopup({ navigator, 
                     <span className="settings-kernel-name">{exceptionText(exception)}</span>
                     <small className="settings-app-meta">{exception.uses === 1 ? "Used once" : exception.uses > 1 ? `Used ${exception.uses} times` : "Not used yet"}</small>
                   </span>
-                  <button type="button" className="button-secondary settings-app-action" data-action="end-agent-exception" aria-label={`Remove ${exceptionText(exception)}`} onClick={() => { void endException(exception.exception_id) }}>Remove</button>
+                  <ActionButton kind="secondary" className="settings-app-action" data-action="end-agent-exception" aria-label={`Remove ${exceptionText(exception)}`} onClick={() => { void endException(exception.exception_id) }}>Remove</ActionButton>
                 </div>
               ))}
             </div>

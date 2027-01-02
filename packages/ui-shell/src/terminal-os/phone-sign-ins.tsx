@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Machines at the phone's own screen: signing in the person's other devices with this phone (row 1926).
 // A browser elsewhere never shows this. The PIN lives in this page's memory only until it is sent to the machine under it.
+import { ActionButton } from "../design-system/ActionButton.js"
+import { TextField } from "../design-system/TextField.js"
 import { memo, useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 import type { SignedInDevice, WaitingDevice } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
@@ -172,16 +174,16 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
 
   return (
     <div className="phone-sign-ins" data-phone-sign-ins>
-      <button type="button" className="button-secondary" data-action="phone-sign-in-device" onClick={() => { go({ at: "code" }); void look() }}>Sign in another device</button>
+      <ActionButton kind="secondary" data-action="phone-sign-in-device" onClick={() => { go({ at: "code" }); void look() }}>Sign in another device</ActionButton>
       {state?.permission === "on" ? (
         <SettingsRow label="This phone may sign in other devices" detail="To turn it on again you need a browser where you signed in the normal way."
-          action={<button type="button" className="button-secondary" data-action="phone-sign-ins-off" disabled={busy} onClick={() => void ask(async () => { await phone.disallow(); return null })}>Turn off</button>} />
+          action={<ActionButton kind="secondary" data-action="phone-sign-ins-off" disabled={busy} onClick={() => void ask(async () => { await phone.disallow(); return null })}>Turn off</ActionButton>} />
       ) : null}
       {state && state.devices.length > 0 ? <>
         <h3 className="settings-window-section">Signed in with your phone</h3>
         {state.devices.map(device => (
           <SettingsRow key={device.id} label={device.device} detail={deviceFacts(device)}
-            action={<button type="button" className="button-danger" aria-label={`Sign out ${device.device}`} disabled={busy} onClick={() => void ask(async () => { await phone.signOut(device.id); return null })}>Sign out</button>} />
+            action={<ActionButton kind="danger" aria-label={`Sign out ${device.device}`} disabled={busy} onClick={() => void ask(async () => { await phone.signOut(device.id); return null })}>Sign out</ActionButton>} />
         ))}
         <p className="settings-note">Sign out takes the device’s access away at once. Your machines keep running.</p>
       </> : null}
@@ -212,7 +214,7 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
               <p role="status">{step.at === "said" ? step.text
                 : step.at === "approved" ? `Approved. ${step.waiting.device} signs in now.`
                   : "We don’t know yet if it worked. This page checks again by itself."}</p>
-              <div className="dialog-actions"><button type="button" className="button-inverted" onClick={() => go(null)}>Close</button></div>
+              <div className="dialog-actions"><ActionButton kind="inverted" onClick={() => go(null)}>Close</ActionButton></div>
             </>}
           </div>
         </Overlay>
@@ -254,13 +256,13 @@ const CodeStep = memo(function CodeStep({ state, unread, phoneName, busy, proble
   if (!state.pinConfigured) return <>
     {title}
     <p>Set a PIN for the lock screen first.</p>
-    <div className="dialog-actions"><button type="button" className="button-inverted" data-action="phone-sign-ins-open-lock" onClick={onOpenLock}>Open Lock screen</button></div>
+    <div className="dialog-actions"><ActionButton kind="inverted" data-action="phone-sign-ins-open-lock" onClick={onOpenLock}>Open Lock screen</ActionButton></div>
   </>
   if (state.permission === "waiting") return <>
     {title}
     <p>Allow this phone to sign in other devices?</p>
     <p>You turned this on in a browser. A device that this phone signs in can use everything in your account.</p>
-    <div className="dialog-actions"><button type="button" className="button-inverted" data-action="phone-sign-ins-allow" onClick={onAllow}>Enter your PIN</button></div>
+    <div className="dialog-actions"><ActionButton kind="inverted" data-action="phone-sign-ins-allow" onClick={onAllow}>Enter your PIN</ActionButton></div>
   </>
   if (state.permission === "off") return <>
     {title}
@@ -275,10 +277,10 @@ const CodeStep = memo(function CodeStep({ state, unread, phoneName, busy, proble
   return <form className="phone-sign-ins-sheet" onSubmit={submit} autoComplete="off">
     {title}
     <p>Only enter a code that you see on a screen in front of you. If someone sent it to you, stop here.</p>
-    <input className="ui-input phone-sign-ins-code" aria-label="Code on the new device" value={code} maxLength={32} data-autofocus
+    <TextField className="phone-sign-ins-code" aria-label="Code on the new device" value={code} maxLength={32} data-autofocus
       autoCapitalize="characters" autoCorrect="off" spellCheck={false} disabled={busy} onChange={event => setCode(event.target.value)} />
     <Problem text={problem} />
-    <div className="dialog-actions"><button type="submit" className="button-inverted" data-action="phone-sign-in-continue" disabled={busy || !code.trim()}>Continue</button></div>
+    <div className="dialog-actions"><ActionButton kind="inverted" type="submit" data-action="phone-sign-in-continue" disabled={busy || !code.trim()}>Continue</ActionButton></div>
   </form>
 })
 
@@ -303,8 +305,8 @@ const CompareStep = memo(function CompareStep({ waiting, busy, problem, onApprov
     <p>It can then use everything in your account.</p>
     <Problem text={problem} />
     <div className="dialog-actions">
-      <button type="button" className="button-secondary" data-action="phone-sign-in-refuse" disabled={busy} onClick={onRefuse}>Refuse</button>
-      <button type="button" className="button-inverted" data-action="phone-sign-in-approve" disabled={busy} onClick={onApprove}>Approve</button>
+      <ActionButton kind="secondary" data-action="phone-sign-in-refuse" disabled={busy} onClick={onRefuse}>Refuse</ActionButton>
+      <ActionButton kind="inverted" data-action="phone-sign-in-approve" disabled={busy} onClick={onApprove}>Approve</ActionButton>
     </div>
   </>
 })
