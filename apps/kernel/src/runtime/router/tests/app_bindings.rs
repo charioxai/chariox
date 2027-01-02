@@ -1669,6 +1669,18 @@ export default handlers;
             .unlocked,
         "successful signing must consume the single-use unlock"
     );
+    let restored = store
+        .active_app_release_trust_binding(owner, &installation)
+        .unwrap()
+        .0;
+    assert_ne!(restored.key_id(), current.key_id());
+    assert_ne!(restored.key_id(), first_identity);
+    let list = state
+        .dispatch_authenticated_runtime_tool_call(&reader, &tool("list"), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(list.ok, "{list:?}");
+    assert_eq!(list.payload, add.payload);
     let history = app.lock().await.operational_history_store().clone();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {

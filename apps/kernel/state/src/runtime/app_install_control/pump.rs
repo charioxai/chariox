@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! One bounded pass per existing kernel tick; human waits hold no App permits.
+mod update_access;
 use super::*;
 use crate::local::{AppInstallPresentation, AppInstallPromptOperation};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
+use update_access::personal_update_notice;
 
 /// How long the durable decision may take once the owner has answered.
 const DECISION_LIMIT: Duration = Duration::from_secs(30);
@@ -406,7 +408,7 @@ impl AppInstallControl {
                 }) {
                     match store.previous_app_install_review(&owner, &op.token) {
                         Ok(Some(previous)) => personal_update_notice(review, &previous),
-                        _ => format_owner_agent_install_notice(Some(review), &consent),
+                        _ => personal_update_notice(review, &serde_json::Value::Null),
                     }
                 } else {
                     format_owner_agent_install_notice(op.review.as_ref(), &consent)
@@ -652,50 +654,17 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
     if let Some(sign_ins) = caps.get("signIn").and_then(serde_json::Value::as_array) {
         for entry in sign_ins {
             if let Some(provider) = entry["provider"].as_str() {
-                let name = match provider {
-                    "microsoft" => "Microsoft",
-                    "google" => "Google",
-                    other => other,
-                };
+                let name = update_access::provider_name(provider);
                 lines.push(format!("Sign in with {name}"));
             }
         }
     }
     if let Some(modes) = caps.get("voice").and_then(serde_json::Value::as_array) {
-        for mode in modes {
-            let access = match mode.as_str() {
-                Some("listen") => "Listen to your voice",
-                Some("speak") => "Speak aloud",
-                Some("duplex") => "Talk and listen at the same time",
-                _ => "Use voice",
-            };
-            lines.push(access.to_owned());
+        for mode in modes.iter().filter_map(serde_json::Value::as_str) {
+            lines.push(update_access::voice_access(mode).to_owned());
         }
     }
     lines
-}
-
-fn personal_update_notice(review: &serde_json::Value, previous: &serde_json::Value) -> String {
-    let mut notice = format!("Updated {}.", friendly_app_name(review));
-    if review["keyId"] != previous["keyId"] {
-        notice.push_str(" Your Apps and their data are still here, and you can release updates again on this computer.");
-    }
-    let mut added = review["capabilities"].clone();
-    if let Some(caps) = added.as_object_mut() {
-        caps.retain(|name, value| {
-            let before = &previous["capabilities"][name.as_str()];
-            if let (Some(now), Some(old)) = (value.as_array_mut(), before.as_array()) {
-                now.retain(|item| !old.contains(item));
-                return !now.is_empty();
-            }
-            *value != *before
-        });
-    }
-    let lines = capability_lines(&serde_json::json!({"capabilities":added}));
-    if !lines.is_empty() {
-        notice.push_str(&format!("\nNew access\n• {}", lines.join("\n• ")));
-    }
-    notice
 }
 
 pub(crate) fn format_owner_agent_install_notice(
@@ -775,9 +744,8 @@ mod tests {
 
     #[test]
     fn row_2940_new_access_excludes_permissions_the_app_already_had() {
-        let before =
-            serde_json::json!({"displayName":"Meals","capabilities":{"clipboard":["read"]}});
-        let after = serde_json::json!({"displayName":"Meals","capabilities":{"clipboard":["read","write"]}});
+        let before = serde_json::json!({"displayName":"Meals","authoritySet":["clipboard:read"]});
+        let after = serde_json::json!({"displayName":"Meals","authoritySet":["clipboard:read","clipboard:write"]});
         let notice = personal_update_notice(&after, &before);
         assert!(notice.contains("Write to your clipboard"));
         assert!(!notice.contains("Read your clipboard"));
@@ -786,13 +754,13 @@ mod tests {
 
     #[test]
     fn row_2940_new_access_names_new_voice_modes_and_sign_in_providers() {
-        let before = serde_json::json!({"displayName":"Meals","capabilities":{
-            "voice":["speak"], "signIn":[{"provider":"google"}]
-        }});
-        let after = serde_json::json!({"displayName":"Meals","capabilities":{
-            "voice":["speak","listen","duplex"],
-            "signIn":[{"provider":"google"},{"provider":"microsoft"}]
-        }});
+        let before = serde_json::json!({"displayName":"Meals","authoritySet":[
+            "voice:speak", "sign-in-right:inbox google work read"
+        ]});
+        let after = serde_json::json!({"displayName":"Meals","authoritySet":[
+            "voice:speak","voice:listen","voice:duplex",
+            "sign-in-right:inbox google work read","sign-in-right:mail microsoft home read"
+        ]});
         let notice = personal_update_notice(&after, &before);
         assert!(notice.contains("Listen to your voice"), "{notice}");
         assert!(

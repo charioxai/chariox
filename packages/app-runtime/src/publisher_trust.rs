@@ -252,10 +252,16 @@ impl<'a> PublisherTrustRegistry<'a> {
             Some(_) if personal[0].key_id != scope => return Err(PublisherTrustError::Conflict),
             Some(current) if !current.enrolled => return Err(PublisherTrustError::Revoked),
             Some(current) if current.public_key == public_key => current.key_id.clone(),
-            Some(_)
-                if owner_requested_recovery
-                    && !personal.iter().any(|entry| entry.public_key == public_key) =>
-            {
+            Some(_) if owner_requested_recovery => {
+                // A restored Vault may contain an earlier local identity.
+                // Issue a fresh binding so pending stages from that time
+                // stay retired. Never re-enroll revoked material.
+                if personal
+                    .iter()
+                    .any(|entry| entry.public_key == public_key && !entry.enrolled)
+                {
+                    return Err(PublisherTrustError::Revoked);
+                }
                 format!("{scope}.{:08}", personal.len())
             }
             Some(_) => return Err(PublisherTrustError::Conflict),

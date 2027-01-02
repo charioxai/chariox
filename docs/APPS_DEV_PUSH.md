@@ -9,14 +9,16 @@ dependency directories and dotfiles do not trigger pushes.
 
 When you ask an agent to build or change your own App on this computer,
 your request authorizes that release, including any new access. After the
-update, a notice names each new permission in plain words. An update that
-adds access without your request still asks once in the Inbox.
+update, the notice lists the permissions added under the same rules used
+for approval. It names affected accounts, actions, destinations and limits.
+An update that adds access without your request still asks once in the Inbox.
 
-If your Vault was reset or restored without your local signing identity,
+If you reset your Vault or restore an older backup,
 ask for the update again on the same computer. Chariox restores your
 ability to release updates and tells you when it has done so. Existing Apps
 and their entries stay in place. Only your own active request can authorize
-recovery. A guest, an autonomous agent, a transfer or a different computer
+recovery. An earlier local identity can return only if it remains enrolled.
+A guest, an autonomous agent, a transfer or a different computer
 cannot do it. Personal releases stay on this computer.
 
 ## Pushing development builds
