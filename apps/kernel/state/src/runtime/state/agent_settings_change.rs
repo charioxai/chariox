@@ -464,10 +464,15 @@ impl KernelRuntimeOwnedState {
         // Row 3419: a Claude account mode change (Standard <-> Interactive) never interrupts or
         // swaps a running turn mid-turn; it takes effect at the start of the next turn.
         if crate::provider::canonical_provider_family(run.provider()) == Some("claude") {
+            let config = self.config_projection.snapshot();
+            let authority_owner = crate::account_profile::provider_account_authority_owner_user_id(
+                &config,
+                agent.owner_user_id(),
+            );
             let desired = self
                 .provider_account_profiles
                 .resolve_claude_launch_provider(
-                    agent.owner_user_id(),
+                    &authority_owner,
                     run.provider(),
                     run.account_profile(),
                 );

@@ -1030,6 +1030,12 @@ impl KernelRuntimeState {
             }
             AccountCopyInstall::Fresh(receipt) => receipt,
         };
+        if crate::provider::canonical_provider_family(&receipt.provider) == Some("claude") {
+            self.mark_claude_account_runs_settings_stale(
+                &receipt.account_profile,
+                crate::account_profile::ClaudeAccountMode::Standard,
+            );
+        }
         self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
             .await;
         self.record_room_list_change();

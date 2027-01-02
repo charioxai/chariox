@@ -745,12 +745,17 @@ impl KernelRuntimeState {
             .worktree_id()
             .unwrap_or_else(|| session.worktree_id())
             .to_owned();
+        let config = self.owned.config_projection.snapshot();
+        let authority_owner = crate::account_profile::provider_account_authority_owner_user_id(
+            &config,
+            agent.owner_user_id(),
+        );
         AssistantPrewarmProfile {
             provider: self
                 .owned
                 .provider_account_profiles
                 .resolve_claude_launch_provider(
-                    agent.owner_user_id(),
+                    &authority_owner,
                     agent.provider(),
                     agent.provider_account_profile(),
                 ),

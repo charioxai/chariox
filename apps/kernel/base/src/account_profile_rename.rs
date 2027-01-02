@@ -728,13 +728,14 @@ impl ProviderAccountProfileRegistry {
             });
         }
         let mut document = self.write_document()?;
-        let index = resolved_profile_index(&document, owner_user_id, provider, account_profile)?;
-        let holder_id = document
-            .name_holder(&document.profiles[index])
+        let mut next = document.clone();
+        let index = resolved_profile_index(&next, owner_user_id, provider, account_profile)?;
+        let holder_id = next
+            .name_holder(&next.profiles[index])
             .public
             .profile_id
             .clone();
-        let holder_index = document
+        let holder_index = next
             .profiles
             .iter()
             .position(|stored| {
@@ -744,19 +745,19 @@ impl ProviderAccountProfileRegistry {
             })
             .ok_or_else(|| missing_account_profile(provider, &holder_id))?;
 
-        let existing_stamp = document.profiles[holder_index].claude_mode_stamp.clone();
-        let stamp = document.next_hlc_stamp(now_ms, existing_stamp.as_ref(), origin_kernel_id);
-        if document.profiles[holder_index].lineage_id.is_none() {
-            document.profiles[holder_index].lineage_id = Some(generate_lineage_id());
+        let existing_stamp = next.profiles[holder_index].claude_mode_stamp.clone();
+        let stamp = next.next_hlc_stamp(now_ms, existing_stamp.as_ref(), origin_kernel_id);
+        if next.profiles[holder_index].lineage_id.is_none() {
+            next.profiles[holder_index].lineage_id = Some(generate_lineage_id());
         }
-        let lineage_id = document.profiles[holder_index].lineage_id.clone();
+        let lineage_id = next.profiles[holder_index].lineage_id.clone();
 
-        let group_ids: BTreeSet<String> = document
-            .account_group(&document.profiles[holder_index])
+        let group_ids: BTreeSet<String> = next
+            .account_group(&next.profiles[holder_index])
             .into_iter()
             .map(|stored| stored.public.profile_id.clone())
             .collect();
-        for stored in &mut document.profiles {
+        for stored in &mut next.profiles {
             if stored.public.owner_user_id == owner_user_id
                 && stored.public.provider == provider
                 && group_ids.contains(&stored.public.profile_id)
@@ -769,7 +770,7 @@ impl ProviderAccountProfileRegistry {
             }
         }
 
-        let identity = document.profiles[holder_index].identity_match(origin_kernel_id);
+        let identity = next.profiles[holder_index].identity_match(origin_kernel_id);
         let pending = if everywhere {
             let entry = PendingAccountClaudeMode {
                 owner_user_id: owner_user_id.to_string(),
@@ -778,20 +779,20 @@ impl ProviderAccountProfileRegistry {
                 stamp: stamp.clone(),
                 acked_kernel_ids: Vec::new(),
             };
-            document.pending_claude_mode_updates.retain(|existing| {
+            next.pending_claude_mode_updates.retain(|existing| {
                 !(existing.owner_user_id == owner_user_id
                     && identity_matches_same_pending_account(&existing.identity, &identity))
             });
-            document.pending_claude_mode_updates.push(entry.clone());
+            next.pending_claude_mode_updates.push(entry.clone());
             Some(entry)
         } else {
             None
         };
 
-        let mut result = document.profiles[holder_index].public.clone();
-        result.pending_rename_peers =
-            document.pending_rename_peers_for(&document.profiles[holder_index]);
-        self.persist_locked(&document)?;
+        let mut result = next.profiles[holder_index].public.clone();
+        result.pending_rename_peers = next.pending_rename_peers_for(&next.profiles[holder_index]);
+        self.persist_locked(&next)?;
+        *document = next;
         Ok((project_usage_freshness(result), pending))
     }
 
@@ -809,9 +810,10 @@ impl ProviderAccountProfileRegistry {
             return Ok(RemoteAccountRenameOutcome::NotPresent);
         }
         let mut document = self.write_document()?;
-        let mut changed = document.observe_hlc_stamp(&stamp);
+        let mut next = document.clone();
+        let mut changed = next.observe_hlc_stamp(&stamp);
 
-        let matched_indices: Vec<usize> = document
+        let matched_indices: Vec<usize> = next
             .profiles
             .iter()
             .enumerate()
@@ -823,18 +825,19 @@ impl ProviderAccountProfileRegistry {
             .collect();
         if matched_indices.is_empty() {
             if changed {
-                self.persist_locked(&document)?;
+                self.persist_locked(&next)?;
+                *document = next;
             }
             return Ok(RemoteAccountRenameOutcome::NotPresent);
         }
 
         let mut group_ids = BTreeSet::new();
         for &index in &matched_indices {
-            for member in document.account_group(&document.profiles[index]) {
+            for member in next.account_group(&next.profiles[index]) {
                 group_ids.insert(member.public.profile_id.clone());
             }
         }
-        let max_existing_stamp = document
+        let max_existing_stamp = next
             .profiles
             .iter()
             .filter(|stored| {
@@ -850,7 +853,8 @@ impl ProviderAccountProfileRegistry {
             .is_some_and(|existing| existing >= &stamp)
         {
             if changed {
-                self.persist_locked(&document)?;
+                self.persist_locked(&next)?;
+                *document = next;
             }
             return Ok(RemoteAccountRenameOutcome::Superseded);
         }
@@ -858,9 +862,9 @@ impl ProviderAccountProfileRegistry {
         let lineage_id = identity.lineage_id.clone().or_else(|| {
             matched_indices
                 .iter()
-                .find_map(|&index| document.profiles[index].lineage_id.clone())
+                .find_map(|&index| next.profiles[index].lineage_id.clone())
         });
-        for stored in &mut document.profiles {
+        for stored in &mut next.profiles {
             if stored.public.owner_user_id == owner_user_id
                 && stored.public.provider == provider
                 && group_ids.contains(&stored.public.profile_id)
@@ -873,13 +877,14 @@ impl ProviderAccountProfileRegistry {
                 changed = true;
             }
         }
-        document.pending_claude_mode_updates.retain(|pending| {
+        next.pending_claude_mode_updates.retain(|pending| {
             !(pending.owner_user_id == owner_user_id
                 && identity_matches_same_pending_account(&pending.identity, identity)
                 && pending.stamp < stamp)
         });
         if changed {
-            self.persist_locked(&document)?;
+            self.persist_locked(&next)?;
+            *document = next;
         }
         Ok(RemoteAccountRenameOutcome::Applied)
     }
@@ -905,12 +910,14 @@ impl ProviderAccountProfileRegistry {
         else {
             return Ok(false);
         };
+        let mut next = document.clone();
         if all_owner_peers_acked {
-            document.pending_claude_mode_updates.remove(index);
-            self.persist_locked(&document)?;
+            next.pending_claude_mode_updates.remove(index);
+            self.persist_locked(&next)?;
+            *document = next;
             return Ok(true);
         }
-        let entry = &mut document.pending_claude_mode_updates[index];
+        let entry = &mut next.pending_claude_mode_updates[index];
         let mut changed = false;
         for kernel_id in newly_acked_kernel_ids {
             if !entry.acked_kernel_ids.contains(kernel_id) {
@@ -919,7 +926,8 @@ impl ProviderAccountProfileRegistry {
             }
         }
         if changed {
-            self.persist_locked(&document)?;
+            self.persist_locked(&next)?;
+            *document = next;
         }
         Ok(changed)
     }

@@ -141,6 +141,20 @@ impl DaemonApp {
         run: &crate::provider::RuntimeProviderRun,
         agent: &crate::agent::AgentInstance,
     ) -> bool {
+        if crate::provider::canonical_provider_family(run.provider()) == Some("claude") {
+            if let Ok(authority_owner) = self.provider_account_authority_owner_for_agent(agent) {
+                let desired = self
+                    .provider_account_profiles
+                    .resolve_claude_launch_provider(
+                        &authority_owner,
+                        run.provider(),
+                        run.account_profile(),
+                    );
+                if desired != run.provider() {
+                    return false;
+                }
+            }
+        }
         let relaunchable = crate::boundary_helpers::can_relaunch_run_with_held_credential(
             &self.config,
             &self.provider_account_profiles,
@@ -298,7 +312,14 @@ impl DaemonApp {
         if let Some(stale_run) = self
             .providers
             .get_run_for_agent(session_id, agent_id)
-            .filter(|run| crate::boundary_helpers::run_profile_is_stale_for_agent(run, &agent))
+            .filter(|run| {
+                crate::boundary_helpers::run_profile_is_stale_for_agent(run, &agent)
+                    || (run.client_interface().is_chariox()
+                        && run.state() != ProviderRunState::Ended
+                        && crate::provider::canonical_provider_family(run.provider())
+                            == Some("claude")
+                        && run.provider() != provider)
+            })
         {
             // A background command is a child of this process, and the provider's notification
             // turn for it comes from the same process: ending it would end both. A command whose

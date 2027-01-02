@@ -4797,3 +4797,155 @@ async fn row3419_claude_account_mode_change_mid_turn_finishes_old_mode_and_start
         "chariox claude (non-Chariox client interface) must not be rewritten by account mode"
     );
 }
+
+#[tokio::test]
+async fn row3419_cloud_enrolled_owner_resolves_local_account_claude_mode() {
+    crate::test_support::isolated_env_test!();
+
+    const CLOUD_OWNER: &str = "cloud-user-row3419";
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        user_id: CLOUD_OWNER.to_string(),
+        realm_id: "realm-row3419".to_string(),
+        ..Default::default()
+    });
+    let worktree = crate::test_support::TestWorktree::new("row3419-cloud-owner");
+    let mut app = super::DaemonApp::bootstrap(config).expect("bootstrap cloud-enrolled daemon");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(
+            worktree
+                .session_request()
+                .with_owner_user_id(CLOUD_OWNER)
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    provider: "claude-p".into(),
+                    ..Default::default()
+                }),
+        )
+        .expect("create cloud-owned session");
+    let (session_id, agent_id) = (session.id().to_string(), agent.id().to_string());
+    let app = super::Arc::new(super::Mutex::new(app));
+    let runtime = super::owned_runtime_state(&app).await;
+
+    // On a Cloud-enrolled kernel, accounts live under "local" while Cloud-created agents carry
+    // `agent.owner_user_id() == CLOUD_OWNER`.
+    let account = runtime
+        .owned
+        .provider_account_profiles
+        .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "claude", "Work")
+        .expect("create local claude account");
+    let updated = runtime
+        .set_provider_account_claude_mode(
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            crate::local::api::SetProviderAccountClaudeModeRequest {
+                provider: "claude".to_string(),
+                account_profile: account.profile_id.clone(),
+                claude_mode: crate::account_profile::ClaudeAccountMode::Interactive,
+                everywhere: false,
+            },
+        )
+        .await
+        .expect("set local claude account to interactive");
+    assert_eq!(
+        updated.claude_mode,
+        Some(crate::account_profile::ClaudeAccountMode::Interactive)
+    );
+    runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &agent_id,
+            "claude-p",
+            Some("claude-sonnet-5-5".to_string()),
+            Some("high".to_string()),
+            Some(account.profile_id.clone()),
+            crate::provider::ProviderResumeState::default(),
+        )
+        .expect("pin cloud-owned agent to local account");
+
+    let agent_now = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    assert_eq!(agent_now.owner_user_id(), CLOUD_OWNER);
+
+    // 1. mark_claude_account_runs_settings_stale must mark a Cloud agent's claude-p run stale
+    // when the "local" account is Interactive, and must NOT falsely stale a claude-headless run.
+    let insert_run = |run_id: &str, provider: &str| {
+        let req = crate::provider::LaunchProviderRequest::new(
+            &session_id,
+            "claude",
+            provider,
+            &account.profile_id,
+            "claude-sonnet-5-5",
+        )
+        .with_agent_id(&agent_id);
+        let mut run = crate::provider::RuntimeProviderRun::new(
+            run_id,
+            &req,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: format!("test-{provider}"),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some(format!("test-{provider}-runtime")),
+            },
+        );
+        run.mark_running();
+        run
+    };
+
+    let standard_run = insert_run("cloud-run-standard", "claude-p");
+    runtime
+        .with_app_side_effect(|app| {
+            app.providers_mut()
+                .insert_run_for_test(standard_run.clone())
+        })
+        .await;
+    runtime.mark_claude_account_runs_settings_stale(
+        &account.profile_id,
+        crate::account_profile::ClaudeAccountMode::Interactive,
+    );
+    let standard_after = runtime
+        .owned
+        .provider_store
+        .get_run("cloud-run-standard")
+        .unwrap();
+    assert!(
+        standard_after.settings_stale(),
+        "Cloud-owned claude-p run must be marked stale when local account is Interactive"
+    );
+    // 2. run_eligible_for_mid_turn_settings_swap must refuse swapping the mismatched claude-p run.
+    assert!(
+        !runtime
+            .owned
+            .run_eligible_for_mid_turn_settings_swap(&standard_after, &agent_now),
+        "Cloud-owned claude-p run must not swap mid-turn for an Interactive mode change"
+    );
+
+    // Replace with a matching claude-headless run: mark_claude_account_runs_settings_stale must NOT
+    // falsely stale it.
+    let interactive_run = insert_run("cloud-run-interactive", "claude-headless");
+    runtime
+        .with_app_side_effect(|app| {
+            let _ = app
+                .providers_mut()
+                .mark_run_ended_provider_only(&session_id, "cloud-run-standard");
+            app.providers_mut()
+                .insert_run_for_test(interactive_run.clone());
+        })
+        .await;
+    runtime.mark_claude_account_runs_settings_stale(
+        &account.profile_id,
+        crate::account_profile::ClaudeAccountMode::Interactive,
+    );
+    let interactive_after = runtime
+        .owned
+        .provider_store
+        .get_run("cloud-run-interactive")
+        .unwrap();
+    assert!(
+        !interactive_after.settings_stale(),
+        "Cloud-owned claude-headless run matching Interactive account must not be falsely staled"
+    );
+}

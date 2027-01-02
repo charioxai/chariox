@@ -19,6 +19,8 @@ use crate::account_profile::{
 
 /// Minimum relay peer protocol version that implements `RelayPeerRequest::RenameProviderAccount`.
 pub const RENAME_PROVIDER_ACCOUNT_PEER_PROTOCOL_VERSION: u32 = 499;
+/// Minimum relay peer protocol version that implements `RelayPeerRequest::SetProviderAccountClaudeMode`.
+pub const SET_CLAUDE_MODE_PEER_PROTOCOL_VERSION: u32 = 511;
 
 const RENAME_PEER_PING_TIMEOUT: Duration = Duration::from_secs(5);
 const RENAME_PEER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -328,6 +330,7 @@ impl KernelRuntimeState {
         _profile_id: &str,
         _mode: crate::account_profile::ClaudeAccountMode,
     ) {
+        let config = self.owned.config_projection.snapshot();
         for session in self.owned.session_store.list_sessions() {
             for agent in self.owned.agent_store.get_session_agents(session.id()) {
                 if crate::provider::canonical_provider_family(agent.provider()) != Some("claude") {
@@ -341,11 +344,16 @@ impl KernelRuntimeState {
                     if !run.client_interface().is_chariox() {
                         continue;
                     }
+                    let authority_owner =
+                        crate::account_profile::provider_account_authority_owner_user_id(
+                            &config,
+                            agent.owner_user_id(),
+                        );
                     let desired_provider = self
                         .owned
                         .provider_account_profiles
                         .resolve_claude_launch_provider(
-                            agent.owner_user_id(),
+                            &authority_owner,
                             run.provider(),
                             run.account_profile(),
                         );
@@ -422,7 +430,7 @@ impl KernelRuntimeState {
             .into_iter()
             .filter(|entry| entry.target.kernel_id != config.daemon_id)
             .collect();
-        let min_peer_version = crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION;
+        let min_peer_version = SET_CLAUDE_MODE_PEER_PROTOCOL_VERSION;
         let mut any_changed = false;
 
         for update in pending {
@@ -563,7 +571,6 @@ impl KernelRuntimeState {
         let owner = self.provider_account_authority_owner_user_id(&enrolled_owner);
         let local_kernel_id = config.daemon_id.clone();
         let registry = self.provider_account_profile_registry().clone();
-        let owner_for_stale = owner.clone();
         let outcome = match tokio::task::spawn_blocking(move || {
             registry.apply_remote_claude_mode(
                 &owner,
@@ -584,19 +591,7 @@ impl KernelRuntimeState {
         };
 
         if outcome == RemoteAccountRenameOutcome::Applied {
-            if let Ok(profiles) = self
-                .provider_account_profile_registry()
-                .list(&owner_for_stale, Some("claude"))
-            {
-                for profile in profiles {
-                    if profile.claude_mode == Some(claude_mode) {
-                        self.mark_claude_account_runs_settings_stale(
-                            &profile.profile_id,
-                            claude_mode,
-                        );
-                    }
-                }
-            }
+            self.mark_claude_account_runs_settings_stale("", claude_mode);
             self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
                 .await;
             self.record_room_list_change();

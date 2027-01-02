@@ -1617,6 +1617,11 @@ async fn run_daemon_relay_connector_inner(
                         .provider_account_profile_registry()
                         .pending_account_renames()
                         .is_ok_and(|pending| !pending.is_empty())
+                        || router
+                            .runtime_state()
+                            .provider_account_profile_registry()
+                            .pending_claude_mode_updates()
+                            .is_ok_and(|pending| !pending.is_empty())
                     {
                         let state = router.runtime_state().clone();
                         Some(tokio::spawn(async move {
@@ -2016,16 +2021,21 @@ async fn run_daemon_relay_connector_inner(
                                 .0
                                 .as_ref()
                                 .is_none_or(|task| task.is_finished())
-                                && router
+                                && (router
                                     .runtime_state()
                                     .provider_account_profile_registry()
                                     .pending_account_renames()
                                     .is_ok_and(|pending| !pending.is_empty())
+                                    || router
+                                        .runtime_state()
+                                        .provider_account_profile_registry()
+                                        .pending_claude_mode_updates()
+                                        .is_ok_and(|pending| !pending.is_empty()))
                             {
                                 let state = router.runtime_state().clone();
                                 account_rename_flush_task.0 = Some(tokio::spawn(async move {
                                     state.flush_pending_account_renames().await;
-                            state.flush_pending_account_claude_modes().await;
+                                    state.flush_pending_account_claude_modes().await;
                                 }));
                             }
                             // The first tick follows the connect at once, then every sixth.

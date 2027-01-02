@@ -143,10 +143,15 @@ impl KernelRuntimeOwnedState {
             self.agent_store.get_agent(agent_id)?,
             workflow_node_run_id,
         )?;
+        let config = self.config_projection.snapshot();
+        let authority_owner = crate::account_profile::provider_account_authority_owner_user_id(
+            &config,
+            agent.owner_user_id(),
+        );
         let provider = self
             .provider_account_profiles
             .resolve_claude_launch_provider(
-                agent.owner_user_id(),
+                &authority_owner,
                 agent.provider(),
                 agent.provider_account_profile(),
             );
@@ -262,10 +267,13 @@ impl KernelRuntimeOwnedState {
             }
         }
         let mode_only_claude_switch = previous_run.as_ref().is_some_and(|run| {
+            let same_account = run.account_profile() == agent.provider_account_profile()
+                || crate::account_profile::provider_account_selection_for_run(run)
+                    == agent.provider_account_profile();
             crate::provider::canonical_provider_family(run.provider()) == Some("claude")
                 && crate::provider::canonical_provider_family(&provider) == Some("claude")
                 && run.provider() != provider
-                && run.account_profile() == agent.provider_account_profile()
+                && same_account
                 && run.model() == agent.model().unwrap_or("default")
                 && run.variant() == agent.effort()
                 && run.service_tier() == agent.service_tier()
