@@ -71,7 +71,7 @@ export const settingsAccountsStyles = `
 .terminal-os .account-alert-btn { padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); }
 .terminal-os .account-alert-btn:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .account-alert-error { color: var(--danger); margin: 0; }
-.terminal-os .settings-account-send { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
+.terminal-os .settings-account-send { display: inline-flex; align-items: center; justify-content: center; min-width: 15ch; gap: var(--density-pad-block); }
 `
 
 export function ensureSettingsAccountsStyles() {

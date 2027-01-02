@@ -30,6 +30,7 @@ export const vaultStyles = `
 @media (prefers-reduced-motion: reduce) { .terminal-os .vault-expand { transition: none; } }
 .terminal-os .vault-entry { width: 100%; padding: 0; border: 0; background: transparent; color: var(--ink); font: inherit; font-weight: 600; text-align: left; cursor: var(--cursor-pointer); }
 .terminal-os .vault-row-actions { position: fixed; right: auto; width: calc(var(--px) * 144); }
+.terminal-os :is([data-vault-copy], [data-vault-copy-username]) { min-width: 9ch; justify-content: center; }
 .terminal-os .vault-entry-detail { margin: var(--density-gap) 0; padding: calc(var(--density-gap) * 1.75) calc(var(--density-gap) * 2); border: var(--rule); border-radius: var(--density-radius); background: var(--paper); min-width: 0; text-align: left; }
 .terminal-os .vault-entry-detail h2 { margin: 0 0 var(--density-gap); font: inherit; font-weight: 600; color: var(--ink); text-align: left; overflow-wrap: anywhere; }
 .terminal-os .vault-entry-detail dl, .terminal-os .vault-delete-confirm dl { max-width: none; margin: 0 0 var(--density-gap); }
