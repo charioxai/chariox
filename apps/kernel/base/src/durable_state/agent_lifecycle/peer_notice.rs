@@ -122,7 +122,9 @@ impl PeerNotice {
         if !creator {
             return brief;
         }
-        self.creator_overrides.get(agent).copied()
+        self.creator_overrides
+            .get(agent)
+            .copied()
             .or(brief)
             .or(self.notify)
             .or_else(|| self.started_by_creator.then_some(Notify::Results))

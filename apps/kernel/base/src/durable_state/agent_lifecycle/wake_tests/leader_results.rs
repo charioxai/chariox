@@ -347,12 +347,33 @@ fn an_inherited_inbox_only_brief_cannot_silence_a_separate_requested_result() {
         serde_json::from_value(serde_json::to_value(facts).unwrap()).unwrap();
     assert_eq!(facts.notify, Some(finish_notice::Notify::Results));
     let mut follower = json!({"success":true});
-    peer_notice::attach(&facts, transitions::EndHeardBy::Follower, "lead", &mut follower);
+    peer_notice::attach(
+        &facts,
+        transitions::EndHeardBy::Follower,
+        "lead",
+        &mut follower,
+    );
     assert_eq!(follower["notify"], "inbox_only");
     let mut payload = json!({"success":true});
-    peer_notice::attach(&facts, transitions::EndHeardBy::Creator, "lead", &mut payload);
+    peer_notice::attach(
+        &facts,
+        transitions::EndHeardBy::Creator,
+        "lead",
+        &mut payload,
+    );
     assert_eq!(payload["notify"], "results");
-    let entry = occurrence("garden", "lead", "south/room/agent", id, "peer_event", payload);
+    let entry = occurrence(
+        "garden",
+        "lead",
+        "south/room/agent",
+        id,
+        "peer_event",
+        payload,
+    );
     f.apply(Operation::Occur(entry));
-    assert!(f.store.agent_delivery_front("garden", "lead").unwrap().is_some());
+    assert!(f
+        .store
+        .agent_delivery_front("garden", "lead")
+        .unwrap()
+        .is_some());
 }
