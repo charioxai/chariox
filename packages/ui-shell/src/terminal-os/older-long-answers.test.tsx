@@ -24,7 +24,7 @@ const longRow = (sequence: number, kind: string, whole: string) => ({
 })
 
 /** Five settled turns with long answers; the page brought the whole text of the fourth along, as the kernel's 1 MB of prefetched text does. */
-async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), waitForOlder?: Promise<void>, inline = false, count = 5) {
+async function openConversation(t: TestContext, longPromptOf?: number, missing: ReadonlySet<string> = new Set(), pass = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), waitForOlder?: Promise<void>, inline = false, count = 5, scope: "all" | "initial" = "all") {
   const contents = new Map<string, unknown>()
   const turns = Array.from({ length: count }, (_, index) => {
     const turn = index + 1
@@ -84,7 +84,7 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
   const turn = (number: number) => page.doc.querySelector<HTMLElement>(`[data-room-pane='agent-1'] [data-turn-id='turn-${number}']`)
   for (let i = 0; i < 50 && !turn(count)?.textContent?.includes(`Answer ${count} ends`); i += 1) await settle()
   // The reader's first gesture has the turns above drawn, too; a pane that opens begins with the newest.
-  await act(async () => { completePane(page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal")) })
+  await act(async () => { completePane(page.doc.querySelector("[data-room-pane='agent-1'] .agent-terminal"), true, scope) })
   await settle()
   const said = (number: number) => turn(number)?.textContent ?? ""
   // The text of a loaded answer remains selectable even when its formatted rendering is released.
@@ -502,4 +502,14 @@ test("a long pane retains the visible article across window moves and brings bac
   await view.press("a")
   assert.equal(pane.querySelectorAll("article[data-turn-id]").length, 240)
   assert.ok(pane.ownerDocument.getSelection()?.toString().includes("Question 1"))
+})
+
+test("the first wheel at the tail does not mount every prefetched turn before scrolling", async t => {
+  const { pane, turn } = await openConversation(t, undefined, undefined, undefined, undefined, true, 164, "initial")
+  assert.ok(turn(164))
+  assert.ok(turn(150))
+  assert.ok(pane.querySelectorAll("article[data-turn-id]").length < 100)
+  assert.equal(turn(1), null)
+  await act(async () => { completePane(pane) })
+  assert.ok(turn(1))
 })

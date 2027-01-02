@@ -114,7 +114,7 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     host.addEventListener("copy", all, true)
     return () => { host.removeEventListener(PANE_COMPLETE, all); host.removeEventListener("copy", all, true) }
   }, [whole])
-  const windowed = useTurnWindow(mark, transcript.turns, whole && !wholeAnswers)
+  const windowed = useTurnWindow(mark, transcript.turns, wholeAnswers ? "expanded" : whole ? "ready" : "opening")
   const showStart = !windowed.before && !transcript.cursor && !transcript.partial
   const leadingNotices = useMemo(() => {
     const byIndex = new Map<number, SessionHistoryPageEntry>()

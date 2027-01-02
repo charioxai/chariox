@@ -13,12 +13,15 @@ type Turn = { readonly turn_id: string }
 
 /** Keep the current turn by id across prepends. The two gaps reserve the space
  * outside the window. The newest turn stays mounted for live output and follow. */
-export function useTurnWindow(mark: RefObject<HTMLElement | null>, turns: readonly Turn[], enabled: boolean) {
-  const [center, setCenter] = useState<string>()
+export function useTurnWindow(mark: RefObject<HTMLElement | null>, turns: readonly Turn[], mode: "opening" | "ready" | "expanded") {
+  // Before the first scroll a fresh pane is at the newest turn. After a
+  // restoration or expansion the reader could be anywhere (null).
+  const [center, setCenter] = useState<string | null>()
+  const enabled = mode === "ready"
   const [complete, setComplete] = useState(false)
   const heights = useRef(new Map<string, number>())
   const last = turns.length - 1
-  const index = center ? turns.findIndex(turn => turn.turn_id === center) : -1
+  const index = center === undefined ? last : center === null ? -1 : turns.findIndex(turn => turn.turn_id === center)
   const middle = index < 0 ? last : index
   // Do not guess the reading place while restoring. The first scroll after
   // placement identifies the turn to keep before we remove anything.
@@ -32,10 +35,10 @@ export function useTurnWindow(mark: RefObject<HTMLElement | null>, turns: readon
 
   useLayoutEffect(() => {
     const pane = mark.current?.closest<HTMLElement>(".agent-terminal")
-    if (!pane || last < TURN_BUFFER) return
     // Expanding can move the reader far from the old center. Wait for a
     // scroll to locate the visible turn before windowing again.
-    if (!enabled || complete) setCenter(undefined)
+    if (mode === "expanded" || complete) setCenter(null)
+    if (!pane || last < TURN_BUFFER) return
     const locate = () => {
       if (!enabled || !pane.clientHeight || pane.closest("[hidden]")) return
       const top = pane.getBoundingClientRect().top + 32
@@ -93,6 +96,6 @@ export function useTurnWindow(mark: RefObject<HTMLElement | null>, turns: readon
       pane.removeEventListener("wheel", resume)
       pane.removeEventListener("touchstart", resume)
     }
-  }, [turns, start, end, middle, before, after, mark, enabled, complete, active, index])
+  }, [turns, start, end, middle, before, after, mark, mode, enabled, complete, active, index])
   return { start, end, before, after, last }
 }
