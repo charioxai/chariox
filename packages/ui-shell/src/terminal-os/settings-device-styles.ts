@@ -25,11 +25,11 @@ export const settingsDeviceStyles = `
 .terminal-os .software-update-row[data-update-status="manual"] .kernel-choice-name { flex: 1 1 auto; }
 .terminal-os .software-update-manual { color: var(--muted); line-height: 1.35; }
 .terminal-os .software-update-manual code { font-family: var(--update-code-font); color: inherit; overflow-wrap: anywhere; }
-.terminal-os .software-update-status { flex: 0 0 auto; color: var(--muted); white-space: nowrap; }
+.terminal-os .software-update-status { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .terminal-os .wifi-section-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); margin-top: var(--density-gap); }
 .terminal-os [data-wifi-settings] .nav-row-compact { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); }
 .terminal-os .wifi-network-meta { display: grid; min-width: 0; flex: 1 1 auto; gap: calc(var(--px) * 2); }
-.terminal-os .wifi-network-meta > .nav-row-count { max-width: 100%; color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
+.terminal-os .wifi-network-meta > .nav-row-count { max-width: 100%; color: var(--muted); font-variant-numeric: tabular-nums; white-space: normal; overflow-wrap: anywhere; }
 .terminal-os .wifi-detail-facts { margin: 0; display: grid; gap: var(--density-pad-block); }
 .terminal-os .wifi-detail-facts > div { display: flex; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) 0; border-bottom: var(--rule); }
 .terminal-os .wifi-detail-facts dt { color: var(--muted); }
