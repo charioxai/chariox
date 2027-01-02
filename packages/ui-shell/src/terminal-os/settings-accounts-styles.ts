@@ -50,7 +50,6 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-popup p { margin: 0 0 var(--ap-kind); }
 .terminal-os .settings-account-login-links { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); margin-bottom: var(--ap-kind); }
 .terminal-os .settings-account-code { font-weight: 600; letter-spacing: 0.08em; white-space: nowrap; }
-@media (max-width: 700px) { .terminal-os [data-cloud-account] :is(.settings-account-login-links > *, .settings-accounts-refresh), .terminal-os .settings-account-join-line :is(.button-secondary, .button-inverted):is(button, a) { min-height: var(--touch-target); } }
 .terminal-os .settings-account-join-list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: var(--rule); }
 .terminal-os .settings-account-join-line { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-pad-block); padding-block: var(--density-gap); border-bottom: var(--rule); }
 .terminal-os .settings-account-join-line p { margin: 0; overflow-wrap: anywhere; }
@@ -72,6 +71,22 @@ export const settingsAccountsStyles = `
 .terminal-os .account-alert-btn:hover:not(:disabled) { background: var(--surface-hover); }
 .terminal-os .account-alert-error { color: var(--danger); margin: 0; }
 .terminal-os .settings-account-send { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
+@media (max-width: 700px) {
+  .terminal-os [data-cloud-account] :is(.settings-account-login-links > *, .settings-accounts-refresh),
+  .terminal-os .settings-account-join-line :is(.button-secondary, .button-inverted):is(button, a),
+  .terminal-os .settings-account-add.button-secondary.button-compact.button-compact,
+  .terminal-os .settings-account-signin.button-secondary.button-compact.button-compact,
+  .terminal-os [data-action="refresh-copy-logins"].button-secondary.button-secondary,
+  .terminal-os .settings-account-login-links > :is(a.button-inverted.button-inverted, button.button-secondary.button-secondary, button.button-inverted.button-inverted),
+  .terminal-os .settings-account-input :is(input.ui-input.ui-input.ui-input, select.ui-select.ui-select, button.button-inverted.button-inverted.settings-account-send),
+  .terminal-os .account-alert-row :is(.account-alert-input, .account-alert-btn) {
+    height: auto;
+    min-height: var(--touch-target);
+    box-sizing: border-box;
+  }
+  .terminal-os .account-alert-btn { min-width: var(--touch-target); }
+  .terminal-os .settings-account-app-choice label { min-height: var(--touch-target); }
+}
 `
 
 export function ensureSettingsAccountsStyles() {
