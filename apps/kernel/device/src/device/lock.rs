@@ -335,6 +335,15 @@ impl LockController {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn on_screen_went_dark(&self) {
+        // Cell 5: blanking the screen never resurrects an unchanged talk_pressed_ms and only
+        // emits DarkScreen while actively listening (never during Thinking/Answering).
+        if self.talk_is_listening() {
+            self.record_talk_stop(TalkStopSource::DarkScreen);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn update_talk_press(&self, pressed_ms: Option<u64>, went_dark: bool) {
         let mut ended = false;
         self.0.talk_press.send_if_modified(|known| {
@@ -1976,8 +1985,12 @@ pub mod linux {
                 presses.cancel_talk_from_power();
             } else if power_stop {
                 presses.stop_talk_from_power();
-            } else if now.0 != before.0 || went_dark {
-                presses.update_talk_press(now.0, went_dark);
+            } else {
+                if now.0 != before.0 {
+                    presses.update_talk_press(now.0, went_dark);
+                } else if went_dark {
+                    presses.on_screen_went_dark();
+                }
             }
             *before = now;
         };
@@ -2275,16 +2288,19 @@ mod row_1409_talk_stop_tests {
             TalkStopSource::PowerCancel
         );
 
-        // 3. Cell 5: screen goes dark during Answering -> must NOT emit DarkScreen (keeps speaking).
+        // 3. Cell 5: screen goes dark during Answering -> must NOT emit DarkScreen and must NOT
+        // resurrect a cleared talk_pressed_ms.
         lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
         let seq_before = stop_event.borrow().0;
-        lock.update_talk_press(None, true);
+        lock.on_screen_went_dark();
         assert_eq!(stop_event.borrow().0, seq_before);
+        assert_eq!(lock.current_talk_press_ms(), None);
 
-        // 3b. Screen goes dark during Listening -> DarkScreen
+        // 3b. Screen goes dark during Listening -> DarkScreen (without touching talk_press).
         lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
-        lock.update_talk_press(None, true);
+        lock.on_screen_went_dark();
         assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
+        assert_eq!(lock.current_talk_press_ms(), None);
 
         // 4. KioskScreenFile wake-talk, talk_stop_ms, talk_cancel_ms, and talk-state roundtrip
         let runtime = TestTempDir::new("chariox-row2557-kiosk-state");

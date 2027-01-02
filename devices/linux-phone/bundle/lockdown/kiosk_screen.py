@@ -858,13 +858,17 @@ class ScreenController:
         elif not self.pin_configured:
             self._lock_pending = False
 
-    def on_kernel_talk_state(self, listening, active, now):
+    def on_kernel_talk_state(self, listening, active, now, *, kernel_press_ms=None):
         """Authoritative kernel talk phase: separates active listening from agent speaking/working."""
         self._kernel_talk_known = True
         self.kernel_listening = bool(listening)
         self.kernel_talk_active = bool(active)
         if self.kernel_listening:
             self._awaiting_kernel_listening = False
+        elif not self.kernel_talk_active and kernel_press_ms is None and self.talking:
+            # Kernel cleared the press without entering Listening (e.g. NoMicrophone, NoAgent,
+            # VoiceNotRecorded, or end of turn): clear local talking state so it never stays stuck.
+            self._clear_talk_local()
         elif self.talking and not self._awaiting_kernel_listening:
             # Clear local listening state without writing talk_pressed_ms=None, so silence-ended
             # Listening -> Thinking/Answering never synthesizes a spurious Power stop in lock.rs.
@@ -1370,7 +1374,12 @@ class ScreenGuard:
         if key == self._last_talk_state_key:
             return
         self._last_talk_state_key = key
-        self.controller.on_kernel_talk_state(listening, active, time.monotonic())
+        self.controller.on_kernel_talk_state(
+            listening,
+            active,
+            time.monotonic(),
+            kernel_press_ms=file_press_ms if isinstance(file_press_ms, int) else None,
+        )
 
     def _watch_talk_state_file(self):
         Gio = self._Gio

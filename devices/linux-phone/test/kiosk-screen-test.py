@@ -2353,16 +2353,30 @@ class TestOnePowerPressTable(unittest.TestCase):
         self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
         ctrl.on_power_key(0, 10.26, event_at=10.26)
         self.assertEqual(talks, [True])
-        # Interrupted turn emits listening=False before new listening starts:
-        ctrl.on_kernel_talk_state(False, False, 10.28)
+        # Interrupted turn emits listening=False (with old press_ms still set) before new listening starts:
+        ctrl.on_kernel_talk_state(False, False, 10.28, kernel_press_ms=4999)
         self.assertTrue(ctrl.talking, "stale listening=False must not clobber new barge-in talk")
         self.assertEqual(talks, [True], "must not emit talk(False) before new listening starts")
         # Once kernel reports listening=True, later listening=False clears talking locally
         # WITHOUT emitting talk(False) (so silence-ended Listening -> Answering never triggers a Power stop).
-        ctrl.on_kernel_talk_state(True, True, 10.35)
-        ctrl.on_kernel_talk_state(False, True, 12.0)
+        ctrl.on_kernel_talk_state(True, True, 10.35, kernel_press_ms=5000)
+        ctrl.on_kernel_talk_state(False, True, 12.0, kernel_press_ms=5000)
         self.assertFalse(ctrl.talking)
         self.assertEqual(talks, [True])
+
+        # P2 #2c: Double press that ends without ever entering Listening (e.g. NoAgent/NoMicrophone)
+        # clears talk_press and publishes listening=False, active=False, kernel_press_ms=None -> must not stay stuck!
+        ctrl2, _ev2, talks2, _stops2, _cancels2 = self._make(locked=True, dark=False)
+        ctrl2.on_power_key(1, 20.0, event_at=20.0)
+        ctrl2.on_power_key(0, 20.06, event_at=20.06)
+        self.assertEqual(ctrl2.on_power_key(1, 20.20, event_at=20.20), "talk")
+        ctrl2.on_power_key(0, 20.26, event_at=20.26)
+        self.assertTrue(ctrl2.talking)
+        ctrl2.on_kernel_talk_state(False, False, 20.50, kernel_press_ms=None)
+        self.assertFalse(ctrl2.talking, "non-listening double-press outcome must clear _awaiting_kernel_listening")
+        # Next single press blanks normally instead of emitting stop_talk:
+        ctrl2.on_power_key(1, 21.0, event_at=21.0)
+        self.assertEqual(ctrl2.on_power_key(0, 21.06, event_at=21.06), "pending_blank")
 
         # P2 #2b: ScreenGuard._cancel_talk clears talk_pressed_ms and sets talk_cancel_ms in ONE atomic write.
         with tempfile.TemporaryDirectory() as tmp:
