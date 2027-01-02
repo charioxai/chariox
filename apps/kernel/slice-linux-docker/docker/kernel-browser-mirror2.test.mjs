@@ -11644,3 +11644,32 @@ test('materializeWorld sends preview for settled multi-slice jumbo image when si
   const out2 = await mirror.materialize(world, stream, null, 1);
   assert.deepEqual(out2.map(r => [r.key, r.mime_type, r.offset]), [['r1', 'image/png', 0]]);
 });
+
+test('materializeWorld caps speculative waiting-only retries to 40ms and does not arm materializeYielded busy-loop', async () => {
+  const world = { connection: { send: async () => ({}) }, sessionId: 's', ref: 'm', frame: { id: 'f' } };
+  const mirror = new Mirror2({ host: {} });
+  mirror.materializeSliceMs = 200;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('nearImages')) return { near: [['r1', 100, 100], ['r2', 100, 100]], all: ['r1', 'r2'] };
+    if (expr.includes('loadedCount')) return 2;
+    return [];
+  };
+  const stream = { resources: new Map(), frameSlots: new Map(), movedAt: 0, inputAt: 0, issued: 0 };
+  mirror.register(stream, {
+    resources: [
+      { key: 'r1', url: 'https://x/wait1.png', kind: 'image' },
+      { key: 'r2', url: 'https://x/wait2.png', kind: 'image' },
+    ],
+  });
+  for (const e of stream.resources.values()) { e.state = 'waiting'; e.triedAt = 1; }
+  mirror.sourceBody = async () => {
+    await new Promise(r => setTimeout(r, 90));
+    return { body: undefined, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const t0 = Date.now();
+  const out = await mirror.materialize(world, stream, null, 2);
+  const dt = Date.now() - t0;
+  assert.equal(out.length, 0);
+  assert.ok(dt < 120, `waiting-only retries must yield near 40ms cap, took ${dt}ms`);
+  assert.equal(stream.materializeYielded, false, 'waiting-only yield must not arm 16ms materializeYielded busy-loop');
+});

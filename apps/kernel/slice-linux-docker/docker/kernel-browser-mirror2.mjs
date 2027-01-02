@@ -2937,14 +2937,18 @@ export class Mirror2 {
     const startedMovedAt = stream?.movedAt ?? 0;
     const startedScrollEpoch = stream?.scrollEpoch ?? 0;
     const startedScrollInputSeq = stream?.scrollInputSeq ?? 0;
-    const budgetState = { attempted: 0, yielded: false };
+    const budgetState = { attempted: 0, yielded: false, freshYield: false };
     const sliceExpired = () => budgetState.attempted > 0 && (
       Date.now() >= sliceDeadline
       || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq))
     );
     // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
     for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
-      if (budgetState.yielded || sliceExpired()) { budgetState.yielded = true; break; }
+      if (budgetState.yielded || sliceExpired()) {
+        if (!budgetState.yielded && [...worlds.keys()].some(slot => dueFor(slot, pass).some(entry => entry.state !== 'waiting'))) budgetState.freshYield = true;
+        budgetState.yielded = true;
+        break;
+      }
       let steps = [...worlds.keys()].map(slot => ({ slot, viewportOnly: false }));
       const children = pass === null ? [...worlds.keys()].filter(slot => slot > 0 && dueFor(slot, pass).length > 0) : [];
       const areas = children.length ? await this.visibleFrameSlots(main, stream, children) : new Map();
@@ -2954,7 +2958,11 @@ export class Mirror2 {
         steps = [{ slot: 0, viewportOnly: true }, ...(shownOnly ? visible : [...visible, 0, ...children.filter(slot => !areas.has(slot))]).map(slot => ({ slot, viewportOnly: false }))];
       }
       for (const { slot, viewportOnly } of steps) {
-        if (budgetState.yielded || sliceExpired()) { budgetState.yielded = true; break; }
+        if (budgetState.yielded || sliceExpired()) {
+          if (!budgetState.yielded && dueFor(slot, pass).some(entry => entry.state !== 'waiting')) budgetState.freshYield = true;
+          budgetState.yielded = true;
+          break;
+        }
         const remaining = room();
         if (remaining <= 0) { if (stream) stream.materializeYielded = false; return out; }
         const due = dueFor(slot, pass);
@@ -2962,7 +2970,7 @@ export class Mirror2 {
       }
       if (budgetState.yielded) break;
     }
-    if (stream) stream.materializeYielded = budgetState.yielded;
+    if (stream) stream.materializeYielded = budgetState.yielded && budgetState.freshYield;
     return out;
   }
   // Row 342: a first visit's sheets parse in the kernel's keepalive blank page (the same Chrome and CSSOM, so the same text) instead
@@ -3050,13 +3058,23 @@ export class Mirror2 {
     const expectedDoc = slot ? stream?.document_id : (world?.frame?.loaderId ?? stream?.document_id);
     const oopifTarget = slot && world?.frame?.oopif ? world.frame.id : null;
     const expectedOopifDoc = oopifTarget ? (world.documentId ?? world.frame.loaderId ?? null) : null;
+    let waitDeadline = sliceDeadline;
+    let waitStarted = false;
     for (const [at, entry] of due.entries()) {
       if (bytes >= budget) break;
+      if (entry.state === 'waiting' && !waitStarted && Number.isFinite(sliceDeadline)) {
+        waitStarted = true;
+        waitDeadline = Math.min(sliceDeadline, Date.now() + 40);
+      }
+      const entryDeadline = entry.state === 'waiting' ? waitDeadline : sliceDeadline;
       if ((budgetState ? budgetState.attempted > 0 : at > 0) && (
-        Date.now() >= sliceDeadline
+        Date.now() >= entryDeadline
         || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq))
       )) {
-        if (budgetState) budgetState.yielded = true;
+        if (budgetState) {
+          budgetState.yielded = true;
+          if (due.slice(at).some(item => item.state !== 'waiting')) budgetState.freshYield = true;
+        }
         break;
       }
       if (budgetState) budgetState.attempted++;
@@ -3080,20 +3098,23 @@ export class Mirror2 {
         const priorResourceId = provisionalRefresh ? (entry.resource?.resource_id ?? entry.provisionalResourceId ?? null) : null;
         const pendingReading = entry.reading;
         let read;
-        if (Number.isFinite(sliceDeadline)) {
+        if (Number.isFinite(entryDeadline)) {
           const SLICE_TIMEOUT = Symbol('slice_timeout');
           const readPromise = this.readSource(page, entry);
           let sliceTimer;
           try {
             read = await Promise.race([
               readPromise,
-              new Promise(resolve => { sliceTimer = setTimeout(() => resolve(SLICE_TIMEOUT), Math.max(1, sliceDeadline - Date.now())); }),
+              new Promise(resolve => { sliceTimer = setTimeout(() => resolve(SLICE_TIMEOUT), Math.max(1, entryDeadline - Date.now())); }),
             ]);
           } finally { clearTimeout(sliceTimer); }
           if (read === SLICE_TIMEOUT) {
             readPromise.catch(() => {});
             if (pendingReading) entry.reading = pendingReading;
-            if (budgetState) budgetState.yielded = true;
+            if (budgetState) {
+              budgetState.yielded = true;
+              if (due.slice(at).some(item => item.state !== 'waiting')) budgetState.freshYield = true;
+            }
             break;
           }
         } else {
