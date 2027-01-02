@@ -325,6 +325,17 @@ test("phone RoomAgentMenu portals nested choosers to .shell and ignores phone-sh
   const configMenu = await appears(() => shell.doc.querySelector<HTMLElement>(".room-agent-configuration"), "ConfigurationMenu phone sheet opened")
   assert.equal(configMenu.hasAttribute("data-phone-sheet"), true, "ConfigurationMenu is a phone sheet")
 
+  // Open a nested setting chooser inside ConfigurationMenu and verify it portals to .shell, not inside the PhoneSheet parent
+  const settingRow = configMenu.querySelector<HTMLButtonElement>(".agent-option-row")
+  assert.ok(settingRow, "ConfigurationMenu renders setting rows")
+  await act(async () => { settingRow.click() })
+  const submenu = await appears(() => shell.doc.querySelector<HTMLElement>(".agent-option-submenu"), "nested OptionChooser opens")
+  assert.equal(submenu.parentElement, shell.doc.querySelector(".shell"), "nested phone chooser must portal to .shell so PhoneSheet contain/transform never clips it")
+  assert.equal(configMenu.contains(submenu), false, "nested phone chooser must not be trapped inside .room-agent-configuration")
+  // Tapping an option inside the .shell-portaled submenu must not be swallowed as an outside press by parent menus
+  const choice = submenu.querySelector<HTMLButtonElement>(".agent-option-choice:not(:disabled)")
+  if (choice) await act(async () => { choice.click() })
+
   // Tapping ConfigurationMenu's scrim must step back to RoomAgentMenu, not tear down the whole menu stack
   const scrims = [...shell.doc.querySelectorAll<HTMLElement>("[data-phone-menu-scrim]")]
   assert.ok(scrims.length >= 1, "phone sheet scrim mounted")

@@ -152,6 +152,7 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
       return Boolean(
         panel.current?.contains(target)
         || anchor?.contains(target)
+        || (!panel.current?.matches(".agent-option-submenu") && target?.closest?.(".agent-option-submenu"))
         || (outsideIgnoreSelector && target?.closest?.(outsideIgnoreSelector)),
       )
     },
