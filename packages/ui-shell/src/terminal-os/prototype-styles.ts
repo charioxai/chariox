@@ -222,7 +222,7 @@ export const prototypeStyles = `
 .terminal-os .agent-option-choice:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .agent-option-choice:is(:disabled, [aria-disabled="true"]) { color: color-mix(in srgb, var(--muted) 72%, var(--panel)); cursor: var(--cursor-default); }
 .terminal-os .agent-option-choice:is(:disabled, [aria-disabled="true"]):hover { background: transparent; color: color-mix(in srgb, var(--muted) 72%, var(--panel)); }
-.terminal-os .agent-option-choice.selected { font-weight: 600 !important; background: var(--surface-selected); color: var(--ink); }
+.terminal-os .agent-option-choice.selected { background: var(--surface-selected); color: var(--ink); }
 .terminal-os .agent-option-choice .icon, .terminal-os .agent-option-row strong .icon, .terminal-os .room-setup-row strong .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); margin-right: var(--density-gap); vertical-align: middle; }
 .terminal-os .agent-option-choice .provider-icon, .terminal-os .agent-option-row strong .provider-icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: 0 0 auto; margin-right: var(--density-gap); vertical-align: middle; }
 .terminal-os .model-chooser-menu { width: calc(280 * var(--px)); display: flex; flex-direction: column; overflow: hidden; }
