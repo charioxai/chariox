@@ -36,6 +36,7 @@ export const environmentStyles = `
 .terminal-os .env-rows.env-proposals .env-row { padding-inline: var(--density-pad-inline); border-bottom: 0; }
 .terminal-os .env-rows.env-proposals .env-row + .env-row { border-top: var(--rule); }
 .terminal-os .env-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--density-gap); min-height: 60vh; color: var(--ink); }
+.terminal-os .env-empty > .button-secondary { min-width: 19ch; justify-content: center; }
 .terminal-os .env-empty-note { color: var(--muted); }
 .terminal-os .env-design .env-add-row input { width: 100%; height: var(--density-row-compact); min-height: var(--density-row-compact); padding: 0 var(--density-pad-inline); box-sizing: border-box; }
 .terminal-os .env-design .env-add-row .env-cell-status { gap: var(--density-pad-block); justify-content: flex-start; }
