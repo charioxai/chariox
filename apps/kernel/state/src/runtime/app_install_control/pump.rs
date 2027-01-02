@@ -776,6 +776,26 @@ mod tests {
     }
 
     #[test]
+    fn row_2940_new_access_names_new_voice_modes_and_sign_in_providers() {
+        let before = serde_json::json!({"displayName":"Meals","capabilities":{
+            "voice":["speak"], "signIn":[{"provider":"google"}]
+        }});
+        let after = serde_json::json!({"displayName":"Meals","capabilities":{
+            "voice":["speak","listen","duplex"],
+            "signIn":[{"provider":"google"},{"provider":"microsoft"}]
+        }});
+        let notice = personal_update_notice(&after, &before);
+        assert!(notice.contains("Listen to your voice"), "{notice}");
+        assert!(
+            notice.contains("Talk and listen at the same time"),
+            "{notice}"
+        );
+        assert!(notice.contains("Sign in with microsoft"), "{notice}");
+        assert!(!notice.contains("Speak aloud"));
+        assert!(!notice.contains("google"));
+    }
+
+    #[test]
     fn row_2940_new_access_names_both_file_modes_and_each_action() {
         let review = serde_json::json!({"capabilities":{
             "externalFiles":["user_selected","user_folder"],
