@@ -5,7 +5,7 @@ use super::gate::{acquire_cloud_http_slot_blocking_timeout, observe_cloud_http_r
 use super::gate::{
     acquire_cloud_http_slot_with_options, cloud_http_observer_middleware,
     coalesce_key_for_cloud_path, priority_for_cloud_path, run_cloud_ureq_with_429_retry,
-    CloudHttpAcquireError, CloudHttpPriority, CloudHttpRequestOptions, CLOUD_HTTP_MAX_429_RETRIES,
+    CloudHttpPriority, CloudHttpRequestOptions, CLOUD_HTTP_MAX_429_RETRIES,
     CLOUD_HTTP_MAX_429_RETRY_WAIT,
 };
 use crate::error::DaemonError;
@@ -188,29 +188,18 @@ where
 {
     let url = format!("{api_url}{path}");
     let serialized = body.to_string();
-    let overall_started = std::time::Instant::now();
-    let overall_deadline = overall_started + timeout;
+    let first_timeout = if retry_allowed { timeout / 2 } else { timeout };
 
     for attempt_429 in 0..=CLOUD_HTTP_MAX_429_RETRIES {
-        let first_slot = acquire_cloud_http_slot_with_options(
-            &url,
-            priority,
-            coalesce_key,
-            Some(overall_deadline),
-        )
-        .await
-        .map_err(|error| error.into_daemon_error("post cloud relay json"))?;
+        // Gate waiting has its own deadline so anything refused for waiting too
+        // long is rejected before sending, while every admitted send (including
+        // after a 429 retry) keeps the full per-request HTTP timeout.
+        let wait_deadline = std::time::Instant::now() + timeout;
+        let first_slot =
+            acquire_cloud_http_slot_with_options(&url, priority, coalesce_key, Some(wait_deadline))
+                .await
+                .map_err(|error| error.into_daemon_error("post cloud relay json"))?;
         let started = std::time::Instant::now();
-        let remaining_budget = overall_deadline.saturating_duration_since(started);
-        if remaining_budget.is_zero() {
-            first_slot.cancel_unused();
-            return Err(CloudHttpAcquireError::TimedOut.into_daemon_error("post cloud relay json"));
-        }
-        let first_timeout = if retry_allowed {
-            remaining_budget / 2
-        } else {
-            remaining_budget
-        };
         let req_url = url.clone();
         let req_body = serialized.clone();
         let first = tokio::task::spawn_blocking(move || {
@@ -235,10 +224,9 @@ where
                 body: body_text,
                 pause,
             } => {
-                let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
                 if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
                     && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
-                    && remaining_overall > pause + CLOUD_JSON_RETRY_MIN_REMAINING
+                    && pause < timeout
                 {
                     continue;
                 }
@@ -262,32 +250,29 @@ where
             BufferedCloudHttpResponse::Transport(error)
                 if retry_allowed && is_retryable_cloud_transport_error(&error) =>
             {
-                let remaining =
-                    overall_deadline.saturating_duration_since(std::time::Instant::now());
+                let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining < CLOUD_JSON_RETRY_MIN_REMAINING + CLOUD_JSON_RETRY_DELAY {
                     return Err(cloud_transport_error(*error));
                 }
                 tokio::time::sleep(CLOUD_JSON_RETRY_DELAY).await;
-                let retry_deadline = overall_deadline
-                    .checked_sub(CLOUD_JSON_RETRY_MIN_REMAINING)
-                    .unwrap_or(overall_deadline);
+                let retry_wait_budget = timeout
+                    .saturating_sub(started.elapsed())
+                    .saturating_sub(CLOUD_JSON_RETRY_MIN_REMAINING);
+                if retry_wait_budget.is_zero() {
+                    return Err(cloud_transport_error(*error));
+                }
                 let retry_slot = match acquire_cloud_http_slot_with_options(
                     &url,
                     priority,
                     coalesce_key,
-                    Some(retry_deadline),
+                    Some(std::time::Instant::now() + retry_wait_budget),
                 )
                 .await
                 {
                     Ok(slot) => slot,
                     Err(_) => return Err(cloud_transport_error(*error)),
                 };
-                let retry_budget =
-                    overall_deadline.saturating_duration_since(std::time::Instant::now());
-                if retry_budget < CLOUD_JSON_RETRY_MIN_REMAINING {
-                    retry_slot.cancel_unused();
-                    return Err(cloud_transport_error(*error));
-                }
+                let retry_budget = remaining.saturating_sub(CLOUD_JSON_RETRY_DELAY);
                 let retry_url = url.clone();
                 let retry_body = serialized.clone();
                 // Use a fresh unpooled agent so a NAT-blackholed keep-alive socket or transient
@@ -315,18 +300,28 @@ where
                 match retry_result {
                     BufferedCloudHttpResponse::Ok { status, body } => (status, body),
                     BufferedCloudHttpResponse::Status429 {
+                        retry_after: retry_after_header,
                         body: body_text,
                         pause,
-                        ..
                     } => {
-                        let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
                         if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
                             && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
-                            && remaining_overall > pause + CLOUD_JSON_RETRY_MIN_REMAINING
+                            && pause < timeout
                         {
                             continue;
                         }
-                        return Err(cloud_status_error(429, body_text));
+                        let mut status_err = cloud_status_error(429, body_text);
+                        if let (Some(secs), DaemonError::LocalTransport { message, .. }) = (
+                            retry_after_header
+                                .as_deref()
+                                .and_then(|v| v.parse::<u64>().ok()),
+                            &mut status_err,
+                        ) {
+                            if crate::boundary_helpers::cloud_retry_hint(message).is_none() {
+                                *message = format!("{message}; retry in {secs} seconds");
+                            }
+                        }
+                        return Err(status_err);
                     }
                     BufferedCloudHttpResponse::StatusError { status, body } => {
                         return Err(cloud_status_error(status, body));
@@ -1903,5 +1898,255 @@ mod tests {
         }
         limit_stop.store(true, Ordering::SeqCst);
         limit_server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn row2606_wait_limit_separate_from_http_timeout_and_refuses_before_sending() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let spawn_delayed_ok_server = |answer_delay: Duration, body: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let s_hits = Arc::clone(&hits);
+            let s_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                while !s_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            read_fixture_request(&mut stream);
+                            s_hits.fetch_add(1, Ordering::SeqCst);
+                            if !answer_delay.is_zero() {
+                                std::thread::sleep(answer_delay);
+                            }
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (format!("http://{addr}"), hits, stop, handle)
+        };
+
+        // 1. Refused for waiting too long -> rejected BEFORE sending (0 server hits).
+        {
+            let (base, hits, stop, server) =
+                spawn_delayed_ok_server(Duration::ZERO, r#"{"ok":true}"#);
+            super::super::gate::shared_cloud_http_gate()
+                .record_pause_duration(&base, Duration::from_secs(3));
+            let err = post_cloud_json_with_timeout::<serde_json::Value>(
+                base,
+                "/auth/kernel/migrate",
+                serde_json::json!({}),
+                Duration::from_millis(400),
+            )
+            .await
+            .expect_err("request whose wait exceeds the gate wait limit must fail");
+            assert!(
+                err.to_string().contains("timed out waiting"),
+                "expected gate wait timeout error, got: {err}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "request refused for waiting too long must never be sent"
+            );
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+        }
+
+        // 2. Admitted just before the wait limit -> gets the full HTTP timeout (2 s answer succeeds).
+        {
+            let (base, hits, stop, server) =
+                spawn_delayed_ok_server(Duration::from_secs(2), r#"{"admitted":true}"#);
+            super::super::gate::shared_cloud_http_gate()
+                .record_pause_duration(&base, Duration::from_millis(2600));
+            let value = post_cloud_json_with_timeout::<serde_json::Value>(
+                base,
+                "/control-plane",
+                serde_json::json!({}),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("request admitted just before the 3 s wait limit must keep full 3 s HTTP timeout for 2 s server answer");
+            assert_eq!(value["admitted"], true);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+        }
+
+        // 3. Same after a 429 retry: admitted just before wait limit -> 429 Retry-After: 2 ->
+        //    second send keeps full HTTP timeout and succeeds on a 2 s server answer.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let s_hits = Arc::clone(&hits);
+            let s_stop = Arc::clone(&stop);
+            let server = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                while !s_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            read_fixture_request(&mut stream);
+                            let n = s_hits.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                );
+                            } else {
+                                std::thread::sleep(Duration::from_secs(2));
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"retried\":true}",
+                                );
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let base = format!("http://{addr}");
+            super::super::gate::shared_cloud_http_gate()
+                .record_pause_duration(&base, Duration::from_millis(2600));
+            let value = post_cloud_json_with_timeout::<serde_json::Value>(
+                base,
+                "/control-plane",
+                serde_json::json!({}),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect(
+                "second send after 429 retry must keep full 3 s HTTP timeout for 2 s server answer",
+            );
+            assert_eq!(value["retried"], true);
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+        }
+
+        // 4. Blocking helper keeps full per-request timeout after near-limit gate wait.
+        {
+            let (base, hits, stop, server) =
+                spawn_delayed_ok_server(Duration::from_secs(2), r#"{"blocking":true}"#);
+            super::super::gate::shared_cloud_http_gate()
+                .record_pause_duration(&base, Duration::from_millis(2600));
+            let observed_io_budget = Arc::new(std::sync::Mutex::new(None));
+            let captured = Arc::clone(&observed_io_budget);
+            let url = format!("{base}/v1/kernels/bootstrap/exchange");
+            let response = tokio::task::spawn_blocking(move || {
+                super::super::gate::run_cloud_ureq_blocking_with_429_retry(
+                    &url,
+                    CloudHttpPriority::Immediate,
+                    Duration::from_secs(3),
+                    "blocking test",
+                    |io_budget| {
+                        *captured.lock().unwrap() = Some(io_budget);
+                        crate::outbound_dial::agent_builder()
+                            .timeout(io_budget)
+                            .redirects(0)
+                            .build()
+                            .post(&url)
+                            .set("content-type", "application/json")
+                            .send_string("{}")
+                            .map_err(Box::new)
+                    },
+                )
+            })
+            .await
+            .unwrap()
+            .expect("blocking gate call must succeed")
+            .expect("2 s server answer must succeed with full 3 s HTTP timeout");
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                *observed_io_budget.lock().unwrap(),
+                Some(Duration::from_secs(3)),
+                "blocking helper must pass full per-request timeout after gate admission"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+        }
+
+        // 5. All 3 key-carrying POSTs (/auth/kernel/migrate, /v1/kernels/context/ticket,
+        //    /clients/pair) via real post_cloud_json (20 s timeout) admitted just before the
+        //    20 s wait limit keep the full 20 s HTTP timeout and succeed on a 2 s server answer.
+        {
+            let (migrate_base, migrate_hits, migrate_stop, migrate_server) =
+                spawn_delayed_ok_server(
+                    Duration::from_secs(2),
+                    r#"{"kernelCredential":"migrated-grant"}"#,
+                );
+            let (ticket_base, ticket_hits, ticket_stop, ticket_server) = spawn_delayed_ok_server(
+                Duration::from_secs(2),
+                r#"{"kind":"owner_managed_machine"}"#,
+            );
+            let (pair_base, pair_hits, pair_stop, pair_server) =
+                spawn_delayed_ok_server(Duration::from_secs(2), r#"{"paired":true}"#);
+
+            let gate = super::super::gate::shared_cloud_http_gate();
+            gate.record_pause_duration(&migrate_base, Duration::from_millis(19_400));
+            gate.record_pause_duration(&ticket_base, Duration::from_millis(19_400));
+            gate.record_pause_duration(&pair_base, Duration::from_millis(19_400));
+
+            let (migrate_res, ticket_res, pair_res) = tokio::join!(
+                post_cloud_json::<serde_json::Value>(
+                    migrate_base,
+                    "/auth/kernel/migrate",
+                    serde_json::json!({"machineCredential": "mc-test"}),
+                ),
+                post_cloud_json::<serde_json::Value>(
+                    ticket_base,
+                    crate::managed_context::owner_authority::TICKET_ENDPOINT,
+                    serde_json::json!({"kernelCredential": "kc-test"}),
+                ),
+                post_cloud_json::<serde_json::Value>(
+                    pair_base,
+                    "/clients/pair",
+                    serde_json::json!({"token": "pair-test"}),
+                ),
+            );
+
+            let migrate_val = migrate_res.expect(
+                "/auth/kernel/migrate must keep full 20 s HTTP timeout after near-limit gate wait",
+            );
+            let ticket_val = ticket_res
+                .expect("owner ticket consumption must keep full 20 s HTTP timeout after near-limit gate wait");
+            let pair_val = pair_res.expect(
+                "/clients/pair must keep full 20 s HTTP timeout after near-limit gate wait",
+            );
+
+            assert_eq!(migrate_val["kernelCredential"], "migrated-grant");
+            assert_eq!(ticket_val["kind"], "owner_managed_machine");
+            assert_eq!(pair_val["paired"], true);
+            assert_eq!(migrate_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(ticket_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(pair_hits.load(Ordering::SeqCst), 1);
+
+            migrate_stop.store(true, Ordering::SeqCst);
+            ticket_stop.store(true, Ordering::SeqCst);
+            pair_stop.store(true, Ordering::SeqCst);
+            migrate_server.join().unwrap();
+            ticket_server.join().unwrap();
+            pair_server.join().unwrap();
+        }
     }
 }

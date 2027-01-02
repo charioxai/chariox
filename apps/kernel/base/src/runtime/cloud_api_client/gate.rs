@@ -1415,8 +1415,9 @@ where
     unreachable!("loop always returns on the final attempt")
 }
 
-/// Bounded synchronous variant for startup-only bootstrap calls: acquires slots
-/// within `timeout` and retries HTTP 429 while remaining time covers `Retry-After`.
+/// Bounded synchronous variant for startup-only bootstrap calls: gate waiting
+/// is bounded by `timeout`, and once admitted each send (including after a 429
+/// retry) receives the full `timeout` per-request HTTP budget.
 pub fn run_cloud_ureq_blocking_with_429_retry<F>(
     url: &str,
     priority: CloudHttpPriority,
@@ -1427,26 +1428,15 @@ pub fn run_cloud_ureq_blocking_with_429_retry<F>(
 where
     F: Fn(Duration) -> Result<ureq::Response, Box<ureq::Error>>,
 {
-    let started = Instant::now();
     for attempt in 0..=CLOUD_HTTP_MAX_429_RETRIES {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(CloudHttpAcquireError::TimedOut.into_daemon_error(operation));
-        }
-        let slot = acquire_cloud_http_slot_blocking_timeout(url, priority, remaining)
+        let slot = acquire_cloud_http_slot_blocking_timeout(url, priority, timeout)
             .map_err(|error| error.into_daemon_error(operation))?;
-        let io_budget = timeout.saturating_sub(started.elapsed());
-        if io_budget.is_zero() {
-            slot.cancel_unused();
-            return Err(CloudHttpAcquireError::TimedOut.into_daemon_error(operation));
-        }
-        let result = send_once(io_budget);
+        let result = send_once(timeout);
         drop(slot);
         if let Some(pause) = observe_boxed_cloud_http_result(url, &result) {
-            let after_pause = timeout.saturating_sub(started.elapsed());
             if attempt < CLOUD_HTTP_MAX_429_RETRIES
                 && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
-                && after_pause > pause + Duration::from_millis(500)
+                && pause < timeout
             {
                 continue;
             }

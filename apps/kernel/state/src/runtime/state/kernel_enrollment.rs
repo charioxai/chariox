@@ -141,46 +141,6 @@ fn decode_enrollment_response(
     }
 }
 
-pub fn cloud_call(
-    profile: &crate::config::PersistedCloudRelayProfile,
-    method: &str,
-    path_and_query: &str,
-    body: Option<serde_json::Value>,
-) -> Result<serde_json::Value, DaemonError> {
-    crate::boundary_helpers::admit_api_url(&profile.api_url)?;
-    let credential = profile.kernel_credential.as_deref().unwrap_or_default();
-    let url = format!("{}{path_and_query}", profile.api_url.trim_end_matches('/'));
-    let serialized = body.map(|value| value.to_string());
-    let sent = crate::runtime::cloud_api_client::run_cloud_ureq_blocking_with_429_retry(
-        &url,
-        crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
-        Duration::from_secs(30),
-        "kernel enrollment",
-        |io_budget| {
-            let request = crate::outbound_dial::agent_builder()
-                .redirects(0)
-                .timeout(io_budget)
-                .build()
-                .request(method, &url)
-                .set("x-chariox-kernel-credential", credential);
-            match &serialized {
-                Some(payload) => request
-                    .set("content-type", "application/json")
-                    .send_string(payload),
-                None => request.call(),
-            }
-            .map_err(Box::new)
-        },
-    )
-    .map_err(|_| {
-        enrollment_error(
-            "enrollment_unavailable",
-            "Chariox did not answer; ask again in a moment",
-        )
-    })?;
-    decode_enrollment_response(&profile.api_url, path_and_query, sent)
-}
-
 pub async fn blocking_call(
     profile: crate::config::PersistedCloudRelayProfile,
     method: &'static str,
