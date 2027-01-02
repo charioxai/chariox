@@ -18,6 +18,7 @@ import { newestCursor } from '../kernel-browser/page-cursor.js'
 import { browserHistoryEvent, historyShortcut } from '../kernel-browser/history-shortcut.js'
 import { mirrorChordKey, mirrorPageShortcut } from '../kernel-browser/page-shortcuts.js'
 import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/tab-strip-keys.js'
+import { mirrorWheelHandoffEvent, type MirrorWheelHandoffDetail } from '../kernel-browser/mirror-wheel-handoff.js'
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
 import { getCurrentMirrorKeyboardTarget, isPhoneFieldDictating, isPhoneKeyboardActive, notifyBrowserHardwareKey, notifyBrowserKeyboardContextChange, notifyBrowserKeyboardFocus, notifyBrowserKeyboardTap, type BrowserDictationKey, type BrowserKeyboardTarget } from '../kernel-browser/phone-keyboard-sink.js'
@@ -417,6 +418,10 @@ export class BrowserMirror2Renderer {
   private pageWheel = false // Y3-C1a: the page's own script takes the wheel; every wheel over its document goes to the kernel's page
   private wheelRest = new WheelScrollAccumulator() // sub-pixel & deltaMode accumulator for forwarded tile/page/pageWheel steps
   private wheelRestTarget: string | null = null
+  private wheelHandoffVerticalAt = -Infinity
+  private wheelHandoffVerticalDy = 0
+  private wheelHandoffVerticalDx = 0
+  private wheelHandoffVerticalLocked = false
   private focusWithheld: string | null | undefined // a packet's focus not taken while inputs were pending
   /** Row 662: invoked when a right-click was not consumed by the page's own contextmenu handler. */
   onContextMenu?: (request: Mirror2ContextMenuRequest) => void
@@ -2787,6 +2792,53 @@ export class BrowserMirror2Renderer {
         forwardStep(hit)
         return
       }
+      if (!forward && !wheel.defaultPrevented && wheel.isTrusted && !wheel.ctrlKey) {
+        const absX = Math.abs(wheelX), absY = Math.abs(wheelY)
+        const at = wheel.timeStamp
+        // Check direction before allocating or dispatching so plain vertical/diagonal scrolling
+        // costs nothing more than main while keeping diagonal-then-sideways tail drift locked until idle.
+        const continuingVertical = at >= this.wheelHandoffVerticalAt && at - this.wheelHandoffVerticalAt < 220
+        if (!continuingVertical) {
+          this.wheelHandoffVerticalDy = 0
+          this.wheelHandoffVerticalDx = 0
+          this.wheelHandoffVerticalLocked = false
+        }
+        const horizontal = absX > 0 && (wheel.shiftKey || absX >= 2 * absY)
+        if (this.wheelHandoffVerticalLocked) {
+          this.wheelHandoffVerticalAt = at
+        } else if (!horizontal) {
+          if (absY > 0) {
+            this.wheelHandoffVerticalAt = at
+            this.wheelHandoffVerticalDy += absY
+            this.wheelHandoffVerticalDx += absX
+            if (this.wheelHandoffVerticalDy >= 12 && this.wheelHandoffVerticalDx < 2 * this.wheelHandoffVerticalDy) {
+              this.wheelHandoffVerticalLocked = true
+            }
+          }
+        } else {
+          const nextDy = this.wheelHandoffVerticalDy + absY
+          const nextDx = this.wheelHandoffVerticalDx + absX
+          if (nextDy >= 12 && nextDx < 2 * nextDy) {
+            this.wheelHandoffVerticalAt = at
+            this.wheelHandoffVerticalDy = nextDy
+            this.wheelHandoffVerticalDx = nextDx
+            this.wheelHandoffVerticalLocked = true
+          } else {
+            this.wheelHandoffVerticalAt = -Infinity
+            this.wheelHandoffVerticalDy = 0
+            this.wheelHandoffVerticalDx = 0
+            this.wheelHandoffVerticalLocked = false
+            const CustomEventCtor = this.container.ownerDocument.defaultView?.CustomEvent ?? CustomEvent
+            const composedTarget = (event.composedPath()[0] as Node | undefined) ?? (wheel.target as Node | null)
+            const handoff = new CustomEventCtor<MirrorWheelHandoffDetail>(mirrorWheelHandoffEvent, {
+              bubbles: true,
+              cancelable: true,
+              detail: { event: wheel, doc, composedTarget },
+            })
+            if (!this.container.dispatchEvent(handoff)) return
+          }
+        }
+      }
       if (!forward) {
         const hitTarget = target(event)
         const rootDoc = this.doc, rootView = rootDoc?.defaultView
@@ -4113,6 +4165,7 @@ export class BrowserMirror2Renderer {
       if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
       this.pointerReported = false
       this.wheelRest = new WheelScrollAccumulator(); this.wheelRestTarget = null
+      this.wheelHandoffVerticalAt = -Infinity; this.wheelHandoffVerticalDy = 0; this.wheelHandoffVerticalDx = 0; this.wheelHandoffVerticalLocked = false
       this.clearScrollOwnership()
       this.lastKernelRootScroll = null
       this.releasePointer()

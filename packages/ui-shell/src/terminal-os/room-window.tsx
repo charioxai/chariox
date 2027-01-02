@@ -49,6 +49,8 @@ import { usePasskeyHub } from "./passkey-context.js"
 import { PaneStrip } from "./pane-strip.js"
 import { PaneMinimap, PaneModeButtons } from "./pane-footer.js"
 import { useRoomStrip } from "./use-room-strip.js"
+import { mirrorWheelHandoffEvent } from "../kernel-browser/mirror-wheel-handoff.js"
+import { handleMirrorBrowserPaneWheelHandoff } from "./mirror-wheel-room-handoff.js"
 import { standInId, useStandIns } from "./use-stand-ins.js"
 import { useRoomPaneCommands } from "./strip-commands.js"
 import { useKeyPlatform } from "./key-platform.js"
@@ -703,6 +705,23 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     return () => { active = false }
   }, [subAgentsVisible])
   const activeStrip = inSubAgentsView ? subAgentStrip : strip
+  const latestBrowserHandoff = useRef({ strip: viewLayout.main === subAgentsView ? subAgentStrip.view : strip.view, fullScreen: viewLayout.fullScreen })
+  latestBrowserHandoff.current = { strip: viewLayout.main === subAgentsView ? subAgentStrip.view : strip.view, fullScreen: viewLayout.fullScreen }
+  // Row 3289 (Draft 2): when the Room Browser pane sits beside a visible multi-pane strip, hand clearly
+  // horizontal swipes over a Mirror2 page that cannot scroll sideways to the Room strip (keeping 1-pane Rooms,
+  // fullscreen Browser, sideways-scrolling pages + their run-out, diagonal/vertical scroll, pageWheel, and
+  // chariox-wheel="1" untouched).
+  useEffect(() => {
+    const shell = roomShell.current
+    if (!shell) return
+    const onMirrorHandoff = (event: Event) => {
+      if (event.defaultPrevented || latestBrowserHandoff.current.fullScreen) return
+      if (!(event.target as Element | null)?.closest(".workspace-browser")) return
+      handleMirrorBrowserPaneWheelHandoff(event, latestBrowserHandoff.current.strip.current)
+    }
+    shell.addEventListener(mirrorWheelHandoffEvent, onMirrorHandoff)
+    return () => shell.removeEventListener(mirrorWheelHandoffEvent, onMirrorHandoff)
+  }, [])
   const fullScreen = () => { activeStrip.toggleFullScreen(); if (!inSubAgentsView && shown !== "agents") views.select("agents") }
   const carry = useCarryAgent()
   useRoomPaneCommands(roomShell, command => {
