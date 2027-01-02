@@ -265,7 +265,7 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .agent-head .command-search.pane-find { flex: 0 1 calc(var(--px) * 220); min-width: calc(var(--px) * 120); height: calc(var(--density-row) - 2 * var(--density-pad-block) - var(--size-2)); margin: 0; padding: 0 var(--density-pad-inline); gap: var(--density-pad-block); border-radius: var(--density-radius); cursor: var(--cursor-text); user-select: text; }
 .terminal-os .pane-find input { min-width: 0; width: 0; flex: 1 1 0; }
 .terminal-os .pane-find .icon { flex: 0 0 auto; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
-.terminal-os .pane-find-count { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.terminal-os .pane-find-count { flex: 0 0 auto; min-width: 6ch; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .terminal-os .window-tab-main > .agent-dot { margin-left: var(--size-2); }
 .terminal-os .window-tab.split-visible { border-bottom: var(--line-2) solid var(--accent); }
 .terminal-os .window-tab-arrangement-slot { position: relative; display: inline-flex; }
