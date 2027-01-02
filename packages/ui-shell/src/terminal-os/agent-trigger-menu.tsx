@@ -5,6 +5,7 @@ import { Fragment, memo, useEffect, useId, useRef, useState, type ReactNode } fr
 import { createPortal } from "react-dom"
 import { plainFailureText, type AgentRef, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
 import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, previewWorkflowScheduleRequest, readAgentVisitorAccessRequest, visitorPermissions } from "@chariox/terminal-domain/workflows"
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ActionControl } from "./action-control.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -69,8 +70,8 @@ const VisitorSwitches = memo(function VisitorSwitches({ access, allow }: { reado
       const [name, meaning] = permissionWords[permission]
       const on = access[permission] === true
       return <Fragment key={permission}>
-        <ActionControl action="agent.trigger"><button type="button" role="switch" aria-checked={on} aria-describedby={`${id}${permission}`} className="inner-list-row nav-row nav-row-compact" data-visitor-permission={permission} onClick={() => allow(permission, !on)}>
-          <span className="settings-kernel-name">{name}</span><small className="nav-row-count">{on ? "On" : "Off"}</small></button></ActionControl>
+        <ActionControl action="agent.trigger"><NavRowButton role="switch" aria-checked={on} aria-describedby={`${id}${permission}`} className="inner-list-row nav-row-compact" data-visitor-permission={permission} onClick={() => allow(permission, !on)}>
+          <span className="settings-kernel-name">{name}</span><small className="nav-row-count">{on ? "On" : "Off"}</small></NavRowButton></ActionControl>
         <p id={`${id}${permission}`} className="settings-accounts-note">{meaning}</p>
       </Fragment>
     })}
