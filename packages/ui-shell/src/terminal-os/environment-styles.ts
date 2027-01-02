@@ -51,4 +51,33 @@ export const environmentStyles = `
   .terminal-os .env-cell-remove { grid-column: 2; grid-row: 1 / 3; }
   .terminal-os .env-cell-status input { flex: 1; min-width: 0; }
 }
+@media (max-width: 700px) {
+  .terminal-os .env-design :is(.env-plain, button.button-inverted.button-inverted, button.button-secondary.button-secondary, button.button-secondary.button-compact.button-compact, button.button-danger.button-danger) {
+    height: auto;
+    min-height: var(--touch-target);
+  }
+  .terminal-os .env-design :is(input.ui-input.ui-input.ui-input, input.ui-input.ui-input.ui-input.ui-input-compact, .env-add-row input, select.ui-select.ui-select, select.ui-select.ui-select.ui-select-compact) {
+    height: auto;
+    min-height: var(--touch-target);
+  }
+  .terminal-os .env-row {
+    grid-template-columns: minmax(0, 1fr) var(--touch-target);
+    height: auto;
+    row-gap: var(--density-pad-block);
+    padding: var(--density-gap) 0;
+  }
+  .terminal-os .env-cell-name { grid-column: 1; grid-row: 1; }
+  .terminal-os .env-cell-status { grid-column: 1; grid-row: 2; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os .env-cell-remove { grid-column: 2; grid-row: 1 / 3; }
+  .terminal-os .env-cell-remove .window-action,
+  .terminal-os .env-cell-status .env-import {
+    width: var(--touch-target);
+    height: var(--touch-target);
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+  .terminal-os .env-design .env-add-row .env-cell-status {
+    flex-wrap: wrap;
+  }
+}
 `
