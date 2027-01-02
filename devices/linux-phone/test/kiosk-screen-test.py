@@ -2606,6 +2606,8 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_power_key(0, 11.25), "pending_blank")
         self.assertEqual(ctrl.on_unlocked_blank_timeout(11.25 + ks.TALK_SECOND_PRESS_SECS), "blank")
         self.assertTrue(ctrl.screen_off)
+        ctrl.on_lock_changed(True, True, 11.25 + ks.TALK_SECOND_PRESS_SECS + 0.05)
+        ctrl.on_page_shows((True, False), 11.25 + ks.TALK_SECOND_PRESS_SECS + 0.1)
         self.assertIn("display_off", events)
 
         # Wake & unlock; page crashes/closes (on_page_shows(None)) before drawing listens mark -> Power once still blanks cleanly.
