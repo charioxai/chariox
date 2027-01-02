@@ -370,6 +370,7 @@ fn local_daemon_protocol_agent_trigger_shape_is_versioned() {
         enabled: Some(false),
         new_key: false,
         visitor_access: None,
+        open_to_everybody: None,
     });
     let delete = LocalDaemonRequest::DeleteAgentTrigger(crate::local::DeleteAgentTriggerRequest {
         session_id: "session-1".into(),
@@ -386,6 +387,7 @@ fn local_daemon_protocol_agent_trigger_shape_is_versioned() {
                 enabled: None,
                 new_key: true,
                 visitor_access: None,
+                open_to_everybody: None,
             }
         ))
         .unwrap(),

@@ -197,9 +197,9 @@ export type AgentTrigger = {
   last_fired_at_ms?: number | null
   last_outcome?: "started" | "queued" | "steered" | "coalesced" | null
   last_error?: string | null
-  /** Protocol 1111: strangers may open this HTTP trigger's public address. Left out while it is off. */
+  /** Protocol 1175: strangers may open this HTTP trigger's public address. Left out while it is off. */
   open_to_everybody?: boolean
-  /** Protocol 1111: the address strangers open, as Cloud gave it out. It stays the same when it is shut and opened again. */
+  /** Protocol 1175: the address strangers open, as Cloud gave it out. It stays the same when it is shut and opened again. */
   public_url?: string | null
 }
 

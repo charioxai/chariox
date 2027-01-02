@@ -6595,7 +6595,7 @@ with the next request an idle agent gets, so one already waiting behind an answe
 The shapes are pinned by
 `local_daemon_protocol_http_agent_trigger_shape_is_versioned`.
 
-Allocated 1111 (relay peer unchanged, row 2091) opens an HTTP agent trigger's hosted address to
+Allocated 1175 (relay peer unchanged, row 2091) opens an HTTP agent trigger's hosted address to
 strangers over their own browser-to-kernel encrypted relay connection (`subject_kind = "visitor"`,
 subject `agent-trigger:<session_id>:<trigger_id>`, bound to the browser's key thumbprint; the relay
 carries only encrypted traffic and Cloud sees no conversation). `AgentTrigger` adds

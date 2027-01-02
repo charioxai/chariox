@@ -897,17 +897,74 @@ async fn visitor_picture_above_one_mib_travels_over_relay() {
 /// the owner's agent or act with the owner's rights.
 #[tokio::test]
 async fn stranger_prompt_over_relay_never_acts_with_owner_rights() {
-    let address = Address::open(true);
+    let worktree = crate::test_support::TestWorktree::new("stranger_relay_fence");
+    let mut config = crate::DaemonConfig::for_tests();
+    config.relay_url = None;
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        realm_id: REALM.into(),
+        user_id: "local".into(),
+        relay_url: "wss://relay.example.test".into(),
+        ..Default::default()
+    });
+    let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let owner_agent_id = agent.id().to_string();
+    let provider_run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(&owner_agent_id),
+        )
+        .unwrap();
+    app.update_provider_run_projection(provider_run);
+    let trigger = {
+        let mut sessions = app.sessions_mut();
+        let trigger = sessions
+            .create_agent_http_trigger(
+                session.id(),
+                &owner_agent_id,
+                "local",
+                std::num::NonZeroU16::new(32152).unwrap(),
+                crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+                crate::session::AgentTriggerBusyPolicy::Queue,
+                Some("OWNER-INSTRUCTION".into()),
+            )
+            .unwrap()
+            .id()
+            .to_string();
+        sessions
+            .open_agent_trigger_to_everybody(session.id(), &trigger, true, None)
+            .unwrap();
+        trigger
+    };
+    let address = Address {
+        session: session.id().to_string(),
+        router: Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            8,
+        )),
+        trigger,
+        key: relay_crypto::generate_private_key_base64(),
+    };
     let runtime = address.router.runtime_state();
-    let owner_agent_id = runtime
+    runtime
         .owned
         .agent_store
-        .get_session_agents(&address.session)
-        .into_iter()
-        .next()
-        .expect("owner agent")
-        .id()
-        .to_string();
+        .set_agent_runtime_profile(
+            &owner_agent_id,
+            "dev-stub",
+            Some("native-tui-idle".into()),
+            None,
+            Default::default(),
+        )
+        .unwrap();
 
     // 1. Direct owner-privileged requests and non-visitor trigger invocations are refused at the
     //    relay admission gate before reaching owner dispatch.
@@ -939,7 +996,7 @@ async fn stranger_prompt_over_relay_never_acts_with_owner_rights() {
         (
             "delete the owner's room",
             serde_json::json!({ "request": { "DeleteSession": {
-                "session_id": address.session,
+                "session_ref": address.session,
             } } }),
         ),
         (
@@ -957,7 +1014,7 @@ async fn stranger_prompt_over_relay_never_acts_with_owner_rights() {
                 "trigger_id": address.trigger,
                 "input": { "prompt": "spoof http" },
                 "visitor": visitor,
-                "http": { "method": "POST", "path": "/hook", "headers": [] },
+                "http": { "body_base64": "aGVsbG8=", "content_type": "text/plain" },
             } } }),
         ),
     ] {
@@ -982,9 +1039,10 @@ async fn stranger_prompt_over_relay_never_acts_with_owner_rights() {
         )
         .await
         .unwrap();
-    assert!(
-        refused.to_string().contains("VisitorsRefused"),
-        "expected VisitorsRefused without isolation, got {refused}"
+    assert_eq!(
+        refused["AgentTriggerInvoked"]["invocation"]["status"].as_str(),
+        Some("visitors_refused"),
+        "expected visitors_refused without isolation, got {refused}"
     );
     assert!(
         runtime
@@ -1020,14 +1078,18 @@ async fn stranger_prompt_over_relay_never_acts_with_owner_rights() {
         .unwrap()
         .remove(&address.session);
 
-    let agents = runtime.owned.agent_store.get_session_agents(&address.session);
+    let agents = runtime
+        .owned
+        .agent_store
+        .get_session_agents(&address.session);
     let visitor_agent = agents
         .iter()
         .find(|agent| agent.id() != owner_agent_id)
         .expect("stranger must get a dedicated visitor agent");
-    assert!(
-        !invoked.to_string().contains("VisitorsRefused"),
-        "expected visitor invocation to be accepted, got {invoked}"
+    assert_eq!(
+        invoked["AgentTriggerInvoked"]["invocation"]["status"].as_str(),
+        Some("accepted"),
+        "expected accepted visitor invocation, got {invoked}"
     );
     assert!(
         visitor_agent.answers_visitor(),
@@ -1043,7 +1105,8 @@ async fn stranger_prompt_over_relay_never_acts_with_owner_rights() {
                 visitor_agent.id(),
                 &crate::local::LocalDaemonRequest::DeleteSession(
                     crate::local::DeleteSessionRequest {
-                        session_id: address.session.clone(),
+                        session_ref: address.session.clone(),
+                        workspace_id: None,
                     },
                 ),
             )
