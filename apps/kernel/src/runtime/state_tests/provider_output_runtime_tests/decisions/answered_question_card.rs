@@ -1190,3 +1190,73 @@ async fn rejected_person_prompt_leaves_question_card_open() {
         "rejected person prompt must leave question card open"
     );
 }
+
+/// 17. Question cards escalated from a parent agent to `DecisionHolder::User` must not be closed
+/// by a later parent message either live or on startup replay after a restart.
+#[tokio::test]
+async fn escalated_user_card_is_not_closed_by_parent_message_after_restart() {
+    let t = tree(
+        "escalated-user-no-replay",
+        AgentPermissionLevel::Yolo,
+        AgentPermissionLevel::Yolo,
+    )
+    .await;
+    let now = crate::session::unix_epoch_ms();
+    let q1 = ask_question(&t, &t.c, "q-esc-1", "First escalated question?", now).await;
+    let q2 = ask_question(&t, &t.c, "q-esc-2", "Second escalated question?", now + 1).await;
+    let card1 = question_card_id(&q1);
+    let card2 = question_card_id(&q2);
+    assert!(has_card(&t, &card1) && has_card(&t, &card2));
+
+    // Escalate both cards from parent (`t.p`) to `DecisionHolder::User` via the real hand-on path.
+    t.runtime
+        .owned
+        .hand_decision_to(&t.room, &card1, &DecisionHolder::User)
+        .unwrap();
+    t.runtime
+        .owned
+        .hand_decision_to(&t.room, &card2, &DecisionHolder::User)
+        .unwrap();
+    assert_eq!(t.holder(&card1), DecisionHolder::User);
+    assert_eq!(t.holder(&card2), DecisionHolder::User);
+
+    // Parent sends a message after escalation: live check ignores it because User holds both cards.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    send_message_from(&t, &t.p, &t.c, "Unrelated note from parent.").await;
+    assert!(has_card(&t, &card1) && has_card(&t, &card2));
+
+    // Close Q1; Q2 remains open and held by User.
+    let withdrawn = t
+        .runtime
+        .owned
+        .withdraw_own_blocked_task_card(&t.room, &t.c, &card1)
+        .unwrap();
+    assert!(withdrawn);
+    assert!(!has_card(&t, &card1));
+    assert!(has_card(&t, &card2));
+
+    // Simulate kernel restart: in-memory pending_interactions is empty before startup replay runs.
+    t.runtime.owned.pending_interactions.write().clear();
+    t.runtime
+        .settle_leftover_answered_questions()
+        .await
+        .unwrap();
+    t.runtime.sweep_agent_lifecycle_for_test().await.unwrap();
+
+    let q2_after = t
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_task(&q2.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        q2_after.state,
+        ExecutionState::Blocked,
+        "startup replay must not settle a User-escalated card with a parent message"
+    );
+    assert!(
+        has_card(&t, &card2),
+        "User-escalated Q2 card must remain open after restart replay"
+    );
+}

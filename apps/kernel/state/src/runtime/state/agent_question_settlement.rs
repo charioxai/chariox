@@ -138,8 +138,9 @@ impl KernelRuntimeOwnedState {
     }
 
     /// Returns `(was_asked, decision_sequences_for_sender)` for `sender_agent_id` on `task`'s
-    /// Question card. An agent was asked if it was sent a `child_decision` for this card,
-    /// currently holds the card, or is the asking agent's `parent_agent_id`.
+    /// Question card. An agent was asked if it currently holds the card (in memory or in durable
+    /// `decision_holders`), or — when no holder has been recorded yet — if it received a
+    /// `child_decision` for this card or is the asking agent's `parent_agent_id`.
     fn agent_was_asked_for_question(
         &self,
         task: &AgentTaskExecution,
@@ -151,9 +152,22 @@ impl KernelRuntimeOwnedState {
             .write()
             .get(&card_id)
             .map(|pending| pending.holder.clone());
-        if matches!(active_holder, Some(super::DecisionHolder::User)) {
-            return Ok((false, Vec::new()));
-        }
+        let current_holder_is_sender = if let Some(holder) = active_holder.as_ref() {
+            match holder {
+                super::DecisionHolder::User => return Ok((false, Vec::new())),
+                super::DecisionHolder::Agent(holder_id) if holder_id != sender_agent_id => {
+                    return Ok((false, Vec::new()));
+                }
+                super::DecisionHolder::Agent(_) => true,
+            }
+        } else if let Some(stored) = self.durable_state_store.decision_holder(&card_id)? {
+            match stored.holder_agent_id.as_deref() {
+                Some(holder_id) if holder_id == sender_agent_id => true,
+                _ => return Ok((false, Vec::new())),
+            }
+        } else {
+            false
+        };
         let holders = self
             .durable_state_store
             .child_decision_holders_for_card(&card_id)?;
@@ -161,14 +175,8 @@ impl KernelRuntimeOwnedState {
             .into_iter()
             .filter_map(|(holder, seq)| (holder == sender_agent_id).then_some(seq))
             .collect();
-        if !sequences.is_empty() {
+        if !sequences.is_empty() || current_holder_is_sender {
             return Ok((true, sequences));
-        }
-        if matches!(
-            active_holder.as_ref(),
-            Some(super::DecisionHolder::Agent(holder)) if holder == sender_agent_id
-        ) {
-            return Ok((true, Vec::new()));
         }
         let is_parent = self
             .agent_store
