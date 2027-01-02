@@ -271,3 +271,31 @@ test("3405 press-and-hold menu on a narrow screen opens as a phone bottom sheet 
   assert.ok(box.y > 400, `phone agent row menu must open as a bottom sheet, never in the top corner: got y=${box.y}`)
   assert.ok(box.y + box.height >= 830, `phone agent row menu must sit at the bottom edge of the 844px screen: got bottom=${box.y + box.height}`)
 })
+
+test("RoomWork puts tabIndex=0 on .agent-work-scroll rather than non-scrolling .agent-work-stack", async t => {
+  const shell = await mount(t, { compact: true, beforeStart: ({ kernel }) => {
+    kernel.unread = false
+    kernel.queuedPrompts = [{ id: "q1", prompt: "Queued prompt 1" }]
+    kernel.descendants.set("agent-1", [{ id: "w1", state: "running" }])
+  } })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  const scroll = await appears(() => shell.doc.querySelector<HTMLElement>("[data-agent-work-scroll]"), "work scroll container rendered")
+  const stack = shell.doc.querySelector<HTMLElement>("[data-agent-work-stack]")!
+  assert.equal(stack.getAttribute("tabindex"), null, "non-scrolling .agent-work-stack must not own tabIndex")
+  assert.equal(scroll.getAttribute("tabindex"), "0", ".agent-work-scroll must own keyboard scroll focus")
+})
+
+test("PanelBackdrop does not push browser history when a narrow desktop Room window opens its overlay panel", async t => {
+  const shell = await mount(t, { compact: false })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  const roomShell = shell.doc.querySelector<HTMLElement>(".room-shell")!
+  // Simulate a narrow desktop Room window (<= 640px) while compact === false
+  Object.defineProperty(roomShell, "getBoundingClientRect", { configurable: true, value: () => ({ width: 520, height: 600, top: 0, left: 0, right: 520, bottom: 600, x: 0, y: 0, toJSON() {} }) })
+  await act(async () => { shell.doc.defaultView!.dispatchEvent(new shell.doc.defaultView!.Event("resize")) })
+  const beforeLen = shell.doc.defaultView!.history.length
+  const reopen = shell.doc.querySelector<HTMLButtonElement>('[data-action="expand-room-panel"], [data-action="toggle-room-panel"]')
+  if (reopen) await act(async () => { reopen.click() })
+  assert.equal(shell.doc.defaultView!.history.length, beforeLen, "narrow desktop Room panel overlay must not mutate browser history")
+})

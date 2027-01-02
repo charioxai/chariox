@@ -906,7 +906,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   return (
     <section ref={roomShell} className="room-shell" data-panel-overlay={overlay || undefined} data-room-narrow={narrow || undefined} style={{ gridTemplateColumns: `${panelCollapsed || narrow ? "0px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase} data-phone-service-view={phoneServiceLayout ? "true" : undefined}>
       {!panelCollapsed && !narrow && <div className="inner-panel-width-splitter" role="separator" tabIndex={0} aria-label="Resize Room panel width" aria-orientation="vertical" aria-valuemin={120} aria-valuenow={Math.round(panelWidth)} onPointerDown={event => { const startPointer = event.clientX, maximum = roomShell.current!.getBoundingClientRect().width - 180; resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: 120, maximum }))) }} onKeyDown={event => setPanelWidth(panelResizeKey(event, panelWidth, 120, Math.max(120, roomShell.current!.getBoundingClientRect().width - 180), 10))} />}
-      {overlay && deskActive && <PanelBackdrop close={closePanel} closeOutside={closePanelKeepFocus} />}
+      {overlay && deskActive && <PanelBackdrop compact={compact} close={closePanel} closeOutside={closePanelKeepFocus} />}
       <div className="inner-panel room-panel" hidden={panelCollapsed} onKeyDown={event => {
         if (overlay && event.key === "Escape" && !event.defaultPrevented) { event.stopPropagation(); closePanel() }
       }} onClick={event => {
@@ -992,8 +992,12 @@ const RoomSubAgentTreeHost = memo(function RoomSubAgentTreeHost(props: { readonl
 
 export type { RoomBanner }
 
-function PanelBackdrop({ close, closeOutside }: { close: () => void; closeOutside: () => void }) {
+function PanelPhoneBack({ close }: { close: () => void }) {
   usePhoneScreenBack(close)
+  return null
+}
+
+function PanelBackdrop({ compact, close, closeOutside }: { compact: boolean; close: () => void; closeOutside: () => void }) {
   useEffect(() => {
     const onPrompt = (event: Event) => {
       if ((event.target as Element | null)?.closest?.(".prompt-bar")) closeOutside()
@@ -1005,5 +1009,8 @@ function PanelBackdrop({ close, closeOutside }: { close: () => void; closeOutsid
       document.removeEventListener("focusin", onPrompt, true)
     }
   }, [closeOutside])
-  return <div className="room-panel-backdrop" aria-hidden="true" onClick={close} />
+  return <>
+    {compact ? <PanelPhoneBack close={close} /> : null}
+    <div className="room-panel-backdrop" aria-hidden="true" onClick={close} />
+  </>
 }
