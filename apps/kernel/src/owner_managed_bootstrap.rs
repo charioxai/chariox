@@ -135,7 +135,7 @@ async fn enrollment_exchange<T: DeserializeOwned + Send + 'static>(
     let url = format!("{api_url}{path}");
     let serialized = body.to_string();
     let req_url = url.clone();
-    let result = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+    crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
         &url,
         crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
             crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
@@ -151,23 +151,25 @@ async fn enrollment_exchange<T: DeserializeOwned + Send + 'static>(
                 .send_string(&serialized)
                 .map_err(Box::new)
         },
+        move |result| {
+            let response = result.map_err(|_| error())?;
+            if response.status() != expected_status {
+                return Err(error());
+            }
+            let mut bytes = Zeroizing::new(Vec::new());
+            response
+                .into_reader()
+                .take(65537)
+                .read_to_end(&mut bytes)
+                .map_err(|_| error())?;
+            if bytes.len() > 65536 {
+                return Err(error());
+            }
+            serde_json::from_slice(&bytes).map_err(|_| error())
+        },
     )
     .await
-    .map_err(|_| error())?;
-    let response = result.map_err(|_| error())?;
-    if response.status() != expected_status {
-        return Err(error());
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    response
-        .into_reader()
-        .take(65537)
-        .read_to_end(&mut bytes)
-        .map_err(|_| error())?;
-    if bytes.len() > 65536 {
-        return Err(error());
-    }
-    serde_json::from_slice(&bytes).map_err(|_| error())
+    .map_err(|_| error())?
 }
 
 /// Read the one-time ticket before any process logger or normal daemon starts.

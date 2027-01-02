@@ -534,6 +534,54 @@ impl AddressBucket {
     }
 }
 
+/// RAII guard for a persisted `in_flight` lease created inside `spawn_blocking`.
+/// If the acquiring async future is dropped/cancelled before it accepts the lease
+/// into a `CloudHttpSlotGuard`, dropping this guard removes the unclaimed lease
+/// immediately rather than waiting for its 60 s expiry.
+struct PendingPersistedLease {
+    path: PathBuf,
+    address_key: String,
+    lease_id: String,
+    window_ms: u64,
+    max_pause_ms: u64,
+    bucket: Arc<AddressBucket>,
+    armed: bool,
+}
+
+impl PendingPersistedLease {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingPersistedLease {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let path = self.path.clone();
+        let address_key = self.address_key.clone();
+        let lease_id = self.lease_id.clone();
+        let window_ms = self.window_ms;
+        let max_pause_ms = self.max_pause_ms;
+        let bucket = Arc::clone(&self.bucket);
+        let release = move || {
+            let _ = with_locked_gate_state(&path, unix_now_ms(), window_ms, max_pause_ms, |file| {
+                if let Some(entry) = file.buckets.get_mut(&address_key) {
+                    entry.in_flight.retain(|lease| lease.lease_id != lease_id);
+                }
+                ((), true)
+            });
+            bucket.wake_all();
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(release);
+        } else {
+            release();
+        }
+    }
+}
+
 /// Removes a waiter if its future or thread exits early so cancelled callers
 /// never stall other waiters behind them.
 struct WaiterGuard {
@@ -796,11 +844,29 @@ impl CloudHttpGate {
         let path_owned = path.clone();
         let address_owned = address_key.to_string();
         let lease_for_file = lease_id.clone();
-        let file_result = tokio::task::spawn_blocking(move || {
+        let bucket_for_lease = Arc::clone(bucket);
+        let mut file_result = tokio::task::spawn_blocking(move || {
             with_locked_gate_state(&path_owned, now_ms, window_ms, max_pause_ms, |file| {
-                let entry = file.buckets.entry(address_owned).or_default();
-                match evaluate_bucket_admission(entry, now_ms, priority, limits, lease_for_file) {
-                    Ok(()) => (Ok(()), true),
+                let entry = file.buckets.entry(address_owned.clone()).or_default();
+                match evaluate_bucket_admission(
+                    entry,
+                    now_ms,
+                    priority,
+                    limits,
+                    lease_for_file.clone(),
+                ) {
+                    Ok(()) => (
+                        Ok(PendingPersistedLease {
+                            path: path_owned.clone(),
+                            address_key: address_owned.clone(),
+                            lease_id: lease_for_file,
+                            window_ms,
+                            max_pause_ms,
+                            bucket: bucket_for_lease,
+                            armed: true,
+                        }),
+                        true,
+                    ),
                     Err(wait) => (Err(wait), false),
                 }
             })
@@ -819,8 +885,12 @@ impl CloudHttpGate {
             } else if !state.is_head(waiter_id, priority) {
                 Err(false)
             } else {
-                let outcome = match file_result {
-                    Some(res) => res,
+                let outcome = match file_result.as_mut() {
+                    Some(Ok(pending)) => {
+                        pending.disarm();
+                        Ok(())
+                    }
+                    Some(Err(wait)) => Err(*wait),
                     None => evaluate_bucket_admission(
                         &mut state.memory_bucket,
                         now_ms,
@@ -841,28 +911,8 @@ impl CloudHttpGate {
         match post_lock {
             Ok(admitted) => Ok(admitted),
             Err(was_superseded) => {
-                if matches!(file_result, Some(Ok(()))) {
-                    let path_release = path.clone();
-                    let address_release = address_key.to_string();
-                    let lease_release = lease_id;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = with_locked_gate_state(
-                            &path_release,
-                            unix_now_ms(),
-                            window_ms,
-                            max_pause_ms,
-                            |file| {
-                                if let Some(entry) = file.buckets.get_mut(&address_release) {
-                                    entry
-                                        .in_flight
-                                        .retain(|lease| lease.lease_id != lease_release);
-                                }
-                                ((), true)
-                            },
-                        );
-                    })
-                    .await;
-                }
+                // Dropping `file_result` here runs `PendingPersistedLease::drop` if armed.
+                drop(file_result);
                 if was_superseded {
                     Err(CloudHttpAcquireError::Superseded)
                 } else {
@@ -1167,17 +1217,6 @@ impl CloudHttpGate {
         let now_ms = unix_now_ms();
         let window_ms = self.window_ms();
         let max_pause_ms = MAX_RETRY_AFTER_PAUSE.as_millis() as u64;
-        if let Some(ref path) = self.state_path_mode.resolve() {
-            let _ = with_locked_gate_state(path, now_ms, window_ms, max_pause_ms, |file| {
-                let mut changed = false;
-                for bucket in file.buckets.values_mut() {
-                    if bucket.paused_until_ms.take().is_some() {
-                        changed = true;
-                    }
-                }
-                ((), changed)
-            });
-        }
         let buckets: Vec<Arc<AddressBucket>> = self
             .buckets
             .lock()
@@ -1185,7 +1224,7 @@ impl CloudHttpGate {
             .values()
             .cloned()
             .collect();
-        for bucket in buckets {
+        for bucket in &buckets {
             let mut state = bucket
                 .state
                 .lock()
@@ -1193,6 +1232,27 @@ impl CloudHttpGate {
             state.memory_bucket.paused_until_ms = None;
             drop(state);
             bucket.wake_all();
+        }
+        if let Some(path) = self.state_path_mode.resolve() {
+            let clear_file = move || {
+                let _ = with_locked_gate_state(&path, now_ms, window_ms, max_pause_ms, |file| {
+                    let mut changed = false;
+                    for bucket in file.buckets.values_mut() {
+                        if bucket.paused_until_ms.take().is_some() {
+                            changed = true;
+                        }
+                    }
+                    ((), changed)
+                });
+                for bucket in buckets {
+                    bucket.wake_all();
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(clear_file);
+            } else {
+                clear_file();
+            }
         }
     }
 
@@ -1305,39 +1365,52 @@ pub fn observe_boxed_cloud_http_result(
 
 /// Runs a `ureq` Cloud HTTP call asynchronously through the shared gate,
 /// holding no OS blocking thread while waiting for a slot or a shared 429 pause.
-/// When Cloud answers HTTP 429 with `Retry-After` within `options.max_429_retry_wait`,
-/// records the shared pause, waits it out asynchronously, and retries automatically.
-pub async fn run_cloud_ureq_with_429_retry<F>(
+/// Both the HTTP body read (`map_response`) and any 429 pause persistence run
+/// inside `spawn_blocking` so no unread `ureq::Response` or `flock` I/O ever
+/// touches a Tokio worker thread.
+pub async fn run_cloud_ureq_with_429_retry<F, M, T>(
     url: &str,
     options: CloudHttpRequestOptions<'_>,
     operation: &'static str,
     send_once: F,
-) -> Result<Result<ureq::Response, Box<ureq::Error>>, DaemonError>
+    map_response: M,
+) -> Result<T, DaemonError>
 where
     F: Fn() -> Result<ureq::Response, Box<ureq::Error>> + Send + Sync + 'static,
+    M: Fn(Result<ureq::Response, Box<ureq::Error>>) -> T + Send + Sync + 'static,
+    T: Send + 'static,
 {
     let send_once = Arc::new(send_once);
-    for attempt in 0..=options.max_429_retries {
+    let map_response = Arc::new(map_response);
+    let max_429_retries = options.max_429_retries;
+    let max_429_retry_wait = options.max_429_retry_wait;
+    for attempt in 0..=max_429_retries {
         let slot =
             acquire_cloud_http_slot_with_options(url, options.priority, options.coalesce_key, None)
                 .await
                 .map_err(|error| error.into_daemon_error(operation))?;
         let send = Arc::clone(&send_once);
-        let result = tokio::task::spawn_blocking(move || {
+        let map = Arc::clone(&map_response);
+        let url_owned = url.to_string();
+        let can_retry_429 = attempt < max_429_retries;
+        let outcome = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            send()
+            let result = send();
+            if let Some(pause) = observe_boxed_cloud_http_result(&url_owned, &result) {
+                if can_retry_429 && pause <= max_429_retry_wait {
+                    return None;
+                }
+            }
+            Some(map(result))
         })
         .await
         .map_err(|error| DaemonError::LocalTransport {
             operation,
             message: error.to_string(),
         })?;
-        if let Some(pause) = observe_boxed_cloud_http_result(url, &result) {
-            if attempt < options.max_429_retries && pause <= options.max_429_retry_wait {
-                continue;
-            }
+        if let Some(mapped) = outcome {
+            return Ok(mapped);
         }
-        return Ok(result);
     }
     unreachable!("loop always returns on the final attempt")
 }

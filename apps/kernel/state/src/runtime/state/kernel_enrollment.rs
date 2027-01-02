@@ -192,7 +192,9 @@ pub async fn blocking_call(
     let url = format!("{}{path_and_query}", profile.api_url.trim_end_matches('/'));
     let serialized = body.map(|value| value.to_string());
     let req_url = url.clone();
-    let sent = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+    let api_url_for_decode = profile.api_url.clone();
+    let path_for_decode = path_and_query.clone();
+    crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
         &url,
         crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
             crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
@@ -213,6 +215,7 @@ pub async fn blocking_call(
             }
             .map_err(Box::new)
         },
+        move |sent| decode_enrollment_response(&api_url_for_decode, &path_for_decode, sent),
     )
     .await
     .map_err(|_| {
@@ -220,8 +223,7 @@ pub async fn blocking_call(
             "enrollment_unavailable",
             "Chariox did not answer; ask again in a moment",
         )
-    })?;
-    decode_enrollment_response(&profile.api_url, &path_and_query, sent)
+    })?
 }
 
 pub fn normalized_code(value: &str) -> Option<String> {

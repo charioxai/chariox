@@ -1,4 +1,4 @@
-use super::http::{decode_cloud_response, post_with_kernel_enrollment};
+use super::http::post_with_kernel_enrollment;
 use crate::config::PersistedCloudRelayProfile;
 use crate::error::DaemonError;
 use crate::local::{AccountKernel, AccountKernelStatus};
@@ -52,13 +52,17 @@ struct UndoUnlinkResponse {
 pub async fn list_account_kernels(
     profile: PersistedCloudRelayProfile,
 ) -> Result<Vec<AccountKernel>, DaemonError> {
-    let response = post_with_kernel_enrollment(
+    let payload = post_with_kernel_enrollment(
         &profile,
         "/kernels/account/list",
         &serde_json::json!({"accountId": profile.account_id}),
     )
     .await?;
-    let directory: AccountKernelDirectory = decode_cloud_response(response)?;
+    let directory: AccountKernelDirectory =
+        serde_json::from_str(&payload).map_err(|error| DaemonError::LocalTransport {
+            operation: "decode cloud relay response",
+            message: error.to_string(),
+        })?;
     Ok(directory
         .targets
         .into_iter()
@@ -85,13 +89,16 @@ pub async fn unlink_account_kernel(
     target_id: String,
     agent_id: String,
 ) -> Result<AccountKernelUnlinkReceipt, DaemonError> {
-    let response = post_with_kernel_enrollment(
+    let payload = post_with_kernel_enrollment(
         &profile,
         "/kernels/account/unlink",
         &serde_json::json!({"accountId": profile.account_id, "targetId": target_id, "agentId": agent_id}),
     )
     .await?;
-    decode_cloud_response(response)
+    serde_json::from_str(&payload).map_err(|error| DaemonError::LocalTransport {
+        operation: "decode cloud relay response",
+        message: error.to_string(),
+    })
 }
 
 pub async fn undo_unlink_account_kernel(
@@ -99,12 +106,16 @@ pub async fn undo_unlink_account_kernel(
     target_id: String,
     agent_id: String,
 ) -> Result<String, DaemonError> {
-    let response = post_with_kernel_enrollment(
+    let payload = post_with_kernel_enrollment(
         &profile,
         "/kernels/account/undo-unlink",
         &serde_json::json!({"accountId": profile.account_id, "targetId": target_id, "agentId": agent_id}),
     )
     .await?;
-    let undone: UndoUnlinkResponse = decode_cloud_response(response)?;
+    let undone: UndoUnlinkResponse =
+        serde_json::from_str(&payload).map_err(|error| DaemonError::LocalTransport {
+            operation: "decode cloud relay response",
+            message: error.to_string(),
+        })?;
     Ok(undone.target_id)
 }

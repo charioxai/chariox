@@ -82,7 +82,7 @@ async fn issue_ticket(
     );
     let body = ticket_request_body().to_string();
     let req_url = url.clone();
-    let result = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+    let bytes = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
         &url,
         crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
             crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
@@ -99,27 +99,30 @@ async fn issue_ticket(
                 .send_string(&body)
                 .map_err(Box::new)
         },
+        |result| {
+            let response = result.map_err(|_| {
+                error(
+                    "Chariox refused to issue an enrollment ticket; check this kernel's sign-in and retry",
+                )
+            })?;
+            let mut bytes = Zeroizing::new(Vec::new());
+            response
+                .into_reader()
+                .take(8193)
+                .read_to_end(&mut bytes)
+                .map_err(|_| error("the enrollment ticket response was unreadable"))?;
+            if bytes.len() > 8192 {
+                return Err(error("the enrollment ticket response was too large"));
+            }
+            Ok(bytes)
+        },
     )
     .await
     .map_err(|_| {
         error(
             "Chariox refused to issue an enrollment ticket; check this kernel's sign-in and retry",
         )
-    })?;
-    let response = result.map_err(|_| {
-        error(
-            "Chariox refused to issue an enrollment ticket; check this kernel's sign-in and retry",
-        )
-    })?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    response
-        .into_reader()
-        .take(8193)
-        .read_to_end(&mut bytes)
-        .map_err(|_| error("the enrollment ticket response was unreadable"))?;
-    if bytes.len() > 8192 {
-        return Err(error("the enrollment ticket response was too large"));
-    }
+    })??;
     // Parse the public ID on its own: a malformed ticket must still be revoked.
     let issued = serde_json::from_slice::<IssuedId>(&bytes)
         .ok()
@@ -147,7 +150,7 @@ async fn revoke_ticket(
         crate::runtime::cloud_api_client::cloud_url_component(id)
     );
     let req_url = url.clone();
-    let response = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+    crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
         &url,
         crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
             crate::runtime::cloud_api_client::CloudHttpPriority::Immediate,
@@ -163,14 +166,14 @@ async fn revoke_ticket(
                 .call()
                 .map_err(Box::new)
         },
+        |response| match response {
+            Ok(r) if matches!(r.status(), 200 | 204) => Ok(()),
+            Err(err) if matches!(*err, ureq::Error::Status(404, _)) => Ok(()),
+            _ => Err(error("the unusable enrollment ticket could not be revoked; revoke it in Chariox before retrying")),
+        },
     )
     .await
-    .map_err(|_| error("the unusable enrollment ticket could not be revoked; revoke it in Chariox before retrying"))?;
-    match response {
-        Ok(r) if matches!(r.status(), 200 | 204) => Ok(()),
-        Err(err) if matches!(*err, ureq::Error::Status(404, _)) => Ok(()),
-        _ => Err(error("the unusable enrollment ticket could not be revoked; revoke it in Chariox before retrying")),
-    }
+    .map_err(|_| error("the unusable enrollment ticket could not be revoked; revoke it in Chariox before retrying"))?
 }
 
 fn quote(value: &str) -> String {

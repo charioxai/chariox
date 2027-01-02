@@ -47,7 +47,7 @@ pub async fn read_phone_sign_in_notices(
     let url = format!("{}/v1/phone-sign-ins/notices", profile.api_url);
     let credential = profile.kernel_credential.clone().unwrap_or_default();
     let url_for_req = url.clone();
-    let result = match run_cloud_ureq_with_429_retry(
+    match run_cloud_ureq_with_429_retry(
         &url,
         CloudHttpRequestOptions::for_path("/v1/phone-sign-ins/notices"),
         "phone sign-in notices",
@@ -61,6 +61,10 @@ pub async fn read_phone_sign_in_notices(
                 .call()
                 .map_err(Box::new)
         },
+        |result| {
+            let response = result.map_err(|e| cloud_transport_error(*e))?;
+            Ok(decode_cloud_response::<Notices>(response)?.notices)
+        },
     )
     .await
     {
@@ -72,12 +76,10 @@ pub async fn read_phone_sign_in_notices(
                     .to_string()
                 || message.contains("superseded by a newer periodic Cloud request") =>
         {
-            return Ok(Vec::new());
+            Ok(Vec::new())
         }
-        Err(error) => return Err(error),
-    };
-    let response = result.map_err(|e| cloud_transport_error(*e))?;
-    Ok(decode_cloud_response::<Notices>(response)?.notices)
+        Err(error) => Err(error),
+    }
 }
 
 /// The person dismissed this notice here, so it leaves their other machines too.
@@ -225,7 +227,7 @@ async fn ask_at_the_phone<T: serde::de::DeserializeOwned + Send + 'static>(
     let credential = profile.kernel_credential.clone().unwrap_or_default();
     let serialized_body = body.map(|value| value.to_string());
     let url_for_req = url.clone();
-    let answer = run_cloud_ureq_with_429_retry(
+    run_cloud_ureq_with_429_retry(
         &url,
         CloudHttpRequestOptions::with_priority(CloudHttpPriority::Immediate),
         "phone sign-in",
@@ -247,20 +249,22 @@ async fn ask_at_the_phone<T: serde::de::DeserializeOwned + Send + 'static>(
             }
             .map_err(Box::new)
         },
+        move |answer| {
+            let response = answer.map_err(|error| told_at_the_phone(*error, changes))?;
+            let text = response.into_string().map_err(|_| broken_off(changes))?;
+            // A change without an answer body says so with 204.
+            let text = if text.is_empty() { "null" } else { &text };
+            serde_json::from_str(text).map_err(|_| match changes {
+                true => broken_off(true),
+                false => DaemonError::MachineRequest {
+                    code: "sign_ins_not_understood".into(),
+                    message: "This phone does not understand our server's answer. Nothing was approved. Update Chariox on this phone.".into(),
+                },
+            })
+        },
     )
     .await
-    .map_err(|_| broken_off(changes))?;
-    let response = answer.map_err(|error| told_at_the_phone(*error, changes))?;
-    let text = response.into_string().map_err(|_| broken_off(changes))?;
-    // A change without an answer body says so with 204.
-    let text = if text.is_empty() { "null" } else { &text };
-    serde_json::from_str(text).map_err(|_| match changes {
-        true => broken_off(true),
-        false => DaemonError::MachineRequest {
-            code: "sign_ins_not_understood".into(),
-            message: "This phone does not understand our server's answer. Nothing was approved. Update Chariox on this phone.".into(),
-        },
-    })
+    .map_err(|_| broken_off(changes))?
 }
 
 fn told_at_the_phone(error: ureq::Error, changes: bool) -> DaemonError {

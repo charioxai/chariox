@@ -89,7 +89,7 @@ async fn kernel_cloud_request<T: serde::de::DeserializeOwned + Send + 'static>(
     let url = format!("{}{}", profile.api_url.trim_end_matches('/'), path);
     let serialized_body = body.map(|value| value.to_string());
     let url_for_req = url.clone();
-    let result = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+    crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
         &url,
         crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
             crate::runtime::cloud_api_client::CloudHttpPriority::Background,
@@ -111,25 +111,27 @@ async fn kernel_cloud_request<T: serde::de::DeserializeOwned + Send + 'static>(
             }
             .map_err(Box::new)
         },
+        |result| {
+            let response = result.map_err(|error| {
+                cloud_authorization_error(match *error {
+                    ureq::Error::Transport(_) => true,
+                    ureq::Error::Status(status, _) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.managed_context.owner",
+                            "MP-08 owner directory request refused",
+                            json!({"status": status}),
+                        );
+                        status == 408 || status == 429 || status >= 500
+                    }
+                })
+            })?;
+            // Bounded, typed response; raw API errors never appear in runtime notices.
+            let reader = std::io::Read::take(response.into_reader(), 256 * 1024);
+            serde_json::from_reader(reader).map_err(|_| cloud_authorization_error(true))
+        },
     )
     .await
-    .map_err(|_| cloud_authorization_error(true))?;
-    let response = result.map_err(|error| {
-        cloud_authorization_error(match *error {
-            ureq::Error::Transport(_) => true,
-            ureq::Error::Status(status, _) => {
-                crate::logging::warn_with_fields(
-                    "daemon.managed_context.owner",
-                    "MP-08 owner directory request refused",
-                    json!({"status": status}),
-                );
-                status == 408 || status == 429 || status >= 500
-            }
-        })
-    })?;
-    // Bounded, typed response; raw API errors never appear in runtime notices.
-    let reader = std::io::Read::take(response.into_reader(), 256 * 1024);
-    serde_json::from_reader(reader).map_err(|_| cloud_authorization_error(true))
+    .map_err(|_| cloud_authorization_error(true))?
 }
 
 fn source_peer(config: &DaemonConfig) -> Result<ManagedContextTransferTarget, DaemonError> {

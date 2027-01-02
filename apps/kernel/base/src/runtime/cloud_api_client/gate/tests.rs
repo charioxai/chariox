@@ -784,3 +784,112 @@ async fn row2606_post_cloud_json_with_timeout_honors_caller_timeout_while_queued
         "probe must return near its 250ms timeout, took {elapsed:?}"
     );
 }
+
+#[test]
+fn row2606_delayed_device_poll_body_does_not_block_tokio_worker() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+    let api_url = format!("http://{addr}");
+    let body_server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"status":"authorization_pending","intervalSeconds":5}"#;
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = stream.write_all(body.as_bytes());
+    });
+
+    rt.block_on(async {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ticks_bg = Arc::clone(&ticks);
+        let stop_bg = Arc::clone(&stop);
+        let ticker = tokio::spawn(async move {
+            while !stop_bg.load(Ordering::Acquire) {
+                ticks_bg.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let resp = crate::runtime::cloud_api_client::post_cloud_device_poll(
+            api_url,
+            "code-slow-body".into(),
+            false,
+        )
+        .await
+        .expect("delayed device poll body must decode");
+        stop.store(true, Ordering::Release);
+        ticker.await.unwrap();
+        assert_eq!(resp.status, "authorization_pending");
+        let observed = ticks.load(Ordering::Relaxed);
+        assert!(
+            observed >= 5,
+            "delayed device-poll body read blocked the sole Tokio worker (only {observed} ticks during 350ms body stream)"
+        );
+    });
+    body_server.join().unwrap();
+}
+
+#[tokio::test]
+async fn row2606_cancelled_persisted_admission_immediately_releases_slot_for_next_waiter() {
+    use fs2::FileExt;
+
+    let dir = crate::test_support::TestTempDir::new("row2606-cancel-persisted-lease");
+    let state_path = dir.path().join("gate.json");
+    let lock_path = dir.path().join("gate.json.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock_exclusive().unwrap();
+
+    // 1-slot persisted gate with a 60s window: if the cancelled caller leaks its
+    // persisted in-flight lease, the second waiter would stall for 60 seconds.
+    let gate = Arc::new(CloudHttpGate::with_limits_and_state_path(
+        1,
+        0,
+        Duration::from_secs(60),
+        state_path,
+    ));
+    let url = "https://cloud-cancel-lease.example/control-plane";
+
+    let gate_c = Arc::clone(&gate);
+    let cancelled = tokio::spawn(async move {
+        let _ = gate_c.acquire(url, CloudHttpPriority::Immediate).await;
+    });
+    // Let the acquiring future enter spawn_blocking and block on the flock.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cancelled.abort();
+    let _ = cancelled.await;
+
+    // Now release the flock so the orphaned spawn_blocking task finishes, creates its
+    // PendingPersistedLease, and immediately drops it (releasing the persisted lease).
+    let _ = lock_file.unlock();
+    drop(lock_file);
+
+    let next_slot = tokio::time::timeout(
+        Duration::from_secs(2),
+        gate.acquire(url, CloudHttpPriority::Immediate),
+    )
+    .await
+    .expect("cancelled persisted admission leaked the 1-slot lease")
+    .expect("next waiter must acquire the released slot immediately");
+    drop(next_slot);
+}

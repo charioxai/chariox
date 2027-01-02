@@ -111,6 +111,7 @@ enum BufferedCloudHttpResponse {
     Status429 {
         retry_after: Option<String>,
         body: String,
+        pause: std::time::Duration,
     },
     StatusError {
         status: u16,
@@ -119,18 +120,35 @@ enum BufferedCloudHttpResponse {
     Transport(Box<ureq::Error>),
 }
 
-/// Reads the response body inside `spawn_blocking` so slow HTTP body streams
-/// never block a Tokio worker thread.
+/// Reads the response body and records any HTTP 429 gate pause inside
+/// `spawn_blocking` so neither slow HTTP body streams nor persisted `flock`
+/// I/O ever block a Tokio worker thread.
 fn buffer_ureq_response(
+    url: &str,
     result: Result<ureq::Response, Box<ureq::Error>>,
 ) -> BufferedCloudHttpResponse {
+    let record_429 = |retry_after: Option<&str>, body: &str| {
+        if retry_after.is_some() {
+            super::gate::shared_cloud_http_gate().record_429_pause(url, retry_after)
+        } else if let Some(hint) = crate::boundary_helpers::cloud_retry_hint(body) {
+            super::gate::shared_cloud_http_gate().record_pause_duration(url, hint);
+            hint
+        } else {
+            super::gate::shared_cloud_http_gate().record_429_pause(url, None)
+        }
+    };
     match result {
         Ok(response) => {
             let status = response.status();
             if status == 429 {
                 let retry_after = response.header("Retry-After").map(str::to_owned);
                 let body = response.into_string().unwrap_or_default();
-                BufferedCloudHttpResponse::Status429 { retry_after, body }
+                let pause = record_429(retry_after.as_deref(), &body);
+                BufferedCloudHttpResponse::Status429 {
+                    retry_after,
+                    body,
+                    pause,
+                }
             } else {
                 let body = response.into_string().map_err(|e| e.to_string());
                 BufferedCloudHttpResponse::Ok { status, body }
@@ -140,7 +158,12 @@ fn buffer_ureq_response(
             ureq::Error::Status(429, response) => {
                 let retry_after = response.header("Retry-After").map(str::to_owned);
                 let body = response.into_string().unwrap_or_default();
-                BufferedCloudHttpResponse::Status429 { retry_after, body }
+                let pause = record_429(retry_after.as_deref(), &body);
+                BufferedCloudHttpResponse::Status429 {
+                    retry_after,
+                    body,
+                    pause,
+                }
             }
             ureq::Error::Status(status, response) => {
                 let body = response.into_string().unwrap_or_default();
@@ -192,14 +215,13 @@ where
         let req_body = serialized.clone();
         let first = tokio::task::spawn_blocking(move || {
             let _slot = first_slot;
-            buffer_ureq_response(
-                cloud_json_agent()
-                    .post(&req_url)
-                    .timeout(first_timeout)
-                    .set("content-type", "application/json")
-                    .send_string(&req_body)
-                    .map_err(Box::new),
-            )
+            let raw = cloud_json_agent()
+                .post(&req_url)
+                .timeout(first_timeout)
+                .set("content-type", "application/json")
+                .send_string(&req_body)
+                .map_err(Box::new);
+            buffer_ureq_response(&req_url, raw)
         })
         .await
         .map_err(|error| DaemonError::LocalTransport {
@@ -211,16 +233,8 @@ where
             BufferedCloudHttpResponse::Status429 {
                 retry_after: retry_after_header,
                 body: body_text,
+                pause,
             } => {
-                let pause = if retry_after_header.is_some() {
-                    super::gate::shared_cloud_http_gate()
-                        .record_429_pause(&url, retry_after_header.as_deref())
-                } else if let Some(hint) = crate::boundary_helpers::cloud_retry_hint(&body_text) {
-                    super::gate::shared_cloud_http_gate().record_pause_duration(&url, hint);
-                    hint
-                } else {
-                    super::gate::shared_cloud_http_gate().record_429_pause(&url, None)
-                };
                 let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
                 if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
                     && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
@@ -285,14 +299,13 @@ where
                         .redirects(0)
                         .middleware(cloud_http_observer_middleware())
                         .build();
-                    buffer_ureq_response(
-                        fresh_agent
-                            .post(&retry_url)
-                            .timeout(retry_budget)
-                            .set("content-type", "application/json")
-                            .send_string(&retry_body)
-                            .map_err(Box::new),
-                    )
+                    let raw = fresh_agent
+                        .post(&retry_url)
+                        .timeout(retry_budget)
+                        .set("content-type", "application/json")
+                        .send_string(&retry_body)
+                        .map_err(Box::new);
+                    buffer_ureq_response(&retry_url, raw)
                 })
                 .await
                 .map_err(|join_error| DaemonError::LocalTransport {
@@ -302,11 +315,10 @@ where
                 match retry_result {
                     BufferedCloudHttpResponse::Ok { status, body } => (status, body),
                     BufferedCloudHttpResponse::Status429 {
-                        retry_after,
                         body: body_text,
+                        pause,
+                        ..
                     } => {
-                        let pause = super::gate::shared_cloud_http_gate()
-                            .record_429_pause(&url, retry_after.as_deref());
                         let remaining_overall = timeout.saturating_sub(overall_started.elapsed());
                         if attempt_429 < CLOUD_HTTP_MAX_429_RETRIES
                             && pause <= CLOUD_HTTP_MAX_429_RETRY_WAIT
@@ -364,7 +376,7 @@ pub async fn post_cloud_acknowledged_outcome(
     let url = format!("{api_url}{path}");
     let serialized = body.to_string();
     let req_url = url.clone();
-    let result = run_cloud_ureq_with_429_retry(
+    run_cloud_ureq_with_429_retry(
         &url,
         CloudHttpRequestOptions::for_path(path),
         "acknowledge cloud relay request",
@@ -378,27 +390,29 @@ pub async fn post_cloud_acknowledged_outcome(
                 .send_string(&serialized)
                 .map_err(Box::new)
         },
-    )
-    .await?;
-    let response = match result {
-        Ok(response) => response,
-        Err(error) => match *error {
-            ureq::Error::Status(status, response) => {
-                let body = response.into_string().unwrap_or_default();
-                return Err(cloud_status_error(status, body));
-            }
-            ureq::Error::Transport(error) => {
-                return Ok(CloudAcknowledgementOutcome::Unreachable(error.to_string()));
+        |result| {
+            let response = match result {
+                Ok(response) => response,
+                Err(error) => match *error {
+                    ureq::Error::Status(status, response) => {
+                        let body = response.into_string().unwrap_or_default();
+                        return Err(cloud_status_error(status, body));
+                    }
+                    ureq::Error::Transport(error) => {
+                        return Ok(CloudAcknowledgementOutcome::Unreachable(error.to_string()));
+                    }
+                },
+            };
+            match response.status() {
+                200 | 204 => Ok(CloudAcknowledgementOutcome::Acknowledged),
+                status => Err(DaemonError::LocalTransport {
+                    operation: "acknowledge cloud relay request",
+                    message: format!("Cloud did not acknowledge completed logout (HTTP {status})"),
+                }),
             }
         },
-    };
-    match response.status() {
-        200 | 204 => Ok(CloudAcknowledgementOutcome::Acknowledged),
-        status => Err(DaemonError::LocalTransport {
-            operation: "acknowledge cloud relay request",
-            message: format!("Cloud did not acknowledge completed logout (HTTP {status})"),
-        }),
-    }
+    )
+    .await?
 }
 
 pub async fn post_cloud_acknowledged(
@@ -433,7 +447,7 @@ pub async fn get_cloud_kernel_directory(
         cloud_url_component(&profile.realm_id)
     );
     let req_url = url.clone();
-    let result = run_cloud_ureq_with_429_retry(
+    run_cloud_ureq_with_429_retry(
         &url,
         CloudHttpRequestOptions::with_priority(CloudHttpPriority::Background),
         "read My kernels",
@@ -446,10 +460,12 @@ pub async fn get_cloud_kernel_directory(
                 .call()
                 .map_err(Box::new)
         },
+        |result| {
+            let response = result.map_err(|e| cloud_transport_error(*e))?;
+            decode_cloud_response(response)
+        },
     )
-    .await?;
-    let response = result.map_err(|e| cloud_transport_error(*e))?;
-    decode_cloud_response(response)
+    .await?
 }
 
 pub async fn post_cloud_json_authenticated<T>(
@@ -464,7 +480,7 @@ where
     let url = format!("{api_url}{path}");
     let serialized = body.to_string();
     let req_url = url.clone();
-    let result = run_cloud_ureq_with_429_retry(
+    run_cloud_ureq_with_429_retry(
         &url,
         CloudHttpRequestOptions::for_path(&path),
         "post authenticated cloud json",
@@ -478,10 +494,12 @@ where
                 .send_string(&serialized)
                 .map_err(Box::new)
         },
+        |result| {
+            let response = result.map_err(|e| cloud_transport_error(*e))?;
+            decode_cloud_response(response)
+        },
     )
-    .await?;
-    let response = result.map_err(|e| cloud_transport_error(*e))?;
-    decode_cloud_response(response)
+    .await?
 }
 
 /// Streams a Cloud response body into `destination` (via a `.partial` file),
@@ -710,7 +728,7 @@ pub async fn post_with_kernel_enrollment(
     profile: &crate::config::PersistedCloudRelayProfile,
     path: &str,
     body: &serde_json::Value,
-) -> Result<ureq::Response, DaemonError> {
+) -> Result<String, DaemonError> {
     let credential = profile
         .kernel_credential
         .as_deref()
@@ -723,7 +741,7 @@ pub async fn post_with_kernel_enrollment(
     let url = format!("{}{path}", profile.api_url);
     let serialized = body.to_string();
     let req_url = url.clone();
-    let result = run_cloud_ureq_with_429_retry(
+    run_cloud_ureq_with_429_retry(
         &url,
         CloudHttpRequestOptions::for_path(path),
         "manage linked kernels",
@@ -736,13 +754,20 @@ pub async fn post_with_kernel_enrollment(
                 .send_string(&serialized)
                 .map_err(Box::new)
         },
+        |result| {
+            let response = result.map_err(|e| cloud_transport_error(*e))?;
+            if !(200..300).contains(&response.status()) {
+                return Err(cloud_status_error(response.status(), String::new()));
+            }
+            response
+                .into_string()
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "read cloud relay response",
+                    message: error.to_string(),
+                })
+        },
     )
-    .await?;
-    let response = result.map_err(|e| cloud_transport_error(*e))?;
-    if !(200..300).contains(&response.status()) {
-        return Err(cloud_status_error(response.status(), String::new()));
-    }
-    Ok(response)
+    .await?
 }
 
 pub fn decode_cloud_response<T>(response: ureq::Response) -> Result<T, DaemonError>

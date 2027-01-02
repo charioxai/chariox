@@ -915,10 +915,18 @@ async fn fetch_verified_catalog(
             sig_text: String,
         },
     }
+    enum CatFetch {
+        NotModified,
+        Fresh {
+            etag: Option<String>,
+            catalog_bytes: Vec<u8>,
+        },
+    }
     let catalog_endpoint = format!("{fetch_url}/v1/catalog.json");
     let cat_req_url = catalog_endpoint.clone();
     let cat_etag = if_none_match.clone();
-    let cat_result = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+    let fetch_url_for_cat = fetch_url.clone();
+    let cat_fetch = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
         &catalog_endpoint,
         crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(priority),
         "store_unavailable",
@@ -930,127 +938,127 @@ async fn fetch_verified_catalog(
             }
             req.call().map_err(Box::new)
         },
-    )
-    .await?;
-
-    let outcome = match cat_result.map_err(|e| *e) {
-        Err(ureq::Error::Status(304, _)) => FetchOutcome::NotModified,
-        Err(ureq::Error::Status(404, _)) => {
-            return Err(store_error("store_unavailable", CATALOG_NOT_FOUND_MESSAGE));
-        }
-        Err(ureq::Error::Status(code, res)) => {
-            if let Some(auth_err) = classify_store_http_response(
-                code,
-                res.header("location"),
-                res.header("www-authenticate"),
-                &fetch_url,
-                "Store catalog",
-            ) {
-                return Err(auth_err);
+        move |cat_result| match cat_result.map_err(|e| *e) {
+            Err(ureq::Error::Status(304, _)) => Ok(CatFetch::NotModified),
+            Err(ureq::Error::Status(404, _)) => {
+                Err(store_error("store_unavailable", CATALOG_NOT_FOUND_MESSAGE))
             }
-            return Err(store_error(
+            Err(ureq::Error::Status(code, res)) => {
+                if let Some(auth_err) = classify_store_http_response(
+                    code,
+                    res.header("location"),
+                    res.header("www-authenticate"),
+                    &fetch_url_for_cat,
+                    "Store catalog",
+                ) {
+                    return Err(auth_err);
+                }
+                Err(store_error(
+                    "store_unavailable",
+                    format!("Store catalog returned HTTP {code}"),
+                ))
+            }
+            Err(ureq::Error::Transport(err)) => Err(store_error(
                 "store_unavailable",
-                format!("Store catalog returned HTTP {code}"),
-            ));
-        }
-        Err(ureq::Error::Transport(err)) => {
-            return Err(store_error(
-                "store_unavailable",
-                format!("failed to reach Store at {fetch_url}: {err}"),
-            ));
-        }
-        Ok(cat_res) => {
-            if cat_res.status() == 304 {
-                FetchOutcome::NotModified
-            } else {
+                format!("failed to reach Store at {fetch_url_for_cat}: {err}"),
+            )),
+            Ok(cat_res) => {
+                if cat_res.status() == 304 {
+                    return Ok(CatFetch::NotModified);
+                }
                 if let Some(status_err) = classify_store_http_response(
                     cat_res.status(),
                     cat_res.header("location"),
                     cat_res.header("www-authenticate"),
-                    &fetch_url,
+                    &fetch_url_for_cat,
                     "Store catalog",
                 ) {
                     return Err(status_err);
                 }
                 let cat_content_type = cat_res.header("content-type").map(str::to_owned);
                 let etag = cat_res.header("etag").map(str::to_owned);
-                let catalog_bytes = tokio::task::spawn_blocking(move || {
-                    read_bounded_bytes(cat_res, MAX_CATALOG_BYTES, "Store catalog")
-                })
-                .await
-                .map_err(|_| {
-                    store_error("store_unavailable", "Store catalog read task failed")
-                })??;
+                let catalog_bytes =
+                    read_bounded_bytes(cat_res, MAX_CATALOG_BYTES, "Store catalog")?;
                 if html_body_asks_for_sign_in(cat_content_type.as_deref(), &catalog_bytes) {
-                    return Err(store_auth_required_error(&fetch_url));
+                    return Err(store_auth_required_error(&fetch_url_for_cat));
                 }
+                Ok(CatFetch::Fresh {
+                    etag,
+                    catalog_bytes,
+                })
+            }
+        },
+    )
+    .await??;
 
-                let sig_endpoint = format!("{fetch_url}/v1/catalog.sig");
-                let sig_req_url = sig_endpoint.clone();
-                let sig_result = crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
+    let outcome = match cat_fetch {
+        CatFetch::NotModified => FetchOutcome::NotModified,
+        CatFetch::Fresh {
+            etag,
+            catalog_bytes,
+        } => {
+            let sig_endpoint = format!("{fetch_url}/v1/catalog.sig");
+            let sig_req_url = sig_endpoint.clone();
+            let fetch_url_for_sig = fetch_url.clone();
+            let (sig_content_type, sig_bytes) =
+                crate::runtime::cloud_api_client::run_cloud_ureq_with_429_retry(
                     &sig_endpoint,
                     crate::runtime::cloud_api_client::CloudHttpRequestOptions::with_priority(
                         priority,
                     ),
                     "store_unavailable",
                     move || http_agent().get(&sig_req_url).call().map_err(Box::new),
-                )
-                .await?;
-                let sig_res = match sig_result.map_err(|e| *e) {
-                    Ok(res) => res,
-                    Err(ureq::Error::Status(code, res)) => {
-                        if let Some(auth_err) = classify_store_http_response(
-                            code,
-                            res.header("location"),
-                            res.header("www-authenticate"),
-                            &fetch_url,
+                    move |sig_result| {
+                        let sig_res = match sig_result.map_err(|e| *e) {
+                            Ok(res) => res,
+                            Err(ureq::Error::Status(code, res)) => {
+                                if let Some(auth_err) = classify_store_http_response(
+                                    code,
+                                    res.header("location"),
+                                    res.header("www-authenticate"),
+                                    &fetch_url_for_sig,
+                                    "Store catalog signature",
+                                ) {
+                                    return Err(auth_err);
+                                }
+                                return Err(store_error(
+                                    "store_signature_missing",
+                                    format!("Store catalog signature returned HTTP {code}"),
+                                ));
+                            }
+                            Err(ureq::Error::Transport(err)) => {
+                                return Err(store_error(
+                                    "store_unavailable",
+                                    format!("failed to fetch Store catalog signature: {err}"),
+                                ));
+                            }
+                        };
+                        if let Some(status_err) = classify_store_http_response(
+                            sig_res.status(),
+                            sig_res.header("location"),
+                            sig_res.header("www-authenticate"),
+                            &fetch_url_for_sig,
                             "Store catalog signature",
                         ) {
-                            return Err(auth_err);
+                            return Err(status_err);
                         }
-                        return Err(store_error(
-                            "store_signature_missing",
-                            format!("Store catalog signature returned HTTP {code}"),
-                        ));
-                    }
-                    Err(ureq::Error::Transport(err)) => {
-                        return Err(store_error(
-                            "store_unavailable",
-                            format!("failed to fetch Store catalog signature: {err}"),
-                        ));
-                    }
-                };
-                if let Some(status_err) = classify_store_http_response(
-                    sig_res.status(),
-                    sig_res.header("location"),
-                    sig_res.header("www-authenticate"),
-                    &fetch_url,
-                    "Store catalog signature",
-                ) {
-                    return Err(status_err);
-                }
-                let sig_content_type = sig_res.header("content-type").map(str::to_owned);
-                let sig_bytes = tokio::task::spawn_blocking(move || {
-                    read_bounded_bytes(sig_res, 1024, "Store catalog signature")
-                })
-                .await
-                .map_err(|_| {
-                    store_error(
-                        "store_unavailable",
-                        "Store catalog signature read task failed",
-                    )
-                })??;
-                if html_body_asks_for_sign_in(sig_content_type.as_deref(), &sig_bytes) {
-                    return Err(store_auth_required_error(&fetch_url));
-                }
-                let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
-                    store_error("store_signature_invalid", "Store signature is not UTF-8")
-                })?;
-                FetchOutcome::Fresh {
-                    etag,
-                    catalog_bytes,
-                    sig_text,
-                }
+                        let sig_content_type = sig_res.header("content-type").map(str::to_owned);
+                        let sig_bytes =
+                            read_bounded_bytes(sig_res, 1024, "Store catalog signature")?;
+                        Ok((sig_content_type, sig_bytes))
+                    },
+                )
+                .await??;
+            if html_body_asks_for_sign_in(sig_content_type.as_deref(), &sig_bytes) {
+                return Err(store_auth_required_error(&fetch_url));
+            }
+            let sig_text = String::from_utf8(sig_bytes).map_err(|_| {
+                store_error("store_signature_invalid", "Store signature is not UTF-8")
+            })?;
+            FetchOutcome::Fresh {
+                etag,
+                catalog_bytes,
+                sig_text,
             }
         }
     };
