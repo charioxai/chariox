@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -1277,5 +1279,292 @@ async fn row325_room_wide_notice_returns_on_initial_outline_only_and_advances_de
     drop(store);
     for suffix in ["db", "db-wal", "db-shm"] {
         let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+}
+
+#[test]
+fn agent_outline_does_not_stitch_later_orphan_events_across_history_gap() {
+    let path = std::env::temp_dir().join(format!(
+        "chariox-outline-gap-stitch-{}-{}.db",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+    let store =
+        OperationalHistoryStore::open(path.clone()).expect("operational history store should open");
+
+    let dec24_ctx = HistoryEventTurnContext {
+        session_id: Some("session-gap".to_string()),
+        agent_id: Some("agent-1".to_string()),
+        turn_id: Some("agent-event-agent-1-532140".to_string()),
+        prompt_id: Some("agent-event-agent-1-532140".to_string()),
+        provider_run_id: Some("run-dec24".to_string()),
+        ..HistoryEventTurnContext::default()
+    };
+    let dec27_orphan_ctx = HistoryEventTurnContext {
+        session_id: Some("session-gap".to_string()),
+        agent_id: Some("agent-1".to_string()),
+        turn_id: Some("agent-event-agent-1-797041".to_string()),
+        prompt_id: Some("agent-event-agent-1-797041".to_string()),
+        provider_run_id: Some("run-dec27-orphan".to_string()),
+        ..HistoryEventTurnContext::default()
+    };
+    let dec27_next_ctx = HistoryEventTurnContext {
+        session_id: Some("session-gap".to_string()),
+        agent_id: Some("agent-1".to_string()),
+        turn_id: Some("agent-event-agent-1-798433".to_string()),
+        prompt_id: Some("agent-event-agent-1-798433".to_string()),
+        provider_run_id: Some("run-dec27-next".to_string()),
+        ..HistoryEventTurnContext::default()
+    };
+
+    let mut events = vec![
+        HistoryEvent::transcript(
+            12_581_662,
+            &SessionHistoryEntry::user_prompt(
+                "session-gap",
+                "ev-dec24-p",
+                "agent-1",
+                "dec24 question",
+            ),
+            dec24_ctx.clone(),
+        ),
+        HistoryEvent::transcript(
+            12_581_700,
+            &SessionHistoryEntry::provider_output(
+                "session-gap",
+                "run-dec24",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                Some("ev-dec24-out".to_string()),
+                "dec24 answer",
+            ),
+            dec24_ctx,
+        ),
+        // 1.55M-sequence gap: 27 Dec orphan tail whose user_prompt was in the lost gap.
+        HistoryEvent::transcript(
+            14_138_721,
+            &SessionHistoryEntry::provider_output(
+                "session-gap",
+                "run-dec27-orphan",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                Some("ev-dec27-orphan-out".to_string()),
+                "dec27 orphan answer that must not attach to dec24",
+            ),
+            dec27_orphan_ctx,
+        ),
+        HistoryEvent::transcript(
+            14_149_420,
+            &SessionHistoryEntry::user_prompt(
+                "session-gap",
+                "ev-dec27-p",
+                "agent-1",
+                "dec27 question",
+            ),
+            dec27_next_ctx.clone(),
+        ),
+        HistoryEvent::transcript(
+            14_149_450,
+            &SessionHistoryEntry::provider_output(
+                "session-gap",
+                "run-dec27-next",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                Some("ev-dec27-out".to_string()),
+                "dec27 answer",
+            ),
+            dec27_next_ctx,
+        ),
+    ];
+    events[0].timestamp_ms = 1_798_098_126_000;
+    events[1].timestamp_ms = 1_798_098_130_000;
+    events[2].timestamp_ms = 1_798_392_939_000;
+    events[3].timestamp_ms = 1_798_394_079_000;
+    events[4].timestamp_ms = 1_798_394_085_000;
+    for event in &events {
+        store
+            .append(event)
+            .expect("gap fixture event should persist");
+    }
+
+    let outline = load_agent_outline(&store, "session-gap", "agent-1", 10, None)
+        .expect("outline across gap should load");
+    assert_eq!(outline.turns.len(), 2, "pagination must cross the gap");
+    let dec24_turn = &outline.turns[0];
+    assert_eq!(dec24_turn.user_prompt.entry.text, "dec24 question");
+    assert_eq!(
+        dec24_turn
+            .summary
+            .as_ref()
+            .map(|entry| entry.entry.text.as_str()),
+        Some("dec24 answer"),
+        "24 Dec turn must keep its own reply and not adopt 27 Dec orphan provider_output"
+    );
+    assert!(
+        dec24_turn
+            .entries
+            .iter()
+            .all(|entry| !entry.entry.text.contains("dec27 orphan")),
+        "24 Dec turn must not include 27 Dec orphan events inline"
+    );
+    assert!(
+        dec24_turn
+            .completed_at_ms
+            .is_none_or(|ts| ts < 1_798_300_000_000),
+        "24 Dec turn completion timestamp must stay on 24 Dec, got {:?}",
+        dec24_turn.completed_at_ms
+    );
+
+    drop(store);
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+}
+
+#[test]
+fn agent_outline_does_not_stitch_next_turn_after_single_missing_user_prompt() {
+    let path = std::env::temp_dir().join(format!(
+        "chariox-outline-single-miss-{}-{}.db",
+        std::process::id(),
+        crate::session::unix_epoch_ms()
+    ));
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+    let store =
+        OperationalHistoryStore::open(path.clone()).expect("operational history store should open");
+
+    let observed_ctx = HistoryEventTurnContext {
+        session_id: Some("session-miss".to_string()),
+        agent_id: Some("agent-1".to_string()),
+        turn_id: Some("antigravity:conv-1:step:3938".to_string()),
+        prompt_id: None,
+        provider_run_id: Some("run-ext".to_string()),
+        ..HistoryEventTurnContext::default()
+    };
+    let next_turn_ctx = HistoryEventTurnContext {
+        session_id: Some("session-miss".to_string()),
+        agent_id: Some("agent-1".to_string()),
+        turn_id: Some("agent-event-agent-1-831139".to_string()),
+        prompt_id: Some("agent-event-agent-1-831139".to_string()),
+        provider_run_id: Some("run-next".to_string()),
+        ..HistoryEventTurnContext::default()
+    };
+
+    // Sequence 14_663_462 (the next turn's user_prompt) is missing.
+    let events = vec![
+        HistoryEvent::transcript(
+            14_663_450,
+            &SessionHistoryEntry::user_prompt(
+                "session-miss",
+                "ev-ext-p",
+                "agent-1",
+                "earlier observed question",
+            ),
+            observed_ctx.clone(),
+        ),
+        HistoryEvent::transcript(
+            14_663_460,
+            &SessionHistoryEntry::provider_output(
+                "session-miss",
+                "run-ext",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                Some("ev-ext-out".to_string()),
+                "earlier observed answer",
+            ),
+            observed_ctx,
+        ),
+        HistoryEvent::transcript(
+            14_663_463,
+            &SessionHistoryEntry::provider_output(
+                "session-miss",
+                "run-next",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                Some("ev-next-out".to_string()),
+                "next turn reply after missing user_prompt",
+            ),
+            next_turn_ctx,
+        ),
+    ];
+    for event in &events {
+        store
+            .append(event)
+            .expect("single-miss fixture event should persist");
+    }
+
+    let outline = load_agent_outline(&store, "session-miss", "agent-1", 10, None)
+        .expect("outline with single missing user_prompt should load");
+    assert_eq!(outline.turns.len(), 1);
+    assert_eq!(
+        outline.turns[0]
+            .summary
+            .as_ref()
+            .map(|entry| entry.entry.text.as_str()),
+        Some("earlier observed answer"),
+        "earlier turn must not swallow the next turn's reply when one user_prompt is missing"
+    );
+
+    drop(store);
+    for suffix in ["db", "db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+}
+
+#[test]
+fn event_belongs_to_different_prompt_preserves_own_follow_ups_and_cuts_foreign_continuations() {
+    let make_event = |prompt_id: &str| {
+        HistoryEvent::transcript(
+            10,
+            &SessionHistoryEntry::provider_output(
+                "session-1",
+                "run-1",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                Some("ev-1".to_string()),
+                "reply",
+            ),
+            HistoryEventTurnContext {
+                session_id: Some("session-1".to_string()),
+                agent_id: Some("agent-1".to_string()),
+                prompt_id: Some(prompt_id.to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        )
+    };
+
+    // Own prompt, follow-ups, workflow follow-ups, and chained catalog continuations stay.
+    for own in [
+        "prompt-1",
+        "goal-continue-prompt-1-3",
+        "task-resume-prompt-1-2",
+        "task-correction-prompt-1",
+        "workflow-output-follow-up-prompt-1",
+        "task-catalog:prompt-1",
+        "task-catalog:goal-continue-prompt-1-3",
+        "task-catalog:workflow-output-follow-up-prompt-1",
+    ] {
+        assert!(
+            !event_belongs_to_different_prompt("prompt-1", &make_event(own)),
+            "own follow-up {own} must stay in prompt-1's turn"
+        );
+    }
+
+    // Foreign prompts, foreign catalog continuations, and foreign workflow/correction follow-ups are cut.
+    for foreign in [
+        "prompt-2",
+        "task-catalog:prompt-2",
+        "task-catalog:workflow-output-follow-up-prompt-2",
+        "task-correction-prompt-2",
+        "workflow-output-follow-up-prompt-2",
+    ] {
+        assert!(
+            event_belongs_to_different_prompt("prompt-1", &make_event(foreign)),
+            "foreign prompt {foreign} must cut prompt-1's turn"
+        );
     }
 }
