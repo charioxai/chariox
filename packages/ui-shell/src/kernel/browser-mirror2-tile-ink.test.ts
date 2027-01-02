@@ -13,11 +13,12 @@ function makeFakeStyle(initial: Record<string, [string, string]> = {}) {
   }
 }
 
-function makeFakeHost(initialStyle: Record<string, [string, string]>, computedPosition = 'static') {
+function makeFakeHost(initialStyle: Record<string, [string, string]>, computedPosition = 'static', devicePixelRatio = 1) {
   const children: Array<{ attrs: Set<string>; style: ReturnType<typeof makeFakeStyle>; hasAttribute: (n: string) => boolean; setAttribute: (n: string, v: string) => void; remove: () => void }> = []
   const style = makeFakeStyle(initialStyle)
   const doc = {
     defaultView: {
+      devicePixelRatio,
       getComputedStyle: () => ({
         position: style.getPropertyValue('position') || computedPosition,
         borderLeftWidth: '0px',
@@ -83,4 +84,43 @@ test('paintTileInk does not overwrite subsequent author style updates when clear
   assert.equal(host.style.getPropertyValue('overflow-x'), 'clip')
   assert.equal(host.style.getPropertyValue('overflow-y'), 'clip')
   assert.equal(host.style.getPropertyValue('position'), 'fixed')
+})
+
+test('Row 2545: paintTileInk keeps left/top at 0px and positions via transform translate', () => {
+  const host = makeFakeHost({}, 'relative')
+  paintTileInk(host, { x: 708, y: 642, width: 60, height: 184 }, 'blob:collapsed')
+  const ink = Array.from(host.children).find(isTileInk) as unknown as { style: ReturnType<typeof makeFakeStyle> }
+  assert.ok(ink)
+  assert.equal(ink.style.getPropertyValue('left'), '0px')
+  assert.equal(ink.style.getPropertyValue('top'), '0px')
+  assert.equal(ink.style.getPropertyValue('transform'), 'translate(708px, 642px)')
+  assert.equal(ink.style.getPropertyValue('width'), '60px')
+  assert.equal(ink.style.getPropertyValue('height'), '184px')
+
+  paintTileInk(host, { x: 504, y: 642, width: 264, height: 184 }, 'blob:expanded')
+  assert.equal(ink.style.getPropertyValue('left'), '0px')
+  assert.equal(ink.style.getPropertyValue('top'), '0px')
+  assert.equal(ink.style.getPropertyValue('transform'), 'translate(504px, 642px)')
+  assert.equal(ink.style.getPropertyValue('width'), '264px')
+  assert.equal(ink.style.getPropertyValue('height'), '184px')
+})
+
+test('Row 2545: paintTileInk keeps translate on whole device pixels and puts sub-pixel remainder in left/top', () => {
+  // Element at x = 312.5 -> kernel sends tile.x = -0.5; translate must stay whole device pixels so Chrome does not blur.
+  const host1x = makeFakeHost({}, 'relative', 1)
+  paintTileInk(host1x, { x: -0.5, y: 12.5, width: 48, height: 48 }, 'blob:half')
+  const ink1x = Array.from(host1x.children).find(isTileInk) as unknown as { style: ReturnType<typeof makeFakeStyle> }
+  assert.ok(ink1x)
+  assert.equal(ink1x.style.getPropertyValue('left'), '-0.5px')
+  assert.equal(ink1x.style.getPropertyValue('top'), '0.5px')
+  assert.equal(ink1x.style.getPropertyValue('transform'), 'translate(0px, 12px)')
+
+  // At 2x DPR, 0.5 CSS px is 1 whole device pixel; only the < 1 device-px remainder (0.25 CSS px) goes into left/top.
+  const host2x = makeFakeHost({}, 'relative', 2)
+  paintTileInk(host2x, { x: 10.75, y: -1.25, width: 48, height: 48 }, 'blob:dpr2')
+  const ink2x = Array.from(host2x.children).find(isTileInk) as unknown as { style: ReturnType<typeof makeFakeStyle> }
+  assert.ok(ink2x)
+  assert.equal(ink2x.style.getPropertyValue('left'), '0.25px')
+  assert.equal(ink2x.style.getPropertyValue('top'), '-0.25px')
+  assert.equal(ink2x.style.getPropertyValue('transform'), 'translate(10.5px, -1px)')
 })
