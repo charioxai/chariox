@@ -4,9 +4,9 @@ import { useLayoutEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom"
 import { activeTabForFrame, tabsForFrame, type WindowFrame } from "@chariox/terminal-os-model"
 
-const attributes = ["data-phone-service-menu", "data-phone-section", "data-machines-tab", "data-center-tab", "data-room-panel", "data-room-agent", "data-room-action", "data-settings-section", "data-terminal-tab", "data-files-view-toggle", "data-files-tab", "data-tab-id"]
+const attributes = ["data-phone-service-menu", "data-phone-section", "data-machines-tab", "data-center-tab", "data-workflow-surface", "data-settings-section", "data-terminal-tab", "data-files-view-toggle", "data-files-tab", "data-tab-id"]
 const selector = attributes.map(attr => `button[${attr}]`).join(",")
-export type PhoneChoice = { attribute: string; value: string; id: string; tabId?: string; label: string; selected: boolean; open: () => void; remove?: { label: string; run: () => void } }
+export type PhoneChoice = { attribute: string; value: string; id: string; tabId?: string; label: string; selected: boolean; open: () => void }
 const serviceMarkers = "[data-phone-service-subtitle],button[data-phone-service-back],button[data-phone-service-forward],button[data-phone-service-action]"
 /** An action a window hands to the shell's Window menu because it draws its own header (the Browser's Tabs and Reload). */
 export type PhoneServiceAction = { label: string; disabled: boolean; run: () => void }
@@ -35,6 +35,7 @@ const emptyButtons: HTMLButtonElement[] = []
 const MAX_CACHED_NAV_SNAPSHOTS = 24
 
 interface NavSnapshot {
+  readonly roomPanel: { button: HTMLButtonElement; label: string; expanded: boolean } | null
   readonly sections: PhoneChoice[]
   readonly buttons: HTMLButtonElement[]
   readonly windowActions: PhoneChoice[]
@@ -45,6 +46,7 @@ interface NavSnapshot {
 }
 
 const emptySnapshot: NavSnapshot = {
+  roomPanel: null,
   sections: emptyChoices,
   buttons: emptyButtons,
   windowActions: emptyChoices,
@@ -61,11 +63,11 @@ function readButtonLabel(button: HTMLButtonElement): string {
   let needsQuery = false
   for (let child = button.firstElementChild; child; child = child.nextElementSibling) {
     if (child.localName === "span") {
-      if (child.classList.contains("room-agent-primary") || child.firstElementChild !== null) {
+      if (child.firstElementChild !== null) {
         needsQuery = true
         break
       }
-      if (!firstSpan && !child.classList.contains("compact-item-initial") && !child.classList.contains("room-agent-content")) {
+      if (!firstSpan && !child.classList.contains("compact-item-initial")) {
         firstSpan = child
       }
     } else if (child.localName !== "svg") {
@@ -74,7 +76,7 @@ function readButtonLabel(button: HTMLButtonElement): string {
     }
   }
   if (needsQuery) {
-    return button.querySelector(".room-agent-primary strong, span:not(.compact-item-initial):not(.room-agent-content)")?.textContent ?? button.textContent ?? ""
+    return button.querySelector("span:not(.compact-item-initial)")?.textContent ?? button.textContent ?? ""
   }
   return firstSpan?.textContent ?? button.textContent ?? ""
 }
@@ -133,6 +135,7 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
       let serviceBack: HTMLButtonElement | undefined
       let serviceForward: HTMLButtonElement | undefined
       const actionButtons: HTMLButtonElement[] = []
+      let roomPanel: NavSnapshot["roomPanel"] = null
       let nextPageBack: HTMLButtonElement | null = null
       const nextButtons: HTMLButtonElement[] = []
       const next: PhoneChoice[] = []
@@ -141,6 +144,11 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
       const allButtons = source.getElementsByTagName("button")
       for (let i = 0; i < allButtons.length; i++) {
         const button = allButtons[i]!
+        // Opening a transient panel must never create a Back destination.
+        if (button.hasAttribute("data-room-toggle") && activeSurface(button)) {
+          roomPanel = { button, label: readButtonLabel(button), expanded: button.getAttribute("aria-expanded") === "true" }
+          continue
+        }
         if (!nextPageBack && button.hasAttribute("data-phone-page-back")) nextPageBack = button
         const isServiceAction = button.hasAttribute("data-phone-service-action")
         const isServiceBack = !serviceBack && button.hasAttribute("data-phone-service-back") && !button.disabled
@@ -160,8 +168,6 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
           if (button.disabled || button.getAttribute("aria-disabled") === "true" || source.contains(button.closest("[inert]"))) continue
           if (choiceAttr !== undefined) {
             const value = button.getAttribute(choiceAttr)!
-            // The narrow Room bar does not show an opened view's own "Close" button; the Room menu lists it instead.
-            const closer = choiceAttr === "data-room-panel" ? button.closest(".room-view-closable")?.querySelector<HTMLButtonElement>("[data-action='close-room-view']") : undefined
             nextButtons.push(button)
             next.push({
               attribute: choiceAttr,
@@ -170,7 +176,6 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
               label: readButtonLabel(button),
               selected: button.getAttribute("aria-current") === "true" || button.getAttribute("aria-selected") === "true",
               open: () => button.click(),
-              ...(closer ? { remove: { label: readButtonLabel(closer), run: () => closer.click() } } : {}),
             })
           }
           if (windowActionValue !== null) {
@@ -220,11 +225,13 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
         delete trail.restoring
         remember(trail, {tab: tabId, section: selected?.id})
       }
-      if (!sameSections || !sameWindowActions || !sameService || !samePageBack) {
+      const samePanel = roomPanel?.button === lastSnap.roomPanel?.button && roomPanel?.label === lastSnap.roomPanel?.label && roomPanel?.expanded === lastSnap.roomPanel?.expanded
+      if (!samePanel || !sameSections || !sameWindowActions || !sameService || !samePageBack) {
         const resolvedService = sameService
           ? lastSnap.service
           : (nextService.subtitle === undefined && !nextService.back && !nextService.forward && nextService.actions.length === 0 ? emptyService : nextService)
         const updated: NavSnapshot = {
+          roomPanel,
           sections: sameSections ? lastSnap.sections : (next.length === 0 ? emptyChoices : next),
           buttons: sameSections ? lastSnap.buttons : (nextButtons.length === 0 ? emptyButtons : nextButtons),
           windowActions: sameWindowActions ? lastSnap.windowActions : (nextWindowActions.length === 0 ? emptyChoices : nextWindowActions),
@@ -250,7 +257,7 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
       }
     }
     refresh()
-    const watch = selector + ",button[data-phone-page-back],button[data-phone-window-action]," + serviceMarkers
+    const watch = selector + ",button[data-room-toggle],button[data-phone-page-back],button[data-phone-window-action]," + serviceMarkers
     const matches = (node: Node): boolean => {
       if (node.nodeType !== 1) return false
       const element = node as Element
@@ -287,7 +294,7 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
         }
       }
     })
-    observer.observe(source, { attributes: true, attributeFilter: ["aria-current", "aria-selected", "aria-pressed", "disabled", "aria-disabled", "aria-label", "data-phone-section", "data-phone-window-action", "class", "hidden"], childList: true, characterData: true, subtree: true })
+    observer.observe(source, { attributes: true, attributeFilter: ["aria-expanded", "aria-current", "aria-selected", "aria-pressed", "disabled", "aria-disabled", "aria-label", "data-phone-section", "data-phone-window-action", "class", "hidden"], childList: true, characterData: true, subtree: true })
     return () => observer.disconnect()
   }, [navKey, frameId, tabId])
   const current = navKey ? (snapshots.get(navKey) ?? emptySnapshot) : emptySnapshot
@@ -313,5 +320,5 @@ export function usePhoneNavigation(frame: WindowFrame | undefined, onTab: (id: s
       if (section && !section.selected) return () => { trail.index = index; section.open() }
     }
   }
-  return { choices, windowActions, pageBack, serviceBack, actions: current.service.actions, subtitle: current.service.subtitle, back: serviceBack ? () => serviceBack.click() : adjacent(-1), forward: serviceForward ? () => serviceForward.click() : adjacent(1) }
+  return { choices, roomPanel: current.roomPanel, windowActions, pageBack, serviceBack, actions: current.service.actions, subtitle: current.service.subtitle, back: serviceBack ? () => serviceBack.click() : adjacent(-1), forward: serviceForward ? () => serviceForward.click() : adjacent(1) }
 }

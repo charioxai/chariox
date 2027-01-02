@@ -87,7 +87,7 @@ test("Row 2401: Assistants window focused with stale selected key leaves 'Loadin
       await settle()
 
       assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1", "on confirmed deletion the empty composer follows the default")
-      assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
+      assert.equal(promptInput(shell.doc).placeholder, "Chief")
       assert.equal(promptInput(shell.doc).readOnly, false)
       assert.equal(shell.doc.querySelector("[data-recipient-removed]"), null)
       assert.equal(shell.doc.querySelector("[data-assistant-removed]") !== null, true, "Assistants window agrees the assistant was removed")
@@ -99,7 +99,7 @@ test("Row 2401: Assistants window focused with stale selected key leaves 'Loadin
       await shell.click('[data-assistant-item="k1/asst-1"]')
       await settle()
       assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1")
-      assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
+      assert.equal(promptInput(shell.doc).placeholder, "Chief")
       assert.equal(shell.doc.querySelector("[data-recipient-removed]") === null, true)
 
       const input = promptInput(shell.doc)
@@ -191,7 +191,7 @@ test("Row 2401: Assistants window focused with a key on an offline machine settl
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
   await settle()
   assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1")
-  assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
+  assert.equal(promptInput(shell.doc).placeholder, "Chief")
 })
 
 test("Row 2401: a stalled machine settles out of 'Loading…' once loading patience expires", async t => {
@@ -229,7 +229,7 @@ test("closing a phone floating assistant while its switched submit is in flight 
   await shell.click('.phone-assistant-menu [aria-checked="false"]')
 
   const field = promptInput(shell.doc)
-  assert.equal(field.placeholder, "Ask Scout…")
+  assert.equal(field.placeholder, "Scout")
 
   let release!: () => void
   shell.kernel.submitGate = new Promise<void>(resolve => { release = resolve })

@@ -27,6 +27,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-controls-settings { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: var(--density-gap); container-type: inline-size; }
 .terminal-os .prompt-bar .prompt-controls-settings > .prompt-settings { width: auto; flex: 1 1000 auto; min-width: 0; }
 .terminal-os .prompt-bar .prompt-recipient { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 500; padding-inline-start: var(--density-pad-block); }
+.terminal-os .prompt-bar .prompt-recipient[aria-hidden="true"] { visibility: hidden; }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-box { gap: var(--size-4); padding: var(--size-8) var(--size-10) var(--size-6) var(--size-10); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: var(--lens, color-mix(in srgb, var(--panel) 88%, transparent)); backdrop-filter: var(--frost, none); }
 .terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"] { display: none; }
 .terminal-os .prompt-plus-menu .prompt-context-ring { margin: 0; flex: 0 0 auto; }
@@ -108,7 +109,8 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls { display: contents; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-plus { order: -1; margin-left: 0; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-composer { flex: 1 1 0; align-self: center; min-height: var(--touch-target); padding: calc((var(--touch-target) - var(--prompt-composer-line-height)) / 2) calc(2 * var(--px)); white-space: nowrap; text-overflow: ellipsis; }
-.terminal-os .prompt-composer[data-composer-collapsed="true"]::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.terminal-os .prompt-bar .prompt-composer:placeholder-shown { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.terminal-os .prompt-composer[data-composer-collapsed="true"]::placeholder, .terminal-os .prompt-composer:placeholder-shown::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls-settings { display: none; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-toolbar { flex-wrap: nowrap; }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-box { display: flex; flex-direction: column; gap: var(--size-8); padding: var(--size-10) var(--size-8) var(--size-7) var(--size-12); border-radius: calc(var(--px) * 16); }

@@ -303,17 +303,22 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   const stackHasWorkChoice = hasWorkChoice || (Boolean(interactionActions) && passkeys.length > 0) || hasLiveSudo
   const subAgentTree = subAgents && subAgents.tree.root === agent.agentId && subAgentStripe(subAgents.tree) !== null ? subAgents : null
   const hasDecisionCard = Boolean(requests) || (Boolean(interactionActions) && passkeys.length > 0)
-  if (rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !subAgentTree && !requests && !usageLimit && notices.entries.length === 0) return null
+  const noOtherWork = rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !requests && !usageLimit && notices.entries.length === 0
+  if (noOtherWork && !subAgentTree) return null
   return (
     <>
       <section ref={stack} className="agent-work-stack" data-agent-work-stack data-has-work-choice={stackHasWorkChoice ? "true" : undefined} aria-label={name ? `Work for ${name}` : "Work"} tabIndex={0}>
-        {rows.filter(row => row.banner.processId).map(renderRow)}
         {subAgentTree ? <SubAgentsStripe navigator={navigator} room={agent} tree={subAgentTree.tree} onOpenSubAgent={subAgentTree.open} readOnly={readOnly} /> : null}
-        {requests}
-        {usageLimit}
-        {interactionActions ? <InteractionStripes sudoWindows={sudoWindows} passkeys={passkeys} actions={interactionActions} /> : null}
-        {!hasDecisionCard ? notices.entries.map(entry => entry.card.kind === "notice" ? <NoticeRow key={entry.key} cardId={entry.card.cardId} notice={entry.card.notice} origin={null} held={!entry.answerable} onOpenLink={() => notices.dismiss(entry)} onDismiss={() => notices.dismiss(entry)} /> : null) : null}
-        {rows.filter(row => !row.banner.processId).map(renderRow)}
+        {!noOtherWork ? (
+          <div className="agent-work-scroll" data-agent-work-scroll>
+            {rows.filter(row => row.banner.processId).map(renderRow)}
+            {requests}
+            {usageLimit}
+            {interactionActions ? <InteractionStripes sudoWindows={sudoWindows} passkeys={passkeys} actions={interactionActions} /> : null}
+            {!hasDecisionCard ? notices.entries.map(entry => entry.card.kind === "notice" ? <NoticeRow key={entry.key} cardId={entry.card.cardId} notice={entry.card.notice} origin={null} held={!entry.answerable} onOpenLink={() => notices.dismiss(entry)} onDismiss={() => notices.dismiss(entry)} /> : null) : null}
+            {rows.filter(row => !row.banner.processId).map(renderRow)}
+          </div>
+        ) : null}
       </section>
       {selected && <Overlay label={selected.label} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => inspect(null)}>
         <div className="app-popup-body" data-work-detail={selected.id}>

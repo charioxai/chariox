@@ -17,6 +17,7 @@ import { RemoteJobPolicyOption } from "./remote-job-policy.js"
 import { isPhoneSheetMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import "./press-styles.js"
 
 const edge = 8
@@ -72,6 +73,11 @@ function usePlaced(menu: React.RefObject<HTMLElement | null>, anchor: HTMLElemen
   }, [anchor, menu, below])
 }
 
+function MenuPhoneBack({ onBack }: { readonly onBack: () => void }) {
+  usePhoneScreenBack(onBack)
+  return null
+}
+
 export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, agent, transcripts, anchor, hide, onClose }: {
   readonly navigator: Navigator
   readonly target: AgentRef
@@ -108,10 +114,11 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || doc.querySelector(".agent-option-submenu")) return
       event.preventDefault()
+      event.stopPropagation()
       if (openedRef.current) { setOpened(false); configuration.current?.focus() } else { onClose(); anchor.focus() }
     }
-    doc.addEventListener("keydown", escape)
-    return () => { doc.removeEventListener("keydown", escape) }
+    doc.addEventListener("keydown", escape, true)
+    return () => { doc.removeEventListener("keydown", escape, true) }
   }, [anchor, onClose, confirmingDelete, editingInstructions])
   // A delete leaves at once and offers Undo (UI-OPTIMISTIC-01) when idle; running work asks first and names what will stop.
   const remove = () => {
@@ -136,6 +143,7 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
     return <AgentInstructionsEditor navigator={navigator} target={target} name={agent.name} host={host} onClose={() => { onClose(); anchor.focus() }} />
   }
   return createPortal(<>
+    {compact && !confirmingDelete && !editingInstructions ? <MenuPhoneBack onBack={() => { if (openedRef.current) setOpened(false); else onClose() }} /> : null}
     <div ref={menu} className="provider-menu agent-options-menu agent-row-options-menu room-agent-menu" role="menu" aria-label={`${agent.name} options`}>
       <div className="agent-option-list">
         <ActionControl action="agent.setting"><MenuRow className="agent-management-option" ref={configuration} role="menuitem" data-action="agent-configuration" aria-haspopup="menu" aria-expanded={opened} autoFocus={!compact} onClick={() => setOpened(true)} onPointerEnter={() => setOpened(true)}><span>Configuration</span><Icon name="chevron" /></MenuRow></ActionControl>

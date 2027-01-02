@@ -26,7 +26,6 @@ export const phoneServiceStyles = `
   .terminal-os .shell [data-room-window][data-phone-service-view="true"] {
     grid-template-columns: minmax(0,1fr) !important;
   }
-  .terminal-os .shell [data-room-window][data-phone-service-view="true"] > :is(.room-panel,.inner-panel-width-splitter) { display: none; }
   .terminal-os .shell [data-room-window][data-phone-service-view="true"] > .room-workspace { grid-column: 1; }
   .terminal-os .shell .room-views-layout[data-phone-service-layout] {
     display: grid; grid-template: minmax(0,1fr) / minmax(0,1fr);

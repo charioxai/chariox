@@ -1749,7 +1749,7 @@ test("1394 Wave 29: Switcher skips hidden .dock on open phone windows, marks .do
   assert.equal(dock.getAttribute("data-phone-switcher"), null, "Switcher over an open phone window must not mutate .dock")
   assert.equal(dock.inert, false)
   assert.ok(navRef.current)
-  assert.deepEqual(navRef.current.choices.map(c => c.label), ["Appearance", "Sol"])
+  assert.deepEqual(navRef.current.choices.map(c => c.label), ["Appearance"])
   assert.deepEqual(navRef.current.windowActions.map(a => a.label), ["Refresh"])
   assert.ok(navRef.current.pageBack)
   assert.match(phoneShellStyles, /:is\(\.phone-controls,\s*\.phone-bar\)\s+\[data-action="window-switcher"\]/)
@@ -3474,22 +3474,22 @@ test("1394 Wave 49: phone AgentsPanelSlot fast-taps Back, rows, section toggles,
   assert.equal(rowClicks, 1)
 })
 
-test("row 1577: phone agents panel keeps each agent row's options trigger visible, tappable, and fast-tapped without hiding status", async t => {
+test("row 1577 / 3405: phone agents panel hides permanent dots, keeps touch-height rows, and keeps fast tap without hiding status", async t => {
   const { AgentsPanelSlot } = await import("./agents-panel-slot.js")
   assert.match(
     phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-row\s*~\s*\.room-agent-menu-trigger\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/,
-    "phone Start agents panel must show each row's three-dots options trigger without hover",
+    /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-menu-trigger\s*\{\s*display:\s*none;\s*\}/,
+    "phone Start agents panel hides the hover-only three-dots trigger; press-and-hold opens the menu",
   )
   assert.match(
     phoneShellStyles,
-    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-row\s*~\s*\.room-agent-menu-trigger\s*\{[^}]*width:\s*var\(--touch-target\);[^}]*height:\s*var\(--touch-target\);/,
-    "phone Start agents panel options trigger must use the full touch target size",
+    /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-row\s*\{\s*min-height:\s*var\(--touch-target\);\s*\}/,
+    "phone Start agents panel keeps touch-target row height",
   )
   assert.match(
     phoneShellStyles,
     /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-item:is\(:hover,\s*:focus-within,\s*\.menu-open\)\s+\.room-agent-state\s*\{\s*visibility:\s*visible;\s*\}/,
-    "phone Start agents panel keeps status dot/time visible beside the dedicated options trigger column",
+    "phone Start agents panel keeps status dot/time visible",
   )
 
   const host = document.createElement("div")
@@ -5303,10 +5303,8 @@ test("1394 Wave 61: remaining shell bar chips and program windows are memoized a
   assert.deepEqual(runCalls, ["echo hi"])
 })
 
-test("1394 Wave 62: useFastTouchTap tracks all matching ancestor scrollers, PhoneRoomMenu is memoized with fast-tap, and PhoneBar menu fast-taps rows", async t => {
-  const { PhoneRoomMenu } = await import("./phone-room-menu.js")
+test("1394 Wave 62: PhoneBar menu fast-taps rows unless the list scrolls", async t => {
   const { default: PhoneBar } = await import("./phone-bar.js")
-  assert.equal((PhoneRoomMenu as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneRoomMenu must be memoized")
 
   const prevMatchMedia = window.matchMedia
   const prevRAF = window.requestAnimationFrame
@@ -5349,54 +5347,7 @@ test("1394 Wave 62: useFastTouchTap tracks all matching ancestor scrollers, Phon
     return !target.dispatchEvent(ev)
   }
 
-  // 1) PhoneRoomMenu: scrolling EITHER the inner .phone-room-menu-list OR outer .phone-room-menu sheet cancels fast tap; clean tap fires immediately.
-  const opened: string[] = []
-  let closed = 0
-  const visit = { agents: false, rootTop: 0, top: 0, row: null as string | null, opened: false }
-  const choices = [
-    { id: "c1", label: "Files", attribute: "data-room-panel", value: "files", selected: false, open: () => opened.push("files") },
-    { id: "c2", label: "Terminal", attribute: "data-room-panel", value: "terminal", selected: false, open: () => opened.push("terminal") },
-  ]
-  await act(async () => root.render(
-    <PhoneRoomMenu choices={choices} close={() => { closed += 1 }} closeTab={() => {}} visit={visit} />,
-  ))
-  const menuSheet = shellHost.querySelector<HTMLElement>(".phone-room-menu")!
-  const menuList = shellHost.querySelector<HTMLElement>(".phone-room-menu-list")!
-  const filesRow = shellHost.querySelector<HTMLButtonElement>('[data-room-menu-row="c1"]')!
-  assert.ok(menuSheet && menuList && filesRow)
-  assert.equal(menuSheet.contains(document.activeElement), false, "fresh PhoneRoomMenu defers focus off Frame 1")
-
-  let outerTop = 0
-  let innerTop = 0
-  Object.defineProperty(menuSheet, "scrollTop", { configurable: true, get: () => outerTop, set: v => { outerTop = v } })
-  Object.defineProperty(menuList, "scrollTop", { configurable: true, get: () => innerTop, set: v => { innerTop = v } })
-
   let prevented = false
-  await act(async () => {
-    fireTouch(filesRow, "touchstart", 120, 220, 161)
-    outerTop = 26
-    prevented = fireTouch(filesRow, "touchend", 120, 220, 161)
-  })
-  assert.equal(prevented, false, "scrolling outer .phone-room-menu sheet must cancel fast tap even when inner list scrollTop is 0")
-  assert.deepEqual(opened, [])
-
-  await act(async () => {
-    fireTouch(filesRow, "touchstart", 120, 220, 162)
-    innerTop = 24
-    prevented = fireTouch(filesRow, "touchend", 120, 220, 162)
-  })
-  assert.equal(prevented, false, "scrolling inner .phone-room-menu-list must cancel fast tap")
-  assert.deepEqual(opened, [])
-
-  await act(async () => {
-    fireTouch(filesRow, "touchstart", 120, 220, 163)
-    prevented = fireTouch(filesRow, "touchend", 121, 221, 163)
-  })
-  assert.equal(prevented, true, "PhoneRoomMenu row must fast-tap on clean touchend")
-  assert.deepEqual(opened, ["files"])
-  assert.equal(closed, 1)
-
-  // 2) PhoneBar .phone-bar-menu: scrolling cancels fast-tap; clean tap fires Shortcuts synchronously.
   let shortcutsCount = 0
   const desk = { id: "d1", name: "Desk 1", focusedWindowId: null, windows: [] } as unknown as Parameters<typeof PhoneBar>[0]["desk"]
   await act(async () => root.render(
@@ -12677,9 +12628,8 @@ test("1394 Wave 135: useWindowPreviews defers cloning inside [data-phone-sheet] 
   }
 })
 
-test("1394 Wave 136: useWorkRowMotion skips layout reads/animations inside hidden phone windows and PhoneRoomMenu defers cold unmount focus to rAF", async () => {
+test("1394 Wave 136: useWorkRowMotion skips layout reads/animations inside hidden phone windows", async () => {
   const { useWorkRowMotion } = await import("./use-work-row-motion.js")
-  const { PhoneRoomMenu } = await import("./phone-room-menu.js")
   const prevRAF = window.requestAnimationFrame
   const prevCAF = window.cancelAnimationFrame
   const prevMatchMedia = window.matchMedia
@@ -12742,10 +12692,6 @@ test("1394 Wave 136: useWorkRowMotion skips layout reads/animations inside hidde
     return <div ref={ref}>{rows.map(r => <div key={r.banner.id} data-banner-id={r.banner.id}>{r.banner.id}</div>)}</div>
   }
 
-  const menuMount = document.createElement("div")
-  shellHost.appendChild(menuMount)
-  const menuRoot = createRoot(menuMount)
-
   try {
     const b1 = { id: "b1", kind: "info", text: "One" } as unknown as Banner
     const b2 = { id: "b2", kind: "info", text: "Two" } as unknown as Banner
@@ -12756,22 +12702,10 @@ test("1394 Wave 136: useWorkRowMotion skips layout reads/animations inside hidde
     assert.equal(rectReads, 0, "hidden phone window banner updates must not read getBoundingClientRect")
     assert.equal(animateCalls, 0, "hidden phone window banner updates must not spawn Web Animations")
 
-    // PhoneRoomMenu cold open/close defers unmount focus restoration to rAF via deferFocus="after-transition".
-    opener.focus()
-    assert.equal(document.activeElement, opener)
-    const visit = { agents: false, rootTop: 0, top: 0, row: null, opened: false }
-    const choices = [{ id: "c1", label: "Agents", attribute: "data-room-panel", value: "agents", selected: false, open: () => {} }]
-    await act(async () => { menuRoot.render(<PhoneRoomMenu choices={choices} close={() => {}} closeTab={() => {}} visit={visit} />) })
-    const dialog = shellHost.querySelector<HTMLElement>(".phone-room-menu")!
-    dialog.focus()
-    await act(async () => { menuRoot.render(null) })
-    assert.notEqual(document.activeElement, opener, "PhoneRoomMenu cold unmount must defer opener focus to rAF")
-    flushRaf()
-    assert.equal(document.activeElement, opener, "PhoneRoomMenu unmount rAF must restore opener focus")
   } finally {
     window.Element.prototype.getBoundingClientRect = origRect
     window.Element.prototype.animate = origAnimate
-    await act(async () => { root.unmount(); menuRoot.unmount() })
+    await act(async () => { root.unmount() })
     osHost.remove()
     window.requestAnimationFrame = prevRAF
     window.cancelAnimationFrame = prevCAF

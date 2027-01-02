@@ -5,6 +5,7 @@
 import { memo, type ReactNode } from "react"
 import { assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed, personAgentKey, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { AgentDot } from "../agent-dot.js"
+import { AgentListRow } from "../agent-list-row.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { KernelStatus, rowConnectivity } from "../kernel-status.js"
@@ -105,22 +106,29 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
     <MachineName name={where.machine ?? where.room ?? ""} />{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null
   const inlineRoute = !row.worktree && routeChip !== null
   return (
-    <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`} data-match-below={matchBelow ? "true" : undefined}>
-      <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} aria-pressed={active} onPointerEnter={onWarm} onPointerDown={onWarm} onClick={onOpen}>
-        <span className="room-agent-content agents-cell-agent">
-          <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
-          <span className="room-agent-secondary" data-no-provider={noProvider ? "true" : undefined} data-inline-route={inlineRoute ? "true" : undefined} data-empty={!row.worktree && !inlineRoute && noProvider ? "true" : undefined}>
-            {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : routeChip ?? <span />}
-            <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
-          </span>
-          {!inlineRoute ? routeChip : null}
+    <AgentListRow
+      itemClassName="agents-item"
+      itemProps={{ "data-match-below": matchBelow ? "true" : undefined }}
+      action="room.open"
+      rowClassName={`inner-list-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`}
+      rowProps={{ "data-agent": personAgentKey(row), "data-status": dot, "aria-pressed": active }}
+      menuAction="agent.setting"
+      menuLabel={`Options for ${row.name}`}
+      menuOpen={menuOpen}
+      onWarm={onWarm}
+      onOpen={onOpen}
+      onMenu={onMenu}
+    >
+      <span className="room-agent-content agents-cell-agent">
+        <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
+        <span className="room-agent-secondary" data-no-provider={noProvider ? "true" : undefined} data-inline-route={inlineRoute ? "true" : undefined} data-empty={!row.worktree && !inlineRoute && noProvider ? "true" : undefined}>
+          {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : routeChip ?? <span />}
+          <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
         </span>
-        {columns}
-      </button></ActionControl>
-      {/* The Room panel's dots (room-agent-rows.tsx): it takes the time's place on hover and opens the row's menu. */}
-      <ActionControl action="agent.setting"><button type="button" className="room-agent-menu-trigger" data-action="room-agent-menu" aria-label={`Options for ${row.name}`} aria-haspopup="menu" aria-expanded={menuOpen}
-        onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onMenu?.(event.currentTarget) }}><Icon name="more-vertical" /></button></ActionControl>
-    </div>
+        {!inlineRoute ? routeChip : null}
+      </span>
+      {columns}
+    </AgentListRow>
   )
 })
 
@@ -186,44 +194,36 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
             const hasMenu = onMenu !== undefined
             const menuOpen = hasMenu && menuKey === key
             return (
-              <div key={key} className={`room-agent-item${hasMenu ? " has-agent-menu" : ""}${menuOpen ? " menu-open" : ""}`}>
-                <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row assistant-menu-row${active ? " active" : ""}`} data-assistant={key} data-status={dot} aria-pressed={active} onClick={() => onOpen?.(row)}>
-                  <span className="room-agent-content">
-                    <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}>
-                      <span className="assistant-menu-name">
-                        <strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong>
-                        {resolvedDefaultKey !== null && key === resolvedDefaultKey ? <small className="assistant-default-tag">Default</small> : null}
-                      </span>
-                      <span className="room-agent-state" data-has-time={elapsed ? "true" : undefined}>
-                        {elapsed ? <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time> : null}
-                        <AgentDot status={dot} />
-                      </span>
+              <AgentListRow
+                key={key}
+                rowClassName={`inner-list-row nav-row-compact room-agent-row assistant-menu-row${active ? " active" : ""}`}
+                rowProps={{ "data-assistant": key, "data-status": dot, "aria-pressed": active }}
+                menuLabel={hasMenu ? `Options for ${row.name}` : undefined}
+                menuOpen={menuOpen}
+                menuTriggerProps={{ "data-action": "assistant-row-menu", "data-assistant-menu-for": key }}
+                onOpen={() => onOpen?.(row)}
+                onMenu={hasMenu ? anchor => onMenu(row, anchor) : undefined}
+              >
+                <span className="room-agent-content">
+                  <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}>
+                    <span className="assistant-menu-name">
+                      <strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong>
+                      {resolvedDefaultKey !== null && key === resolvedDefaultKey ? <small className="assistant-default-tag">Default</small> : null}
                     </span>
-                    <span className="room-agent-secondary">
-                      <span className="room-agent-route agents-route">
-                        <KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
-                        <MachineName name={row.machine} />
-                      </span>
-                      <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
+                    <span className="room-agent-state" data-has-time={elapsed ? "true" : undefined}>
+                      {elapsed ? <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time> : null}
+                      <AgentDot status={dot} />
                     </span>
                   </span>
-                </button>
-                {hasMenu ? (
-                  <button
-                    type="button"
-                    className="room-agent-menu-trigger"
-                    data-action="assistant-row-menu"
-                    data-assistant-menu-for={key}
-                    aria-label={`Options for ${row.name}`}
-                    aria-haspopup="menu"
-                    aria-expanded={menuOpen}
-                    onPointerDown={event => event.stopPropagation()}
-                    onClick={event => { event.stopPropagation(); onMenu(row, event.currentTarget) }}
-                  >
-                    <Icon name="more-vertical" />
-                  </button>
-                ) : null}
-              </div>
+                  <span className="room-agent-secondary">
+                    <span className="room-agent-route agents-route">
+                      <KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
+                      <MachineName name={row.machine} />
+                    </span>
+                    <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
+                  </span>
+                </span>
+              </AgentListRow>
             )
           })}
         </div>

@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import test from "node:test"
+import { act } from "react"
+import { appears } from "./appears-test-support.js"
+import { phoneShellStyles } from "./phone-shell-styles.js"
+import { mount } from "./shell-test-support.js"
+import { terminalOsStyles } from "./styles.js"
+
+test("3407 the phone sub-agent summary ends at the pane edge and both actions keep a full touch target", async t => {
+  const executablePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+    .find((path): path is string => Boolean(path && existsSync(path)))
+  if (!executablePath) {
+    if (process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.CI === "true") assert.fail("Chromium required")
+    return t.skip("Chromium unavailable")
+  }
+  const shell = await mount(t, { compact: true, beforeStart: ({ kernel }) => {
+    kernel.unread = false
+    kernel.queuedPrompts = []
+    kernel.descendants.set("agent-1", Array.from({ length: 6 }, (_, i) => ({ id: `worker-${i}`, state: i < 2 ? "running" : "ended" })))
+  } })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  await appears(() => shell.doc.querySelector("[data-sub-agents-stripe]"), "Room shows the child agents")
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ executablePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, reducedMotion: "reduce" })
+  const styles = [...shell.doc.head.querySelectorAll("style")].map(node => node.outerHTML).join("")
+  await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}${phoneShellStyles}</style>${styles}</head>${shell.doc.body.outerHTML}</html>`)
+  const stripe = page.locator("[data-sub-agents-stripe]").first()
+  await stripe.waitFor({ state: "visible", timeout: 5000 })
+  const layout = await stripe.evaluate(async row => {
+    await Promise.all(row.getAnimations().map(animation => animation.finished))
+    const rect = row.getBoundingClientRect()
+    const pane = row.closest(".agent-pane")!.getBoundingClientRect()
+    const label = row.querySelector(".work-copy span")!
+    const targets = [...row.querySelectorAll("button")].map(button => {
+      const box = button.getBoundingClientRect()
+      return [box.bottom - 43, box.bottom - 1].every(y => button.contains(document.elementFromPoint(box.x + box.width / 2, y)))
+    })
+    return { height: rect.height, gap: pane.bottom - rect.bottom, overflow: label.scrollWidth - label.clientWidth, text: label.textContent, targets }
+  })
+  assert.equal(layout.height, 24, JSON.stringify(layout))
+  assert.ok(layout.gap >= 0 && layout.gap <= 1, JSON.stringify(layout))
+  assert.match(layout.text ?? "", /2 sub-agents running.*4 done/)
+  assert.equal(layout.overflow, 0)
+  assert.deepEqual(layout.targets, [true, true])
+
+  await shell.click("[data-phone-window-menu]")
+  await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}${phoneShellStyles}</style>${styles}</head>${shell.doc.body.outerHTML}</html>`)
+  const hidden = page.locator('[data-action="view-hidden"]')
+  await hidden.tap({ trial: true, timeout: 5000 })
+  const bounds = await hidden.evaluate(button => {
+    const box = button.getBoundingClientRect()
+    const panel = document.querySelector(".room-panel")!.getBoundingClientRect()
+    const footer = document.querySelector(".room-window-footer")!.getBoundingClientRect()
+    const prompt = document.querySelector(".prompt-bar")!.getBoundingClientRect()
+    const row = document.querySelector(".room-panel .room-agent-row")!.getBoundingClientRect()
+    const dots = document.querySelector<HTMLElement>(".room-panel .room-agent-menu-trigger")
+    const dotsStyle = dots ? getComputedStyle(dots) : null
+    const minus = document.querySelector(".room-panel [data-pane-action='hide']")
+    return {
+      height: box.height,
+      gap: prompt.top - box.bottom,
+      panelBottom: panel.bottom,
+      footerTop: footer.top,
+      rowHeight: row.height,
+      rowWidth: row.width,
+      panelWidth: panel.width,
+      dotsDisplay: dotsStyle?.display ?? "none",
+      hasMinus: Boolean(minus),
+    }
+  })
+  assert.ok(bounds.height >= 44 && bounds.gap >= 0, JSON.stringify(bounds))
+  assert.ok(bounds.panelBottom <= bounds.footerTop + 0.5, `overlay panel must end above footer: ${JSON.stringify(bounds)}`)
+  assert.ok(bounds.rowHeight >= 44, `phone agent row keeps touch height: ${JSON.stringify(bounds)}`)
+  assert.ok(bounds.rowWidth >= bounds.panelWidth - 24, `phone agent row uses full panel width: ${JSON.stringify(bounds)}`)
+  assert.equal(bounds.dotsDisplay, "none", `no permanent 3 dots on touch phone: ${JSON.stringify(bounds)}`)
+  assert.equal(bounds.hasMinus, false, `no minus button on phone agent row: ${JSON.stringify(bounds)}`)
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const wideHeight = await page.locator("[data-sub-agents-stripe]").first().evaluate(row => {
+    const rect = row.getBoundingClientRect()
+    const label = row.querySelector(".work-copy span")!
+    return { height: rect.height, overflow: label.scrollWidth - label.clientWidth }
+  })
+  assert.equal(wideHeight.height, 24, JSON.stringify(wideHeight))
+  assert.equal(wideHeight.overflow, 0, JSON.stringify(wideHeight))
+
+  // At rest and empty: one row, footer visible. Focused (keyboard up): two rows, footer hidden so no icon is cut in half. Expanded at rest (typing=false): footer stays visible.
+  await page.setViewportSize({ width: 390, height: 844 })
+  const promptBar = shell.doc.querySelector<HTMLElement>(".prompt-bar")!
+  const promptInput = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(promptBar.dataset.phoneExpanded, "false", "at rest and empty, phone prompt is one row")
+  await act(async () => { promptInput.focus() })
+  assert.equal(promptBar.dataset.phoneExpanded, "true", "focusing the phone prompt expands it to two rows so model can be chosen before typing")
+  promptBar.dataset.phoneTyping = "true"
+  await page.setContent(`<!doctype html><html data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}${phoneShellStyles}</style>${styles}</head>${shell.doc.body.outerHTML}</html>`)
+  assert.equal(await page.locator(".room-window-footer").evaluate(el => getComputedStyle(el).visibility), "hidden", "expanded phone prompt while keyboard is up hides narrow Room footer")
+  promptBar.dataset.phoneTyping = "false"
+  await page.setContent(`<!doctype html><html data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}${phoneShellStyles}</style>${styles}</head>${shell.doc.body.outerHTML}</html>`)
+  assert.equal(await page.locator(".room-window-footer").evaluate(el => getComputedStyle(el).visibility), "visible", "expanded phone prompt at rest (e.g. attached file) keeps narrow Room footer visible")
+})
+
+test("3407 sub-agent strip stays 24px above the scrolling work stack with full 44px touch targets beside a queued prompt and a running process", async t => {
+  const executablePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+    .find((path): path is string => Boolean(path && existsSync(path)))
+  if (!executablePath) {
+    if (process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.CI === "true") assert.fail("Chromium required")
+    return t.skip("Chromium unavailable")
+  }
+  const shell = await mount(t, { compact: true, beforeStart: ({ kernel }) => {
+    kernel.unread = false
+    kernel.queuedPrompts = [{ id: "queued-1", prompt: "Queued prompt" }]
+    kernel.descendants.set("agent-1", [
+      { id: "worker-1", state: "running" },
+      { id: "worker-2", state: "running" },
+    ])
+    const origSend = kernel.send.bind(kernel)
+    kernel.send = (async <T,>(req: Parameters<typeof origSend>[0]): Promise<T> => {
+      const reply = await origSend<T>(req)
+      if (reply && typeof reply === "object" && "SessionViewAttached" in reply) {
+        const state = (reply as { SessionViewAttached?: { state?: { SessionState?: Record<string, unknown> } } }).SessionViewAttached?.state?.SessionState
+        if (state) {
+          state.processes = [{
+            process_id: "p-12",
+            owner: { kind: "agent", id: "agent-1" },
+            pid: 12,
+            command: "sh",
+            resident_set_bytes: 1,
+            cpu_millis: 0,
+            age_ms: 0,
+            sampled_at_ms: 0,
+            state: { kind: "paused", reason: "memory", position: 1, command_line: "cargo test --workspace" },
+          }]
+        }
+      }
+      return reply
+    }) as typeof kernel.send
+  } })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  await appears(() => shell.doc.querySelector("[data-sub-agents-stripe]"), "Room shows the child agents")
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ executablePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, reducedMotion: "reduce" })
+  const styles = [...shell.doc.head.querySelectorAll("style")].map(node => node.outerHTML).join("")
+  await page.setContent(`<!doctype html><html data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}${phoneShellStyles}</style>${styles}</head>${shell.doc.body.outerHTML}</html>`)
+  await page.locator("[data-sub-agents-stripe]").first().waitFor({ state: "visible", timeout: 5000 })
+  const metrics = await page.evaluate(async () => {
+    const stack = document.querySelector(".agent-work-stack")!
+    const scroll = document.querySelector(".agent-work-scroll")!
+    const stripe = document.querySelector("[data-sub-agents-stripe]")!
+    await Promise.all(stripe.getAnimations().map(animation => animation.finished))
+    const label = stripe.querySelector(".work-copy span")!
+    const rows = [...scroll.querySelectorAll(".pane-work-status")]
+    const stripeBox = stripe.getBoundingClientRect()
+    const scrollBox = scroll.getBoundingClientRect()
+    const stripHits = [...stripe.querySelectorAll("button")].map(button => {
+      const box = button.getBoundingClientRect()
+      const cx = box.left + box.width / 2
+      const topHit = document.elementFromPoint(cx, box.bottom - 43)
+      const botHit = document.elementFromPoint(cx, box.bottom - 1)
+      return button.contains(topHit) && button.contains(botHit) && !scroll.contains(topHit) && !scroll.contains(botHit)
+    })
+    const rowHits = rows.map(row => {
+      const btn = row.querySelector("button")!
+      const b = btn.getBoundingClientRect()
+      return btn.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2))
+    })
+    return {
+      stripeAboveScroll: stripe.nextElementSibling === scroll && stripeBox.bottom <= scrollBox.top + 0.5,
+      stackOverflow: getComputedStyle(stack).overflowY,
+      scrollOverflow: getComputedStyle(scroll).overflowY,
+      stripeH: stripeBox.height,
+      overflow: label.scrollWidth - label.clientWidth,
+      stripHits,
+      rowCount: rows.length,
+      rowHits,
+    }
+  })
+  assert.equal(metrics.stripeAboveScroll, true, `sub-agents strip must stand directly above .agent-work-scroll: ${JSON.stringify(metrics)}`)
+  assert.equal(metrics.stackOverflow, "visible", JSON.stringify(metrics))
+  assert.equal(metrics.scrollOverflow, "auto", `multi-row work items must scroll inside .agent-work-scroll: ${JSON.stringify(metrics)}`)
+  assert.equal(metrics.stripeH, 24, JSON.stringify(metrics))
+  assert.equal(metrics.overflow, 0, JSON.stringify(metrics))
+  assert.deepEqual(metrics.stripHits, [true, true], `full 44px band (top-19 to bottom-1) must hit strip buttons and never scroll rows: ${JSON.stringify(metrics)}`)
+  assert.equal(metrics.rowCount, 2, `both process row and queued prompt row render below strip: ${JSON.stringify(metrics)}`)
+  assert.equal(metrics.rowHits.every(Boolean), true, `work rows below strip stay clickable: ${JSON.stringify(metrics)}`)
+})
+
+test("3405 / 3286 narrow and wide Room panels render the exact same agent row parts with no Waiting for line", async t => {
+  const seed = ({ kernel }: { readonly kernel: Parameters<NonNullable<NonNullable<Parameters<typeof mount>[1]>["beforeStart"]>>[0]["kernel"] }) => {
+    kernel.unread = false
+    kernel.waiting = true
+    kernel.waitingOn = { kind: "timer", detail: "timer check CI build", since_ms: Date.now() - 20_000 }
+    kernel.place = { branch: "main" }
+    kernel.moreAgents = ["builder"]
+  }
+  const structureOf = (panel: Element) => [...panel.querySelectorAll(".room-agent-item")].map(item => {
+    const walk = (el: Element): unknown => ({
+      tag: el.tagName,
+      cls: [...el.classList].sort(),
+      attrs: ["data-room-agent", "data-status", "data-action"].map(k => [k, el.getAttribute(k)]).filter(([, v]) => v !== null),
+      text: el.children.length === 0 ? el.textContent?.trim() ?? "" : undefined,
+      kids: [...el.children].map(walk),
+    })
+    return walk(item)
+  })
+  const wide = await mount(t, { compact: false, beforeStart: seed })
+  await act(async () => wide.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await wide.openRoom()
+  const narrow = await mount(t, { compact: true, beforeStart: seed })
+  await act(async () => narrow.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await narrow.openRoom()
+  await narrow.click("[data-phone-window-menu]")
+  const widePanel = wide.doc.querySelector(".room-panel")!
+  const narrowPanel = narrow.doc.querySelector(".room-panel")!
+  assert.deepEqual(structureOf(narrowPanel), structureOf(widePanel), "narrow and wide Room panels must render the exact same agent row structure")
+  for (const [label, panel] of [["wide", widePanel], ["narrow", narrowPanel]] as const) {
+    assert.equal(panel.querySelector("[data-agent-wait], .agents-wait-line"), null, `${label} panel must not render Waiting for line (3286)`)
+    assert.doesNotMatch(panel.textContent ?? "", /Waiting for|check CI build/, `${label} panel must not show wait text`)
+  }
+})

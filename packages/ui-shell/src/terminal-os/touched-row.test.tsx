@@ -36,5 +36,4 @@ test("a touched row is marked from the touch to its tap, and not once the finger
 
 test("a touched agent's row looks chosen without a transition, in the wide and in the narrow panel", () => {
   assert.match(paneStripStyles, /\n\.terminal-os \.room-agent-item > \.room-agent-row\[data-pressed\] \{ background: var\(--surface-selected\);[^}]*transition: none; \}/)
-  assert.match(paneStripStyles, /\.inner-panel-collapsed \.room-agent-row:is\(\.active, \[data-pressed\]\) \{/)
 })

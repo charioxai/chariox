@@ -52,7 +52,7 @@ test("Row 1671: deleting a focused agent renders one shell Undo toast, leaves .r
   const shellRoot = () => shell.doc.querySelector<HTMLElement>(".terminal-os .shell")!
 
   await shell.click("[data-room-agent='agent-2']")
-  assert.equal(promptInput().placeholder, "Message agent-2…", "selecting agent-2 targets it in the Prompt bar")
+  assert.equal(promptInput().placeholder, "agent-2", "selecting agent-2 targets it in the Prompt bar")
 
   await act(async () => {
     shell.navigator.prompts.deleteAgentWithUndo({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-2" })
@@ -75,15 +75,15 @@ test("Row 1671: deleting a focused agent renders one shell Undo toast, leaves .r
   assert.equal(shell.doc.querySelector(".agents-panel [data-agent*='agent-2']"), null, "Agents panel hides agent-2 immediately during Undo")
 
   // Prompt bar immediately switches away from the deleted agent during the Undo window.
-  assert.notEqual(promptInput().placeholder, "Message agent-2…", "Prompt bar must not stay addressed to the deleted agent")
-  assert.equal(promptInput().placeholder, "Message reviewer…", "Prompt bar switches immediately to the remaining Room agent")
+  assert.notEqual(promptInput().placeholder, "agent-2", "Prompt bar must not stay addressed to the deleted agent")
+  assert.equal(promptInput().placeholder, "reviewer", "Prompt bar switches immediately to the remaining Room agent")
 
   // Clicking Undo brings the agent back in both panels and clears the floating toast.
   await shell.click("[data-action='undo-delete']")
   assert.equal(shell.doc.querySelectorAll("[data-undo-delete]").length, 0, "Undo dismisses the toast")
   assert.equal(shellRoot().dataset.hasToast, undefined, "clearing the Undo toast leaves data-has-toast unset")
   assert.ok(shell.doc.querySelector("[data-room-agent='agent-2']"), "Undo restores agent-2 in the Room panel")
-  assert.equal(promptInput().placeholder, "Message agent-2…", "Undo restores the deleted agent's focus")
+  assert.equal(promptInput().placeholder, "agent-2", "Undo restores the deleted agent's focus")
 })
 
 test("Undo keeps a different agent the person chose after deleting the focused one", async t => {
@@ -99,7 +99,7 @@ test("Undo keeps a different agent the person chose after deleting the focused o
   await shell.click("[data-room-agent='agent-3']")
   await shell.click("[data-action='undo-delete']")
   assert.ok(shell.doc.querySelector("[data-room-agent='agent-2']"))
-  assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "Message agent-3…")
+  assert.equal(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "agent-3")
 })
 
 test("Row 1671: deleting the last two agents keeps one Undo toast and sends the next prompt to the first assistant", async t => {

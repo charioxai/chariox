@@ -11,7 +11,7 @@ import { phoneShellStyles } from "./phone-shell-styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
 import { RoomAgentRows } from "./room-agent-rows.js"
 
-test("row 1823: collapsed Room sidebar and rows without a menu keep desktop working spinners animating", async t => {
+test("row 1823: open phone panel and rows without a menu keep desktop working spinners animating", async t => {
   assert.match(
     paneStripStyles,
     /\.room-agent-item\.has-agent-menu:is\(:hover, :focus-within, \.menu-open\)\s+\.room-agent-state\s*\{\s*visibility:\s*hidden;\s*\}/,
@@ -24,8 +24,8 @@ test("row 1823: collapsed Room sidebar and rows without a menu keep desktop work
   )
   assert.match(
     paneStripStyles,
-    /\.inner-panel-collapsed\s+\.room-agent-item\.has-agent-menu:is\(:hover, :focus-within, \.menu-open\)\s+\.room-agent-state\s+\.agent-dot\s*\{\s*animation-play-state:\s*running;\s*\}/,
-    "collapsed Room sidebar keeps .room-agent-state visible and must resume animation-play-state: running",
+    /\.room-agent-item\.has-agent-menu:is\(:hover, :focus-within, \.menu-open\)\s+\.room-agent-state\s+\.agent-dot\s*\{\s*animation-play-state:\s*running;\s*\}/,
+    "touch screens keep .room-agent-state visible and must resume animation-play-state: running",
   )
   assert.match(
     prototypeStyles,
@@ -103,7 +103,7 @@ test("row 1823: collapsed Room sidebar and rows without a menu keep desktop work
           active={true}
           menuOpen={false}
         />
-        <div className="inner-panel-collapsed">
+        <div className="room-panel">
           <RoomAgentRows
             navigator={{} as never}
             kernelId={"k1" as never}
@@ -117,7 +117,6 @@ test("row 1823: collapsed Room sidebar and rows without a menu keep desktop work
             transcripts={{}}
             selected="a1"
             deskActive={true}
-            collapsed={true}
             reveal={() => {}}
           />
         </div>
@@ -133,8 +132,8 @@ test("row 1823: collapsed Room sidebar and rows without a menu keep desktop work
   const panelAgentItem = host.querySelector(".agents-item")!
   assert.equal(panelAgentItem.classList.contains("has-agent-menu"), true, "Agents panel Room rows with ⋮ trigger keep has-agent-menu")
 
-  const collapsedNamed = host.querySelector(".inner-panel-collapsed [data-room-agent='a1']")!.closest(".room-agent-item")!
-  assert.equal(collapsedNamed.classList.contains("has-agent-menu"), true, "named Room row keeps has-agent-menu for expanded sidebar")
-  const collapsedPending = host.querySelector(".inner-panel-collapsed [data-room-agent='a2']")!.closest(".room-agent-item")!
-  assert.equal(collapsedPending.classList.contains("has-agent-menu"), false, "unnamed pending Room row has no ⋮ trigger")
+  const named = host.querySelector(".room-panel [data-room-agent='a1']")!.closest(".room-agent-item")!
+  assert.equal(named.classList.contains("has-agent-menu"), true, "named Room row keeps has-agent-menu for expanded sidebar")
+  const pending = host.querySelector(".room-panel [data-room-agent='a2']")!.closest(".room-agent-item")!
+  assert.equal(pending.classList.contains("has-agent-menu"), false, "unnamed pending Room row has no ⋮ trigger")
 })

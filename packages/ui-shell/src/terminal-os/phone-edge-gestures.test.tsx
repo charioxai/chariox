@@ -143,11 +143,11 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
     })
     const home = async (expectedDraft = draft) => {
       await act(async () => { swipe(doc.querySelector(".phone-home-edge")!, 907, 680) })
-      assert.equal(field().placeholder, "Message reviewer…")
+      assert.equal(field().placeholder, "reviewer")
       assert.equal(field().value, expectedDraft)
     }
     await shell.openRoom()
-    assert.equal(field().placeholder, "Message reviewer…")
+    assert.equal(field().placeholder, "reviewer")
     if (draft) await type(draft)
     await home()
     if (source !== "room") {
@@ -167,7 +167,7 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
     assert.deepEqual(sends.map(send => [send.session_id, send.target_agent_id, send.prompt]), [["room-1", "agent-1", text]])
     await home("")
     await shell.openRoom()
-    assert.equal(field().placeholder, "Message reviewer…")
+    assert.equal(field().placeholder, "reviewer")
     assert.equal(field().value, "")
   })
 }
@@ -247,7 +247,7 @@ test("1586 hiding a person's default Assistant sends their home prompt to their 
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
 
   const field = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
-  assert.equal(field().placeholder, "Ask Second…", "home prompt targets the first visible Assistant directly")
+  assert.equal(field().placeholder, "Second", "home prompt targets the first visible Assistant directly")
   kernel.startedPromptId = "visible-fallback-turn"
   const start = kernel.requests.length
   await act(async () => {
@@ -1050,3 +1050,127 @@ test("row 2405: compact non-PhoneSheet useChoiceMenu dropdown (BrowserAudioPill 
   assert.equal(host.dataset.phoneOverlay, undefined, "data-phone-overlay clears once dropdown unmounts")
   assert.equal(shell.dataset.phoneWindow, undefined, "home swipe returned to Desk")
 })
+
+test("Room opens its own panel on the phone and returns focus after dismissal", async t => {
+  const shell = await mount(t, { ...kiosk, beforeStart: codexConfigured })
+  const { doc, kernel } = shell
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  const panel = doc.querySelector<HTMLElement>(".room-shell > .room-panel")!
+  assert.ok(panel.hidden)
+  const trigger = doc.querySelector<HTMLButtonElement>("[data-phone-window-menu]")!
+  trigger.focus()
+  await act(async () => trigger.click())
+  assert.equal(panel.hidden, false)
+  assert.ok(panel.contains(doc.activeElement))
+  const agentRow = panel.querySelector<HTMLButtonElement>('[data-room-agent]')!
+  assert.ok(agentRow)
+  assert.equal(panel.querySelector('[data-pane-action="hide"]'), null, "narrow Room panel uses the normal agent row without a minus button")
+
+  // Press-and-hold on an agent row opens the row's menu (with Hide) without closing the overlay panel.
+  await act(async () => {
+    const down = new doc.defaultView!.Event("pointerdown", { bubbles: true, cancelable: true })
+    Object.assign(down, { pointerType: "touch", pointerId: 7, clientX: 80, clientY: 160 })
+    agentRow.dispatchEvent(down)
+  })
+  await new Promise(resolve => setTimeout(resolve, 480))
+  await act(async () => {
+    const up = new doc.defaultView!.Event("pointerup", { bubbles: true, cancelable: true })
+    Object.assign(up, { pointerType: "touch", pointerId: 7, clientX: 80, clientY: 160 })
+    agentRow.dispatchEvent(up)
+    agentRow.click()
+  })
+  assert.equal(panel.hidden, false, "releasing a press-and-hold must not close the overlay panel")
+  assert.ok(doc.querySelector('.room-agent-menu [data-action="hide-agent"]'), "press-and-hold opens the agent menu with Hide")
+
+  // Escape closes only RoomAgentMenu and leaves the overlay panel open.
+  await act(async () => {
+    doc.activeElement?.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  assert.equal(doc.querySelector(".room-agent-menu"), null, "Escape closes the agent menu")
+  assert.equal(panel.hidden, false, "Escape while agent menu is open leaves the overlay panel open")
+
+  // Opening the menu again then focusing the prompt bar closes both the overlay panel and the portaled menu.
+  await act(async () => {
+    agentRow.dispatchEvent(new doc.defaultView!.MouseEvent("contextmenu", { bubbles: true, cancelable: true }))
+  })
+  assert.ok(doc.querySelector(".room-agent-menu"), "contextmenu reopens the agent menu")
+  const promptInputEarly = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => { promptInputEarly.focus() })
+  assert.equal(panel.hidden, true, "focusing the prompt bar closes the overlay panel")
+  assert.equal(doc.querySelector(".room-agent-menu"), null, "closing the overlay panel closes any open agent menu too")
+
+  await act(async () => trigger.click())
+  await shell.click(".room-panel-backdrop")
+  assert.equal(panel.hidden, true)
+  assert.equal(doc.activeElement, trigger)
+  await act(async () => trigger.click())
+  await shell.click(".room-panel [data-room-agent]")
+  assert.equal(panel.hidden, true)
+  assert.equal(doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.placeholder, "reviewer")
+
+  await act(async () => trigger.click())
+  assert.equal(panel.hidden, false)
+  const promptInput = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => { promptInput.focus() })
+  assert.equal(panel.hidden, true, "focusing the prompt bar closes the open overlay panel")
+  assert.equal(doc.activeElement, promptInput, "closing on prompt-bar focus keeps focus on the message input")
+})
+
+test("opening and closing RoomAgentMenu on a wide desktop window does not mutate browser history", async t => {
+  const shell = await mount(t, { compact: false, beforeStart: codexConfigured })
+  const { doc, kernel } = shell
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  const historyBefore = doc.defaultView!.history.length
+  const menuTrigger = doc.querySelector<HTMLButtonElement>(".room-panel [data-action='room-agent-menu']")!
+  assert.ok(menuTrigger)
+  await act(async () => menuTrigger.click())
+  assert.ok(doc.querySelector(".room-agent-menu"), "desktop agent menu opens")
+  assert.equal(doc.defaultView!.history.length, historyBefore, "opening RoomAgentMenu on desktop must not push browser history")
+  await act(async () => {
+    doc.activeElement?.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+  })
+  assert.equal(doc.querySelector(".room-agent-menu"), null, "Escape closes desktop agent menu")
+  assert.equal(doc.defaultView!.history.length, historyBefore, "closing RoomAgentMenu on desktop must not mutate browser history")
+})
+
+for (const standalone of [false, true]) {
+  test(`3405 phone More switches Workflow views in a ${standalone ? "Workflow window" : "Room"} without adding the panel to Back history`, async t => {
+    const { doc, kernel, click, openRoom } = await mount(t, { ...kiosk, beforeStart: codexConfigured })
+    const previous = globalThis.ResizeObserver
+    const observer = class { observe() {} unobserve() {} disconnect() {} }
+    Object.assign(globalThis, { ResizeObserver: observer })
+    Object.assign(doc.defaultView!, { ResizeObserver: observer })
+    t.after(() => { Object.assign(globalThis, { ResizeObserver: previous }) })
+    await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+    await openRoom()
+    await click("[data-phone-window-menu]")
+    await click('[data-action="create-room-workflow"]')
+    await appears(() => doc.querySelector("[data-open-related-workflow]"), "Room opens the new workflow")
+    if (standalone) await click("[data-open-related-workflow]")
+    const active = () => [...doc.querySelectorAll(".room-shell")].at(-1)!
+    await appears(() => active().querySelector(".workflow-view-tabs"), "workflow views mounted")
+    const more = async (label: string) => {
+      await click('[aria-label="More window actions"]')
+      const item = [...doc.querySelectorAll<HTMLButtonElement>(".phone-bar-menu [role=menuitem]")].find(button => button.textContent === label)
+      assert.ok(item && !item.disabled, `More offers ${label}`)
+      await act(async () => item.click())
+    }
+    const heading = () => active().querySelector(".workflow-surface-page h3")?.textContent
+    for (const name of ["Runs", "Live", "Code"]) {
+      await more(name)
+      assert.equal(heading(), name)
+      if (name === "Code") assert.equal(active().querySelector(".workflow-code-page pre")?.textContent, "export default {}")
+    }
+    await click("[data-phone-window-menu]")
+    await click(".room-panel-backdrop")
+    await more("Back")
+    assert.equal(active().querySelector(".room-panel-backdrop"), null)
+    assert.equal(heading(), "Live")
+    await more("Forward")
+    assert.equal(heading(), "Code")
+    await more("Canvas")
+    assert.ok(active().querySelector(".workflow-canvas-shell:not([hidden])"))
+  })
+}

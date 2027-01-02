@@ -266,13 +266,13 @@ test("Undo returns focus to the last agent even when an empty Room is in front",
   await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
   await shell.openRoom()
   await shell.openRoom("room-empty")
-  assert.equal(input(shell).placeholder, "Message reviewer…")
+  assert.equal(input(shell).placeholder, "reviewer")
   await act(async () => {
     shell.navigator.prompts.deleteAgentWithUndo({ kernelId: kernel.kernelId, sessionId: "room-1", agentId: "agent-1" })
   })
   assert.equal(input(shell).placeholder, "Ask an assistant…")
   await shell.click("[data-action='undo-delete']")
-  assert.equal(input(shell).placeholder, "Message reviewer…")
+  assert.equal(input(shell).placeholder, "reviewer")
 })
 
 test("an empty Room explains how to add an agent when the machine cannot create an assistant", async t => {

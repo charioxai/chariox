@@ -122,6 +122,7 @@ export class FakeKernel implements KernelLink {
   stopStartsNext = false
   /** The prompt the kernel has running for the first agent; the Stop receipt names prompt-1. */
   activePrompt: string | null = "prompt-1"
+  queuedPrompts = [{ id: "queued-1", prompt: "Queued prompt" }]
   /** Holds every answer, as a kernel still connecting does. */
   silent: Promise<void> | null = null
   /** Refuses every request at once, as a kernel whose request queue for this browser is full does (target_backpressure). */
@@ -414,7 +415,7 @@ export class FakeKernel implements KernelLink {
     const sessionState = recordedKernelReply("session-state")
     sessionState.SessionState.room_workflows = roomWorkflows
     sessionState.SessionState.viewer_owns_room = this.viewerOwnsRoom
-    sessionState.SessionState.session = { id: roomId, ...(this.roomPinned === null ? {} : { pinned: this.roomPinned }), alias: fresh?.alias ?? this.renamedTo ?? "Release", workflow_runs: this.workflowRuns, active_interactions: this.interactions, ...(this.agentDefaults ? { agent_defaults: this.agentDefaults } : {}), agents: [{ id: agentId, alias: fresh ? "starter" : "reviewer", provider: "codex", model: "demo-model", effort: "medium", ...this.agentSettings, ...(this.worktree ? { directory: this.worktree, worktree_id: this.worktree } : {}), ...(this.agentDefaults ? { effort: this.agentDefaults.effort } : {}), ...(this.usageLimitStop ? { usage_limit_stop: this.usageLimitStop } : {}) }, ...this.moreAgents.map(agent => ({ id: agent, alias: agent, provider: "codex", model: "demo-model", ...(this.otherUsageLimitStops.has(agent) ? { usage_limit_stop: this.otherUsageLimitStops.get(agent) } : {}) }))].filter(agent => !this.removedIds.has(agent.id) && !this.isSubAgent(agent.id)), prompt_states: { [agentId]: { active_prompt: this.activePrompt ? { id: this.activePrompt, status: "Running" } : null, queued_prompts: [{ id: "queued-1", prompt: "Queued prompt" }] } } }
+    sessionState.SessionState.session = { id: roomId, ...(this.roomPinned === null ? {} : { pinned: this.roomPinned }), alias: fresh?.alias ?? this.renamedTo ?? "Release", workflow_runs: this.workflowRuns, active_interactions: this.interactions, ...(this.agentDefaults ? { agent_defaults: this.agentDefaults } : {}), agents: [{ id: agentId, alias: fresh ? "starter" : "reviewer", provider: "codex", model: "demo-model", effort: "medium", ...this.agentSettings, ...(this.worktree ? { directory: this.worktree, worktree_id: this.worktree } : {}), ...(this.agentDefaults ? { effort: this.agentDefaults.effort } : {}), ...(this.usageLimitStop ? { usage_limit_stop: this.usageLimitStop } : {}) }, ...this.moreAgents.map(agent => ({ id: agent, alias: agent, provider: "codex", model: "demo-model", ...(this.otherUsageLimitStops.has(agent) ? { usage_limit_stop: this.otherUsageLimitStops.get(agent) } : {}) }))].filter(agent => !this.removedIds.has(agent.id) && !this.isSubAgent(agent.id)), prompt_states: { [agentId]: { active_prompt: this.activePrompt ? { id: this.activePrompt, status: "Running" } : null, queued_prompts: this.queuedPrompts } } }
     sessionState.SessionState.agent_activity = { [agentId]: { unread_idle_output: this.unread, waiting: this.waiting, working: this.working, ...(this.agentLiveness ? { liveness: this.agentLiveness } : {}), ...(this.lastCompletedTurnOutcome ? { last_completed_turn: { turn_id: "turn-1", outcome: this.lastCompletedTurnOutcome } } : {}) } }
     for (const agent of sessionState.SessionState.session.agents) if (this.archivedIds.has(agent.id)) (agent as { archived?: boolean }).archived = true
     for (const agent of sessionState.SessionState.session.agents) if (this.hiddenIds.has(agent.id)) (agent as { hidden?: boolean }).hidden = true
@@ -489,6 +490,7 @@ export class FakeKernel implements KernelLink {
       return { WorkflowDesignOpAccepted: { session: sessionState.SessionState.session, event: { session_id: roomId, origin_client_id: value.origin_client_id, op_id: value.op_id, kernel_sequence: 1, op: value.op } } } as T
     }
     if ("GetSessionState" in request) return sessionState as T
+    if ("ExportWorkflowCodeSource" in request) return { WorkflowCodeSourceExported: { export: { source: "export default {}" } } } as T
     if ("ListWorkflows" in request) return { WorkflowsListed: { workflows: this.createdWorkflows } } as T
     // The kernel's answer to whoever is responsible for a workflow: it fills in the agent's label and clears a notice, then tells the Room.
     if ("SetWorkflowResponsible" in request) {
