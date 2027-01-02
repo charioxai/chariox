@@ -255,8 +255,9 @@ impl KernelRuntimeState {
                     Ok(Ok(())) => {
                         // Every expiry tells the parent, even with no pending message. Stop
                         // the child first; a failed parent delivery must not keep it running.
-                        // Leave the receipt unfinished on failure so the next tick retries.
-                        self.send_limit_ended_notice(deadline).await?;
+                        // The event commits durably in line and delivers in the background;
+                        // pending inbox delivery retries on the lifecycle sweep if needed.
+                        self.schedule_limit_ended_notice(deadline)?;
                         let stopped = self
                             .owned
                             .durable_state_store

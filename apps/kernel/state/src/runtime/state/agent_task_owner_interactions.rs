@@ -405,7 +405,7 @@ impl KernelRuntimeState {
                 && (self.owned.blocked_task_is_open(&task)?
                     || self.owned.fresh_usage_stop(&task).is_some())
             {
-                Box::pin(self.announce_blocked_task(&task)).await?;
+                self.schedule_blocked_task_notice(&task)?;
             }
             return Ok(());
         }
@@ -510,8 +510,6 @@ impl KernelRuntimeState {
                 interaction,
             )
             .await?;
-        // The agent that holds the card is told; a card nobody above can hold is the person's.
-        self.announce_child_decision(&task.room_id, &id).await?;
         let notification = self.notify_owner_if_theirs(&task, &id);
         let state = self.as_kernel();
         let room_id = task.room_id.clone();

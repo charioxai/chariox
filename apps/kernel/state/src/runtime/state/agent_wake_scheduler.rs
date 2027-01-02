@@ -283,6 +283,9 @@ impl KernelRuntimeState {
         // and writes outside/inbox events synchronously; keep it beside the wake
         // loop, one pass at a time, so due wakes never wait on it.
         let mut process_waits = tokio::task::JoinSet::new();
+        // Agent tree publication reads every non-ended Room and its descendants;
+        // keep it beside the wake loop, one pass at a time, so due wakes never wait on it.
+        let mut tree_publication = tokio::task::JoinSet::new();
         let mut recovered = false;
         let mut worker_recovered = false;
         loop {
@@ -320,7 +323,11 @@ impl KernelRuntimeState {
                 orphan_sweep.spawn(async move { state.end_orphaned_sub_agents().await });
             }
             step.enter("agent tree publication");
-            self.publish_changed_agent_trees();
+            while tree_publication.try_join_next().is_some() {}
+            if tree_publication.is_empty() {
+                let state = self.clone();
+                tree_publication.spawn_blocking(move || state.publish_changed_agent_trees());
+            }
             step.enter("watched process recovery");
             if !worker_recovered {
                 worker_recovered = self
@@ -1072,6 +1079,16 @@ impl KernelRuntimeState {
             state.close_cards_following(&wake);
             let _ = Box::pin(state.deliver_agent_inbox(&room, &agent)).await;
             state.refresh_wake_projection(&room);
+        });
+    }
+
+    /// Runs one recipient's inbox delivery in background task work, deduplicated per `(room, agent)`
+    /// so neither the wake scheduler nor the lifecycle sweep waits inline on turn admission.
+    pub fn schedule_inbox_delivery(&self, room: String, agent: String) {
+        self.spawn_task_work(format!("inbox:{room}:{agent}"), move |state| async move {
+            let delivered = Box::pin(state.deliver_agent_inbox(&room, &agent)).await;
+            let _ = state.owned.session_snapshot(&room);
+            delivered
         });
     }
 
