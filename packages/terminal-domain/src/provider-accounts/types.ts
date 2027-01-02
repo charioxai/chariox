@@ -53,6 +53,7 @@ export interface ProviderAccountView {
   readonly plan: string | null
   readonly managementUrl: string | null
   readonly preferredLoginMethod: string | null
+  readonly pendingRenamePeers: readonly string[]
 }
 export interface ProviderAccountsGroup {
   readonly provider: string

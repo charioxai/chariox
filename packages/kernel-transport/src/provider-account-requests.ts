@@ -44,8 +44,20 @@ export function importNativeProviderAccountProfileRequest(
   return { ImportNativeProviderAccountProfile: { provider } }
 }
 
-export function renameProviderAccountProfileRequest(provider: string, accountProfile: string, label: string) {
-  return { RenameProviderAccountProfile: { provider, account_profile: accountProfile, label } }
+export function renameProviderAccountProfileRequest(
+  provider: string,
+  accountProfile: string,
+  label: string,
+  everywhere?: boolean,
+) {
+  return {
+    RenameProviderAccountProfile: {
+      provider,
+      account_profile: accountProfile,
+      label,
+      ...(everywhere !== undefined ? { everywhere } : {}),
+    },
+  }
 }
 
 export function setDefaultProviderAccountProfileRequest(provider: string, accountProfile: string) {

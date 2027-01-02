@@ -2,14 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Everything the person reads about copying a login and unlocking the Vault for it. A wording change is an edit here.
 import { providerFamilyName } from "../launch/provider-catalog.js"
-import type { ProviderAccountCopyOffer } from "./copy.js"
 
 export const copyWording = {
-  /** The Settings row that copies a login from another machine. */
-  offer: (offer: ProviderAccountCopyOffer) => `Copy the ${providerName(offer.provider)} login "${offer.label}" from ${offer.source_label}`,
-  copied: (offer: ProviderAccountCopyOffer) => `${providerName(offer.provider)} login "${offer.label}" copied from ${offer.source_label}`,
-  copying: "Copying…",
-  copyFailed: "Login copy failed. Reconnect the source machine and retry.",
+  copying: "Setting up…",
+  copyFailed: "Could not set up the account on that machine. Reconnect it and try again.",
   unlock: {
     /** The Vault window's and Settings' own unlock, which names the machine it opens. */
     machineLabel: (machine: string) => `Vault passphrase of ${machine}`,

@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import { createStore, setProviderRegistry, type OutlineKernel } from "@chariox/terminal-domain"
+import { clearProviderRegistry, createStore, setProviderRegistry, type OutlineKernel } from "@chariox/terminal-domain"
 import { providerAccountsResource, ProviderAccountsRegistry } from "@chariox/terminal-domain/provider-accounts"
 import { Accounts } from "./settings-accounts.js"
 
@@ -19,8 +19,8 @@ async function show(t: { after: (fn: () => Promise<void>) => void }, preferred: 
     backends: [],
     hosts_third_party_models: false,
     login_methods: [
-      { value: "terminal", label: "Claude subscription" },
-      { value: "setup_token", label: "Claude setup token (1 year)", only_when_preferred: true },
+      { value: "terminal", label: "Claude (this machine)" },
+      { value: "setup_token", label: "Claude (other machines)", only_when_preferred: true },
     ],
     reports_usage_meters: true,
   }])
@@ -59,7 +59,7 @@ const addAccount = async (host: HTMLElement) => {
 test("row 1596: a machine that prefers Claude's setup token offers it first for a new account, and starts that sign-in", async t => {
   const { host, sent } = await show(t, "setup_token")
   const form = await addAccount(host)
-  const choice = form.querySelector<HTMLSelectElement>('select[aria-label="Sign in with"]')!
+  const choice = form.querySelector<HTMLSelectElement>('select[aria-label="Sign-in"]')!
   assert.deepEqual([...choice.options].map(option => option.value), ["setup_token", "terminal"])
   assert.equal(choice.value, "setup_token")
   const name = form.querySelector<HTMLInputElement>('input[aria-label="Name"]')!
@@ -76,8 +76,8 @@ test("row 1596: a machine that prefers Claude's setup token offers it first for 
 test("row 1596: on the person's own computer a new Claude account keeps the subscription sign-in and no other choice", async t => {
   const { host } = await show(t, undefined)
   const form = await addAccount(host)
-  assert.equal(form.querySelector('select[aria-label="Sign in with"]'), null)
-  assert.match(form.textContent!, /Claude subscription/)
+  assert.equal(form.querySelector('select[aria-label="Sign-in"]'), null)
+  assert.match(form.textContent!, /Claude \(this machine\)/)
   assert.doesNotMatch(form.textContent!, /setup token/)
 })
 
@@ -88,7 +88,7 @@ test("row 1596: on the person's own computer a signed-in Claude account offers t
   await act(async () => { document.querySelector<HTMLElement>('[data-account-action="sign-in"]')!.click() })
   await settle()
   const dialog = document.querySelector<HTMLElement>("[data-account-login]")!
-  const choice = dialog.querySelector<HTMLSelectElement>('select[aria-label="Sign in with"]')!
+  const choice = dialog.querySelector<HTMLSelectElement>('select[aria-label="Sign-in"]')!
   assert.deepEqual([...choice.options].map(option => option.value), ["terminal", "setup_token"])
   assert.equal(choice.value, "terminal")
   await act(async () => { choice.value = "setup_token"; choice.dispatchEvent(new window.Event("change", { bubbles: true })) })
@@ -253,12 +253,11 @@ test("row 2585: account rows with Sign-in not checked (unknown) offer an inline 
     "clicking inline Sign in starts provider login for antigravity",
   )
 
-  // Menu keeps unknown accounts usable for default/copy actions.
+  // Default account hides the redundant "Use by default" menu item ("Default" is already shown on the row).
   await act(async () => { host.querySelector<HTMLElement>('[data-settings-account="codex-1"] [data-action="account-options"]')!.click() })
   await settle()
-  const useDefaultItem = document.querySelector<HTMLButtonElement>('[data-account-action="default"]')
-  assert.equal(useDefaultItem !== null, true)
-  assert.equal(useDefaultItem?.getAttribute("data-tooltip"), null, "unknown account stays usable in options menu")
+  assert.equal(document.querySelector<HTMLButtonElement>('[data-account-action="default"]'), null, "default account hides Use by default")
+  assert.ok(document.querySelector<HTMLButtonElement>('[data-account-action="sign-in"]'), "Sign in remains in menu")
 })
 
 test("row 2585: Sign-in not checked inline Sign in button is disabled while disconnected", async t => {
@@ -294,4 +293,164 @@ test("row 2585: expired and error rows keep inline Sign in while authenticated o
       `${authState} row must render an inline Sign in button`,
     )
   }
+})
+
+test("row 3288: optional AddDialog name, push-only Use on another machine menu, Change it everywhere switch ticked on, no bottom copy section, deduplicated email & pending peers", async t => {
+  setProviderRegistry([{ id: "claude", display_name: "Claude", backends: [], hosts_third_party_models: false }])
+  const secondKernel = { id: "k2", name: "Studio Mac", connectivity: { state: "connected", protocol: 1159 } } as unknown as OutlineKernel
+  const profiles = [{
+    owner_user_id: "owner",
+    provider: "claude",
+    profile_id: "claude-alice",
+    label: "alice@one.example",
+    origin: "default",
+    is_default: true,
+    auth_state: "authenticated",
+    identity_summary: "alice@one.example",
+    plan: "Max",
+    pending_rename_peers: ["Studio Mac"],
+  }]
+  const sent: Record<string, unknown>[] = []
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1159 } }, k2: { link: { state: "ready", protocol: 1159 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles }))
+      return () => {}
+    }) as never,
+    requestKernel: (async (_kernel: unknown, request: Record<string, unknown>) => {
+      sent.push(request)
+      if ("CreateProviderAccountProfile" in request) {
+        return { ProviderAccountProfile: { profile: { ...profiles[0], profile_id: "claude-2", label: "claude2", origin: "chariox_created", is_default: false, pending_rename_peers: [] } } }
+      }
+      if ("StartProviderLogin" in request) {
+        return { ProviderLoginStarted: { login: { provider: "claude", account_profile: "claude-2", login_id: "login-2", login_kind: "terminal" } } }
+      }
+      if ("RenameProviderAccountProfile" in request) {
+        const req = request.RenameProviderAccountProfile as { label: string }
+        return { ProviderAccountProfile: { profile: { ...profiles[0], label: req.label } } }
+      }
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles } }
+      return {}
+    }) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); registry.close(); host.remove() })
+  await act(async () => { root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel, secondKernel]} kernel={kernel} />) })
+  await settle()
+
+  // 1. No bottom "Copy login from another machine" section.
+  assert.doesNotMatch(host.textContent!, /Copy login from another machine/)
+  // 2. Identical email omitted from subtitle, pending rename peer shown quietly (no alert role) and clears automatically when resolved/removed.
+  const rowEl = host.querySelector('[data-settings-account="claude-alice"]')!
+  const rowText = rowEl.textContent ?? ""
+  assert.equal((rowText.match(/alice@one\.example/g) ?? []).length, 1, "email identical to label must not repeat in subtitle")
+  const pendingNote = rowEl.querySelector("[data-account-pending-renames]")!
+  assert.ok(pendingNote, "pending rename peer must be visible on the row")
+  assert.equal(pendingNote.getAttribute("role"), null, "pending rename note must stay quiet without alert role")
+  assert.match(pendingNote.textContent ?? "", /Studio Mac/)
+
+  // Simulate peer returning or being removed -> pending_rename_peers clears automatically with no user action.
+  const accountsModel = registry.forKernel(kernel.id, (await import("@chariox/terminal-domain/dist/provider-accounts/model.js")).ProviderAccountsModel)
+  await act(async () => { accountsModel.show([{ ...profiles[0], pending_rename_peers: [] } as never]) })
+  await settle()
+  assert.equal(host.querySelector('[data-settings-account="claude-alice"] [data-account-pending-renames]'), null, "pending note disappears by itself once machine returns or is removed")
+  await act(async () => { accountsModel.show(profiles as never) })
+  await settle()
+
+  // 3. AddDialog allows blank Name with concise "Optional" placeholder.
+  await act(async () => { host.querySelector<HTMLElement>('[data-account-provider="claude"] [data-action="add-account"]')!.click() })
+  await settle()
+  const form = document.querySelector<HTMLFormElement>("form[data-add-account]")!
+  const nameInput = form.querySelector<HTMLInputElement>('input[aria-label="Name"]')!
+  assert.equal(nameInput.required, false, "AddDialog Name must be optional")
+  assert.equal(nameInput.placeholder, "Optional", "AddDialog Name placeholder stays short for 390px phone")
+  const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]')!
+  assert.equal(submitBtn.disabled, false, "Add & sign in must be enabled with blank Name")
+  await act(async () => { form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await settle()
+  assert.deepEqual(sent.find(r => "CreateProviderAccountProfile" in r), { CreateProviderAccountProfile: { provider: "claude", label: "" } })
+  // Close login dialog
+  await act(async () => { document.querySelector<HTMLButtonElement>("[data-account-login] button")?.click() })
+  await settle()
+
+  // 4. AccountMenu hides "Use by default" on the default account, keeps Sign in, uses "Use on another machine", and Rename has "Change it everywhere" ticked ON.
+  await act(async () => { host.querySelector<HTMLElement>('[data-action="account-options"]')!.click() })
+  await settle()
+  const menuEl = document.querySelector("[data-account-menu]")!
+  assert.equal(menuEl.querySelector('[data-account-action="default"]'), null, "default account omits Use by default")
+  assert.ok(menuEl.querySelector('[data-account-action="sign-in"]'), "Sign in stays in menu")
+  const copyBtn = menuEl.querySelector<HTMLButtonElement>('[data-account-action="copy"]')!
+  assert.equal(copyBtn.textContent, "Use on another machine")
+  await act(async () => { menuEl.querySelector<HTMLElement>('[data-account-action="rename"]')!.click() })
+  await settle()
+  const renameForm = document.querySelector<HTMLFormElement>("[data-account-menu] form")!
+  assert.match(renameForm.textContent!, /Change it everywhere/)
+  assert.doesNotMatch(renameForm.textContent!, /confirmation modal|connected machines/i)
+  const sw = renameForm.querySelector<HTMLInputElement>('input[role="switch"][data-account-rename-everywhere]')!
+  assert.equal(sw.checked, true, "Change it everywhere must be ticked ON from the start")
+  const saveBtn = renameForm.querySelector<HTMLButtonElement>('button[data-action="save-account-rename"]')!
+  assert.ok(saveBtn.classList.contains("ds-button") && saveBtn.type === "submit", "rename Save uses design-system Button with type=submit")
+  const renameInput = renameForm.querySelector<HTMLInputElement>('input[name="label"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(renameInput), "value")!.set!.call(renameInput, "Work Claude")
+    renameInput.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await act(async () => { renameForm.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await settle()
+  assert.deepEqual(
+    sent.find(r => "RenameProviderAccountProfile" in r),
+    { RenameProviderAccountProfile: { provider: "claude", account_profile: "claude-alice", label: "Work Claude", everywhere: true } },
+  )
+
+  // 5. Toggling "Change it everywhere" OFF sends everywhere: false.
+  await act(async () => { host.querySelector<HTMLElement>('[data-action="account-options"]')!.click() })
+  await settle()
+  await act(async () => { document.querySelector<HTMLElement>('[data-account-action="rename"]')!.click() })
+  await settle()
+  const renameForm2 = document.querySelector<HTMLFormElement>("[data-account-menu] form")!
+  const sw2 = renameForm2.querySelector<HTMLInputElement>('input[role="switch"][data-account-rename-everywhere]')!
+  assert.equal(sw2.checked, true, "reopening Rename starts ticked ON again")
+  await act(async () => { sw2.click() })
+  assert.equal(sw2.checked, false)
+  const renameInput2 = renameForm2.querySelector<HTMLInputElement>('input[name="label"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(renameInput2), "value")!.set!.call(renameInput2, "Local Claude")
+    renameInput2.dispatchEvent(new window.Event("input", { bubbles: true }))
+  })
+  await act(async () => { renameForm2.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })) })
+  await settle()
+  assert.deepEqual(
+    sent.filter(r => "RenameProviderAccountProfile" in r).at(-1),
+    { RenameProviderAccountProfile: { provider: "claude", account_profile: "claude-alice", label: "Local Claude", everywhere: false } },
+  )
+})
+
+test("row 3288: group headings show Antigravity, Claude, Codex, OpenCode on first render before provider registry loads", async (t) => {
+  clearProviderRegistry()
+  const profiles = [
+    { owner_user_id: "owner", provider: "antigravity", profile_id: "ag1", label: "alice", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+    { owner_user_id: "owner", provider: "claude", profile_id: "cl1", label: "alice", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+    { owner_user_id: "owner", provider: "codex", profile_id: "cx1", label: "alice", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+    { owner_user_id: "owner", provider: "opencode", profile_id: "oc1", label: "alice", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+  ]
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1159 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles }))
+      return () => {}
+    }) as never,
+    requestKernel: (async () => ({ ProviderAccountProfilesListed: { profiles } })) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  await act(async () => {
+    root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />)
+  })
+  await settle()
+  const headings = [...host.querySelectorAll<HTMLElement>("[data-account-provider] h3.settings-window-section")].map(el => el.textContent?.trim())
+  assert.deepEqual(headings, ["Antigravity", "Claude", "Codex", "OpenCode"])
 })

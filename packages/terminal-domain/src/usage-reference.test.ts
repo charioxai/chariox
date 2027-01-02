@@ -495,6 +495,37 @@ test("row 536: validates AccountUsageSummary.top_agents and formats three active
   assert.match(rows[0]!.detail, /50% · 12% window · 50k tok/)
 })
 
+test("row 3288 / 2949: providerUsageView deduplicates identical email label and accountTopAgentsView never exposes raw agent IDs", async () => {
+  const { accountTopAgentsView } = await import("./usage-consumption-view.js")
+  const emailAccount = {
+    ...meterAccount,
+    account_id: "claude-alice",
+    provider: "claude",
+    label: "alice@one.example",
+    identity_summary: "alice@one.example",
+    auth_state: "authenticated",
+    services: [],
+    kernelId: kernelId("k"),
+    kernelName: "Home",
+    usage: { availability: "available", meters: [] },
+  }
+  const view = providerUsageView([emailAccount])[0]!.accounts[0]!
+  assert.equal(view.name, "alice@one.example", "identical label and identity_summary must not repeat")
+
+  const summary = {
+    unit_kind: "subscription" as const,
+    total_tokens: 1000,
+    tokens_per_hour: 1000,
+    rate_window_secs: 3600,
+    top_agents: [
+      { session_id: "r1", agent_id: "agent-deadbeef1234", is_assistant: true, share_percent: 60, total_tokens: 600, tokens_per_hour: 600 },
+      { session_id: "r2", agent_id: "agent-cafebabe5678", is_assistant: false, share_percent: 40, total_tokens: 400, tokens_per_hour: 400 },
+    ],
+  }
+  const rows = accountTopAgentsView(summary)
+  assert.deepEqual(rows.map(r => r.label), ["Deleted assistant", "Deleted agent"])
+})
+
 test("row 1095: provider usage tracks per-account observedAtMs, monotonic revision, unknown != fresh, and refreshes only when stale", async () => {
   const { accountUsageFreshness, isAccountUsageStale } = await import("./usage-reference.js")
   const { accountUsageReadingView } = await import("./usage-consumption-view.js")

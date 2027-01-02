@@ -131,7 +131,8 @@ export function accountTopAgentsView(summary: AccountUsageSummary | undefined): 
     const entry = topAgents[i]!
     const agent = entry.agent_label?.trim()
     const room = entry.session_alias?.trim()
-    const label = agent && room && agent !== room ? `${agent} (${room})` : (agent || room || entry.agent_id)
+    const deletedFallback = entry.is_assistant ? "Deleted assistant" : "Deleted agent"
+    const label = agent && room && agent !== room ? `${agent} (${room})` : (agent || room || deletedFallback)
     let detail = fmtPct(entry.share_percent)
     if (isSub) {
       if (typeof entry.window_percent === "number") detail = `${detail} · ${fmtPct(entry.window_percent)} window`

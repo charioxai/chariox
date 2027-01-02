@@ -35,7 +35,9 @@ export function providerUsageView(accounts: readonly NamedUsageAccount[]): reado
     for (const copy of copies) for (const meter of copy.usage.meters ?? []) {
       if (meterText(meter) !== null && (!meters.has(meter.meter_id) || meters.get(meter.meter_id)!.observed_at_ms < meter.observed_at_ms)) meters.set(meter.meter_id, meter)
     }
-    return { provider: account.provider, key, name: [account.label, account.identity_summary?.trim()].filter(Boolean).join(" · "), kernelName: [...new Set(copies.map(copy => copy.kernelName))].sort().join(", "),
+    const identity = account.identity_summary?.trim()
+    const distinctIdentity = identity && identity.toLowerCase() !== account.label.trim().toLowerCase() ? identity : null
+    return { provider: account.provider, key, name: [account.label, distinctIdentity].filter(Boolean).join(" · "), kernelName: [...new Set(copies.map(copy => copy.kernelName))].sort().join(", "),
       status: accountStatus(signedIn ?? account),
       statusTitle: [...new Set(copies.flatMap(copy => copy.services.filter(service => service.auth_state === "authenticated").map(service => service.label)))].sort().join(", "),
       meters: [...meters.values()].sort((a, b) => (a.window_duration_minutes ?? Number.MAX_SAFE_INTEGER) - (b.window_duration_minutes ?? Number.MAX_SAFE_INTEGER) || a.meter_id.localeCompare(b.meter_id)).map(meter => ({

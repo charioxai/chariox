@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ShellLink } from "./shell-link.js"
-import { useCompact } from "./use-compact.js"
 // Settings → Accounts: a kernel's provider accounts grouped by provider, with each one's sign-in state and Default.
 // The kernel owns the accounts; the domain's account model keeps one list per kernel, so the last list shows at once
 // when the section reopens or the kernel changes and the kernel's answer replaces it in place.
@@ -11,11 +10,11 @@ import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 
 import {
   kernelEntrySupportsUsageAlert,
-  type AccountUsageFreshness, type AccountUsageSummary, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountCopyOffer, type ProviderAccountIdentity, type ProviderAccountsRegistry, type ProviderAccountView, type ProviderLoginStart, type ProviderLoginState, type UsageAlertRule, type UsageAlertUnit, type VaultEntry,
+  type AccountUsageFreshness, type AccountUsageSummary, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountIdentity, type ProviderAccountsRegistry, type ProviderAccountView, type ProviderLoginStart, type ProviderLoginState, type UsageAlertRule, type UsageAlertUnit, type VaultEntry,
   providerFamilyName,
 } from "@chariox/terminal-domain"
 import {
-  copyWording, providerLoginMenuText, providerLoginVaultEntries, providerLoginVaultOrigin, providerAccountFailure, kernelSupportsProviderLoginMethod, providerAccountProviders, providerLoginMethodOptions, providerPreferredLoginMethod, ProviderLoginSession,
+  providerLoginMenuText, providerLoginVaultEntries, providerLoginVaultOrigin, providerAccountFailure, kernelSupportsProviderLoginMethod, providerAccountProviders, providerLoginMethodOptions, providerPreferredLoginMethod, ProviderLoginSession,
 } from "@chariox/terminal-domain/provider-accounts"
 import { accountTopAgentsView, accountUsageReadingView } from "@chariox/terminal-domain/dist/usage-consumption-view.js"
 import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-accounts/model.js"
@@ -55,7 +54,11 @@ export type AccountsServices = {
   readonly setUsageViewerOpen?: (open: boolean) => void
 }
 
-const providerLabel = (provider: string) => providerFamilyName(provider)
+const providerLabel = (provider: string) => {
+  const registered = providerFamilyName(provider)
+  if (registered !== provider) return registered
+  return provider === "opencode" ? "OpenCode" : `${provider.charAt(0).toUpperCase()}${provider.slice(1)}`
+}
 const reason = (error: unknown) => providerAccountFailure(error)
 const EXPIRED_LOGIN_PATTERN = /(?:^|[^a-z])(?:expired|time(?:d\s*out|\s*out))(?![a-z])/i
 const DUPLICATE_ACCOUNT_PATTERN = /\balready (?:signed in|authenticated) as\b/i
@@ -101,23 +104,17 @@ export const Accounts = memo(function Accounts({ services, kernels, kernel }: { 
 
 const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels, now }: { readonly services: AccountsServices; readonly kernel: OutlineKernel; readonly kernels: readonly OutlineKernel[]; readonly now: number }) {
   useProviderRegistry()
-  const phone = useCompact()
-  const [copyList, setCopyList] = useState(false)
   const { notify } = services
   const connected = outlineKernelIsConnected(kernel)
   const connecting = outlineKernelIsConnecting(kernel)
   const model = services.registry.forKernel(kernel.id, ProviderAccountsModel)
   const state = useStore(model.state)
-  const copies = services.registry.copiesForKernel(kernel.id, ProviderAccountCopyModel)
-  const copyState = useStore(copies.state)
   const vaultEntries = useStore(services.registry.entriesForKernel(kernel.id).state).entries
   const [menu, setMenu] = useState<{ readonly account: ProviderAccountView; readonly trigger: HTMLElement } | null>(null)
   const [dialog, setDialog] = useState<Dialog | null>(null)
   // The list comes from the kernel resource feed (remembered first, then every change the kernel pushes): nothing here reads it.
   const receivedList = useRef(false)
   if (state.phase === "ready") receivedList.current = true
-  // Background discovery keeps the last list; only an explicit refresh reports a failure.
-  useEffect(() => { if (connected) void copies.refresh().catch(error => reportBackgroundReadError("accounts.copy-offers", error)) }, [copies, connected])
   // Refresh this machine's usage when opened, selected, connected, or returned to focus if the reading is stale or unknown.
   useEffect(() => {
     if (!connected) return
@@ -127,15 +124,6 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
     return () => document.removeEventListener("visibilitychange", onVisible)
   }, [connected, kernel.id, services.refreshStaleUsageKernel])
 
-  const startCopy = async (offer: ProviderAccountCopyOffer) => {
-    const outcome = await copies.copy(offer)
-    if (outcome.kind === "failed") notify(outcome.message)
-    if (outcome.kind === "source_locked") {
-      const source = kernels.find(entry => entry.id === offer.source_kernel_id)
-      if (source) { setCopyList(false); services.openVault(source) }
-      else notify(`Unlock the Vault on ${offer.source_label} and try again.`)
-    }
-  }
   const copyTargets = kernels.filter(entry => entry.id !== kernel.id && outlineKernelIsConnected(entry))
   const copyAccountTo = async (account: ProviderAccountView, targetKernelId: string) => {
     const target = kernels.find(entry => entry.id === targetKernelId)
@@ -155,21 +143,21 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
     )
     const match = offered()
     if (!match) {
-      notify(`${account.identity.label} is not available to copy to ${target.name}.`)
+      notify(`${account.identity.label} is not available to use on ${target.name}.`)
       return
     }
-    // A locked or new receiving Vault holds the copy until its owner opens it there; this window shows the source kernel.
+    // A locked or new receiving Vault holds the setup until its owner opens it there; this window shows the source kernel.
     const stopWatching = targetCopies.state.subscribe(() => { if (offered()?.status === "waiting") { stopWatching(); services.openVault(target) } })
     const outcome = await targetCopies.copy(match.offer).finally(stopWatching)
-    if (outcome.kind === "copied") notify(`Copied ${account.identity.label} to ${target.name}.`)
+    if (outcome.kind === "copied") notify(`${account.identity.label} is now ready on ${target.name}.`)
     else if (outcome.kind === "failed") notify(outcome.message)
     else if (outcome.kind === "source_locked") services.openVault(kernel)
     else if (outcome.kind === "busy") {
-      // This login's copy to that kernel already started earlier in this window.
+      // Setting up this account on that machine already started earlier in this window.
       const status = offered()?.status
       if (status === "waiting") services.openVault(target)
-      else if (status === "copied") notify(`${account.identity.label} is already copied to ${target.name}.`)
-      else if (status === "copying") notify(`${account.identity.label} is still being copied to ${target.name}.`)
+      else if (status === "copied") notify(`${account.identity.label} is already ready on ${target.name}.`)
+      else if (status === "copying") notify(`Setting up ${account.identity.label} on ${target.name}…`)
     }
   }
   const loaded = receivedList.current || state.providers.length > 0 || state.phase === "ready"
@@ -182,16 +170,6 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
     else if (choice === "remove") setDialog({ kind: "remove", account: account.identity })
     else setDialog({ kind: "login", account: account.identity, method: null, preferredMethod: account.preferredLoginMethod, askMethod: providerLoginMethodOptions(account.identity.provider, account.preferredLoginMethod).length > 1, begin: method => model.signIn(account.identity, methodFor(kernel, method)) })
   }
-  const offers = <>
-      <h3 className="settings-window-section">Copy login from another machine</h3>
-      <button type="button" className="button-secondary settings-accounts-refresh" data-action="refresh-copy-logins" disabled={!connected} onClick={() => { void copies.refresh().catch(() => notify("Could not refresh available logins. Try again.")) }}>Refresh available logins</button>
-      {copyState.offers.length === 0 ? <p className="settings-accounts-note">Connect another machine of your account with a signed-in provider to copy its login here.</p> : null}
-      {copyState.offers.map(({ offer, status }) => (
-        <button key={`${offer.source_kernel_id}:${offer.provider}:${offer.account_profile}`} type="button" className="nav-row" data-action={status === "waiting" ? "open-copy-vault" : "copy-login"} data-copy-offer={offer.account_profile} disabled={status === "copying" || status === "copied"} onClick={() => { if (status === "waiting") { setCopyList(false); services.openVault(kernel) } else void startCopy(offer) }}>
-          <Icon name="vault" /><span>{status === "waiting" ? `Waiting for you to unlock the Vault on ${kernel.name}` : status === "copying" ? copyWording.copying : status === "copied" ? copyWording.copied(offer) : copyWording.offer(offer)}</span>
-        </button>
-      ))}
-  </>
   return (
     <>
       {groups.map(provider => {
@@ -212,8 +190,6 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
           </section>
         )
       })}
-      {phone ? <><button type="button" className="nav-row settings-phone-action" data-action="phone-copy-logins" onClick={event => {event.currentTarget.focus(); setCopyList(true)}}><span>Copy login from another machine</span><Icon name="chevron" /></button>
-        {copyList && <Overlay label={`Copy login to ${kernel.name}`} className="phone-service-section settings-window" onClose={() => setCopyList(false)}>{offers}</Overlay>}</> : offers}
       <p className="settings-accounts-note">The default account is used for new agents. Running agents keep their account.</p>
       {menu ? (() => {
         const usageKey = `${kernel.id}:${menu.account.identity.provider}:${menu.account.identity.profile_id}`
@@ -233,7 +209,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
               : undefined
         return <AccountMenu trigger={menu.trigger} name={menu.account.identity.label} chosen={menu.account.chosen} usable={menu.account.authState === "authenticated" || (menu.account.chosen && menu.account.authState === "unknown")} alert={alert} alertUnit={alertUnit} copyTargets={copyTargets} onChoose={choice => choose(menu.account, choice)} onCopyTo={targetId => { const account = menu.account; setMenu(null); void copyAccountTo(account, targetId) }} onClose={() => setMenu(null)}
           onSetAlert={saveAccountAlert}
-          onRename={label => { const account = menu.account; setMenu(null); void model.rename(account.identity, label).catch(error => reportUiError("accounts.rename", error)) }} />
+          onRename={(label, everywhere) => { const account = menu.account; setMenu(null); void model.rename(account.identity, label, everywhere).catch(error => reportUiError("accounts.rename", error)) }} />
       })() : null}
       {dialog?.kind === "add" ? <AddDialog model={model} kernel={kernel} provider={dialog.provider} onClose={() => setDialog(null)} onStarted={(account, login, method) => {
         let current = account
@@ -261,7 +237,11 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
 
 function signInLine(account: ProviderAccountView): string {
   switch (account.authState) {
-    case "authenticated": return ["Signed in", account.identitySummary?.trim(), account.plan?.trim()].filter(Boolean).join(" · ")
+    case "authenticated": {
+      const identity = account.identitySummary?.trim()
+      const distinctIdentity = identity && identity.toLowerCase() !== account.identity.label.trim().toLowerCase() ? identity : null
+      return ["Signed in", distinctIdentity, account.plan?.trim()].filter(Boolean).join(" · ")
+    }
     case "expired": return "Sign-in expired"
     case "not_configured": return account.identity.provider === "opencode" ? "Not signed in · Free models available" : "Sign-in required"
     case "error": return "Sign-in failed"
@@ -292,6 +272,7 @@ const AccountRow = memo(function AccountRow({ account, connected, summary, fresh
                 </small>
               ) : null}
               {alertLine ? <small className="settings-account-usage" data-account-usage-alert>{alertLine}</small> : null}
+              {account.pendingRenamePeers.length > 0 ? <small className="settings-account-pending" data-account-pending-renames>{`Name change waiting for ${account.pendingRenamePeers.join(", ")}`}</small> : null}
             </span>
             {(account.chosen || account.managementUrl || needsSignIn) ? (
               <span className="settings-account-meta">
@@ -331,15 +312,20 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
   const accounts = useStore(model.state).providers
   const methods = providerLoginMethodOptions(provider, providerPreferredLoginMethod(accounts, provider))
   const chosen = methods.find(entry => entry.value === method) ?? methods[0]!
-  const canSubmit = connected && supported && Boolean(label.trim()) && !busy
+  const canSubmit = connected && supported && !busy
   const submit = (event: FormEvent) => {
     event.preventDefault()
     const name = label.trim()
-    if (!canSubmit || !name) return
+    if (!canSubmit) return
     setError(null)
     setBusy(true)
     model.add({ provider, label: name, method: methodFor(kernel, chosen.value) })
-      .then(login => onStarted({ provider, profile_id: login.account_profile, label: name }, login, chosen.value))
+      .then(login => {
+        const listed = model.state.get().providers
+          .find(group => group.provider === provider)?.accounts
+          .find(entry => entry.identity.profile_id === login.account_profile)?.identity.label
+        onStarted({ provider, profile_id: login.account_profile, label: name || listed || providerLabel(provider) }, login, chosen.value)
+      })
       .catch(failure => { reportUiError("accounts.add", failure); setError(reason(failure)); setBusy(false) })
   }
   return (
@@ -349,10 +335,10 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
           <label className="room-setup-row"><span className="room-setup-label">Provider</span>
             <select className="ui-select" aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null); setError(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
           <label className="room-setup-row"><span className="room-setup-label">Name</span>
-            <input className="ui-input" aria-label="Name" data-autofocus required disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
-          <label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
+            <input className="ui-input" aria-label="Name" placeholder="Optional" data-autofocus disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
+          <label className="room-setup-row"><span className="room-setup-label">Sign-in</span>
             {methods.length > 1
-              ? <select className="ui-select" aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
+              ? <select className="ui-select" aria-label="Sign-in" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
               : <span className="settings-account-fixed">{chosen.label}</span>}</label>
         </div>
         {error ? <p className="settings-account-error" role="alert" data-add-account-error>{error}</p> : null}
@@ -431,8 +417,8 @@ const LoginDialog = memo(function LoginDialog({ model, account, method: initial,
     <Overlay label="Sign in" className="app-popup settings-account-popup" layer="app-popup-layer" onClose={close}>
       <div className="app-popup-body" data-account-login>
         {!started ? (
-          <div className="room-setup-list"><label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
-            <select className="ui-select" aria-label="Sign in with" value={method} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select></label></div>
+          <div className="room-setup-list"><label className="room-setup-row"><span className="room-setup-label">Sign-in</span>
+            <select className="ui-select" aria-label="Sign-in" value={method} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select></label></div>
         ) : session ? <LoginBody key={attempt} session={session} entries={providerLoginVaultEntries(vaultEntries, providerLoginVaultOrigin(account.provider, method) ?? "")} onSignedIn={signedIn} />
           : startError ? <p role="alert">{startError}</p>
             : <LoginWaiting text="Starting sign-in…" />}
