@@ -131,23 +131,11 @@ impl KernelRuntimeState {
                     self.owned
                         .project_prompt_provider_requires_resolution(&session, &run)
                 });
-            let run_not_running = provider_run_id
-                .map(|id| {
-                    self.owned.provider_store.get_run(id).map_or(true, |run| {
-                        run.state() != crate::provider::ProviderRunState::Running
-                    })
-                })
-                .unwrap_or_else(|| {
-                    self.owned
-                        .provider_store
-                        .get_run_for_agent(session_id, agent_id)
-                        .is_none_or(|run| run.state() != crate::provider::ProviderRunState::Running)
-                });
             if run_stale {
                 self.retire_stale_local_run_after_turn_end(session_id, agent_id)
                     .await;
             }
-            if run_stale || needs_resolution || run_not_running {
+            if run_stale || needs_resolution {
                 completion.completion.started_next = self
                     .advance_project_queued_prompt_after_settlement(session_id, agent_id)
                     .await;

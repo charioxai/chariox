@@ -1254,6 +1254,9 @@ async fn row2885_run_ends_right_after_answer_before_queued_advance_takes_message
     // Program ends right after its answer, before settlement calls queued advance.
     retire_departing_run(&owned, &fx.room);
 
+    // Low-level queued-advance leaves Turn 2 deferred (started_next=None) so
+    // provider_prompt_settlement_runtime runs Turn 1 post-settlement hooks before
+    // promoting Turn 2 once via advance_project_queued_prompt_after_settlement.
     let completion = fx
         .runtime
         .complete_local_prompt_with_queued_advance_if_matches(
@@ -1267,6 +1270,21 @@ async fn row2885_run_ends_right_after_answer_before_queued_advance_takes_message
         .expect("settlement must not fail when run ended right after answer")
         .expect("first turn must still complete when run ended right after answer");
     assert_eq!(completion.completion.completed.id(), fx.first.id());
+    assert!(
+        completion.completion.started_next.is_none(),
+        "Turn 2 must not be promoted before Turn 1 post-settlement hooks run"
+    );
+    assert!(
+        provider_inputs_containing(&fx.runtime, text).is_empty(),
+        "Turn 2 must not be dispatched before post-settlement promotion"
+    );
+
+    let promoted = fx
+        .runtime
+        .advance_project_queued_prompt_after_settlement(&fx.room, &fx.target)
+        .await
+        .expect("post-settlement promotion launches replacement run once");
+    assert_eq!(promoted.id(), queued.id());
 
     let fresh = owned
         .provider_store

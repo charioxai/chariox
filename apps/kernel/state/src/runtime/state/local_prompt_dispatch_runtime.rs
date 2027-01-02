@@ -879,23 +879,37 @@ impl KernelRuntimeState {
                     // handoff once, for that run.
                     owned.end_runs_whose_idle_process_exited(Some(&current.provider_run_id));
                 }
-                if reroutes == MAX_REROUTES {
+                let is_parked = !current.steering
+                    && owned
+                        .provider_store
+                        .get_run(&current.provider_run_id)
+                        .is_ok_and(|run| run.state() == crate::provider::ProviderRunState::Parked);
+                if reroutes == MAX_REROUTES && !is_parked {
                     break;
                 }
-                let rerouted = match self.dispatch_off_finished_turn_substitute(&current).await? {
-                    Some(rerouted) => Some(rerouted),
-                    None => match self.dispatch_off_refused_run(&current).await? {
+                let rerouted = if reroutes == MAX_REROUTES {
+                    self.dispatch_off_ended_run(&current).await?
+                } else {
+                    match self.dispatch_off_finished_turn_substitute(&current).await? {
                         Some(rerouted) => Some(rerouted),
-                        None => match self.dispatch_off_stale_run(&current).await? {
+                        None => match self.dispatch_off_refused_run(&current).await? {
                             Some(rerouted) => Some(rerouted),
-                            None => self.dispatch_off_ended_run(&current).await?,
+                            None => match self.dispatch_off_stale_run(&current).await? {
+                                Some(rerouted) => Some(rerouted),
+                                None => self.dispatch_off_ended_run(&current).await?,
+                            },
                         },
-                    },
+                    }
                 };
                 match rerouted {
                     Some(rerouted) => {
-                        reroutes += 1;
+                        if rerouted.provider_run_id != current.provider_run_id {
+                            reroutes += 1;
+                        }
                         current = rerouted;
+                        if is_parked && reroutes == MAX_REROUTES {
+                            break;
+                        }
                     }
                     None => break,
                 }

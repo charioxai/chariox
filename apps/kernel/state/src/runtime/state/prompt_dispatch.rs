@@ -2148,6 +2148,24 @@ impl KernelRuntimeState {
                     target_agent_id,
                     &completion_result,
                 )?;
+                let mut completion_result = completion_result;
+                let run_still_running = owned_provider_run_id
+                    .as_deref()
+                    .and_then(|id| owned.provider_store.get_run(id).ok())
+                    .or_else(|| {
+                        owned
+                            .provider_store
+                            .get_run_for_agent(session_id, target_agent_id)
+                    })
+                    .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Running);
+                if completion_result.started_next.is_none() && !run_still_running {
+                    completion_result.started_next =
+                        Box::pin(self.advance_project_queued_prompt_after_settlement(
+                            session_id,
+                            target_agent_id,
+                        ))
+                        .await;
+                }
                 self.spawn_workflow_prompt_dispatches(
                     owned.workflow_maybe_start_next_queued_prompt(session_id),
                 );
