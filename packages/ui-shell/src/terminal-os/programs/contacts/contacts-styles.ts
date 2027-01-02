@@ -670,6 +670,9 @@ ${contactAvatarStyles}
   padding: calc(var(--px) * 10) calc(var(--px) * 14);
   min-height: calc(var(--px) * 44);
 }
+.terminal-os .contacts-field-input[type="tel"] {
+  font-variant-numeric: tabular-nums;
+}
 .terminal-os .contacts-field-textarea {
   min-height: calc(var(--px) * 84);
   resize: vertical;
@@ -740,6 +743,7 @@ ${contactAvatarStyles}
   background: var(--surface-selected);
   color: var(--ink);
   font-weight: 550;
+  font-variant-numeric: tabular-nums;
 }
 .terminal-os .contacts-import-badge[data-action="create"] {
   background: color-mix(in srgb, var(--accent) 16%, var(--panel));
