@@ -118,6 +118,7 @@ impl SessionService {
         Ok(workflow.add_node(node))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_workflow_node_owned_with_origin(
         &mut self,
         session_id: &str,

@@ -292,6 +292,7 @@ fn local_daemon_protocol_workflow_code_shape_is_versioned() {
             workflow_id: None,
             warnings: Vec::new(),
         }],
+        for_a_guest: None,
         created_at_ms: 1_000,
         updated_at_ms: 2_000,
     };

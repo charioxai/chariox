@@ -153,7 +153,8 @@ impl KernelRuntimeState {
                 (result, session)
             }
             LocalDaemonRequest::CreateAgentWorkflow(request) => {
-                let result = owned.workflow_create_from_agent(request, &caller_user_id);
+                let result =
+                    owned.workflow_create_from_agent(request, &caller_user_id, for_a_guest);
                 let session = result.as_ref().ok().and_then(workflow_response_session);
                 (result, session)
             }
@@ -166,56 +167,38 @@ impl KernelRuntimeState {
                 None,
             ),
             LocalDaemonRequest::ApplyWorkflowCode(request) => {
-                let session_id = request.session_id.clone();
-                let res = self
-                    .execute_workflow_code_apply_request(
-                        request,
-                        &caller_user_id,
-                        caller_metaagent_id.as_deref(),
-                    )
-                    .await;
-                if let Ok(LocalDaemonResponse::WorkflowCodeApplied { ref result, .. }) = res.0 {
-                    owned.session_store.write().set_workflow_code_for_a_guest(
-                        &session_id,
-                        &result.apply.workflow_id,
-                        for_a_guest,
-                        true,
-                    );
-                }
-                res
+                self.execute_workflow_code_apply_request(
+                    request,
+                    &caller_user_id,
+                    caller_metaagent_id.as_deref(),
+                    for_a_guest,
+                )
+                .await
             }
             LocalDaemonRequest::ApplyWorkflowCodeArtifact(request) => {
                 self.execute_workflow_code_artifact_apply_request(
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await
             }
             LocalDaemonRequest::RunWorkflowCode(request) => {
-                let session_id = request.session_id.clone();
-                let res = self
-                    .execute_workflow_code_run_request(
-                        request,
-                        &caller_user_id,
-                        caller_metaagent_id.as_deref(),
-                    )
-                    .await;
-                if let Ok(LocalDaemonResponse::WorkflowCodeRun { ref result, .. }) = res.0 {
-                    owned.session_store.write().set_workflow_code_for_a_guest(
-                        &session_id,
-                        &result.apply.apply.workflow_id,
-                        for_a_guest,
-                        true,
-                    );
-                }
-                res
+                self.execute_workflow_code_run_request(
+                    request,
+                    &caller_user_id,
+                    caller_metaagent_id.as_deref(),
+                    for_a_guest,
+                )
+                .await
             }
             LocalDaemonRequest::RunWorkflowCodeArtifact(request) => {
                 self.execute_workflow_code_artifact_run_request(
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await
             }
@@ -289,6 +272,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await,
                 None,
@@ -298,6 +282,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await,
                 None,
@@ -312,7 +297,7 @@ impl KernelRuntimeState {
             LocalDaemonRequest::RebuildWorkflowCodeSource(request) => {
                 let session_id = request.session_id.clone();
                 let result = self
-                    .execute_workflow_code_source_rebuild_request(request)
+                    .execute_workflow_code_source_rebuild_request(request, for_a_guest)
                     .await;
                 if matches!(
                     result,
@@ -331,6 +316,7 @@ impl KernelRuntimeState {
                         request,
                         &caller_user_id,
                         caller_metaagent_id.as_deref(),
+                        for_a_guest,
                     )
                     .await;
                 let session = result.as_ref().ok().and_then(workflow_response_session);
@@ -361,6 +347,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await,
                 None,
@@ -375,6 +362,7 @@ impl KernelRuntimeState {
                     request,
                     &caller_user_id,
                     caller_metaagent_id.as_deref(),
+                    for_a_guest,
                 )
                 .await,
                 None,

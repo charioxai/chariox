@@ -481,6 +481,8 @@ pub struct WorkflowApplyContext<'a> {
     pub run_endpoint: Option<Option<&'a str>>,
     pub run_queue: Option<&'a str>,
     pub withhold_user_scope: bool,
+    pub for_a_guest: bool,
+    pub legacy_guest: bool,
     pub authorize: &'a (dyn Fn() -> Result<(), DaemonError> + Send + Sync),
 }
 
@@ -507,6 +509,8 @@ pub fn workflow_registry_apply_result(
         run_endpoint,
         run_queue,
         withhold_user_scope,
+        for_a_guest,
+        legacy_guest: _,
         authorize,
     } = context;
 
@@ -551,11 +555,12 @@ pub fn workflow_registry_apply_result(
         &definition,
         &caller_user_id,
         controlled_by_metaagent_id.as_deref(),
+        for_a_guest,
     )? {
         reused
     } else {
         crate::app::KernelSessionService::with_authorization(app, authorize)
-            .apply_workflow_code_definition_for_registry(
+            .apply_workflow_code_definition_for_registry_with_origin(
                 session_id,
                 &definition,
                 &limits,
@@ -563,6 +568,7 @@ pub fn workflow_registry_apply_result(
                 controlled_by_metaagent_id,
                 name,
                 registry_source,
+                Some(for_a_guest),
             )?
     };
     Ok((
@@ -587,6 +593,7 @@ fn find_reusable_registry_workflow_copy(
     definition: &crate::workflow_code::WorkflowCodeDefinition,
     caller_user_id: &str,
     controlled_by_metaagent_id: Option<&str>,
+    for_a_guest: bool,
 ) -> Result<Option<crate::workflow_code::WorkflowCodeApplyReport>, DaemonError> {
     let session = app.sessions().get_session(session_id)?;
     let mut candidates = session
@@ -596,6 +603,7 @@ fn find_reusable_registry_workflow_copy(
             !workflow.is_archived()
                 && workflow.registry_source() == Some(expected_registry_source)
                 && workflow.controlled_by_metaagent_id() == controlled_by_metaagent_id
+                && workflow.is_marked_for_a_guest(false) == for_a_guest
                 && workflow
                     .endpoints()
                     .iter()
@@ -635,6 +643,8 @@ pub fn workflow_code_artifact_apply_result(
         run_endpoint,
         run_queue,
         withhold_user_scope: _,
+        for_a_guest,
+        legacy_guest,
         authorize,
     } = context;
 
@@ -679,13 +689,20 @@ pub fn workflow_code_artifact_apply_result(
         workflow_code_run_entry_deadline(app, session_id, &definition, endpoint)?;
     }
     workflow_code_run_queue_preflight(&definition, run_queue, operation)?;
+    let effective_for_a_guest = for_a_guest
+        || match artifact.metadata.for_a_guest {
+            Some(true) => true,
+            Some(false) => false,
+            None => legacy_guest,
+        };
     let apply = crate::app::KernelSessionService::with_authorization(app, authorize)
-        .apply_workflow_code_definition(
+        .apply_workflow_code_definition_with_origin(
             session_id,
             &definition,
             &limits,
             caller_user_id.clone(),
             controlled_by_metaagent_id.clone(),
+            Some(effective_for_a_guest),
         )?;
     if let Some(action) = history_action {
         authorize()?;

@@ -34,30 +34,6 @@ impl SessionService {
             .set_queued_workflow_prompt_for_a_guest(queue_item_id, for_a_guest)
     }
 
-    pub fn set_workflow_code_for_a_guest(
-        &mut self,
-        session_id: &str,
-        workflow_ref: &str,
-        for_a_guest: bool,
-        changed: bool,
-    ) -> bool {
-        let Ok(workflow_id) = self
-            .resolve_workflow_ref(session_id, workflow_ref)
-            .map(|wf| wf.id().to_string())
-        else {
-            return false;
-        };
-        let Some(wf) = self
-            .store
-            .get_mut(session_id)
-            .and_then(|session| session.workflow_mut(&workflow_id))
-        else {
-            return false;
-        };
-        wf.mark_code_origin(for_a_guest, changed);
-        true
-    }
-
     pub fn mark_workflow_run_for_a_guest(
         &mut self,
         session_id: &str,
@@ -257,7 +233,7 @@ impl SessionService {
         );
         let entry_for_a_guest = queued_prompt.and_then(WorkflowQueuedPrompt::for_a_guest);
         let run_for_a_guest =
-            if entry_for_a_guest == Some(true) || workflow.is_marked_for_a_guest(false) {
+            if entry_for_a_guest == Some(true) || workflow.prompt_is_marked_for_a_guest(false) {
                 Some(true)
             } else {
                 entry_for_a_guest

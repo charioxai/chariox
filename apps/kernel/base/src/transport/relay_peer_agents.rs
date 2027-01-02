@@ -101,6 +101,46 @@ pub enum PeerAgentOutcome {
     },
 }
 
+impl PeerAgentOutcome {
+    /// Builds a peer agent event outcome with an explicit owner-consent decision.
+    pub fn event(
+        subscription_id: String,
+        source: PeerAgentStamp,
+        occurrence_id: String,
+        event: PeerEventKind,
+        public_answer: Option<serde_json::Value>,
+        owners_consent: bool,
+    ) -> Self {
+        Self::Event {
+            subscription_id,
+            source,
+            occurrence_id,
+            event,
+            public_answer,
+            owners_consent: Some(owners_consent),
+        }
+    }
+
+    /// Builds a peer agent reply outcome with an explicit owner-consent decision.
+    pub fn reply(
+        request_id: String,
+        source: PeerAgentStamp,
+        occurrence_id: String,
+        success: bool,
+        public_answer: Option<serde_json::Value>,
+        owners_consent: bool,
+    ) -> Self {
+        Self::Reply {
+            request_id,
+            source,
+            occurrence_id,
+            success,
+            public_answer,
+            owners_consent: Some(owners_consent),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerOutcomeAck {

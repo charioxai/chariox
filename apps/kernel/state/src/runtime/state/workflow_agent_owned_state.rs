@@ -10,6 +10,7 @@ impl KernelRuntimeOwnedState {
         &self,
         request: crate::local::CreateAgentWorkflowRequest,
         caller_user_id: &str,
+        for_a_guest: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         let Some(agent) = self
             .agent_store
@@ -48,14 +49,18 @@ impl KernelRuntimeOwnedState {
                 created_at_ms: crate::session::unix_epoch_ms(),
             },
         )?;
-        let node = self.session_store.write().add_workflow_node_owned(
-            &request.session_id,
-            workflow.id(),
-            agent.id(),
-            agent.owner_user_id().to_string(),
-            caller_user_id.to_string(),
-            agent.id().to_string(),
-        )?;
+        let node = self
+            .session_store
+            .write()
+            .add_workflow_node_owned_with_origin(
+                &request.session_id,
+                workflow.id(),
+                agent.id(),
+                agent.owner_user_id().to_string(),
+                caller_user_id.to_string(),
+                agent.id().to_string(),
+                for_a_guest,
+            )?;
         let endpoint = self.session_store.write().create_workflow_endpoint(
             &request.session_id,
             workflow.id(),

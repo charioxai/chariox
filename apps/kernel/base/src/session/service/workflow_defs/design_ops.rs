@@ -71,13 +71,16 @@ impl SessionService {
                     definition.set_run_output_schema_ref(workflow.run_output_schema_ref);
                 }
                 let mut schema_ids = std::collections::BTreeSet::new();
-                for schema in workflow.schemas {
+                for mut schema in workflow.schemas {
                     validate_workflow_design_schema(&schema)?;
                     if !schema_ids.insert(schema.id().to_string()) {
                         return Err(workflow_design_schema_error(format!(
                             "schema id `{}` is duplicated",
                             schema.id()
                         )));
+                    }
+                    if let Some(for_a_guest) = for_a_guest {
+                        schema.set_for_a_guest(Some(for_a_guest));
                     }
                     definition.add_schema(schema);
                 }
@@ -200,7 +203,7 @@ impl SessionService {
             }
             crate::local::WorkflowDesignOp::SchemaAdd {
                 workflow_id,
-                schema,
+                mut schema,
             } => {
                 validate_workflow_design_schema(&schema)?;
                 let workflow_id = self
@@ -224,6 +227,9 @@ impl SessionService {
                         "schema id `{}` already exists",
                         schema.id()
                     )));
+                }
+                if let Some(for_a_guest) = for_a_guest {
+                    schema.set_for_a_guest(Some(for_a_guest));
                 }
                 workflow.add_schema(schema);
                 Ok(workflow.clone())
@@ -249,9 +255,10 @@ impl SessionService {
                         workflow_id: workflow_id.clone(),
                     }
                 })?;
-                let mut next_schema = workflow.schema(&schema_id).cloned().ok_or_else(|| {
+                let previous_schema = workflow.schema(&schema_id).cloned().ok_or_else(|| {
                     workflow_design_schema_error(format!("schema id `{schema_id}` was not found"))
                 })?;
+                let mut next_schema = previous_schema.clone();
                 if let Some(alias) = patch.alias {
                     next_schema.set_alias(alias);
                 }
@@ -260,6 +267,16 @@ impl SessionService {
                 }
                 if let Some(schema) = patch.schema {
                     next_schema.set_schema(schema);
+                }
+                let changed = next_schema.alias() != previous_schema.alias()
+                    || next_schema.description() != previous_schema.description()
+                    || next_schema.schema() != previous_schema.schema();
+                if let Some(for_a_guest) = for_a_guest {
+                    if for_a_guest {
+                        next_schema.set_for_a_guest(Some(true));
+                    } else if changed {
+                        next_schema.set_for_a_guest(Some(false));
+                    }
                 }
                 validate_workflow_design_schema(&next_schema)?;
                 let schema = workflow.schema_mut(&schema_id).ok_or_else(|| {
@@ -357,6 +374,8 @@ impl SessionService {
                     } else {
                         definition.set_instructions(node.instructions);
                     }
+                } else if let Some(for_a_guest) = for_a_guest {
+                    definition.set_instructions_for_a_guest(Some(for_a_guest));
                 }
                 if let Some(value) = node.can_complete_workflow_run {
                     definition.set_can_complete_workflow_run(value);

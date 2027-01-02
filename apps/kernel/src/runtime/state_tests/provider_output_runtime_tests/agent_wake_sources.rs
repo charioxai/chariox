@@ -8361,18 +8361,17 @@ async fn cross_kernel_peer_message_and_outcome_preserve_owner_and_guest_consent_
             cmd.caller.metaagent_id = Some(f.agent.clone());
             let gate = f.runtime.authorize_guest_turn_command(&cmd, req);
             if *expect_guest {
-                let err = gate.expect_err(&format!(
-                    "case {label}, action {action_name} must be refused"
-                ));
+                let err = match gate {
+                    Ok(()) => panic!("case {label}, action {action_name} must be refused"),
+                    Err(err) => err,
+                };
                 assert!(
                     err.to_string()
                         .contains("A guest asked for this. Only the owner can have it done."),
                     "case {label}, action {action_name}: {err}"
                 );
-            } else {
-                gate.expect(&format!(
-                    "case {label}, action {action_name} must pass guest gate"
-                ));
+            } else if let Err(err) = gate {
+                panic!("case {label}, action {action_name} must pass guest gate: {err}");
             }
         }
     }
@@ -8682,14 +8681,18 @@ async fn workflow_turn_origin_tracks_schedule_steps_handoff_follow_up_gate_and_l
     // 6. Legacy unmarked workflow rule (Point 2) & counter-test (owner workflow in guest Room).
     // Room currently has no guest / no other member -> legacy unmarked workflow counts as owner's.
     assert!(!owned.room_counts_unmarked_workflow_as_guest(&session()));
+    let mut legacy_empty_wf = WorkflowDefinition::new("wf-legacy-empty", None);
+    legacy_empty_wf.add_node(WorkflowNodeDefinition::new("n1", &f.agent));
     let mut legacy_wf = WorkflowDefinition::new("wf-legacy", None);
-    legacy_wf.add_node(WorkflowNodeDefinition::new("n1", &f.agent));
+    let mut legacy_node = WorkflowNodeDefinition::new("n1", &f.agent);
+    legacy_node.set_instructions(Some("Legacy step instructions".into()));
+    legacy_wf.add_node(legacy_node);
     assert!(
         !legacy_wf.is_marked_for_a_guest(owned.room_counts_unmarked_workflow_as_guest(&session()))
     );
 
-    // Add a guest-owned agent to the Room -> legacy unmarked workflow now counts as guest's,
-    // while an explicitly owner-marked workflow in the SAME Room keeps owner rights!
+    // Add a guest-owned agent to the Room -> legacy unmarked workflow WITH text now counts as guest's,
+    // while a node with NO text and an explicitly owner-marked workflow in the SAME Room keep owner rights!
     let _guest_agent = owned
         .agent_store
         .create_agent_for_session(
@@ -8700,8 +8703,12 @@ async fn workflow_turn_origin_tracks_schedule_steps_handoff_follow_up_gate_and_l
     let legacy_guest = owned.room_counts_unmarked_workflow_as_guest(&session());
     assert!(legacy_guest);
     assert!(
+        !legacy_empty_wf.is_marked_for_a_guest(legacy_guest),
+        "unmarked node with no text must not count as guest"
+    );
+    assert!(
         legacy_wf.is_marked_for_a_guest(legacy_guest),
-        "legacy unmarked workflow in Room with guest must count as guest"
+        "legacy unmarked workflow with text in Room with guest must count as guest"
     );
     assert!(
         !wf.is_marked_for_a_guest(legacy_guest),
@@ -8795,5 +8802,800 @@ async fn workflow_turn_origin_tracks_schedule_steps_handoff_follow_up_gate_and_l
     assert!(
         legacy_sched.enabled(),
         "legacy schedule in guest Room must stay enabled and runnable"
+    );
+}
+
+#[tokio::test]
+async fn peer_agent_sending_constructors_and_outbox_never_omit_owners_consent() {
+    use crate::durable_state::agent_lifecycle::{peer_follows::PeerOutboxRow, Operation};
+    use crate::transport::relay_peer::RelayPeerRequest;
+    use crate::transport::relay_peer_agents::{
+        PeerAgentAddress, PeerAgentOutcome, PeerAgentStamp, PeerCallerAuthority, PeerEventKind,
+    };
+
+    // 1. Explicit bool constructors always populate Some(true) / Some(false), never None.
+    let stamp = PeerAgentStamp {
+        kernel_id: "kernel-a".into(),
+        room_id: "room-a".into(),
+        agent_id: "agent-a".into(),
+    };
+    for consent in [true, false] {
+        let msg = RelayPeerRequest::peer_agent_message(
+            format!("req-{consent}"),
+            stamp.clone(),
+            PeerAgentAddress {
+                room: "room-b".into(),
+                agent: "agent-b".into(),
+            },
+            "hello".into(),
+            false,
+            false,
+            PeerCallerAuthority {
+                mode: crate::provider::AgentExecutionMode::Build,
+                permission_level: crate::provider::AgentPermissionLevel::Yolo,
+            },
+            consent,
+        );
+        match msg {
+            RelayPeerRequest::PeerAgentMessage { owners_consent, .. } => {
+                assert_eq!(owners_consent, Some(consent));
+            }
+            other => panic!("expected PeerAgentMessage, got {other:?}"),
+        }
+
+        let ev = PeerAgentOutcome::event(
+            "sub-1".into(),
+            stamp.clone(),
+            "occ-1".into(),
+            PeerEventKind::TurnEnded,
+            None,
+            consent,
+        );
+        match ev {
+            PeerAgentOutcome::Event { owners_consent, .. } => {
+                assert_eq!(owners_consent, Some(consent));
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+
+        let rep = PeerAgentOutcome::reply(
+            "req-1".into(),
+            stamp.clone(),
+            "occ-1".into(),
+            true,
+            None,
+            consent,
+        );
+        match rep {
+            PeerAgentOutcome::Reply { owners_consent, .. } => {
+                assert_eq!(owners_consent, Some(consent));
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+    }
+
+    // 2. Durable peer_agent_outbox records owners_consent per task, preserves it across retry,
+    //    and sends pre-update rows with NULL owners_consent as Some(false).
+    let f = fixture("peer-sending-consent", true).await;
+    let store = &f.runtime.owned.durable_state_store;
+    let owner = "owner-user";
+    store
+        .agent_lifecycle(Operation::FollowPeer {
+            kernel: "kernel-b".into(),
+            owner: owner.into(),
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            subscription: "sub-follow".into(),
+            generation: 1,
+            creator: true,
+        })
+        .unwrap();
+
+    // Owner task finishes -> outbox row has owners_consent = Some(true).
+    let owner_task = f.begin("prompt-owner");
+    let owner_occ = format!("task-terminal-{}", owner_task.task_id);
+    store
+        .agent_lifecycle(Operation::PeerTurnEnded {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            occurrence: owner_occ.clone(),
+            success: true,
+            public_answer: Some(serde_json::json!({"excerpt": "owner done"})),
+            now: 1_100,
+        })
+        .unwrap();
+
+    // Guest task finishes (even with no public_answer) -> outbox row has owners_consent = Some(false).
+    let guest_task = f.begin("prompt-guest");
+    store
+        .agent_lifecycle(Operation::MarkForAGuest {
+            task: guest_task.task_id.clone(),
+        })
+        .unwrap();
+    let guest_occ = format!("task-terminal-{}", guest_task.task_id);
+    store
+        .agent_lifecycle(Operation::PeerTurnEnded {
+            room: f.room.clone(),
+            agent: f.agent.clone(),
+            occurrence: guest_occ.clone(),
+            success: true,
+            public_answer: None,
+            now: 1_300,
+        })
+        .unwrap();
+
+    let rows = store.peer_agent_outbox_due(2_000).unwrap();
+    let owner_row = rows
+        .iter()
+        .find(|r| r.occurrence_id == owner_occ)
+        .expect("owner outbox row")
+        .clone();
+    let guest_row = rows
+        .iter()
+        .find(|r| r.occurrence_id == guest_occ)
+        .expect("guest outbox row")
+        .clone();
+    assert_eq!(owner_row.owners_consent, Some(true));
+    assert_eq!(guest_row.owners_consent, Some(false));
+
+    // Retry after a break keeps the exact stored owners_consent.
+    store
+        .agent_lifecycle(Operation::PeerOutboxRetry {
+            delivery: owner_row.delivery_id.clone(),
+            at: 2_500,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::PeerOutboxRetry {
+            delivery: guest_row.delivery_id.clone(),
+            at: 2_500,
+        })
+        .unwrap();
+    let retried = store.peer_agent_outbox_due(3_000).unwrap();
+    let retried_owner = retried
+        .iter()
+        .find(|r| r.delivery_id == owner_row.delivery_id)
+        .unwrap()
+        .clone();
+    let retried_guest = retried
+        .iter()
+        .find(|r| r.delivery_id == guest_row.delivery_id)
+        .unwrap()
+        .clone();
+    assert_eq!(retried_owner.attempts, 1);
+    assert_eq!(retried_guest.attempts, 1);
+    assert_eq!(retried_owner.owners_consent, Some(true));
+    assert_eq!(retried_guest.owners_consent, Some(false));
+
+    let req_owner =
+        chariox_kernel_state::runtime::state::peer_agent_follow::build_peer_outcome_request_for_tests(
+            "kernel-a",
+            retried_owner,
+            false,
+        );
+    let req_guest =
+        chariox_kernel_state::runtime::state::peer_agent_follow::build_peer_outcome_request_for_tests(
+            "kernel-a",
+            retried_guest,
+            false,
+        );
+    // Pre-update row with owners_consent == None goes out as Some(false).
+    let pre_update_row = PeerOutboxRow {
+        delivery_id: "legacy-delivery".into(),
+        subscription_id: "sub-follow".into(),
+        subscriber_kernel_id: "kernel-b".into(),
+        owner: owner.into(),
+        target_room: f.room.clone(),
+        target_agent: f.agent.clone(),
+        occurrence_id: "task-terminal-legacy".into(),
+        event: PeerEventKind::TurnEnded,
+        public_answer: Some(serde_json::json!({"excerpt": "pre-update"})),
+        owners_consent: None,
+        attempts: 0,
+    };
+    let req_legacy =
+        chariox_kernel_state::runtime::state::peer_agent_follow::build_peer_outcome_request_for_tests(
+            "kernel-a",
+            pre_update_row,
+            false,
+        );
+    for (label, req, expected) in [
+        ("owner", req_owner, Some(true)),
+        ("guest", req_guest, Some(false)),
+        ("pre-update", req_legacy, Some(false)),
+    ] {
+        match req {
+            RelayPeerRequest::DeliverPeerAgentOutcome {
+                outcome: PeerAgentOutcome::Event { owners_consent, .. },
+                ..
+            } => assert_eq!(owners_consent, expected, "{label} owners_consent mismatch"),
+            other => panic!("{label}: unexpected request {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn workflow_origin_end_to_end_apply_rebuild_artifact_schema_step_and_restart() {
+    use crate::session::{
+        PromptWriter, WorkflowQueuedPromptSource, WorkflowScheduleOverlapPolicy,
+        WorkflowScheduleTrigger, WorkflowSchemaDefinition,
+    };
+    use crate::workflow_code::{
+        WorkflowCodeAgentBinding, WorkflowCodeArtifactActor, WorkflowCodeArtifactHistoryAction,
+        WorkflowCodeArtifactRegistry, WorkflowCodeDefinition, WorkflowCodeEdgeDefinition,
+        WorkflowCodeEndpointDefinition, WorkflowCodeExistingAgent, WorkflowCodeLanguage,
+        WorkflowCodeNodeDefinition, WorkflowCodeScheduleDefinition, WorkflowCodeSchemaDefinition,
+        WorkflowCodeValidationReport, WorkflowCodeWorkflow,
+    };
+    use std::collections::BTreeMap;
+
+    let f = fixture("workflow-origin-e2e", true).await;
+    let owned = &f.runtime.owned;
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+
+    // Create a second owner agent for step 2, plus a guest-owned agent so this Room has a guest.
+    let agent2 = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub")
+                .with_owner_user_id(crate::session::DEFAULT_LOCAL_USER_ID),
+            &session(),
+        )
+        .unwrap();
+    let _guest_agent = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_owner_user_id("guest"),
+            &session(),
+        )
+        .unwrap();
+    assert!(owned.room_counts_unmarked_workflow_as_guest(&session()));
+
+    // Helper to build a 2-step workflow-code definition with schema + schedule.
+    let make_code_def = |alias: &str,
+                         prompt: Option<&str>,
+                         step1_instr: &str,
+                         step2_instr: &str,
+                         sched_prompt: &str,
+                         schema_desc: &str| WorkflowCodeDefinition {
+        schema_version: 1,
+        parameters_schema: None,
+        workflow: WorkflowCodeWorkflow {
+            gate: None,
+            alias: Some(alias.into()),
+            prompt: prompt.map(str::to_string),
+            flush_agent_context_before_run: Some(false),
+            max_concurrent: Some(1),
+            run_output_schema: Some("out".into()),
+        },
+        schemas: vec![WorkflowCodeSchemaDefinition {
+            handle: "out".into(),
+            alias: Some("out".into()),
+            description: Some(schema_desc.into()),
+            schema: serde_json::json!({"type": "object"}),
+        }],
+        nodes: vec![
+            WorkflowCodeNodeDefinition {
+                handle: "step1".into(),
+                agent: WorkflowCodeAgentBinding::Existing(WorkflowCodeExistingAgent {
+                    agent_ref: f.agent.clone(),
+                }),
+                public_label: None,
+                instructions: Some(step1_instr.into()),
+                can_complete_workflow_run: Some(false),
+                can_emit_intermediate_run_output: Some(false),
+                wait_for_all_inputs: Some(false),
+                intermediate_output_schema: None,
+                max_turns: None,
+                extensions: vec![],
+                canvas: None,
+            },
+            WorkflowCodeNodeDefinition {
+                handle: "step2".into(),
+                agent: WorkflowCodeAgentBinding::Existing(WorkflowCodeExistingAgent {
+                    agent_ref: agent2.id().into(),
+                }),
+                public_label: None,
+                instructions: Some(step2_instr.into()),
+                can_complete_workflow_run: Some(true),
+                can_emit_intermediate_run_output: Some(false),
+                wait_for_all_inputs: Some(false),
+                intermediate_output_schema: None,
+                max_turns: None,
+                extensions: vec![],
+                canvas: None,
+            },
+        ],
+        edges: vec![WorkflowCodeEdgeDefinition {
+            handle: "e12".into(),
+            from_node: "step1".into(),
+            to_node: "step2".into(),
+            source_side: None,
+            target_side: None,
+            handoff_schema: None,
+            validation_policy: None,
+            canvas: None,
+        }],
+        endpoints: vec![WorkflowCodeEndpointDefinition {
+            handle: "entry".into(),
+            entry_node: "step1".into(),
+            entry_nodes: vec![],
+            alias: Some("default".into()),
+            max_instances: Some(1),
+            canvas: None,
+        }],
+        queues: vec![],
+        schedules: vec![WorkflowCodeScheduleDefinition {
+            handle: "sched".into(),
+            endpoint: "entry".into(),
+            queue: None,
+            trigger: WorkflowScheduleTrigger::interval(60),
+            invocation_prompt: sched_prompt.into(),
+            overlap_policy: WorkflowScheduleOverlapPolicy::Skip,
+            max_runs: Some(10),
+            enabled: Some(true),
+        }],
+    };
+    let limits = crate::config::WorkflowCodeLimitsConfig::default();
+    let node_agents = BTreeMap::from([
+        ("step1".to_string(), f.agent.clone()),
+        ("step2".to_string(), agent2.id().to_string()),
+    ]);
+
+    // 1. Counter-test: owner applies workflow-code in a Room WITH a guest -> every text is Some(false),
+    //    NOT legacy None, and real workflow_submit_prepared_prompt keeps owner consent!
+    let owner_def = make_code_def(
+        "owner-code-wf",
+        Some("Owner prompt"),
+        "Owner step 1",
+        "Owner step 2",
+        "Owner schedule",
+        "Owner schema",
+    );
+    let owner_report = owned
+        .session_store
+        .write()
+        .apply_workflow_code_definition_with_options_and_origin(
+            &f.room,
+            &owner_def,
+            &node_agents,
+            &limits,
+            crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap();
+    let owner_wf = owned
+        .session_store
+        .read()
+        .resolve_workflow_ref(&f.room, &owner_report.workflow_id)
+        .unwrap();
+    assert_eq!(owner_wf.prompt_for_a_guest(), Some(false));
+    assert_eq!(
+        owner_wf
+            .node(&owner_report.node_ids["step1"])
+            .unwrap()
+            .instructions_for_a_guest(),
+        Some(false)
+    );
+    assert_eq!(
+        owner_wf
+            .schema(&owner_report.schema_refs["out"])
+            .unwrap()
+            .for_a_guest(),
+        Some(false)
+    );
+    let owner_sched = session()
+        .workflow_schedules()
+        .iter()
+        .find(|s| s.id() == owner_report.schedule_ids["sched"])
+        .unwrap()
+        .clone();
+    assert_eq!(owner_sched.for_a_guest(), Some(false));
+    assert!(!owner_wf.is_marked_for_a_guest(true));
+
+    // Start an owner run and submit step 1 via real workflow_submit_prepared_prompt -> stays Owner.
+    let owner_queued = owned
+        .session_store
+        .write()
+        .prepare_workflow_prompt_with_publication_invocation(
+            &f.room,
+            &owner_report.workflow_id,
+            &owner_report.endpoint_ids["entry"],
+            Some("Owner run prompt".into()),
+            None,
+            WorkflowQueuedPromptSource::Manual,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_for_a_guest(Some(false));
+    let owner_run = owned
+        .session_store
+        .write()
+        .invoke_queued_workflow_endpoint(&f.room, &owner_queued)
+        .unwrap();
+    assert_eq!(owner_run.for_a_guest(), Some(false));
+    let owner_nr1 = owner_run.node_runs()[0].id().to_string();
+    assert!(
+        !owned.workflow_step_is_for_a_guest(&session(), owner_run.id(), &owner_nr1),
+        "owner-authored code workflow step in a guest Room must keep owner rights"
+    );
+
+    // 2. Narrow per-step mark + latching: guest edits step 2 only -> step 1 stays owner,
+    //    step 2 becomes guest AND latches run.for_a_guest = Some(true).
+    let step2_id = owner_report.node_ids["step2"].clone();
+    owned
+        .workflow_update_node_instructions_with_origin(
+            crate::local::UpdateWorkflowNodeInstructionsRequest {
+                session_id: f.room.clone(),
+                workflow_ref: owner_report.workflow_id.clone(),
+                node_id: step2_id.clone(),
+                instructions: Some("Guest-edited step 2".into()),
+                expected_workflow_revision: None,
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some(true),
+        )
+        .unwrap();
+    assert!(
+        !owned.workflow_step_is_for_a_guest(&session(), owner_run.id(), &owner_nr1),
+        "step 1 must keep owner rights before guest-edited step 2 runs"
+    );
+    assert!(
+        owned
+            .session_store
+            .read()
+            .resolve_workflow_ref(&f.room, &owner_report.workflow_id)
+            .unwrap()
+            .step_is_marked_for_a_guest(&step2_id, false),
+        "step 2 itself must be marked for_a_guest"
+    );
+
+    // 3. Guest-authored workflow-code counterpart + real workflow_submit_prepared_prompt + prepare_follow_up.
+    let guest_def = make_code_def(
+        "guest-code-wf",
+        Some("Guest prompt"),
+        "Guest step 1",
+        "Guest step 2",
+        "Guest schedule",
+        "Guest schema",
+    );
+    let guest_report = owned
+        .session_store
+        .write()
+        .apply_workflow_code_definition_with_options_and_origin(
+            &f.room,
+            &guest_def,
+            &node_agents,
+            &limits,
+            crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+    let guest_wf = owned
+        .session_store
+        .read()
+        .resolve_workflow_ref(&f.room, &guest_report.workflow_id)
+        .unwrap();
+    assert_eq!(guest_wf.prompt_for_a_guest(), Some(true));
+    assert_eq!(
+        guest_wf
+            .schema(&guest_report.schema_refs["out"])
+            .unwrap()
+            .for_a_guest(),
+        Some(true)
+    );
+    let guest_queued = owned
+        .session_store
+        .write()
+        .prepare_workflow_prompt_with_publication_invocation(
+            &f.room,
+            &guest_report.workflow_id,
+            &guest_report.endpoint_ids["entry"],
+            Some("Owner invokes guest workflow".into()),
+            None,
+            WorkflowQueuedPromptSource::Manual,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_for_a_guest(Some(false));
+    let guest_run = owned
+        .session_store
+        .write()
+        .invoke_queued_workflow_endpoint(&f.room, &guest_queued)
+        .unwrap();
+    assert_eq!(guest_run.for_a_guest(), Some(true));
+    let _ = owned.complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run));
+    let wf_run_handle = owned.provider_store.enable_workflow_tools(&f.run).unwrap();
+    owned.provider_run_projection.update(wf_run_handle);
+    owned
+        .workflow_schedule_entry_node(&f.room, &guest_run)
+        .unwrap();
+    let active_after_submit = owned
+        .prompt_state_owner
+        .state_parts(&session(), &f.agent)
+        .0
+        .expect("step 1 active prompt");
+    assert_eq!(
+        active_after_submit.writer(),
+        Some(PromptWriter::Guest),
+        "real workflow_schedule_entry_node -> workflow_submit_prepared_prompt must stamp PromptWriter::Guest"
+    );
+
+    // Real prepare_follow_up on that running guest workflow step must keep PromptWriter::Guest.
+    let _ = owned.workflow_start_prompt(&f.room, &active_after_submit);
+    let follow_up = crate::app::workflow_output_follow_up::prepare_follow_up(
+        &owned.session_store,
+        &owned.prompt_state_owner,
+        &owned.durable_state_store,
+        &f.room,
+        &active_after_submit,
+    )
+    .unwrap()
+    .expect("follow-up prompt prepared");
+    assert_eq!(
+        follow_up.writer(),
+        Some(PromptWriter::Guest),
+        "real prepare_follow_up must preserve PromptWriter::Guest"
+    );
+
+    // 4. Rebuild origin preservation & clearing + schedule reconfigure origin.
+    owned
+        .session_store
+        .write()
+        .bind_workflow_code_source(
+            &f.room,
+            &guest_report.workflow_id,
+            None,
+            crate::session::WorkflowCodeSourceDescriptor {
+                artifact_name: "guest-art".into(),
+                language: WorkflowCodeLanguage::JavaScript,
+                source_sha256: "sha1".into(),
+                origin: crate::session::WorkflowCodeSourceOrigin::Authored,
+            },
+            guest_report.clone(),
+        )
+        .unwrap();
+    let rev = owned
+        .session_store
+        .read()
+        .resolve_workflow_ref(&f.room, &guest_report.workflow_id)
+        .unwrap()
+        .revision();
+    // Owner rebuilds with UNCHANGED text -> guest marks MUST remain Some(true)!
+    owned
+        .session_store
+        .write()
+        .rebuild_workflow_code_definition_with_origin(
+            &f.room,
+            &guest_report.workflow_id,
+            rev,
+            &guest_def,
+            crate::session::WorkflowCodeSourceDescriptor {
+                artifact_name: "guest-art".into(),
+                language: WorkflowCodeLanguage::JavaScript,
+                source_sha256: "sha1".into(),
+                origin: crate::session::WorkflowCodeSourceOrigin::Authored,
+            },
+            Some(false),
+        )
+        .unwrap();
+    let after_unchanged_rebuild = owned
+        .session_store
+        .read()
+        .resolve_workflow_ref(&f.room, &guest_report.workflow_id)
+        .unwrap();
+    assert_eq!(after_unchanged_rebuild.prompt_for_a_guest(), Some(true));
+    assert_eq!(
+        after_unchanged_rebuild
+            .node(&guest_report.node_ids["step1"])
+            .unwrap()
+            .instructions_for_a_guest(),
+        Some(true)
+    );
+    assert_eq!(
+        after_unchanged_rebuild
+            .schema(&guest_report.schema_refs["out"])
+            .unwrap()
+            .for_a_guest(),
+        Some(true)
+    );
+    let sched_after_unchanged = session()
+        .workflow_schedules()
+        .iter()
+        .find(|s| s.id() == guest_report.schedule_ids["sched"])
+        .unwrap()
+        .clone();
+    assert_eq!(sched_after_unchanged.for_a_guest(), Some(true));
+
+    // Owner rebuilds with CHANGED text -> cleared to Some(false).
+    let rewritten_def = make_code_def(
+        "guest-code-wf",
+        Some("Owner rewritten prompt"),
+        "Owner rewritten step 1",
+        "Guest step 2", // unchanged!
+        "Owner rewritten schedule",
+        "Owner rewritten schema",
+    );
+    owned
+        .session_store
+        .write()
+        .rebuild_workflow_code_definition_with_origin(
+            &f.room,
+            &guest_report.workflow_id,
+            after_unchanged_rebuild.revision(),
+            &rewritten_def,
+            crate::session::WorkflowCodeSourceDescriptor {
+                artifact_name: "guest-art".into(),
+                language: WorkflowCodeLanguage::JavaScript,
+                source_sha256: "sha2".into(),
+                origin: crate::session::WorkflowCodeSourceOrigin::Authored,
+            },
+            Some(false),
+        )
+        .unwrap();
+    let after_rewritten = owned
+        .session_store
+        .read()
+        .resolve_workflow_ref(&f.room, &guest_report.workflow_id)
+        .unwrap();
+    assert_eq!(after_rewritten.prompt_for_a_guest(), Some(false));
+    assert_eq!(
+        after_rewritten
+            .node(&guest_report.node_ids["step1"])
+            .unwrap()
+            .instructions_for_a_guest(),
+        Some(false)
+    );
+    assert_eq!(
+        after_rewritten
+            .node(&guest_report.node_ids["step2"])
+            .unwrap()
+            .instructions_for_a_guest(),
+        Some(true),
+        "unchanged step 2 must keep guest mark when owner rewrites step 1"
+    );
+    assert_eq!(
+        after_rewritten
+            .schema(&guest_report.schema_refs["out"])
+            .unwrap()
+            .for_a_guest(),
+        Some(false)
+    );
+
+    // 5. Artifact registry origin persistence (Create / Update / Import).
+    let art_dir = crate::test_support::TestTempDir::new("wf-art-origin");
+    let art_reg = WorkflowCodeArtifactRegistry::new(vec![art_dir.path().to_path_buf()]);
+    let saved_art = art_reg
+        .save_with_origin(
+            "guest-saved",
+            WorkflowCodeLanguage::JavaScript,
+            "export default {}",
+            guest_def.clone(),
+            WorkflowCodeValidationReport {
+                ok: true,
+                diagnostics: vec![],
+            },
+            WorkflowCodeArtifactActor::new("owner", None),
+            WorkflowCodeArtifactHistoryAction::Created,
+            Some(true),
+        )
+        .unwrap();
+    assert_eq!(saved_art.metadata.for_a_guest, Some(true));
+    assert_eq!(
+        art_reg
+            .get("guest-saved")
+            .unwrap()
+            .unwrap()
+            .metadata
+            .for_a_guest,
+        Some(true)
+    );
+
+    // 6. SchemaAdd / SchemaUpdate via design ops + CreateAgentWorkflow origin.
+    owned
+        .session_store
+        .write()
+        .apply_workflow_design_op_with_origin(
+            &f.room,
+            crate::local::WorkflowDesignOp::SchemaAdd {
+                workflow_id: owner_report.workflow_id.clone(),
+                schema: WorkflowSchemaDefinition::new(
+                    "guest-schema",
+                    Some("gs".into()),
+                    Some("guest injected schema".into()),
+                    serde_json::json!({"type": "string"}),
+                ),
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+    let wf_with_guest_schema = owned
+        .session_store
+        .read()
+        .resolve_workflow_ref(&f.room, &owner_report.workflow_id)
+        .unwrap();
+    assert_eq!(
+        wf_with_guest_schema
+            .schema("guest-schema")
+            .unwrap()
+            .for_a_guest(),
+        Some(true)
+    );
+
+    let created_agent_wf = owned
+        .workflow_create_from_agent(
+            crate::local::CreateAgentWorkflowRequest {
+                session_id: f.room.clone(),
+                agent_id: f.agent.clone(),
+                alias: Some("agent-wf-guest".into()),
+                reason: crate::session::WorkflowOriginReason::Trigger,
+                surface: crate::session::WorkflowOriginSurface::Cli,
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            true,
+        )
+        .unwrap();
+    let crate::local::LocalDaemonResponse::AgentWorkflowCreated {
+        workflow: agent_wf, ..
+    } = created_agent_wf
+    else {
+        unreachable!()
+    };
+    assert_eq!(agent_wf.nodes()[0].instructions_for_a_guest(), Some(true));
+
+    // 7. Schedule tick after durable reload (legacy unmarked schedule in guest Room still runs,
+    //    never stopped/disabled, and its queued entry / run is marked for_a_guest).
+    let legacy_sched = owned
+        .session_store
+        .write()
+        .create_workflow_schedule(
+            &f.room,
+            &owner_report.workflow_id,
+            &owner_report.endpoint_ids["entry"],
+            None,
+            WorkflowScheduleTrigger::interval(60),
+            "Legacy tick prompt".into(),
+            WorkflowScheduleOverlapPolicy::Skip,
+            None,
+        )
+        .unwrap();
+    assert_eq!(legacy_sched.for_a_guest(), None);
+    assert!(legacy_sched.enabled());
+    let plan = crate::session::WorkflowWatchdogTickPlan {
+        scheduled_for_ms: crate::session::unix_epoch_ms(),
+        session_id: f.room.clone(),
+        workflow_id: owner_report.workflow_id.clone(),
+        endpoint_id: owner_report.endpoint_ids["entry"].clone(),
+        queue_id: None,
+        watchdog_id: legacy_sched.id().into(),
+        invocation_prompt: "Legacy tick prompt".into(),
+        enqueue_prompt: true,
+        enqueue_only: false,
+        for_a_guest: legacy_sched.for_a_guest(),
+    };
+    let _ = owned.workflow_start_watchdog_tick_plan(plan);
+    let session_after_tick = session();
+    let ran_or_queued_guest = session_after_tick.workflow_runs().iter().any(|r| {
+        r.workflow_id() == owner_report.workflow_id
+            && r.id() != owner_run.id()
+            && owned.workflow_run_is_for_a_guest(&session_after_tick, r.id())
+    }) || session_after_tick
+        .workflow_queued_prompts()
+        .iter()
+        .any(|q| q.workflow_id() == owner_report.workflow_id && q.for_a_guest().is_none());
+    assert!(
+        ran_or_queued_guest,
+        "legacy unmarked schedule in guest Room must still tick and produce a guest-marked run"
     );
 }

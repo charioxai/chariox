@@ -816,27 +816,36 @@ fn outcome_request(
     row: PeerOutboxRow,
     agent_works_for_a_guest: bool,
 ) -> RelayPeerRequest {
-    let for_a_guest = agent_works_for_a_guest
-        || row
+    let owners_consent = !agent_works_for_a_guest
+        && row.owners_consent == Some(true)
+        && !row
             .public_answer
             .as_ref()
             .is_some_and(|answer| answer["for_a_guest"] == true);
-    RelayPeerRequest::DeliverPeerAgentOutcome {
-        protocol_version: VERSION,
-        delivery_id: row.delivery_id,
-        outcome: PeerAgentOutcome::Event {
-            subscription_id: row.subscription_id,
-            source: PeerAgentStamp {
+    RelayPeerRequest::deliver_peer_agent_outcome(
+        row.delivery_id,
+        PeerAgentOutcome::event(
+            row.subscription_id,
+            PeerAgentStamp {
                 kernel_id: kernel_id.into(),
                 room_id: row.target_room,
                 agent_id: row.target_agent,
             },
-            occurrence_id: row.occurrence_id,
-            event: row.event,
-            public_answer: row.public_answer,
-            owners_consent: Some(!for_a_guest),
-        },
-    }
+            row.occurrence_id,
+            row.event,
+            row.public_answer,
+            owners_consent,
+        ),
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_peer_outcome_request_for_tests(
+    kernel_id: &str,
+    row: PeerOutboxRow,
+    agent_works_for_a_guest: bool,
+) -> RelayPeerRequest {
+    outcome_request(kernel_id, row, agent_works_for_a_guest)
 }
 
 #[cfg(any(test, feature = "test-support"))]

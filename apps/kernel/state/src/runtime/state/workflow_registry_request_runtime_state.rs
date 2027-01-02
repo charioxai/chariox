@@ -266,6 +266,8 @@ impl KernelRuntimeState {
                         run_endpoint: None,
                         run_queue: None,
                         withhold_user_scope,
+                        for_a_guest: withhold_user_scope,
+                        legacy_guest: false,
                         authorize: &|| self.authorize_current_external_command(),
                     },
                 )?;
@@ -332,6 +334,8 @@ impl KernelRuntimeState {
                             run_endpoint: Some(endpoint.as_deref()),
                             run_queue: queue_ref.as_deref(),
                             withhold_user_scope,
+                            for_a_guest: withhold_user_scope,
+                            legacy_guest: false,
                             authorize: &|| self.authorize_current_external_command(),
                         },
                     )

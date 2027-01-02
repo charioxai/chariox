@@ -1825,6 +1825,40 @@ impl RelayPeerRequest {
             interaction.rebase_decision_budget();
         }
     }
+
+    /// Builds a peer agent message request with an explicit owner-consent decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peer_agent_message(
+        request_id: String,
+        sender: PeerAgentStamp,
+        target: PeerAgentAddress,
+        message: String,
+        urgent: bool,
+        reply_requested: bool,
+        caller_authority: PeerCallerAuthority,
+        owners_consent: bool,
+    ) -> Self {
+        Self::PeerAgentMessage {
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+            request_id,
+            sender,
+            target,
+            message,
+            urgent,
+            reply_requested,
+            caller_authority,
+            owners_consent: Some(owners_consent),
+        }
+    }
+
+    /// Wraps a peer agent outcome for delivery on the current protocol version.
+    pub fn deliver_peer_agent_outcome(delivery_id: String, outcome: PeerAgentOutcome) -> Self {
+        Self::DeliverPeerAgentOutcome {
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+            delivery_id,
+            outcome,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

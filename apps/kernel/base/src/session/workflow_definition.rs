@@ -39,6 +39,7 @@ pub struct WorkflowCodeStructureReplacement {
     pub alias: Option<String>,
     pub gate: Option<chariox_app_runtime::workflow_gate::Definition>,
     pub prompt: Option<String>,
+    pub prompt_for_a_guest: Option<bool>,
     pub flush_agent_context_before_run: bool,
     pub max_concurrent: u32,
     pub run_output_schema_ref: Option<String>,
@@ -95,6 +96,8 @@ pub struct WorkflowSchemaDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    for_a_guest: Option<bool>,
 }
 
 impl Eq for WorkflowSchemaDefinition {}
@@ -111,6 +114,7 @@ impl WorkflowSchemaDefinition {
             alias,
             description,
             schema,
+            for_a_guest: None,
         }
     }
 
@@ -128,6 +132,27 @@ impl WorkflowSchemaDefinition {
 
     pub fn schema(&self) -> &Value {
         &self.schema
+    }
+
+    pub fn for_a_guest(&self) -> Option<bool> {
+        self.for_a_guest
+    }
+
+    pub fn set_for_a_guest(&mut self, value: Option<bool>) {
+        self.for_a_guest = value;
+    }
+
+    pub fn with_for_a_guest(mut self, value: Option<bool>) -> Self {
+        self.for_a_guest = value;
+        self
+    }
+
+    pub fn is_marked_for_a_guest(&self, legacy_counts_as_guest: bool) -> bool {
+        match self.for_a_guest {
+            Some(true) => true,
+            Some(false) => false,
+            None => legacy_counts_as_guest,
+        }
     }
 
     pub fn set_alias(&mut self, alias: Option<String>) {
@@ -193,8 +218,6 @@ pub struct WorkflowDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_for_a_guest: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    code_for_a_guest: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     controlled_by_metaagent_id: Option<String>,
     #[serde(default)]
     created_by_agent_id: Option<String>,
@@ -244,7 +267,6 @@ impl WorkflowDefinition {
             gate: None,
             prompt: None,
             prompt_for_a_guest: None,
-            code_for_a_guest: None,
             controlled_by_metaagent_id: None,
             created_by_agent_id: None,
             responsible: WorkflowResponsible::Person,
@@ -411,6 +433,7 @@ impl WorkflowDefinition {
         self.gate = replacement.gate;
         self.alias = replacement.alias;
         self.prompt = replacement.prompt;
+        self.prompt_for_a_guest = replacement.prompt_for_a_guest;
         self.flush_agent_context_before_run = replacement.flush_agent_context_before_run;
         self.max_concurrent = replacement.max_concurrent.max(1);
         self.run_output_schema_ref = replacement.run_output_schema_ref;
@@ -515,42 +538,68 @@ impl WorkflowDefinition {
         self.bump_revision();
     }
 
-    pub fn code_for_a_guest(&self) -> Option<bool> {
-        self.code_for_a_guest
-    }
-
-    pub fn set_code_for_a_guest(&mut self, value: Option<bool>) {
-        self.code_for_a_guest = value;
-    }
-
-    pub fn mark_code_origin(&mut self, for_a_guest: bool, changed: bool) {
-        if for_a_guest {
-            self.code_for_a_guest = Some(true);
-        } else if changed {
-            self.code_for_a_guest = Some(false);
-        }
-    }
-
-    pub fn is_marked_for_a_guest(&self, legacy_counts_as_guest: bool) -> bool {
-        let prompt_marked = match self.prompt_for_a_guest {
+    pub fn prompt_is_marked_for_a_guest(&self, legacy_counts_as_guest: bool) -> bool {
+        match self.prompt_for_a_guest {
             Some(true) => true,
             Some(false) => false,
             None => self.prompt.is_some() && legacy_counts_as_guest,
-        };
-        let code_marked = match self.code_for_a_guest {
-            Some(true) => true,
-            Some(false) => false,
-            None => self.code_source.is_some() && legacy_counts_as_guest,
-        };
+        }
+    }
+
+    pub fn step_is_marked_for_a_guest(&self, node_id: &str, legacy_counts_as_guest: bool) -> bool {
+        if self.prompt_is_marked_for_a_guest(legacy_counts_as_guest) {
+            return true;
+        }
+        if let Some(node) = self.node(node_id) {
+            let node_marked = match node.instructions_for_a_guest() {
+                Some(true) => true,
+                Some(false) => false,
+                None => node.instructions().is_some() && legacy_counts_as_guest,
+            };
+            if node_marked {
+                return true;
+            }
+            if node
+                .intermediate_output_schema_ref()
+                .and_then(|id| self.schema(id))
+                .is_some_and(|schema| schema.is_marked_for_a_guest(legacy_counts_as_guest))
+            {
+                return true;
+            }
+        }
+        if self
+            .run_output_schema_ref
+            .as_deref()
+            .and_then(|id| self.schema(id))
+            .is_some_and(|schema| schema.is_marked_for_a_guest(legacy_counts_as_guest))
+        {
+            return true;
+        }
+        self.edges
+            .iter()
+            .filter(|edge| edge.from_node_id() == node_id || edge.to_node_id() == node_id)
+            .filter_map(|edge| edge.handoff_schema_ref())
+            .filter_map(|id| self.schema(id))
+            .any(|schema| schema.is_marked_for_a_guest(legacy_counts_as_guest))
+    }
+
+    pub fn is_marked_for_a_guest(&self, legacy_counts_as_guest: bool) -> bool {
+        if self.prompt_is_marked_for_a_guest(legacy_counts_as_guest) {
+            return true;
+        }
         let any_node_marked = self
             .nodes
             .iter()
             .any(|node| match node.instructions_for_a_guest() {
                 Some(true) => true,
                 Some(false) => false,
-                None => legacy_counts_as_guest,
+                None => node.instructions().is_some() && legacy_counts_as_guest,
             });
-        prompt_marked || code_marked || any_node_marked
+        let any_schema_marked = self
+            .schemas
+            .iter()
+            .any(|schema| schema.is_marked_for_a_guest(legacy_counts_as_guest));
+        any_node_marked || any_schema_marked
     }
 
     pub fn set_controlled_by_metaagent_id(&mut self, metaagent_id: Option<String>) {

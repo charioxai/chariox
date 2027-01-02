@@ -188,6 +188,8 @@ pub struct WorkflowCodeArtifactMetadata {
     pub provenance: WorkflowCodeArtifactProvenance,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<WorkflowCodeArtifactHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_a_guest: Option<bool>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -508,6 +510,8 @@ pub struct StoredWorkflowCodeArtifact {
     pub provenance: WorkflowCodeArtifactProvenance,
     #[serde(default)]
     pub history: Vec<WorkflowCodeArtifactHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_a_guest: Option<bool>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
