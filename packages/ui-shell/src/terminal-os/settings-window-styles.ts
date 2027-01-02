@@ -32,7 +32,7 @@ export const settingsWindowStyles = `
 .terminal-os [data-dictation-settings] [role="status"].nav-row { border-bottom: 0; color: var(--muted); }
 .terminal-os [data-dictation-settings] [role="status"].nav-row:hover { background: transparent; }
 .terminal-os .settings-kernel-management-row button[aria-label^="Remove "] { color: var(--danger); }
-.terminal-os :is([data-action="update-installed-app"], [data-action="retry-app-auto-update"]) { min-width: 12ch; justify-content: center; }
+.terminal-os [data-action="update-installed-app"] { min-width: 12ch; justify-content: center; }
 .terminal-os [data-action="sign-out-site"] { min-width: 15ch; justify-content: center; }
 .terminal-os .settings-kernel-program .placeholder-view { min-height: calc(var(--room-panel-w) - var(--density-gap) * 2); border: var(--rule); border-style: dashed; border-radius: var(--density-radius); background: color-mix(in srgb, var(--panel) 55%, transparent); }
 .terminal-os .settings-kernels { display: grid; gap: calc(var(--density-pad-block) / 2); }
