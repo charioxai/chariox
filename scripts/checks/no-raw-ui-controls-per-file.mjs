@@ -3,6 +3,7 @@
 // Row 1600: compared with the merge base, no single UI file may gain raw HTML controls
 // (<button>, <input>, <select>, <textarea>) outside packages/ui-shell/src/design-system/.
 // Closes the folder-total loophole where deleting raw controls in one file masked adding new ones in another.
+import { gitOut } from '../lib/ratchet.mjs'
 import { excludedWebSources, isCloudRepo } from '../lib/ui-style-sources.mjs'
 import { scanRawUiControlsInSource } from './no-raw-ui-controls.mjs'
 
@@ -17,6 +18,29 @@ function inScope(file, cloud, excluded) {
   return !file.startsWith(DS_PREFIX)
 }
 
+function renamedFromMap(root, base) {
+  const map = new Map()
+  let out
+  try {
+    out = gitOut(root, 'diff', '--find-renames', '--name-status', '-z', base, '--')
+  } catch {
+    return map
+  }
+  const parts = out.split('\0')
+  for (let i = 0; i < parts.length; i++) {
+    const status = parts[i]
+    if (!status) continue
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const oldPath = parts[++i]
+      const newPath = parts[++i]
+      if (status.startsWith('R') && oldPath && newPath) map.set(newPath, oldPath)
+    } else {
+      i++
+    }
+  }
+  return map
+}
+
 export default {
   name: 'no-raw-ui-controls-per-file',
   ratchet: 'diff',
@@ -26,14 +50,16 @@ export default {
     if (!ctx.base) return []
     const cloud = isCloudRepo(ctx)
     const excluded = cloud ? excludedWebSources(ctx) : new Set()
+    const renames = renamedFromMap(ctx.root, ctx.base)
     const findings = []
     for (const [file, changes] of ctx.diff()) {
       if (!inScope(file, cloud, excluded)) continue
       const currentText = ctx.read(file)
       if (currentText === null) continue
       const currentHits = scanRawUiControlsInSource(file, currentText)
-      const baseText = ctx.readAtBase(file)
-      const baseHits = baseText === null ? [] : scanRawUiControlsInSource(file, baseText)
+      const basePath = renames.get(file) ?? file
+      const baseText = ctx.readAtBase(basePath)
+      const baseHits = baseText === null ? [] : scanRawUiControlsInSource(basePath, baseText)
       if (currentHits.length <= baseHits.length) continue
       const delta = currentHits.length - baseHits.length
       const addedLines = new Set(changes.filter(c => c.sign === '+').map(c => c.line))

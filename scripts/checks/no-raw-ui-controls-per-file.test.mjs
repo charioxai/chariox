@@ -48,3 +48,22 @@ test('blocks a new file with a raw control outside design-system, allows design-
     r.dispose()
   }
 })
+
+test('compares a renamed file against its old path at base, and still catches adding a new raw control after rename', () => {
+  const oldPath = 'packages/ui-shell/src/terminal-os/old-panel.tsx'
+  const newPath = 'packages/ui-shell/src/terminal-os/new-panel.tsx'
+  const r = makeRepo({
+    [oldPath]: 'export const Panel = () => <div><button>One</button><button>Two</button></div>\n',
+  })
+  try {
+    r.git('mv', oldPath, newPath)
+    assert.equal(r.run(check.name).status, 0, 'pure git mv rename keeps base count')
+
+    r.write(newPath, 'export const Panel = () => <div><button>One</button><button>Two</button><button>Three</button></div>\n')
+    const res = r.run(check.name)
+    assert.equal(res.status, 1, 'adding a raw control after rename must still fail')
+    assert.match(res.text, /new-panel\.tsx:1: adds raw <button> control \(3 vs 2 on base\)/)
+  } finally {
+    r.dispose()
+  }
+})
