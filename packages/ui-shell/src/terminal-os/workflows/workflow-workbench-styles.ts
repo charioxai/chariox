@@ -186,6 +186,18 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   display: flex;
   gap: var(--density-gap);
 }
+.terminal-os .workflow-trigger-row[data-publication-controls] > span:last-child > button:first-child {
+  min-width: 9ch;
+  justify-content: center;
+}
+.terminal-os .workflow-live-card .workflow-trigger-row:not([data-publication-controls]) > span:last-child > button.button-secondary {
+  min-width: 10ch;
+  justify-content: center;
+}
+.terminal-os .workflow-endpoint-record .workflow-node-field-actions > button.button-secondary {
+  min-width: 11ch;
+  justify-content: center;
+}
 .terminal-os .workflow-trigger-row button:last-child:not(:first-child):hover:not(:disabled) {
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
