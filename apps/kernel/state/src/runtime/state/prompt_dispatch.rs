@@ -10,6 +10,17 @@ use super::prompt_queue_owned_state::RemoteQueuedPromptSteerPreparation;
 use super::structured_prompt_dispatch::SteerReceipt;
 use super::*;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Runs once on a submission's thread right after the first local admission returns `Ok(None)`.
+    pub static AFTER_FIRST_LOCAL_ADMISSION_NONE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        Default::default();
+    /// Runs once on a submission's thread inside `if has_active || has_run` right before the second
+    /// local admission call.
+    pub static BEFORE_SECOND_LOCAL_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        Default::default();
+}
+
 /// Whether the provider confirmed a trigger's steer. `Unconfirmed` firings are
 /// consumed, never replayed, because the provider may already hold them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -961,6 +972,12 @@ impl KernelRuntimeState {
                         .await?;
                     return Ok(submission);
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                AFTER_FIRST_LOCAL_ADMISSION_NONE.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook();
+                    }
+                });
                 authorize()?;
                 if let Some(mut submission) =
                     owned.submit_remote_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
@@ -1001,6 +1018,12 @@ impl KernelRuntimeState {
                     .is_some();
                 if has_active || has_run {
                     authorize()?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    BEFORE_SECOND_LOCAL_ADMISSION.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook();
+                        }
+                    });
                     if let Some(mut submission) = owned
                         .submit_local_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
                     {
@@ -1008,7 +1031,8 @@ impl KernelRuntimeState {
                             .await?;
                         return Ok(submission);
                     }
-                } else {
+                }
+                {
                     let is_remote_agent = owned
                         .agent_store
                         .get_agent(&target_agent_id)?
@@ -2069,6 +2093,15 @@ impl KernelRuntimeState {
                 return Ok(completion);
             }
         } else if let Some(next_queued_prompt) = next_queued_prompt {
+            let run_already_not_running = owned_provider_run_id
+                .as_deref()
+                .and_then(|id| owned.provider_store.get_run(id).ok())
+                .or_else(|| {
+                    owned
+                        .provider_store
+                        .get_run_for_agent(session_id, target_agent_id)
+                })
+                .is_none_or(|run| run.state() != crate::provider::ProviderRunState::Running);
             if let Some(completion) =
                 Box::pin(self.complete_local_prompt_with_queued_advance_if_matches(
                     session_id,
@@ -2124,6 +2157,15 @@ impl KernelRuntimeState {
                     target_agent_id,
                     &completion_result,
                 )?;
+                let mut completion_result = completion_result;
+                if completion_result.started_next.is_none() && run_already_not_running {
+                    completion_result.started_next =
+                        Box::pin(self.advance_project_queued_prompt_after_settlement(
+                            session_id,
+                            target_agent_id,
+                        ))
+                        .await;
+                }
                 self.spawn_workflow_prompt_dispatches(
                     owned.workflow_maybe_start_next_queued_prompt(session_id),
                 );

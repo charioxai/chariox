@@ -6,6 +6,7 @@ mod ended_turn_steer;
 mod inbox_recovery;
 mod native_cancellation;
 mod native_origin_handoff_review;
+mod turn_end;
 mod unknown_start_screen;
 #[cfg(target_os = "linux")]
 mod workflow_retirement;
@@ -2633,11 +2634,16 @@ async fn a_prompt_sent_as_the_turn_and_its_process_end_starts_once_on_a_fresh_ru
         PromptEntry::AnotherAgent,
         PromptEntry::Sudo,
     ] {
-        prompt_sent_as_the_turn_and_its_process_end(entry).await;
+        prompt_sent_as_the_turn_and_its_process_end(entry, false).await;
     }
 }
 
-async fn prompt_sent_as_the_turn_and_its_process_end(entry: PromptEntry) {
+#[tokio::test]
+async fn row2885_idle_process_sweep_during_admission_does_not_strand_the_next_turn() {
+    prompt_sent_as_the_turn_and_its_process_end(PromptEntry::Person, true).await;
+}
+
+async fn prompt_sent_as_the_turn_and_its_process_end(entry: PromptEntry, sweep: bool) {
     let root = crate::test_support::TestTempDir::new("turn-and-process-end");
     let app = Arc::new(Mutex::new(
         DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
@@ -2746,6 +2752,12 @@ async fn prompt_sent_as_the_turn_and_its_process_end(entry: PromptEntry) {
                     .complete_local_prompt_without_advance(&session_id, &agent_id, Some(&run_id))
                     .unwrap()
                     .expect("the first turn ends here");
+                if sweep {
+                    assert_eq!(
+                        owned.end_runs_whose_idle_process_exited(Some(&run_id)),
+                        [run_id]
+                    );
+                }
                 ended.store(true, std::sync::atomic::Ordering::SeqCst);
             }));
         });
@@ -5730,4 +5742,668 @@ async fn mp11_retirement_while_app_admission_waits_prevents_credential_spawn() {
 #[tokio::test]
 async fn mp11_retirement_during_init_delay_prevents_credential_binding() {
     mp11_retirement_launch_fixture(true).await;
+}
+
+/// Row 2886: if a turn ends AND the periodic sweep retires its stopped provider run between
+/// admission's first active check and run lookup, local admission must return `Ok(None)` without
+/// mutating prompt state or history so `submit_prepared_prompt` launches a fresh run and
+/// dispatches once (both `allow_queue = true` and `allow_queue = false`).
+#[tokio::test]
+async fn row2886_periodic_sweep_during_turn_end_launches_fresh_run_without_stuck_busy() {
+    for allow_queue in [true, false] {
+        let root = crate::test_support::TestTempDir::new("row2886-sweep-fresh-run");
+        let app = Arc::new(Mutex::new(
+            DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
+        ));
+        let (session_id, agent_id, attachment_id) = {
+            let mut app = app.lock().await;
+            let (session, _default_agent) = KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    root.path().display().to_string(),
+                    root.path().display().to_string(),
+                ))
+                .unwrap();
+            let agent = KernelSessionService::new(&mut app)
+                .spawn_agent(
+                    CreateAgentRequest::new(session.id(), "dev-stub")
+                        .with_account_profile("acct-a")
+                        .with_model("model-a"),
+                )
+                .unwrap();
+            let attachment = KernelSessionService::new(&mut app)
+                .attach(AttachRequest::new(
+                    session.id(),
+                    "row2886-client",
+                    ClientCapabilityLevel::FullTerminal,
+                ))
+                .unwrap();
+            (
+                session.id().to_string(),
+                agent.id().to_string(),
+                attachment.id().to_string(),
+            )
+        };
+        let runtime = owned_runtime_state(&app).await;
+        let pid_file = root.path().join("row2886-sweep.pid");
+        let old_run = start_fixture_claude_run(
+            &runtime,
+            root.path(),
+            &session_id,
+            &agent_id,
+            "row2886-old-run",
+            &format!("echo $$ > '{}'; exit 0", pid_file.display()),
+            None,
+        );
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        assert!(matches!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .submit_prepared_prompt(
+                    &session,
+                    PromptQueueItem::new(
+                        "old-active-turn",
+                        &attachment_id,
+                        &agent_id,
+                        "previous request",
+                        PromptStatus::Queued,
+                    ),
+                    false,
+                )
+                .unwrap(),
+            PromptSubmissionOutcome::Started { .. }
+        ));
+        wait_for_pid(&pid_file);
+        for _ in 0..100 {
+            if runtime
+                .owned
+                .provider_store
+                .provider_child_exited_while_idle(old_run.id())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(runtime
+            .owned
+            .provider_store
+            .provider_child_exited_while_idle(old_run.id()));
+
+        // Right after admission observes `queued_while_active == true`, the active turn ends and
+        // the periodic sweep retires the exited run before `get_run_for_agent` runs.
+        let swept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (owned, sid, aid, old_run_id, swept) = (
+                runtime.owned.clone(),
+                session_id.clone(),
+                agent_id.clone(),
+                old_run.id().to_string(),
+                swept.clone(),
+            );
+            super::super::local_prompt_submission_owned_state::AFTER_ACTIVE_TURN_READ.with(
+                |hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        owned
+                            .complete_local_prompt_without_advance(&sid, &aid, Some(&old_run_id))
+                            .unwrap()
+                            .expect("old turn ends inside race window");
+                        let ended_runs = owned.end_runs_whose_idle_process_exited(None);
+                        assert!(
+                            ended_runs.contains(&old_run_id),
+                            "periodic sweep must retire the exited run before run lookup"
+                        );
+                        swept.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }));
+                },
+            );
+        }
+
+        let prepared = crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: PromptQueueItem::new(
+                "prompt-after-swept-race",
+                &attachment_id,
+                &agent_id,
+                "hello during periodic sweep race",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        };
+        let submission = runtime
+            .submit_prepared_prompt_with_queue_policy(prepared, allow_queue)
+            .await
+            .expect("sweep race must launch a fresh provider run instead of failing with no_active_provider_run");
+        assert!(swept.load(std::sync::atomic::Ordering::SeqCst));
+
+        let PromptSubmissionOutcome::Started { prompt: started } = &submission.outcome else {
+            panic!(
+                "allow_queue={allow_queue}: expected fresh-run Started outcome, got {:?}",
+                submission.outcome
+            );
+        };
+        let dispatch = submission
+            .dispatch
+            .as_ref()
+            .expect("fresh-run submission must produce one local dispatch");
+        assert_ne!(dispatch.provider_run_id, old_run.id());
+        assert_eq!(dispatch.prompt_id, started.id());
+        assert_eq!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(
+                    &runtime
+                        .owned
+                        .session_store
+                        .get_session(&session_id)
+                        .unwrap(),
+                    &agent_id,
+                )
+                .expect("new prompt should be the single active turn")
+                .id(),
+            started.id()
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .queued_prompt_count_for_agent(
+                    &runtime
+                        .owned
+                        .session_store
+                        .get_session(&session_id)
+                        .unwrap(),
+                    &agent_id,
+                ),
+            0
+        );
+        let user_prompts: Vec<_> = runtime
+            .owned
+            .operational_history_store
+            .load_session_history_entries(&session_id, Some(&agent_id))
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == crate::history::SessionHistoryEntryKind::UserPrompt
+                    && entry.text.contains("hello during periodic sweep race")
+            })
+            .collect();
+        assert_eq!(
+            user_prompts.len(),
+            1,
+            "allow_queue={allow_queue}: fresh-run recovery must record exactly one user prompt history entry"
+        );
+        // Stop/cancel on the recovered turn targets the fresh run and finishes cleanly.
+        let cancelled = runtime
+            .owned
+            .cancel_local_prompt_if_matches(
+                &session_id,
+                &agent_id,
+                &attachment_id,
+                Some(started.id()),
+            )
+            .unwrap()
+            .expect("recovered turn should cancel cleanly");
+        assert_eq!(cancelled.cancellation.prompt.id(), started.id());
+        assert_eq!(
+            cancelled.cancellation.prompt.status(),
+            PromptStatus::Cancelling
+        );
+        assert_eq!(
+            cancelled
+                .dispatch
+                .as_ref()
+                .expect("cancel should emit an abort dispatch for the fresh run")
+                .provider_run_id,
+            dispatch.provider_run_id
+        );
+        runtime
+            .owned
+            .complete_local_prompt_without_advance(
+                &session_id,
+                &agent_id,
+                Some(&dispatch.provider_run_id),
+            )
+            .unwrap()
+            .expect("cancelled recovered turn should settle cleanly");
+        assert!(runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(
+                &runtime
+                    .owned
+                    .session_store
+                    .get_session(&session_id)
+                    .unwrap(),
+                &agent_id,
+            )
+            .is_none());
+        let runs: Vec<String> = runtime
+            .owned
+            .provider_store
+            .list_runs()
+            .into_iter()
+            .map(|run| run.id().to_string())
+            .collect();
+        runtime.remove_terminated_provider_processes(runs).await;
+    }
+}
+
+/// Row 2886: direct local submission (such as `/sudo`) under the active -> idle + swept-run race
+/// must return `Ok(None)` without mutating active prompt, queue, mirrored session state, or history.
+#[tokio::test]
+async fn row2886_direct_local_submission_active_to_idle_without_run_returns_none_with_no_side_effects(
+) {
+    let root = crate::test_support::TestTempDir::new("row2886-direct-local-no-side-effects");
+    let config = DaemonConfig::for_tests();
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let (session_id, agent_id, attachment_id) = {
+        let mut app = app.lock().await;
+        let (session, _default_agent) = KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                root.path().display().to_string(),
+                root.path().display().to_string(),
+            ))
+            .unwrap();
+        let agent = KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_account_profile("acct-a")
+                    .with_model("model-a"),
+            )
+            .unwrap();
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "row2886-direct-client",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        (
+            session.id().to_string(),
+            agent.id().to_string(),
+            attachment.id().to_string(),
+        )
+    };
+    let runtime = owned_runtime_state(&app).await;
+
+    for allow_queue in [true, false] {
+        let session = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        let old_turn = PromptQueueItem::new(
+            format!("old-turn-{allow_queue}"),
+            &attachment_id,
+            &agent_id,
+            "previous request",
+            PromptStatus::Queued,
+        );
+        assert!(matches!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .submit_prepared_prompt(&session, old_turn, false)
+                .unwrap(),
+            PromptSubmissionOutcome::Started { .. }
+        ));
+
+        let (owned, sid, aid) = (runtime.owned.clone(), session_id.clone(), agent_id.clone());
+        super::super::local_prompt_submission_owned_state::AFTER_ACTIVE_TURN_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let session = owned.session_store.get_session(&sid).unwrap();
+                let _ = owned
+                    .prompt_state_owner
+                    .complete_active_prompt_only(&session, &aid);
+            }));
+        });
+
+        let prepared = crate::app::KernelPreparedPromptSubmission {
+            session_id: session_id.clone(),
+            prompt: PromptQueueItem::new(
+                format!("race-prompt-{allow_queue}"),
+                &attachment_id,
+                &agent_id,
+                "must not stick busy",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        };
+        let result = runtime
+            .owned
+            .submit_local_prepared_prompt_with_queue_policy(&prepared, allow_queue)
+            .expect(
+                "absent run on active->idle race must return Ok(None), not NoActiveProviderRun",
+            );
+        assert!(
+            result.is_none(),
+            "allow_queue={allow_queue}: must ask caller to launch a fresh run"
+        );
+        let session_after = runtime
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .unwrap();
+        assert!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session_after, &agent_id)
+                .is_none(),
+            "allow_queue={allow_queue}: must leave no active prompt behind"
+        );
+        assert_eq!(
+            runtime
+                .owned
+                .prompt_state_owner
+                .queued_prompt_count_for_agent(&session_after, &agent_id),
+            0
+        );
+        assert!(
+            session_after.active_prompt_for_agent(&agent_id).is_none(),
+            "allow_queue={allow_queue}: mirrored session must have no active prompt"
+        );
+        assert!(
+            session_after
+                .queued_prompts_for_agent(&agent_id)
+                .is_none_or(|queued| queued.is_empty()),
+            "allow_queue={allow_queue}: mirrored session must have no queued prompts"
+        );
+        assert!(
+            runtime
+                .owned
+                .operational_history_store
+                .load_session_history_entries(&session_id, Some(&agent_id))
+                .unwrap()
+                .iter()
+                .all(|entry| !entry.text.contains("must not stick busy")),
+            "allow_queue={allow_queue}: must not append user prompt history when returning None"
+        );
+    }
+}
+
+/// Row 2886: while the old turn remains active without a run, `allow_queue = false` refuses as
+/// busy, `allow_queue = true` queues cleanly, and durable replay stays idempotent with no dispatch.
+#[tokio::test]
+async fn row2886_active_still_active_without_run_queues_or_refuses_and_replay_stays_idempotent() {
+    let root = crate::test_support::TestTempDir::new("row2886-still-active-and-replay");
+    let config = DaemonConfig::for_tests();
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let (session_id, agent_id, attachment_id) = {
+        let mut app = app.lock().await;
+        let (session, _default_agent) = KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                root.path().display().to_string(),
+                root.path().display().to_string(),
+            ))
+            .unwrap();
+        let agent = KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_account_profile("acct-a")
+                    .with_model("model-a"),
+            )
+            .unwrap();
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "row2886-still-active-client",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        (
+            session.id().to_string(),
+            agent.id().to_string(),
+            attachment.id().to_string(),
+        )
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+
+    let active = PromptQueueItem::new(
+        "active-durable-turn",
+        &attachment_id,
+        &agent_id,
+        "original durable work",
+        PromptStatus::Queued,
+    )
+    .with_durable_operation("op-row2886-replay", "fp-row2886-replay");
+    assert!(matches!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, active.clone(), false)
+            .unwrap(),
+        PromptSubmissionOutcome::Started { .. }
+    ));
+
+    let replayed = runtime
+        .owned
+        .submit_local_prepared_prompt_with_queue_policy(
+            &crate::app::KernelPreparedPromptSubmission {
+                session_id: session_id.clone(),
+                prompt: active,
+                force_queue: false,
+                refresh_projection: true,
+            },
+            false,
+        )
+        .expect("durable replay must succeed even without a selected provider run")
+        .expect("durable replay must return the existing submission");
+    assert!(matches!(
+        replayed.outcome,
+        PromptSubmissionOutcome::Started { ref prompt } if prompt.id() == "active-durable-turn"
+    ));
+    assert!(
+        replayed.dispatch.is_none(),
+        "durable replay must not re-dispatch an already-started turn"
+    );
+
+    let busy_err = runtime
+        .owned
+        .submit_local_prepared_prompt_with_queue_policy(
+            &crate::app::KernelPreparedPromptSubmission {
+                session_id: session_id.clone(),
+                prompt: PromptQueueItem::new(
+                    "distinct-no-queue",
+                    &attachment_id,
+                    &agent_id,
+                    "refused when busy",
+                    PromptStatus::Queued,
+                ),
+                force_queue: false,
+                refresh_projection: true,
+            },
+            false,
+        )
+        .err()
+        .expect("allow_queue=false while still active must return busy error");
+    assert!(busy_err
+        .to_string()
+        .contains(crate::runtime::prompt_state::TARGET_BUSY_MESSAGE));
+    assert_eq!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .queued_prompt_count_for_agent(&session, &agent_id),
+        0
+    );
+
+    let queued = runtime
+        .owned
+        .submit_local_prepared_prompt_with_queue_policy(
+            &crate::app::KernelPreparedPromptSubmission {
+                session_id: session_id.clone(),
+                prompt: PromptQueueItem::new(
+                    "distinct-queued",
+                    &attachment_id,
+                    &agent_id,
+                    "wait behind active",
+                    PromptStatus::Queued,
+                ),
+                force_queue: false,
+                refresh_projection: true,
+            },
+            true,
+        )
+        .expect("allow_queue=true while still active must succeed")
+        .expect("allow_queue=true while still active must return Queued submission");
+    assert!(matches!(
+        queued.outcome,
+        PromptSubmissionOutcome::Queued { .. }
+    ));
+    assert!(queued.dispatch.is_none());
+    assert_eq!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .queued_prompt_count_for_agent(&session, &agent_id),
+        1
+    );
+}
+
+/// Row 2886 (workflow retry preservation): when a direct caller such as `workflow.rs:558` passes
+/// `expected_provider_run_id = Some(run_id)` and the first `session.prompt_state.updated` mirror
+/// write fails after in-memory admission, retrying the durable operation must still mirror prompt
+/// state and produce one local dispatch instead of returning early with `dispatch: None`.
+#[tokio::test]
+async fn row2886_workflow_retry_after_refused_prompt_state_mirror_still_dispatches_once() {
+    let root = crate::test_support::TestTempDir::new("row2886-workflow-retry-mirror");
+    let config = DaemonConfig::for_tests();
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let (session_id, agent_id, attachment_id, run_id) = {
+        let mut app = app.lock().await;
+        let (session, _default_agent) = KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                root.path().display().to_string(),
+                root.path().display().to_string(),
+            ))
+            .unwrap();
+        let agent = KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(session.id(), "dev-stub")
+                    .with_account_profile("acct-a")
+                    .with_model("model-a"),
+            )
+            .unwrap();
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "row2886-workflow-client",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let run = app
+            .providers()
+            .launch_run_detached(
+                LaunchProviderRequest::new(
+                    session.id(),
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(agent.id()),
+            )
+            .expect("target provider run should launch");
+        app.update_provider_run_projection(run.clone());
+        (
+            session.id().to_string(),
+            agent.id().to_string(),
+            attachment.id().to_string(),
+            run.id().to_string(),
+        )
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let durable_path = runtime.owned.durable_state_store.path().to_path_buf();
+    let connection = rusqlite::Connection::open(&durable_path)
+        .expect("durable database should open for failure injection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_row2886_prompt_state_mirror
+                 BEFORE INSERT ON durable_state_events
+                 WHEN NEW.kind = 'session.prompt_state.updated'
+                 BEGIN
+                   SELECT RAISE(FAIL, 'injected prompt state mirror failure');
+                 END;",
+        )
+        .expect("failure trigger should install");
+
+    let before_events = runtime
+        .owned
+        .durable_state_store
+        .load_events_by_kind("session.prompt_state.updated")
+        .unwrap()
+        .len();
+    let prepared = crate::app::KernelPreparedPromptSubmission {
+        session_id: session_id.clone(),
+        prompt: PromptQueueItem::new(
+            "workflow-retry-prompt",
+            &attachment_id,
+            &agent_id,
+            "workflow step retry after mirror failure",
+            PromptStatus::Queued,
+        )
+        .with_durable_operation("workflow-dispatch:row2886", "fp-workflow-row2886"),
+        force_queue: false,
+        refresh_projection: true,
+    };
+
+    let first_err = runtime
+        .owned
+        .submit_local_prepared_prompt_for_provider_run(&prepared, Some(&run_id), None)
+        .err()
+        .expect("injected trigger must fail the first mirror write");
+    assert!(first_err
+        .to_string()
+        .contains("injected prompt state mirror failure"));
+
+    connection
+        .execute_batch("DROP TRIGGER fail_row2886_prompt_state_mirror;")
+        .expect("failure trigger should drop");
+
+    let retried = runtime
+        .owned
+        .submit_local_prepared_prompt_for_provider_run(&prepared, Some(&run_id), None)
+        .expect("workflow retry after mirror failure must succeed")
+        .expect("workflow retry must return an admitted submission");
+    assert!(matches!(
+        retried.outcome,
+        PromptSubmissionOutcome::Started { .. }
+    ));
+    let dispatch = retried
+        .dispatch
+        .as_ref()
+        .expect("workflow retry must still produce one local dispatch");
+    assert_eq!(dispatch.provider_run_id, run_id);
+
+    let after_events = runtime
+        .owned
+        .durable_state_store
+        .load_events_by_kind("session.prompt_state.updated")
+        .unwrap()
+        .len();
+    assert!(
+        after_events > before_events,
+        "workflow retry must persist session.prompt_state.updated once the trigger is dropped"
+    );
+    let runs: Vec<String> = runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .map(|run| run.id().to_string())
+        .collect();
+    runtime.remove_terminated_provider_processes(runs).await;
 }

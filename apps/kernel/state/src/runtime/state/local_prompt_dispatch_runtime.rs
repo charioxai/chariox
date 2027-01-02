@@ -649,7 +649,23 @@ impl KernelRuntimeState {
         let Ok(run) = self.owned.provider_store.get_run(&dispatch.provider_run_id) else {
             return Ok(None);
         };
-        if run.state() != crate::provider::ProviderRunState::Ended {
+        if run.state() == crate::provider::ProviderRunState::Parked {
+            match self.owned.provider_store.resume_run_detached(run.id()) {
+                Ok(resumed) => {
+                    self.owned.provider_run_projection.update(resumed);
+                    return Ok(None);
+                }
+                Err(DaemonError::InvalidProviderRunState {
+                    state: crate::provider::ProviderRunState::Running,
+                    ..
+                }) => return Ok(None),
+                Err(DaemonError::InvalidProviderRunState {
+                    state: crate::provider::ProviderRunState::Ended,
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+        } else if run.state() != crate::provider::ProviderRunState::Ended {
             return Ok(None);
         }
         let session = self.owned.session_store.get_session(&dispatch.session_id)?;
@@ -849,175 +865,240 @@ impl KernelRuntimeState {
         // number of times; then the dispatch goes to that run and fails there, once.
         const MAX_REROUTES: usize = 3;
         let mut current = dispatch.clone();
-        for reroutes in 0.. {
-            self.authorize_current_external_command()?;
-            if !owned.ensure_prompt_dispatch_matches_active_prompt(&current)? {
+        let mut reroutes = 0usize;
+        let mut state_retries = 0usize;
+        let (dispatch, internal_recovery, provider_run, hidden_system_context) = loop {
+            loop {
+                self.authorize_current_external_command()?;
+                if !owned.ensure_prompt_dispatch_matches_active_prompt(&current)? {
+                    return Ok(PromptDispatchAcceptance::Dropped);
+                }
+                if !current.steering {
+                    // A run whose process died while idle cannot take the prompt: end it
+                    // now, so the dispatch below moves to a fresh run and prepares its
+                    // handoff once, for that run.
+                    owned.end_runs_whose_idle_process_exited(Some(&current.provider_run_id));
+                }
+                if reroutes >= MAX_REROUTES {
+                    if !current.steering
+                        && owned
+                            .provider_store
+                            .get_run(&current.provider_run_id)
+                            .is_ok_and(|run| {
+                                run.state() == crate::provider::ProviderRunState::Parked
+                            })
+                    {
+                        if let Ok(resumed) = owned
+                            .provider_store
+                            .resume_run_detached(&current.provider_run_id)
+                        {
+                            owned.provider_run_projection.update(resumed);
+                        }
+                    }
+                    break;
+                }
+                let rerouted = match self.dispatch_off_finished_turn_substitute(&current).await? {
+                    Some(rerouted) => Some(rerouted),
+                    None => match self.dispatch_off_refused_run(&current).await? {
+                        Some(rerouted) => Some(rerouted),
+                        None => match self.dispatch_off_stale_run(&current).await? {
+                            Some(rerouted) => Some(rerouted),
+                            None => self.dispatch_off_ended_run(&current).await?,
+                        },
+                    },
+                };
+                match rerouted {
+                    Some(rerouted) => {
+                        if rerouted.provider_run_id != current.provider_run_id {
+                            reroutes += 1;
+                        }
+                        current = rerouted;
+                    }
+                    None => break,
+                }
+            }
+            let dispatch = &current;
+            if !owned.ensure_prompt_dispatch_matches_active_prompt(dispatch)? {
                 return Ok(PromptDispatchAcceptance::Dropped);
             }
-            if !current.steering {
-                // A run whose process died while idle cannot take the prompt: end it
-                // now, so the dispatch below moves to a fresh run and prepares its
-                // handoff once, for that run.
-                owned.end_runs_whose_idle_process_exited(Some(&current.provider_run_id));
+            if !dispatch.steering {
+                let provider_run = owned.ensure_provider_run_in_session(
+                    &dispatch.session_id,
+                    &dispatch.provider_run_id,
+                )?;
+                // A structured submit crosses into Dispatching where it enters the provider's
+                // mailbox, after its awaited preparation (row 741).
+                if !owned
+                    .provider_store
+                    .run_uses_structured_prompt_io(&provider_run)
+                {
+                    owned.mark_active_prompt_delivery(
+                        &dispatch.session_id,
+                        &dispatch.agent_id,
+                        &dispatch.prompt_id,
+                        crate::session::DurablePromptDeliveryPhase::Dispatching,
+                        Some(dispatch.provider_run_id.clone()),
+                        provider_run.provider_session_id().map(str::to_string),
+                    )?;
+                }
             }
-            if reroutes == MAX_REROUTES {
-                break;
-            }
-            let rerouted = match self.dispatch_off_finished_turn_substitute(&current).await? {
-                Some(rerouted) => Some(rerouted),
-                None => match self.dispatch_off_refused_run(&current).await? {
-                    Some(rerouted) => Some(rerouted),
-                    None => match self.dispatch_off_stale_run(&current).await? {
-                        Some(rerouted) => Some(rerouted),
-                        None => self.dispatch_off_ended_run(&current).await?,
-                    },
-                },
-            };
-            match rerouted {
-                Some(rerouted) => current = rerouted,
-                None => break,
-            }
-        }
-        let dispatch = &current;
-        if !owned.ensure_prompt_dispatch_matches_active_prompt(dispatch)? {
-            return Ok(PromptDispatchAcceptance::Dropped);
-        }
-        if !dispatch.steering {
+            let internal_recovery =
+                is_internal_recovery_prompt_attachment(&dispatch.source_attachment_id);
             let provider_run = owned
                 .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
-            // A structured submit crosses into Dispatching where it enters the provider's
-            // mailbox, after its awaited preparation (row 741).
-            if !owned
+            if provider_run.state() != crate::provider::ProviderRunState::Running {
+                if !dispatch.steering
+                    && state_retries < MAX_REROUTES
+                    && matches!(
+                        provider_run.state(),
+                        crate::provider::ProviderRunState::Ended
+                            | crate::provider::ProviderRunState::Parked
+                    )
+                {
+                    state_retries += 1;
+                    continue;
+                }
+                return Err(DaemonError::InvalidProviderRunState {
+                    provider_run_id: dispatch.provider_run_id.clone(),
+                    state: provider_run.state(),
+                    operation: "submit prompt",
+                });
+            }
+            if dispatch.prompt_origin == crate::session::PromptOrigin::CompletionCheck
+                && !owned
+                    .provider_store
+                    .run_uses_structured_prompt_io(&provider_run)
+            {
+                return Err(DaemonError::LocalTransport {
+                    operation: "completion assessment",
+                    message: "provider has no tool-free structured assessment path".into(),
+                });
+            }
+            let assistant_owner_name = if provider_run.is_assistant()
+                && dispatch.prompt_origin != crate::session::PromptOrigin::CompletionCheck
+            {
+                self.resolve_assistant_owner_display_name().await
+            } else {
+                None
+            };
+            let mut hidden_system_context = owned.context_with_agent_release_note(
+                &dispatch.agent_id,
+                &dispatch.prompt_id,
+                dispatch.prompt_origin,
+                dispatch.steering,
+                owned.delivered_hidden_context(
+                    &dispatch.agent_id,
+                    &dispatch.hidden_system_context,
+                )?,
+            );
+            hidden_system_context = owned.with_assistant_owner_profile_context(
+                &dispatch.agent_id,
+                dispatch.prompt_origin,
+                hidden_system_context,
+                assistant_owner_name,
+            );
+            if owned.config_projection.snapshot().room_agent_tools
+                && !owned
+                    .provider_run_projection
+                    .is_leased_provider_run(&dispatch.provider_run_id)
+            {
+                if !dispatch.steering {
+                    owned.bind_agent_task_run(
+                        &dispatch.session_id,
+                        &dispatch.agent_id,
+                        &dispatch.prompt_id,
+                        &dispatch.provider_run_id,
+                    )?;
+                }
+                if let Some(hint) = owned.agent_task_context_hint(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &dispatch.prompt_id,
+                )? {
+                    hidden_system_context = join_hidden_context(&hidden_system_context, &hint);
+                }
+            }
+            if owned
                 .provider_store
                 .run_uses_structured_prompt_io(&provider_run)
             {
-                owned.mark_active_prompt_delivery(
-                    &dispatch.session_id,
-                    &dispatch.agent_id,
-                    &dispatch.prompt_id,
-                    crate::session::DurablePromptDeliveryPhase::Dispatching,
-                    Some(dispatch.provider_run_id.clone()),
-                    provider_run.provider_session_id().map(str::to_string),
-                )?;
-            }
-        }
-        let internal_recovery =
-            is_internal_recovery_prompt_attachment(&dispatch.source_attachment_id);
-        let provider_run = owned
-            .ensure_provider_run_in_session(&dispatch.session_id, &dispatch.provider_run_id)?;
-        if provider_run.state() != crate::provider::ProviderRunState::Running {
-            return Err(DaemonError::InvalidProviderRunState {
-                provider_run_id: dispatch.provider_run_id.clone(),
-                state: provider_run.state(),
-                operation: "submit prompt",
-            });
-        }
-        if dispatch.prompt_origin == crate::session::PromptOrigin::CompletionCheck
-            && !owned
-                .provider_store
-                .run_uses_structured_prompt_io(&provider_run)
-        {
-            return Err(DaemonError::LocalTransport {
-                operation: "completion assessment",
-                message: "provider has no tool-free structured assessment path".into(),
-            });
-        }
-        let assistant_owner_name = if provider_run.is_assistant()
-            && dispatch.prompt_origin != crate::session::PromptOrigin::CompletionCheck
-        {
-            self.resolve_assistant_owner_display_name().await
-        } else {
-            None
-        };
-        let mut hidden_system_context = owned.context_with_agent_release_note(
-            &dispatch.agent_id,
-            &dispatch.prompt_id,
-            dispatch.prompt_origin,
-            dispatch.steering,
-            owned.delivered_hidden_context(&dispatch.agent_id, &dispatch.hidden_system_context)?,
-        );
-        hidden_system_context = owned.with_assistant_owner_profile_context(
-            &dispatch.agent_id,
-            dispatch.prompt_origin,
-            hidden_system_context,
-            assistant_owner_name,
-        );
-        if owned.config_projection.snapshot().room_agent_tools
-            && !owned
-                .provider_run_projection
-                .is_leased_provider_run(&dispatch.provider_run_id)
-        {
-            if !dispatch.steering {
-                owned.bind_agent_task_run(
-                    &dispatch.session_id,
-                    &dispatch.agent_id,
-                    &dispatch.prompt_id,
-                    &dispatch.provider_run_id,
-                )?;
-            }
-            if let Some(hint) = owned.agent_task_context_hint(
-                &dispatch.session_id,
-                &dispatch.agent_id,
-                &dispatch.prompt_id,
-            )? {
-                hidden_system_context = join_hidden_context(&hidden_system_context, &hint);
-            }
-        }
-        if owned
-            .provider_store
-            .run_uses_structured_prompt_io(&provider_run)
-        {
-            if !internal_recovery {
-                self.observe_git_before_prompt_dispatch(dispatch, &provider_run)
-                    .await;
-            }
-            if !dispatch.steering {
-                owned.note_prompt_started(&dispatch.provider_run_id);
-            }
-            // Reading and protecting a long history is blocking work: keep it
-            // off the async workers every other dispatch and the pump share.
-            let handoff = {
-                let (owned, dispatch, run) =
-                    (owned.clone(), dispatch.clone(), provider_run.clone());
-                tokio::task::spawn_blocking(move || {
-                    owned.context_handoff_for_dispatch(
-                        &dispatch.session_id,
-                        &dispatch.agent_id,
-                        &run,
-                        &dispatch.prompt_id,
-                        dispatch.steering,
+                if !internal_recovery {
+                    self.observe_git_before_prompt_dispatch(dispatch, &provider_run)
+                        .await;
+                }
+                if !dispatch.steering {
+                    owned.note_prompt_started(&dispatch.provider_run_id);
+                }
+                // Reading and protecting a long history is blocking work: keep it
+                // off the async workers every other dispatch and the pump share.
+                let handoff = {
+                    let (owned, dispatch, run) =
+                        (owned.clone(), dispatch.clone(), provider_run.clone());
+                    tokio::task::spawn_blocking(move || {
+                        owned.context_handoff_for_dispatch(
+                            &dispatch.session_id,
+                            &dispatch.agent_id,
+                            &run,
+                            &dispatch.prompt_id,
+                            dispatch.steering,
+                        )
+                    })
+                    .await
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "prepare context handoff",
+                        message: error.to_string(),
+                    })??
+                };
+                if let Some(handoff) = handoff.as_ref().filter(|handoff| {
+                    handoff.needs_brief()
+                        && super::context_handoff::brief_refresh::writes_handoff_briefs(
+                            &provider_run,
+                        )
+                }) {
+                    self.spawn_handoff_brief_fold(dispatch, provider_run.clone(), handoff.clone());
+                }
+                match self
+                    .submit_structured_prompt_with_handoff(
+                        dispatch,
+                        &provider_run,
+                        handoff,
+                        &hidden_system_context,
+                        receipt_policy,
+                        !dispatch.steering,
                     )
-                })
-                .await
-                .map_err(|error| DaemonError::LocalTransport {
-                    operation: "prepare context handoff",
-                    message: error.to_string(),
-                })??
-            };
-            if let Some(handoff) = handoff.as_ref().filter(|handoff| {
-                handoff.needs_brief()
-                    && super::context_handoff::brief_refresh::writes_handoff_briefs(&provider_run)
-            }) {
-                self.spawn_handoff_brief_fold(dispatch, provider_run.clone(), handoff.clone());
-            }
-            return self
-                .submit_structured_prompt_with_handoff(
-                    dispatch,
-                    &provider_run,
-                    handoff,
-                    &hidden_system_context,
-                    receipt_policy,
-                    !dispatch.steering,
-                )
-                .await
-                .map(|submitted| {
-                    if submitted {
-                        PromptDispatchAcceptance::Submitted
-                    } else {
-                        PromptDispatchAcceptance::Dropped
+                    .await
+                {
+                    Ok(submitted) => {
+                        return Ok(if submitted {
+                            PromptDispatchAcceptance::Submitted
+                        } else {
+                            PromptDispatchAcceptance::Dropped
+                        });
                     }
-                });
-        }
+                    Err(DaemonError::InvalidProviderRunState {
+                        state:
+                            crate::provider::ProviderRunState::Ended
+                            | crate::provider::ProviderRunState::Parked,
+                        ..
+                    }) if !dispatch.steering && state_retries < MAX_REROUTES => {
+                        // Nothing reached the provider before the state check at the top of
+                        // `submit_structured_prompt_with_handoff`; clear the departing run's
+                        // prompt activity so it never strands `active_turns`, then reroute or
+                        // resume once more.
+                        owned.clear_prompt_activity(&dispatch.provider_run_id);
+                        state_retries += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            break (
+                &current,
+                internal_recovery,
+                provider_run,
+                hidden_system_context,
+            );
+        };
         if !internal_recovery
             && !crate::scheduler::runtime::is_workflow_prompt_attachment(
                 &dispatch.source_attachment_id,

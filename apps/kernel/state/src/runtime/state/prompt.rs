@@ -424,9 +424,8 @@ impl KernelRuntimeOwnedState {
                 session_id: session_id.to_string(),
             })?;
         let provider_run = self.ensure_provider_run_in_session(session_id, &provider_run_id)?;
-        if provider_run.state() != crate::provider::ProviderRunState::Running {
-            return Ok(None);
-        }
+        let provider_run_running =
+            provider_run.state() == crate::provider::ProviderRunState::Running;
         let completed = self.prompt_state_owner.complete_active_prompt_if_matches(
             &session,
             agent_id,
@@ -457,6 +456,19 @@ impl KernelRuntimeOwnedState {
                 ),
             _ => false,
         };
+        if !provider_run_running {
+            return self.finalize_local_completion_without_queued_advance(
+                session_id,
+                agent_id,
+                completed,
+                &provider_run_id,
+                released_workflow_claim,
+                QueueHeadHeld {
+                    next_prompt_id: next_queued_prompt.id(),
+                    cause: "the provider run is no longer running",
+                },
+            );
+        }
         if self.hold_queued_provider_turn(&session, agent_id, next_queued_prompt)? {
             return self.finalize_local_completion_without_queued_advance(
                 session_id,
