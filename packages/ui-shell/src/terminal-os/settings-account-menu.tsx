@@ -4,6 +4,7 @@
 // Renaming, Usage alert and Copy to another machine turn the menu in place, as the Room's "Edit name" does.
 import { NavRowButton } from "../design-system/NavRowButton.js"
 import { memo, useEffect, useRef, useState } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { createPortal } from "react-dom"
 import type { UsageAlertRule, UsageAlertUnit } from "@chariox/terminal-domain"
 
@@ -130,7 +131,7 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
             />
             <span>{unitSuffix}</span>
             <button type="submit" className="account-alert-btn" data-action="save-account-alert" disabled={saving}>Set</button>
-            {alert ? <button type="button" className="account-alert-btn" data-action="clear-account-alert" disabled={saving} onClick={() => {
+            {alert ? <OpenArea className="account-alert-btn" data-action="clear-account-alert" disabled={saving} onClick={() => {
               setSaving(true)
               setError(null)
               void onSetAlert(unit, null).then(
@@ -141,7 +142,7 @@ export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, us
                   setSaving(false)
                 },
               )
-            }}>Clear</button> : null}
+            }}>Clear</OpenArea> : null}
           </div>
           {error ? <p className="account-alert-error" role="alert">{error}</p> : null}
         </form>

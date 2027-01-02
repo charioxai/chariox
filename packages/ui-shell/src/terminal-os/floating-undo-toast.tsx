@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useLayoutEffect, useState, type FocusEventHandler } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ActionControl } from "./action-control.js"
 import type { ShellUiActionName } from "./ui-actions/shell-ui-catalogue.js"
 
@@ -81,15 +82,14 @@ export const FloatingUndoToast = memo(function FloatingUndoToast({
       <div key={toastKey} className="ds-toast" role="status" data-undo-delete={undoId}>
         <span className="ds-toast-message">{message}</span>
         <ActionControl action={action}>
-          <button
-            type="button"
+          <OpenArea
             className="window-tab-action"
             data-action={buttonAction}
             aria-label={buttonAriaLabel}
             onClick={onUndo}
           >
             Undo
-          </button>
+          </OpenArea>
         </ActionControl>
       </div>
     </div>

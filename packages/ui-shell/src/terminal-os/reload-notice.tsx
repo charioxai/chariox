@@ -5,6 +5,8 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState, type CSSPrope
 import { createPortal } from "react-dom"
 import type { ReloadNoticeProps } from "./data/ui-surface.js"
 import { OpenSoftwareUpdateContext } from "./open-surface-contexts.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { NOTICE_TICK_MS, noticeInSight, noticeReadingTime } from "./notice-timing.js"
@@ -208,12 +210,12 @@ export function ReloadNotice({ kernelId, name, count, older, canUpdateInSoftware
       )}
       <span className="reload-notice-actions">
         {showUpdateButton && openUpdate
-          ? <ActionControl action="settings.open"><button type="button" className="window-tab-action" data-action="settings.open" onClick={() => openUpdate(kernelId)}>{compact ? "Update" : "Software Update"}</button></ActionControl>
+          ? <ActionControl action="settings.open"><OpenArea className="window-tab-action" data-action="settings.open" onClick={() => openUpdate(kernelId)}>{compact ? "Update" : "Software Update"}</OpenArea></ActionControl>
           : null}
         {older === "page"
-          ? <ActionControl action="shell.reload"><button type="button" className="window-tab-action" data-action="shell.reload" onClick={onReload}>Reload</button></ActionControl>
+          ? <ActionControl action="shell.reload"><OpenArea className="window-tab-action" data-action="shell.reload" onClick={onReload}>Reload</OpenArea></ActionControl>
           : null}
-        {onDismiss ? <ActionControl action="notice.dismiss"><button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={onDismiss}><Icon name="close" /></button></ActionControl> : null}
+        {onDismiss ? <ActionControl action="notice.dismiss"><ToolbarButton className="window-tab-action" label="Dismiss notification" onClick={onDismiss}><Icon name="close" /></ToolbarButton></ActionControl> : null}
       </span>
     </div>
   )
