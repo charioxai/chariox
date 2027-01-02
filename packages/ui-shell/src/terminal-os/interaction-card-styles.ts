@@ -28,4 +28,5 @@ export const interactionCardStyles = `
 .terminal-os [data-interaction-detail] .center-card-command { min-width: 0; max-width: 100%; }
 .terminal-os [data-interaction-detail] .center-card-command-approval .ap-code { margin: 0; }
 .terminal-os [data-interaction-detail] .center-card-approval-meta { display: flex; gap: var(--density-gap); color: var(--muted); }
+.terminal-os [data-sudo-revoke] { min-width: 12ch; justify-content: center; }
 `

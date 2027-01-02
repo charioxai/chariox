@@ -73,6 +73,7 @@ export const messagesProgramStyles = `
 .terminal-os .messages-empty { padding: calc(var(--px) * 28) calc(var(--px) * 18); text-align: center; color: var(--muted); }
 .terminal-os .messages-rule-card { border: var(--rule); border-radius: var(--density-radius); background: var(--panel); padding: calc(var(--px) * 12); display: flex; flex-direction: column; gap: var(--density-gap); }
 .terminal-os .messages-rule-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); flex-wrap: wrap; }
+.terminal-os [data-action="messages-compose-send"] { min-width: 13ch; justify-content: center; }
 @media (pointer: coarse) {
   .terminal-os .messages-bubble { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 }
