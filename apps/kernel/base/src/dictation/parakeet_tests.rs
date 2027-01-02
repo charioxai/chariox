@@ -366,7 +366,7 @@ class OfflineRecognizer:
     let own = crate::phone_cores::own_core();
     let mut engine = Parakeet::new(runtime.path().to_owned());
     engine.cores = SpeechCores::only(&[own]);
-    engine.decode_timeout = Duration::from_millis(300);
+    engine.decode_timeout_override = Some(Duration::from_millis(300));
     let english = RecognitionLanguages::Only(vec!["en".into()]);
 
     let t0 = Instant::now();
@@ -383,6 +383,15 @@ class OfflineRecognizer:
         t0.elapsed()
     );
     assert!(!engine.is_loaded(), "hung worker must be evicted from slot");
+    let hung_pid: u32 = std::fs::read_to_string(runtime.path().join("hung_once"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !Path::new(&format!("/proc/{hung_pid}")).exists(),
+        "hung decode worker PID {hung_pid} must be reaped after timeout"
+    );
 
     let t1 = Instant::now();
     let second = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
@@ -440,7 +449,49 @@ class OfflineRecognizer:
         "hanging load must end promptly: {:?}",
         t0.elapsed()
     );
+    let hung_pid: u32 = std::fs::read_to_string(runtime.path().join("hung_load"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !Path::new(&format!("/proc/{hung_pid}")).exists(),
+        "hung load worker PID {hung_pid} must be reaped after timeout"
+    );
 
     let second = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
     assert_eq!(second.map(|h| h.text), Ok("2 samples".into()));
+}
+
+#[test]
+fn row_3219_warm_worker_survives_spawning_thread_exit() {
+    let runtime = runtime("0");
+    let (engine, _) = on_a_phone(&runtime);
+    let engine_for_warm = Arc::clone(&engine);
+    std::thread::spawn(move || engine_for_warm.warm(Path::new("model")).unwrap())
+        .join()
+        .unwrap();
+    // Give the kernel time to deliver any spurious PR_SET_PDEATHSIG if serve() had registered it.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(engine.is_loaded());
+    let english = RecognitionLanguages::Only(vec!["en".into()]);
+    let heard = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
+    assert_eq!(heard.map(|h| h.text), Ok("2 samples".into()));
+}
+
+#[test]
+fn row_3219_decode_timeout_scales_with_audio_length() {
+    let engine = Parakeet::new(PathBuf::from("runtime"));
+    assert_eq!(
+        engine.decode_timeout_for(2 * 16_000),
+        Duration::from_secs(32)
+    );
+    assert_eq!(
+        engine.decode_timeout_for(60 * 16_000),
+        Duration::from_secs(90)
+    );
+    assert_eq!(
+        engine.decode_timeout_for(120 * 16_000),
+        Duration::from_secs(120)
+    );
 }

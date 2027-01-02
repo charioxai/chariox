@@ -15,7 +15,9 @@ use crate::runtime::bounded_process::{BoundedChildExt as _, BoundedCommandExt as
 pub const ID: &str = "parakeet-tdt-0.6b-v3-int8";
 const LIBRARY_NEW: &str = "speech-library.new";
 const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_DECODE_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_DECODE_TIMEOUT_MIN: Duration = Duration::from_secs(30);
+const DEFAULT_DECODE_TIMEOUT_MAX: Duration = Duration::from_secs(120);
+const SAMPLE_RATE_HZ: u64 = 16_000;
 
 pub fn ready_for(model: &Path, files: &[super::catalog::ModelSpec]) -> bool {
     !files.is_empty()
@@ -111,7 +113,7 @@ pub struct Parakeet {
     worker: Mutex<Option<Worker>>,
     loading: Mutex<Loading>,
     load_timeout: Duration,
-    decode_timeout: Duration,
+    decode_timeout_override: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -130,8 +132,19 @@ impl Parakeet {
             worker: Mutex::new(None),
             loading: Mutex::default(),
             load_timeout: DEFAULT_LOAD_TIMEOUT,
-            decode_timeout: DEFAULT_DECODE_TIMEOUT,
+            decode_timeout_override: None,
         }
+    }
+
+    /// Scales the decode deadline with audio length (30 s floor for short turns, up to 120 s for
+    /// 120 s dictations on slow cores, matching `parakeet.py`'s 120 s alarm).
+    fn decode_timeout_for(&self, sample_count: usize) -> Duration {
+        if let Some(override_timeout) = self.decode_timeout_override {
+            return override_timeout;
+        }
+        let audio_secs = (sample_count as u64).div_ceil(SAMPLE_RATE_HZ);
+        (DEFAULT_DECODE_TIMEOUT_MIN + Duration::from_secs(audio_secs))
+            .min(DEFAULT_DECODE_TIMEOUT_MAX)
     }
 
     /// Returns once the model is loaded. `stops` is from when it was asked for.
@@ -190,11 +203,30 @@ impl Worker {
             .map_err(|e| format!("Cannot start phone speech recognition. Check Python 3 ({e})."))?;
         cores.hold(child.id());
         let output = child.stdout.take().expect("piped output");
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            Self::set_nonblocking(output.as_raw_fd());
+            if let Some(stdin) = child.stdin.as_ref() {
+                Self::set_nonblocking(stdin.as_raw_fd());
+            }
+        }
         Ok(Self {
             child,
             output,
             buf: Vec::new(),
         })
+    }
+
+    #[cfg(unix)]
+    fn set_nonblocking(fd: std::os::unix::io::RawFd) {
+        // SAFETY: `fd` is a valid pipe descriptor owned by `self.child`.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
     }
 
     fn stop_now(&mut self) {
@@ -254,7 +286,16 @@ impl Worker {
             #[cfg(not(unix))]
             let _ = deadline;
             let mut chunk = [0u8; 1024];
-            let n = self.output.read(&mut chunk)?;
+            let n = match self.output.read(&mut chunk) {
+                Ok(n) => n,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::Interrupted
+                        || err.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if n == 0 {
                 let line = std::mem::take(&mut self.buf);
                 return String::from_utf8(line)
@@ -289,7 +330,9 @@ impl Worker {
                     ));
                 } else {
                     let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::Interrupted {
+                    if err.kind() != std::io::ErrorKind::Interrupted
+                        && err.kind() != std::io::ErrorKind::WouldBlock
+                    {
                         return Err(err);
                     }
                 }
@@ -387,7 +430,7 @@ impl SpeechEngine for Parakeet {
             None => self.start(model, stops)?,
         };
         let spans = decode_spans_for_languages(samples, languages);
-        let deadline = Instant::now() + self.decode_timeout;
+        let deadline = Instant::now() + self.decode_timeout_for(samples.len());
         let text = match decode_spans(&mut worker, samples, &spans, deadline) {
             Ok(text) => text,
             Err(err) => {
