@@ -309,7 +309,7 @@ impl KernelRuntimeState {
     /// - Plain national numbers matching a saved contact without a country code qualify with the
     ///   SIM's home country (never the visited foreign network).
     /// - Hand-typed plain national numbers and short/service codes stay untouched.
-    async fn resolve_outbound_sms_recipient(
+    pub async fn resolve_outbound_sms_recipient(
         &self,
         owner_user_id: &str,
         raw_to: &str,
@@ -341,8 +341,15 @@ impl KernelRuntimeState {
             }
             return Ok(trimmed.to_owned());
         }
-        let Ok(normalized) = crate::phone_number::normalize_dial_number(trimmed) else {
-            return Ok(trimmed.to_owned());
+        let candidate = match crate::phone_number::normalize_dial_number(trimmed) {
+            Ok(_) => trimmed.to_owned(),
+            Err(_) if trimmed.chars().any(char::is_alphabetic) => {
+                self.number_to_text(trimmed).await?
+            }
+            Err(_) => return Ok(trimmed.to_owned()),
+        };
+        let Ok(normalized) = crate::phone_number::normalize_dial_number(&candidate) else {
+            return Ok(candidate);
         };
         if crate::phone_number::is_emergency_number(&normalized, &[])
             || self.calls().is_emergency_number(&normalized)

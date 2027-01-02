@@ -3207,3 +3207,90 @@ fn row3135_ask_preview_unknown_sim_foreign_contact_and_sim_emergency_guard() {
     );
     assert_eq!(rig.backend.sent_messages().len(), 1);
 }
+
+#[test]
+fn row_2759_resolve_sms_to_looks_up_chariox_test_without_sending() {
+    let rig = SendPreviewRig::new_local();
+    rig.harness
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "chariox-test".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Chariox Test".into(),
+                        phones: vec![crate::local::ContactPhone {
+                            number: "+15550100".into(),
+                            label: Some(crate::local::ContactPhoneLabel::Mobile),
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+            ])
+        })
+        .unwrap();
+
+    let resolve = |query: &str| {
+        let state = rig.harness.runtime_state();
+        let owner = rig.owner.clone();
+        let q = query.to_owned();
+        rig.harness.block_on_test_task(async move {
+            state.resolve_outbound_sms_recipient(&owner, &q).await
+        })
+    };
+
+    // Exact spoken name, spelled letters, and unambiguous spoken near match resolve directly.
+    assert_eq!(resolve("Chariox Test").unwrap(), "+15550100");
+    assert_eq!(resolve("C H A R I O X T E S T").unwrap(), "+15550100");
+    assert_eq!(resolve("Charix Test").unwrap(), "+15550100");
+    // Direct E.164 passes through unchanged; emergency numbers remain refused.
+    assert_eq!(resolve("+15550100").unwrap(), "+15550100");
+    assert!(resolve("911").is_err());
+
+    // Unknown name refuses with messages_contact_not_found and offers to spell.
+    let err = resolve("Nobody Saved").unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Nothing was sent.") && msg.contains("spelled"),
+        "expected not-found refusal with offer to spell, got: {msg}"
+    );
+
+    // Ambiguous multiple numbers on Chariox Test refuses with one short question.
+    rig.harness
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Delete {
+                    id: "chariox-test".into(),
+                },
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "chariox-test-multi".into(),
+                    details: crate::local::ContactDetails {
+                        name: "Chariox Test".into(),
+                        phones: vec![
+                            crate::local::ContactPhone {
+                                number: "+15550100".into(),
+                                label: Some(crate::local::ContactPhoneLabel::Mobile),
+                            },
+                            crate::local::ContactPhone {
+                                number: "+15550101".into(),
+                                label: Some(crate::local::ContactPhoneLabel::Work),
+                            },
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+            ])
+        })
+        .unwrap();
+    let ambig = resolve("Chariox Test").unwrap_err().to_string();
+    assert!(
+        ambig.contains("Nothing was sent.") && ambig.contains("one short question"),
+        "expected unclear refusal asking one short question, got: {ambig}"
+    );
+
+    // Strictly lookup-only: nothing was ever sent.
+    assert!(rig.backend.sent_messages().is_empty());
+}

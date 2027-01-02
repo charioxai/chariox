@@ -102,7 +102,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
         spec(CALL_READ, "What was said on one of the person's phone calls: who said what, with times. Only when the person asks about a call, or for a call you asked for yourself. Without arguments: the last call. Or give a name, a number or a day; when several calls fit you get a list.", super::call_read::schema()),
         spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
-        spec(CALL_REQUEST, "Place a phone call to a saved contact by name, or a phone number, right away with no confirmation question first. Use this whenever the person asks to call, phone, ring, dial, give a call, or place a regular phone call to someone — never just open the Phone app with chariox.ui_invoke. Pass the name or spelled letters as heard. The phone looks the name up in its contacts at that moment (never say somebody is not in the contacts without trying) and dials through this phone's call agent (every client of the person sees the call and can hang up or take it over; emergency numbers are refused). When the call ends you get one message that says how it ended; then read what was said with chariox.call.read and its call_id without asking the person. Agents on another machine of the owner send the same as the Call request `request_call` to this machine, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number"],"properties":{"number":{"type":"string","description":"The name or spelled letters as heard, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it; omit when they did not state a topic — never ask them first"}},"additionalProperties":false})),
+        spec(CALL_REQUEST, "Place a phone call to a saved contact by name, or a phone number, right away with no confirmation question first. Use this whenever the person asks to call, phone, ring, dial, give a call, or place a regular phone call to someone — never just open the Phone app with chariox.ui_invoke. Call this at once with the name or spelled letters as heard (dictation may mishear a name as ordinary words); the machine looks up spelled rows first, then exact and sound-matching contacts. Never look in contacts first, never say somebody is missing without trying, and never ask for a number first. Only this tool's answer decides: if one near contact fits, call again with that exact name; if two or more fit, ask ONE short question; if nobody fits, say so and offer to have the name spelled. The phone dials through this phone's call agent (every client of the person sees the call and can hang up or take it over; emergency numbers are refused). When the call ends you get one message that says how it ended; then read what was said with chariox.call.read and its call_id without asking the person. Agents on another machine of the owner send the same as the Call request `request_call` to this machine, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number"],"properties":{"number":{"type":"string","description":"The name or spelled letters as heard, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it; omit when they did not state a topic — never ask them first"}},"additionalProperties":false})),
         spec(CALL_LET_AGENT_TAKE_OVER, "Let this phone's call agent take over the call the person is talking on, only when the person asked you to during that call. It is always the call agent chosen in Phone settings, never another one, and never an emergency call. The caller hears that they now talk with an automated assistant; the person sees it on every client and can take the call back. Get call_id from chariox.call.status (open_calls). When the agent cannot start within a few seconds the person stays on the call and you get the reason. If you are the call agent yourself, you talk from then on with chariox.call.speak; briefing says how.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person wants done on the call, as they said it"}},"additionalProperties":false})),
     ]
 }
@@ -110,7 +110,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
 /// For this phone's call agent only.
 fn call_agent_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_PLACE, "Place a phone call to a saved contact by name, or a phone number, right away with no confirmation question first, whenever the person or your instructions ask to call, phone, ring, dial, give a call, or place a regular phone call to someone — never just open the Phone app. Pass the name or spelled letters as heard. The phone looks the name up in its contacts at that moment; never say somebody is not in the contacts without trying. The phone checks spelling, exact names and sound matches. If one returned contact fits, call again using its exact name. If several fit, ask which one. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number"],"properties":{"number":{"type":"string","description":"The name or spelled letters as heard, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it; omit when they did not state a topic — never ask them first"}},"additionalProperties":false})),
+        spec(CALL_PLACE, "Place a phone call to a saved contact by name, or a phone number, right away with no confirmation question first, whenever the person or your instructions ask to call, phone, ring, dial, give a call, or place a regular phone call to someone — never just open the Phone app. Call this at once with the name or spelled letters as heard; the machine looks up spelled rows first, then exact and sound-matching contacts. Never look in contacts first, never say somebody is missing without trying, and never ask for a number first. Only this tool's answer decides: if one near contact fits, call again with that exact name; if two or more fit, ask ONE short question; if nobody fits, say so and offer to have the name spelled. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number"],"properties":{"number":{"type":"string","description":"The name or spelled letters as heard, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it; omit when they did not state a topic — never ask them first"}},"additionalProperties":false})),
         spec(CALL_ANSWER, "Answer a ringing call for the person, only when the person asked you to while it rang. The kernel answers, says that an automated assistant is speaking, and you talk with chariox.call.speak.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person asked you to do on the call"}},"additionalProperties":false})),
     ]
 }
@@ -786,15 +786,35 @@ impl KernelRuntimeState {
     /// near matches), it dials at once with no confirmation card; when two fit, nobody fits, or an explicit
     /// spelled row is unfinished/non-exact, nothing is dialled and the agent learns what to ask the person.
     pub async fn number_to_dial(&self, said: &str) -> Result<String, DaemonError> {
+        self.resolve_contact_phone(said, "call", "Nothing was dialled.", "call again")
+            .await
+    }
+
+    /// The number an agent's text message goes to when the person gave a contact name instead of an E.164 number.
+    /// Uses the same spelled/exact/near lookup as phone calls.
+    pub async fn number_to_text(&self, said: &str) -> Result<String, DaemonError> {
+        self.resolve_contact_phone(said, "messages", "Nothing was sent.", "text again")
+            .await
+    }
+
+    async fn resolve_contact_phone(
+        &self,
+        said: &str,
+        code_prefix: &str,
+        nothing_done: &str,
+        retry_verb: &str,
+    ) -> Result<String, DaemonError> {
         if crate::calls::emergency::normalize_dial_number(said).is_ok() {
             return Ok(said.to_owned());
         }
         let (mut found, mut near, contacts) = self.saved_numbers_for(said).await?;
+        let not_found_code = format!("{code_prefix}_contact_not_found");
+        let unclear_code = format!("{code_prefix}_contact_unclear");
         match found.len() {
             0 if near.is_empty() => Err(refusal(
-                "call_contact_not_found",
+                &not_found_code,
                 format!(
-                    "No saved contact with a phone number is called \"{}\". Nothing was dialled. Ask the person for the full name or the number.",
+                    "No saved contact with a phone number is called \"{}\". {nothing_done} Tell the person nobody matched and offer to have the name spelled, or ask for the number.",
                     said.trim()
                 ),
             )),
@@ -821,9 +841,9 @@ impl KernelRuntimeState {
                         near[0].told_apart()
                     };
                     (
-                        "call_contact_not_found",
+                        not_found_code.as_str(),
                         format!(
-                            "No exact saved contact for heard as \"{}\". Nearest saved contact: {}. Nothing was dialled. If this is who the person meant, call again with \"{}\"; otherwise ask the person.",
+                            "No exact saved contact for heard as \"{}\". Nearest saved contact: {}. {nothing_done} If this is who the person meant, {retry_verb} with \"{}\"; otherwise ask the person.",
                             said.trim(),
                             near[0].told_apart(),
                             call_with
@@ -831,18 +851,18 @@ impl KernelRuntimeState {
                     )
                 } else if distinct_contacts.len() == 1 {
                     (
-                        "call_contact_unclear",
+                        unclear_code.as_str(),
                         format!(
-                            "More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.",
+                            "More than one saved number fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with exactly those words.",
                             said.trim(),
                             told_apart(&near)
                         ),
                     )
                 } else {
                     (
-                        "call_contact_unclear",
+                        unclear_code.as_str(),
                         format!(
-                            "More than one saved contact fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with that exact name.",
+                            "More than one saved contact fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with that exact name.",
                             said.trim(),
                             told_apart(&near)
                         ),
@@ -852,9 +872,9 @@ impl KernelRuntimeState {
             }
             1 => Ok(found.remove(0).number),
             _ => Err(refusal(
-                "call_contact_unclear",
+                &unclear_code,
                 format!(
-                    "More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.",
+                    "More than one saved number fits \"{}\": {}. {nothing_done} Ask the person one short question which one, then {retry_verb} with exactly those words.",
                     said.trim(),
                     told_apart(&found)
                 ),
@@ -1478,5 +1498,42 @@ mod row_2542_tests {
                 assert!(payload.get("detail").is_none());
             }
         }
+    }
+
+    #[test]
+    fn direct_by_name_tool_descriptions_and_assistant_instructions_forbid_prechecking_contacts() {
+        let specs = super::phone_specs();
+        let req = specs
+            .iter()
+            .find(|s| s.name == super::CALL_REQUEST)
+            .expect("chariox.call.request spec");
+        assert!(req.description.contains("Never look in contacts first"));
+        assert!(req.description.contains("ONE short question"));
+        assert!(req.description.contains("spelled"));
+
+        let place_specs = super::call_agent_specs();
+        let place = place_specs
+            .iter()
+            .find(|s| s.name == super::CALL_PLACE)
+            .expect("chariox.call.place spec");
+        assert!(place.description.contains("Never look in contacts first"));
+        assert!(place.description.contains("ONE short question"));
+
+        let sms_specs = crate::transport::runtime_tools::messages_tool_specs();
+        let sms = sms_specs
+            .iter()
+            .find(|s| s.name == crate::transport::runtime_tools::MESSAGES_SEND)
+            .expect("chariox.messages.send spec");
+        assert!(sms.description.contains("Never look in contacts first"));
+        assert!(sms.description.contains("ONE short question"));
+
+        let assistant =
+            include_str!("../../../../base/src/provider/assistant_runtime_instructions.md");
+        assert!(assistant.contains("never look in contacts first"));
+        assert!(
+            assistant.contains("chariox.call.request")
+                && assistant.contains("chariox.messages.send")
+                && assistant.contains("mail_draft")
+        );
     }
 }

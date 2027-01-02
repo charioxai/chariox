@@ -111,3 +111,119 @@ test('mail_people answers one entry per address, and nothing when contacts canno
   assert.equal(logged.length, 1);
   assert.doesNotMatch(JSON.stringify(logged), /Ada/, 'the log does not say whom the person looked for');
 });
+
+function stubMailActionsForContactLookup(peopleList) {
+  const savedDrafts = [];
+  const db = {
+    getAccount: (id) => (id === 'acc-test' ? { id: 'acc-test', email: 'owner@example.invalid', senderName: '' } : null),
+    getIdentity: () => null,
+    getDefaultIdentity: () => null,
+    getPreferences: () => ({}),
+    listIdentities: () => [],
+    getDraft: () => null,
+    upsertDraft: (draft) => {
+      savedDrafts.push(draft);
+      return draft;
+    },
+    saveDraft: (draft) => {
+      savedDrafts.push(draft);
+      return draft;
+    },
+    getAccountSyncState: () => null,
+  };
+  const contacts = {
+    search: async (query) => {
+      const q = String(query ?? '').trim().toLowerCase();
+      if (!q) return peopleList;
+      return peopleList.filter((p) => {
+        const hay = [p.name, ...(p.otherNames ?? [])].join(' ').toLowerCase();
+        return hay.includes(q);
+      });
+    },
+  };
+  return {
+    savedDrafts,
+    actions: new MailActions({ db, log: { write() {} }, contacts }),
+  };
+}
+
+test('row 2755: mail_draft resolves spoken and spelled Chariox Test contact by lookup only', async () => {
+  const { actions } = stubMailActionsForContactLookup([
+    { name: 'Chariox Test', emails: [{ address: 'chariox-test@example.invalid' }] },
+  ]);
+
+  // Exact spoken name resolves to the saved contact address.
+  const exact = await actions.mailDraft({
+    accountId: 'acc-test',
+    openCompose: false,
+    to: ['Chariox Test'],
+    subject: 'Lookup check',
+    textBody: 'Lookup only',
+  });
+  assert.deepEqual(exact.sendSnapshot.to, ['Chariox Test <chariox-test@example.invalid>']);
+
+  // Spelled letters (space-separated and hyphenated) resolve to the same saved contact.
+  const spelledSpaces = await actions.mailDraft({
+    accountId: 'acc-test',
+    openCompose: false,
+    to: ['C H A R I O X T E S T'],
+    subject: 'Lookup check',
+    textBody: 'Lookup only',
+  });
+  assert.deepEqual(spelledSpaces.sendSnapshot.to, ['Chariox Test <chariox-test@example.invalid>']);
+
+  const spelledHyphens = await actions.mailDraft({
+    accountId: 'acc-test',
+    openCompose: false,
+    cc: ['C-H-A-R-I-O-X T-E-S-T'],
+    to: ['chariox-test@example.invalid'],
+    subject: 'Lookup check',
+    textBody: 'Lookup only',
+  });
+  assert.deepEqual(spelledHyphens.sendSnapshot.cc, ['Chariox Test <chariox-test@example.invalid>']);
+
+  // Misheard near match refuses with RECIPIENT_NEAR_MATCH naming Chariox Test.
+  await assert.rejects(
+    () =>
+      actions.mailDraft({
+        accountId: 'acc-test',
+        openCompose: false,
+        to: ['Charix Test'],
+        subject: 'Lookup check',
+        textBody: 'Lookup only',
+      }),
+    (err) => err?.code === 'RECIPIENT_NEAR_MATCH' && /Chariox Test/.test(err.message),
+  );
+
+  // Unknown name refuses with RECIPIENT_NOT_FOUND and offers to spell.
+  await assert.rejects(
+    () =>
+      actions.mailDraft({
+        accountId: 'acc-test',
+        openCompose: false,
+        to: ['Nobody Saved'],
+        subject: 'Lookup check',
+        textBody: 'Lookup only',
+      }),
+    (err) => err?.code === 'RECIPIENT_NOT_FOUND' && /spelled/i.test(err.message),
+  );
+
+  // Multiple emails on Chariox Test refuses with RECIPIENT_AMBIGUOUS and asks one short question.
+  const multi = stubMailActionsForContactLookup([
+    {
+      name: 'Chariox Test',
+      emails: [{ address: 'chariox-test@example.invalid' }, { address: 'chariox-test-2@example.invalid' }],
+    },
+  ]);
+  await assert.rejects(
+    () =>
+      multi.actions.mailDraft({
+        accountId: 'acc-test',
+        openCompose: false,
+        to: ['Chariox Test'],
+        subject: 'Lookup check',
+        textBody: 'Lookup only',
+      }),
+    (err) => err?.code === 'RECIPIENT_AMBIGUOUS' && /one short question/i.test(err.message),
+  );
+});
