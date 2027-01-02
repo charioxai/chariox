@@ -51,6 +51,9 @@ import type { InteractionActions } from "../../interaction-stripes.js"
 import { CenterCallBanner, renderCenterInteractionCard, type CenterCallBannerAction } from "../../notification-center/center-interaction-card.js"
 import { notificationCenterStyles } from "../../notification-center/notification-center-styles.js"
 import { isDictationLive, useDictation, useDictationKernel } from "../../use-dictation.js"
+import { ActionButton } from "../../../design-system/ActionButton.js"
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 
 export interface IncomingCallDeviceContext {
   readonly interactionKernelId: KernelId
@@ -355,12 +358,11 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
   ) : null
 
   const micButton = (
-    <button
-      type="button"
+    <ToolbarButton
       className={`prompt-icon-button${dictating ? " active" : ""}`}
       data-action="toggle-microphone"
       data-dictation-phase={dictation.phase}
-      aria-label={micLabel}
+      label={micLabel}
       aria-pressed={dictation.phase === "listening"}
       aria-busy={dictation.phase === "transcribing" || undefined}
       disabled={disabled || sending}
@@ -369,7 +371,7 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
       onClick={toggleMic}
     >
       <Icon name={dictation.phase === "listening" ? "stop" : "mic"} />
-    </button>
+    </ToolbarButton>
   )
 
   const sendButton = (
@@ -402,17 +404,16 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
           />
           {livePhase ? (
             <div className="call-prompt-controls">
-              <button
-                type="button"
+              <ToolbarButton
                 className="prompt-icon-button"
                 data-action="cancel-call-dictation"
-                aria-label="Cancel dictation"
+                label="Cancel dictation"
                 onMouseDown={event => event.preventDefault()}
                 onPointerDown={event => event.preventDefault()}
                 onClick={cancelDictation}
               >
                 <Icon name="close" />
-              </button>
+              </ToolbarButton>
               <DictationWaveform phase={livePhase} levels={dictation.levels} levelFeed={dictation.levelFeed} />
               <span className="prompt-toolbar">
                 {micButton}
@@ -447,15 +448,14 @@ const CallGuidanceComposer = memo(function CallGuidanceComposer({
         />
         {livePhase ? (
           <div className="call-banner-guidance-controls">
-            <button
-              type="button"
+            <ToolbarButton
               className="prompt-icon-button"
               data-action="cancel-call-dictation"
-              aria-label="Cancel dictation"
+              label="Cancel dictation"
               onClick={cancelDictation}
             >
               <Icon name="close" />
-            </button>
+            </ToolbarButton>
             <DictationWaveform phase={livePhase} levels={dictation.levels} levelFeed={dictation.levelFeed} />
             {micButton}
             {sendButton}
@@ -577,15 +577,14 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
     >
       {!locked && onMinimize ? (
         <div className="incoming-call-screen-bar">
-          <button
-            type="button"
+          <OpenArea
             className="incoming-call-minimize-btn"
             data-action="minimize-agent-call"
             onClick={onMinimize}
           >
             <Icon name="down" />
             <span>Use phone</span>
-          </button>
+          </OpenArea>
         </div>
       ) : null}
       {talkNotice ? <div className="incoming-call-talk-notice">{talkNotice}</div> : null}
@@ -601,8 +600,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
       <div className="incoming-call-screen-bottom">
         {handover}
         <div className="phone-incall-controls" role="group" aria-label="In-call controls">
-          <button
-            type="button"
+          <OpenArea
             className="phone-control-btn"
             data-action="phone-mute"
             aria-pressed={entry.call.muted}
@@ -612,9 +610,8 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           >
             <Icon name={entry.call.muted ? "mic-off" : "mic"} />
             <span>{muteLabel(entry.call)}</span>
-          </button>
-          <button
-            type="button"
+          </OpenArea>
+          <OpenArea
             className="phone-control-btn"
             data-action="phone-speaker"
             aria-pressed={entry.call.speaker}
@@ -624,7 +621,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           >
             <Icon name="speaker" />
             <span>Speaker</span>
-          </button>
+          </OpenArea>
         </div>
         {entry.actionError ? (
           <p className="call-guidance-note" role="alert" data-call-action-error>
@@ -648,28 +645,26 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           onSubmit={text => onGuideAgentCall?.(entry, text)}
         />}
         <div className="incoming-call-screen-actions phone-conversation-actions" data-incoming-call-actions>
-          {!handover ? <button
-            type="button"
-            className="button-inverted"
+          {!handover ? <ActionButton
+            kind="inverted"
             data-choice-id="take_over"
             disabled={pending}
             onClick={() => onAgentCallAction?.(entry, "take_over", true)}
           >
             Take over
-          </button> : null}
+          </ActionButton> : null}
           {/* On the right in every state of a call: a second press in the same place never ends it. */}
           <HangUpButton busy={hangingUp} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
         </div>
         {locked && onUnlockRequest ? (
-          <button
-            type="button"
+          <OpenArea
             className="incoming-call-unlock-cue"
             data-action="lock-swipe-unlock"
             onClick={() => onUnlockRequest()}
           >
             <span>Swipe up to unlock</span>
             <span className="incoming-call-home-bar" aria-hidden="true" />
-          </button>
+          </OpenArea>
         ) : null}
       </div>
     </CallScreen>
@@ -1126,10 +1121,10 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   const isPrimary = choice.style === "primary" || choice.id === "answer"
                   const isWide = !isDanger && !isPrimary
                   return (
-                    <button
+                    <ActionButton
                       key={choice.id}
-                      type="button"
-                      className={`${isDanger ? "button-danger" : isPrimary ? "button-success" : "button-secondary"}${isWide ? " incoming-call-choice-wide" : ""}`}
+                      kind={isDanger ? "danger" : isPrimary ? "success" : "secondary"}
+                      className={isWide ? "incoming-call-choice-wide" : undefined}
                       data-solid={isDanger || isPrimary ? "true" : undefined}
                       data-choice-id={choice.id}
                       disabled={pending}
@@ -1142,7 +1137,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       }}
                     >
                       {choice.label}
-                    </button>
+                    </ActionButton>
                   )
                 })}
               </div>
@@ -1232,8 +1227,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 data-agent-call-dock={entry.call.call_id}
               >
                 <div className="person-call-banner-row">
-                  <button
-                    type="button"
+                  <OpenArea
                     className="person-call-banner-head"
                     data-action="expand-agent-call"
                     onClick={() => setMinimizedAgentCallId(null)}
@@ -1250,11 +1244,10 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                     <span className="person-call-banner-chevron" aria-hidden="true">
                       <Icon name="chevron" />
                     </span>
-                  </button>
+                  </OpenArea>
                   <div className="person-call-banner-actions">
-                    <button
-                      type="button"
-                      className="button-danger"
+                    <ActionButton
+                      kind="danger"
                       data-solid="true"
                       data-action="dock-agent-hangup"
                       aria-label="Hang up"
@@ -1262,7 +1255,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       onClick={() => onAgentCallAction?.(entry, "hangup", true)}
                     >
                       <Icon name="phone" />
-                    </button>
+                    </ActionButton>
                   </div>
                 </div>
                 {entry.actionError ? (
@@ -1398,11 +1391,11 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                 </span>
                 {handoverCard(entry, localCall)}
                 <div className="call-banner-actions" data-call-actions>
-                  {canTakeOver && <button type="button" className="button-inverted" data-choice-id="take_over"
-                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", localCall)}>Take over</button>}
-                  <button type="button" className="button-danger" data-solid="true" data-choice-id="hangup"
+                  {canTakeOver && <ActionButton kind="inverted" data-choice-id="take_over"
+                    disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", localCall)}>Take over</ActionButton>}
+                  <ActionButton kind="danger" data-solid="true" data-choice-id="hangup"
                     aria-busy={hangingUp || undefined}
-                    disabled={hangingUp} onClick={() => onAgentCallAction?.(entry, "hangup", localCall)}>Hang up</button>
+                    disabled={hangingUp} onClick={() => onAgentCallAction?.(entry, "hangup", localCall)}>Hang up</ActionButton>
                 </div>
                 {entry.actionError ? (
                   <p className="call-guidance-note" role="alert" data-call-action-error>
