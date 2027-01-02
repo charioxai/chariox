@@ -85,7 +85,7 @@ test("row 3094: wide overlays paint immediately without fade/blur while phone ke
 
   let resumed = false
   const waiter = waitForForegroundChunks().then(() => { resumed = true })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(resumed, false, "background prefetch must wait while a user-opened chunk is still loading")
 
   await act(async () => {

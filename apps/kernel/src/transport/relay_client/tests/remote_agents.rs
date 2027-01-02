@@ -1066,10 +1066,24 @@ async fn assert_worker_provider_tools_act_as_the_home_agent(
     let id = terminal.terminal_id;
     client(RoomTerminalOperation::Input {
         terminal_id: id.clone(),
-        data_base64: base64::engine::general_purpose::STANDARD.encode("cat\r"),
+        data_base64: base64::engine::general_purpose::STANDARD
+            .encode("printf 'CAT_%s\\n' READY; cat\r"),
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let ready = tool(
+        "chariox.terminal_wait",
+        serde_json::json!({
+            "terminal_id": id,
+            "until": [{"text": "CAT_READY"}],
+            "timeout_seconds": 10,
+        }),
+    )
+    .await;
+    assert!(
+        ready.ok,
+        "terminal shell should reach `cat`: {:?}",
+        ready.payload
+    );
 
     // The same agent's tool call, authenticated by the worker's provider
     // token, continues that program instead of being a different driver.

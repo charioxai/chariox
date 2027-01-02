@@ -170,6 +170,51 @@ const CLOUD_RELAY_PRESENCE_JITTER_SPREAD_MS: u64 = 5_000;
 const RELAY_RECEIPT_STALL_LIMIT: Duration = Duration::from_secs(30);
 // The relay pings every 15 seconds; 55 s tolerates two consecutive lost/delayed pings on lossy LTE.
 const RELAY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(55);
+#[cfg(test)]
+static TEST_RELAY_READ_IDLE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_RELAY_READ_IDLE_TIMEOUT_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+fn relay_read_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let override_ms = TEST_RELAY_READ_IDLE_TIMEOUT_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+    }
+    RELAY_READ_IDLE_TIMEOUT
+}
+
+#[cfg(test)]
+struct TestReadIdleTimeoutGuard {
+    prev_ms: u64,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestReadIdleTimeoutGuard {
+    async fn set(duration: Duration) -> Self {
+        let lock = TEST_RELAY_READ_IDLE_TIMEOUT_LOCK.lock().await;
+        let prev_ms = TEST_RELAY_READ_IDLE_TIMEOUT_MS.swap(
+            duration.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Self {
+            prev_ms,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestReadIdleTimeoutGuard {
+    fn drop(&mut self) {
+        TEST_RELAY_READ_IDLE_TIMEOUT_MS.store(self.prev_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 const RELAY_RECONNECT_BASE_DELAY_MS: u64 = 500;
 const RELAY_RECONNECT_MAX_DELAY_MS: u64 = 15_000;
 const RELAY_RECONNECT_JITTER_SPREAD_MS: u64 = 1_000;
@@ -1422,7 +1467,7 @@ async fn run_daemon_relay_connector_inner(
                     reader,
                     pong_tx,
                     upload_chunks.then_some(upload_receipt_tx),
-                    RELAY_READ_IDLE_TIMEOUT,
+                    relay_read_idle_timeout(),
                 );
                 let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
                 let writer_closing = Arc::clone(&outgoing_tx.closing);

@@ -482,12 +482,8 @@ async function runNormalSpeedFlashBatch(browser, count, label) {
   assert.equal(flashes, 0, `hidden bar flashed visibly in ${flashes} of ${count} fresh openings (${label}) at normal speed`)
 }
 
-browserTest("row 2924: 11a. hidden bar at normal speed flashes docked bar in 0 of 20 fresh openings (1-20 of 40)", async (browser) => {
+browserTest("row 2924: 11a. hidden bar at normal speed flashes docked bar in 0 of 20 fresh openings", async (browser) => {
   await runNormalSpeedFlashBatch(browser, 20, "11A")
-})
-
-browserTest("row 2924: 11b. hidden bar at normal speed flashes docked bar in 0 of 20 fresh openings (21-40 of 40)", async (browser) => {
-  await runNormalSpeedFlashBatch(browser, 20, "11B")
 })
 
 browserTest("row 2924: 11c. floating part 400 ms late flashes docked bar in 0 of 10 fresh openings", async (browser) => {

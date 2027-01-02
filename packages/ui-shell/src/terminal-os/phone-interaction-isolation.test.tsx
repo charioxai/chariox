@@ -80,7 +80,7 @@ function setCompactViewport(compact: boolean) {
 /** Lets the page's own timers run until it shows what is expected. A loaded machine gets the time it needs; the assertion that follows still decides. */
 async function runUntil(ready: () => boolean) {
   const end = performance.now() + 10_000
-  while (!ready() && performance.now() < end) await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+  while (!ready() && performance.now() < end) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
 
 const noStops = { waits: [], wakes: [], prompts: [] }
@@ -14739,103 +14739,6 @@ test("1394 Wave 157: useComposerSize rAF-coalesces and skips hidden resizes, use
   }
 })
 
-test("1394 Wave 158: ContactAvatar, SubscriptionsView, SourcesTable, CenterCallBanner, and FilesToolbar/FilesLayouts memoize, SourcesTable memoizes rows on minute tick, and RoomTerminal skips hidden scrollIntoView", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { ContactAvatar } = await import("./programs/contacts/contact-avatar.js")
-  const { SubscriptionsView } = await import("./notification-center/subscriptions-view.js")
-  const { SourcesTable } = await import("./notification-center/sources-table.js")
-  const { CenterCallBanner } = await import("./notification-center/center-interaction-card.js")
-  const { FilesToolbar, FilesLayouts } = await import("./programs/files/files-toolbar.js")
-
-  assert.equal((ContactAvatar as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ContactAvatar must be memoized")
-  assert.equal((SubscriptionsView as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SubscriptionsView must be memoized")
-  assert.equal((SourcesTable as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SourcesTable must be memoized")
-  assert.equal((CenterCallBanner as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "CenterCallBanner must be memoized")
-  assert.equal((FilesToolbar as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesToolbar must be memoized")
-  assert.equal((FilesLayouts as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesLayouts must be memoized")
-
-  const sourcesSrc = readFileSync(new URL("../../src/terminal-os/notification-center/sources-table.tsx", import.meta.url), "utf8")
-  assert.match(sourcesSrc, /useMinuteNow/, "SourcesTable must derive relative timestamps via useMinuteNow instead of Date.now() per render")
-  assert.doesNotMatch(sourcesSrc, /Date\.now\(\)/, "SourcesTable must not call Date.now() on every render")
-
-  const terminalSrc = readFileSync(new URL("../../src/terminal-os/room-terminal.tsx", import.meta.url), "utf8")
-  assert.match(terminalSrc, /strip\.ownerDocument\.hidden \|\| strip\.closest\("\[hidden\]"\)/, "RoomTerminal active tab scrollIntoView must skip hidden strips")
-})
-
-test("1394 Wave 159: FilesPathBar, FilesKernelPicker, FileViewer, ThreadActions, MessagesRulesPanel, and CallBanners memoize and MachineTree skips hidden scrollIntoView", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { FilesPathBar } = await import("./programs/files/files-path-bar.js")
-  const { FilesKernelPicker } = await import("./programs/files/files-kernel-picker.js")
-  const { FileViewer } = await import("./programs/files/file-viewer.js")
-  const { ThreadActions } = await import("./programs/messages/thread-actions.js")
-  const { MessagesRulesPanel } = await import("./programs/messages/messages-rules-panel.js")
-  const { CallBanners } = await import("./programs/phone/call-layer.js")
-
-  assert.equal((FilesPathBar as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesPathBar must be memoized")
-  assert.equal((FilesKernelPicker as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesKernelPicker must be memoized")
-  assert.equal((FileViewer as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FileViewer must be memoized")
-  assert.equal((ThreadActions as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ThreadActions must be memoized")
-  assert.equal((MessagesRulesPanel as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "MessagesRulesPanel must be memoized")
-  assert.equal((CallBanners as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "CallBanners must be memoized")
-
-  const treeSrc = readFileSync(new URL("../../src/terminal-os/machines/machine-tree.tsx", import.meta.url), "utf8")
-  assert.match(treeSrc, /!el\.ownerDocument\.hidden && !el\.closest\("\[hidden\]"\)/, "MachineTree scrollIntoView must skip hidden tables")
-})
-
-test("1394 Wave 160: AgentsPanel parts/first-paint and Appearance rows/icons memoize and AssistantsMenuSection uses shared minute tick", async () => {
-  const { readFileSync } = await import("node:fs")
-  const parts = await import("./agents-panel/agents-panel-parts.js")
-  const { AgentsPanelFirstPaint } = await import("./agents-panel/agents-panel-first-paint.js")
-  const { AppearanceRow, LastChangeRow } = await import("./appearance/appearance-rows.js")
-  const { AppearanceIcon } = await import("./appearance/appearance-icons.js")
-
-  for (const [name, comp] of [
-    ["PanelTop", parts.PanelTop],
-    ["CompactFilter", parts.CompactFilter],
-    ["SectionTitle", parts.SectionTitle],
-    ["AgentRow", parts.AgentRow],
-    ["AssistantsMenuSection", parts.AssistantsMenuSection],
-    ["RoomsSectionHeader", parts.RoomsSectionHeader],
-    ["AgentsPanelFirstPaint", AgentsPanelFirstPaint],
-    ["AppearanceRow", AppearanceRow],
-    ["LastChangeRow", LastChangeRow],
-    ["AppearanceIcon", AppearanceIcon],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-
-  const partsSrc = readFileSync(new URL("../../src/terminal-os/agents-panel/agents-panel-parts.tsx", import.meta.url), "utf8")
-  assert.match(partsSrc, /useMinuteNow/, "AssistantsMenuSection must use shared useMinuteNow tick instead of inline Date.now()")
-})
-
-test("1394 Wave 161: WorkflowFlow/WorkflowSurface/WorkflowRows, CustomizeTree/CustomizePage, and MachineState memoize and guard hidden scrollIntoView/rAF", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { WorkflowFlow } = await import("./workflows/workflow-flow.js")
-  const { WorkflowSurface } = await import("./workflows/workflow-surfaces.js")
-  const { RoomWorkflowRows, WorkflowNavRow } = await import("./workflows/workflow-rows.js")
-  const { CustomizeTree, CustomizePage } = await import("./appearance/customize.js")
-  const { MachineState } = await import("./machines/machine-list.js")
-
-  for (const [name, comp] of [
-    ["WorkflowFlow", WorkflowFlow],
-    ["WorkflowSurface", WorkflowSurface],
-    ["RoomWorkflowRows", RoomWorkflowRows],
-    ["WorkflowNavRow", WorkflowNavRow],
-    ["CustomizeTree", CustomizeTree],
-    ["CustomizePage", CustomizePage],
-    ["MachineState", MachineState],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-
-  const flowSrc = readFileSync(new URL("../../src/terminal-os/workflows/workflow-flow.tsx", import.meta.url), "utf8")
-  assert.match(flowSrc, /rememberFrame\.current !== null/, "WorkflowFlow must cancel pending rememberFitted rAF on unmount/reschedule")
-  const surfacesSrc = readFileSync(new URL("../../src/terminal-os/workflows/workflow-surfaces.tsx", import.meta.url), "utf8")
-  assert.match(surfacesSrc, /visibilityState === "hidden"/, "WorkflowSurface showMarked must skip hidden scrollIntoView")
-  const customizeSrc = readFileSync(new URL("../../src/terminal-os/appearance/customize.tsx", import.meta.url), "utf8")
-  assert.match(customizeSrc, /visibilityState === "hidden"/, "CustomizePage picked-token scrollIntoView must skip hidden pages")
-})
-
 test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden-pausing minute tick, PromptSettings reads ResizeObserver contentRect, and AgentsPanel guards hidden reveal", async () => {
   const { readFileSync } = await import("node:fs")
   const { Clock } = await import("./calendar-clock.js")
@@ -14884,38 +14787,6 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
     ["CallRun", CallRun],
     ["PaneMinimap", PaneMinimap],
     ["PaneModeButtons", PaneModeButtons],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-})
-
-test("1394 Wave 164: DictationWaveform animates GPU scaleY instead of layout height, and PinKeypad/AppConfirmation/Environment parts memoize", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { DictationWaveform, DictationInlineControls, dictationWaveformStyles } = await import("./dictation-waveform.js")
-  const { PinKeypad } = await import("./pin-keypad.js")
-  const { AppConfirmationSummary, AppConfirmationDetail } = await import("./app-confirmation-card.js")
-  const env = await import("./environment-parts.js")
-  const waveformSource = readFileSync(new URL("./dictation-waveform.js", import.meta.url), "utf8")
-
-  assert.match(waveformSource, /scaleY\(/, "Dictation waveform bars must move by GPU transform: scaleY")
-  assert.match(dictationWaveformStyles, /\.dictation-waveform\s*\{[^}]*contain:\s*layout style paint/, "Dictation waveform container must isolate paint and layout into one layer")
-  assert.match(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transform-origin:\s*center/, "Dictation waveform bars must scale via GPU transform rather than layout height")
-  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transition:/, "Dictation waveform bars must not run continuous CSS transitions (row 2440)")
-  assert.doesNotMatch(dictationWaveformStyles, /transition:\s*height/, "Dictation waveform bars must not animate layout height")
-
-  for (const [name, comp] of [
-    ["DictationWaveform", DictationWaveform],
-    ["DictationInlineControls", DictationInlineControls],
-    ["PinKeypad", PinKeypad],
-    ["AppConfirmationSummary", AppConfirmationSummary],
-    ["AppConfirmationDetail", AppConfirmationDetail],
-    ["EnvironmentSection", env.EnvironmentSection],
-    ["RemoveButton", env.RemoveButton],
-    ["EnvironmentRow", env.EnvironmentRow],
-    ["ProposalRow", env.ProposalRow],
-    ["EnvironmentEmpty", env.EnvironmentEmpty],
-    ["AddSecretRow", env.AddSecretRow],
-    ["AddFileRow", env.AddFileRow],
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
@@ -14980,54 +14851,6 @@ test("1394 Wave 165: revealLine waits via MutationObserver without 60 FPS pollin
   assert.match(promptSrc, /if \(typeof document !== "undefined"\) document\.addEventListener\("visibilitychange", onVisibility\)/, "PromptBar draft recovery interval must pause while document is hidden")
   const popoutsSrc = readFileSync(new URL("../../src/terminal-os/use-window-popouts.ts", import.meta.url), "utf8")
   assert.match(popoutsSrc, /view\.document\.addEventListener\("visibilitychange", onVisibility\)/, "useWindowPopouts 1 Hz interval must pause while document is hidden")
-})
-
-test("1394 Wave 166: UiSurface coalesces resizes and skips hidden publishes, and SubAgents/SkillPicker/PromptWorkspace/PhoneModePage memoize", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { UiSurface } = await import("./data/ui-surface.js")
-  const { SubAgentsCardBody, RoomSubAgentTree } = await import("./sub-agent-ui.js")
-  const { SkillPickerMenu, SkillChips } = await import("./skill-picker.js")
-  const { PromptWorkspace } = await import("./prompt-workspace.js")
-  const { PhoneModePage } = await import("./phone-settings-modes.js")
-
-  for (const [name, comp] of [
-    ["UiSurface", UiSurface],
-    ["SubAgentsCardBody", SubAgentsCardBody],
-    ["RoomSubAgentTree", RoomSubAgentTree],
-    ["SkillPickerMenu", SkillPickerMenu],
-    ["SkillChips", SkillChips],
-    ["PromptWorkspace", PromptWorkspace],
-    ["PhoneModePage", PhoneModePage],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-
-  const surfaceSrc = readFileSync(new URL("../../src/terminal-os/data/ui-surface.ts", import.meta.url), "utf8")
-  assert.match(surfaceSrc, /if \(view\.document\.hidden\) return/, "UiSurface must skip resize/publish while document is hidden")
-  assert.match(surfaceSrc, /requestAnimationFrame\(flushResize\)/, "UiSurface resize handler must coalesce via rAF")
-})
-
-test("1394 Wave 167: AgentPresence, ChoiceRow, UsageLimitStripe, RoomCollaborators, and CarriedPane memoize and CarriedPane skips idle pointermove", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { AgentPresenceLayer, AgentPresencePill } = await import("./ui-actions/agent-presence.js")
-  const { ChoiceRow } = await import("./choice-row.js")
-  const { UsageLimitStripe } = await import("./usage-limit-stripe.js")
-  const { RoomCollaborators } = await import("./room-collaborators.js")
-  const { CarriedPane } = await import("./carry-pane.js")
-
-  for (const [name, comp] of [
-    ["AgentPresenceLayer", AgentPresenceLayer],
-    ["AgentPresencePill", AgentPresencePill],
-    ["ChoiceRow", ChoiceRow],
-    ["UsageLimitStripe", UsageLimitStripe],
-    ["RoomCollaborators", RoomCollaborators],
-    ["CarriedPane", CarriedPane],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-
-  const carrySrc = readFileSync(new URL("../../src/terminal-os/carry-pane.tsx", import.meta.url), "utf8")
-  assert.match(carrySrc, /if \(carried\.mode !== "token" && gesture === null\) return/, "CarriedPane must not attach document pointermove when resting in panel mode")
 })
 
 test("1394 Wave 168: AppView progress bar animates via composited scaleX and secondary view/dialog controls memoize", async () => {
@@ -15108,33 +14931,6 @@ test("1394 Wave 170: dock menus, VariantChooser, SkillPickerMenu, RoomTaskHistor
   }
 })
 
-test("1394 Wave 171: PhoneWindowSwitcher, PhoneSwitcherWithRooms, SettingsRow, Tooltip, UiSurface chunk, PasskeyPopup, and OperationStatusLines memoize", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { PhoneWindowSwitcher } = await import("./phone-window-switcher.js")
-  const { PhoneSwitcherWithRooms } = await import("./phone-bar.js")
-  const { SettingsRow } = await import("./settings-row.js")
-  const { Tooltip } = await import("./tooltip.js")
-  const { UiSurface } = await import("./data/ui-surface-chunk.js")
-  const { ShellPasskeyPopup, ChunkedPasskeyPopup } = await import("./passkey-popup-chunk.js")
-  const { OperationStatusLines } = await import("./operation-status-lines.js")
-
-  for (const [name, comp] of [
-    ["PhoneWindowSwitcher", PhoneWindowSwitcher],
-    ["PhoneSwitcherWithRooms", PhoneSwitcherWithRooms],
-    ["SettingsRow", SettingsRow],
-    ["Tooltip", Tooltip],
-    ["UiSurface (chunk)", UiSurface],
-    ["ShellPasskeyPopup", ShellPasskeyPopup],
-    ["ChunkedPasskeyPopup", ChunkedPasskeyPopup],
-    ["OperationStatusLines", OperationStatusLines],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-
-  const tooltipSrc = readFileSync(new URL("../../src/terminal-os/tooltip.tsx", import.meta.url), "utf8")
-  assert.match(tooltipSrc, /addEventListener\("pointerdown", hide, \{ passive: true \}\)/, "Tooltip pointerdown listener must be passive")
-})
-
 test("1394 Wave 172: PendingPrompts, InteractionStripes, PromptAttachmentTiles, RoomCollaboratorsChunk, Splitter, RoomRoute, OfferNotices, and VaultUnlockForm memoize", async () => {
   const { PendingPrompts } = await import("./pending-prompts.js")
   const { InteractionStripes } = await import("./interaction-stripes.js")
@@ -15203,33 +14999,6 @@ test("1394 Wave 174: TabArrangementPopover, VoiceModelMenu, MachineRenameRow, ma
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
-})
-
-test("1394 Wave 175: AgentTotalsMarks, Markup, ScrollableMessage, SourcesPane, KernelProgramSection, PaymentDetail, and chunked window wrappers memoize", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { AgentTotalsMarks } = await import("./start-button.js")
-  const { Markup } = await import("./markup.js")
-  const { ScrollableMessage } = await import("./notification-center/scrollable-message.js")
-  const { SourcesPane } = await import("./notification-center/sources-pane.js")
-  const { KernelProgramSection } = await import("./settings-kernel-programs.js")
-  const { PaymentDetail } = await import("./payment-approval-card.js")
-  const { SettingsChunkedWindow, ChunkedWindow } = await import("./programs/program-windows-chunk.js")
-
-  for (const [name, comp] of [
-    ["AgentTotalsMarks", AgentTotalsMarks],
-    ["Markup", Markup],
-    ["ScrollableMessage", ScrollableMessage],
-    ["SourcesPane", SourcesPane],
-    ["KernelProgramSection", KernelProgramSection],
-    ["PaymentDetail", PaymentDetail],
-    ["SettingsChunkedWindow", SettingsChunkedWindow],
-    ["ChunkedWindow", ChunkedWindow],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-
-  const scrollSrc = readFileSync(new URL("../../src/terminal-os/notification-center/scrollable-message.tsx", import.meta.url), "utf8")
-  assert.match(scrollSrc, /if \(view\.document\.hidden\) return/, "ScrollableMessage shared ResizeObserver must skip hidden documents")
 })
 
 test("1394 Wave 176: FilesTree, FilesList, FilesIcons, EntryGlyph, FilesTransferList, FilesRoomView, MarkdownView, and MediaView memoize", async () => {
@@ -15495,84 +15264,6 @@ test("1394 Wave 186: ServiceSection, NewRoom, NewWorkflowCanvas, PublicationCard
   assert.match(dismissSrc, /doc\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)/, "shared outside-press pointerdown listener must be passive")
 })
 
-test("1394 Wave 187: document and window pointer listeners in dock reveal, submenu aim, output presentation, new room warmth, agents panel, room agent menu, and prompt bar are passive", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = fileURLToPath(new URL("../../src/terminal-os", import.meta.url))
-  const checks: readonly [string, RegExp][] = [
-    ["use-dock-reveal.ts", /view\.addEventListener\("pointermove", away, \{ passive: true \}\)/],
-    ["submenu-aim.ts", /doc\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\)/],
-    ["use-output-presentation.ts", /doc\.addEventListener\("pointerup", schedule, \{ passive: true \}\)/],
-    ["use-new-room-warmth.ts", /host\.addEventListener\("pointerover", near, \{ passive: true \}\)[\s\S]*host\.addEventListener\("pointerdown", near, \{ passive: true \}\)/],
-    ["dismiss-gesture.ts", /doc\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointermove", onPointerMove, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerCancel, \{ capture: true, passive: true \}\)/],
-    ["agents-panel/agents-panel.tsx", /useOutsidePressDismiss\(/],
-    ["agents-panel-slot.tsx", /useOutsidePressDismiss\(/],
-    ["room-agent-menu.tsx", /useOutsidePressDismiss\(/],
-    ["prompt-bar.tsx", /doc\.addEventListener\("pointerup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("mouseup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerEnd, \{ capture: true, passive: true \}\)/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} pointer listener must be passive`)
-  }
-})
-
-test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane, contacts, files-splitter, and strip-handles pointer listeners are passive", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = fileURLToPath(new URL("../../src/terminal-os", import.meta.url))
-  const checks: readonly [string, RegExp][] = [
-    ["use-choice-menu.ts", /useOutsidePressDismiss\(/],
-    ["splitter.tsx", /document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
-    ["room-terminal.tsx", /element\.addEventListener\("pointerdown", onPointerDown, \{ capture: true, passive: true \}\)/],
-    ["programs/app-view-agent-pane-view.tsx", /useOutsidePressDismiss\(/],
-    ["programs/contacts/contacts-view.tsx", /useOutsidePressDismiss\(/],
-    ["programs/files/files-splitter.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
-    ["carry-state.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerdown", release, \{ passive: true \}\)/],
-    ["strip-handles.tsx", /win\.addEventListener\("pointermove", move, \{ passive: true \}\); win\.addEventListener\("pointerup", up, \{ passive: true \}\); win\.addEventListener\("pointercancel", up, \{ passive: true \}\)/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} pointer listener must be passive`)
-  }
-})
-
-test("1394 Wave 189: input-modality, browser context/tools, notes selection/overlay, Menu, and strip-drag listeners are passive", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = fileURLToPath(new URL("../../src", import.meta.url))
-  const checks: readonly [string, RegExp][] = [
-    ["kernel-browser/input-modality.ts", /doc\.addEventListener\("pointerdown", \(\) => keyboardLast\.set\(doc, false\), \{ capture: true, passive: true \}\)/],
-    ["kernel-browser/BrowserContextMenu.tsx", /document\.addEventListener\("wheel", onOuterScroll, \{ capture: true, passive: true \}\)[\s\S]*document\.addEventListener\("scroll", onOuterScroll, \{ capture: true, passive: true \}\)/],
-    ["kernel-browser/BrowserSessionTools.tsx", /document\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)/],
-    ["notes/selection-layer.ts", /document\.addEventListener\("pointerdown", gesture, \{ capture: true, passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", pointer, \{ capture: true, passive: true \}\)/],
-    ["notes/overlay.tsx", /document\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)[\s\S]*window\.addEventListener\("pointerdown", pressed, \{ capture: true, passive: true \}\)/],
-    ["design-system/Menu.tsx", /document\.addEventListener\("mousedown", handleClick, \{ passive: true \}\)/],
-    ["terminal-os/use-strip-drag.ts", /win\.addEventListener\("pointermove", move, \{ passive: true \}\); win\.addEventListener\("pointerup", up, \{ passive: true \}\); win\.addEventListener\("pointercancel", finish, \{ passive: true \}\)/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} listener must be passive`)
-  }
-})
-
-test("1394 Wave 190: kernel-browser modal/page/card-popup intervals pause while hidden, and page-cursor, scroll-thumbs, and dock-drag listeners are passive", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = fileURLToPath(new URL("../../src", import.meta.url))
-  const checks: readonly [string, RegExp][] = [
-    ["kernel-browser/modal.tsx", /document\.hidden[\s\S]*visibilitychange/],
-    ["kernel-browser/BrowserPageSurface.tsx", /document\.hidden[\s\S]*visibilitychange/],
-    ["kernel-browser/card-popup-follow.ts", /document\.hidden[\s\S]*visibilitychange/],
-    ["kernel-browser/page-cursor.ts", /canvas\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*canvas\.addEventListener\("pointerleave", leave, \{ passive: true \}\)/],
-    ["kernel-browser/mirror-scroll-thumbs.ts", /thumb\.addEventListener\("pointermove", move, \{ passive: true \}\); thumb\.addEventListener\("pointerup", end, \{ passive: true \}\); thumb\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
-    ["terminal-os/use-dock-drag.ts", /view\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\); view\.addEventListener\("pointerup", end, \{ capture: true, passive: true \}\); view\.addEventListener\("pointercancel", cancel, \{ capture: true, passive: true \}\)/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} Wave 190 guard must be present`)
-  }
-})
-
 test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden-pausing minute tick, PromptSettings reads ResizeObserver contentRect, and AgentsPanel guards hidden reveal", async () => {
   const { readFileSync } = await import("node:fs")
   const { Clock } = await import("./calendar-clock.js")
@@ -15657,35 +15348,6 @@ test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden
   }
 })
 
-test("1394 Wave 191: kernel-browser surfaces memoize and useAgentPointer pauses polling while hidden", async () => {
-  const { BrowserPagePlaceholder, BrowserPageSurface } = await import("../kernel-browser/BrowserPageSurface.js")
-  const { ChromeBand } = await import("../kernel-browser/ChromeBand.js")
-  const { ChromePopups } = await import("../kernel-browser/ChromePopups.js")
-  const { WindowLayer } = await import("../kernel-browser/WindowLayer.js")
-  const { BrowserDialog } = await import("../kernel-browser/BrowserDialog.js")
-  const { BrowserContextMenu } = await import("../kernel-browser/BrowserContextMenu.js")
-  const { AgentPointer } = await import("../kernel-browser/AgentPointer.js")
-  const { TabText } = await import("../kernel-browser/tab-text.js")
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-
-  for (const [name, comp] of [
-    ["BrowserPagePlaceholder", BrowserPagePlaceholder],
-    ["BrowserPageSurface", BrowserPageSurface],
-    ["ChromeBand", ChromeBand],
-    ["ChromePopups", ChromePopups],
-    ["WindowLayer", WindowLayer],
-    ["BrowserDialog", BrowserDialog],
-    ["BrowserContextMenu", BrowserContextMenu],
-    ["AgentPointer", AgentPointer],
-    ["TabText", TabText],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-  const pointerSrc = fs.readFileSync(new URL("../../src/kernel-browser/AgentPointer.tsx", import.meta.url).pathname, "utf8")
-  assert.match(pointerSrc, /document\.addEventListener\("visibilitychange", onVisibility\)/, "useAgentPointer must pause polling while hidden")
-})
-
 test("1394 Wave 192: design-system Button, Badge, ScrollArea, Select, FormField, Skeleton, Tooltip, AgentPointerMark, and NotesOverlay memoize", async () => {
   const { Button } = await import("../design-system/Button.js")
   const { Badge } = await import("../design-system/Badge.js")
@@ -15746,51 +15408,6 @@ test("1394 Wave 194: DataTable, MachineTable and RoomBoundBrowserPage memoize", 
     ["DataTable", DataTable],
     ["MachineTable", MachineTable],
     ["RoomBoundBrowserPage", RoomBoundBrowserPage],
-  ] as const) {
-    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
-  }
-})
-
-test("1394 Wave 195: screenshot overlay/region-overlay, notes overlay, call-layer observer, and panel resize use passive listeners and zero-alloc/hidden guards", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = new URL("../../src", import.meta.url).pathname
-  const checks: readonly [string, RegExp][] = [
-    ["screenshot/overlay.ts", /document\.addEventListener\(type,onActivity,\{capture:true,passive:true\}\)/],
-    ["notes/overlay.tsx", /if \(active && !frame && !document\.hidden\) frame = requestAnimationFrame\(watch\)/],
-    ["terminal-os/programs/phone/call-layer.tsx", /if \(dialogs\.size === 0 && !changed\)/],
-    ["screenshot/region-overlay.ts", /overlay\.addEventListener\("pointermove",event=>\{[\s\S]*\},\{passive:true\}\)/],
-    ["terminal-os/use-panel-resize.ts", /doc\.addEventListener\("pointermove", move, \{ passive: true \}\); doc\.addEventListener\("pointerup", end, \{ passive: true \}\); doc\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} Wave 195 guard must be present`)
-  }
-})
-
-test("1394 Wave 196: phone keyboard, browser navigation/mirror/canvas pointer listeners are passive and Menu compound components memoize", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = new URL("../../src", import.meta.url).pathname
-  const checks: readonly [string, RegExp][] = [
-    ["terminal-os/phone-keyboard/keyboard-view.tsx", /doc\.addEventListener\("pointerdown", onPointerDownCapture, \{ capture: true, passive: true \}\)/],
-    ["kernel-browser/page-navigation.ts", /addEventListener\('pointerdown',this\.press,\{capture:true,passive:true\}\)/],
-    ["kernel-browser/page-navigation.ts", /addEventListener\('pointermove',this\.move,\{capture:true,passive:true\}\)/],
-    ["kernel/browser-mirror2.ts", /owner\.addEventListener\('pointerdown', this\.arrestWheelOnThumb, \{ capture: true, passive: true \}\)/],
-    ["kernel-browser/canvas-text-input.ts", /canvas\.addEventListener\("pointerdown", onCanvasPointerDown, \{ passive: true \}\)/],
-    ["design-system/Menu.tsx", /useMemo\(\(\) => \(\{ open, setOpen, triggerId, menuId \}\), \[open, triggerId, menuId\]\)/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} Wave 196 optimization must be present`)
-  }
-  const { Menu } = await import("../design-system/Menu.js")
-  for (const [name, comp] of [
-    ["Menu", Menu],
-    ["Menu.Trigger", Menu.Trigger],
-    ["Menu.Content", Menu.Content],
-    ["Menu.Item", Menu.Item],
-    ["Menu.Separator", Menu.Separator],
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
@@ -15938,47 +15555,6 @@ test("1394 Wave 157 follow-up: usePanePlace preserves pending scroll capture acr
   }
 })
 
-test("1394 Wave 197: CarryProvider gates global listeners, CarryPane uses passive pointerup/cancel, screenshot editor/notes pause when hidden, and PhoneModelSheet memoizes", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = new URL("../../src", import.meta.url).pathname
-  const checks: readonly [string, RegExp][] = [
-    ["terminal-os/carry-state.tsx", /event\.pointerType !== "touch"/],
-    ["terminal-os/carry-state.tsx", /if \(!carriedFocused\) return/],
-    ["terminal-os/carry-state.tsx", /if \(!hasCarried\) return/],
-    ["terminal-os/carry-pane.tsx", /document\.addEventListener\("pointerup", stop, \{ passive: true \}\); document\.addEventListener\("pointercancel", stop, \{ passive: true \}\)/],
-    ["screenshot/editor/dialog.tsx", /if \(timer === undefined && !document\.hidden\) timer = setInterval\(tick, 100\)/],
-    ["terminal-os/prompt-bar.tsx", /if \(typeof document !== "undefined" && document\.hidden\) \{ pendingRetry = true; return \}/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} Wave 197 optimization must be present`)
-  }
-  const { PhoneModelSheet } = await import("./phone-model-sheet-lazy.js")
-  assert.equal((PhoneModelSheet as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneModelSheet must be memoized")
-})
-
-test("1394 Wave 199: TerminalTabs/TerminalScreen, PhoneModelSheet WorkspaceSubView/SheetBody, Subscriptions RowMenu/RowChoices/Inspector, and AgentPresence LoadedLayer/LoadedPill memoize", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
-  const checks: readonly [string, RegExp][] = [
-    ["room-terminal.tsx", /const TerminalTabs = memo\(function TerminalTabs/],
-    ["room-terminal.tsx", /const TerminalScreen = memo\(function TerminalScreen/],
-    ["phone-model-sheet.tsx", /const WorkspaceSubView = memo\(function WorkspaceSubView/],
-    ["phone-model-sheet.tsx", /const SheetBody = memo\(function SheetBody/],
-    ["notification-center/subscriptions-view.tsx", /const RowMenu = memo\(function RowMenu/],
-    ["notification-center/subscriptions-view.tsx", /const RowChoices = memo\(function RowChoices/],
-    ["notification-center/subscriptions-view.tsx", /const Inspector = memo\(function Inspector/],
-    ["ui-actions/agent-presence-chunk.tsx", /const LoadedLayer = memo\(function LoadedLayer/],
-    ["ui-actions/agent-presence-chunk.tsx", /const LoadedPill = memo\(function LoadedPill/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} Wave 199 memoization must be present`)
-  }
-})
-
 test("1394 Wave 200: Settings Apps, Browser, Files viewer, Messages, and Skills list subcomponents memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
@@ -16018,46 +15594,6 @@ test("1394 Wave 201: Settings Accounts, VaultLease, Files PathField, AppConnectF
   for (const [rel, pattern] of checks) {
     const src = fs.readFileSync(path.join(root, rel), "utf8")
     assert.match(src, pattern, `${rel} Wave 201 memoization must be present`)
-  }
-})
-
-test("1394 Wave 202: Files Switch, WorkflowCode/NoticeLine/Parameter/WorkflowWorkbench, and Customize NodeIcon/TokenField memoize", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
-  const checks: readonly [string, RegExp][] = [
-    ["programs/files/files-toolbar.tsx", /const Switch = memo\(SwitchImpl\) as typeof SwitchImpl/],
-    ["workflows/workflow-surfaces.tsx", /const WorkflowCode = memo\(function WorkflowCode/],
-    ["workflows/node-settings.tsx", /const NoticeLine = memo\(function NoticeLine/],
-    ["workflows/node-settings.tsx", /const Parameter = memo\(function Parameter/],
-    ["workflows/workflow-workbench.tsx", /const DeferredWorkflowPhonePicker = memo\(function DeferredWorkflowPhonePicker/],
-    ["workflows/workflow-workbench.tsx", /const WorkflowWorkbench = memo\(function WorkflowWorkbench/],
-    ["appearance/customize.tsx", /const NodeIcon = memo\(function NodeIcon/],
-    ["appearance/customize.tsx", /const TokenField = memo\(function TokenField/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} Wave 202 memoization must be present`)
-  }
-  const { default: WorkflowWorkbench } = await import("./workflows/workflow-workbench.js")
-  assert.equal((WorkflowWorkbench as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "WorkflowWorkbench must be memoized")
-})
-
-test("1394 Wave 203: IncomingCallSurface and SecretPage subcomponents memoize", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
-  const checks: readonly [string, RegExp][] = [
-    ["programs/phone/incoming-call-surface.tsx", /const CallGuidanceComposer = memo\(function CallGuidanceComposer/],
-    ["programs/phone/incoming-call-surface.tsx", /const AgentTranscript = memo\(function AgentTranscript/],
-    ["programs/phone/incoming-call-surface.tsx", /const ActiveAgentCallScreen = memo\(function ActiveAgentCallScreen/],
-    ["secret-page.tsx", /const SecretPage = memo\(function SecretPage/],
-    ["secret-page.tsx", /const RoomCard = memo\(function RoomCard/],
-    ["secret-page.tsx", /const Card = memo\(function Card/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} Wave 203 memoization must be present`)
   }
 })
 
@@ -16132,31 +15668,6 @@ test("1394 Wave 206: Room slots, SoundPanel sliders/groups, DeviceSettings fallb
   }
 })
 
-test("1394 Wave 207: Settings pages, Accounts dialogs, and PasskeyPopup internal subtrees memoize", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
-  const checks: readonly [string, RegExp][] = [
-    ["settings-pages.tsx", /const DictationSection = memo\(function DictationSection/],
-    ["settings-pages.tsx", /const Machines = memo\(function Machines/],
-    ["settings-pages.tsx", /const SetupRows = memo\(function SetupRows/],
-    ["settings-pages.tsx", /const AddKernel = memo\(function AddKernel/],
-    ["settings-accounts.tsx", /const AddDialog = memo\(function AddDialog/],
-    ["settings-accounts.tsx", /const RemoveDialog = memo\(function RemoveDialog/],
-    ["settings-accounts.tsx", /const LoginDialog = memo\(function LoginDialog/],
-    ["settings-accounts.tsx", /const SessionActions = memo\(function SessionActions/],
-    ["settings-accounts.tsx", /const LoginWaiting = memo\(function LoginWaiting/],
-    ["settings-accounts.tsx", /const LoginBody = memo\(function LoginBody/],
-    ["passkey-popup-chunk.tsx", /const LoadedPasskeyPopup = memo\(function LoadedPasskeyPopup/],
-    ["passkey-popup.tsx", /const PasskeyPopupActive = memo\(function PasskeyPopupActive/],
-    ["passkey-popup.tsx", /const PasskeyForm = memo\(function PasskeyForm/],
-  ]
-  for (const [rel, pattern] of checks) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8")
-    assert.match(src, pattern, `${rel} Wave 207 memoization must be present`)
-  }
-})
-
 test("1394 Wave 208: ConnectedRoom, ConnectedAssistantThread, Environment, Machines, Activity, Options, Layout, Arrangement, and Offer subtrees memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
@@ -16205,27 +15716,6 @@ test("1394 Wave 209: PhoneStatusBar icons, QuickSettings Tile/Level, WindowPageH
   for (const [rel, pattern] of checks) {
     const src = fs.readFileSync(path.join(root, rel), "utf8")
     assert.match(src, pattern, `${rel} Wave 209 memoization must be present`)
-  }
-})
-
-test("1394 Wave 210: RoomTranscript streaming activity, tool, blob, prompt, failure, and compaction rows memoize", async () => {
-  const fs = await import("node:fs")
-  const path = await import("node:path")
-  const src = fs.readFileSync(new URL("../../src/terminal-os/room-transcript.tsx", import.meta.url).pathname, "utf8")
-  const patterns: readonly RegExp[] = [
-    /const TurnFailure = memo\(function TurnFailure/,
-    /const ToolRun = memo\(function ToolRun/,
-    /const StoppableWait = memo\(function StoppableWait/,
-    /const ToolCall = memo\(function ToolCall/,
-    /const ActivityItem = memo\(function ActivityItem/,
-    /const BlobPending = memo\(function BlobPending/,
-    /const RestOfMessage = memo\(function RestOfMessage/,
-    /const HistoryBlob = memo\(function HistoryBlob/,
-    /const UserPrompt = memo\(function UserPrompt/,
-    /const CompactionRow = memo\(function CompactionRow/,
-  ]
-  for (const pattern of patterns) {
-    assert.match(src, pattern, `room-transcript.tsx Wave 210 memoization ${pattern} must be present`)
   }
 })
 

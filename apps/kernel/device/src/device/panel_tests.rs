@@ -91,7 +91,7 @@ fn source(
     (source, handed)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn changes_said_in_a_burst_are_passed_on_once_at_once_and_once_at_the_end() {
     let panels = Panels::new();
     let (starts, running) = (Arc::default(), Arc::default());
@@ -105,7 +105,8 @@ async fn changes_said_in_a_burst_are_passed_on_once_at_once_and_once_at_the_end(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(hears(&mut watch).await);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(hears(&mut watch).await);
+    quiet(&mut watch).await;
 
     assert_eq!(
         count(&panels.mark(Followed::Areas)) - before,

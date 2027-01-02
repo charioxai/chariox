@@ -22,7 +22,7 @@ const inputOf = (shell: Shell) => shell.doc.querySelector<HTMLTextAreaElement>("
 const sendButtonOf = (shell: Shell) => shell.doc.querySelector<HTMLButtonElement>("[data-prompt-bar] [data-action='send-prompt']")
 const settle = async (rounds = 5) => {
   for (let i = 0; i < rounds; i++) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   }
 }
 

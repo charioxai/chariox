@@ -1079,6 +1079,9 @@ fn only_a_link_that_stayed_up_resets_the_drop_backoff() {
 #[tokio::test]
 async fn silent_relay_socket_is_dropped_and_reconnected_after_read_deadline() {
     crate::test_support::isolated_env_test!();
+    assert_eq!(RELAY_READ_IDLE_TIMEOUT, Duration::from_secs(55));
+    let deadline = Duration::from_millis(600);
+    let _idle_guard = TestReadIdleTimeoutGuard::set(deadline).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (accepted, mut connections) = mpsc::channel(4);
@@ -1144,16 +1147,15 @@ async fn silent_relay_socket_is_dropped_and_reconnected_after_read_deadline() {
     // real socket and real deadline instead of advancing only one runtime's
     // clock; fixed yields never establish a cross-runtime timer barrier.
     // The socket thread's silent-relay deadline replaces it.
-    let deadline = RELAY_READ_IDLE_TIMEOUT;
     let waiting_started = std::time::Instant::now();
-    let reconnected = timeout(deadline + Duration::from_secs(10), connections.recv()).await;
+    let reconnected = timeout(deadline + Duration::from_secs(5), connections.recv()).await;
     let waited = waiting_started.elapsed();
     let _ = stop.send(true);
     connector.await.unwrap();
     let _ = server_stop.send(());
     server.await.unwrap();
     assert!(
-        waited >= deadline - Duration::from_secs(5),
+        waited >= deadline.saturating_sub(Duration::from_millis(150)),
         "socket replacement happened before the idle deadline"
     );
     assert!(
