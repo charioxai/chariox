@@ -190,6 +190,12 @@ pub async fn execute_set_provider_account_credential_request(
     let stored = runtime_state
         .provider_account_profile_registry()
         .with_registered_login(&owner_user_id, &provider, &profile.profile_id, || {
+            let _aside = crate::provider::set_aside_unreadable_account_entry(
+                &owner_user_id,
+                &provider,
+                &profile.profile_id,
+                request.overwrite,
+            )?;
             crate::provider::store_provider_account_credential(
                 &config,
                 &owner_user_id,
@@ -351,6 +357,7 @@ pub async fn execute_set_credential_secret_request(
     // slot with a raw plain password string.
     let value_to_store = {
         let registry = crate::credential::CharioxCredentialRegistry::user()?;
+        require_no_unreadable_holder(&registry, &request.key, "credential_secret_set")?;
         let is_site_login_slot = registry.list()?.into_iter().any(|entry| {
             matches!(
                 &entry.source,
@@ -377,6 +384,7 @@ pub async fn execute_set_credential_secret_request(
             .await?;
     }
     service.set_vault_secret(&request.key, value_to_store.as_str())?;
+    crate::credential::CharioxCredentialRegistry::user()?.vault_key_has_new_value(&request.key)?;
     runtime_state.calls().clear_call_no_voice_reasons();
     if !request.value.is_empty() {
         runtime_state.refill_environment_secrets_at_vault_key(&request.key)?;
@@ -404,11 +412,33 @@ pub async fn execute_delete_credential_secret_request(
         &user_config.credential_vault,
     )?;
     let _observation_guard = runtime_state.vault_observation_mutation_guard().await;
+    require_no_unreadable_holder(
+        &crate::credential::CharioxCredentialRegistry::user()?,
+        &request.key,
+        "credential_secret_delete",
+    )?;
     runtime_state
         .revoke_vault_observation_values(&request.key)
         .await?;
     service.delete_vault_secret(&request.key)?;
     Ok(LocalDaemonResponse::CredentialSecretDeleted { key: request.key })
+}
+
+/// A raw write or delete never touches the value of an entry that cannot be read.
+fn require_no_unreadable_holder(
+    registry: &crate::credential::CharioxCredentialRegistry,
+    key: &str,
+    operation: &'static str,
+) -> Result<(), DaemonError> {
+    match registry.unreadable_handle_using_vault_key(key, None)? {
+        Some(id) => Err(DaemonError::LocalTransport {
+            operation,
+            message: format!(
+                "Chariox cannot read the Vault entry `{id}` that uses this value. It was left as it is."
+            ),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn execute_get_credential_vault_status_request(

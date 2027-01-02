@@ -1283,6 +1283,18 @@ impl RuntimeSecretService {
             .map(|value| value.map(Zeroizing::new))
     }
 
+    /// Reads the value a fixed name leads to, for what asks by that name and not through an entry.
+    /// The value of a deleted entry is not there, even when it is kept beside its set-aside file.
+    pub fn vault_secret_by_name(
+        &self,
+        key: &str,
+    ) -> Result<Option<Zeroizing<String>>, DaemonError> {
+        if crate::credential::CharioxCredentialRegistry::user()?.vault_key_is_set_aside(key)? {
+            return Ok(None);
+        }
+        self.vault_secret_for_dictation(key)
+    }
+
     /// Reads an optional Vault-held secret for an explicit owner-started cross-kernel copy.
     /// Never touches the process cache or env.
     pub fn vault_secret_for_owner_copy(
@@ -1298,8 +1310,10 @@ impl RuntimeSecretService {
     /// Reads an optional Vault-held OAuth client registration payload
     /// (`oauth-client-<provider_id>`). Never touches the process cache or env.
     ///
-    /// Checks the direct Vault key first. When absent, falls back to a registered
-    /// Vault-backed credential whose id or trimmed description matches `key` (for
+    /// Checks the registered credential of that id first when it keeps its value in a place of its
+    /// own, as one that replaced an unreadable entry does: what lies under the plain name is then
+    /// the old value. Checks the direct Vault key next, unless its entry was deleted. When absent, falls back to a registered
+    /// Vault-backed credential whose trimmed description matches `key` (for
     /// example, an entry created via `Vault -> New secret`, which receives a
     /// generated `owner-...` id and stores the user-given name in `description`).
     /// Multiple matches within the winning tier are refused instead of guessing.
@@ -1309,8 +1323,25 @@ impl RuntimeSecretService {
     ) -> Result<Option<Zeroizing<String>>, DaemonError> {
         validate_vault_key(key)?;
         let service = self.vault_service_name()?;
-        if let Some(value) = self.vault_store.find_secret(service, key)? {
-            return Ok(Some(Zeroizing::new(value)));
+        let own_place = self
+            .credentials
+            .iter()
+            .find_map(|credential| match &credential.source {
+                UserCredentialSourceConfig::Vault { key: entry_key }
+                    if credential.id == key && entry_key != key =>
+                {
+                    Some(entry_key.as_str())
+                }
+                _ => None,
+            });
+        if let Some(place) = own_place {
+            validate_vault_key(place)?;
+            if let Some(value) = self.vault_store.find_secret(service, place)? {
+                return Ok(Some(Zeroizing::new(value)));
+            }
+        }
+        if let Some(value) = self.vault_secret_by_name(key)? {
+            return Ok(Some(value));
         }
         let Some(matched_key) = self.resolve_oauth_client_vault_key(key)? else {
             return Ok(None);

@@ -14,6 +14,7 @@ import { VaultNewSecret } from "./vault-new-secret.js"
 import { useKernelVaultUnlock } from "../use-kernel-vault-unlock.js"
 import { VaultSecretTable, type VaultEntryAction } from "./vault-secret-table.js"
 import { VaultEntryDetail } from "./vault-entry-detail.js"
+import { VaultUnreadableDetail } from "./vault-unreadable-detail.js"
 import { vaultStyles } from "./vault-styles.js"
 import { inventoryTableStyles } from "../table-styles.js"
 
@@ -89,6 +90,12 @@ const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels,
     setTogglingStart(null)
     if (!outcome.ok) setNotice(outcome.message)
   }
+  // Its file is only set aside and its value stays, so Delete asks nothing.
+  const removeUnreadable = async (id: string) => {
+    setNotice(null); select(null)
+    const outcome = await entries.delete(id)
+    if (!outcome.ok) setNotice(outcome.message)
+  }
   useEffect(() => { if (phone && locked) { setCreating(false); select(null) } }, [phone, locked])
   const open = locked === false
   const showUnlockAtStart = open && lockable !== false && supportsUnlockAtStart
@@ -112,7 +119,7 @@ const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels,
             if (outcome.id) select(previous => ({ id: outcome.id!, action: "details", sequence: (previous?.sequence ?? 0) + 1 }))
           }
           return outcome
-        }} /> : null} entries={shown} kernel={kernel} expanded={expanded?.id ?? null} choose={(id, action) => select(previous => action === "details" && previous?.id === id ? null : { id, action, sequence: (previous?.sequence ?? 0) + 1 })} detail={entry => <VaultEntryDetail key={`${entry.id}:${openedAs.current.get(entry.id) ?? 0}`} entry={entry} model={entries} kernel={kernel} initialAction={expanded?.id === entry.id ? expanded.action : "details"} busy={Boolean(inventory.busy)} connected={deskActive} onLocked={ask} />} />
+        }} /> : null} entries={shown} kernel={kernel} expanded={expanded?.id ?? null} choose={(id, action) => action === "delete" && shown.some(entry => entry.id === id && entry.unreadable) ? void removeUnreadable(id) : select(previous => action === "details" && previous?.id === id ? null : { id, action, sequence: (previous?.sequence ?? 0) + 1 })} detail={entry => entry.unreadable ? <VaultUnreadableDetail key={`${entry.id}:${openedAs.current.get(entry.id) ?? 0}`} entry={entry} model={entries} initialAction={expanded?.id === entry.id ? expanded.action : "details"} busy={Boolean(inventory.busy)} connected={deskActive} remove={() => void removeUnreadable(entry.id)} close={() => select(null)} /> : <VaultEntryDetail key={`${entry.id}:${openedAs.current.get(entry.id) ?? 0}`} entry={entry} model={entries} kernel={kernel} initialAction={expanded?.id === entry.id ? expanded.action : "details"} busy={Boolean(inventory.busy)} connected={deskActive} onLocked={ask} />} />
         {!shown.length && inventory.received ? <p className="vault-empty">{search ? "No matching secrets." : "No secrets yet."}</p> : null}
       </section>
     </div>}

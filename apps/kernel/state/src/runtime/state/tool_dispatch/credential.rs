@@ -66,9 +66,7 @@ impl KernelRuntimeState {
             crate::transport::runtime_tools::LIST_CREDENTIAL_HANDLES_TOOL => {
                 Ok(crate::transport::runtime_tools::RuntimeToolResult {
                     ok: true,
-                    payload: serde_json::json!({
-                        "credentials": service.list_handles()
-                    }),
+                    payload: crate::runtime::state::vault_command::entry_ref::listing(&service)?,
                 })
             }
             crate::transport::runtime_tools::REQUEST_CREDENTIAL_SECRET_TOOL => {
@@ -706,9 +704,7 @@ impl KernelRuntimeState {
                 let service = self.home_runtime_secret_service()?;
                 Ok(crate::transport::runtime_tools::RuntimeToolResult {
                     ok: true,
-                    payload: serde_json::json!({
-                        "credentials": service.list_handles()
-                    }),
+                    payload: crate::runtime::state::vault_command::entry_ref::listing(&service)?,
                 })
             }
             crate::transport::runtime_tools::REQUEST_CREDENTIAL_SECRET_TOOL => {

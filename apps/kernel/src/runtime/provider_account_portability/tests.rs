@@ -214,8 +214,7 @@ fn vault_backed_login_is_accepted_by_preflight_and_offered_to_context_transfer()
             &fixture.profiles,
             &config.user_config.credential_vault,
             &mut profiles,
-        )
-        .unwrap();
+        );
         profiles
             .iter()
             .find(|profile| profile.provider == "claude")
@@ -234,8 +233,7 @@ fn vault_backed_login_is_accepted_by_preflight_and_offered_to_context_transfer()
             &fixture.profiles,
             &config.user_config.credential_vault,
             &mut profiles,
-        )
-        .unwrap();
+        );
         let native = profiles
             .iter()
             .find(|profile| profile.profile_id == native_only_claude.profile_id)

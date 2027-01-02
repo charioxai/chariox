@@ -24,6 +24,8 @@ export interface VaultEntry {
   readonly roomId: string | null
   readonly createdAt: number | null
   readonly updatedAt: number | null
+  /** The kernel's sentence about an entry it cannot read: only its name is known, so nobody can open it. The owner, or an agent the owner asks, can delete or replace it. */
+  readonly unreadable?: string
 }
 
 const record = (value: unknown): Record<string, unknown> | null => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
@@ -54,7 +56,7 @@ export function vaultEntries(response: Record<string, unknown>): readonly VaultE
   const list = record(response.CredentialsListed)?.credentials
   if (!Array.isArray(list)) throw Error("The machine returned an invalid credential list.")
   const seen = new Set<string>()
-  return list.map(value => {
+  const readable = list.map((value): VaultEntry => {
     const entry = record(value), source = record(entry?.source), metadata = record(entry?.metadata), injection = record(entry?.injection)
     const id = text(entry?.id)
     if (!id || seen.has(id) || !source || !sourceTypes.has(String(source.type)) || !text(injection?.kind)) throw Error("The machine returned an invalid credential entry.")
@@ -76,6 +78,20 @@ export function vaultEntries(response: Record<string, unknown>): readonly VaultE
       creator: ownerKind ? "You" : text(metadata?.created_by_id), provider: text(metadata?.provider), roomId: text(metadata?.session_id),
       createdAt: timestamp(metadata?.created_at_ms), updatedAt: timestamp(metadata?.updated_at_ms),
     }
+  })
+  return [...readable, ...unreadableEntries(record(response.CredentialsListed)?.unreadable, seen)]
+}
+
+/** A machine without unreadable entries, or from before they were named, leaves the field out. */
+function unreadableEntries(list: unknown, seen: Set<string>): readonly VaultEntry[] {
+  if (list === undefined) return []
+  if (!Array.isArray(list)) throw Error("The machine returned an invalid credential list.")
+  return list.flatMap((value): readonly VaultEntry[] => {
+    const entry = record(value), id = text(entry?.id), message = text(entry?.message)
+    if (!id || !message) throw Error("The machine returned an invalid credential entry.")
+    if (seen.has(id)) return []
+    seen.add(id)
+    return [{ id, name: text(entry?.name) ?? id, unreadable: message, kind: "", vaultKey: null, ownerCreated: false, editableUse: null, commandVariable: null, usage: null, paymentCard: null, hosts: [], uses: [], creator: null, provider: null, roomId: null, createdAt: null, updatedAt: null }]
   })
 }
 

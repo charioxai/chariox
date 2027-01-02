@@ -98,14 +98,22 @@ fn store_claude_setup_token(
             }
         }
     }
-    let stored = crate::provider::store_provider_account_credential(
-        config,
+    let stored = crate::provider::set_aside_unreadable_account_entry(
         owner_user_id,
         "claude",
         account_profile,
-        token,
         overwrite,
-    );
+    )
+    .and_then(|_aside| {
+        crate::provider::store_provider_account_credential(
+            config,
+            owner_user_id,
+            "claude",
+            account_profile,
+            token,
+            overwrite,
+        )
+    });
     if let Some(path) = lock_after_store {
         let _ = crate::secret::lock_chariox_encrypted_vault(&path);
         let _ = crate::secret::clear_vault_secret_process_cache();

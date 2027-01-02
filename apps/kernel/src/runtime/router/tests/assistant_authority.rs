@@ -527,7 +527,7 @@ fn assistant_generates_and_uses_vault_password_without_leaking_value_and_person_
                     }
 
                     // Person sees the Assistant-created entry in ListCredentials and deletes it.
-                    let LocalDaemonResponse::CredentialsListed { credentials } = owner(
+                    let LocalDaemonResponse::CredentialsListed { credentials, .. } = owner(
                         &router,
                         serde_json::json!({ "ListCredentials": null }),
                     )
@@ -551,7 +551,7 @@ fn assistant_generates_and_uses_vault_password_without_leaking_value_and_person_
                     )
                     .await
                     .expect("person removes Assistant-created Vault entry");
-                    let LocalDaemonResponse::CredentialsListed { credentials } = owner(
+                    let LocalDaemonResponse::CredentialsListed { credentials, .. } = owner(
                         &router,
                         serde_json::json!({ "ListCredentials": null }),
                     )

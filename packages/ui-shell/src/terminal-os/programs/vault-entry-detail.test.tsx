@@ -8,7 +8,8 @@ import { JSDOM } from "jsdom"
 import type { OutlineKernel, VaultEntriesModel, VaultEntry } from "@chariox/terminal-domain"
 import { vaultEntries, vaultUseBinding } from "@chariox/terminal-domain/vault"
 import { VaultEntryDetail } from "./vault-entry-detail.js"
-import { VaultSecretTable } from "./vault-secret-table.js"
+import { VaultSecretTable, type VaultEntryAction } from "./vault-secret-table.js"
+import { VaultUnreadableDetail } from "./vault-unreadable-detail.js"
 import { vaultStyles } from "./vault-styles.js"
 
 test("Row 1697: pressing Replace on a Vault entry offers Cancel beside Save and exits replace mode cleanly", async t => {
@@ -395,4 +396,51 @@ test("row 2989: Vault Use display hides only https://, keeps http:// visible, ex
   assert.equal(phoneMetas[1]!.getAttribute("title"), "https://localhost:8080")
   assert.equal(phoneMetas[2]!.textContent, "Password · http://localhost:8080")
   assert.equal(phoneMetas[2]!.getAttribute("title"), "http://localhost:8080")
+})
+
+test("Row 3274: an entry the machine cannot read shows its name and one sentence, and offers Replace and Delete", async t => {
+  const dom = new JSDOM("<!doctype html><html><body><div id='app'></div></body></html>", { url: "https://chariox.test/", pretendToBeVisual: true })
+  const win = dom.window, doc = win.document
+  const names = ["window", "document", "HTMLElement", "Node", "Element", "IS_REACT_ACT_ENVIRONMENT"] as const
+  const prev = names.map(name => (globalThis as Record<string, unknown>)[name])
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, Node: win.Node, Element: win.Element, IS_REACT_ACT_ENVIRONMENT: true })
+  const root = createRoot(doc.querySelector("#app")!)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    Object.assign(globalThis, Object.fromEntries(names.map((name, i) => [name, prev[i]])))
+    win.close()
+  })
+  const entries = vaultEntries({ CredentialsListed: {
+    credentials: [{ id: "good", description: "Good entry", source: { type: "vault", key: "good" }, injection: { kind: "browser" } }],
+    unreadable: [{ id: "damaged", name: "Mail password", message: "One sentence." }],
+  } })
+  let action: string | undefined, removed = 0
+  const model = {} as VaultEntriesModel
+  const show = (expanded: string | null, wanted: VaultEntryAction) => act(async () => root.render(<VaultSecretTable entries={entries} kernel={{ id: "kernel", projects: [] } as unknown as OutlineKernel} expanded={expanded} choose={(_, chosen) => { action = chosen }} close={() => {}} detail={entry => <VaultUnreadableDetail key={wanted} entry={entry} model={model} initialAction={wanted} busy={false} remove={() => { removed += 1 }} close={() => {}} />} />))
+  await show(null, "delete")
+  const row = doc.querySelector("[data-vault-unreadable=damaged]")!
+  assert.equal(row.querySelector("th span")!.textContent, "Mail password")
+  assert.equal(row.querySelector("td")!.textContent, "One sentence.")
+  assert.equal(row.querySelectorAll("button").length, 1)
+  assert.equal(doc.querySelectorAll("[data-vault-detail]").length, 0)
+  assert.equal(doc.querySelectorAll("[data-vault-entry=good]").length, 1)
+  const press = (selector: string) => act(async () => { doc.querySelector<HTMLElement>(selector)!.click() })
+  for (const wanted of ["replace", "delete"]) {
+    await press("[data-vault-menu=damaged]")
+    assert.deepEqual([...doc.querySelectorAll<HTMLButtonElement>("[data-vault-entry-action]")].map(item => [item.dataset.vaultEntryAction, item.disabled]), [["replace", false], ["delete", false]])
+    await press(`[data-vault-entry-action=${wanted}]`)
+    assert.equal(action, wanted)
+  }
+
+  await show("damaged", "replace")
+  assert.equal(doc.querySelector<HTMLInputElement>("[data-vault-new-form] input[name=name]")!.value, "Mail password")
+
+  // A row that opens again after the Vault was locked and unlocked offers both and starts neither.
+  await show("damaged", "details")
+  assert.equal(doc.querySelectorAll("[data-vault-new-form]").length, 0)
+  assert.equal(removed, 0)
+  await press("[data-vault-detail] [data-vault-delete]")
+  assert.equal(removed, 1)
+  await press("[data-vault-detail] [data-vault-replace]")
+  assert.equal(doc.querySelectorAll("[data-vault-new-form]").length, 1)
 })

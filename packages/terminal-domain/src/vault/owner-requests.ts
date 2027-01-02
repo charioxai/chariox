@@ -8,6 +8,7 @@ export type VaultActivity = { readonly at: number; readonly event: string }
 export type OwnerVaultRequest =
   | ({ readonly action: "create"; readonly value: string } & Pick<NewVaultSecret, "name" | "kind"> & { readonly use_binding: VaultUseBinding })
   | ({ readonly action: "generate" } & Pick<NewVaultSecret, "name" | "kind"> & { readonly use_binding: VaultUseBinding })
+  | ({ readonly action: "replace_unreadable"; readonly id: string; readonly value?: string } & Pick<NewVaultSecret, "name" | "kind"> & { readonly use_binding: VaultUseBinding })
   | { readonly action: "activity" | "reveal" | "delete"; readonly id: string }
   | { readonly action: "replace"; readonly id: string; readonly value: string }
   | { readonly action: "update"; readonly id: string; readonly kind: string; readonly use_binding: VaultUseBinding }

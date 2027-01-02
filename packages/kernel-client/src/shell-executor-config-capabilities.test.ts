@@ -182,6 +182,7 @@ test("executeShellCommand stores credentials only through hidden reader", async 
                   allowed_uses: ["connector"],
                 },
               ],
+              unreadable: [{ id: "owner-3", name: "Mail password", message: "One sentence." }],
             }
           }
         }
@@ -202,7 +203,7 @@ test("executeShellCommand stores credentials only through hidden reader", async 
   const deleteResult = await executeShellCommand(parseShellCommand("credential delete github-token"), context, { client: fake.client })
 
   assert.equal(listResult.ok, true)
-  assert.match(listResult.message ?? "", /github\tvault\tconnector/)
+  assert.match(listResult.message ?? "", /github\tvault\tconnector\nowner-3\tcannot be read\tMail password$/)
   assert.equal(blockedResult.ok, false)
   assert.match(blockedResult.message ?? "", /hidden input/)
   assert.equal(setResult.ok, true)

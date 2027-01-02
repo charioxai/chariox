@@ -25,7 +25,7 @@ const RowActions = memo(function RowActions({ entry, choose }: { readonly entry:
   useFastTouchTap(panel, compact && open, 'button[role="menuitem"]:not(:disabled)', ".vault-row-actions, .agent-option-choices")
   return <>
     <ToolbarButton ref={trigger} className="window-action" data-vault-menu={entry.id} label={`Actions for ${entry.name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="more-vertical" /></ToolbarButton>
-    {open && trigger.current ? createPortal(<div ref={panel} className="provider-menu vault-row-actions" role="menu" aria-label={`Actions for ${entry.name}`}><PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} /><div className="agent-option-choices">{(entry.paymentCard || entry.wifiSsid ? ["activity", "delete"] as const : ["activity", "replace", "delete"] as const).map(action => <MenuChoice key={action} role="menuitem" className={`${action === "delete" ? " vault-danger" : ""}`} data-vault-entry-action={action} disabled={action === "replace" && !entry.vaultKey && !entry.ownerCreated} onClick={() => { setOpen(false); choose(action) }}>{action === "activity" ? "Activity" : action === "replace" ? "Replace" : "Delete"}</MenuChoice>)}</div></div>, trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body) : null}
+    {open && trigger.current ? createPortal(<div ref={panel} className="provider-menu vault-row-actions" role="menu" aria-label={`Actions for ${entry.name}`}><PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} /><div className="agent-option-choices">{(entry.unreadable ? ["replace", "delete"] as const : entry.paymentCard || entry.wifiSsid ? ["activity", "delete"] as const : ["activity", "replace", "delete"] as const).map(action => <MenuChoice key={action} role="menuitem" className={`${action === "delete" ? " vault-danger" : ""}`} data-vault-entry-action={action} disabled={action === "replace" && !entry.unreadable && !entry.vaultKey && !entry.ownerCreated} onClick={() => { setOpen(false); choose(action) }}>{action === "activity" ? "Activity" : action === "replace" ? "Replace" : "Delete"}</MenuChoice>)}</div></div>, trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body) : null}
   </>
 })
 
@@ -141,11 +141,16 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
     }}
     renderRow={entry => {
       const open = expanded === entry.id
+      const detailRow = !phone && (open || closing === entry.id) ? <DetailRow open={open} onGone={() => setClosing(current => current === entry.id ? null : current)}>{detail(entry)}</DetailRow> : null
+      if (entry.unreadable) return <Fragment key={entry.id}>
+        <tr aria-selected={open} data-vault-unreadable={entry.id}><th scope="row"><span>{entry.name}</span><span className="vault-phone-meta">{entry.unreadable}</span></th><td className="vault-unreadable" colSpan={5}>{entry.unreadable}</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
+        {detailRow}
+      </Fragment>
       const use = vaultUseDisplay(entry)
       const phoneMeta = `${kindOf(entry)}${use.title ? ` · ${use.text}` : ""}`
       return <Fragment key={entry.id}>
         <tr aria-selected={open}><th scope="row"><button type="button" className="vault-entry" data-vault-entry={entry.id} aria-expanded={open} onClick={() => pick(entry.id, "details")}><span>{entry.name}</span><span className="vault-phone-meta" title={use.title}>{phoneMeta}</span></button></th><td>{kindOf(entry)}</td><td className="vault-use-cell" title={use.title}>{use.text}</td><td>{creatorOf(entry)}</td><td data-numeric="true">{date(entry.createdAt)}</td><td data-numeric="true">—</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
-        {!phone && (open || closing === entry.id) ? <DetailRow open={open} onGone={() => setClosing(current => current === entry.id ? null : current)}>{detail(entry)}</DetailRow> : null}
+        {detailRow}
       </Fragment>
     }}
   />

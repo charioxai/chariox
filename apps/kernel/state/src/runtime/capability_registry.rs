@@ -130,9 +130,10 @@ pub fn execute_get_credential_request(
 pub fn execute_list_credentials_request(
     _request: ListCredentialsRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let registry = crate::credential::CharioxCredentialRegistry::user()?;
+    let inventory = crate::credential::CharioxCredentialRegistry::user()?.inventory()?;
     Ok(LocalDaemonResponse::CredentialsListed {
-        credentials: registry.list()?,
+        credentials: inventory.credentials,
+        unreadable: inventory.unreadable,
     })
 }
 

@@ -11408,6 +11408,171 @@ echo "$3" >> "$HOME/calls"
         crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
     }
 
+    /// Row 3274: an account whose entry cannot be read can be signed in again and removed, and its
+    /// unfinished removal holds up no other one.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_account_can_be_removed_and_holds_up_no_other_removal() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("damaged-local-account");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let mut config = crate::config::DaemonConfig::for_tests();
+        let vault = home.join("fixture-vault");
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        config.user_config.credential_vault.path = vault.display().to_string();
+        let unlock = || {
+            crate::secret::unlock_chariox_encrypted_vault(
+                &vault,
+                "fixture-pass",
+                crate::secret::VaultUnlockLease::KernelShutdown,
+            )
+            .unwrap();
+        };
+        unlock();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let damaged = registry
+            .create_managed("local", "claude", "Damaged")
+            .unwrap();
+        let other = registry.create_managed("local", "codex", "Other").unwrap();
+        let folder =
+            |provider: &str, id: &str| home.join("provider-accounts/local").join(provider).join(id);
+        let credentials = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let sign_in = || {
+            let _aside = crate::provider::set_aside_unreadable_account_entry(
+                "local",
+                "claude",
+                &damaged.profile_id,
+                true,
+            )?;
+            crate::provider::store_provider_account_credential(
+                &config,
+                "local",
+                "claude",
+                &damaged.profile_id,
+                "sk-ant-oat01-SYNTHETIC-only-for-damaged",
+                true,
+            )
+        };
+        let entry = sign_in().unwrap().credential_id;
+        let file = credentials.path_for(&entry).unwrap();
+        fs::write(&file, "id: cut").unwrap();
+        sign_in().unwrap();
+        assert!(credentials.get(&entry).unwrap().is_some());
+
+        fs::write(&file, "id: cut").unwrap();
+        for account in [&damaged, &other] {
+            let expected = registry
+                .prepare_local_removal(&config, "local", &account.provider, &account.profile_id)
+                .unwrap();
+            let mut document = registry.write_document().unwrap();
+            let index =
+                resolved_profile_index(&document, "local", &account.provider, &account.profile_id)
+                    .unwrap();
+            registry
+                .stage_local_removal(&config, &mut document, index, &expected)
+                .unwrap();
+        }
+        drop(registry);
+        crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+        let reopened = ProviderAccountProfileRegistry::open(&path).unwrap();
+        assert!(reopened.finish_pending_account_removals(&config).is_err());
+        assert!(!folder("codex", &other.profile_id).exists());
+        assert!(folder("claude", &damaged.profile_id).exists());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "id: cut");
+        unlock();
+        reopened.finish_pending_account_removals(&config).unwrap();
+        assert!(!folder("claude", &damaged.profile_id).exists());
+        assert!(!file.exists());
+        let kept = fs::read_dir(home.join(".chariox/vault/set-aside"))
+            .unwrap()
+            .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["id: cut", "id: cut"]);
+        crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    }
+
+    /// Row 3274: the token of a damaged account goes with it, as that of any other account does. It
+    /// stays when another entry uses it, and a removal that fails halfway puts everything back.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_account_takes_its_token_along_when_nothing_else_uses_it() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("damaged-account-token");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let mut config = crate::config::DaemonConfig::for_tests();
+        let vault = home.join("fixture-vault");
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        config.user_config.credential_vault.path = vault.display().to_string();
+        crate::secret::unlock_chariox_encrypted_vault(
+            &vault,
+            "fixture-pass",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        let registry = ProviderAccountProfileRegistry::open(home.join("accounts.json")).unwrap();
+        let credentials = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let service = crate::secret::RuntimeSecretService::with_vault_config(
+            Vec::new(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap();
+        const TOKEN: &str = "sk-ant-oat01-SYNTHETIC-only-for-damaged";
+        for (label, shared) in [("Alone", false), ("Shared", true)] {
+            let account = registry.create_managed("local", "claude", label).unwrap();
+            let id = &account.profile_id;
+            let entry = crate::provider::store_provider_account_credential(
+                &config, "local", "claude", id, TOKEN, true,
+            )
+            .unwrap()
+            .credential_id;
+            let holds_token = || {
+                service
+                    .vault_secret_for_dictation(&entry)
+                    .unwrap()
+                    .is_some_and(|token| token.as_str() == TOKEN)
+            };
+            let file = credentials.path_for(&entry).unwrap();
+            fs::write(&file, "id: cut").unwrap();
+            if shared {
+                let second = format!(
+                    "id: second\nsource:\n  type: vault\n  key: {entry}\ninjection:\n  kind: provider\n"
+                );
+                fs::write(credentials.path_for("second").unwrap(), second).unwrap();
+            }
+            let folder = home.join("provider-accounts/local/claude").join(id);
+            let expected = registry
+                .prepare_local_removal(&config, "local", "claude", id)
+                .unwrap();
+
+            // The step after the Vault fails: the token, the file and the folder are there again.
+            std::env::set_var("CHARIOX_TEST_KEYCHAIN_REMOVER", "/bin/false");
+            assert!(registry
+                .remove_local_account(&config, &expected, || Ok(()))
+                .is_err());
+            assert!(holds_token());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "id: cut");
+            assert!(folder.exists());
+
+            std::env::remove_var("CHARIOX_TEST_KEYCHAIN_REMOVER");
+            registry.finish_pending_account_removals(&config).unwrap();
+            assert_eq!(holds_token(), shared, "{label}");
+            assert!(!file.exists() && !folder.exists());
+            let left = registry.read_document().unwrap();
+            assert!(!left.profiles.iter().any(|p| &p.public.profile_id == id));
+            assert!(!left.removing("local", "claude", id));
+        }
+        crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn pending_removal_never_deletes_a_replacement_at_the_same_path() {

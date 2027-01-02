@@ -315,9 +315,14 @@ pub enum LocalDaemonResponse {
     ScriptsListed { scripts: Vec<CharioxScriptMetadata>, },
     CredentialRegistered { credential: UserCredentialConfig, path: PathBuf, },
     CredentialUpserted { credential: UserCredentialConfig, path: PathBuf, },
-    CredentialRemoved { credential: UserCredentialConfig, path: PathBuf, },
+    CredentialRemoved { credential: crate::credential::RemovedCredential, path: PathBuf, },
     Credential { credential: UserCredentialConfig, },
-    CredentialsListed { credentials: Vec<UserCredentialConfig>, },
+    CredentialsListed {
+        credentials: Vec<UserCredentialConfig>,
+        /// Entries this kernel cannot read, by name; left out when there are none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unreadable: Vec<crate::credential::UnreadableCredential>,
+    },
     ConnectorRegistered { connector: CharioxConnectorDefinition, path: PathBuf, },
     ConnectorUpserted { connector: CharioxConnectorDefinition, path: PathBuf, },
     ConnectorAdapterRegistered { adapter: CharioxConnectorAdapterDefinition, path: PathBuf, },

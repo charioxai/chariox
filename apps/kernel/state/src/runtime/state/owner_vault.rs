@@ -222,6 +222,9 @@ fn rekinded_credential(
 }
 
 /// "Password, https://a.example" for the Activity row of a change.
+const GENERATE_IS_FOR_PASSWORDS: &str =
+    "Generate is available for passwords. Paste the service's value for other kinds.";
+
 fn kind_and_use(kind: VaultKind, binding: &VaultUseBinding) -> String {
     format!("{}, {}", kind.label(), binding.summary())
 }
@@ -307,7 +310,7 @@ impl KernelRuntimeState {
                 use_binding,
             } => {
                 if kind != "Password" {
-                    return Err(failure("Generate is available for passwords. Paste the service's value for other kinds."));
+                    return Err(failure(GENERATE_IS_FOR_PASSWORDS));
                 }
                 let entry = owner_credential(owner, name, &kind, use_binding)?;
                 let id = entry.id.clone();
@@ -403,6 +406,38 @@ impl KernelRuntimeState {
                 self.refill_linked_environment_secrets(&id)?;
                 OwnerVaultResult::Saved { id }
             }
+            OwnerVaultRequest::ReplaceUnreadable {
+                id,
+                name,
+                kind,
+                use_binding,
+                value,
+            } => {
+                if value.is_none() && kind != "Password" {
+                    return Err(failure(GENERATE_IS_FOR_PASSWORDS));
+                }
+                let mut entry = owner_credential(owner, name, &kind, use_binding)?;
+                let _aside = take_place(&registry, &mut entry, &id)?;
+                let value = match value {
+                    Some(value) => owner_value(&mut entry, value.expose_secret())?,
+                    None => {
+                        zeroize::Zeroizing::new(super::vault_generate::generate_password(32, true))
+                    }
+                };
+                self.revoke_vault_observation_values(&id).await?;
+                commit_entry(
+                    &service,
+                    &registry,
+                    None,
+                    entry,
+                    Some(value.as_str()),
+                    "Replaced by owner",
+                    BindingChange::Keep,
+                )?;
+                self.forget_vault_payment_grants(&id);
+                self.refill_linked_environment_secrets(&id)?;
+                OwnerVaultResult::Saved { id }
+            }
             OwnerVaultRequest::Update {
                 id,
                 kind,
@@ -480,6 +515,17 @@ impl KernelRuntimeState {
             OwnerVaultRequest::RunPrivileged { .. } => {
                 unreachable!("answered before the change guard")
             }
+            OwnerVaultRequest::Delete { id } if registry.unreadable(&id)?.is_some() => {
+                let aside = registry.set_aside_unreadable(&id)?;
+                self.revoke_vault_observation_values(&id).await?;
+                service.record_vault_activity(&id, "Deleted by owner")?;
+                if let Some(aside) = aside {
+                    aside.keep();
+                }
+                self.forget_vault_payment_grants(&id);
+                self.unlink_deleted_vault_entry(&id);
+                OwnerVaultResult::Deleted { id }
+            }
             OwnerVaultRequest::Delete { id } => {
                 let entry = registered_entry(&registry, &id)?;
                 let key = vault_key(&entry)?;
@@ -505,6 +551,26 @@ impl KernelRuntimeState {
         };
         Ok(LocalDaemonResponse::OwnerVault { result })
     }
+}
+
+/// Gives the new entry the id of the unreadable one it replaces, so that what names the entry
+/// finds the new one, and sets the old file aside. The new value gets a place of its own in the
+/// Vault: the old one stays, so the old file works again when it is put back.
+fn take_place(
+    registry: &crate::credential::CharioxCredentialRegistry,
+    entry: &mut UserCredentialConfig,
+    id: &str,
+) -> Result<crate::credential::SetAsideEntry, DaemonError> {
+    if id.starts_with("provider-account-") {
+        return Err(failure(
+            "This entry is an account's sign-in. Sign in to the account again to replace it.",
+        ));
+    }
+    let aside = registry
+        .set_aside_unreadable(id)?
+        .ok_or_else(|| failure("This entry can be read by now. Open it to replace its value."))?;
+    id.clone_into(&mut entry.id);
+    Ok(aside)
 }
 
 fn registered_entry(

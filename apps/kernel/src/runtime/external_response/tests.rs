@@ -307,7 +307,9 @@ fn secret_responses() -> Vec<LocalDaemonResponse> {
             path: path.clone(),
         },
         LocalDaemonResponse::CredentialRemoved {
-            credential: credential.clone(),
+            credential: crate::credential::RemovedCredential::Readable(Box::new(
+                credential.clone(),
+            )),
             path: path.clone(),
         },
         LocalDaemonResponse::Credential {
@@ -315,6 +317,7 @@ fn secret_responses() -> Vec<LocalDaemonResponse> {
         },
         LocalDaemonResponse::CredentialsListed {
             credentials: vec![credential],
+            unreadable: Vec::new(),
         },
         LocalDaemonResponse::McpServerInstalled {
             mcp: mcp.clone(),
@@ -779,6 +782,7 @@ fn row_623_credentials_listed_redacts_secrets_and_internal_metadata_across_all_a
     });
     let response = LocalDaemonResponse::CredentialsListed {
         credentials: vec![header_entry],
+        unreadable: Vec::new(),
     };
     let assert_redacted = |value: &serde_json::Value| {
         let serialized = serde_json::to_string(value).unwrap();

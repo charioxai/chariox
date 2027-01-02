@@ -127,7 +127,7 @@ pub async fn execute_provider_account_request(
                 &registry,
                 &config.user_config.credential_vault,
                 &mut profiles,
-            )?;
+            );
             crate::runtime::provider_account_portability::mark_preferred_login_method(
                 &owner_user_id,
                 &registry,

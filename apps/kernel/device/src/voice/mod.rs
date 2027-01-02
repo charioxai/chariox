@@ -1034,7 +1034,7 @@ fn read_key(
     let service = crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), vault)
         .map_err(|_| missing())?;
     service
-        .vault_secret_for_dictation(key)
+        .vault_secret_by_name(key)
         .map_err(|error| {
             if crate::secret::is_chariox_vault_locked_error(&error) {
                 refuse(

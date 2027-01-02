@@ -1104,6 +1104,584 @@ async fn a_once_unlock_covers_the_next_write_only() {
     assert!(!f.status().await.unlocked);
 }
 
+/// Row 3274: beside a damaged entry the owner still lists, opens, saves and deletes the others; the
+/// damaged one is named, and neither it nor its value changes.
+#[tokio::test]
+async fn an_unreadable_vault_entry_leaves_the_others_usable() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::{OwnerVaultRequest as Request, OwnerVaultResult as Result};
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let send = |request| fixture.send(LocalDaemonRequest::OwnerVault(request));
+    let create = |name: &str| Request::Create {
+        name: name.into(),
+        kind: "Password".into(),
+        use_binding: crate::config::VaultUseBinding {
+            target: crate::config::VaultUseTarget::Site {
+                origin: "https://github.com".into(),
+            },
+            extra_targets: Vec::new(),
+            value_kind: Default::default(),
+        },
+        value: VaultPassphrase::new(SENTINEL),
+    };
+    let mut ids = Vec::new();
+    for name in ["One", "Two", "Damaged"] {
+        let LocalDaemonResponse::OwnerVault {
+            result: Result::Saved { id },
+        } = send(create(name)).await.unwrap()
+        else {
+            panic!("save not confirmed")
+        };
+        ids.push(id);
+    }
+    let damaged = ids.pop().unwrap();
+    let path = crate::credential::CharioxCredentialRegistry::user()
+        .unwrap()
+        .path_for(&damaged)
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let newer = text.replace("kind: site", "kind: from_a_newer_version");
+    assert_ne!(newer, text);
+    std::fs::write(&path, &newer).unwrap();
+
+    let LocalDaemonResponse::CredentialsListed {
+        credentials,
+        unreadable,
+    } = fixture
+        .send(LocalDaemonRequest::ListCredentials(
+            crate::local::ListCredentialsRequest,
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("list not confirmed")
+    };
+    assert_eq!(credentials.len(), 2);
+    assert_eq!(unreadable.len(), 1);
+    assert_eq!(
+        (unreadable[0].id.as_str(), unreadable[0].name.as_str()),
+        (damaged.as_str(), "Damaged")
+    );
+
+    assert!(matches!(
+        send(Request::Reveal { id: ids[0].clone() }).await.unwrap(),
+        LocalDaemonResponse::OwnerVault {
+            result: Result::Revealed { .. }
+        }
+    ));
+    send(create("Three")).await.unwrap();
+    send(Request::Delete { id: ids[1].clone() }).await.unwrap();
+
+    for request in [
+        LocalDaemonRequest::SetCredentialSecret(crate::local::SetCredentialSecretRequest {
+            session_id: None,
+            agent_id: None,
+            key: damaged.clone(),
+            value: "other".into(),
+        }),
+        LocalDaemonRequest::DeleteCredentialSecret(crate::local::DeleteCredentialSecretRequest {
+            session_id: None,
+            agent_id: None,
+            key: damaged.clone(),
+        }),
+    ] {
+        assert!(fixture.send(request).await.is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    // Readable again, it still opens with its own value.
+    std::fs::write(&path, &text).unwrap();
+    let LocalDaemonResponse::OwnerVault {
+        result: Result::Revealed { value, .. },
+    } = send(Request::Reveal { id: damaged }).await.unwrap()
+    else {
+        panic!("reveal not confirmed")
+    };
+    assert_eq!(value.expose_secret(), SENTINEL);
+}
+
+/// Row 3274: on the owner's word, given in the window or to an agent, an entry that cannot be read
+/// is deleted or replaced by its id. Its file goes aside unchanged, and its value stays.
+#[tokio::test]
+async fn an_unreadable_vault_entry_can_be_deleted_and_replaced_by_its_id() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::{OwnerVaultRequest as Request, OwnerVaultResult as Result};
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let send = |request| fixture.send(LocalDaemonRequest::OwnerVault(request));
+    let site = || crate::config::VaultUseBinding {
+        target: crate::config::VaultUseTarget::Site {
+            origin: "https://github.com".into(),
+        },
+        extra_targets: Vec::new(),
+        value_kind: Default::default(),
+    };
+    let LocalDaemonResponse::OwnerVault {
+        result: Result::Saved { id },
+    } = send(Request::Create {
+        name: "Mail password".into(),
+        kind: "Password".into(),
+        use_binding: site(),
+        value: VaultPassphrase::new(SENTINEL),
+    })
+    .await
+    .unwrap()
+    else {
+        panic!("save not confirmed")
+    };
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let path = registry.path_for(&id).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let newer = text.replace("kind: site", "kind: from_a_newer_version");
+    let folder = path
+        .parent()
+        .unwrap()
+        .with_file_name("vault")
+        .join("set-aside");
+    let set_aside = || {
+        let mut files = std::fs::read_dir(&folder)
+            .map(|files| files.map(|file| file.unwrap().path()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        files.sort();
+        files
+    };
+    let reveals = |expected: &'static str| {
+        let request = Request::Reveal { id: id.clone() };
+        async move {
+            let LocalDaemonResponse::OwnerVault {
+                result: Result::Revealed { value, .. },
+            } = send(request).await.unwrap()
+            else {
+                panic!("reveal not confirmed")
+            };
+            assert!(value.expose_secret() == expected);
+        }
+    };
+    let agent = caller_of(Some(KernelConnectionClass::KernelAgent), None);
+
+    // The window, then an agent: each deletion can be undone by putting the file back.
+    for (round, by_agent) in [false, true].into_iter().enumerate() {
+        std::fs::write(&path, &newer).unwrap();
+        if by_agent {
+            let answer = fixture
+                .send_as(
+                    agent.clone(),
+                    LocalDaemonRequest::RemoveCredential(crate::local::RemoveCredentialRequest {
+                        id: id.clone(),
+                    }),
+                )
+                .await
+                .unwrap();
+            let answer = serde_json::to_value(answer).unwrap();
+            let removed = &answer["CredentialRemoved"]["credential"];
+            assert_eq!(removed["id"], id.as_str());
+            assert_eq!(removed["name"], "Mail password");
+        } else {
+            assert!(matches!(
+                send(Request::Delete { id: id.clone() }).await.unwrap(),
+                LocalDaemonResponse::OwnerVault { result: Result::Deleted { id: gone } } if gone == id
+            ));
+        }
+        assert!(!path.exists());
+        let files = set_aside();
+        assert_eq!(files.len(), round + 1);
+        for file in &files {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), newer);
+        }
+        std::fs::write(&path, &text).unwrap();
+        reveals(SENTINEL).await;
+    }
+
+    // A replacement that is refused changes nothing; one that succeeds keeps the id.
+    let replace = |kind: &str, value: Option<&str>| Request::ReplaceUnreadable {
+        id: id.clone(),
+        name: "Mail password".into(),
+        kind: kind.into(),
+        use_binding: site(),
+        value: value.map(VaultPassphrase::new),
+    };
+    assert!(send(replace("Password", Some("other"))).await.is_err());
+    reveals(SENTINEL).await;
+    std::fs::write(&path, &newer).unwrap();
+    assert!(send(replace("Password", Some(""))).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    assert_eq!(set_aside().len(), 2);
+    send(replace("Password", Some("the-new-one")))
+        .await
+        .unwrap();
+    assert_eq!(set_aside().len(), 3);
+    reveals("the-new-one").await;
+    // The old file, put back and readable, finds the old value; the new one is not lost either.
+    let replacement = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, &text).unwrap();
+    reveals(SENTINEL).await;
+    std::fs::write(&path, replacement).unwrap();
+    reveals("the-new-one").await;
+
+    // An agent replaces it by registering an entry under the same id.
+    let credential = registry.get(&id).unwrap().unwrap();
+    std::fs::write(&path, &newer).unwrap();
+    fixture
+        .send_as(
+            agent,
+            LocalDaemonRequest::UpsertCredential(crate::local::UpsertCredentialRequest {
+                credential,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_aside().len(), 4);
+    reveals("the-new-one").await;
+}
+
+/// Row 3274: an App asks for its client by a fixed name. Once the owner has replaced the entry of
+/// that name, the App gets the new value and not the old one, which stays in the Vault beside it.
+#[tokio::test]
+async fn an_app_gets_the_value_that_replaced_an_unreadable_entry() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::OwnerVaultRequest as Request;
+    const NAME: &str = "oauth-client-google";
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend = CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = fixture.vault.display().to_string();
+    let service = || {
+        crate::secret::RuntimeSecretService::with_vault_config(
+            crate::credential::load_user_credentials().unwrap(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap()
+    };
+    let client = || {
+        service()
+            .vault_secret_for_oauth_client(NAME)
+            .unwrap()
+            .unwrap()
+            .to_string()
+    };
+    // As an agent saves it under a name: the entry, its value and its name are all the same word.
+    let credential = crate::config::UserCredentialConfig {
+        id: NAME.into(),
+        description: Some(NAME.into()),
+        source: crate::config::UserCredentialSourceConfig::Vault { key: NAME.into() },
+        allowed_hosts: Vec::new(),
+        allowed_uses: Vec::new(),
+        injection: crate::config::UserCredentialInjectionConfig::Provider,
+        metadata: None,
+    };
+    service()
+        .upsert_vault_backed_credential_with_secret(&registry, credential, "old-client", true)
+        .unwrap();
+    assert_eq!(client(), "old-client");
+
+    std::fs::write(registry.path_for(NAME).unwrap(), "id: cut").unwrap();
+    fixture
+        .send(LocalDaemonRequest::OwnerVault(Request::ReplaceUnreadable {
+            id: NAME.into(),
+            name: NAME.into(),
+            kind: "Password".into(),
+            use_binding: crate::config::VaultUseBinding {
+                target: crate::config::VaultUseTarget::Site {
+                    origin: "https://accounts.google.com".into(),
+                },
+                extra_targets: Vec::new(),
+                value_kind: Default::default(),
+            },
+            value: Some(VaultPassphrase::new("new-client")),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(client(), "new-client");
+
+    // Nor does the old value come back when the new entry is damaged in its turn, or deleted.
+    let path = registry.path_for(NAME).unwrap();
+    let replacement = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "id: cut").unwrap();
+    assert!(service()
+        .vault_secret_for_oauth_client(NAME)
+        .unwrap()
+        .is_none());
+    std::fs::write(&path, replacement).unwrap();
+    fixture
+        .send(LocalDaemonRequest::OwnerVault(Request::Delete {
+            id: NAME.into(),
+        }))
+        .await
+        .unwrap();
+    assert!(service()
+        .vault_secret_for_oauth_client(NAME)
+        .unwrap()
+        .is_none());
+}
+
+/// Row 3274: when an entry that cannot be read is deleted, by the owner or by an agent, whoever asks
+/// for it by its fixed name finds what a missing entry gives. Its file put back leads to the value
+/// again, another entry with the same value keeps it, and a new value under the name counts.
+#[tokio::test]
+async fn nobody_finds_the_value_of_a_deleted_unreadable_entry_by_its_name() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::OwnerVaultRequest as Request;
+    use crate::voice_capabilities::{duplex_vault_key, KernelVaultKeyResolver, VaultKeyResolver};
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend = CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = fixture.vault.display().to_string();
+    let service = || {
+        crate::secret::RuntimeSecretService::with_vault_config(
+            crate::credential::load_user_credentials().unwrap(),
+            &config.user_config.credential_vault,
+        )
+        .unwrap()
+    };
+    let voice = duplex_vault_key("owner", "speech");
+    let names = ["oauth-client-google", voice.as_str()];
+    let asks = |name: &str| {
+        if name == voice {
+            return KernelVaultKeyResolver
+                .resolve_key(
+                    "owner",
+                    "speech",
+                    Some(&config.user_config.credential_vault),
+                )
+                .ok()
+                .map(|value| value.to_string());
+        }
+        service()
+            .vault_secret_for_oauth_client(name)
+            .unwrap()
+            .map(|value| value.to_string())
+    };
+    let save = |id: &str, key: &str, value: &str| {
+        let credential = crate::config::UserCredentialConfig {
+            id: id.into(),
+            description: Some(id.into()),
+            source: crate::config::UserCredentialSourceConfig::Vault { key: key.into() },
+            allowed_hosts: Vec::new(),
+            allowed_uses: Vec::new(),
+            injection: crate::config::UserCredentialInjectionConfig::Provider,
+            metadata: None,
+        };
+        service()
+            .upsert_vault_backed_credential_with_secret(&registry, credential, value, true)
+            .unwrap();
+    };
+    let folder = registry
+        .path_for("any")
+        .unwrap()
+        .parent()
+        .unwrap()
+        .with_file_name("vault")
+        .join("set-aside");
+    let set_aside = |name: &str| {
+        std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .find(|path| {
+                let file = path.file_name().unwrap().to_string_lossy().into_owned();
+                file.starts_with(name) && file.ends_with(".yaml")
+            })
+            .unwrap()
+    };
+    let owner_deletes = |id: &str| {
+        fixture.send(LocalDaemonRequest::OwnerVault(Request::Delete {
+            id: id.into(),
+        }))
+    };
+
+    for name in names {
+        let path = registry.path_for(name).unwrap();
+        save(name, name, "old-value");
+        let whole = std::fs::read_to_string(&path).unwrap();
+        // Cut off, and whole but for one line too many.
+        for damaged in ["id: cut".to_owned(), format!("{whole}id: again\n")] {
+            for by_agent in [false, true] {
+                std::fs::write(&path, &damaged).unwrap();
+                assert!(registry.unreadable(name).unwrap().is_some());
+                assert_eq!(asks(name).as_deref(), Some("old-value"));
+                if by_agent {
+                    fixture
+                        .send_as(
+                            caller_of(Some(KernelConnectionClass::KernelAgent), None),
+                            LocalDaemonRequest::RemoveCredential(
+                                crate::local::RemoveCredentialRequest { id: name.into() },
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    owner_deletes(name).await.unwrap();
+                }
+                assert_eq!(asks(name), None, "{name}, agent: {by_agent}");
+                std::fs::rename(set_aside(name), &path).unwrap();
+                assert_eq!(asks(name).as_deref(), Some("old-value"));
+            }
+        }
+
+        // Another entry keeps its value in the same place and loses nothing.
+        std::fs::write(&path, &whole).unwrap();
+        let second = format!("second-{name}");
+        save(&second, name, "old-value");
+        std::fs::write(&path, "id: cut").unwrap();
+        owner_deletes(name).await.unwrap();
+        let reader = service();
+        let place = reader.credential_vault_key(&second).unwrap().unwrap();
+        let value = reader.vault_secret_for_dictation(place).unwrap().unwrap();
+        assert_eq!(value.as_str(), "old-value");
+        assert_eq!(asks(name).as_deref(), Some("old-value"));
+        registry.remove(&second).unwrap();
+        assert_eq!(asks(name), None);
+
+        // A new value stored under the name itself is not the deleted one.
+        fixture
+            .send(LocalDaemonRequest::SetCredentialSecret(
+                crate::local::SetCredentialSecretRequest {
+                    session_id: None,
+                    agent_id: None,
+                    key: name.into(),
+                    value: "new-value".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(asks(name).as_deref(), Some("new-value"));
+    }
+}
+
+/// Row 3274: three entries share one value and one of them cannot be read. Replacing the value of a
+/// readable one would replace the value of that entry too, so it is refused and nothing changes.
+#[tokio::test]
+async fn a_value_shared_with_an_unreadable_entry_is_not_replaced() {
+    crate::test_support::isolated_env_test!();
+    use crate::local::{OwnerVaultRequest as Request, OwnerVaultResult as Result};
+    let fixture = Fixture::locked();
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    let send = |request| fixture.send(LocalDaemonRequest::OwnerVault(request));
+    let LocalDaemonResponse::OwnerVault {
+        result: Result::Saved { id },
+    } = send(Request::Create {
+        name: "Mail password".into(),
+        kind: "Password".into(),
+        use_binding: crate::config::VaultUseBinding {
+            target: crate::config::VaultUseTarget::Site {
+                origin: "https://github.com".into(),
+            },
+            extra_targets: Vec::new(),
+            value_kind: Default::default(),
+        },
+        value: VaultPassphrase::new(SENTINEL),
+    })
+    .await
+    .unwrap()
+    else {
+        panic!("save not confirmed")
+    };
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let mut alias = registry.get(&id).unwrap().unwrap();
+    alias.id = "alias-readable".into();
+    registry.upsert(alias.clone()).unwrap();
+    let replace = |value: &str| Request::Replace {
+        id: id.clone(),
+        value: VaultPassphrase::new(value),
+    };
+    send(replace("shared-by-two")).await.unwrap();
+
+    alias.id = "alias-unreadable".into();
+    let text = serde_yaml::to_string(&alias).unwrap();
+    let newer = text.replace("kind: site", "kind: from_a_newer_version");
+    assert_ne!(text, newer);
+    let path = registry.path_for(&alias.id).unwrap();
+    std::fs::write(&path, &newer).unwrap();
+    assert!(send(replace("other")).await.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    for id in [id.as_str(), "alias-readable"] {
+        let LocalDaemonResponse::OwnerVault {
+            result: Result::Revealed { value, .. },
+        } = send(Request::Reveal { id: id.into() }).await.unwrap()
+        else {
+            panic!("reveal not confirmed")
+        };
+        assert!(value.expose_secret() == "shared-by-two");
+    }
+}
+
+/// Row 3274: one account whose Vault entry cannot be read takes neither the list of Rooms nor the
+/// list of the other accounts away.
+#[tokio::test]
+async fn an_unreadable_account_entry_leaves_the_room_and_account_lists() {
+    crate::test_support::isolated_env_test!();
+    let fixture = Fixture::locked();
+    let mut ids = Vec::new();
+    for label in ["Work", "Home"] {
+        let created = fixture
+            .send(
+                serde_json::from_value(serde_json::json!({ "CreateProviderAccountProfile": {
+                    "provider": "claude", "label": label } }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let created = serde_json::to_value(created).unwrap();
+        let id = &created["ProviderAccountProfile"]["profile"]["profile_id"];
+        ids.push(id.as_str().expect("the new account").to_owned());
+    }
+    let entry =
+        crate::provider::provider_account_credential_id(DEFAULT_LOCAL_USER_ID, "claude", &ids[0]);
+    let path = crate::credential::CharioxCredentialRegistry::user()
+        .unwrap()
+        .path_for(&entry)
+        .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "id: cut").unwrap();
+    for request in [
+        serde_json::json!({ "GetRoomListSnapshot": null }),
+        serde_json::json!({ "ListProviderAccountProfiles": {} }),
+    ] {
+        let answer = fixture
+            .send(serde_json::from_value(request.clone()).unwrap())
+            .await
+            .unwrap_or_else(|error| panic!("{request}: {error}"));
+        let answer = serde_json::to_string(&answer).unwrap();
+        for id in &ids {
+            assert!(answer.contains(id.as_str()), "{request} without {id}");
+        }
+    }
+
+    // The person removes the damaged account; its file goes aside and the other account stays.
+    fixture.unlock(PASSPHRASE).await.unwrap();
+    fixture
+        .send(
+            serde_json::from_value(serde_json::json!({ "RemoveProviderAccountProfile": {
+                "provider": "claude", "account_profile": ids[0] } }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!path.exists());
+    let folder = path
+        .parent()
+        .unwrap()
+        .with_file_name("vault")
+        .join("set-aside");
+    let kept = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kept, ["id: cut"]);
+    let left = fixture
+        .send(
+            serde_json::from_value(serde_json::json!({ "ListProviderAccountProfiles": {} }))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let left = serde_json::to_string(&left).unwrap();
+    assert!(!left.contains(ids[0].as_str()) && left.contains(ids[1].as_str()));
+}
+
 // MP-08 / MP-10 / MP-11: owner operations use the real admission/router path.
 #[tokio::test]
 async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
@@ -1141,6 +1719,7 @@ async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
     assert!(!serde_json::to_string(&list).unwrap().contains(SENTINEL));
     let LocalDaemonResponse::CredentialsListed {
         credentials: entries,
+        ..
     } = list
     else {
         panic!("list not confirmed")
@@ -1183,7 +1762,9 @@ async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
     })
     .await
     .unwrap();
-    let LocalDaemonResponse::CredentialsListed { credentials: after } = fixture
+    let LocalDaemonResponse::CredentialsListed {
+        credentials: after, ..
+    } = fixture
         .send(LocalDaemonRequest::ListCredentials(
             crate::local::ListCredentialsRequest,
         ))
@@ -1218,6 +1799,7 @@ async fn owner_vault_roundtrip_preserves_identity_and_audits_reveal() {
     send(Request::Delete { id }).await.unwrap();
     let LocalDaemonResponse::CredentialsListed {
         credentials: entries,
+        ..
     } = fixture
         .send(LocalDaemonRequest::ListCredentials(
             crate::local::ListCredentialsRequest,

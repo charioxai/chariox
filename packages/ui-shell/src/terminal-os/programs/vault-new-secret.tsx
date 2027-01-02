@@ -5,7 +5,7 @@ import { looksLikeApiKey, paymentCardValue, suggestsApiKey, vaultUseErrors, type
 import { VaultKindUseFields, vaultKinds } from "./vault-kind-use-fields.js"
 import { SecretKeyInput } from "../secret-key-input.js"
 
-export const VaultNewSecret = memo(function VaultNewSecret({ busy, connected = true, save, cancel }: { readonly busy: boolean; readonly connected?: boolean; readonly save: (secret: NewVaultSecret) => Promise<VaultChange>; readonly cancel: () => void }) {
+export const VaultNewSecret = memo(function VaultNewSecret({ busy, connected = true, name, save, cancel }: { /** The name of the entry this one replaces. */ readonly name?: string; readonly busy: boolean; readonly connected?: boolean; readonly save: (secret: NewVaultSecret) => Promise<VaultChange>; readonly cancel: () => void }) {
   const valueId = useId()
   const value = useRef<HTMLInputElement>(null)
   // Card fields are uncontrolled, so a typed number lives only in its masked input.
@@ -37,8 +37,8 @@ export const VaultNewSecret = memo(function VaultNewSecret({ busy, connected = t
     if (outcome.ok) { if (value.current?.value === secret) value.current.value = "" }
     else setNotice(outcome.message)
   }
-  return <form className="vault-new-form" data-vault-new-form aria-label="New secret" onSubmit={event => { event.preventDefault(); void submit(event.currentTarget, false) }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancel() } }}>
-    <label>Name<input className="ui-input" name="name" aria-label="Name" required maxLength={200} autoFocus disabled={busy} /></label>
+  return <form className="vault-new-form" data-vault-new-form aria-label={name ? `Replace ${name}` : "New secret"} onSubmit={event => { event.preventDefault(); void submit(event.currentTarget, false) }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancel() } }}>
+    <label>Name<input className="ui-input" name="name" aria-label="Name" required maxLength={200} defaultValue={name} autoFocus disabled={busy} /></label>
     <VaultKindUseFields kinds={vaultKinds} kind={kind} onKind={setKind} use={use} onUse={setUse} errors={refused ? useErrors : []} disabled={busy} />
     {suggestsApiKey(kind, use.usage, tokenShaped) ? <p className="vault-kind-hint" data-vault-kind-hint>This looks like an API key. Saved as a Password it is only filled in the browser. <button type="button" className="button-inverted" data-vault-hint-apply disabled={busy} onClick={() => setKind("API key")}>Save as API key</button></p> : null}
     {kind === "Payment card" ? <>

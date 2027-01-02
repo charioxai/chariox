@@ -2,7 +2,10 @@
 use super::*;
 use crate::config::{DaemonConfig, UserCredentialSourceConfig};
 use crate::managed_context::target_vault;
-use crate::provider::{provider_account_credential_id, remove_provider_account_credential};
+use crate::provider::{
+    provider_account_credential_id, remove_provider_account_credential,
+    remove_unreadable_provider_account_credential,
+};
 
 const REMOVE: &str = "remove provider account";
 
@@ -90,22 +93,25 @@ fn descriptor_identity(
 ) -> Result<Option<(u64, u64)>, DaemonError> {
     let registry = crate::credential::CharioxCredentialRegistry::user()?;
     let key = provider_account_credential_id(owner, provider, id);
-    let Some(entry) = registry.get(&key)? else {
-        return Ok(None);
-    };
-    if entry.id != key
-        || !matches!(&entry.source, UserCredentialSourceConfig::Vault {key: slot} if slot == &key)
-        || !entry.metadata.as_ref().is_some_and(|m| {
-            m.created_by_kind.as_deref() == Some("provider_account_profile")
-                && m.created_by_id.as_deref() == Some(id)
-                && m.provider.as_deref() == Some(provider)
-        })
-        || registry.other_handle_using_vault_key(&key, &key)?.is_some()
-    {
-        return Err(registry_error(
-            REMOVE,
-            "Another sign-in may use this Vault entry. It was left alone.",
-        ));
+    // Of an entry that cannot be read only the file speaks: its name belongs to this account alone.
+    // Its token is a question of its own, answered where it is deleted.
+    if registry.unreadable(&key)?.is_none() {
+        let Some(entry) = registry.get(&key)? else {
+            return Ok(None);
+        };
+        let foreign = entry.id != key
+            || !matches!(&entry.source, UserCredentialSourceConfig::Vault {key: slot} if slot == &key)
+            || !entry.metadata.as_ref().is_some_and(|m| {
+                m.created_by_kind.as_deref() == Some("provider_account_profile")
+                    && m.created_by_id.as_deref() == Some(id)
+                    && m.provider.as_deref() == Some(provider)
+            });
+        if foreign || registry.other_handle_using_vault_key(&key, &key)?.is_some() {
+            return Err(registry_error(
+                REMOVE,
+                "Another sign-in may use this Vault entry. It was left alone.",
+            ));
+        }
     }
     let file = fs::symlink_metadata(registry.path_for(&key)?).map_err(registry_io(REMOVE))?;
     if !file.is_file() {
@@ -336,12 +342,18 @@ impl ProviderAccountProfileRegistry {
         }
         // The helper deletes the value first. If the descriptor is gone too, replay must
         // never look up and delete some new value under the old deterministic name.
+        let mut damaged = None;
         if pending.descriptor.is_some() {
             if let Some(current) = descriptor_identity(owner, provider, id)? {
                 if Some(current) != pending.descriptor {
                     return Err(changed());
                 }
-                remove_provider_account_credential(config, owner, provider, id)?;
+                // What follows can still fail. Until all of it is done a damaged sign-in can come back.
+                damaged =
+                    remove_unreadable_provider_account_credential(config, owner, provider, id)?;
+                if damaged.is_none() {
+                    remove_provider_account_credential(config, owner, provider, id)?;
+                }
             }
         }
         #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -378,6 +390,9 @@ impl ProviderAccountProfileRegistry {
             .retain(|entry| entry != pending);
         self.persist_locked(&next)?;
         *document = next;
+        if let Some(damaged) = damaged {
+            damaged.finish();
+        }
         Ok(())
     }
 
@@ -388,15 +403,24 @@ impl ProviderAccountProfileRegistry {
         let mut document = self.write_document()?;
         let mut failure = None;
         for pending in document.pending_account_removals.clone() {
-            if pending.descriptor.is_some()
-                && !target_vault::target_vault_is_open(config)?
-                && crate::provider::provider_account_credential_registered(
-                    &pending.owner,
-                    &pending.provider,
-                    &pending.profile_id,
-                )?
-            {
-                continue;
+            let waits_for_the_vault = (|| {
+                Ok::<_, DaemonError>(
+                    pending.descriptor.is_some()
+                        && !target_vault::target_vault_is_open(config)?
+                        && crate::provider::provider_account_credential_registered(
+                            &pending.owner,
+                            &pending.provider,
+                            &pending.profile_id,
+                        )?,
+                )
+            })();
+            match waits_for_the_vault {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
             }
             if let Err(error) = self.finish_local_removal(config, &mut document, &pending) {
                 // A changed identity on one account must not strand unrelated removals.
