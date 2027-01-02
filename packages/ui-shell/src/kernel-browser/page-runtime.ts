@@ -287,7 +287,7 @@ export function startBrowserPage(options: {
   let resizedAt=-Infinity,resizeRetries=0,resizeApplied=false,areaRefused=false
   const unwatch=watched.subscribe(value=>{
     clearTimeout(hideTimer);hideTimer=undefined
-    if(value){restoreChromeFocus(true);mirror2?.wake?.()}
+    if(value){restoreChromeFocus(true);mirror2?.wake?.()}else pageKeys.cancelCopy()
     keptInDark=!value&&pageCovered()
     if(!value&&!keptInDark)scheduleReleaseOnHide()
     // Row 486 / 1826 / 2285: a hidden page keeps one long poll; a flush ends the others now (the kernel admits 64 pending replies for all viewers).
@@ -388,6 +388,7 @@ export function startBrowserPage(options: {
     const renderer=mirror2?.renderer
     // While the video is over it, a copy that is ready takes no focus yet.
     if(!transition?.showing&&renderer?.acceptsInput===true&&!typingPaused&&epoch&&!renderer.frame.inert) {
+      if(chrome===browserWindow)pageKeys.gaveAddressFocus(chrome,renderer.frame)
       chrome.blur();renderer.frame.focus({preventScroll:true});renderer.setInteractive?.(true,true)
     } else if(heldMirror&&captureOff) {
       chrome.blur();captureOff.focus()
@@ -628,7 +629,8 @@ export function startBrowserPage(options: {
       attach:()=>adapters.display(options.client,options.binding,options.canvas,undefined,{tabDisplay:true,watched,keptInDark:()=>!current&&!!display&&keptInDark,presentedSize:size=>{if(!current&&display)presentedSize(size)}}),mirror:()=>mirror2,
       video:document=>{if(active&&current){videoPainted=true;options.onMode('video',document);flushHeldTyping();restoreChromeFocus()
         previewTakesKeys(()=>{if(current&&transition?.showing)videoTakesKeys()})}},
-      pageKeys:pageKeys.held,mirrorPaint:packet=>{endPreviewKeys();pageKeys.done();present(packet)},
+      pageKeys:()=>pageKeys.held()||(watched.value&&options.inputAllowed?.()!==false&&pageKeys.holdsAddressFocus()),
+      mirrorPaint:packet=>{endPreviewKeys();pageKeys.done();present(packet)},
       committed:document=>{if(active&&current)options.onNavigation?.("committed",document)},
       parked:async()=>(await options.client.send<{KernelBrowser?:{result?:{parked_input?:number}}}>({KernelBrowser:{command:{op:'state'}}},{timeoutMs:8000,retryOnTimeout:false}))?.KernelBrowser?.result?.parked_input??0,
       diagnostic:(stage,error)=>{if(active&&current)diagnostic(stage,error,{wire:2})}})
@@ -642,7 +644,7 @@ export function startBrowserPage(options: {
       // Row 1448: behind live video the page is on screen already. A transition here would open a second video of the same
       // Tab and wait for a mirror that is not the shown one yet: ask again for the new document's copy instead.
       if(bgMode){options.onNavigation?.("committed",packet.document_id);advanceProbe?.();stopBgProbe();return}
-      endPreviewKeys();pageKeys.leaving()
+      endPreviewKeys();pageKeys.leaving(packet.document_id)
       const nav=ensureTransition()
       regions?.update([]);mirrorSelection=undefined
       nav.begin(packet);options.onNavigation?.("committed",packet.document_id)
@@ -734,7 +736,7 @@ export function startBrowserPage(options: {
         let retiringPrevious:Mirror2|undefined
         transition=undefined;mirrorSelection=undefined
         // an empty retry cannot replace the last painted frame.
-        endPreviewKeys()
+        endPreviewKeys();pageKeys.cancelCopy()
         if(active&&kernelFallback){
           keepTypeAhead(mirror2)
           // The page that went keeps its focus until the browser draws again. The video takes the keys, not the capture for a copy that returns.
@@ -1238,7 +1240,8 @@ export function startBrowserPage(options: {
       }
     },
     /** Row 1448: a press or key in the page copy may turn this page into one that needs video: let the first picture through at once. */
-    pressed() {if(active)transition?.arm()},
+    // The renderer reports trusted pointers and keys in every document, including nested frames.
+    pressed() {if(active){pageKeys.cancelCopy();transition?.arm()}},
     /** Row 487: the surface asked for another page size; a crop the kernel retires for it reconnects at once. */
     resized() {resizedAt=performance.now();resizeRetries=0},
     /** Row 487: the kernel answered this view's resize (the page and its window are at the new size): a video view replaces

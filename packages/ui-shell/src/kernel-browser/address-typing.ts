@@ -10,6 +10,16 @@ const waiting = new WeakSet<Element>()
 /** Letters typed after an address still wait in this window. It keeps the focus so that the next letter goes behind them. */
 export const addressTypingWaits = (browser: Element | null | undefined): boolean => !!browser && waiting.has(browser)
 
+// A start page that paints after Enter may temporarily receive the Browser window's focus.
+// Only one copy can take it. The address can still be refused or expire before the next copy paints.
+export type AddressFocus = (document: string) => boolean
+const opening = new WeakMap<Element, AddressFocus>()
+export function takeAddressFocus(browser: Element): AddressFocus | undefined {
+  const focus = opening.get(browser)
+  opening.delete(browser)
+  return focus
+}
+
 /** The page an address opened. No document: the tab is new and does not name its page yet, so it is the tab's first one.
  *  A slow page can still carry the document before it: then its address says which site its letters are for.
  *  Only an address: it got no answer in time, and a page of its site can still open. */
@@ -24,9 +34,17 @@ export interface OpenedPage {
  *  with nothing when the address opened none. Returns the end of the wait: another address, or the window went away. */
 export function typeAfterAddress(browser: HTMLElement, opened: Promise<OpenedPage | undefined>): () => void {
   const view = browser.ownerDocument.defaultView! as Window & typeof globalThis, typed: AddressedTyping["typed"] = []
-  let ended = false, release = () => {}
+  let ended = false, cancelled = false, release = () => {}
+  let reach: AddressedTyping["reach"] | undefined, preview: string | undefined
+  // Before an answer the first copy can take focus. Once the address is known, use the same
+  // destination check as typing, even when the copy arrives before its video.
+  const focus: AddressFocus = document => !cancelled && (ended
+    ? document === preview
+    : !reach || reach(document) === "arrived")
+  opening.set(browser, focus)
   const end = () => {
     if (ended) return
+    if (opening.get(browser) === focus) opening.delete(browser)
     ended = true; clearTimeout(timer); view.removeEventListener("keydown", onKey, true); release()
     if (waiting.delete(browser)) browser.dispatchEvent(new view.Event(addressTypingEnded))
   }
@@ -34,7 +52,7 @@ export function typeAfterAddress(browser: HTMLElement, opened: Promise<OpenedPag
   const onKey = (event: KeyboardEvent) => {
     if (event.target !== browser || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.key === "Tab") return
     // Escape gives up the page, and with it what was typed for it.
-    if (event.key === "Escape") { typed.length = 0; waiting.delete(browser); return }
+    if (event.key === "Escape") { cancelled = true; typed.length = 0; waiting.delete(browser); return }
     // Shift stays with a key where it changes what the key does: Shift+Enter breaks a line, Shift+ArrowLeft extends a selection.
     const action = browserKeyInput(event.key, event.shiftKey && event.key.length > 1 ? 8 : 0)
     if (!action) return
@@ -60,11 +78,17 @@ export function typeAfterAddress(browser: HTMLElement, opened: Promise<OpenedPag
         if (!page.url) return "arrived"
         return itsSite ? "arrived" : shown === before ? "waits" : "other_page"
       },
-      end,
+      // A video preview can finish the address before its own copy is ready.
+      end: () => {
+        const shown = tab.document_id
+        if (shown && focus(shown)) preview = shown
+        end()
+      },
     }
+    reach = addressed.reach
     tab.addressed = addressed
     release = () => { if (tab.addressed === addressed) tab.addressed = undefined }
     tab.showing?.()
   }, end)
-  return end
+  return () => { cancelled = true; end() }
 }
