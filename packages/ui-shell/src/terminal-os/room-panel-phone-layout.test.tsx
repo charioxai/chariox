@@ -299,3 +299,37 @@ test("PanelBackdrop does not push browser history when a narrow desktop Room win
   if (reopen) await act(async () => { reopen.click() })
   assert.equal(shell.doc.defaultView!.history.length, beforeLen, "narrow desktop Room panel overlay must not mutate browser history")
 })
+
+test("phone RoomAgentMenu portals nested choosers to .shell and ignores phone-sheet scrim taps in outside-press dismissal", async t => {
+  const { loadPhoneSheetControls } = await import("./phone-sheet.js")
+  await loadPhoneSheetControls()
+  const shell = await mount(t, { compact: true })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  await shell.click("[data-phone-window-menu]")
+  const row = await appears(() => shell.doc.querySelector<HTMLElement>('[data-room-agent="agent-1"]'), "Room agent row rendered")
+  await act(async () => {
+    const down = new shell.doc.defaultView!.Event("pointerdown", { bubbles: true, cancelable: true })
+    Object.assign(down, { pointerType: "touch", pointerId: 19, clientX: 120, clientY: 320 })
+    row.dispatchEvent(down)
+  })
+  await new Promise(resolve => setTimeout(resolve, 480))
+  await act(async () => {
+    const up = new shell.doc.defaultView!.Event("pointerup", { bubbles: true, cancelable: true })
+    Object.assign(up, { pointerType: "touch", pointerId: 19, clientX: 120, clientY: 320 })
+    row.dispatchEvent(up)
+    row.click()
+  })
+  const configBtn = await appears(() => shell.doc.querySelector<HTMLButtonElement>('.room-agent-menu [data-action="agent-configuration"]'), "Configuration menuitem rendered")
+  await act(async () => { configBtn.click() })
+  const configMenu = await appears(() => shell.doc.querySelector<HTMLElement>(".room-agent-configuration"), "ConfigurationMenu phone sheet opened")
+  assert.equal(configMenu.hasAttribute("data-phone-sheet"), true, "ConfigurationMenu is a phone sheet")
+
+  // Tapping ConfigurationMenu's scrim must step back to RoomAgentMenu, not tear down the whole menu stack
+  const scrims = [...shell.doc.querySelectorAll<HTMLElement>("[data-phone-menu-scrim]")]
+  assert.ok(scrims.length >= 1, "phone sheet scrim mounted")
+  const topScrim = scrims.at(-1)!
+  await act(async () => { topScrim.click() })
+  assert.equal(shell.doc.querySelector(".room-agent-configuration"), null, "top scrim closes ConfigurationMenu")
+  assert.ok(shell.doc.querySelector(".room-agent-menu"), "scrim tap keeps parent RoomAgentMenu open instead of tearing down whole stack")
+})

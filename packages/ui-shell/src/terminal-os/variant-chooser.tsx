@@ -77,7 +77,7 @@ export const VariantChooser = memo(function VariantChooser({
   useChoiceMenu(anchor, panel, onClose, `${variants.length}:${serviceTiers.length}:${hasServiceTiers ? 1 : 0}`, anchor.closest(submenuParents) ? "beside" : "auto", takeFocus)
   const compact = useCompact()
   useFastTouchTap(panel, compact, ".agent-option-choice", ".provider-menu, .agent-option-choices")
-  const host = anchor.closest<HTMLElement>(".provider-menu, .session-flyout-panel") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
+  const host = (compact ? null : anchor.closest<HTMLElement>(".provider-menu:not([data-phone-sheet]), .session-flyout-panel:not([data-phone-sheet])")) ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   const carried = Boolean(anchor.closest(".carry-panel, [data-carried-options]"))
 
   return createPortal(

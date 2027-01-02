@@ -100,7 +100,7 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
   useOutsidePressDismiss(
     () => anchor.ownerDocument,
     !confirmingDelete && !editingInstructions,
-    target => Boolean(menu.current?.contains(target) || submenu.current?.contains(target) || anchor.contains(target) || target?.closest?.(".agent-option-submenu")),
+    target => Boolean(menu.current?.contains(target) || submenu.current?.contains(target) || anchor.contains(target) || target?.closest?.(".agent-option-submenu, [data-phone-menu-scrim], .phone-home-edge")),
     onClose,
   )
   useEffect(() => {
