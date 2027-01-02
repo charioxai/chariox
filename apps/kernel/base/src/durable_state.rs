@@ -415,6 +415,27 @@ pub enum DurableWriterRequest {
 }
 
 #[derive(Debug)]
+pub struct DurableWorkflowRuntimeTransitionOperation {
+    pub event_id: String,
+    pub event_kind: &'static str,
+    pub timestamp_ms: u64,
+    pub payload_json: String,
+    pub owner_id: String,
+    pub source_owner_id: String,
+    pub session_id: String,
+    pub hot_entities: Vec<DurableWorkflowHotEntityWrite>,
+    pub workflow_runs: Vec<DurableWorkflowRunWrite>,
+    pub delivery_receipts: Vec<DurableDeliveryReceiptWrite>,
+    pub prompt_state_jsons: Vec<String>,
+    pub invocation_creator: Option<workflow_invocation_provenance::WorkflowUserInvocation>,
+    pub peer_workflow_start: Option<(
+        String,
+        workflow_invocation_provenance::PeerWorkflowStartRecord,
+    )>,
+    pub deleted_publications_mark: Option<(String, String)>,
+}
+
+#[derive(Debug)]
 pub enum DurableWriteOperation {
     AcquiredMachine(acquired_machines::AcquiredMachineWrite),
     AcquireChoice(acquire_choices::AcquireChoiceTransition),
@@ -459,25 +480,7 @@ pub enum DurableWriteOperation {
         timestamp_ms: u64,
         entities: Vec<DurableCheckpointEntity>,
     },
-    WorkflowRuntimeTransition {
-        event_id: String,
-        event_kind: &'static str,
-        timestamp_ms: u64,
-        payload_json: String,
-        owner_id: String,
-        source_owner_id: String,
-        session_id: String,
-        hot_entities: Vec<DurableWorkflowHotEntityWrite>,
-        workflow_runs: Vec<DurableWorkflowRunWrite>,
-        delivery_receipts: Vec<DurableDeliveryReceiptWrite>,
-        prompt_state_jsons: Vec<String>,
-        invocation_creator: Option<workflow_invocation_provenance::WorkflowUserInvocation>,
-        peer_workflow_start: Option<(
-            String,
-            workflow_invocation_provenance::PeerWorkflowStartRecord,
-        )>,
-        deleted_publications_mark: Option<(String, String)>,
-    },
+    WorkflowRuntimeTransition(Box<DurableWorkflowRuntimeTransitionOperation>),
     WorkflowRuntimeMigration {
         owner_id: String,
         hot_entities: Vec<DurableWorkflowHotEntityWrite>,
@@ -2698,27 +2701,11 @@ fn commit_durable_write_batch(
                 write_entity_checkpoint(&transaction, owner_id, *sequence, *timestamp_ms, entities)
                     .map(|_| *sequence)
             }
-            DurableWriteOperation::WorkflowRuntimeTransition {
-                event_id,
-                event_kind,
-                timestamp_ms,
-                payload_json,
-                owner_id,
-                source_owner_id,
-                session_id,
-                hot_entities,
-                workflow_runs,
-                delivery_receipts,
-                prompt_state_jsons,
-                invocation_creator,
-                peer_workflow_start,
-                deleted_publications_mark,
-            } => workflow_runtime::write_workflow_runtime_transition(
-                &transaction,
-                workflow_runtime::WorkflowRuntimeTransitionWrite {
+            DurableWriteOperation::WorkflowRuntimeTransition(transition) => {
+                let DurableWorkflowRuntimeTransitionOperation {
                     event_id,
                     event_kind,
-                    timestamp_ms: *timestamp_ms,
+                    timestamp_ms,
                     payload_json,
                     owner_id,
                     source_owner_id,
@@ -2727,26 +2714,45 @@ fn commit_durable_write_batch(
                     workflow_runs,
                     delivery_receipts,
                     prompt_state_jsons,
-                    invocation_creator: invocation_creator.as_ref(),
-                    peer_workflow_start: peer_workflow_start.as_ref(),
-                },
-            )
-            .and_then(|sequence| {
-                if let Some((mark_event_id, mark_payload_json)) = deleted_publications_mark {
-                    transaction.execute(
-                        "INSERT INTO durable_state_events (
+                    invocation_creator,
+                    peer_workflow_start,
+                    deleted_publications_mark,
+                } = transition.as_ref();
+                workflow_runtime::write_workflow_runtime_transition(
+                    &transaction,
+                    workflow_runtime::WorkflowRuntimeTransitionWrite {
+                        event_id,
+                        event_kind,
+                        timestamp_ms: *timestamp_ms,
+                        payload_json,
+                        owner_id,
+                        source_owner_id,
+                        session_id,
+                        hot_entities,
+                        workflow_runs,
+                        delivery_receipts,
+                        prompt_state_jsons,
+                        invocation_creator: invocation_creator.as_ref(),
+                        peer_workflow_start: peer_workflow_start.as_ref(),
+                    },
+                )
+                .and_then(|sequence| {
+                    if let Some((mark_event_id, mark_payload_json)) = deleted_publications_mark {
+                        transaction.execute(
+                            "INSERT INTO durable_state_events (
                             event_id, kind, subject_id, timestamp_ms, payload_json
                          ) VALUES (?1, ?2, NULL, ?3, ?4)",
-                        params![
-                            mark_event_id,
-                            session_purge::WORKFLOW_PUBLICATIONS_DELETED_EVENT_KIND,
-                            *timestamp_ms as i64,
-                            mark_payload_json,
-                        ],
-                    )?;
-                }
-                Ok(sequence)
-            }),
+                            params![
+                                mark_event_id,
+                                session_purge::WORKFLOW_PUBLICATIONS_DELETED_EVENT_KIND,
+                                *timestamp_ms as i64,
+                                mark_payload_json,
+                            ],
+                        )?;
+                    }
+                    Ok(sequence)
+                })
+            }
             DurableWriteOperation::WorkflowRuntimeMigration {
                 owner_id,
                 hot_entities,
@@ -2837,7 +2843,7 @@ fn commit_durable_write_batch(
         .filter_map(|(request, &sequence)| match request.operation {
             DurableWriteOperation::Event { .. }
             | DurableWriteOperation::QuiescenceSnapshotEvent { .. }
-            | DurableWriteOperation::WorkflowRuntimeTransition { .. }
+            | DurableWriteOperation::WorkflowRuntimeTransition(_)
             | DurableWriteOperation::SessionDelete { .. } => Some(sequence),
             _ => None,
         })

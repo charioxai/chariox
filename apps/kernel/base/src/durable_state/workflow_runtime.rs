@@ -231,22 +231,24 @@ impl DurableKernelStateStore {
         let encoded = encode_workflow_session(session)?;
         let sequence = self
             .writer
-            .execute(DurableWriteOperation::WorkflowRuntimeTransition {
-                event_id,
-                event_kind,
-                timestamp_ms,
-                payload_json,
-                owner_id: session.host_daemon_id().to_string(),
-                source_owner_id: session.owner_user_id().to_string(),
-                session_id: session.id().to_string(),
-                hot_entities: encoded.hot_entities,
-                workflow_runs: encoded.workflow_runs,
-                delivery_receipts: encoded.delivery_receipts,
-                prompt_state_jsons,
-                invocation_creator,
-                peer_workflow_start,
-                deleted_publications_mark,
-            })?;
+            .execute(DurableWriteOperation::WorkflowRuntimeTransition(Box::new(
+                super::DurableWorkflowRuntimeTransitionOperation {
+                    event_id,
+                    event_kind,
+                    timestamp_ms,
+                    payload_json,
+                    owner_id: session.host_daemon_id().to_string(),
+                    source_owner_id: session.owner_user_id().to_string(),
+                    session_id: session.id().to_string(),
+                    hot_entities: encoded.hot_entities,
+                    workflow_runs: encoded.workflow_runs,
+                    delivery_receipts: encoded.delivery_receipts,
+                    prompt_state_jsons,
+                    invocation_creator,
+                    peer_workflow_start,
+                    deleted_publications_mark,
+                },
+            )))?;
         // Keep instructions available until the terminal state actually commits.
         if let Some(root) = &self.workflow_instruction_root {
             for run in session
