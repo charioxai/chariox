@@ -16,7 +16,7 @@ export const assistantsStyles = `
 .terminal-os .assistant-window-row-top { display: flex; min-width: 0; align-items: center; gap: var(--density-pad-block); }
 .terminal-os .assistant-window-row-name { flex: 0 1 auto; min-width: 0; overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .assistant-window-row.selected .assistant-window-row-name { font-weight: 600; }
-.terminal-os .assistant-window-row-state { display: inline-flex; flex: none; align-items: center; gap: var(--density-pad-block); margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+.terminal-os .assistant-window-row-state { display: inline-flex; flex: none; align-items: center; gap: var(--density-pad-block); margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .terminal-os .assistant-window-row-default { flex: 0 0 auto; padding: 0 var(--density-pad-block); border: var(--rule); border-radius: var(--density-radius); color: var(--muted); font-weight: 500; }
 .terminal-os .assistant-window-row-bottom { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: var(--density-gap); }
 .terminal-os .assistant-window-row-machine { display: inline-flex; min-width: 0; align-items: center; gap: var(--density-pad-block); color: var(--muted); }
