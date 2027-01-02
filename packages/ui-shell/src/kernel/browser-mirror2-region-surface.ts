@@ -364,6 +364,8 @@ export const isRegionOverlay = (node: Node) => (node as Element).hasAttribute?.(
 const PATCH_STYLE_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['all', 'initial'],
   ['position', 'absolute'],
+  ['left', '0px'],
+  ['top', '0px'],
   ['z-index', '2147483647'],
   ['pointer-events', 'none'],
   ['max-width', 'none'],
@@ -379,30 +381,45 @@ const patchZoom = (root: HTMLElement, view: Window): number => {
   const raw = parseFloat(view.getComputedStyle?.(root)?.zoom ?? '')
   return Number.isFinite(raw) && raw > 0 ? raw : 1
 }
-type PatchBox = { x: number; y: number; width: number; height: number; docX: number; docY: number; zoom: number; clipPath: string; shown: boolean; key: string }
+type PatchBox = { x: number; y: number; width: number; height: number; docX: number; docY: number; zoom: number; dpr: number; clipPath: string; shown: boolean; key: string }
 /** Where a root patch of this viewport rectangle goes, cut to what `element`'s ancestors show; `shown` is false off-screen or fully clipped. */
 const patchBox = (element: Element, owner: Document, root: HTMLElement, view: Window, x: number, y: number, width: number, height: number): PatchBox => {
   const zoom = patchZoom(root, view), bounds = ancestorClipRect(element, owner)
+  const rawDpr = view.devicePixelRatio
+  const dpr = typeof rawDpr === 'number' && Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1
   // The clip is cut in the patch's own (html-zoomed) CSS space, like its box.
   const cut = overlayClipPath(x / zoom, y / zoom, width / zoom, height / zoom, bounds && { left: bounds.left / zoom, top: bounds.top / zoom, right: bounds.right / zoom, bottom: bounds.bottom / zoom })
   const offViewport = view.innerWidth > 0 && view.innerHeight > 0 && (x + width <= 0 || x >= view.innerWidth || y + height <= 0 || y >= view.innerHeight)
   const docX = x + view.scrollX, docY = y + view.scrollY
   // Keyed by document position: a patch scrolls with the page on the compositor, so a scroll alone writes no style and reads no layout.
-  const key = `${Math.round(docX * 100)},${Math.round(docY * 100)},${width},${height},${zoom},${cut.css}`
-  return { x, y, width, height, docX, docY, zoom, clipPath: cut.css, shown: cut.visible && !offViewport, key }
+  const key = `${Math.round(docX * 100)},${Math.round(docY * 100)},${width},${height},${zoom},${dpr},${cut.css}`
+  return { x, y, width, height, docX, docY, zoom, dpr, clipPath: cut.css, shown: cut.visible && !offViewport, key }
 }
-const writePatchBox = (patch: HTMLElement, { width, height, docX, docY, zoom, clipPath }: PatchBox): void => {
+// Row 2687: place patches with whole device pixels in transform (avoiding synthetic Chrome CLS during scroll/movement)
+// and keep any sub-pixel remainder (< 1 device px) in left/top so Chromium snaps the layer onto the pixel grid instead
+// of bilinearly blurring 1 px lines on fractional coordinates.
+const placePatch = (patch: HTMLElement, x: number, y: number, zoom: number, dpr: number): void => {
+  const scale = zoom * dpr
+  const devX = x * dpr, wholeDevX = Math.trunc(devX)
+  const devY = y * dpr, wholeDevY = Math.trunc(devY)
+  const left = `${((devX - wholeDevX) / scale) || 0}px`
+  const top = `${((devY - wholeDevY) / scale) || 0}px`
+  if (patch.style.getPropertyValue('left') !== left) patch.style.setProperty('left', left, 'important')
+  if (patch.style.getPropertyValue('top') !== top) patch.style.setProperty('top', top, 'important')
+  patch.style.setProperty('transform', `translate(${(wholeDevX / scale) || 0}px, ${(wholeDevY / scale) || 0}px)`, 'important')
+}
+const writePatchBox = (patch: HTMLElement, { width, height, docX, docY, zoom, dpr, clipPath }: PatchBox): void => {
   patch.style.setProperty('width', `${width / zoom}px`, 'important'); patch.style.setProperty('height', `${height / zoom}px`, 'important')
-  patch.style.setProperty('left', `${docX / zoom}px`, 'important'); patch.style.setProperty('top', `${docY / zoom}px`, 'important')
+  placePatch(patch, docX, docY, zoom, dpr)
   if (clipPath) patch.style.setProperty('clip-path', clipPath, 'important')
   else patch.style.removeProperty('clip-path')
 }
 /** Moves a patch whose containing block is not the page's origin. In the top layer it always is, so nothing is measured there. */
-const correctPatchBox = (patch: HTMLElement, { x, y, docX, docY, zoom }: PatchBox): void => {
+const correctPatchBox = (patch: HTMLElement, { x, y, docX, docY, zoom, dpr }: PatchBox): void => {
   try { if (patch.matches?.(':popover-open')) return } catch { /* no top layer here */ }
   const at = patch.getBoundingClientRect()
   if (Math.abs(at.x - x) <= 0.5 && Math.abs(at.y - y) <= 0.5) return
-  patch.style.setProperty('left', `${(docX + x - at.x) / zoom}px`, 'important'); patch.style.setProperty('top', `${(docY + y - at.y) / zoom}px`, 'important')
+  placePatch(patch, docX + x - at.x, docY + y - at.y, zoom, dpr)
 }
 /**
  * Row 497: a root patch shows the kernel's composited pixels of its rect, so nothing of the mirrored page may paint over it.
