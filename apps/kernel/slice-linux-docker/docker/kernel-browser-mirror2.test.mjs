@@ -11453,3 +11453,84 @@ test('materialize stops immediately when a scroll arrives mid-slice', async () =
   assert.equal(rest.length, keys.length - 1, 'next credit delivers the remaining resources cleanly');
   assert.equal(stream.materializeYielded, false);
 });
+
+test('materialize stops immediately on mid-slice wheel scroll input (scrollInputSeq) before movedAt updates', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(24).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { settled: 1 } } } });
+  mirror.materializeSliceMs = 5_000;
+  const keys = Array.from({ length: 8 }, (_, i) => `r${i + 1}`);
+  const entries = keys.map(key => ({ key, kind: 'image', url: `https://example.test/${key}.png`, state: 'new', tries: 0 }));
+  const stream = mirror.stream({ issued: 1, scrollEpoch: 1, pageScroll: '0,0', loadedCount: 0 });
+  assert.equal(stream.scrollInputSeq, 0);
+  assert.equal(stream.materializeYielded, false);
+  for (const e of entries) stream.resources.set(e.key, e);
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) return { all: keys, near: keys.map(k => [k, 100, 100, 10000]), hidden: [] };
+    return 1;
+  };
+  let calls = 0;
+  mirror.readSource = async () => {
+    calls++;
+    if (calls === 1) {
+      // Simulate wheel scroll arrival in resolveInput: scrollInputSeq increments before movedAt/scrollEpoch change.
+      stream.scrollInputSeq += 1;
+    }
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const first = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  assert.equal(first.length, 1, 'wheel scrollInputSeq must preempt materialize mid-slice even when movedAt/scrollEpoch are unchanged');
+  assert.equal(stream.materializeYielded, true);
+  stream.issued++;
+  const rest = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  assert.equal(rest.length, keys.length - 1);
+  assert.equal(stream.materializeYielded, false);
+});
+
+test('waitDrain does not busy-poll at 16ms when materializeYielded is true but resourcesReady is false', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't1', target_id: 'tgt1', document_id: 'doc1' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'doc1' } } }) };
+  const world = { ref: 'm', connection, sessionId: 's1', frame: { id: 'f1', loaderId: 'doc1' } };
+  const host = {
+    protection: policy, generation: 1, pageSize: () => ({ width: 1280, height: 800 }), scales: new Map(),
+    tabs: new Map([['t1', tab]]), displayTarget: async () => tab, mirrorTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['tgt1', 'doc1']]), sessionsByTarget: new Map([['tgt1', 's1']]), responseBodies: { settled: 1 } },
+  };
+  const stream = {
+    tab_id: 't1', document_id: 'doc1', policy, world, issued: 1, acked: 0, resetAt: 1, bulkSeq: 1,
+    inflightBulk: new Map([[1, 600 * 1024]]), hurry: 0,
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.stream(stream);
+  stream.issued = 1; stream.acked = 0; stream.resetAt = 1; stream.bulkSeq = 1; stream.generation = 1; stream.policy = policy;
+  stream.inflightBulk = new Map([[1, 600 * 1024]]);
+  stream.materializeYielded = true;
+  stream.resources.set('r1', { key: 'r1', kind: 'image', url: 'https://example.test/r1.png', state: 'new', tries: 0 });
+  assert.equal(mirror.resourcesReady(stream), false, 'inflightBulk above pipeline cap blocks materialize');
+  const waitArgs = [];
+  mirror.world = async () => world;
+  mirror.frames = { attach: async () => ({ records: [], ops: [], resources: [], opaque: new Set() }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, s) => s, opaqueBoxes: async () => [] };
+  mirror.encode = async (_s, packet) => packet;
+  mirror.sheetOps = async () => [];
+  mirror.tiles = async () => [];
+  mirror.markClosedHosts = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.refreshFonts = async () => {};
+  mirror.askBehindRead = () => {};
+  mirror.askWheel = async () => {};
+  mirror.askWheelBackground = () => {};
+  const quiet = { snapshot_complete: true, ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.waitDrain(')) {
+      const m = expr.match(/waitDrain\((\d+)/);
+      if (m) waitArgs.push(Number(m[1]));
+      await new Promise(r => setTimeout(r, 130));
+      return quiet;
+    }
+    return quiet;
+  };
+  await mirror.buildLive(stream, { subscription_id: 's', tab_id: 't1', after_sequence: 1, wait_ms: 120, generation: 1 }, 'scope1', new AbortController().signal, Date.now() + 120, stream.hurry);
+  assert.ok(waitArgs.length >= 1, 'waitDrain must be called');
+  assert.ok(waitArgs[0] >= 80, `expected waitDrain to wait ~120ms instead of 16ms busy-poll when resourcesReady=false, got ${waitArgs[0]}ms`);
+});

@@ -1309,7 +1309,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, inkStills: new Set(), dormantInkStills: new Set(), fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, inkStills: new Set(), dormantInkStills: new Set(), fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollInputSeq: 0, materializeYielded: false, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1841,7 +1841,7 @@ export class Mirror2 {
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.domBulkSeq = 0; stream.inViewPending = false; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.domBulkSeq = 0; stream.inViewPending = false; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0; stream.scrollInputSeq = 0; stream.materializeYielded = false;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
@@ -2169,7 +2169,8 @@ export class Mirror2 {
           if (!retriedSettled && (stream.responseSettledSeq ?? 0) > settledBefore) { retriedSettled = true; continue; }
         }
         retriedSettled = false;
-        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), stream.materializeYielded ? 16 : 500, deadline - Date.now()));
+        const materializeYieldCap = stream.materializeYielded && this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) ? 16 : 500;
+        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), materializeYieldCap, deadline - Date.now()));
         const holdContinuation = this.continuationHold(stream);
         const holdArg = holdContinuation === true ? ',true' : holdContinuation === 'offscreen' ? ",'offscreen'" : '';
         const drained = await waitDrain(moveWatch, `${waitMs}${holdArg}`);
@@ -2935,10 +2936,11 @@ export class Mirror2 {
     const sliceDeadline = sliceMs > 0 ? Date.now() + sliceMs : Infinity;
     const startedMovedAt = stream?.movedAt ?? 0;
     const startedScrollEpoch = stream?.scrollEpoch ?? 0;
+    const startedScrollInputSeq = stream?.scrollInputSeq ?? 0;
     const budgetState = { attempted: 0, yielded: false };
     const sliceExpired = () => budgetState.attempted > 0 && (
       Date.now() >= sliceDeadline
-      || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch))
+      || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq))
     );
     // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
     for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
@@ -2956,7 +2958,7 @@ export class Mirror2 {
         const remaining = room();
         if (remaining <= 0) { if (stream) stream.materializeYielded = false; return out; }
         const due = dueFor(slot, pass);
-        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font', sliceDeadline, startedMovedAt, startedScrollEpoch, budgetState }));
+        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font', sliceDeadline, startedMovedAt, startedScrollEpoch, startedScrollInputSeq, budgetState }));
       }
       if (budgetState.yielded) break;
     }
@@ -2998,7 +3000,7 @@ export class Mirror2 {
     if (typeof rb?.hasInFlight === 'function') return rb.hasInFlight(world, url);
     return rb?.isPending?.(world, url) === true;
   }
-  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false, sliceDeadline = Infinity, startedMovedAt = stream?.movedAt ?? 0, startedScrollEpoch = stream?.scrollEpoch ?? 0, budgetState = null } = {}) {
+  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false, sliceDeadline = Infinity, startedMovedAt = stream?.movedAt ?? 0, startedScrollEpoch = stream?.scrollEpoch ?? 0, startedScrollInputSeq = stream?.scrollInputSeq ?? 0, budgetState = null } = {}) {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
@@ -3050,7 +3052,7 @@ export class Mirror2 {
       if (bytes >= budget) break;
       if ((budgetState ? budgetState.attempted > 0 : at > 0) && (
         Date.now() >= sliceDeadline
-        || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch))
+        || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq))
       )) {
         if (budgetState) budgetState.yielded = true;
         break;
@@ -3839,6 +3841,7 @@ export class Mirror2 {
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
     else if (action.kind === 'scroll' || action.kind === 'scroll_to') {
       stream.scrollInputAt = inputNow;
+      stream.scrollInputSeq = (stream.scrollInputSeq ?? 0) + 1;
       if (stream.header?.snapshot_complete === 'false') stream.inViewPending = true;
     }
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
