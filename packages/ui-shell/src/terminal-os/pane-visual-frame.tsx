@@ -5,6 +5,7 @@ import { reportUiError } from "./ui-error.js"
 import { PaneMentionContext } from "./pane-references.js"
 import { RoomFileTooLarge } from "@chariox/terminal-domain"
 import { ImageUnavailable, imageReadRetryMs } from "./pane-images.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "./page-screen-blank.js"
 import { visualHostUrl, visualPolicy } from "./visual-host.js"
 
 type VisualTheme = { readonly appearance: string; readonly variables: Readonly<Record<string, string>> }
@@ -59,22 +60,69 @@ export const HtmlVisualFrame = memo(function HtmlVisualFrame({ path, caption, wi
   const box = useRef<HTMLSpanElement>(null), frame = useRef<HTMLIFrameElement>(null)
   useEffect(() => {
     if (!readVisual) { setPage({ failed: "unavailable" }); return }
-    let live = true, retry: ReturnType<typeof setTimeout> | undefined
+    let live = true, loaded = false, tooLarge = false, inFlight = false, nextTries = 0
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const isPaused = () => (typeof document !== "undefined" && document.visibilityState === "hidden") || pageScreenIsBlanked()
+    let paused = isPaused()
+    const clearRetry = () => { if (retry !== undefined) { clearTimeout(retry); retry = undefined } }
     setPage({})
-    const attempt = (tries: number) => readVisual(path).then(({ html }) => { if (live) setPage({ html }) }, error => {
-      if (!live) return
-      if (error instanceof RoomFileTooLarge) { reportUiError("visual", error); setPage({ failed: "too large" }); return }
-      // A page the agent is still writing is read again before it counts as unavailable; after that the card says so, and the
-      // page is still read on a slow poll while the pane shows it, and when the person comes back to the window.
-      const wait = imageReadRetryMs[tries]
-      if (wait !== undefined) { retry = setTimeout(() => attempt(tries + 1), wait); return }
-      if (tries === imageReadRetryMs.length) { reportUiError("visual", error); setPage({ failed: "unavailable" }) }
-      retry = setTimeout(() => attempt(tries + 1), visualPollMs)
-    })
-    const returned = () => { if (document.visibilityState === "visible") { clearTimeout(retry); attempt(imageReadRetryMs.length + 1) } }
-    attempt(0)
-    document.addEventListener("visibilitychange", returned)
-    return () => { live = false; clearTimeout(retry); document.removeEventListener("visibilitychange", returned) }
+    const attempt = (tries: number) => {
+      if (!live || tooLarge || inFlight || isPaused()) return
+      clearRetry()
+      inFlight = true
+      nextTries = tries
+      void readVisual(path).then(({ html }) => {
+        inFlight = false
+        if (!live) return
+        loaded = true
+        clearRetry()
+        setPage(previous => previous.html === html ? previous : { html })
+      }, error => {
+        inFlight = false
+        if (!live) return
+        if (error instanceof RoomFileTooLarge) {
+          tooLarge = true
+          clearRetry()
+          reportUiError("visual", error)
+          setPage({ failed: "too large" })
+          return
+        }
+        // A refresh read on return for an already-loaded page leaves the shown page intact and retries every 15s until it succeeds.
+        if (loaded) {
+          if (!isPaused()) retry = setTimeout(() => attempt(nextTries), visualPollMs)
+          return
+        }
+        nextTries = tries + 1
+        // A page the agent is still writing is read again before it counts as unavailable; after that the card says so, and the
+        // page is still read on a slow poll while the pane is visible and unblanked, and once when the person comes back.
+        const wait = imageReadRetryMs[tries]
+        if (wait !== undefined) {
+          if (!isPaused()) retry = setTimeout(() => attempt(nextTries), wait)
+          return
+        }
+        if (tries === imageReadRetryMs.length) { reportUiError("visual", error); setPage({ failed: "unavailable" }) }
+        if (!isPaused()) retry = setTimeout(() => attempt(nextTries), visualPollMs)
+      })
+    }
+    const syncActivity = () => {
+      if (!live || tooLarge) return
+      const nowPaused = isPaused()
+      if (nowPaused) { paused = true; clearRetry(); return }
+      const returned = paused
+      paused = false
+      // A loaded page stops background polling, but reads once on return so a rewritten or half-written file updates.
+      if (loaded && !returned) return
+      if (!inFlight) attempt(loaded ? imageReadRetryMs.length + 1 : nextTries)
+    }
+    if (!isPaused()) attempt(0)
+    document.addEventListener("visibilitychange", syncActivity)
+    const stopBlank = onPageScreenBlanked(syncActivity)
+    return () => {
+      live = false
+      clearRetry()
+      document.removeEventListener("visibilitychange", syncActivity)
+      stopBlank()
+    }
   }, [readVisual, path])
   // Sample computed CSS variables once when the page loads and only re-sample on theme attribute or color-scheme changes,
   // avoiding synchronous getComputedStyle reads on iframe height updates or unrelated re-renders.
