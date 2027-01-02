@@ -312,7 +312,7 @@ test("row 3336: OwnerViewIndicator covers no window text, Calendar bottom bar, o
       <div class="shell variant-a" data-phone-window="true" data-owner-view="true" style="--owner-view-height:54px;">
         <aside class="owner-view-indicator" data-test-indicator style="--phone-prompt-height:54px;" aria-label="Owner view">
           <div>
-            <span role="status">agent-1 is watching</span>
+            <span role="status">Scout is watching</span>
             <button type="button" class="button-secondary button-compact" data-test-end-view data-ui-action="owner_view.end">End view</button>
           </div>
         </aside>
@@ -371,7 +371,7 @@ test("row 3336: OwnerViewIndicator covers no window text, Calendar bottom bar, o
       <div class="shell variant-a" data-phone-window="true" data-owner-view="true" style="--owner-view-height:54px;">
         <aside class="owner-view-indicator" data-test-indicator style="--phone-prompt-height:54px;" aria-label="Owner view">
           <div>
-            <span role="status">agent-1 is watching</span>
+            <span role="status">Scout is watching</span>
             <button type="button" class="button-secondary button-compact">End view</button>
           </div>
         </aside>
@@ -425,7 +425,7 @@ test("row 3336: OwnerViewIndicator covers no window text, Calendar bottom bar, o
     const bar = document.querySelector<HTMLElement>(".system-bar")!
     const slot = document.querySelector<HTMLElement>("[data-test-slot]")!
     bar.dataset.ownerView = "true"
-    slot.innerHTML = `<aside class="owner-view-indicator" data-test-indicator aria-label="Owner view"><div><span role="status">agent-1 is watching</span><button type="button" class="button-secondary button-compact" data-test-end-view>End view</button></div></aside>`
+    slot.innerHTML = `<aside class="owner-view-indicator" data-test-indicator aria-label="Owner view"><div><span role="status">Scout is watching</span><button type="button" class="button-secondary button-compact" data-test-end-view>End view</button></div></aside>`
     const barR = bar.getBoundingClientRect()
     const ind = document.querySelector<HTMLElement>("[data-test-indicator]")!
     const endBtn = document.querySelector<HTMLElement>("[data-test-end-view]")!
@@ -452,5 +452,77 @@ test("row 3336: OwnerViewIndicator covers no window text, Calendar bottom bar, o
   assert.ok(desk1440.closeTop >= desk1440.indBottom, `at 1440, top-right window button (${desk1440.closeTop}) must sit below OwnerViewIndicator (${desk1440.indBottom})`)
   assert.equal(desk1440.closeHit, true, "at 1440, top-right window close button must be directly hit-testable")
   assert.equal(desk1440.endHit, true, "at 1440, End view button in top bar must be directly hit-testable")
+
+  // 4. Desktop 1440x900 (narrow slot) and Phone 390x844 with 2 and 3 watchers (including long names):
+  //    one line only; long names truncate with ellipsis; End view button never shortens or clips.
+  const deskMulti = await page.evaluate(() => {
+    const bar = document.querySelector<HTMLElement>(".system-bar")!
+    const slot = document.querySelector<HTMLElement>("[data-test-slot]")!
+    slot.style.maxWidth = "260px"
+    slot.innerHTML = `<aside class="owner-view-indicator" data-test-indicator aria-label="Owner view"><div><span role="status" aria-label="VeryLongScoutName, VeryLongWorkerName, and Helper are watching">VeryLongScoutName and 2 more are watching</span><button type="button" class="button-secondary button-compact" data-test-end-view aria-label="End view for VeryLongScoutName, VeryLongWorkerName, and Helper">End view</button></div></aside>`
+    const barR = bar.getBoundingClientRect()
+    const indR = document.querySelector<HTMLElement>("[data-test-indicator]")!.getBoundingClientRect()
+    const span = document.querySelector<HTMLElement>("[data-test-indicator] [role='status']")!
+    const btn = document.querySelector<HTMLElement>("[data-test-end-view]")!
+    const btnR = btn.getBoundingClientRect()
+    const atBtn = document.elementFromPoint(btnR.left + btnR.width / 2, btnR.top + btnR.height / 2)
+    return {
+      barTop: barR.top,
+      barBottom: barR.bottom,
+      indTop: indR.top,
+      indBottom: indR.bottom,
+      indRight: indR.right,
+      spanOverflow: span.scrollWidth > span.clientWidth,
+      btnClipped: btn.scrollWidth > btn.clientWidth + 1,
+      btnRight: btnR.right,
+      btnHit: atBtn === btn || btn.contains(atBtn),
+    }
+  })
+  assert.ok(deskMulti.indTop >= deskMulti.barTop - 1 && deskMulti.indBottom <= deskMulti.barBottom + 1, `narrow desktop slot fits inside 34px bar (${deskMulti.indTop}-${deskMulti.indBottom} vs ${deskMulti.barTop}-${deskMulti.barBottom})`)
+  assert.equal(deskMulti.spanOverflow, true, "long desktop watcher summary truncates the text instead of overflowing")
+  assert.equal(deskMulti.btnClipped, false, "desktop End view button is never shortened")
+  assert.ok(deskMulti.btnRight <= deskMulti.indRight + 1, "desktop End view button stays inside indicator")
+  assert.equal(deskMulti.btnHit, true, "desktop End view button stays directly hit-testable")
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>${phoneCss} body { margin: 0; } .terminal-os, .terminal-os .shell { width: 390px; height: 844px; display: grid; }</style>
+    <div class="terminal-os" data-compact="true">
+      <div class="shell variant-a" data-phone-window="true" data-owner-view="true" style="--owner-view-height:54px;">
+        <aside class="owner-view-indicator" data-test-indicator style="--phone-prompt-height:54px;" aria-label="Owner view">
+          <div>
+            <span role="status" aria-label="VeryLongResearchWatcherName and VeryLongReviewerWatcherName are watching">VeryLongResearchWatcherName and VeryLongReviewerWatcherName are watching</span>
+            <button type="button" class="button-secondary button-compact" data-test-end-view aria-label="End view for VeryLongResearchWatcherName and VeryLongReviewerWatcherName">End view</button>
+          </div>
+        </aside>
+        <div class="desktop"></div>
+        <div class="prompt-bar" style="height:54px;">Prompt</div>
+      </div>
+    </div>`)
+  const phoneMulti = await page.evaluate(() => {
+    const ind = document.querySelector<HTMLElement>("[data-test-indicator]")!
+    const span = ind.querySelector<HTMLElement>("[role='status']")!
+    const btn = ind.querySelector<HTMLElement>("[data-test-end-view]")!
+    const indR = ind.getBoundingClientRect()
+    const btnR = btn.getBoundingClientRect()
+    const atBtn = document.elementFromPoint(btnR.left + btnR.width / 2, btnR.top + btnR.height / 2)
+    return {
+      indLeft: indR.left,
+      indRight: indR.right,
+      indHeight: indR.height,
+      spanOverflow: span.scrollWidth > span.clientWidth,
+      btnClipped: btn.scrollWidth > btn.clientWidth + 1,
+      btnHeight: btnR.height,
+      btnRight: btnR.right,
+      btnHit: atBtn === btn || btn.contains(atBtn),
+    }
+  })
+  assert.ok(phoneMulti.indLeft >= 0 && phoneMulti.indRight <= 390, `at 390px, multi-watcher indicator stays inside viewport (${phoneMulti.indLeft}..${phoneMulti.indRight})`)
+  assert.ok(phoneMulti.indHeight <= 64, `at 390px, multi-watcher indicator stays one line (got height ${phoneMulti.indHeight})`)
+  assert.equal(phoneMulti.spanOverflow, true, "at 390px, long watcher names shorten with ellipsis")
+  assert.equal(phoneMulti.btnClipped, false, "at 390px, End view button is never shortened")
+  assert.ok(phoneMulti.btnHeight >= 44, `at 390px, End view button stays >= 44px (got ${phoneMulti.btnHeight})`)
+  assert.ok(phoneMulti.btnRight <= phoneMulti.indRight + 1, "at 390px, End view button stays inside indicator")
+  assert.equal(phoneMulti.btnHit, true, "at 390px, End view button is directly hit-testable")
   await page.close()
 })

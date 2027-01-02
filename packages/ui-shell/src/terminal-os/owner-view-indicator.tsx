@@ -15,6 +15,18 @@ function findDesktopNoticeSlot(shell: HTMLElement | null, compact: boolean): HTM
   return shell.querySelector<HTMLElement>(".system-bar > .system-bar-notice-slot")
 }
 
+function watcherSummary(names: readonly string[]): string {
+  if (names.length === 1) return `${names[0]} is watching`
+  if (names.length === 2) return `${names[0]} and ${names[1]} are watching`
+  return `${names[0]} and ${names.length - 1} more are watching`
+}
+
+function fullWatcherNames(names: readonly string[]): string {
+  if (names.length <= 1) return names[0] ?? ""
+  if (names.length === 2) return `${names[0]} and ${names[1]}`
+  return `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`
+}
+
 export const OwnerViewIndicator = memo(function OwnerViewIndicator({ navigator, kernelIds, principal, host, tabIdentity }: {
   readonly navigator: Navigator
   readonly kernelIds: string
@@ -79,14 +91,16 @@ export const OwnerViewIndicator = memo(function OwnerViewIndicator({ navigator, 
     }
   }, [active, portalTarget])
   if (!active) return null
+  const names = watching.map(watcher => watcher.name)
+  const summary = watcherSummary(names)
+  const allNames = fullWatcherNames(names)
+  const statusLabel = names.length === 1 ? `${allNames} is watching` : `${allNames} are watching`
   const indicatorNode = (
     <aside ref={indicatorRef} className="owner-view-indicator" aria-label="Owner view">
-      {watching.map(watcher => (
-        <div key={`${watcher.kernelId}:${watcher.agentId}`}>
-          <span role="status">{watcher.name} is watching</span>
-          <ActionControl action="owner_view.end"><ActionButton kind="secondary" compact aria-label={`End view for ${watcher.name}`} onClick={() => { void end(watcher) }}>End view</ActionButton></ActionControl>
-        </div>
-      ))}
+      <div>
+        <span role="status" aria-label={statusLabel} title={names.length > 2 ? statusLabel : undefined}>{summary}</span>
+        <ActionControl action="owner_view.end"><ActionButton kind="secondary" compact aria-label={`End view for ${allNames}`} onClick={() => { for (const watcher of watching) void end(watcher) }}>End view</ActionButton></ActionControl>
+      </div>
     </aside>
   )
   return (

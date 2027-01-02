@@ -121,7 +121,7 @@ test("row 3336: desktop OwnerViewIndicator portals into .system-bar-notice-slot 
     )
   })
   await act(async () => {
-    pushStatus?.({ watchers: [{ agentId: "a-1", name: "agent-1" }], boundTabId: "tab-1", snapshotWanted: null } as unknown as OwnerViewStatus)
+    pushStatus?.({ watchers: [{ agentId: "a-1", name: "Scout" }], boundTabId: "tab-1", snapshotWanted: null } as unknown as OwnerViewStatus)
   })
   assert.ok(slot.querySelector(".owner-view-indicator"), "desktop indicator must portal into .system-bar > .system-bar-notice-slot")
   assert.equal(bar.dataset.ownerView, "true", "desktop .system-bar receives data-owner-view='true'")
@@ -132,4 +132,102 @@ test("row 3336: desktop OwnerViewIndicator portals into .system-bar-notice-slot 
   })
   assert.equal(slot.querySelector(".owner-view-indicator"), null, "desktop indicator unmounts when watchers clear")
   assert.equal(bar.dataset.ownerView, undefined, "desktop .system-bar clears data-owner-view when watchers clear")
+})
+
+test("row 3336: two and three watchers render one line with full screen-reader names and one End view button that ends every view", async t => {
+  const shell = document.createElement("div")
+  shell.className = "shell"
+  const bar = document.createElement("header")
+  bar.className = "system-bar"
+  const slot = document.createElement("div")
+  slot.className = "system-bar-notice-slot"
+  bar.append(slot)
+  const mountHost = document.createElement("div")
+  shell.append(bar, mountHost)
+  document.body.append(shell)
+  const root = createRoot(mountHost)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    shell.remove()
+  })
+
+  const statusByKernel = new Map<string, (status: OwnerViewStatus) => void>()
+  const endedCalls: Array<{ readonly kernelId: string; readonly agentId: string }> = []
+  const navigator = {
+    watchKernelResource: (kernelId: KernelId, _resource: unknown, _params: unknown, _opts: unknown, cb: (value: OwnerViewStatus) => void) => {
+      statusByKernel.set(kernelId, cb)
+      return () => { statusByKernel.delete(kernelId) }
+    },
+    requestKernel: async (kernelId: KernelId, request: { OwnerView?: { operation?: string; agent_id?: string } }) => {
+      if (request.OwnerView?.operation === "end" && request.OwnerView.agent_id) {
+        endedCalls.push({ kernelId, agentId: request.OwnerView.agent_id })
+        return { OwnerViewStatus: { watchers: [], boundTabId: null, snapshotWanted: null } }
+      }
+      return {}
+    },
+  } as unknown as Navigator
+
+  await act(async () => {
+    root.render(
+      <OwnerViewIndicator
+        navigator={navigator}
+        kernelIds={"k-1\nk-2"}
+        principal="person-1"
+        host={shell}
+        tabIdentity={() => "tab-1"}
+      />,
+    )
+  })
+
+  // Two watchers (across two kernels): one row, "Scout and Worker are watching", one End view button.
+  await act(async () => {
+    statusByKernel.get("k-1")?.({ watchers: [{ agentId: "a-1", name: "Scout" }], boundTabId: "tab-1", snapshotWanted: null } as unknown as OwnerViewStatus)
+    statusByKernel.get("k-2")?.({ watchers: [{ agentId: "a-2", name: "Worker" }], boundTabId: "tab-1", snapshotWanted: null } as unknown as OwnerViewStatus)
+  })
+  const indicator2 = slot.querySelector<HTMLElement>(".owner-view-indicator")
+  assert.ok(indicator2 !== null, "indicator mounts inside desktop slot for two watchers")
+  assert.equal(indicator2.querySelectorAll(":scope > div").length, 1, "two watchers render on one line")
+  const status2 = indicator2.querySelector<HTMLElement>("[role='status']")
+  assert.equal(status2?.textContent, "Scout and Worker are watching")
+  assert.equal(status2?.getAttribute("aria-label"), "Scout and Worker are watching")
+  const buttons2 = indicator2.querySelectorAll<HTMLButtonElement>("button")
+  assert.equal(buttons2.length, 1, "two watchers share one End view button")
+  assert.equal(buttons2[0]!.textContent, "End view")
+  assert.equal(buttons2[0]!.getAttribute("aria-label"), "End view for Scout and Worker")
+
+  // Three watchers: one row, "Scout and 2 more are watching", full names in screen-reader labels.
+  await act(async () => {
+    statusByKernel.get("k-1")?.({
+      watchers: [
+        { agentId: "a-1", name: "Scout" },
+        { agentId: "a-2", name: "Worker" },
+      ],
+      boundTabId: "tab-1",
+      snapshotWanted: null,
+    } as unknown as OwnerViewStatus)
+    statusByKernel.get("k-2")?.({
+      watchers: [{ agentId: "a-3", name: "Helper" }],
+      boundTabId: "tab-1",
+      snapshotWanted: null,
+    } as unknown as OwnerViewStatus)
+  })
+  const indicator3 = slot.querySelector<HTMLElement>(".owner-view-indicator")
+  assert.ok(indicator3 !== null, "indicator stays mounted for three watchers")
+  assert.equal(indicator3.querySelectorAll(":scope > div").length, 1, "three watchers render on one line")
+  const status3 = indicator3.querySelector<HTMLElement>("[role='status']")
+  assert.equal(status3?.textContent, "Scout and 2 more are watching")
+  assert.equal(status3?.getAttribute("aria-label"), "Scout, Worker, and Helper are watching")
+  const buttons3 = indicator3.querySelectorAll<HTMLButtonElement>("button")
+  assert.equal(buttons3.length, 1, "three watchers share one End view button")
+  assert.equal(buttons3[0]!.getAttribute("aria-label"), "End view for Scout, Worker, and Helper")
+
+  // Clicking End view ends every active view across every kernel.
+  await act(async () => {
+    buttons3[0]!.click()
+  })
+  assert.deepEqual(endedCalls, [
+    { kernelId: "k-1", agentId: "a-1" },
+    { kernelId: "k-1", agentId: "a-2" },
+    { kernelId: "k-2", agentId: "a-3" },
+  ])
 })

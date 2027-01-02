@@ -173,7 +173,7 @@ test("row 3358: phone update strip sits below phone-bar and phone-controls witho
           <div class="window-layer">
             <div class="window-frame" style="position:absolute;inset:0;display:flex;flex-direction:column;">
               <div class="window-body" style="flex:1 1 auto;">
-                <div data-test-body-top style="height:40px;">agent-1 header</div>
+                <div data-test-body-top style="height:40px;">Scout header</div>
               </div>
             </div>
           </div>

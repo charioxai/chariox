@@ -1589,7 +1589,7 @@ async fn row3336_owner_view_detaches_when_agent_turn_ends_and_allows_rewatch_on_
         "agent-watch-a",
         "agent-watch-a",
         session.id(),
-        Some("agent-1".into()),
+        Some("watcher-a".into()),
         "codex",
         None,
         None,
@@ -1601,7 +1601,7 @@ async fn row3336_owner_view_detaches_when_agent_turn_ends_and_allows_rewatch_on_
         "agent-watch-b",
         "agent-watch-b",
         session.id(),
-        Some("agent-2".into()),
+        Some("watcher-b".into()),
         "codex",
         None,
         None,
@@ -1673,7 +1673,7 @@ async fn row3336_owner_view_detaches_when_agent_turn_ends_and_allows_rewatch_on_
         .collect();
     assert_eq!(initial_ids, vec!["agent-watch-a", "agent-watch-b"]);
 
-    // End agent-1's turn without calling `leave`: kernel must immediately detach agent-1 while agent-2 stays watching.
+    // End watcher-a's turn without calling `leave`: kernel must immediately detach watcher-a while watcher-b stays watching.
     let current_session = state.owned.session_store.get_session(session.id()).unwrap();
     assert!(state
         .owned
@@ -1695,10 +1695,10 @@ async fn row3336_owner_view_detaches_when_agent_turn_ends_and_allows_rewatch_on_
     assert_eq!(
         remaining_ids,
         vec!["agent-watch-b"],
-        "ending agent-1's turn must immediately detach only agent-1 from owner_view"
+        "ending watcher-a's turn must immediately detach only watcher-a from owner_view"
     );
 
-    // Detached agent-1 cannot read until it watches again, and it was NOT revoked so its next turn can watch again.
+    // Detached watcher-a cannot read until it watches again, and it was NOT revoked so its next turn can watch again.
     assert!(
         !state
             .owner_view_runtime_tool(&session, &agent_a, json!({ "operation": "read" }))
