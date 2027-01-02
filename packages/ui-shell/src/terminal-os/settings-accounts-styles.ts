@@ -27,7 +27,7 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-top-agents { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: calc(var(--density-pad-block) * 1.25); min-width: 0; max-height: calc(var(--room-panel-w) + var(--density-row)); overflow-y: auto; overscroll-behavior: contain; margin: 0; padding: var(--density-pad-block) var(--density-pad-inline) calc(var(--density-pad-block) * 2) calc(var(--density-pad-inline) + var(--density-gap) * 3 + var(--px) * 2); list-style: none; border-top: var(--rule); }
 .terminal-os .settings-account-top-agent { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: var(--density-gap); row-gap: calc(var(--px) * 2); min-width: 0; }
 .terminal-os .settings-account-top-agent-name { flex: 1 1 12rem; min-width: 0; max-width: 100%; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
-.terminal-os .settings-account-top-agent-detail { flex: 0 1 auto; min-width: 0; max-width: 100%; margin: 0 0 0 auto; text-align: right; white-space: normal; overflow-wrap: anywhere; }
+.terminal-os .settings-account-top-agent-detail { flex: 0 1 auto; min-width: 0; max-width: 100%; margin: 0 0 0 auto; text-align: right; white-space: normal; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 @container (max-width: 28rem) {
   .terminal-os .settings-account-top-agents { padding-left: var(--density-pad-inline); }
   .terminal-os .settings-account-top-agent-name { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; }
@@ -49,7 +49,7 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-account-popup .room-setup-list { margin-bottom: var(--ap-gap); }
 .terminal-os .settings-account-popup p { margin: 0 0 var(--ap-kind); }
 .terminal-os .settings-account-login-links { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); margin-bottom: var(--ap-kind); }
-.terminal-os .settings-account-code { font-weight: 600; letter-spacing: 0.08em; white-space: nowrap; }
+.terminal-os .settings-account-code { font-weight: 600; letter-spacing: 0.08em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 @media (max-width: 700px) { .terminal-os [data-cloud-account] :is(.settings-account-login-links > *, .settings-accounts-refresh), .terminal-os .settings-account-join-line :is(.button-secondary, .button-inverted):is(button, a) { min-height: var(--touch-target); } }
 .terminal-os .settings-account-join-list { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: var(--rule); }
 .terminal-os .settings-account-join-line { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-pad-block); padding-block: var(--density-gap); border-bottom: var(--rule); }
