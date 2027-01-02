@@ -45,4 +45,13 @@ test("Places 41 & 44 settings-kernel-program keeps steady height as Skills/Addre
   const after = await measure()
 
   assert.deepEqual(after, before, "settings-kernel-program and skills-design must not resize when content loads")
+
+  // Verify stacked sibling .settings-window sections (e.g. Settings -> Voice DictationSettings + CallAgentSettings) do NOT push the second section a full viewport height down
+  await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}${settingsWindowStyles}</style></head><body>
+    <div class="terminal-os"><div class="settings-view" style="height:640px">
+      <div class="settings-window" id="s1"><div style="height:80px">Voice</div></div>
+      <div class="settings-window" id="s2"><div style="height:80px">Call Agent</div></div>
+    </div></div></body></html>`)
+  const s1H = await page.evaluate(() => Math.round(document.querySelector("#s1")!.getBoundingClientRect().height))
+  assert.ok(s1H < 300, `stacked sibling .settings-window must not expand to full 640px viewport height: got ${s1H}`)
 })
