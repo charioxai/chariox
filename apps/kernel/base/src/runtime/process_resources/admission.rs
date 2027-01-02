@@ -2217,7 +2217,7 @@ pub fn display(argv: &[String]) -> String {
 
 /// The text of a single-quoted shell word, read from after its opening quote. A quote inside it is
 /// written `'"'"'` or `'\''`.
-fn quoted_text(mut rest: &str) -> Option<String> {
+pub(super) fn quoted_text(mut rest: &str) -> Option<String> {
     let mut text = String::new();
     loop {
         let (part, after) = rest.split_once('\'')?;

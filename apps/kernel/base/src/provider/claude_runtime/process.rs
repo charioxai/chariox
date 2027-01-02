@@ -561,7 +561,7 @@ pub fn spawn_claude_child(
             });
         }
     };
-    resources.bind_key(provider_run_id);
+    resources.bind_provider_key(provider_run_id);
     let stdin = stdin.ok_or_else(|| DaemonError::LocalTransport {
         operation,
         message: "Claude Code did not expose stdin".to_string(),

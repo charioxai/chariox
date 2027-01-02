@@ -99,6 +99,11 @@ async fn running_step(label: &str) -> Step {
         agent.id().to_string(),
         run.id().to_string(),
     );
+    // Processes are kept by run, for the whole program: steps side by side need runs of their own.
+    static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+        app.providers_mut().next_run_id();
+    }
     // The step runs as the agent's active turn on a real stub run, as an admitted turn does.
     let provider_run = app
         .launch_provider(
@@ -347,7 +352,7 @@ async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
     owned.note_prompt_tool_output(
         &run,
         Some("toolu-search"),
-        br#"{"id":"toolu-search","tool":"Bash","status":"running","input":{"command":"cat"}}"#,
+        br#"{"id":"toolu-search","tool":"Bash","status":"running","input":{"command":"cat; true"}}"#,
     );
     let later = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
     let cards = || {
@@ -378,7 +383,18 @@ async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
     let raised = cards();
     assert_eq!(raised.len(), 1, "one decision: {raised:?}");
     assert_eq!(raised[0].title(), Some("Command stands still"));
-    assert!(raised[0].message().contains(": cat."), "{raised:?}");
+    assert!(
+        raised[0]
+            .message()
+            .contains("is waiting for a command started "),
+        "{raised:?}"
+    );
+    assert!(
+        raised[0]
+            .message()
+            .contains(" ago: cat. It has done nothing for "),
+        "{raised:?}"
+    );
     let answers = raised[0]
         .choices()
         .iter()
@@ -477,7 +493,7 @@ async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_
     owned.note_prompt_tool_output(
         &run,
         Some("toolu-trial"),
-        br#"{"id":"toolu-trial","tool":"Bash","status":"running","input":{"command":"trial_script.sh"},"output":"booting...\nVERDICT: PASS (trial-2548)\n"}"#,
+        br#"{"id":"toolu-trial","tool":"Bash","status":"running","input":{"command":"while :; do sleep 0.05; done; true"},"output":"booting...\nVERDICT: PASS (trial-2548)\n"}"#,
     );
     let cards = || {
         owned
@@ -531,11 +547,11 @@ async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_
     assert_eq!(raised[0].title(), Some("Command stands still"));
     let message = raised[0].message();
     assert!(
-        message.contains("running for 16 minutes") || message.contains("running for 15 minutes"),
+        message.contains("started 16 minutes ago") || message.contains("started 15 minutes ago"),
         "card must include command age: {message}"
     );
     assert!(
-        message.contains("has produced no output for"),
+        message.contains("It has printed nothing for"),
         "card must explain quiet without output: {message}"
     );
     assert!(
@@ -581,6 +597,100 @@ async fn row2548_low_cpu_hung_command_reports_name_age_and_last_output_and_ends_
     let _ = provider.wait();
 }
 
+/// Row 3125: two calls are open and one process runs. Which call it belongs to cannot be told: the
+/// person hears that it stands still, once, and is not offered to end what may be the other's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn row3125_a_command_whose_process_is_not_certain_is_told_without_an_end() {
+    use std::process::Stdio;
+    let step = running_step("row3125-uncertain").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .expect("agent has a provider run")
+        .id()
+        .to_owned();
+    let mut provider = crate::process_spawn::command("sh")
+        .args(["-c", "read go; cat -v; true"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = crate::runtime::process_resources::PreparedDomain::for_tests()
+        .start(provider.id())
+        .unwrap();
+    domain.bind_provider_key(&run);
+    owned.note_prompt_started(&run);
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    for (id, line) in [("one", "cat $FIRST"), ("two", "cat $SECOND")] {
+        let call = serde_json::json!({
+            "id": id, "tool": "Bash", "status": "running", "input": {"command": line}
+        });
+        owned.note_prompt_tool_output(&run, Some(id), call.to_string().as_bytes());
+    }
+    std::io::Write::write_all(provider.stdin.as_mut().unwrap(), b"go\n").unwrap();
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let later = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let raised = cards();
+    assert_eq!(raised.len(), 1, "one decision: {raised:?}");
+    let message = raised[0].message();
+    assert!(message.contains(" ago: cat $FIRST. "), "{message}");
+    assert!(message.contains("cannot be ended here"), "{message}");
+    let answers = raised[0]
+        .choices()
+        .iter()
+        .map(|choice| choice.id().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["keep_waiting"]);
+
+    // An End that comes in all the same reaches nothing.
+    let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
+        .notice
+        .clone();
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::EndCommand, later)
+        .await
+        .unwrap();
+    assert!(provider.try_wait().unwrap().is_none());
+
+    // One answer is enough, though two calls may be meant.
+    owned
+        .timeout_runtime_interaction(&step.room, raised[0].id())
+        .unwrap();
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::KeepWaiting, later)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(cards().is_empty(), "asked twice about one process");
+    drop(provider.stdin.take());
+    provider.wait().unwrap();
+    owned.clear_prompt_activity(&run);
+    domain.unbind_key(&run);
+}
+
 /// Row 2548: when a running command produces fresh tool output, any "Command stands still" card
 /// clears automatically instead of lingering over active work.
 #[cfg(target_os = "linux")]
@@ -611,7 +721,7 @@ async fn row2548_fresh_tool_output_clears_quiet_command_card() {
     owned.note_prompt_tool_output(
         &run,
         Some("toolu-stream"),
-        br#"{"id":"toolu-stream","tool":"Bash","status":"running","output":"line 1"}"#,
+        br#"{"id":"toolu-stream","tool":"Bash","status":"running","input":{"command":"while :; do sleep 0.05; done"},"output":"line 1"}"#,
     );
     let cards = || {
         owned
@@ -718,3 +828,8 @@ async fn a_visitors_stalled_agent_is_not_replaced_by_one_without_its_walls() {
         agents
     );
 }
+
+#[cfg(target_os = "linux")]
+mod command_identity;
+#[cfg(target_os = "linux")]
+mod every_wait;

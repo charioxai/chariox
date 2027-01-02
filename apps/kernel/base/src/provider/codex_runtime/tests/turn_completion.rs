@@ -1911,3 +1911,45 @@ fn failed_turn_completed_on_usage_limit_finalizes_even_with_active_tool() {
         crate::provider::TurnOutcomeKind::UsageLimit
     );
 }
+
+/// Row 3125: a helper agent works in a turn of its own, whose commands never reach this one. The
+/// wait for it has to stand for them.
+#[test]
+fn row3125_a_wait_for_a_helper_agent_stands_for_its_untold_commands() {
+    let mut active_turn_id = Some("turn-own".to_string());
+    let mut tool_items = BTreeMap::new();
+    let mut chunks = Vec::new();
+    for (turn_id, item) in [
+        (
+            "turn-own",
+            serde_json::json!({"id": "wait-1", "type": "collabAgentToolCall", "tool": "wait",
+                "status": "inProgress", "receiverThreadIds": ["helper"], "agentsStates": {}}),
+        ),
+        (
+            "turn-helper",
+            serde_json::json!({"id": "command-1", "type": "commandExecution",
+                "status": "inProgress", "command": "npm test"}),
+        ),
+    ] {
+        apply_notification(
+            CodexNotification::TurnScoped {
+                turn_id: turn_id.to_string(),
+                notification: Box::new(CodexNotification::ItemStarted { item }),
+            },
+            &mut active_turn_id,
+            &mut CodexTurnTracker::default(),
+            &mut BTreeMap::new(),
+            &mut tool_items,
+            &mut chunks,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut false,
+            &mut None,
+            &mut None,
+        );
+    }
+    assert_eq!(chunks.len(), 1, "the helper's own command is not told");
+    let mut prompt = crate::app::ActivePromptState::default();
+    prompt.observe_provider_tool(None, &chunks[0].bytes);
+    assert_eq!(prompt.open_tools().unwrap().len(), 1);
+}
