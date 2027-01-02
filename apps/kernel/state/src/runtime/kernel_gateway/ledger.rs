@@ -292,8 +292,12 @@ impl GatewayLedger {
                                     || fingerprint.command_type() != "interaction.respond"));
                         if exclude_details {
                             stored_of(&Ok(completed_without_details(response)))
-                        } else {
+                        } else if compact_writes {
                             stored_of(&Ok(response.clone()))
+                        } else {
+                            let mut compact_receipt = response.clone();
+                            super::write_receipt::compact(&mut compact_receipt);
+                            stored_of(&Ok(compact_receipt))
                         }
                     }
                     Err(failure) if failure.retryable => {

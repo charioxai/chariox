@@ -3,7 +3,7 @@
 //! OS admission and grant checks for the Unix websocket transport.
 use super::*;
 use crate::runtime::command::KernelCaller;
-use crate::runtime::kernel_access::{Refusal, process::ProcessIdentity};
+use crate::runtime::kernel_access::{process::ProcessIdentity, Refusal};
 
 /// Local Unix-socket header carrying a covered scheduled job credential.
 /// Accepted only over `ws+unix://` alongside same-UID `SO_PEERCRED`; rejected on TCP.
@@ -1412,12 +1412,12 @@ mod tests {
     use tokio_tungstenite::{
         client_async,
         tungstenite::{
-            Error as WebSocketError,
             client::IntoClientRequest,
             http::{
-                HeaderValue,
                 header::{AUTHORIZATION, ORIGIN},
+                HeaderValue,
             },
+            Error as WebSocketError,
         },
     };
 
@@ -1473,7 +1473,7 @@ mod tests {
 
         let (mut socket, _) = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio_tungstenite::client_async("ws://localhost/", client),
+            client_async("ws://localhost/", client),
         )
         .await
         .expect("handshake should not hang")
@@ -1656,7 +1656,7 @@ mod tests {
 
         let (mut socket, _) = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio_tungstenite::client_async("ws://localhost/", client),
+            client_async("ws://localhost/", client),
         )
         .await
         .expect("handshake should not hang")
@@ -1681,7 +1681,7 @@ mod tests {
 
         let (mut socket, _) = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio_tungstenite::client_async("ws://localhost/", client),
+            client_async("ws://localhost/", client),
         )
         .await
         .expect("handshake should not hang")
@@ -1813,8 +1813,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn granted_status_and_request_cover_local_and_hosted_gateway_kernels_without_leaking_to_uncovered()
-     {
+    async fn granted_status_and_request_cover_local_and_hosted_gateway_kernels_without_leaking_to_uncovered(
+    ) {
         let (app, own_daemon_id) = hosted_test_app_with_gateway_inventory();
         let (runtime, router, admission) = transport_parts_from_app(app);
         // Use the test harness parent PID as the external OS peer so it is not the kernel
@@ -1833,7 +1833,7 @@ mod tests {
         ));
         let (mut socket, _) = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio_tungstenite::client_async("ws://localhost/", client),
+            client_async("ws://localhost/", client),
         )
         .await
         .expect("handshake should not hang")
@@ -1962,8 +1962,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owners_agent_reach_status_lists_covered_kernels_and_refuses_redundant_requests_as_already_granted()
-     {
+    async fn owners_agent_reach_status_lists_covered_kernels_and_refuses_redundant_requests_as_already_granted(
+    ) {
         let (app, own_daemon_id) = hosted_test_app_with_gateway_inventory();
         let me = crate::runtime::kernel_access::process::inspect(std::process::id())
             .unwrap()
@@ -2032,7 +2032,7 @@ mod tests {
         ));
         let (mut socket, _) = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio_tungstenite::client_async("ws://localhost/", client),
+            client_async("ws://localhost/", client),
         )
         .await
         .expect("handshake should not hang")
@@ -2101,8 +2101,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoked_self_hosted_pairing_is_excluded_from_status_and_not_treated_as_already_granted()
-     {
+    async fn revoked_self_hosted_pairing_is_excluded_from_status_and_not_treated_as_already_granted(
+    ) {
         let mut config = crate::DaemonConfig::for_tests();
         config.machine_name_for_tests = Some("laptop".into());
         let own_daemon_id = config.daemon_id.clone();
@@ -2156,7 +2156,7 @@ mod tests {
         ));
         let (mut socket, _) = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio_tungstenite::client_async("ws://localhost/", client),
+            client_async("ws://localhost/", client),
         )
         .await
         .expect("handshake should not hang")
@@ -2408,7 +2408,7 @@ mod tests {
 
         let (mut socket, _) = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio_tungstenite::client_async("ws://localhost/", client),
+            client_async("ws://localhost/", client),
         )
         .await
         .expect("handshake should not hang")
@@ -3453,6 +3453,12 @@ wait
         (runtime, router, admission)
     }
 
+    fn compacted_receipt(response: &Value) -> Value {
+        let mut expected = response.clone();
+        crate::runtime::kernel_gateway::write_receipt::compact(&mut expected);
+        expected
+    }
+
     #[tokio::test]
     async fn row3296_external_agent_all_mutating_kinds_run_once_conflict_and_survive_restart() {
         let root = crate::test_support::TestTempDir::new("row3296-all-kinds");
@@ -3503,14 +3509,23 @@ wait
             create_req.clone(),
         )
         .await;
-        assert_eq!(
-            created_1["response"], created_2["response"],
-            "repeat from second CLI subprocess must return first CreateSession answer"
-        );
         let session_id = created_1["response"]["SessionCreated"]["session"]["id"]
             .as_str()
             .unwrap()
             .to_owned();
+        assert_eq!(
+            created_2["response"],
+            compacted_receipt(&created_1["response"]),
+            "repeat from second CLI subprocess must return compacted first CreateSession receipt"
+        );
+        assert_eq!(
+            created_2["response"]["SessionCreated"]["session_id"], session_id,
+            "compacted CreateSession receipt must keep session_id"
+        );
+        assert!(
+            created_2["response"]["SessionCreated"]["session"].is_null(),
+            "compacted CreateSession receipt must drop full session snapshot"
+        );
         let sessions = send_unix_request_as_peer(
             Arc::clone(&runtime),
             Arc::clone(&router),
@@ -3658,8 +3673,9 @@ wait
         )
         .await;
         assert_eq!(
-            prompt_1["response"], prompt_2["response"],
-            "SubmitPrompt repeat must replay the first answer"
+            prompt_2["response"],
+            compacted_receipt(&prompt_1["response"]),
+            "SubmitPrompt repeat must replay the compacted first receipt"
         );
         let prompt_conflict = send_unix_request_as_peer(
             Arc::clone(&runtime),
@@ -3713,9 +3729,12 @@ wait
         )
         .await;
         assert_eq!(
-            (steer_1["response"].clone(), steer_1["error"].clone()),
+            (
+                compacted_receipt(&steer_1["response"]),
+                steer_1["error"].clone()
+            ),
             (steer_2["response"].clone(), steer_2["error"].clone()),
-            "SteerActivePrompt repeat must replay the exact first outcome"
+            "SteerActivePrompt repeat must replay the compacted first outcome"
         );
 
         // 4. Commands: RunCommand(ExecOpen) and RunCommand(JobRun) across two CLI subprocesses.
@@ -3847,8 +3866,9 @@ wait
         )
         .await;
         assert_eq!(
-            replayed_after_restart["response"], created_1["response"],
-            "after restart within 24h, same grant + same command_id must return the first answer"
+            replayed_after_restart["response"],
+            compacted_receipt(&created_1["response"]),
+            "after restart within 24h, same grant + same command_id must return the compacted first receipt"
         );
         restarted_router
             .runtime_state()
@@ -3922,7 +3942,10 @@ wait
         let second_reply = second_reply.unwrap();
         assert!(first_reply["error"].is_null(), "{first_reply}");
         assert!(second_reply["error"].is_null(), "{second_reply}");
-        assert_eq!(first_reply["response"], second_reply["response"]);
+        assert_eq!(
+            second_reply["response"],
+            compacted_receipt(&first_reply["response"])
+        );
         let listed = send_unix_request_as_peer(
             Arc::clone(&runtime),
             Arc::clone(&router),
@@ -4338,7 +4361,15 @@ wait
             prompt_replayed["error"].is_null(),
             "SubmitPrompt replay after restart must not fail with attachment_not_found: {prompt_replayed}"
         );
-        assert_eq!(prompt_replayed["response"], prompt_1["response"]);
+        assert_eq!(
+            prompt_replayed["response"],
+            compacted_receipt(&prompt_1["response"]),
+            "SubmitPrompt replay must return compacted receipt: {prompt_replayed}"
+        );
+        assert_eq!(
+            prompt_replayed["response"]["PromptSubmitted"]["session_id"], session_id,
+            "SubmitPrompt replay receipt must keep session_id: {prompt_replayed}"
+        );
 
         // DetachFromSession twice with the same command_id: attachment is gone on the second call,
         // so the repeat must replay the first SessionDetached receipt.
