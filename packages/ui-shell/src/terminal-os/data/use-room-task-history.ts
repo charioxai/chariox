@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState, useSyncExternalStore } from "react"
-import { finishedRoomWorkResource, retryDelayAfter, withRetryJitter, type Navigator, type RoomSession } from "@chariox/terminal-domain"
+import { finishedRoomWorkResource, type Navigator, type RoomSession } from "@chariox/terminal-domain"
+import { pollDone, pollWhileVisible } from "../visible-poll.js"
 import { useDataStore } from "./data-context.js"
 import { useResource } from "./use-resource.js"
 
 export type TaskHistoryRoom = Pick<RoomSession, "kernelId" | "roomId" | "knownSessionState"> & {
   readonly state: Pick<RoomSession["state"], "subscribe">
 }
+
+const HISTORY_RETRY_FLOOR_MS = 1_000
 
 const completedRevisionCache = new WeakMap<readonly unknown[], string>()
 
@@ -40,8 +43,6 @@ function useFinishedPage(navigator: Navigator, room: TaskHistoryRoom, before: nu
   useEffect(() => {
     if (!enabled) return
     let current = true
-    let failures = 0
-    let timer: ReturnType<typeof setTimeout> | undefined
     setLoading(true)
     setFailed(false)
     const params = { roomId }
@@ -78,17 +79,23 @@ function useFinishedPage(navigator: Navigator, room: TaskHistoryRoom, before: nu
       store.put(finishedRoomWorkResource, kernelId, params, [...byId.values()])
       setNext(page.cursor)
     }
-    const attempt = () => {
-      void read().catch(() => {
-        if (!current) return
+    const stop = pollWhileVisible(async () => {
+      try {
+        await read()
+        if (current) setLoading(false)
+        return pollDone
+      } catch (error) {
+        if (!current) return pollDone
+        setLoading(false)
         // Keep the loaded rows visible while retrying a completion refresh. Each revision owns its retry.
         if (before === null && store.view(finishedRoomWorkResource, kernelId, params).state === "data") {
-          timer = setTimeout(attempt, withRetryJitter(retryDelayAfter(++failures)))
-        } else setFailed(true)
-      }).finally(() => { if (current) setLoading(false) })
-    }
-    attempt()
-    return () => { current = false; clearTimeout(timer) }
+          throw error
+        }
+        setFailed(true)
+        return pollDone
+      }
+    }, { intervalMs: HISTORY_RETRY_FLOOR_MS })
+    return () => { current = false; stop() }
   }, [store, navigator, kernelId, roomId, before, revision, retry, enabled])
 
   return { next, loading, failed }

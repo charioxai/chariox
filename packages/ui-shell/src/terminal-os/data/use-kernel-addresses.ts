@@ -3,7 +3,7 @@
 // Settings > Addresses (Row 1998): reads every HTTP address on the selected kernel through the data layer,
 // keeps remembered rows visible across reloads/re-opens, and toggles on/off optimistically with visible rollback.
 import { useEffect, useRef } from "react"
-import { retryDelayAfter, withheldByDeviceLock, withRetryJitter, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { withheldByDeviceLock, type KernelId, type Navigator } from "@chariox/terminal-domain"
 // Deep import from dist: stays in the lazy Settings chunk, off the first load.
 import {
   fetchKernelAddresses,
@@ -11,9 +11,12 @@ import {
   setKernelAddressEnabled,
   type KernelAddress,
 } from "@chariox/terminal-domain/dist/room/kernel-addresses.js"
+import { pollDone, pollWhileVisible } from "../visible-poll.js"
 import { useDataStore } from "./data-context.js"
 import { useResource } from "./use-resource.js"
 import { formatRollbackReason, useKeyedAction } from "./use-action.js"
+
+const ADDRESS_RETRY_FLOOR_MS = 1_000
 
 const rowKey = (row: KernelAddress) => `${row.sessionId}/${row.id}`
 
@@ -35,22 +38,21 @@ export function useKernelAddresses(navigator: Navigator, kernelId: KernelId | nu
   useEffect(() => {
     if (!kernelId) return
     let active = true
-    let failures = 0
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const load = () => {
+    const stop = pollWhileVisible(async () => {
       const seq = mutationSeqRef.current
-      void fetchKernelAddresses(navigator, kernelId).then(rows => {
-        if (!active || seq !== mutationSeqRef.current || inFlightMutationsRef.current > 0) return
-        failures = 0
-        store.put(kernelAddressesResource, kernelId, undefined, rows)
-      }).catch(error => {
-        if (!active || withheldByDeviceLock(error)) return
-        // Background read failure stays silent: keep last-known rows and retry with jittered backoff.
-        timer = setTimeout(load, withRetryJitter(retryDelayAfter(++failures)))
-      })
-    }
-    load()
-    return () => { active = false; clearTimeout(timer) }
+      try {
+        const rows = await fetchKernelAddresses(navigator, kernelId)
+        if (active && seq === mutationSeqRef.current && inFlightMutationsRef.current === 0) {
+          store.put(kernelAddressesResource, kernelId, undefined, rows)
+        }
+        return pollDone
+      } catch (error) {
+        if (!active || withheldByDeviceLock(error)) return pollDone
+        // Background read failure stays silent: keep last-known rows and retry with jittered backoff while visible.
+        throw error
+      }
+    }, { intervalMs: ADDRESS_RETRY_FLOOR_MS })
+    return () => { active = false; stop() }
   }, [store, navigator, kernelId])
 
   const rows = view.state === "data" ? view.data : null
