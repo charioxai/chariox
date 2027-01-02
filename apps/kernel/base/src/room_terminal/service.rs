@@ -151,6 +151,8 @@ fn compute_watch_stamp(
     root: &std::path::Path,
     skipped_keys: &std::collections::BTreeSet<String>,
 ) -> RecoveryWatchStamp {
+    let watch_root =
+        skipped_keys.is_empty() || skipped_keys.iter().any(|key| key.starts_with("__"));
     let skipped = skipped_keys
         .iter()
         .filter(|key| !key.starts_with("__"))
@@ -161,7 +163,7 @@ fn compute_watch_stamp(
         })
         .collect();
     RecoveryWatchStamp {
-        root: path_meta_stamp(root),
+        root: watch_root.then(|| path_meta_stamp(root)).flatten(),
         skipped,
     }
 }
@@ -205,6 +207,7 @@ pub struct State {
     pub terminals: BTreeMap<String, Arc<TerminalOwner>>,
     pub shutdown: bool,
     closed_during_recovery: std::collections::BTreeSet<String>,
+    ended_scopes_during_recovery: std::collections::BTreeSet<TerminalScope>,
 }
 
 impl RoomTerminalService {
@@ -250,8 +253,11 @@ impl RoomTerminalService {
                 .into_iter()
                 .map(|handover| (handover.terminal_id.clone(), handover))
                 .collect();
-            let report = store
-                .recover_resilient(&handovers.keys().cloned().collect(), &mut logged_unreadable);
+            let report = store.recover_resilient(
+                &handovers.keys().cloned().collect(),
+                &Default::default(),
+                &mut logged_unreadable,
+            );
             let mut degraded = report.is_degraded();
             let mut skipped_keys = report.skipped_keys;
             let (mut terminals, unadopted) = Self::adopt(report.records, handovers);
@@ -274,7 +280,11 @@ impl RoomTerminalService {
         };
         #[cfg(not(unix))]
         let (terminals, recovery_pending, skipped_keys) = {
-            let report = store.recover_resilient(&Default::default(), &mut logged_unreadable);
+            let report = store.recover_resilient(
+                &Default::default(),
+                &Default::default(),
+                &mut logged_unreadable,
+            );
             let degraded = report.is_degraded();
             let skipped_keys = report.skipped_keys;
             let terminals = report
@@ -299,6 +309,7 @@ impl RoomTerminalService {
                     terminals,
                     shutdown: false,
                     closed_during_recovery: std::collections::BTreeSet::new(),
+                    ended_scopes_during_recovery: std::collections::BTreeSet::new(),
                 }),
                 lifecycle: Mutex::new(()),
                 store,
@@ -376,22 +387,29 @@ impl RoomTerminalService {
         {
             return;
         }
-        let skip_ids: std::collections::BTreeSet<String> = {
+        let (skip_ids, ended_scopes): (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<TerminalScope>,
+        ) = {
             let state = self.lock();
             if state.shutdown {
                 return;
             }
-            state
-                .terminals
-                .keys()
-                .chain(state.closed_during_recovery.iter())
-                .cloned()
-                .collect()
+            (
+                state
+                    .terminals
+                    .keys()
+                    .chain(state.closed_during_recovery.iter())
+                    .cloned()
+                    .collect(),
+                state.ended_scopes_during_recovery.clone(),
+            )
         };
-        let report = self
-            .inner
-            .store
-            .recover_resilient(&skip_ids, &mut retry.logged_unreadable);
+        let report = self.inner.store.recover_resilient(
+            &skip_ids,
+            &ended_scopes,
+            &mut retry.logged_unreadable,
+        );
         let degraded = report.is_degraded();
         let next_stamp = compute_watch_stamp(self.inner.store.root(), &report.skipped_keys);
         retry.last_attempt = Instant::now();
@@ -405,7 +423,9 @@ impl RoomTerminalService {
             return;
         }
         for record in report.records {
-            if state.closed_during_recovery.contains(&record.terminal_id) {
+            if state.closed_during_recovery.contains(&record.terminal_id)
+                || state.ended_scopes_during_recovery.contains(&record.scope)
+            {
                 continue;
             }
             state
@@ -420,6 +440,7 @@ impl RoomTerminalService {
         }
         if !degraded {
             state.closed_during_recovery.clear();
+            state.ended_scopes_during_recovery.clear();
             self.inner.recovery_pending.store(false, Ordering::Release);
         }
     }
@@ -1069,6 +1090,10 @@ impl RoomTerminalService {
                 .lock()
                 .expect("terminal lifecycle poisoned");
             let mut state = self.lock();
+            let recovery_pending = self.inner.recovery_pending.load(Ordering::Acquire);
+            if recovery_pending {
+                state.ended_scopes_during_recovery.insert(scope.clone());
+            }
             let ids: Vec<_> = state
                 .terminals
                 .iter()
@@ -1081,6 +1106,9 @@ impl RoomTerminalService {
                         .terminals
                         .remove(&id)
                         .expect("selected terminal exists");
+                    if recovery_pending {
+                        state.closed_during_recovery.insert(id.clone());
+                    }
                     (id, owner)
                 })
                 .collect::<Vec<_>>()

@@ -401,6 +401,103 @@ async fn row2904_unchanged_damaged_file_throttles_rescans_and_preserves_open_clo
 }
 
 #[test]
+fn row2904_ended_room_terminals_stay_gone_across_recovery_retries() {
+    crate::test_support::isolated_env_test!();
+    let (root, mut config, room_ended, terminals_root, _) =
+        prepare_kernel_with_room("r2904-ended-room-recovery");
+    let room_other = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let (session, _) = KernelSessionService::new(&mut app)
+            .create_session(root.session_request())
+            .unwrap();
+        config = app.config.clone();
+        session.id().to_owned()
+    };
+
+    std::fs::create_dir_all(&terminals_root).unwrap();
+    let ended_good_path = terminals_root.join("term-ended-good.json");
+    let ended_bad_path = terminals_root.join("term-ended-bad.json");
+    let other_bad_path = terminals_root.join("term-other-bad.json");
+    std::fs::write(
+        &ended_good_path,
+        valid_terminal_json("term-ended-good", &room_ended),
+    )
+    .unwrap();
+    std::fs::write(
+        &ended_bad_path,
+        b"{\"terminal_id\": \"term-ended-bad\", brok",
+    )
+    .unwrap();
+    std::fs::write(
+        &other_bad_path,
+        b"{\"terminal_id\": \"term-other-bad\", brok",
+    )
+    .unwrap();
+
+    let app = DaemonApp::bootstrap(config).unwrap();
+    let terminals = app.room_terminals();
+    assert!(terminals.recovery_notice().is_some());
+    assert_eq!(
+        terminals
+            .list(TerminalScope::Room(room_ended.clone()))
+            .len(),
+        1
+    );
+    assert!(terminals
+        .list(TerminalScope::Room(room_other.clone()))
+        .is_empty());
+
+    // (1) End `room_ended` while recovery is pending, and simulate the race window
+    // where its record is still on disk when a retry runs before `store.remove`.
+    terminals.end_scope(TerminalScope::Room(room_ended.clone()));
+    assert!(
+        !ended_good_path.exists(),
+        "end_scope must remove the ended Room's terminal file from disk"
+    );
+    std::fs::write(
+        &ended_good_path,
+        valid_terminal_json("term-ended-good", &room_ended),
+    )
+    .unwrap();
+
+    // (2) Make `room_ended`'s previously unreadable file readable after the Room ended.
+    std::fs::write(
+        &ended_bad_path,
+        valid_terminal_json("term-ended-bad", &room_ended),
+    )
+    .unwrap();
+    // (3) Make `room_other`'s previously unreadable file readable; this one must recover.
+    std::fs::write(
+        &other_bad_path,
+        valid_terminal_json("term-other-bad", &room_other),
+    )
+    .unwrap();
+
+    let other_listed = terminals.list(TerminalScope::Room(room_other.clone()));
+    assert_eq!(
+        other_listed.len(),
+        1,
+        "another Room's repaired terminal must still recover"
+    );
+    assert_eq!(other_listed[0].terminal_id, "term-other-bad");
+    assert!(
+        terminals
+            .list(TerminalScope::Room(room_ended.clone()))
+            .is_empty(),
+        "ended Room's terminals must stay gone after recovery retries"
+    );
+    assert!(
+        !ended_good_path.exists(),
+        "ended Room's racing terminal file must be removed from disk"
+    );
+    assert!(
+        !ended_bad_path.exists(),
+        "ended Room's newly readable terminal file must be removed from disk"
+    );
+    assert_eq!(terminals.recovery_notice(), None);
+}
+
+#[test]
 fn row2906_deferred_recovery_catches_up_removals_and_defaults() {
     crate::test_support::isolated_env_test!();
     let (root, config, _, _, accounts_path) = prepare_kernel_with_room("r2906-deferred-steps");

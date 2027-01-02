@@ -148,8 +148,33 @@ impl KernelRuntimeState {
                 .provider_account_profile_registry()
                 .try_reload_if_unreadable();
         }
-        let terminal_body = self.owned.room_terminals.recovery_notice();
-        let accounts_body = self.provider_account_profile_registry().unreadable_notice();
+        let terminal_title = crate::session::runtime_card_copy(
+            "notify_person_notice_origin_agent",
+            "room_terminals_unreadable_title",
+        )
+        .unwrap_or("Some saved terminals could not be loaded");
+        let terminal_body = self.owned.room_terminals.recovery_notice().map(|fallback| {
+            crate::session::runtime_card_copy(
+                "notify_person_notice_origin_agent",
+                "room_terminals_unreadable_body",
+            )
+            .unwrap_or(fallback)
+        });
+        let accounts_title = crate::session::runtime_card_copy(
+            "notify_person_notice_origin_agent",
+            "provider_accounts_unreadable_title",
+        )
+        .unwrap_or("Saved provider accounts could not be read");
+        let accounts_body = self
+            .provider_account_profile_registry()
+            .unreadable_notice()
+            .map(|fallback| {
+                crate::session::runtime_card_copy(
+                    "notify_person_notice_origin_agent",
+                    "provider_accounts_unreadable_body",
+                )
+                .unwrap_or(fallback)
+            });
         let owner = self.provider_account_authority_owner_user_id(&self.kernel_owner_user_id());
         let kernel_id = self.provider_login_kernel_id();
         let now = unix_epoch_ms();
@@ -165,7 +190,7 @@ impl KernelRuntimeState {
             &kernel_id,
             &owner,
             "room_terminals_unreadable",
-            "Some saved terminals could not be loaded",
+            terminal_title,
             terminal_body,
             now,
         ) | StartupRecoveryCards::sync_slot(
@@ -173,7 +198,7 @@ impl KernelRuntimeState {
             &kernel_id,
             &owner,
             "provider_accounts_unreadable",
-            "Saved provider accounts could not be read",
+            accounts_title,
             accounts_body,
             now,
         );
@@ -447,5 +472,34 @@ mod tests {
             "clearing the recovery notice must notify open Inbox clients"
         );
         assert!(startup_recovery_cards(&runtime, &owner).is_empty());
+    }
+
+    #[test]
+    fn startup_recovery_card_copy_is_registered() {
+        let registry: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../../docs/runtime-card-types.json"
+        ))
+        .unwrap();
+        let copy = registry
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["type"] == "notify_person_notice_origin_agent")
+            .map(|entry| &entry["copy"])
+            .expect("notify_person_notice_origin_agent is registered");
+        for key in [
+            "room_terminals_unreadable_title",
+            "room_terminals_unreadable_body",
+            "provider_accounts_unreadable_title",
+            "provider_accounts_unreadable_body",
+        ] {
+            let expected = copy[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} must be registered in runtime-card-types.json"));
+            assert_eq!(
+                crate::session::runtime_card_copy("notify_person_notice_origin_agent", key),
+                Some(expected)
+            );
+        }
     }
 }

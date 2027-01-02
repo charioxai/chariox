@@ -467,7 +467,11 @@
       "phone_may_sign_in_body": "If this was not you, turn it off in Settings, Machines.",
       "phone_sign_in_dismissed_by": "Dismissed by {agent}.",
       "phone_sign_in_snoozed_by": "Snoozed by {agent}.",
-      "phone_sign_in_agent_unknown": "an agent"
+      "phone_sign_in_agent_unknown": "an agent",
+      "room_terminals_unreadable_title": "Some saved terminals could not be loaded",
+      "room_terminals_unreadable_body": "Some saved terminals could not be read and were left untouched on disk. Restore or move the unreadable entry, and they will reappear automatically.",
+      "provider_accounts_unreadable_title": "Saved provider accounts could not be read",
+      "provider_accounts_unreadable_body": "Saved provider accounts could not be read, so account access is closed while the file stays untouched. Restore or fix the file, and accounts will return automatically."
     }
   },
   {

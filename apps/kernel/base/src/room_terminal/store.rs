@@ -113,6 +113,7 @@ impl TerminalStore {
     pub fn recover_resilient(
         &self,
         handed_over: &std::collections::BTreeSet<String>,
+        ended_scopes: &std::collections::BTreeSet<TerminalScope>,
         logged: &mut std::collections::BTreeSet<String>,
     ) -> RecoveryReport {
         let mut skipped_keys = std::collections::BTreeSet::new();
@@ -203,6 +204,20 @@ impl TerminalStore {
                     continue;
                 }
             };
+            if ended_scopes.contains(&record.scope) {
+                if let Err(error) = self.remove(&record.terminal_id) {
+                    skipped_files += 1;
+                    skipped_keys.insert(file_key.clone());
+                    if logged.insert(file_key) {
+                        crate::logging::error_with_fields(
+                            "room_terminal.recover",
+                            "ended scope terminal record could not be removed; will retry",
+                            serde_json::json!({ "reason": error.to_string() }),
+                        );
+                    }
+                }
+                continue;
+            }
             let ended_by_restart =
                 record.ended.is_none() && !handed_over.contains(&record.terminal_id);
             if ended_by_restart {
@@ -325,7 +340,11 @@ mod tests {
         let store = TerminalStore::new(root.path().to_path_buf()).unwrap();
 
         let records = store
-            .recover_resilient(&Default::default(), &mut Default::default())
+            .recover_resilient(
+                &Default::default(),
+                &Default::default(),
+                &mut Default::default(),
+            )
             .records;
         let [record] = records.as_slice() else {
             panic!("the pre-L12 terminal was not recovered");
@@ -341,7 +360,11 @@ mod tests {
         assert_eq!(stored["ended"]["reason"], "kernel_restarted");
         assert_eq!(
             store
-                .recover_resilient(&Default::default(), &mut Default::default())
+                .recover_resilient(
+                    &Default::default(),
+                    &Default::default(),
+                    &mut Default::default(),
+                )
                 .records
                 .len(),
             1
@@ -356,7 +379,11 @@ mod tests {
         fs::write(&path, body).unwrap();
 
         let store = TerminalStore::new(root.path().to_path_buf()).unwrap();
-        let report = store.recover_resilient(&Default::default(), &mut Default::default());
+        let report = store.recover_resilient(
+            &Default::default(),
+            &Default::default(),
+            &mut Default::default(),
+        );
         assert!(report.records.is_empty());
         assert_eq!(report.skipped_files, 1);
         assert!(!report.root_unreadable);
