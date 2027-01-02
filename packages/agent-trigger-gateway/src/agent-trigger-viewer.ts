@@ -28,4 +28,4 @@ view.show(JSON.parse(document.querySelector("#initial-conversation")!.textConten
 const events = new EventSource(base + "events")
 events.addEventListener("conversation", event => view.show(JSON.parse((event as MessageEvent).data)))
 events.addEventListener("offline", () => view.unreachable("agent offline"))
-events.onerror = () => { document.querySelector<HTMLElement>("#status")!.textContent = "Reconnecting…" }
+events.onerror = () => view.status("Reconnecting…")

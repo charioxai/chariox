@@ -17,7 +17,7 @@ export type TriggerPageSource = {
   /** The words for a closed message box are for somebody who does not own the agent. */
   stranger?: boolean
 }
-export type TriggerPageView = { show(value: Conversation): void; unreachable(why: string): void }
+export type TriggerPageView = { show(value: Conversation): void; status(words: string): void; unreachable(why: string): void }
 
 export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
   const output = document.querySelector<HTMLElement>("#conversation")!
@@ -153,6 +153,7 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
       if (!shown) output.scrollTop = output.scrollHeight
       shown = true
     },
+    status: setStatus,
     unreachable(why) {
       setStatus("Not reachable")
       if (why && why !== "Not reachable" && why !== "agent offline") { tell(why); unreachableShown = true }

@@ -120,6 +120,16 @@ test("row 2091: visitor page hides idle, shows Writing... or Not reachable, and 
   assert.equal(part("#status").textContent, "Not reachable")
   assert.equal(part("#status").hidden, false)
   assert.equal(part("#notice").textContent, "The agent's machine cannot be reached now.")
+
+  // Reconnecting after SSE disconnect while idle must unhide #status, and next idle snapshot hides it again.
+  view.show(page())
+  assert.equal(part("#status").hidden, true)
+  view.status("Reconnecting…")
+  assert.equal(part("#status").textContent, "Reconnecting…")
+  assert.equal(part("#status").hidden, false)
+  view.show(page())
+  assert.equal(part("#status").textContent, "")
+  assert.equal(part("#status").hidden, true)
 })
 
 test("row 2091: hosted page uses Room typography, padded visitor bubble, and Room prompt bar with round send button", async () => {

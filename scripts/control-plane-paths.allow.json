@@ -138,6 +138,14 @@
     "seam": "event gateway"
   },
   {
+    "path": "/v1/agent-trigger-addresses",
+    "callers": [
+      "apps/kernel/base/src/runtime/cloud_api_client/agent_trigger_address.rs"
+    ],
+    "why": "the connected service owns public agent trigger web addresses and visitor ticket admission; the kernel registers open/closed state for its triggers",
+    "seam": "public agent trigger address"
+  },
+  {
     "path": "/v1/authorizations",
     "callers": [
       "apps/kernel/state/src/runtime/event_catalog_control.rs",
