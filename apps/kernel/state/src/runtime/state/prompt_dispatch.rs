@@ -1228,6 +1228,23 @@ impl KernelRuntimeState {
             crate::session::PromptSubmissionOutcome::Queued { prompt } => {
                 let session_id = submission.session.id();
                 let agent_id = prompt.target_agent_id();
+                if let Some(reason) = self.owned.agent_moves.agent_pause_notice(agent_id) {
+                    if self
+                        .owned
+                        .agent_moves
+                        .note_pause_notice_shown(prompt.id(), reason)
+                    {
+                        self.owned.record_notice_for_agent(
+                            session_id,
+                            None,
+                            Some(agent_id),
+                            self.owned
+                                .attachment_store
+                                .list_session_attachment_ids(session_id),
+                            reason,
+                        );
+                    }
+                }
                 // Completion may race the queue mutation. Retry on the current
                 // route when that Move has already released its barrier.
                 if !parked_by_caller

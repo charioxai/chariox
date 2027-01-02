@@ -311,11 +311,20 @@ impl DaemonApp {
         if config.user_config.credential_vault.backend
             == crate::config::CredentialVaultBackend::CharioxEncrypted
         {
-            crate::secret::restore_transferred_vault_unlock(
+            if let Err(error) = crate::secret::restore_transferred_vault_unlock(
                 &config.user_config.credential_vault.path,
                 &config.daemon_id,
                 &config.relay_private_key,
-            )?;
+            ) {
+                crate::logging::warn_with_fields(
+                    "credential_vault",
+                    "Transferred Chariox vault key could not be read at startup; the file was left untouched",
+                    serde_json::json!({
+                        "path": config.user_config.credential_vault.path,
+                        "reason": error.to_string(),
+                    }),
+                );
+            }
             if let Err(error) = crate::secret::restore_vault_unlock_at_start(
                 &config.user_config.credential_vault.path,
                 &config.daemon_id,
@@ -383,7 +392,12 @@ impl DaemonApp {
             )?;
         let managed_context_root = config.private_runtime_state_root();
         let agent_moves =
-            crate::agent_move::AgentMoveStore::open(managed_context_root.join("agent-moves"))?;
+            crate::agent_move::AgentMoveStore::open(managed_context_root.join("agent-moves"));
+        if agent_moves.has_unidentified_damage() {
+            let prior = crate::app::remote_lease::load_pre_boot_remote_agent_keys(&durable_state)
+                .map_err(|_| ());
+            agent_moves.note_pre_boot_remote_agents(prior);
+        }
         // The same parent the transfer bridge publishes development copies under.
         if let Some(state_root) = config.durable_state_path().parent() {
             crate::managed_context::development::register_transfer_workspaces_parent(
@@ -422,9 +436,9 @@ impl DaemonApp {
             });
         }
         let managed_context_outbound =
-            crate::managed_context::outbound_service::ManagedContextOutboundOperationStore::open(
+            crate::managed_context::outbound_service::ManagedContextOutboundOperationStore::open_for_startup(
                 managed_context_root.join("managed-context-outbound"),
-            )?;
+            );
         crate::logging::info_with_fields(
             "daemon.startup",
             "durable state store opened",
@@ -484,7 +498,9 @@ impl DaemonApp {
             upper_bundle.restore_workflow_publication_tunnels;
         let mut app = Self {
             agents: AgentServiceStore::new(
-                AgentService::new().with_durable_state(durable_state.clone()),
+                AgentService::new()
+                    .with_move_recovery(&agent_moves)
+                    .with_durable_state(durable_state.clone()),
             ),
             attachments: AttachmentServiceStore::new(AttachmentService::new()),
             pty: PtyManager::new(),
@@ -1670,6 +1686,27 @@ mod tests {
     }
 
     #[test]
+    fn row2909_failed_outbound_cleanup_does_not_block_bootstrap_and_keeps_files() {
+        let state_dir = TestTempDir::new("row2909-outbound-cleanup");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        let outbound_root = config
+            .private_runtime_state_root()
+            .join("managed-context-outbound");
+        crate::managed_context::outbound_service::create_private_directory(&outbound_root)
+            .expect("create outbound root");
+        let unresolved = outbound_root.join("bad.entry");
+        std::fs::write(&unresolved, b"keep-old-artifact").expect("seed unresolved entry");
+
+        let _app = DaemonApp::bootstrap(config)
+            .expect("failed startup cleanup of old outgoing transfers must not block startup");
+        assert_eq!(
+            std::fs::read(&unresolved).expect("unresolved entry must remain untouched"),
+            b"keep-old-artifact"
+        );
+    }
+
+    #[test]
     fn row2908_remote_lease_worker_still_refuses_corrupt_incoming_transfer_list() {
         let state_dir = TestTempDir::new("row2908-lease-worker");
         let mut config = DaemonConfig::for_tests();
@@ -2098,5 +2135,118 @@ mod tests {
             "second startup must still keep incoming transfers disabled"
         );
         assert!(root_file.join("repair-required.json").exists());
+    }
+
+    #[test]
+    fn row2909_damaged_outbound_root_file_is_kept_beside_and_bootstrap_starts() {
+        let state_dir = TestTempDir::new("row2909-outbound-file");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        let outbound_root = config
+            .private_runtime_state_root()
+            .join("managed-context-outbound");
+        std::fs::write(&outbound_root, b"old-outbound-file").expect("seed blocking file");
+
+        let _app = DaemonApp::bootstrap(config)
+            .expect("blocking file at managed-context-outbound must not block startup");
+        assert!(outbound_root.is_dir(), "fresh outbound directory is ready");
+        let backups: Vec<_> = std::fs::read_dir(state_dir.path())
+            .expect("list state dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("managed-context-outbound.damaged-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "old file must be kept beside");
+        assert_eq!(
+            std::fs::read(&backups[0]).expect("preserved old file"),
+            b"old-outbound-file"
+        );
+    }
+
+    #[test]
+    fn row3383_damaged_transferred_vault_key_does_not_block_bootstrap_and_keeps_vault_locked() {
+        use sha2::{Digest, Sha256};
+
+        let state_dir = TestTempDir::new("row3383-transferred-vault-key");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        let vault_path = state_dir.join("vault.json");
+        config.user_config.credential_vault.path = vault_path.display().to_string();
+        std::fs::write(&vault_path, b"{\"version\":1}").expect("seed vault file");
+        let target_namespace = format!("{:x}", Sha256::digest(config.daemon_id.as_bytes()));
+        let envelope_path = state_dir.join(format!(
+            "vault.json.managed-context-key-{target_namespace}.json"
+        ));
+        std::fs::write(&envelope_path, b"{corrupt-transferred-vault-key")
+            .expect("seed corrupt transferred vault key envelope");
+
+        let _app = DaemonApp::bootstrap(config)
+            .expect("damaged transferred Vault key file must not block startup");
+        assert_eq!(
+            std::fs::read(&envelope_path).expect("damaged envelope must remain untouched"),
+            b"{corrupt-transferred-vault-key"
+        );
+        let status = crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault status should remain readable while locked");
+        assert!(
+            !status.unlocked,
+            "Vault must remain locked when its transferred key file is damaged"
+        );
+    }
+
+    #[test]
+    fn row3383_damaged_transferred_vault_key_still_runs_own_unlock_at_start() {
+        use sha2::{Digest, Sha256};
+
+        let state_dir = TestTempDir::new("row3383-transferred-vault-key-own-unlock");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.state.path = Some(state_dir.join("state.db").display().to_string());
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        let vault_path = state_dir.join("vault.json");
+        config.user_config.credential_vault.path = vault_path.display().to_string();
+
+        crate::secret::unlock_chariox_encrypted_vault(
+            &vault_path,
+            "invented-passphrase-row3383",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .expect("create and unlock vault");
+        crate::secret::seal_vault_unlock_at_start(
+            &vault_path,
+            &config.daemon_id,
+            &config.relay_private_key,
+        )
+        .expect("seal own unlock-at-start key");
+        crate::secret::clear_chariox_encrypted_vault_unlock(&vault_path)
+            .expect("simulate cold kernel start");
+
+        let target_namespace = format!("{:x}", Sha256::digest(config.daemon_id.as_bytes()));
+        let envelope_path = state_dir.join(format!(
+            "vault.json.managed-context-key-{target_namespace}.json"
+        ));
+        std::fs::write(&envelope_path, b"{corrupt-transferred-vault-key")
+            .expect("seed corrupt transferred vault key envelope");
+
+        let _app = DaemonApp::bootstrap(config)
+            .expect("damaged transferred Vault key file must not block startup");
+        assert_eq!(
+            std::fs::read(&envelope_path).expect("damaged envelope must remain untouched"),
+            b"{corrupt-transferred-vault-key"
+        );
+        let status = crate::secret::chariox_encrypted_vault_status(&vault_path)
+            .expect("vault status should be readable");
+        assert!(
+            status.unlocked,
+            "owner's own unlock-at-start key must still unlock the Vault when a transferred key file is damaged"
+        );
+        crate::secret::clear_chariox_encrypted_vault_unlock(&vault_path)
+            .expect("clean up unlocked vault entry");
     }
 }

@@ -311,6 +311,74 @@ impl ManagedContextOutboundOperationStore {
         Ok(store)
     }
 
+    /// Startup variant: keep unresolved artifacts and old entries intact on disk and defer
+    /// optional cleanup rather than stopping the kernel from opening.
+    pub fn open_for_startup(artifact_parent: PathBuf) -> Self {
+        if let Err(error) = create_private_directory(&artifact_parent) {
+            let kept_beside = keep_damaged_outbound_entry_beside(&artifact_parent);
+            let retry_error = kept_beside
+                .as_ref()
+                .and_then(|_| create_private_directory(&artifact_parent).err());
+            crate::logging::warn_with_fields(
+                "daemon.managed_context_outbound",
+                "Could not open the outgoing transfers folder at startup; kept the old entry beside it and continued starting.",
+                serde_json::json!({
+                    "path": artifact_parent.display().to_string(),
+                    "kept_beside": kept_beside.as_ref().map(|p| p.display().to_string()),
+                    "error": error.to_string(),
+                    "retry_error": retry_error.as_ref().map(ToString::to_string),
+                }),
+            );
+            return Self {
+                artifact_parent: Some(Arc::new(artifact_parent)),
+                ..Self::default()
+            };
+        }
+        let store = Self {
+            artifact_parent: Some(Arc::new(artifact_parent)),
+            ..Self::default()
+        };
+        let guard = store
+            .artifact_lock
+            .lock()
+            .expect("managed-context outbound artifact lock");
+        if let Err(error) = reconcile_outbound_artifacts(
+            store
+                .artifact_parent
+                .as_deref()
+                .expect("configured artifact parent"),
+            &BTreeSet::new(),
+            crate::session::unix_epoch_ms(),
+        ) {
+            crate::logging::warn_with_fields(
+                "daemon.managed_context_outbound",
+                "Could not finish cleaning up old outgoing transfer files at startup; kept the existing files in place and deferred cleanup.",
+                serde_json::json!({
+                    "path": store
+                        .artifact_parent
+                        .as_deref()
+                        .map(|p| p.display().to_string()),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        drop(guard);
+        if let Err(error) = store.reclaim_operation_metadata_at_startup() {
+            crate::logging::warn_with_fields(
+                "daemon.managed_context_outbound",
+                "Could not finish retiring old outgoing transfer records at startup; kept the existing files in place and deferred retirement.",
+                serde_json::json!({
+                    "path": store
+                        .artifact_parent
+                        .as_deref()
+                        .map(|p| p.display().to_string()),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        store
+    }
+
     /// `restart_failed`: a person asked for this copy again, so a failed copy runs again whether or not it said it could.
     /// `slots`: how many transfer slots the copy holds while it runs (`transfer_slots_for`).
     pub fn start(
@@ -1414,6 +1482,29 @@ fn retire_oldest_retained_artifacts(
     Ok(())
 }
 
+fn keep_damaged_outbound_entry_beside(path: &Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_string_lossy();
+    let stamp = crate::session::unix_epoch_ms();
+    for attempt in 0..1000_u32 {
+        let candidate_name = if attempt == 0 {
+            format!("{file_name}.damaged-{stamp}")
+        } else {
+            format!("{file_name}.damaged-{stamp}-{attempt}")
+        };
+        let candidate = path.with_file_name(candidate_name);
+        if fs::symlink_metadata(&candidate).is_err() {
+            if fs::rename(path, &candidate).is_ok() {
+                return Some(candidate);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn reconcile_outbound_artifacts(
     artifact_parent: &Path,
     active_context_ids: &BTreeSet<String>,
@@ -1437,103 +1528,125 @@ fn reconcile_outbound_artifacts(
         retained: Vec::new(),
     };
     for entry in entries {
-        let name = entry.file_name().into_string().map_err(|_| {
-            outbound_service_error(
-                "managed-context outbound artifact name is not portable UTF-8",
-                false,
-            )
-        })?;
-        if name == ".operations" {
+        if entry.file_name().to_str() == Some(".operations") {
             validate_artifact_root(&entry.path())?;
             continue;
         }
-        if !valid_artifact_name(&name) {
-            return Err(outbound_service_error(
-                "managed-context outbound artifact name is invalid",
-                false,
-            ));
+        if let Err(error) = reconcile_outbound_artifact_entry(
+            &mut inventory,
+            artifact_parent,
+            active_context_ids,
+            now_ms,
+            &entry,
+        ) {
+            tracing::warn!(
+                path = %entry.path().display(),
+                %error,
+                "Skipping strange or unreadable managed-context outbound entry; leaving it untouched"
+            );
         }
-        let root = entry.path();
-        validate_artifact_root(&root)?;
-        if active_context_ids.contains(&name) {
-            inventory.root_count = inventory.root_count.saturating_add(1);
-            continue;
-        }
-        let state_path = root.join("state.json");
-        if !path_entry_exists(&state_path)? {
-            remove_artifact_root(&root)?;
-            continue;
-        }
-        let state_bytes =
-            read_bounded_regular_file(&state_path, MAX_OUTBOUND_ARTIFACT_STATE_BYTES)?;
-        let persisted = match serde_json::from_slice::<PersistedOutboundArtifact>(&state_bytes) {
-            Ok(persisted) => persisted,
-            Err(_) => {
-                remove_artifact_root(&root)?;
-                continue;
-            }
-        };
-        if persisted.schema_version != OUTBOUND_ARTIFACT_SCHEMA_VERSION
-            || persisted.created_at_ms == 0
-            || persisted.package_size_bytes == 0
-        {
-            remove_artifact_root(&root)?;
-            continue;
-        }
-        if cleanup_durable_completion(artifact_parent, &name, &persisted)? {
-            continue;
-        }
-        let retired_marker = root.join("retired");
-        if path_entry_exists(&retired_marker)? {
-            if retired_marker_age_ms(&retired_marker, now_ms)? >= OUTBOUND_ARTIFACT_RETENTION_MS {
-                remove_artifact_root(&root)?;
-                continue;
-            }
-            retire_artifact_root(&root)?;
-            validate_settled_artifact_entries(&root)?;
-            inventory.root_count = inventory.root_count.saturating_add(1);
-            continue;
-        }
-        if now_ms.saturating_sub(persisted.created_at_ms) >= OUTBOUND_ARTIFACT_RETENTION_MS {
-            retire_artifact_root(&root)?;
-            validate_settled_artifact_entries(&root)?;
-            inventory.root_count = inventory.root_count.saturating_add(1);
-            continue;
-        }
-        let package_path = root.join("managed-context.pkg");
-        if !path_entry_exists(&package_path)? {
-            retire_artifact_root(&root)?;
-            validate_settled_artifact_entries(&root)?;
-            inventory.root_count = inventory.root_count.saturating_add(1);
-            continue;
-        }
-        let actual_size = bounded_regular_file_size(
-            &package_path,
-            u64::MAX,
-            "inspect retained managed-context package",
-        )?;
-        if actual_size != persisted.package_size_bytes {
-            retire_artifact_root(&root)?;
-            validate_settled_artifact_entries(&root)?;
-            inventory.root_count = inventory.root_count.saturating_add(1);
-            continue;
-        }
-        validate_settled_artifact_entries(&root)?;
-        inventory.root_count = inventory.root_count.saturating_add(1);
-        let logins_and_settings_only = persisted.development_archive_sha256s.is_empty()
-            && persisted.kernel_context_snapshot_sha256.is_none();
-        inventory.retained.push(RetainedOutboundArtifact {
-            context_id: name,
-            created_at_ms: persisted.created_at_ms,
-            root,
-            room: if logins_and_settings_only {
-                1
-            } else {
-                BULK_RETAINED_ARTIFACT_ROOM
-            },
-        });
     }
     Ok(inventory)
+}
+
+fn reconcile_outbound_artifact_entry(
+    inventory: &mut OutboundArtifactInventory,
+    artifact_parent: &Path,
+    active_context_ids: &BTreeSet<String>,
+    now_ms: u64,
+    entry: &fs::DirEntry,
+) -> Result<(), DaemonError> {
+    let name = entry.file_name().into_string().map_err(|_| {
+        outbound_service_error(
+            "managed-context outbound artifact name is not portable UTF-8",
+            false,
+        )
+    })?;
+    if !valid_artifact_name(&name) {
+        return Err(outbound_service_error(
+            "managed-context outbound artifact name is invalid",
+            false,
+        ));
+    }
+    let root = entry.path();
+    validate_artifact_root(&root)?;
+    if active_context_ids.contains(&name) {
+        inventory.root_count = inventory.root_count.saturating_add(1);
+        return Ok(());
+    }
+    let state_path = root.join("state.json");
+    if !path_entry_exists(&state_path)? {
+        remove_artifact_root(&root)?;
+        return Ok(());
+    }
+    let state_bytes = read_bounded_regular_file(&state_path, MAX_OUTBOUND_ARTIFACT_STATE_BYTES)?;
+    let persisted = match serde_json::from_slice::<PersistedOutboundArtifact>(&state_bytes) {
+        Ok(persisted) => persisted,
+        Err(_) => {
+            remove_artifact_root(&root)?;
+            return Ok(());
+        }
+    };
+    if persisted.schema_version != OUTBOUND_ARTIFACT_SCHEMA_VERSION
+        || persisted.created_at_ms == 0
+        || persisted.package_size_bytes == 0
+    {
+        remove_artifact_root(&root)?;
+        return Ok(());
+    }
+    if cleanup_durable_completion(artifact_parent, &name, &persisted)? {
+        return Ok(());
+    }
+    let retired_marker = root.join("retired");
+    if path_entry_exists(&retired_marker)? {
+        if retired_marker_age_ms(&retired_marker, now_ms)? >= OUTBOUND_ARTIFACT_RETENTION_MS {
+            remove_artifact_root(&root)?;
+            return Ok(());
+        }
+        retire_artifact_root(&root)?;
+        validate_settled_artifact_entries(&root)?;
+        inventory.root_count = inventory.root_count.saturating_add(1);
+        return Ok(());
+    }
+    if now_ms.saturating_sub(persisted.created_at_ms) >= OUTBOUND_ARTIFACT_RETENTION_MS {
+        retire_artifact_root(&root)?;
+        validate_settled_artifact_entries(&root)?;
+        inventory.root_count = inventory.root_count.saturating_add(1);
+        return Ok(());
+    }
+    let package_path = root.join("managed-context.pkg");
+    if !path_entry_exists(&package_path)? {
+        retire_artifact_root(&root)?;
+        validate_settled_artifact_entries(&root)?;
+        inventory.root_count = inventory.root_count.saturating_add(1);
+        return Ok(());
+    }
+    let actual_size = bounded_regular_file_size(
+        &package_path,
+        u64::MAX,
+        "inspect retained managed-context package",
+    )?;
+    if actual_size != persisted.package_size_bytes {
+        retire_artifact_root(&root)?;
+        validate_settled_artifact_entries(&root)?;
+        inventory.root_count = inventory.root_count.saturating_add(1);
+        return Ok(());
+    }
+    validate_settled_artifact_entries(&root)?;
+    inventory.root_count = inventory.root_count.saturating_add(1);
+    let logins_and_settings_only = persisted.development_archive_sha256s.is_empty()
+        && persisted.kernel_context_snapshot_sha256.is_none();
+    inventory.retained.push(RetainedOutboundArtifact {
+        context_id: name,
+        created_at_ms: persisted.created_at_ms,
+        root,
+        room: if logins_and_settings_only {
+            1
+        } else {
+            BULK_RETAINED_ARTIFACT_ROOM
+        },
+    });
+    Ok(())
 }
 
 fn valid_artifact_name(value: &str) -> bool {
@@ -4453,6 +4566,89 @@ mod tests {
         assert!(!error_is_retryable(&error));
         assert!(!parent.join("context-overflow").exists());
         remove_artifact_root(&parent).expect("cleanup");
+    }
+
+    #[test]
+    fn row3382_strange_and_unreadable_entries_are_passed_over_and_untouched_during_copy() {
+        let dir = crate::test_support::TestTempDir::new("row3382-outbound-strange-entries");
+        let parent = dir.join("managed-context-outbound");
+        let store = ManagedContextOutboundOperationStore::open(parent.clone()).expect("store");
+        let now = crate::session::unix_epoch_ms();
+
+        // Strange entries (invalid name, stray file) and unreadable/non-regular state entry.
+        let strange_name = parent.join("STRANGE-ENTRY.txt");
+        fs::write(&strange_name, b"keep-strange-entry").expect("write strange entry");
+        let stray_file = parent.join("stray-file");
+        fs::write(&stray_file, b"keep-stray-file").expect("write stray file");
+        let unreadable_dir = parent.join("unreadable-state-dir");
+        create_private_directory(&unreadable_dir).expect("unreadable dir");
+        create_private_directory(&unreadable_dir.join("state.json"))
+            .expect("directory in place of state.json");
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(
+                dir.join("missing-target"),
+                parent.join("dangling-link"),
+            );
+        }
+
+        let inventory = reconcile_outbound_artifacts(&parent, &BTreeSet::new(), now)
+            .expect("reconciliation must pass over strange and unreadable entries");
+        assert_eq!(inventory.root_count, 0);
+        assert!(inventory.retained.is_empty());
+
+        let provider_accounts =
+            crate::account_profile::ProviderAccountProfileRegistry::open(dir.join("accounts.json"))
+                .expect("account registry");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::CharioxEncrypted;
+        config.user_config.credential_vault.path =
+            dir.join("vault.json").to_string_lossy().into_owned();
+        config.cloud_relay = Some(PersistedCloudRelayProfile {
+            user_id: "owner-a".into(),
+            realm_id: "realm-1".into(),
+            ..Default::default()
+        });
+        crate::secret::unlock_chariox_encrypted_vault(
+            Path::new(&config.user_config.credential_vault.path),
+            "row3382-test-passphrase",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .expect("unlock test vault");
+        let source_thumbprint =
+            crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+        let ticket = ManagedContextTransferTicket {
+            environment_id: "env-row3382".into(),
+            context_plan: ManagedKernelContextPlan::source_kernel_for_tests(
+                "ctx-row3382-copy",
+                &config.daemon_id,
+                &source_thumbprint,
+            ),
+            target: ManagedContextTransferTarget {
+                relay_realm_id: "realm-1".into(),
+                machine_id: "target-machine".into(),
+                kernel_id: "target-kernel".into(),
+                relay_public_key: config.relay_public_key.clone(),
+                key_thumbprint: source_thumbprint,
+            },
+        };
+        let prepared =
+            prepare_managed_context_package(&config, &store, &provider_accounts, &ticket).expect(
+                "copying to another machine must succeed beside strange/unreadable entries",
+            );
+        assert!(prepared.package.package_path.is_file());
+        assert_eq!(
+            fs::read(&strange_name).expect("strange entry untouched"),
+            b"keep-strange-entry"
+        );
+        assert_eq!(
+            fs::read(&stray_file).expect("stray file untouched"),
+            b"keep-stray-file"
+        );
+        assert!(unreadable_dir.join("state.json").is_dir());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(parent.join("dangling-link")).is_ok());
     }
 }
 

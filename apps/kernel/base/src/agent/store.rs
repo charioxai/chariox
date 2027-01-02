@@ -5,6 +5,7 @@ use super::{calculate_agent_layout, AgentInstance, AgentState};
 #[derive(Debug, Default, Clone)]
 pub struct AgentStore {
     agents: HashMap<String, AgentInstance>,
+    pub(super) fresh_agent_ids: Option<std::sync::Arc<std::sync::Mutex<HashSet<String>>>>,
     agent_ids_by_session: HashMap<String, Vec<String>>,
     child_ids_by_parent: HashMap<String, Vec<String>>,
 }
@@ -17,7 +18,14 @@ impl AgentStore {
     pub fn next_agent_id(&mut self) -> String {
         // A live-agent snapshot omits deleted identities. Random IDs do not depend
         // on that snapshot and cannot transfer a retired agent's authority on restart.
-        format!("agent-{:032x}", rand::random::<u128>())
+        let id = format!("agent-{:032x}", rand::random::<u128>());
+        if let Some(fresh) = &self.fresh_agent_ids {
+            fresh
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.clone());
+        }
+        id
     }
 
     pub fn next_agent_ids(&mut self, count: usize) -> Vec<String> {
