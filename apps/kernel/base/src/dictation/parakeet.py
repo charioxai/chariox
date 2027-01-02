@@ -52,6 +52,7 @@ def check(directory):
 
 
 def serve(directory, runtime, threads):
+    end_with_caller()
     sys.path.insert(0, str(runtime))
     import numpy as np
     import sherpa_onnx

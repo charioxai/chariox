@@ -1,9 +1,11 @@
 //! The phone's local speech recognizer. One warm process handles dictation and cascade turns.
-use std::io::{BufRead, BufReader, Write};
+use std::io::Read;
+#[cfg(not(unix))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::engine::{SpeechEngine, Transcription};
 use super::languages::RecognitionLanguages;
@@ -12,6 +14,8 @@ use crate::runtime::bounded_process::{BoundedChildExt as _, BoundedCommandExt as
 
 pub const ID: &str = "parakeet-tdt-0.6b-v3-int8";
 const LIBRARY_NEW: &str = "speech-library.new";
+const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_DECODE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn ready_for(model: &Path, files: &[super::catalog::ModelSpec]) -> bool {
     !files.is_empty()
@@ -106,6 +110,8 @@ pub struct Parakeet {
     cores: SpeechCores,
     worker: Mutex<Option<Worker>>,
     loading: Mutex<Loading>,
+    load_timeout: Duration,
+    decode_timeout: Duration,
 }
 
 #[derive(Default)]
@@ -123,6 +129,8 @@ impl Parakeet {
             cores: SpeechCores::default(),
             worker: Mutex::new(None),
             loading: Mutex::default(),
+            load_timeout: DEFAULT_LOAD_TIMEOUT,
+            decode_timeout: DEFAULT_DECODE_TIMEOUT,
         }
     }
 
@@ -138,13 +146,22 @@ impl Parakeet {
             loading.pid = Some(worker.child.id());
             worker
         };
-        let loaded = worker.line();
+        let loaded = worker.line_before(Instant::now() + self.load_timeout);
         self.loading().pid = None;
-        // Threads that came while it loaded.
-        self.cores.hold(worker.child.id());
         match loaded {
-            Ok(line) if line == "loaded\n" => Ok(worker),
-            _ => Err("Phone speech recognition did not start. Retry or reinstall the phone speech runtime.".into()),
+            Ok(line) if line == "loaded\n" => {
+                // Threads that came while it loaded.
+                self.cores.hold(worker.child.id());
+                Ok(worker)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                worker.stop_now();
+                Err("Phone speech recognition timed out while starting. Retry or reinstall the phone speech runtime.".into())
+            }
+            _ => {
+                worker.stop_now();
+                Err("Phone speech recognition did not start. Retry or reinstall the phone speech runtime.".into())
+            }
         }
     }
 
@@ -155,7 +172,8 @@ impl Parakeet {
 
 struct Worker {
     child: Child,
-    output: BufReader<ChildStdout>,
+    output: ChildStdout,
+    buf: Vec<u8>,
 }
 
 impl Worker {
@@ -171,22 +189,125 @@ impl Worker {
             .spawn()
             .map_err(|e| format!("Cannot start phone speech recognition. Check Python 3 ({e})."))?;
         cores.hold(child.id());
-        let output = BufReader::new(child.stdout.take().expect("piped output"));
-        Ok(Self { child, output })
+        let output = child.stdout.take().expect("piped output");
+        Ok(Self {
+            child,
+            output,
+            buf: Vec::new(),
+        })
     }
 
-    fn line(&mut self) -> std::io::Result<String> {
-        let mut line = String::new();
-        self.output.read_line(&mut line)?;
-        Ok(line)
+    fn stop_now(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = crate::runtime::child_shutdown::stop(&mut self.child, "parakeet_timeout");
     }
 
-    fn decode(&mut self, samples: &[f32]) -> std::io::Result<String> {
+    #[cfg(unix)]
+    fn wait_fd(
+        fd: std::os::unix::io::RawFd,
+        events: libc::c_short,
+        deadline: Instant,
+    ) -> std::io::Result<()> {
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "speech recognizer timed out",
+                ));
+            };
+            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd` for the duration of the call.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                return Ok(());
+            }
+            if rc == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "speech recognizer timed out",
+                ));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn line_before(&mut self, deadline: Instant) -> std::io::Result<String> {
+        #[cfg(unix)]
+        use std::os::unix::io::AsRawFd as _;
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let tail = self.buf.split_off(pos + 1);
+                let line = std::mem::replace(&mut self.buf, tail);
+                return String::from_utf8(line)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+            }
+            #[cfg(unix)]
+            Self::wait_fd(self.output.as_raw_fd(), libc::POLLIN, deadline)?;
+            #[cfg(not(unix))]
+            let _ = deadline;
+            let mut chunk = [0u8; 1024];
+            let n = self.output.read(&mut chunk)?;
+            if n == 0 {
+                let line = std::mem::take(&mut self.buf);
+                return String::from_utf8(line)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn write_all_before(&mut self, mut data: &[u8], deadline: Instant) -> std::io::Result<()> {
         let input = self.child.stdin.as_mut().expect("piped input");
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            let fd = input.as_raw_fd();
+            while !data.is_empty() {
+                Self::wait_fd(fd, libc::POLLOUT, deadline)?;
+                // SAFETY: `fd` is owned by `self.child.stdin` and `data` is a valid non-empty slice.
+                let written = unsafe {
+                    libc::write(
+                        fd,
+                        data.as_ptr().cast::<libc::c_void>(),
+                        data.len().min(4096),
+                    )
+                };
+                if written > 0 {
+                    data = &data[written as usize..];
+                } else if written == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "speech recognizer closed stdin",
+                    ));
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = deadline;
+            input.write_all(data)
+        }
+    }
+
+    fn decode(&mut self, samples: &[f32], deadline: Instant) -> std::io::Result<String> {
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        input.write_all(&(bytes.len() as u32).to_le_bytes())?;
-        input.write_all(&bytes)?;
-        Ok(serde_json::from_str(&self.line()?)?)
+        self.write_all_before(&(bytes.len() as u32).to_le_bytes(), deadline)?;
+        self.write_all_before(&bytes, deadline)?;
+        Ok(serde_json::from_str(&self.line_before(deadline)?)?)
     }
 }
 
@@ -208,9 +329,10 @@ fn decode_spans(
     worker: &mut Worker,
     samples: &[f32],
     spans: &[(usize, usize)],
+    deadline: Instant,
 ) -> std::io::Result<String> {
     if spans.len() <= 1 {
-        return worker.decode(samples);
+        return worker.decode(samples, deadline);
     }
     let mut parts = Vec::with_capacity(spans.len());
     for &(start, end) in spans {
@@ -218,7 +340,7 @@ fn decode_spans(
             &samples[start..end],
             super::audio::PARAKEET_SEGMENT_PAD_SAMPLES,
         );
-        let part = worker.decode(&padded)?;
+        let part = worker.decode(&padded, deadline)?;
         let trimmed = part.trim();
         if !trimmed.is_empty() {
             parts.push(trimmed.to_string());
@@ -265,10 +387,19 @@ impl SpeechEngine for Parakeet {
             None => self.start(model, stops)?,
         };
         let spans = decode_spans_for_languages(samples, languages);
-        let text = decode_spans(&mut worker, samples, &spans).map_err(|_| {
-            "Phone speech recognition stopped. Retry or reinstall the phone speech runtime."
-                .to_string()
-        })?;
+        let deadline = Instant::now() + self.decode_timeout;
+        let text = match decode_spans(&mut worker, samples, &spans, deadline) {
+            Ok(text) => text,
+            Err(err) => {
+                worker.stop_now();
+                let msg = if err.kind() == std::io::ErrorKind::TimedOut {
+                    "Phone speech recognition timed out and was restarted. Speak again."
+                } else {
+                    "Phone speech recognition stopped. Retry or reinstall the phone speech runtime."
+                };
+                return Err(msg.to_string());
+            }
+        };
         *slot = Some(worker);
         // The multilingual transducer emits no language tag.
         Ok(Transcription {

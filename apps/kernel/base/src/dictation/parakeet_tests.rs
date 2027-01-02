@@ -335,3 +335,112 @@ class OfflineRecognizer:
     let heard = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
     assert_eq!(heard.map(|heard| heard.text), Ok("2 samples".into()));
 }
+
+#[test]
+fn row_3219_hanging_decode_is_ended_and_next_talk_is_recognised_at_once() {
+    let runtime = TestTempDir::new("parakeet-r3219-decode");
+    std::fs::write(
+        runtime.path().join("numpy.py"),
+        "def frombuffer(audio, dtype): return audio\n",
+    )
+    .unwrap();
+    // Stand-in recognizer: hangs forever on the first decode (recording its PID), then works on the restarted worker.
+    let library = r#"
+import os, time, types
+from pathlib import Path
+flag = Path(os.path.dirname(__file__), "hung_once")
+class Stream:
+    def accept_waveform(self, rate, audio): self.result = types.SimpleNamespace(text=f"{len(audio) // 4} samples")
+class OfflineRecognizer:
+    @staticmethod
+    def from_transducer(**given):
+        return OfflineRecognizer()
+    def create_stream(self): return Stream()
+    def decode_stream(self, stream):
+        if not flag.exists():
+            flag.write_text(str(os.getpid()))
+            time.sleep(600)
+"#;
+    std::fs::write(runtime.path().join("sherpa_onnx.py"), library).unwrap();
+
+    let own = crate::phone_cores::own_core();
+    let mut engine = Parakeet::new(runtime.path().to_owned());
+    engine.cores = SpeechCores::only(&[own]);
+    engine.decode_timeout = Duration::from_millis(300);
+    let english = RecognitionLanguages::Only(vec!["en".into()]);
+
+    let t0 = Instant::now();
+    let first = engine
+        .transcribe(Path::new("model"), &[0.0, 0.1], &english)
+        .map(|h| h.text);
+    assert!(
+        first.is_err(),
+        "hanging decode must fail with timeout, got {first:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "hanging decode must end promptly instead of blocking for 60s: {:?}",
+        t0.elapsed()
+    );
+    assert!(!engine.is_loaded(), "hung worker must be evicted from slot");
+
+    let t1 = Instant::now();
+    let second = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
+    assert_eq!(second.map(|h| h.text), Ok("2 samples".into()));
+    assert!(
+        t1.elapsed() < Duration::from_secs(5),
+        "next talk must be recognised at once on a fresh worker: {:?}",
+        t1.elapsed()
+    );
+    assert!(engine.is_loaded());
+}
+
+#[test]
+fn row_3219_hanging_load_is_ended_and_next_talk_recovers() {
+    let runtime = TestTempDir::new("parakeet-r3219-load");
+    std::fs::write(
+        runtime.path().join("numpy.py"),
+        "def frombuffer(audio, dtype): return audio\n",
+    )
+    .unwrap();
+    let library = r#"
+import os, time, types
+from pathlib import Path
+flag = Path(os.path.dirname(__file__), "hung_load")
+class Stream:
+    def accept_waveform(self, rate, audio): self.result = types.SimpleNamespace(text=f"{len(audio) // 4} samples")
+class OfflineRecognizer:
+    @staticmethod
+    def from_transducer(**given):
+        if not flag.exists():
+            flag.write_text(str(os.getpid()))
+            time.sleep(600)
+        return OfflineRecognizer()
+    def create_stream(self): return Stream()
+    def decode_stream(self, stream): pass
+"#;
+    std::fs::write(runtime.path().join("sherpa_onnx.py"), library).unwrap();
+
+    let own = crate::phone_cores::own_core();
+    let mut engine = Parakeet::new(runtime.path().to_owned());
+    engine.cores = SpeechCores::only(&[own]);
+    engine.load_timeout = Duration::from_millis(300);
+    let english = RecognitionLanguages::Only(vec!["en".into()]);
+
+    let t0 = Instant::now();
+    let first = engine
+        .transcribe(Path::new("model"), &[0.0, 0.1], &english)
+        .map(|h| h.text);
+    assert!(
+        first.is_err(),
+        "hanging load must fail with timeout, got {first:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "hanging load must end promptly: {:?}",
+        t0.elapsed()
+    );
+
+    let second = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
+    assert_eq!(second.map(|h| h.text), Ok("2 samples".into()));
+}
