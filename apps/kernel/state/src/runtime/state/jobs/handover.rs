@@ -196,10 +196,7 @@ impl JobHandoverExt for JobHandover {
         runtime: &KernelRuntimeState,
         record: &Record,
     ) -> Result<(Output, JobProgress), DaemonError> {
-        let state = crate::hot_reload::read_job_state(self.state_fd)
-            .and_then(|bytes| {
-                serde_json::from_slice::<JobState>(&bytes).map_err(std::io::Error::other)
-            })
+        let state = crate::hot_reload::read_memory_document::<JobState>(self.state_fd)
             .map_err(|failure| ledger::error(format!("cannot restore job output: {failure}")));
         // The log descriptor is shared with the outgoing reader at its last write offset.
         let log = unsafe { std::fs::File::from_raw_fd(self.log_fd) };

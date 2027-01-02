@@ -293,6 +293,11 @@ live watched-process wakes (`chariox.events.process` ends with `process_lost`; t
 A handover whose program prints a `--handover-format` other than this program's number or the next
 one is refused and nothing changes.
 
+Launch credentials, Vault unlocks, open local windows and the state of running jobs travel in
+memory files the next program inherits, of any size and never under a path. Before anything stops
+the kernel proves that it can write a memory file, the handover document and the local auth token:
+a full disk or a folder it may not write refuses the reload while every turn still runs.
+
 The handover document is read part by part. A running agent turn, terminal, attachment or job whose
 part cannot be read ends as after a restart, with its reason in the log, and every other part is
 handed on: one agent's damaged part never costs the others their turns. A change to a handover
