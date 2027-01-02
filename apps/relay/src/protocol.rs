@@ -558,6 +558,9 @@ impl RelayEnvelope {
 /// connection to: the connect-time form of a request's [`TARGET_NOT_CONNECTED_CODE`].
 pub const TARGET_NOT_CONNECTED_REASON: &str = "target daemon is not connected to relay";
 
+/// The `Close` reason a visitor gets when the kernel behind the address does not know visitors.
+pub const VISITORS_NOT_SUPPORTED_REASON: &str = "target daemon takes no visitors";
+
 /// The relay has no connection to the target of a request.
 pub const TARGET_NOT_CONNECTED_CODE: &str = "target_not_connected";
 /// The relay's queue to the target is full, so the request was not delivered.

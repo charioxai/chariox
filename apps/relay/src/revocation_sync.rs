@@ -97,6 +97,7 @@ fn parse_subject_kind(value: &str) -> Option<RelaySubjectKind> {
         "KERNEL" => Some(RelaySubjectKind::Kernel),
         "MACHINE" => Some(RelaySubjectKind::Machine),
         "SERVICE" => Some(RelaySubjectKind::Service),
+        "VISITOR" => Some(RelaySubjectKind::Visitor),
         _ => None,
     }
 }
@@ -241,7 +242,9 @@ mod tests {
             realm_id: "realm-1".to_string(),
             allowed_actions: vec![match subject_kind {
                 RelaySubjectKind::Kernel | RelaySubjectKind::Machine => RelayAction::DaemonRegister,
-                RelaySubjectKind::Client | RelaySubjectKind::Service => RelayAction::ClientConnect,
+                RelaySubjectKind::Client
+                | RelaySubjectKind::Service
+                | RelaySubjectKind::Visitor => RelayAction::ClientConnect,
             }],
             allowed_targets: None,
             issued_at_ms: 1,
