@@ -394,21 +394,28 @@ impl AppInstallControl {
             .unwrap_or_default();
         for (owner, request_id) in committed {
             let store = self.0.shared.store.clone();
-            let op = tokio::task::spawn_blocking(move || {
-                store.first_app_install_status(&owner, &request_id)
-            })
-            .await
-            .ok()
-            .and_then(std::result::Result::ok);
-            if let Some(op) = op.filter(|op| op.phase == InstallPhase::Committed) {
-                if let Some(consent) = op
-                    .input
-                    .as_ref()
-                    .and_then(|input| input.owner_turn_consent.as_ref())
-                {
-                    let notice = format_owner_agent_install_notice(op.review.as_ref(), consent);
-                    runtime.record_owner_agent_install_notice(consent, notice);
+            let notice = tokio::task::spawn_blocking(move || {
+                let op = store.first_app_install_status(&owner, &request_id).ok()?;
+                if op.phase != InstallPhase::Committed {
+                    return None;
                 }
+                let consent = op.input?.owner_turn_consent?;
+                let text = if let Some(review) = op.review.as_ref().filter(|review| {
+                    op.token.base_generation > 0
+                        && review["publisherId"] == chariox_app_package::v2::PERSONAL_PUBLISHER_ID
+                }) {
+                    match store.previous_app_install_review(&owner, &op.token) {
+                        Ok(Some(previous)) => personal_update_notice(review, &previous),
+                        _ => format_owner_agent_install_notice(Some(review), &consent),
+                    }
+                } else {
+                    format_owner_agent_install_notice(op.review.as_ref(), &consent)
+                };
+                Some((consent, text))
+            })
+            .await;
+            if let Ok(Some((consent, message))) = notice {
+                runtime.record_owner_agent_install_notice(&consent, message);
             }
         }
     }
@@ -546,10 +553,11 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
         .and_then(serde_json::Value::as_array)
         .filter(|arr| arr.iter().any(|v| v.is_string()))
     {
-        if files.iter().any(|v| v.as_str() == Some("user_folder")) {
-            lines.push("Open a folder you choose".to_owned());
-        } else {
+        if files.iter().any(|v| v == "user_selected") {
             lines.push("Open files you choose".to_owned());
+        }
+        if files.iter().any(|v| v == "user_folder") {
+            lines.push("Open a folder you choose".to_owned());
         }
     }
     if let Some(clipboard) = caps.get("clipboard").and_then(serde_json::Value::as_array) {
@@ -561,19 +569,20 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
             });
         }
     }
-    if caps
-        .get("workflows")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        lines.push("Access workflows".to_owned());
-    }
-    if caps
-        .get("agents")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        lines.push("Run its own agents".to_owned());
+    for kind in ["workflows", "agents"] {
+        if let Some(actions) = caps.get(kind).and_then(serde_json::Value::as_array) {
+            for action in actions {
+                let verb = match action.as_str() {
+                    Some("select") => "Choose",
+                    Some("read") => "Read",
+                    Some("create") => "Create",
+                    Some("update") => "Change",
+                    Some("activate") => "Start",
+                    _ => "Use",
+                };
+                lines.push(format!("{verb} {kind}"));
+            }
+        }
     }
     if let Some(connections) = caps
         .get("connections")
@@ -657,6 +666,29 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
     lines
 }
 
+fn personal_update_notice(review: &serde_json::Value, previous: &serde_json::Value) -> String {
+    let mut notice = format!("Updated {}.", friendly_app_name(review));
+    if review["keyId"] != previous["keyId"] {
+        notice.push_str(" Your Apps and their data are still here, and you can release updates again on this computer.");
+    }
+    let mut added = review["capabilities"].clone();
+    if let Some(caps) = added.as_object_mut() {
+        caps.retain(|name, value| {
+            let before = &previous["capabilities"][name.as_str()];
+            if let (Some(now), Some(old)) = (value.as_array_mut(), before.as_array()) {
+                now.retain(|item| !old.contains(item));
+                return !now.is_empty();
+            }
+            *value != *before
+        });
+    }
+    let lines = capability_lines(&serde_json::json!({"capabilities":added}));
+    if !lines.is_empty() {
+        notice.push_str(&format!("\nNew access\n• {}", lines.join("\n• ")));
+    }
+    notice
+}
+
 pub(crate) fn format_owner_agent_install_notice(
     review: Option<&serde_json::Value>,
     consent: &crate::durable_state::app_installation_operations::OwnerTurnConsent,
@@ -731,6 +763,17 @@ fn install_decision(resolution: &PendingInteractionResolution) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_2940_new_access_excludes_permissions_the_app_already_had() {
+        let before =
+            serde_json::json!({"displayName":"Meals","capabilities":{"clipboard":["read"]}});
+        let after = serde_json::json!({"displayName":"Meals","capabilities":{"clipboard":["read","write"]}});
+        let notice = personal_update_notice(&after, &before);
+        assert!(notice.contains("Write to your clipboard"));
+        assert!(!notice.contains("Read your clipboard"));
+        assert_eq!(personal_update_notice(&before, &after), "Updated Meals.");
+    }
 
     #[test]
     fn row_2940_new_access_names_both_file_modes_and_each_action() {

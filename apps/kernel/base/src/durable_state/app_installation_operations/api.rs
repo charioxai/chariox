@@ -142,6 +142,32 @@ impl DurableKernelStateStore {
             .map_err(|_| InstallOperationError::Storage)?;
         store::load(&connection, owner, request_id)?.ok_or(InstallOperationError::NotFound)
     }
+    /// Read the verified review of the generation this update replaced, even
+    /// if a later update has already committed before notice delivery.
+    pub fn previous_app_install_review(
+        &self,
+        owner: &str,
+        token: &StageToken,
+    ) -> Result<Option<serde_json::Value>> {
+        use rusqlite::OptionalExtension;
+        let connection = self
+            .lock_connection("durable_state.previous_app_install_review")
+            .map_err(|_| InstallOperationError::Storage)?;
+        let review: Option<String> = connection
+            .query_row(
+                "SELECT review_json FROM app_installation_operations
+             WHERE owner_id=?1 AND installation_id=?2 AND generation=?3
+             AND phase='committed' AND review_json IS NOT NULL LIMIT 1",
+                rusqlite::params![owner, token.installation_id, token.base_generation],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| InstallOperationError::Storage)?;
+        review
+            .map(|json| serde_json::from_str(&json).map_err(|_| InstallOperationError::Storage))
+            .transpose()
+    }
+
     /// Metadata withdrawal is immediate; physical cleanup still waits for the
     /// owning worker/domain lease to be reaped by the lifecycle service.
     pub fn cancel_first_app_install(
