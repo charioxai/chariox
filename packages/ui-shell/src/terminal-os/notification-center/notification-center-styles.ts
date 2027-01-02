@@ -84,7 +84,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-card-command-approval .ap-code { margin:0; }
 .terminal-os .center-card-approval-meta { display:grid; grid-template-columns:auto minmax(0, 1fr); gap:var(--density-gap); align-items:baseline; min-width:0; }
 .terminal-os .center-card-approval-label { color:var(--muted); font-weight:500; white-space:nowrap; }
-.terminal-os .center-card-approval-value { min-width:0; color:var(--ink); white-space:pre-wrap; overflow-wrap:anywhere; }
+.terminal-os .center-card-approval-value { min-width:0; color:var(--ink); font-variant-numeric:tabular-nums; white-space:pre-wrap; overflow-wrap:anywhere; }
 .terminal-os .center-card-sudo-body { display:flex; flex-direction:column; gap:var(--density-pad-block); }
 .terminal-os .center-card-sudo-title { display:block; color:var(--ink); font-weight:600; line-height:1.35; }
 .terminal-os .center-card-sudo-request { display:block; color:var(--ink); line-height:1.45; white-space:normal; overflow-wrap:anywhere; }
@@ -101,7 +101,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-card-preview { display:grid; grid-template-columns:minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap:calc(var(--density-pad-block) / 2) var(--density-gap); margin:0; padding:var(--density-gap); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:var(--paper); color:var(--ink); }
 .terminal-os .center-card-preview > div { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; align-items:baseline; }
 .terminal-os .center-card-preview dt { color:var(--muted); white-space:nowrap; }
-.terminal-os .center-card-preview dd { margin:0; color:var(--ink); white-space:pre-wrap; overflow-wrap:anywhere; }
+.terminal-os .center-card-preview dd { margin:0; color:var(--ink); font-variant-numeric:tabular-nums; white-space:pre-wrap; overflow-wrap:anywhere; }
 .terminal-os .center-list section[aria-label="For your information"] .center-card.is-read :is(.center-card-body, .center-card-message, .center-card-note) { color:var(--muted); }
 .terminal-os .center-card-foot { margin-top:auto; padding-top:var(--density-pad-block); display:flex; flex-direction:column; gap:calc(var(--density-gap) * 0.75); min-width:0; }
 .terminal-os .center-card-foot.is-empty { padding-top:0; }
