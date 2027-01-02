@@ -480,6 +480,11 @@ impl AppLifecycleService {
                 !entry.control.finished() && entry.control.idle_requested.load(Ordering::Acquire)
             })
     }
+    /// Signals running App workers that a real kernel stop has begun, without
+    /// waiting for teardown. Call `shutdown_blocking()` to join every owner.
+    pub fn begin_shutdown(&self) {
+        self.0.begin_shutdown();
+    }
     /// Must be called from bounded blocking shutdown ownership before runtime
     /// teardown. A Drop fallback retains the same no-orphan guarantee.
     pub fn shutdown_blocking(&self) -> Result<()> {

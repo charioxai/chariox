@@ -1306,3 +1306,283 @@ async fn saturated_pending_settlements_blocks_new_claims_until_writer_recovers()
 
     control.lifecycle().shutdown_blocking().unwrap();
 }
+
+async fn setup_row_3148_app() -> (
+    Scratch,
+    DaemonConfig,
+    CommandRouter,
+    KernelRuntimeState,
+    crate::durable_state::DurableKernelStateStore,
+    crate::runtime::app_control::AppControlService,
+) {
+    let config = DaemonConfig::for_tests();
+    let scratch = Scratch(config.durable_state_path().parent().unwrap().to_owned());
+    let app = DaemonApp::bootstrap(config.clone()).unwrap();
+    let store = app.durable_state_store();
+    let control = app.app_control_service();
+    let _observations = control.lifecycle().fixture_inbox_workers();
+    let (bytes, publisher) = fixture_inbox_installation(&store, "alice");
+    let package = verify(
+        &bytes,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+    )
+    .unwrap();
+    ReleaseStore::open_or_create(store.path())
+        .unwrap()
+        .stage(
+            &package,
+            &bytes,
+            StageBudget {
+                max_stage_bytes: 1024 * 1024,
+                reserved_bytes: 1024 * 1024,
+                host_reserve_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 4);
+    let state = router.runtime_state();
+    store
+        .app_inbox(AppInboxOperation::CreateRoute {
+            route: InboxRoute {
+                route_id: "crash".into(),
+                owner_id: "alice".into(),
+                installation_id: "installed".into(),
+                event_name: "received".into(),
+                source_event_type: "fixture.crash".into(),
+                source_event_version: 1,
+                active: true,
+                paused: false,
+                app_managed: false,
+                source: None,
+            },
+            now_ms: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    control
+        .lifecycle()
+        .start_active_blocking("alice", "installed", tokio::runtime::Handle::current())
+        .unwrap();
+    wait(|| control.active_app_lease("alice", "installed").is_some()).await;
+    (scratch, config, router, state, store, control)
+}
+
+static ROW_3148_HOT_RELOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3148_real_stop_marks_exiting_worker_stopped_and_recovers_awake() {
+    let _hot_reload_guard = ROW_3148_HOT_RELOAD_LOCK.lock().await;
+    let (_scratch, config, router, state, store, control) = setup_row_3148_app().await;
+    assert!(!crate::hot_reload::handing_over());
+    // Real kernel stop begins at mark_shutting_down(), well before shutdown_blocking().
+    state.mark_shutting_down();
+    assert!(
+        control.active_app_lease("alice", "installed").is_none(),
+        "real stop must immediately mark App workers as stopping"
+    );
+    wait(|| !control.lifecycle().has_pending_owner("alice", "installed")).await;
+    control.lifecycle().shutdown_blocking().unwrap();
+    let stopped = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stopped.phase,
+        crate::durable_state::app_worker_lifecycle::WorkerPhase::Stopped
+    );
+    assert!(stopped.desired_running);
+    assert!(!stopped.dormant);
+    assert_eq!(stopped.failure, None);
+    assert_eq!(stopped.failures, 0);
+
+    // After restart, an App that was awake before wakes on its own without anybody touching it.
+    drop(control);
+    drop(state);
+    drop(router);
+    drop(store);
+    let restarted_app = DaemonApp::bootstrap(config).unwrap();
+    let restarted_store = restarted_app.durable_state_store();
+    let restarted_control = restarted_app.app_control_service();
+    let _restarted_observations = restarted_control.lifecycle().fixture_inbox_workers();
+    restarted_control
+        .lifecycle()
+        .schedule_recovery(tokio::runtime::Handle::current());
+    wait(|| {
+        restarted_control
+            .active_app_lease("alice", "installed")
+            .is_some()
+    })
+    .await;
+    let awake = restarted_store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        awake.phase,
+        crate::durable_state::app_worker_lifecycle::WorkerPhase::Running
+    );
+    assert_eq!(awake.failures, 0);
+    restarted_control.lifecycle().shutdown_blocking().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3148_hot_reload_handover_keeps_running_apps_alive_through_mark_shutting_down() {
+    let _hot_reload_guard = ROW_3148_HOT_RELOAD_LOCK.lock().await;
+    let (_scratch, _config, _router, state, store, control) = setup_row_3148_app().await;
+    let _prepared = crate::hot_reload::PreparedForTests::new();
+    assert!(crate::hot_reload::handing_over());
+    state.mark_shutting_down();
+    assert!(
+        control.active_app_lease("alice", "installed").is_some(),
+        "hot reload handover must not mark running Apps as stopped"
+    );
+    assert!(control.lifecycle().has_pending_owner("alice", "installed"));
+    assert_eq!(
+        store
+            .app_worker_status("alice", "installed")
+            .unwrap()
+            .unwrap()
+            .phase,
+        crate::durable_state::app_worker_lifecycle::WorkerPhase::Running
+    );
+    state
+        .accept_app_inbox_occurrence(
+            "alice",
+            "installed",
+            "crash",
+            "hot-reload-still-alive",
+            json!({"text":"ok"}),
+        )
+        .await
+        .unwrap();
+    state.app_inbox_pass(crate::session::unix_epoch_ms()).await;
+    wait(|| counts(&state).delivered == 1).await;
+    drop(_prepared);
+    control.lifecycle().shutdown_blocking().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3148_real_crash_before_planned_stop_stays_failed_and_counted() {
+    let _hot_reload_guard = ROW_3148_HOT_RELOAD_LOCK.lock().await;
+    let (_scratch, _config, _router, state, store, control) = setup_row_3148_app().await;
+    // Crash the running worker, then immediately trigger a planned kernel stop in the same second.
+    state
+        .accept_app_inbox_occurrence(
+            "alice",
+            "installed",
+            "crash",
+            "crash-before-stop",
+            json!({"text":"crash"}),
+        )
+        .await
+        .unwrap();
+    state.app_inbox_pass(crate::session::unix_epoch_ms()).await;
+    wait(|| control.active_app_lease("alice", "installed").is_none()).await;
+    state.mark_shutting_down();
+    control.lifecycle().shutdown_blocking().unwrap();
+    let failed = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        failed.phase,
+        crate::durable_state::app_worker_lifecycle::WorkerPhase::Failed,
+        "a real crash just before a planned stop must stay Failed"
+    );
+    assert!(failed.failure.is_some());
+    assert_eq!(failed.failures, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3148_idle_sleep_preserves_dormant_actions_and_wakes_on_arrival() {
+    let (_scratch, _config, _router, state, store, control) = setup_row_3148_app().await;
+    let catalog = control
+        .active_app_lease("alice", "installed")
+        .unwrap()
+        .catalog()
+        .clone();
+    control
+        .lifecycle()
+        .idle_stop_blocking("alice", catalog, || true)
+        .unwrap();
+    let asleep = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        asleep.phase,
+        crate::durable_state::app_worker_lifecycle::WorkerPhase::Stopped
+    );
+    assert!(asleep.dormant);
+    assert!(asleep.desired_running);
+    assert_eq!(asleep.failure, None);
+    assert_eq!(asleep.failures, 0);
+    assert!(
+        control.is_app_dormant("alice", "installed"),
+        "idle sleep must preserve dormant actions/catalog"
+    );
+    // Work arriving while asleep wakes the App cleanly without any failure.
+    state
+        .accept_app_inbox_occurrence(
+            "alice",
+            "installed",
+            "crash",
+            "arrived-while-asleep",
+            json!({"text":"ok"}),
+        )
+        .await
+        .unwrap();
+    let arrived_at = crate::session::unix_epoch_ms();
+    state.app_inbox_pass(arrived_at).await;
+    wait(|| control.active_app_lease("alice", "installed").is_some()).await;
+    state
+        .app_inbox_pass(arrived_at.saturating_add(START_WAIT_MS).saturating_add(1))
+        .await;
+    wait(|| counts(&state).delivered == 1).await;
+    let awake = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        awake.phase,
+        crate::durable_state::app_worker_lifecycle::WorkerPhase::Running
+    );
+    assert_eq!(awake.failure, None);
+    assert_eq!(awake.failures, 0);
+    control.lifecycle().shutdown_blocking().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3148_planned_stop_with_nonzero_worker_exit_stays_stopped_and_uncounted() {
+    let _hot_reload_guard = ROW_3148_HOT_RELOAD_LOCK.lock().await;
+    let (_scratch, _config, _router, state, store, control) = setup_row_3148_app().await;
+    // Configure the live fixture worker to exit with code 1 when the kernel closes/stops it
+    // (mirroring worker-host.mjs exiting 1 on fd3 EPIPE/ECONNRESET during a planned stop).
+    state
+        .accept_app_inbox_occurrence(
+            "alice",
+            "installed",
+            "crash",
+            "arm-exit1-on-stop",
+            json!({"text":"exit1_on_stop"}),
+        )
+        .await
+        .unwrap();
+    state.app_inbox_pass(crate::session::unix_epoch_ms()).await;
+    wait(|| counts(&state).delivered == 1).await;
+
+    state.mark_shutting_down();
+    control.lifecycle().shutdown_blocking().unwrap();
+
+    let stopped = store
+        .app_worker_status("alice", "installed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stopped.phase,
+        crate::durable_state::app_worker_lifecycle::WorkerPhase::Stopped,
+        "a non-zero exit (code 1) caused by a planned stop must record Stopped, not Failed"
+    );
+    assert_eq!(stopped.failure, None);
+    assert_eq!(stopped.failures, 0);
+}

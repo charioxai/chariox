@@ -160,3 +160,36 @@ fn rejected_startup_also_drains_host_resources_before_returning_failure() {
     assert!(observed.was_reaped());
     assert!(observed.lease_was_dropped());
 }
+
+#[test]
+fn row_3148_idle_drain_stops_admission_without_aborting_broker_until_stop() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let catalog = fixture_event_catalog(&store);
+    let runtime = runtime();
+    let fixture = NativeFixture::compile().unwrap();
+    let probe = Probe::new(Arc::new(Semaphore::new(1)));
+    let (starting, mut events, observed) =
+        start(&fixture, Mode::Ready, &runtime, catalog, probe.clone());
+    let registered = starting
+        .await_registered_blocking(Duration::from_secs(2))
+        .unwrap();
+    let (owner, handle) = activate(registered, &store);
+    event(&runtime, &mut events, "worker.fixture.ready_ack");
+    let retained_lease = handle.lease("alice").unwrap();
+    let drain = owner.drain_handle();
+    assert!(drain.begin_idle());
+    assert!(
+        retained_lease.is_stopped(),
+        "idle drain must stop new deliveries immediately"
+    );
+    assert_eq!(
+        probe.begins.load(Ordering::SeqCst),
+        0,
+        "idle sleep must not abort already-open TCP/HTTP broker streams before suspend commits"
+    );
+    owner.shutdown_blocking();
+    assert_eq!(probe.begins.load(Ordering::SeqCst), 1);
+    assert!(observed.was_reaped());
+    drop(retained_lease);
+}

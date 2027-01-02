@@ -555,6 +555,12 @@ impl KernelRuntimeState {
         self.owned
             .kernel_stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Only a real stop marks running Apps as stopping right away; a hot
+        // reload handover keeps them running until its own handover teardown.
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        if !crate::hot_reload::handing_over() {
+            self.app_control().lifecycle().begin_shutdown();
+        }
     }
 
     pub fn is_shutting_down(&self) -> bool {

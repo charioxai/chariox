@@ -51,11 +51,12 @@ static int fixture_lifecycle_run(const struct cx_launch_record* record, const ch
   if (file<0) return 141;
   const char* names[]={"startup","suspend","resume","prepare_update","configuration_change","shutdown"};
   int buffered=startup[0]!=0;
+  int exit_code_on_stop=0;
   for (;;) {
     if (buffered) { memcpy(response,startup,strlen(startup)+1); buffered=0; }
     else {
       int received=fixture_sdk_receive(response,cx_monotonic_ms()+120000);
-      if (received==0) { close(file); return 0; }
+      if (received==0) { close(file); return exit_code_on_stop; }
       if (received!=1) { close(file); return 142; }
     }
     if (strstr(response,"\"kind\":\"cancel\"") || strstr(response,"\"kind\":\"event\"")) continue;
@@ -96,12 +97,15 @@ static int fixture_lifecycle_run(const struct cx_launch_record* record, const ch
         (!strcmp(mode,"sdk_lifecycle_fail_configuration_change") && !strcmp(event,"configuration_change")))!=1) {
       close(file); return 146;
     }
+    if (!strcmp(event,"incoming") && strstr(response,"\"text\":\"exit1_on_stop\"")) {
+      exit_code_on_stop=1;
+    }
     if (!strcmp(event,"incoming") && strstr(response,"\"text\":\"crash\"")) {
       // Let the acknowledgement settle before the deliberate native crash.
       struct timespec remaining={0,100000000};
       while (nanosleep(&remaining,&remaining)<0 && errno==EINTR) {}
       raise(SIGKILL);
     }
-    if (!strcmp(event,"shutdown")) { close(file); return 0; }
+    if (!strcmp(event,"shutdown")) { close(file); return exit_code_on_stop; }
   }
 }

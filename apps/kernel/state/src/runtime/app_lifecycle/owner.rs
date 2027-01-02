@@ -248,18 +248,25 @@ pub fn run(context: Context) {
         return;
     }
     let (phase, failure) = match outcome {
-        Ok(Ok(exit)) if context.control.stopped() => (
-            WorkerPhase::Stopped,
-            exit.failure
-                .filter(|failure| {
-                    *failure != chariox_app_runtime::worker_process::WorkerError::Cancelled
-                })
-                .map(|failure| failure.to_string()),
-        ),
-        Ok(Ok(exit)) => (
+        Ok(Ok((exit, stopped_before_exit)))
+            if is_planned_stop_exit(&exit, stopped_before_exit, context.control.stopped()) =>
+        {
+            (
+                WorkerPhase::Stopped,
+                exit.failure
+                    .filter(|failure| {
+                        *failure != chariox_app_runtime::worker_process::WorkerError::Cancelled
+                    })
+                    .map(|failure| failure.to_string()),
+            )
+        }
+        Ok(Ok((exit, _))) => (
             WorkerPhase::Failed,
             Some(
                 exit.failure
+                    .filter(|failure| {
+                        *failure != chariox_app_runtime::worker_process::WorkerError::Cancelled
+                    })
                     .map(|failure| failure.to_string())
                     .unwrap_or_else(|| "app_worker_exited".into()),
             ),
@@ -329,7 +336,43 @@ pub fn run(context: Context) {
         );
     }
 }
-fn serve(context: &Context, admission: &mut Admitted) -> Result<WorkerExit> {
+fn is_planned_stop_exit(exit: &WorkerExit, stopped_before_exit: bool, stopped_now: bool) -> bool {
+    if !stopped_now {
+        return false;
+    }
+    if matches!(
+        exit.failure,
+        Some(
+            chariox_app_runtime::worker_process::WorkerError::MemoryLimit
+                | chariox_app_runtime::worker_process::WorkerError::ThreadLimit
+                | chariox_app_runtime::worker_process::WorkerError::CpuLimit
+                | chariox_app_runtime::worker_process::WorkerError::LogLimit
+        )
+    ) {
+        return false;
+    }
+    if stopped_before_exit {
+        return true;
+    }
+    if exit.code.is_some_and(|code| code != 0) {
+        return false;
+    }
+    if exit
+        .signal
+        .is_some_and(|signal| !matches!(signal, libc::SIGTERM | libc::SIGINT | libc::SIGKILL))
+    {
+        return false;
+    }
+    // The worker closed its channel before this owner was marked stopped. Only
+    // a clean exit or a service stop signal racing kernel shutdown counts as a
+    // planned stop; an unsolicited crash such as SIGKILL stays Failed.
+    exit.code == Some(0)
+        || exit
+            .signal
+            .is_some_and(|signal| matches!(signal, libc::SIGTERM | libc::SIGINT))
+}
+
+fn serve(context: &Context, admission: &mut Admitted) -> Result<(WorkerExit, bool)> {
     // Claimed (the row shows Starting); one App prepares at a time. A stop
     // while queued records Stopped like a stop during preparation.
     let preparation = queue(&context.control, &context.preparation)?;
@@ -367,6 +410,75 @@ fn serve(context: &Context, admission: &mut Admitted) -> Result<WorkerExit> {
     let exit = owner
         .finish_blocking()
         .map_err(|_| LifecycleError::Supervisor)?;
-    work?;
-    Ok(exit)
+    let outcome = work?;
+    let stopped_before_exit = matches!(outcome, notifications::ServeOutcome::Stopped);
+    Ok((exit, stopped_before_exit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_planned_stop_exit;
+    use chariox_app_runtime::worker_process::{WorkerError, WorkerExit};
+
+    fn exit(code: Option<i32>, signal: Option<i32>, failure: Option<WorkerError>) -> WorkerExit {
+        WorkerExit {
+            code,
+            signal,
+            failure,
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn row_3148_is_planned_stop_exit_distinguishes_planned_nonzero_from_crash_and_limits() {
+        // Planned stop where the worker exits non-zero (e.g. EPIPE/ECONNRESET on fd3 write)
+        // must stay Stopped, never Failed.
+        assert!(is_planned_stop_exit(&exit(Some(1), None, None), true, true));
+        assert!(is_planned_stop_exit(
+            &exit(Some(1), None, Some(WorkerError::Cancelled)),
+            true,
+            true
+        ));
+        // Resource limits stay Failed even during a planned stop.
+        for limit in [
+            WorkerError::MemoryLimit,
+            WorkerError::ThreadLimit,
+            WorkerError::CpuLimit,
+            WorkerError::LogLimit,
+        ] {
+            assert!(
+                !is_planned_stop_exit(&exit(Some(1), None, Some(limit)), true, true),
+                "resource limit {limit:?} must stay Failed during planned stop"
+            );
+        }
+        // Real crash just before a planned stop (stopped_before_exit == false) stays Failed.
+        assert!(!is_planned_stop_exit(
+            &exit(Some(1), None, None),
+            false,
+            true
+        ));
+        assert!(!is_planned_stop_exit(
+            &exit(None, Some(libc::SIGKILL), None),
+            false,
+            true
+        ));
+        // Clean exit or service stop signal racing kernel shutdown counts as Stopped.
+        assert!(is_planned_stop_exit(
+            &exit(Some(0), None, None),
+            false,
+            true
+        ));
+        assert!(is_planned_stop_exit(
+            &exit(None, Some(libc::SIGTERM), None),
+            false,
+            true
+        ));
+        // Any exit when nothing is stopping stays Failed.
+        assert!(!is_planned_stop_exit(
+            &exit(Some(0), None, None),
+            false,
+            false
+        ));
+    }
 }
