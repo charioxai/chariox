@@ -519,6 +519,7 @@ export const lockScreenStyles = `
   max-width: 100%;
   overflow-wrap: anywhere;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 .terminal-os .device-lock-notice.is-error {
   color: var(--glass-danger);
@@ -590,6 +591,7 @@ export const lockScreenStyles = `
   border: var(--rule);
   color: var(--ink);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .terminal-os .device-lock-emergency-controls {
   display: grid;
