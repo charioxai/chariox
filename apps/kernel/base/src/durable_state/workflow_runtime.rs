@@ -173,6 +173,33 @@ impl DurableKernelStateStore {
                 message: error.to_string(),
             })?;
         let encoded = encode_workflow_session(session)?;
+        let set_aside = self.startup_set_aside();
+        let preserved_hot = set_aside.preserved_workflow_hot_entities(session.id());
+        let preserved_runs = set_aside.preserved_workflow_runs(session.id());
+        let preserved_receipts = set_aside.preserved_delivery_receipts(session.id());
+        let collides_hot = !preserved_hot.is_empty()
+            && encoded.hot_entities.iter().any(|entity| {
+                preserved_hot
+                    .iter()
+                    .any(|(kind, id)| kind == &entity.entity_kind && id == &entity.entity_id)
+            });
+        let collides_run = !preserved_runs.is_empty()
+            && encoded
+                .workflow_runs
+                .iter()
+                .any(|run| preserved_runs.iter().any(|id| id == &run.run_id));
+        let collides_receipt = !preserved_receipts.is_empty()
+            && encoded.delivery_receipts.iter().any(|receipt| {
+                preserved_receipts
+                    .iter()
+                    .any(|id| id == &receipt.delivery_id)
+            });
+        if collides_hot || collides_run || collides_receipt {
+            return Err(DaemonError::LocalTransport {
+                operation: "durable_state.persist_workflow_runtime_transition",
+                message: "a workflow record for this Room was set aside at startup and cannot be overwritten; repair durable state before retrying".to_string(),
+            });
+        }
         let sequence = self
             .writer
             .execute(DurableWriteOperation::WorkflowRuntimeTransition {
@@ -201,6 +228,33 @@ impl DurableKernelStateStore {
             }
         }
         Ok(sequence)
+    }
+
+    #[cfg(test)]
+    pub fn writer_for_test_execute_workflow_transition(
+        &self,
+        owner_id: &str,
+        source_owner_id: &str,
+        session_id: &str,
+        encoded: DurableWorkflowSessionWrite,
+    ) -> Result<u64, DaemonError> {
+        let timestamp_ms = unix_epoch_ms();
+        self.writer
+            .execute(DurableWriteOperation::WorkflowRuntimeTransition {
+                event_id: format!("state_evt_{timestamp_ms}_{}", super::rand_suffix()),
+                event_kind: "workflow.runtime.updated",
+                timestamp_ms,
+                payload_json: "{}".to_string(),
+                owner_id: owner_id.to_string(),
+                source_owner_id: source_owner_id.to_string(),
+                session_id: session_id.to_string(),
+                hot_entities: encoded.hot_entities,
+                workflow_runs: encoded.workflow_runs,
+                delivery_receipts: encoded.delivery_receipts,
+                prompt_state_jsons: Vec::new(),
+                invocation_creator: None,
+                peer_workflow_start: None,
+            })
     }
 
     pub fn migrate_legacy_workflow_runtime(
@@ -325,10 +379,25 @@ impl DurableKernelStateStore {
         &self,
         owner_id: &str,
     ) -> Result<Vec<(String, WorkflowRun)>, DaemonError> {
+        self.load_active_workflow_runs_with_mode(owner_id, false)
+    }
+
+    pub fn load_active_workflow_runs_resilient(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<(String, WorkflowRun)>, DaemonError> {
+        self.load_active_workflow_runs_with_mode(owner_id, true)
+    }
+
+    fn load_active_workflow_runs_with_mode(
+        &self,
+        owner_id: &str,
+        resilient: bool,
+    ) -> Result<Vec<(String, WorkflowRun)>, DaemonError> {
         let connection = self.lock_connection("durable_state.load_active_workflow_runs")?;
         let mut statement = connection
             .prepare(
-                "SELECT session_id, payload_json FROM (
+                "SELECT session_id, run_id, payload_json FROM (
                      SELECT session_id, payload_json, created_at_ms, run_id
                      FROM durable_workflow_runs INDEXED BY idx_durable_workflow_runs_active
                      WHERE owner_id = ?1
@@ -338,22 +407,71 @@ impl DurableKernelStateStore {
                      FROM durable_workflow_runs
                      WHERE owner_id = ?1
                        AND status = 'Failed'
-                       AND json_extract(payload_json, '$.attention') = 1
+                       AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.attention') = 1)
                  )
                  ORDER BY session_id ASC, created_at_ms ASC, run_id ASC",
             )
             .map_err(|error| storage_error("prepare active workflow runs", error))?;
         let rows = statement
             .query_map(params![owner_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
             .map_err(|error| storage_error("query active workflow runs", error))?;
-        decode_workflow_run_rows(rows, "read active workflow runs")
+        if resilient {
+            let mut workflow_runs = Vec::new();
+            for row in rows {
+                let (session_id, run_id, payload_json) =
+                    row.map_err(|error| storage_error("read active workflow runs", error))?;
+                match decode_workflow_run(&payload_json) {
+                    Ok(run) => workflow_runs.push((session_id, run)),
+                    Err(_) => {
+                        self.startup_set_aside()
+                            .record_workflow_run(&session_id, &run_id);
+                        self.startup_set_aside().record(
+                            "durable_workflow_runs",
+                            "workflow_run",
+                            Some(&session_id),
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+                }
+            }
+            Ok(workflow_runs)
+        } else {
+            let mut workflow_runs = Vec::new();
+            for row in rows {
+                let (session_id, _run_id, payload_json) =
+                    row.map_err(|error| storage_error("read active workflow runs", error))?;
+                workflow_runs.push((session_id, decode_workflow_run(&payload_json)?));
+            }
+            Ok(workflow_runs)
+        }
     }
 
     pub fn load_workflow_hot_states(
         &self,
         owner_id: &str,
+    ) -> Result<Vec<(String, DurableWorkflowHotState)>, DaemonError> {
+        self.load_workflow_hot_states_with_mode(owner_id, false)
+    }
+
+    pub fn load_workflow_hot_states_resilient(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<(String, DurableWorkflowHotState)>, DaemonError> {
+        self.load_workflow_hot_states_with_mode(owner_id, true)
+    }
+
+    fn load_workflow_hot_states_with_mode(
+        &self,
+        owner_id: &str,
+        resilient: bool,
     ) -> Result<Vec<(String, DurableWorkflowHotState)>, DaemonError> {
         let connection = self.lock_connection("durable_state.load_workflow_hot_states")?;
         let mut statement = connection
@@ -378,8 +496,46 @@ impl DurableKernelStateStore {
         for row in rows {
             let (session_id, entity_kind, entity_id, payload_json) =
                 row.map_err(|error| storage_error("read workflow hot state", error))?;
-            let state = states.entry(session_id).or_default();
-            decode_workflow_hot_entity(state, &entity_kind, &entity_id, &payload_json)?;
+            if resilient && !is_known_workflow_hot_entity_kind(&entity_kind) {
+                self.startup_set_aside().record_workflow_hot_entity(
+                    &session_id,
+                    &entity_kind,
+                    &entity_id,
+                );
+                self.startup_set_aside().record(
+                    "durable_workflow_hot_entities",
+                    &entity_kind,
+                    Some(&session_id),
+                    true,
+                    false,
+                    false,
+                );
+                continue;
+            }
+            let state = states.entry(session_id.clone()).or_default();
+            if let Err(error) =
+                decode_workflow_hot_entity(state, &entity_kind, &entity_id, &payload_json)
+            {
+                if resilient {
+                    let missed_access =
+                        matches!(entity_kind.as_str(), "publication" | "publication_snapshot");
+                    self.startup_set_aside().record_workflow_hot_entity(
+                        &session_id,
+                        &entity_kind,
+                        &entity_id,
+                    );
+                    self.startup_set_aside().record(
+                        "durable_workflow_hot_entities",
+                        &entity_kind,
+                        Some(&session_id),
+                        false,
+                        false,
+                        missed_access,
+                    );
+                } else {
+                    return Err(error);
+                }
+            }
         }
         Ok(states.into_iter().collect())
     }
@@ -389,10 +545,27 @@ impl DurableKernelStateStore {
         owner_id: &str,
         now_ms: u64,
     ) -> Result<Vec<(String, WorkflowEventDeliveryReceipt)>, DaemonError> {
+        self.load_active_delivery_receipts_with_mode(owner_id, now_ms, false)
+    }
+
+    pub fn load_active_delivery_receipts_resilient(
+        &self,
+        owner_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<(String, WorkflowEventDeliveryReceipt)>, DaemonError> {
+        self.load_active_delivery_receipts_with_mode(owner_id, now_ms, true)
+    }
+
+    fn load_active_delivery_receipts_with_mode(
+        &self,
+        owner_id: &str,
+        now_ms: u64,
+        resilient: bool,
+    ) -> Result<Vec<(String, WorkflowEventDeliveryReceipt)>, DaemonError> {
         let connection = self.lock_connection("durable_state.load_active_delivery_receipts")?;
         let mut statement = connection
             .prepare(
-                "SELECT session_id, payload_json
+                "SELECT session_id, delivery_id, payload_json
                  FROM durable_event_delivery_receipts
                  WHERE owner_id = ?1 AND expires_at_ms > ?2
                  ORDER BY session_id ASC, delivery_id ASC",
@@ -400,20 +573,38 @@ impl DurableKernelStateStore {
             .map_err(|error| storage_error("prepare delivery receipts", error))?;
         let rows = statement
             .query_map(params![owner_id, now_ms as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
             .map_err(|error| storage_error("query delivery receipts", error))?;
         let mut receipts = Vec::new();
         for row in rows {
-            let (session_id, payload_json) =
+            let (session_id, delivery_id, payload_json) =
                 row.map_err(|error| storage_error("read delivery receipt", error))?;
-            let receipt = serde_json::from_str(&payload_json).map_err(|error| {
-                DaemonError::LocalTransport {
-                    operation: "durable_state.decode_delivery_receipt",
-                    message: error.to_string(),
+            match serde_json::from_str(&payload_json) {
+                Ok(receipt) => receipts.push((session_id, receipt)),
+                Err(_) if resilient => {
+                    self.startup_set_aside()
+                        .record_delivery_receipt(&session_id, &delivery_id);
+                    self.startup_set_aside().record(
+                        "durable_event_delivery_receipts",
+                        "delivery_receipt",
+                        Some(&session_id),
+                        false,
+                        false,
+                        false,
+                    );
                 }
-            })?;
-            receipts.push((session_id, receipt));
+                Err(error) => {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "durable_state.decode_delivery_receipt",
+                        message: error.to_string(),
+                    });
+                }
+            }
         }
         Ok(receipts)
     }
@@ -713,21 +904,109 @@ pub fn write_session_delete(
         )?;
         let sequence = transaction.last_insert_rowid().max(0) as u64;
         super::retired_sessions::apply_event(transaction, "session.deleted", payload_json)?;
-        transaction.execute(
-            "DELETE FROM durable_workflow_hot_entities
-             WHERE owner_id = ?1 AND session_id = ?2",
-            params![owner_id, session_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM durable_workflow_runs
-             WHERE owner_id = ?1 AND session_id = ?2",
-            params![owner_id, session_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM durable_event_delivery_receipts
-             WHERE owner_id = ?1 AND session_id = ?2",
-            params![owner_id, session_id],
-        )?;
+        let preserved_hot =
+            super::startup_set_aside::current_writer_preserved_workflow_hot_entities(session_id);
+        if preserved_hot.is_empty() {
+            transaction.execute(
+                "DELETE FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND session_id = ?2",
+                params![owner_id, session_id],
+            )?;
+        } else {
+            transaction.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS durable_workflow_hot_preserved_keys (
+                    entity_kind TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    PRIMARY KEY(entity_kind, entity_id)
+                 );
+                 DELETE FROM durable_workflow_hot_preserved_keys;",
+            )?;
+            {
+                let mut stmt = transaction.prepare(
+                    "INSERT OR IGNORE INTO durable_workflow_hot_preserved_keys (entity_kind, entity_id)
+                     VALUES (?1, ?2)",
+                )?;
+                for (entity_kind, entity_id) in &preserved_hot {
+                    stmt.execute(params![entity_kind, entity_id])?;
+                }
+            }
+            transaction.execute(
+                "DELETE FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM durable_workflow_hot_preserved_keys keep
+                     WHERE keep.entity_kind = durable_workflow_hot_entities.entity_kind
+                       AND keep.entity_id = durable_workflow_hot_entities.entity_id
+                   )",
+                params![owner_id, session_id],
+            )?;
+        }
+        let preserved_runs =
+            super::startup_set_aside::current_writer_preserved_workflow_runs(session_id);
+        if preserved_runs.is_empty() {
+            transaction.execute(
+                "DELETE FROM durable_workflow_runs
+                 WHERE owner_id = ?1 AND session_id = ?2",
+                params![owner_id, session_id],
+            )?;
+        } else {
+            transaction.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS durable_workflow_preserved_run_ids (
+                    run_id TEXT PRIMARY KEY
+                 );
+                 DELETE FROM durable_workflow_preserved_run_ids;",
+            )?;
+            {
+                let mut stmt = transaction.prepare(
+                    "INSERT OR IGNORE INTO durable_workflow_preserved_run_ids (run_id) VALUES (?1)",
+                )?;
+                for run_id in &preserved_runs {
+                    stmt.execute([run_id])?;
+                }
+            }
+            transaction.execute(
+                "DELETE FROM durable_workflow_runs
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM durable_workflow_preserved_run_ids keep
+                     WHERE keep.run_id = durable_workflow_runs.run_id
+                   )",
+                params![owner_id, session_id],
+            )?;
+        }
+        let preserved_receipts =
+            super::startup_set_aside::current_writer_preserved_delivery_receipts(session_id);
+        if preserved_receipts.is_empty() {
+            transaction.execute(
+                "DELETE FROM durable_event_delivery_receipts
+                 WHERE owner_id = ?1 AND session_id = ?2",
+                params![owner_id, session_id],
+            )?;
+        } else {
+            transaction.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS durable_workflow_preserved_delivery_ids (
+                    delivery_id TEXT PRIMARY KEY
+                 );
+                 DELETE FROM durable_workflow_preserved_delivery_ids;",
+            )?;
+            {
+                let mut stmt = transaction.prepare(
+                    "INSERT OR IGNORE INTO durable_workflow_preserved_delivery_ids (delivery_id) VALUES (?1)",
+                )?;
+                for delivery_id in &preserved_receipts {
+                    stmt.execute([delivery_id])?;
+                }
+            }
+            transaction.execute(
+                "DELETE FROM durable_event_delivery_receipts
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM durable_workflow_preserved_delivery_ids keep
+                     WHERE keep.delivery_id = durable_event_delivery_receipts.delivery_id
+                   )",
+                params![owner_id, session_id],
+            )?;
+        }
         Ok(sequence)
     })
 }
@@ -808,14 +1087,24 @@ fn write_workflow_hot_entities(
              DELETE FROM durable_workflow_hot_current_keys;",
         )?;
     }
+    let preserved_keys = if replace_session {
+        super::startup_set_aside::current_writer_preserved_workflow_hot_entities(session_id)
+    } else {
+        Vec::new()
+    };
     let mut key_statement = if replace_session {
         Some(transaction.prepare(
-            "INSERT INTO durable_workflow_hot_current_keys (entity_kind, entity_id)
+            "INSERT OR IGNORE INTO durable_workflow_hot_current_keys (entity_kind, entity_id)
              VALUES (?1, ?2)",
         )?)
     } else {
         None
     };
+    if let Some(statement) = key_statement.as_mut() {
+        for (entity_kind, entity_id) in &preserved_keys {
+            statement.execute(params![entity_kind, entity_id])?;
+        }
+    }
     let conflict_clause = if replace_session {
         "ON CONFLICT(owner_id, session_id, entity_kind, entity_id) DO UPDATE SET
             updated_at_ms = excluded.updated_at_ms,
@@ -832,6 +1121,12 @@ fn write_workflow_hot_entities(
     );
     let mut entity_statement = transaction.prepare(&sql)?;
     for entity in hot_entities {
+        if preserved_keys
+            .iter()
+            .any(|(kind, id)| kind == &entity.entity_kind && id == &entity.entity_id)
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         if let Some(statement) = key_statement.as_mut() {
             statement.execute(params![entity.entity_kind, entity.entity_id])?;
         }
@@ -889,6 +1184,17 @@ pub fn write_workflow_runs(
     );
     let mut statement = transaction.prepare(&sql)?;
     for workflow_run in workflow_runs {
+        if super::startup_set_aside::current_writer_preserved_workflow_runs(
+            &workflow_run.session_id,
+        )
+        .iter()
+        .any(|id| id == &workflow_run.run_id)
+        {
+            if update_existing {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            continue;
+        }
         statement.execute(params![
             owner_id,
             workflow_run.session_id,
@@ -911,11 +1217,13 @@ fn write_delivery_receipts(
     delivery_receipts: &[DurableDeliveryReceiptWrite],
     update_existing: bool,
 ) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "DELETE FROM durable_event_delivery_receipts
-         WHERE owner_id = ?1 AND expires_at_ms <= ?2",
-        params![owner_id, now_ms as i64],
-    )?;
+    if !super::startup_set_aside::current_writer_has_any() {
+        transaction.execute(
+            "DELETE FROM durable_event_delivery_receipts
+             WHERE owner_id = ?1 AND expires_at_ms <= ?2",
+            params![owner_id, now_ms as i64],
+        )?;
+    }
     let conflict_clause = if update_existing {
         "ON CONFLICT(owner_id, session_id, delivery_id) DO UPDATE SET
             binding_id = excluded.binding_id,
@@ -933,6 +1241,15 @@ fn write_delivery_receipts(
     );
     let mut statement = transaction.prepare(&sql)?;
     for receipt in delivery_receipts {
+        if super::startup_set_aside::current_writer_preserved_delivery_receipts(&receipt.session_id)
+            .iter()
+            .any(|id| id == &receipt.delivery_id)
+        {
+            if update_existing {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            continue;
+        }
         statement.execute(params![
             owner_id,
             receipt.session_id,
@@ -957,11 +1274,17 @@ fn delete_missing_active_workflow_runs(
          );
          DELETE FROM durable_workflow_current_run_ids;",
     )?;
+    let preserved_runs =
+        super::startup_set_aside::current_writer_preserved_workflow_runs(session_id);
     {
-        let mut statement = transaction
-            .prepare("INSERT INTO durable_workflow_current_run_ids (run_id) VALUES (?1)")?;
+        let mut statement = transaction.prepare(
+            "INSERT OR IGNORE INTO durable_workflow_current_run_ids (run_id) VALUES (?1)",
+        )?;
         for run in workflow_runs {
             statement.execute([&run.run_id])?;
+        }
+        for run_id in &preserved_runs {
+            statement.execute([run_id])?;
         }
     }
     transaction.execute(
@@ -989,12 +1312,17 @@ fn delete_missing_delivery_receipts(
          );
          DELETE FROM durable_workflow_current_delivery_ids;",
     )?;
+    let preserved_receipts =
+        super::startup_set_aside::current_writer_preserved_delivery_receipts(session_id);
     {
         let mut statement = transaction.prepare(
-            "INSERT INTO durable_workflow_current_delivery_ids (delivery_id) VALUES (?1)",
+            "INSERT OR IGNORE INTO durable_workflow_current_delivery_ids (delivery_id) VALUES (?1)",
         )?;
         for receipt in delivery_receipts {
             statement.execute([&receipt.delivery_id])?;
+        }
+        for delivery_id in &preserved_receipts {
+            statement.execute([delivery_id])?;
         }
     }
     transaction.execute(
@@ -1125,6 +1453,22 @@ fn encode_workflow_hot_entity(
     })
 }
 
+fn is_known_workflow_hot_entity_kind(entity_kind: &str) -> bool {
+    matches!(
+        entity_kind,
+        "state_marker"
+            | "workflow"
+            | "queue"
+            | "queued_prompt"
+            | "runtime_instance"
+            | "schedule"
+            | "console"
+            | "publication"
+            | "publication_snapshot"
+            | "event_binding"
+    )
+}
+
 fn decode_workflow_hot_entity(
     state: &mut DurableWorkflowHotState,
     entity_kind: &str,
@@ -1221,18 +1565,6 @@ fn decode_workflow_run(payload_json: &str) -> Result<WorkflowRun, DaemonError> {
         operation: "durable_state.decode_workflow_run",
         message: error.to_string(),
     })
-}
-
-fn decode_workflow_run_rows(
-    rows: impl Iterator<Item = rusqlite::Result<(String, String)>>,
-    operation: &'static str,
-) -> Result<Vec<(String, WorkflowRun)>, DaemonError> {
-    let mut workflow_runs = Vec::new();
-    for row in rows {
-        let (session_id, payload_json) = row.map_err(|error| storage_error(operation, error))?;
-        workflow_runs.push((session_id, decode_workflow_run(&payload_json)?));
-    }
-    Ok(workflow_runs)
 }
 
 fn storage_error(operation: &'static str, error: rusqlite::Error) -> DaemonError {

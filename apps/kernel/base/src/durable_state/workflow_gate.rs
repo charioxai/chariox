@@ -437,7 +437,7 @@ impl DurableKernelStateStore {
     }
     pub fn gate_waiting(&self) -> Result<Vec<Stored>> {
         let db = self.lock_connection("workflow.gate.waiting")?;
-        ids(&db,"SELECT e.entry_id FROM workflow_gate_entries e WHERE e.disposition='waiting_for_queue' AND EXISTS(SELECT 1 FROM durable_workflow_hot_entities q WHERE q.owner_id=json_extract(nullif(e.body_json,''),'$.admission.kernel_id') AND q.session_id=e.session_id AND q.entity_kind='queue' AND q.entity_id=json_extract(nullif(e.body_json,''),'$.admission.template.queue_id') AND json_extract(q.payload_json,'$.enabled')=1) AND (SELECT count(*) FROM durable_workflow_hot_entities p WHERE p.owner_id=json_extract(nullif(e.body_json,''),'$.admission.kernel_id') AND p.session_id=e.session_id AND p.entity_kind='queued_prompt' AND json_extract(p.payload_json,'$.status')='queued')<1024 ORDER BY e.sequence LIMIT 8",[])?
+        ids(&db,"SELECT e.entry_id FROM workflow_gate_entries e WHERE e.disposition='waiting_for_queue' AND EXISTS(SELECT 1 FROM durable_workflow_hot_entities q WHERE q.owner_id=json_extract(nullif(e.body_json,''),'$.admission.kernel_id') AND q.session_id=e.session_id AND q.entity_kind='queue' AND q.entity_id=json_extract(nullif(e.body_json,''),'$.admission.template.queue_id') AND json_valid(q.payload_json) AND json_extract(q.payload_json,'$.enabled')=1) AND (SELECT count(*) FROM durable_workflow_hot_entities p WHERE p.owner_id=json_extract(nullif(e.body_json,''),'$.admission.kernel_id') AND p.session_id=e.session_id AND p.entity_kind='queued_prompt' AND json_valid(p.payload_json) AND json_extract(p.payload_json,'$.status')='queued')<1024 ORDER BY e.sequence LIMIT 8",[])?
             .into_iter().map(|id|load(&db,&id)?.ok_or_else(||error("gate entry missing"))).collect()
     }
     pub fn gate_next_due(&self) -> Result<Option<u64>> {
@@ -625,13 +625,76 @@ pub fn require_queue_pass_in(tx: &Transaction<'_>, queued: &WorkflowQueuedPrompt
     Ok(())
 }
 
+fn admission_depends_on_preserved(
+    admission: &Admission,
+    preserved: &std::collections::BTreeSet<(String, String)>,
+) -> bool {
+    preserved.contains(&("workflow".to_string(), admission.workflow_id.clone()))
+        || preserved.contains(&(
+            "queue".to_string(),
+            admission.template.queue_id().to_string(),
+        ))
+        || admission
+            .template
+            .schedule_id()
+            .is_some_and(|id| preserved.contains(&("schedule".to_string(), id.to_string())))
+        || (admission.trigger.kind == gate::TriggerKind::Schedule
+            && admission
+                .trigger
+                .data
+                .as_ref()
+                .and_then(|d| d.get("schedule_id"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| preserved.contains(&("schedule".to_string(), id.to_string()))))
+        || admission
+            .template
+            .publication_invocation()
+            .is_some_and(|inv| {
+                preserved.contains(&("publication".to_string(), inv.publication_id.clone()))
+                    || preserved.contains(&(
+                        "publication_snapshot".to_string(),
+                        inv.publication_id.clone(),
+                    ))
+            })
+}
+
+fn gate_entry_depends_on_preserved(
+    tx: &Transaction<'_>,
+    stored: &Stored,
+    preserved: &std::collections::BTreeSet<(String, String)>,
+) -> Result<bool> {
+    if admission_depends_on_preserved(&stored.admission, preserved) {
+        return Ok(true);
+    }
+    if stored.batch.is_some() {
+        for id in ids(
+            tx,
+            "SELECT entry_id FROM workflow_gate_members WHERE group_id IN (SELECT group_id FROM workflow_gate_batches WHERE entry_id=?1)",
+            [&stored.entry.entry_id],
+        )? {
+            let member = load(tx, &id)?.ok_or_else(|| error("gate batch member missing"))?;
+            if admission_depends_on_preserved(&member.admission, preserved) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Revision activation and cancellation commit together with the ordinary
 /// workflow edit. An already running old worker loses its claim at this fence.
 pub fn cancel_stale_in(tx: &Transaction<'_>, kernel: &str, session: &str) -> rusqlite::Result<()> {
     let result = (|| -> Result<()> {
+        let preserved: std::collections::BTreeSet<(String, String)> =
+            super::startup_set_aside::current_writer_preserved_workflow_hot_entities(session)
+                .into_iter()
+                .collect();
         let entries=ids(tx,"SELECT entry_id FROM workflow_gate_entries WHERE session_id=?1 AND json_extract(nullif(body_json,''),'$.admission.kernel_id')=?2 AND disposition NOT IN ('queued','dropped','failed','expired','cancelled')",params![session,kernel])?;
         for id in entries {
             let mut s = load(tx, &id)?.ok_or_else(|| error("gate entry missing"))?;
+            if !preserved.is_empty() && gate_entry_depends_on_preserved(tx, &s, &preserved)? {
+                continue;
+            }
             if !admission::current_stored(tx, &s)? {
                 terminal(
                     tx,

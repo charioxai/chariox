@@ -921,11 +921,13 @@ impl DurableKernelStateStore {
             &connection,
         )?);
         let outside_followed = Arc::new(agent_lifecycle::outside::Followed::default());
+        let startup_set_aside = Arc::new(StartupSetAsideStore::default());
         let writer = DurableStateWriter::start(
             &path,
             Arc::clone(&outside_followed),
             Arc::clone(&event_writes),
             Arc::clone(&deadline_clock),
+            Arc::clone(&startup_set_aside),
         )?;
         connection
             .pragma_update(None, "query_only", true)
@@ -958,7 +960,7 @@ impl DurableKernelStateStore {
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
             text_lock: Arc::new(text_lock),
-            startup_set_aside: Arc::new(StartupSetAsideStore::default()),
+            startup_set_aside,
         })
     }
 
@@ -1611,6 +1613,39 @@ impl DurableKernelStateStore {
             message: error.to_string(),
         })? {
             events.push(decode_replay_event(row, "durable_state.decode_event")?);
+        }
+        Ok(events)
+    }
+
+    pub fn load_resilient_events_by_kind(
+        &self,
+        kind: &str,
+    ) -> Result<Vec<ResilientReplayEvent>, DaemonError> {
+        let connection = self.lock_connection("durable_state.load_events_by_kind")?;
+        let mut statement = connection
+            .prepare(
+                "SELECT sequence, event_id, kind, subject_id, timestamp_ms, payload_json
+                 FROM durable_state_events
+                 WHERE kind = ?1
+                 ORDER BY sequence ASC",
+            )
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.load_events_by_kind",
+                message: error.to_string(),
+            })?;
+        let mut rows =
+            statement
+                .query(params![kind])
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "durable_state.load_events_by_kind",
+                    message: error.to_string(),
+                })?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.load_events_by_kind",
+            message: error.to_string(),
+        })? {
+            events.push(decode_resilient_replay_event(row));
         }
         Ok(events)
     }
@@ -2434,6 +2469,7 @@ impl DurableStateWriter {
         outside_followed: Arc<agent_lifecycle::outside::Followed>,
         event_writes: Arc<DurableEventWriteTracker>,
         deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
+        startup_set_aside: Arc<StartupSetAsideStore>,
     ) -> Result<Self, DaemonError> {
         let connection = sync_timing::open(path).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.open_writer",
@@ -2469,6 +2505,7 @@ impl DurableStateWriter {
                     outside_followed,
                     event_writes,
                     deadline_clock,
+                    startup_set_aside,
                 )
             })
             .map_err(|error| DaemonError::LocalTransport {
@@ -2665,6 +2702,7 @@ fn run_durable_writer(
         Default::default(),
         Default::default(),
         Default::default(),
+        Default::default(),
     )
 }
 
@@ -2676,8 +2714,10 @@ fn run_durable_writer_with(
     outside_followed: Arc<agent_lifecycle::outside::Followed>,
     event_writes: Arc<DurableEventWriteTracker>,
     deadline_clock: Arc<agent_lifecycle::DeadlineClockState>,
+    startup_set_aside: Arc<StartupSetAsideStore>,
 ) {
     let _stopped = writer_fence::MarkStopped(health.clone());
+    let _set_aside_scope = startup_set_aside::bind_writer_store(startup_set_aside);
     let mut storage = storage_full::StorageProbe::new(&connection);
     let mut pending = None;
     loop {

@@ -24,6 +24,7 @@ pub struct AgentMoveStore {
     status_generations: Arc<Mutex<BTreeMap<String, u64>>>,
     next_status_generation: Arc<std::sync::atomic::AtomicU64>,
     pub waiting: super::waiting::WaitingMoves,
+    startup_set_aside_any: bool,
     #[cfg(any(test, feature = "test-support"))]
     activation_pause: Arc<ActivationPauseForTest>,
 }
@@ -38,20 +39,36 @@ struct ActivationPauseForTest {
 
 impl AgentMoveStore {
     pub fn open(root: PathBuf) -> Result<Self, DaemonError> {
+        Self::open_with_set_aside(root, None)
+    }
+
+    pub fn open_resilient(
+        root: PathBuf,
+        set_aside: &crate::durable_state::StartupSetAsideStore,
+    ) -> Result<Self, DaemonError> {
+        Self::open_with_set_aside(root, Some(set_aside))
+    }
+
+    fn open_with_set_aside(
+        root: PathBuf,
+        set_aside: Option<&crate::durable_state::StartupSetAsideStore>,
+    ) -> Result<Self, DaemonError> {
         fs::create_dir_all(&root).map_err(|_| {
             error("Cannot open the move journal; check kernel state permissions and free space")
         })?;
-        let store = Self {
+        let mut store = Self {
             root,
             records: Default::default(),
             operations: Default::default(),
             status_generations: Default::default(),
             next_status_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             waiting: Default::default(),
+            startup_set_aside_any: false,
             #[cfg(any(test, feature = "test-support"))]
             activation_pause: Arc::new(ActivationPauseForTest::default()),
         };
         let mut records = store.lock();
+        let mut set_aside_any = false;
         for entry in fs::read_dir(&store.root)
             .map_err(|_| error("Cannot enumerate the move journal; repair kernel state"))?
         {
@@ -70,61 +87,184 @@ impl AgentMoveStore {
                 continue;
             };
             if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                if let Some(set_aside) = set_aside {
+                    set_aside.record("agent_move", role, None, false, false, false);
+                    set_aside_any = true;
+                    continue;
+                }
                 return Err(error(
                     "Move journal is not a regular file; repair kernel state",
                 ));
             }
-            let bytes = fs::read(&path)
-                .map_err(|_| error("Cannot read the move journal; repair kernel state"))?;
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(_) if set_aside.is_some() => {
+                    if let Some(set_aside) = set_aside {
+                        set_aside.record("agent_move", role, None, false, false, false);
+                    }
+                    set_aside_any = true;
+                    continue;
+                }
+                Err(_) => return Err(error("Cannot read the move journal; repair kernel state")),
+            };
             match role {
-                "home" => {
-                    let operation: HomeMoveOperation = decode(&bytes)?;
-                    if path != store.record_path(&operation.identity.operation_id, role) {
+                "home" => match decode::<HomeMoveOperation>(&bytes) {
+                    Ok(operation)
+                        if path == store.record_path(&operation.identity.operation_id, role) =>
+                    {
+                        records
+                            .homes
+                            .insert(operation.identity.operation_id.clone(), operation);
+                    }
+                    Ok(_) => {
+                        if let Some(set_aside) = set_aside {
+                            let room_id = extract_move_journal_room_id(&bytes);
+                            set_aside.record(
+                                "agent_move",
+                                role,
+                                room_id.as_deref(),
+                                false,
+                                false,
+                                false,
+                            );
+                            set_aside_any = true;
+                            continue;
+                        }
                         return Err(error(
                             "Move journal identity differs from its filename; repair kernel state",
                         ));
                     }
-                    records
-                        .homes
-                        .insert(operation.identity.operation_id.clone(), operation);
-                }
-                "source" => {
-                    let source: MoveSource = decode(&bytes)?;
-                    if path != store.record_path(&source.identity.operation_id, role) {
-                        return Err(error("Move source journal identity differs from its filename; repair kernel state"));
+                    Err(err) => {
+                        if let Some(set_aside) = set_aside {
+                            let room_id = extract_move_journal_room_id(&bytes);
+                            set_aside.record(
+                                "agent_move",
+                                role,
+                                room_id.as_deref(),
+                                false,
+                                false,
+                                false,
+                            );
+                            set_aside_any = true;
+                            continue;
+                        }
+                        return Err(err);
                     }
-                    records
-                        .sources
-                        .insert(source.identity.operation_id.clone(), source);
-                }
-                _ => {
-                    let target: MoveTarget = decode(&bytes)?;
-                    if path != store.record_path(&target.capture.identity.operation_id, role) {
-                        return Err(error("Move target journal identity differs from its filename; repair kernel state"));
+                },
+                "source" => match decode::<MoveSource>(&bytes) {
+                    Ok(source)
+                        if path == store.record_path(&source.identity.operation_id, role) =>
+                    {
+                        records
+                            .sources
+                            .insert(source.identity.operation_id.clone(), source);
                     }
-                    records
-                        .targets
-                        .insert(target.capture.identity.operation_id.clone(), target);
-                }
+                    Ok(_) => {
+                        if let Some(set_aside) = set_aside {
+                            let room_id = extract_move_journal_room_id(&bytes);
+                            set_aside.record(
+                                "agent_move",
+                                role,
+                                room_id.as_deref(),
+                                false,
+                                false,
+                                false,
+                            );
+                            set_aside_any = true;
+                            continue;
+                        }
+                        return Err(error(
+                            "Move source journal identity differs from its filename; repair kernel state",
+                        ));
+                    }
+                    Err(err) => {
+                        if let Some(set_aside) = set_aside {
+                            let room_id = extract_move_journal_room_id(&bytes);
+                            set_aside.record(
+                                "agent_move",
+                                role,
+                                room_id.as_deref(),
+                                false,
+                                false,
+                                false,
+                            );
+                            set_aside_any = true;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                },
+                _ => match decode::<MoveTarget>(&bytes) {
+                    Ok(target)
+                        if path
+                            == store.record_path(&target.capture.identity.operation_id, role) =>
+                    {
+                        records
+                            .targets
+                            .insert(target.capture.identity.operation_id.clone(), target);
+                    }
+                    Ok(_) => {
+                        if let Some(set_aside) = set_aside {
+                            let room_id = extract_move_journal_room_id(&bytes);
+                            set_aside.record(
+                                "agent_move",
+                                role,
+                                room_id.as_deref(),
+                                false,
+                                false,
+                                false,
+                            );
+                            set_aside_any = true;
+                            continue;
+                        }
+                        return Err(error(
+                            "Move target journal identity differs from its filename; repair kernel state",
+                        ));
+                    }
+                    Err(err) => {
+                        if let Some(set_aside) = set_aside {
+                            let room_id = extract_move_journal_room_id(&bytes);
+                            set_aside.record(
+                                "agent_move",
+                                role,
+                                room_id.as_deref(),
+                                false,
+                                false,
+                                false,
+                            );
+                            set_aside_any = true;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                },
             }
         }
         // A crash can leave the archive after its terminal record was synced.
-        for source in records
-            .sources
-            .values()
-            .filter(|source| source.retired || source.released)
-        {
-            store.remove_workspace_archive(&source.identity.operation_id)?;
-        }
-        for target in records
-            .targets
-            .values()
-            .filter(|target| target.active || target.retired)
-        {
-            store.remove_workspace_archive(&target.capture.identity.operation_id)?;
+        // When any move record was set aside at startup, leave archives untouched on disk.
+        if !set_aside_any {
+            for source in records
+                .sources
+                .values()
+                .filter(|source| source.retired || source.released)
+            {
+                store.remove_workspace_archive(&source.identity.operation_id)?;
+            }
+            for target in records
+                .targets
+                .values()
+                .filter(|target| target.active || target.retired)
+            {
+                store.remove_workspace_archive(&target.capture.identity.operation_id)?;
+            }
         }
         drop(records);
+        store.startup_set_aside_any = set_aside_any;
         Ok(store)
+    }
+
+    pub fn has_startup_set_aside(&self) -> bool {
+        self.startup_set_aside_any
     }
 
     pub fn lock(&self) -> MutexGuard<'_, MoveRecords> {
@@ -279,8 +419,10 @@ impl AgentMoveStore {
         drop(records);
         #[cfg(any(test, feature = "test-support"))]
         self.crash_at_named_boundary_for_test(phase);
-        if let Some(operation) = cleanup_operation {
-            self.remove_workspace_archive(&operation)?;
+        if !self.startup_set_aside_any {
+            if let Some(operation) = cleanup_operation {
+                self.remove_workspace_archive(&operation)?;
+            }
         }
         Ok(())
     }
@@ -332,8 +474,10 @@ impl AgentMoveStore {
         drop(records);
         #[cfg(any(test, feature = "test-support"))]
         self.crash_at_named_boundary_for_test(phase);
-        if let Some(operation) = cleanup_operation {
-            self.remove_workspace_archive(&operation)?;
+        if !self.startup_set_aside_any {
+            if let Some(operation) = cleanup_operation {
+                self.remove_workspace_archive(&operation)?;
+            }
         }
         Ok(())
     }
@@ -734,8 +878,10 @@ impl AgentMoveStore {
         if !cleanup.is_empty() {
             self.crash_at_named_boundary_for_test("target:retired");
         }
-        for id in cleanup {
-            self.remove_workspace_archive(&id)?;
+        if !self.startup_set_aside_any {
+            for id in cleanup {
+                self.remove_workspace_archive(&id)?;
+            }
         }
         Ok(())
     }
@@ -809,8 +955,10 @@ impl AgentMoveStore {
         if !cleanup.is_empty() {
             self.crash_at_named_boundary_for_test("target:retired");
         }
-        for id in cleanup {
-            self.remove_workspace_archive(&id)?;
+        if !self.startup_set_aside_any {
+            for id in cleanup {
+                self.remove_workspace_archive(&id)?;
+            }
         }
         Ok(())
     }
@@ -846,8 +994,10 @@ impl AgentMoveStore {
         if !cleanup.is_empty() {
             self.crash_at_named_boundary_for_test("target:retired");
         }
-        for id in cleanup {
-            self.remove_workspace_archive(&id)?;
+        if !self.startup_set_aside_any {
+            for id in cleanup {
+                self.remove_workspace_archive(&id)?;
+            }
         }
         Ok(())
     }
@@ -869,6 +1019,31 @@ impl AgentMoveStore {
                 .flatten()
         })
     }
+}
+
+/// Best-effort Room ID extraction from a partially readable move journal JSON file.
+fn extract_move_journal_room_id(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    for candidate in [
+        value
+            .get("identity")
+            .and_then(|v| v.get("home_session_id"))
+            .and_then(serde_json::Value::as_str),
+        value
+            .get("capture")
+            .and_then(|v| v.get("identity"))
+            .and_then(|v| v.get("home_session_id"))
+            .and_then(serde_json::Value::as_str),
+        value.get("session_id").and_then(serde_json::Value::as_str),
+        value
+            .get("backing_session_id")
+            .and_then(serde_json::Value::as_str),
+    ] {
+        if let Some(id) = candidate.filter(|id| !id.trim().is_empty()) {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(any(test, feature = "test-support"))]

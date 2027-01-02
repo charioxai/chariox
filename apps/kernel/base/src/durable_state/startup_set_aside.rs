@@ -6,9 +6,10 @@
 //! never gets deleted or overwritten by later checkpoints/tidying, fails
 //! permissions closed, and surfaces one plain sentence on the affected Room.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// Per-Room summary of records set aside during startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -80,6 +81,7 @@ pub struct PreservedRoomAccess {
     pub removed_members: Vec<serde_json::Value>,
     pub removed_invites: Vec<serde_json::Value>,
     pub removed_workflow_publications: Vec<serde_json::Value>,
+    pub removed_workflow_publication_snapshots: BTreeMap<String, serde_json::Value>,
 }
 
 impl PreservedRoomAccess {
@@ -87,6 +89,7 @@ impl PreservedRoomAccess {
         self.removed_members.is_empty()
             && self.removed_invites.is_empty()
             && self.removed_workflow_publications.is_empty()
+            && self.removed_workflow_publication_snapshots.is_empty()
     }
 }
 
@@ -163,6 +166,83 @@ struct StartupSetAsideInner {
     snapshot: StartupSetAsideSnapshot,
     preserved_room_access: BTreeMap<String, PreservedRoomAccess>,
     preserved_agent_permissions: BTreeMap<String, PreservedAgentPermissions>,
+    preserved_workflow_hot_entities: BTreeMap<String, BTreeSet<(String, String)>>,
+    preserved_workflow_runs: BTreeMap<String, BTreeSet<String>>,
+    preserved_delivery_receipts: BTreeMap<String, BTreeSet<String>>,
+    preserved_room_environments: BTreeSet<String>,
+    preserved_room_setups: BTreeSet<String>,
+    closed_access_rooms: BTreeSet<String>,
+}
+
+thread_local! {
+    static WRITER_SET_ASIDE: RefCell<Option<Arc<StartupSetAsideStore>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct WriterSetAsideGuard {
+    previous: Option<Arc<StartupSetAsideStore>>,
+}
+
+impl Drop for WriterSetAsideGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        WRITER_SET_ASIDE.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
+pub(crate) fn bind_writer_store(store: Arc<StartupSetAsideStore>) -> WriterSetAsideGuard {
+    let previous = WRITER_SET_ASIDE.with(|slot| slot.borrow_mut().replace(store));
+    WriterSetAsideGuard { previous }
+}
+
+pub(crate) fn current_writer_has_any() -> bool {
+    WRITER_SET_ASIDE.with(|slot| slot.borrow().as_ref().is_some_and(|store| store.has_any()))
+}
+
+pub(crate) fn current_writer_room_environment_is_preserved(session_id: &str) -> bool {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|store| store.is_room_environment_preserved(session_id))
+    })
+}
+
+pub(crate) fn current_writer_room_setup_is_preserved(session_id: &str) -> bool {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|store| store.is_room_setup_preserved(session_id))
+    })
+}
+
+pub(crate) fn current_writer_preserved_workflow_hot_entities(
+    session_id: &str,
+) -> Vec<(String, String)> {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|store| store.preserved_workflow_hot_entities(session_id))
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn current_writer_preserved_workflow_runs(session_id: &str) -> Vec<String> {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|store| store.preserved_workflow_runs(session_id))
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn current_writer_preserved_delivery_receipts(session_id: &str) -> Vec<String> {
+    WRITER_SET_ASIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|store| store.preserved_delivery_receipts(session_id))
+            .unwrap_or_default()
+    })
 }
 
 /// Shared, lock-free-checked state held on `DurableKernelStateStore`.
@@ -205,6 +285,154 @@ impl StartupSetAsideStore {
         guard.snapshot = StartupSetAsideSnapshot::default();
         guard.preserved_room_access.clear();
         guard.preserved_agent_permissions.clear();
+        guard.preserved_workflow_hot_entities.clear();
+        guard.preserved_workflow_runs.clear();
+        guard.preserved_delivery_receipts.clear();
+        guard.preserved_room_environments.clear();
+        guard.preserved_room_setups.clear();
+        guard.closed_access_rooms.clear();
+    }
+
+    pub fn record_closed_access_room(&self, session_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed_access_rooms.insert(session_id.to_string());
+    }
+
+    pub fn closed_access_rooms(&self) -> Vec<String> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed_access_rooms.iter().cloned().collect()
+    }
+
+    pub fn record_room_environment(&self, session_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_room_environments
+            .insert(session_id.to_string());
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn is_room_environment_preserved(&self, session_id: &str) -> bool {
+        if !self.has_preserved() {
+            return false;
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.preserved_room_environments.contains(session_id)
+    }
+
+    pub fn record_room_setup(&self, session_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.preserved_room_setups.insert(session_id.to_string());
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn is_room_setup_preserved(&self, session_id: &str) -> bool {
+        if !self.has_preserved() {
+            return false;
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.preserved_room_setups.contains(session_id)
+    }
+
+    pub fn record_workflow_hot_entity(&self, session_id: &str, entity_kind: &str, entity_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_workflow_hot_entities
+            .entry(session_id.to_string())
+            .or_default()
+            .insert((entity_kind.to_string(), entity_id.to_string()));
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn preserved_workflow_hot_entities(&self, session_id: &str) -> Vec<(String, String)> {
+        if !self.has_preserved() {
+            return Vec::new();
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_workflow_hot_entities
+            .get(session_id)
+            .map(|keys| keys.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn record_workflow_run(&self, session_id: &str, run_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_workflow_runs
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(run_id.to_string());
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn preserved_workflow_runs(&self, session_id: &str) -> Vec<String> {
+        if !self.has_preserved() {
+            return Vec::new();
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_workflow_runs
+            .get(session_id)
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn record_delivery_receipt(&self, session_id: &str, delivery_id: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_delivery_receipts
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(delivery_id.to_string());
+        self.preserved.store(true, Ordering::Release);
+    }
+
+    pub fn preserved_delivery_receipts(&self, session_id: &str) -> Vec<String> {
+        if !self.has_preserved() {
+            return Vec::new();
+        }
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .preserved_delivery_receipts
+            .get(session_id)
+            .map(|ids| ids.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Records only the Room members, invites, and workflow publications that the startup guard
@@ -234,11 +462,27 @@ impl StartupSetAsideStore {
             after_val.get("workflow_publications"),
             publication_key,
         );
+        let after_snapshot_keys: std::collections::BTreeSet<&str> = after_val
+            .get("workflow_publication_snapshots")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flat_map(|map| map.keys().map(String::as_str))
+            .collect();
+        let removed_workflow_publication_snapshots: BTreeMap<String, serde_json::Value> =
+            before_val
+                .get("workflow_publication_snapshots")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flat_map(|map| map.iter())
+                .filter(|(key, _)| !after_snapshot_keys.contains(key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
         let preserved = PreservedRoomAccess {
             owner_user_id: before.owner_user_id().to_string(),
             removed_members,
             removed_invites,
             removed_workflow_publications,
+            removed_workflow_publication_snapshots,
         };
         if preserved.is_empty() {
             return;
@@ -247,9 +491,37 @@ impl StartupSetAsideStore {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .preserved_room_access
-            .insert(before.id().to_string(), preserved);
+        match guard.preserved_room_access.get_mut(before.id()) {
+            Some(existing) => {
+                existing.owner_user_id = preserved.owner_user_id;
+                merge_unique_by_key(
+                    &mut existing.removed_members,
+                    preserved.removed_members,
+                    member_key,
+                );
+                merge_unique_by_key(
+                    &mut existing.removed_invites,
+                    preserved.removed_invites,
+                    invite_key,
+                );
+                merge_unique_by_key(
+                    &mut existing.removed_workflow_publications,
+                    preserved.removed_workflow_publications,
+                    publication_key,
+                );
+                for (pid, snap) in preserved.removed_workflow_publication_snapshots {
+                    existing
+                        .removed_workflow_publication_snapshots
+                        .entry(pid)
+                        .or_insert(snap);
+                }
+            }
+            None => {
+                guard
+                    .preserved_room_access
+                    .insert(before.id().to_string(), preserved);
+            }
+        }
         self.preserved.store(true, Ordering::Release);
     }
 
@@ -518,6 +790,9 @@ impl StartupSetAsideStore {
                         access.removed_workflow_publications.retain(|item| {
                             publication_key(item).as_deref() != Some(publication_id.as_str())
                         });
+                        access
+                            .removed_workflow_publication_snapshots
+                            .remove(&publication_id);
                         if access.is_empty() {
                             guard.preserved_room_access.remove(&session_id);
                         }
@@ -526,6 +801,7 @@ impl StartupSetAsideStore {
                 PreservedMutation::ClearRoomRemovedWorkflowPublications { session_id } => {
                     if let Some(access) = guard.preserved_room_access.get_mut(&session_id) {
                         access.removed_workflow_publications.clear();
+                        access.removed_workflow_publication_snapshots.clear();
                         if access.is_empty() {
                             guard.preserved_room_access.remove(&session_id);
                         }
@@ -746,6 +1022,27 @@ where
         })
         .cloned()
         .collect()
+}
+
+fn merge_unique_by_key<K, F>(
+    existing: &mut Vec<serde_json::Value>,
+    incoming: Vec<serde_json::Value>,
+    key_fn: F,
+) where
+    K: Ord,
+    F: Fn(&serde_json::Value) -> Option<K>,
+{
+    let mut seen: std::collections::BTreeSet<K> = existing.iter().filter_map(&key_fn).collect();
+    for item in incoming {
+        match key_fn(&item) {
+            Some(key) => {
+                if seen.insert(key) {
+                    existing.push(item);
+                }
+            }
+            None => existing.push(item),
+        }
+    }
 }
 
 fn is_member_removal_reason(reason: &str) -> bool {
@@ -1001,6 +1298,47 @@ fn merge_preserved_session_object(
                     .or_insert_with(|| serde_json::Value::Array(Vec::new()));
                 if let Some(items) = incoming_pubs.as_array_mut() {
                     items.extend(to_append);
+                }
+            }
+        }
+    }
+
+    // Workflow publication snapshots: mirror workflow_publications preservation so legacy
+    // session.updated writes keep paired publication snapshots intact on disk.
+    if !access.removed_workflow_publication_snapshots.is_empty() {
+        if reason.is_some_and(is_publication_removal_reason) && removed_publication_id.is_none() {
+            mutations.push(PreservedMutation::ClearRoomRemovedWorkflowPublications {
+                session_id: id.clone(),
+            });
+        } else {
+            let existing_keys: std::collections::BTreeSet<String> = session_obj
+                .get("workflow_publication_snapshots")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flat_map(|map| map.keys().cloned())
+                .collect();
+            let mut to_insert = Vec::new();
+            for (pid, snap) in &access.removed_workflow_publication_snapshots {
+                if removed_publication_id == Some(pid.as_str()) {
+                    continue;
+                }
+                if existing_keys.contains(pid) {
+                    mutations.push(PreservedMutation::RemoveRoomWorkflowPublication {
+                        session_id: id.clone(),
+                        publication_id: pid.clone(),
+                    });
+                    continue;
+                }
+                to_insert.push((pid.clone(), snap.clone()));
+            }
+            if !to_insert.is_empty() {
+                let incoming_snaps = session_obj
+                    .entry("workflow_publication_snapshots".to_string())
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if let Some(map) = incoming_snaps.as_object_mut() {
+                    for (pid, snap) in to_insert {
+                        map.entry(pid).or_insert(snap);
+                    }
                 }
             }
         }

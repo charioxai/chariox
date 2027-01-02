@@ -19,6 +19,12 @@ impl DurableKernelStateStore {
         environment: &RoomEnvironment,
     ) -> Result<(), DaemonError> {
         let snapshot = environment.snapshot();
+        if self
+            .startup_set_aside()
+            .is_room_environment_preserved(&snapshot.session_id)
+        {
+            return Err(state_error());
+        }
         let payload_json = serde_json::to_string(environment).map_err(|_| state_error())?;
         self.writer
             .execute(DurableWriteOperation::RoomEnvironment(
@@ -35,29 +41,60 @@ impl DurableKernelStateStore {
         &self,
         owner_id: &str,
     ) -> Result<Vec<RoomEnvironment>, DaemonError> {
+        self.load_room_environments_with_mode(owner_id, false)
+    }
+
+    pub fn load_room_environments_resilient(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<RoomEnvironment>, DaemonError> {
+        self.load_room_environments_with_mode(owner_id, true)
+    }
+
+    fn load_room_environments_with_mode(
+        &self,
+        owner_id: &str,
+        resilient: bool,
+    ) -> Result<Vec<RoomEnvironment>, DaemonError> {
         let connection = self.lock_connection("environment.restore")?;
-        let mut statement = connection.prepare(
-            "SELECT session_id, payload_json FROM durable_room_environments WHERE owner_id = ?1"
-        ).map_err(|_| state_error())?;
+        let mut statement = connection
+            .prepare("SELECT session_id, payload_json FROM durable_room_environments WHERE owner_id = ?1")
+            .map_err(|_| state_error())?;
         let rows = statement
             .query_map(params![owner_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|_| state_error())?;
-        rows.map(|row| {
+        let mut restored = Vec::new();
+        for row in rows {
             let (session_id, payload) = row.map_err(|_| state_error())?;
-            let environment: RoomEnvironment =
-                serde_json::from_str(&payload).map_err(|_| state_error())?;
-            if environment.snapshot().session_id != session_id {
-                return Err(state_error());
+            match serde_json::from_str::<RoomEnvironment>(&payload) {
+                Ok(environment) if environment.snapshot().session_id == session_id => {
+                    restored.push(environment);
+                }
+                _ if resilient => {
+                    self.startup_set_aside()
+                        .record_room_environment(&session_id);
+                    self.startup_set_aside().record(
+                        "durable_room_environments",
+                        "room_environment",
+                        Some(&session_id),
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                _ => return Err(state_error()),
             }
-            Ok(environment)
-        })
-        .collect()
+        }
+        Ok(restored)
     }
 }
 
 pub fn apply(transaction: &Transaction<'_>, write: &RoomEnvironmentWrite) -> rusqlite::Result<u64> {
+    if super::startup_set_aside::current_writer_room_environment_is_preserved(&write.session_id) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     transaction.execute(
         "INSERT INTO durable_room_environments (owner_id, session_id, payload_json) VALUES (?1, ?2, ?3)
          ON CONFLICT(owner_id, session_id) DO UPDATE SET payload_json = excluded.payload_json",

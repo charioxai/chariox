@@ -59,6 +59,75 @@ impl WorkerSteerReceiptStore {
         })
     }
 
+    pub fn restore_resilient(
+        durable_state: crate::durable_state::DurableKernelStateStore,
+    ) -> Result<Self, DaemonError> {
+        let mut records = BTreeMap::new();
+        for loaded in durable_state.load_resilient_events_by_kind(EVENT_KIND)? {
+            let event = match loaded {
+                crate::durable_state::ResilientReplayEvent::Valid(event) => event,
+                crate::durable_state::ResilientReplayEvent::CorruptJson { .. } => {
+                    durable_state.startup_set_aside().record(
+                        "worker_steer_receipts",
+                        EVENT_KIND,
+                        None,
+                        false,
+                        false,
+                        false,
+                    );
+                    continue;
+                }
+            };
+            let Ok(record) = serde_json::from_value::<WorkerSteerReceiptRecord>(event.payload)
+            else {
+                durable_state.startup_set_aside().record(
+                    "worker_steer_receipts",
+                    EVENT_KIND,
+                    None,
+                    false,
+                    false,
+                    false,
+                );
+                continue;
+            };
+            if event.subject_id.as_deref() != Some(record.leased_agent_id.as_str())
+                || !receipt_record_has_identity(&record)
+            {
+                durable_state.startup_set_aside().record(
+                    "worker_steer_receipts",
+                    EVENT_KIND,
+                    None,
+                    false,
+                    false,
+                    false,
+                );
+                continue;
+            }
+            let key = (
+                record.leased_agent_id.clone(),
+                record.receipt.steer_id.clone(),
+            );
+            if let Some(previous) = records.get(&key) {
+                if validate_receipt_transition(previous, &record).is_err() {
+                    durable_state.startup_set_aside().record(
+                        "worker_steer_receipts",
+                        EVENT_KIND,
+                        None,
+                        false,
+                        false,
+                        false,
+                    );
+                    continue;
+                }
+            }
+            records.insert(key, record);
+        }
+        Ok(Self {
+            durable_state,
+            records,
+        })
+    }
+
     pub fn get(&self, leased_agent_id: &str, steer_id: &str) -> Option<&WorkerSteerReceiptRecord> {
         self.records
             .get(&(leased_agent_id.to_string(), steer_id.to_string()))
