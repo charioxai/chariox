@@ -54,6 +54,9 @@ impl AedsPublisher {
             let body = serde_json::to_string(&event).map_err(|error| error.to_string())?;
             // The error text of ureq carries the service URL; owners see this message.
             let response = request.send_string(&body).map_err(|error| match error {
+                ureq::Error::Status(401, _) => {
+                    "Delivery refused (HTTP 401). Ask the service operator to check access and the allowed event types.".to_string()
+                }
                 ureq::Error::Status(status, _) => {
                     format!("the event service returned HTTP {status}")
                 }
