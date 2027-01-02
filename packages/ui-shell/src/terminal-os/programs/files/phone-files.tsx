@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { byteLabel } from "./files-format.js"
 import { localDay } from "../../local-time.js"
 import { Icon } from "../../icon.js"
@@ -27,11 +29,11 @@ const PhoneFileRow = memo(function PhoneFileRow({ entry, selected, dimmed, open,
   readonly menu: (entry: ListingEntry, x: number, y: number) => void
 }) {
   return <div className="phone-file-row">
-    <ActionControl action="files.entry"><button type="button" data-files-entry={entry.path} data-files-kind={entry.kind} aria-pressed={selected} aria-selected={selected} data-files-dimmed={dimmed ? "" : undefined} onClick={() => open(entry)}><EntryGlyph entry={entry} />
+    <ActionControl action="files.entry"><OpenArea data-files-entry={entry.path} data-files-kind={entry.kind} aria-pressed={selected} aria-selected={selected} data-files-dimmed={dimmed ? "" : undefined} onClick={() => open(entry)}><EntryGlyph entry={entry} />
       <span>{entry.name}</span>
       {entry.kind === "file" ? <small>{byteLabel(entry.size)}</small> : entry.modifiedMs !== null && <small>{localDay(entry.modifiedMs)}</small>}
-    </button></ActionControl>
-    <ActionControl action="files.entry"><button type="button" aria-label={`Actions for ${entry.name}`} onClick={e => menu(entry, e.clientX, e.clientY)}><Icon name="more-vertical" /></button></ActionControl>
+    </OpenArea></ActionControl>
+    <ActionControl action="files.entry"><ToolbarButton label={`Actions for ${entry.name}`} onClick={e => menu(entry, e.clientX, e.clientY)}><Icon name="more-vertical" /></ToolbarButton></ActionControl>
   </div>
 })
 
@@ -70,8 +72,8 @@ export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, conte
   }, [folder, active, read.listing])
   return <div data-phone-files>
     <span hidden data-phone-service-subtitle>{active ?? folder}</span>
-    <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-back disabled={!back} onClick={back}>Back</button></ActionControl>
-    <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-forward disabled={!forward} onClick={forward}>Forward</button></ActionControl>
+    <ActionControl action="files.navigate"><OpenArea hidden data-phone-service-back disabled={!back} onClick={back}>Back</OpenArea></ActionControl>
+    <ActionControl action="files.navigate"><OpenArea hidden data-phone-service-forward disabled={!forward} onClick={forward}>Forward</OpenArea></ActionControl>
     <div hidden={!!active} className="phone-files-list" ref={list} onScroll={e => { if (!active) positions.current.set(folder, e.currentTarget.scrollTop) }}>
       {drawn.map(entry => <PhoneFileRow key={entry.path} entry={entry} selected={context.selected.has(entry.path)} dimmed={context.cut.has(entry.path)} open={context.open} menu={context.menu} />)}
       {folderLoading(read) && <DelayedLoadingMark />}
@@ -80,7 +82,7 @@ export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, conte
     </div>
     {active && <div className="files-viewer-pane">
       <div className="phone-files-preview-bar" data-phone-files-preview-bar>
-        <ActionControl action="files.navigate"><button type="button" className="phone-files-preview-back" data-phone-files-preview-back onClick={() => { if (back) back(); else restore({ folder, active: null }) }} aria-label="Back to files"><Icon name="arrow-left" /><span>Back</span></button></ActionControl>
+        <ActionControl action="files.navigate"><ToolbarButton className="phone-files-preview-back" data-phone-files-preview-back onClick={() => { if (back) back(); else restore({ folder, active: null }) }} label="Back to files"><Icon name="arrow-left" /><span>Back</span></ToolbarButton></ActionControl>
         <span className="phone-files-preview-name" data-phone-files-preview-name title={active}>{nameOf(active)}</span>
       </div>
       {viewer}
