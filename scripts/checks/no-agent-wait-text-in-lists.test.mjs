@@ -75,6 +75,16 @@ test('catches planted wait text in a brand-new file under another name and in a 
     const resTooltip = r.run(check.name)
     assert.equal(resTooltip.status, 1, 'tooltip with "Waiting for" on an agent row must fail')
     assert.match(resTooltip.text, /sidebar-roster-card\.tsx:1: renders "Waiting for" text in an agent row or list/)
+
+    // Planted 4: surviving waitReasonText / waitSentence helpers and https:// URL before wait text on same line
+    r.write(
+      'packages/ui-shell/src/terminal-os/sidebar-roster-card.tsx',
+      'import { waitReasonText } from "@chariox/terminal-domain"\nexport const Card = (a: any) => <a href="https://example.com" data-tooltip={waitReasonText(a.on)}>Lead</a>\n',
+    )
+    const resSurviving = r.run(check.name)
+    assert.equal(resSurviving.status, 1, 'waitReasonText after https:// URL on same line must fail')
+    assert.match(resSurviving.text, /sidebar-roster-card\.tsx:1: uses waitReasonText outside the agent pane/)
+    assert.match(resSurviving.text, /sidebar-roster-card\.tsx:2: uses waitReasonText outside the agent pane/)
   } finally {
     r.dispose()
   }

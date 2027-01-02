@@ -10,10 +10,11 @@ import { excludedWebSources, isCloudRepo } from '../lib/ui-style-sources.mjs'
 const TEST_RE = /(?:\.test\.|\.spec\.|\/__tests__\/|\/test-support\/|\/__mocks__\/)/
 const CODE_EXT = /\.(?:ts|tsx|js|jsx)$/
 
-// Only the agent's own pane (row 2725) is allowed to show what an agent waits for.
+// Only the agent's own pane (row 2725) and the delete-agent confirmation warning dialog may show what an agent waits for.
 const ALLOWED_PANE_FILES = new Set([
   'packages/ui-shell/src/terminal-os/agent-pane.tsx',
   'packages/ui-shell/src/terminal-os/pane-activity.tsx',
+  'packages/ui-shell/src/terminal-os/delete-agent-confirm.tsx',
 ])
 
 // Files known to draw agent rows or lists (plus dynamic detection below for any new file).
@@ -24,7 +25,7 @@ const AGENT_LIST_PATH_RE = /(?:\/agents-panel\/|\/agents-panel-slot\.tsx$|\/room
 const AGENT_LIST_MARKER_RE = /\b(?:room-agent-item|room-agent-row|agents-item|agents-row|data-agent=|data-assistant=|data-sub-agent)\b/
 
 // Cause-based ban: no UI file outside ALLOWED_PANE_FILES may touch the wait-text helpers or DOM markers.
-const WAIT_HELPER_RE = /\b(?:waitingForText|roomAgentWaitText)\b|data-agent-wait|\bagents-wait-line\b/
+const WAIT_HELPER_RE = /\b(?:waitingForText|roomAgentWaitText|waitReasonText|waitSentence)\b|data-agent-wait|\bagents-wait-line\b/
 
 // Literal "Waiting for" text in agent rows/lists (inline text, strings, template literals, or tooltips).
 const WAITING_FOR_LITERAL_RE = /Waiting for\b/
@@ -38,18 +39,43 @@ function inScope(file, cloud, excluded) {
   return file.startsWith('packages/ui-shell/src/') || file.startsWith('apps/ui/src/')
 }
 
-// Strip /* ... */ across the full file while preserving line numbers, then strip // line comments.
+// Strip /* ... */ and // comments while preserving line numbers and keeping string literals (e.g. https://) intact.
 function stripCommentsByLine(fileText) {
-  return fileText
-    .replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, ''))
-    .split('\n')
-    .map(line => line.replace(/\/\/.*$/, ''))
+  const out = []
+  let quote = null
+  let inBlock = false
+  let inLine = false
+  for (let i = 0; i < fileText.length; i++) {
+    const ch = fileText[i]
+    const next = fileText[i + 1]
+    if (inBlock) {
+      if (ch === '*' && next === '/') { inBlock = false; i++; continue }
+      if (ch === '\n') out.push('\n')
+      continue
+    }
+    if (inLine) {
+      if (ch === '\n') { inLine = false; out.push('\n') }
+      continue
+    }
+    if (quote) {
+      out.push(ch)
+      if (ch === '\\' && next !== undefined) { out.push(next); i++; continue }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '/' && next === '*') { inBlock = true; i++; continue }
+    if (ch === '/' && next === '/') { inLine = true; i++; continue }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch
+    out.push(ch)
+  }
+  return out.join('').split('\n')
 }
 
 export default {
   name: 'no-agent-wait-text-in-lists',
+  ratchet: 'none',
   rule: 'row 3286: no text of what an agent waits for in any list or row of agents (only the agent pane is allowed, row 2725)',
-  rootFix: 'remove waitingForText, roomAgentWaitText, data-agent-wait, agents-wait-line, and "Waiting for" text (including tooltips) from agent rows/lists; show wait details only inside the agent pane (pane-activity.tsx / agent-pane.tsx)',
+  rootFix: 'remove waitingForText, roomAgentWaitText, waitReasonText, waitSentence, data-agent-wait, agents-wait-line, and "Waiting for" text (including tooltips) from agent rows/lists; show wait details only inside the agent pane (pane-activity.tsx / agent-pane.tsx)',
   scan(ctx) {
     const cloud = isCloudRepo(ctx)
     const excluded = cloud ? excludedWebSources(ctx) : new Set()
