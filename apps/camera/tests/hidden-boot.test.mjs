@@ -229,3 +229,99 @@ test('row 3430: put-away Camera reloaded while hidden never starts viewfinder ac
     'reopening Camera must start painting preview frames immediately',
   );
 });
+
+test('row 3430: visibilitychange reopen waits for slow camera_viewfinder_start without racing previewLoop and initializes gallery/change-feed on error', async (t) => {
+  let resolveStart = null;
+  let previewBeforeStartSettled = 0;
+  let startSettled = false;
+
+  const harness = makeCameraHarness({
+    initialHidden: true,
+    callImpl: async (action) => {
+      if (action === 'camera_status') return { state: CAMERA_STATE_IDLE };
+      if (action === 'camera_viewfinder_start') {
+        await new Promise((r) => { resolveStart = r; });
+        startSettled = true;
+        return { state: { ...CAMERA_STATE_IDLE, viewfinder_open: true, active: { in_use: true, recording: false, viewfinder_open: true, actor: 'ui' } } };
+      }
+      if (action === 'camera_preview_frame') {
+        if (!startSettled) {
+          previewBeforeStartSettled += 1;
+          const err = new Error('Camera viewfinder closed.');
+          err.code = 'camera_viewfinder_closed';
+          throw err;
+        }
+        return { frame: { camera_id: 'back', timestamp_ms: Date.now(), width: 640, height: 480, mime_type: 'image/jpeg', data_base64: 'AA==' } };
+      }
+      if (action === 'camera_viewfinder_stop') return { state: CAMERA_STATE_IDLE };
+      return {};
+    },
+  });
+
+  const teardown = await bootCameraApp(harness, 'slow-reopen');
+  t.after(teardown);
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Reopen while camera_viewfinder_start is slow: previewLoop must NOT fire before start settles.
+  harness.doc.hidden = false;
+  harness.doc.dispatch('visibilitychange');
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(previewBeforeStartSettled, 0, 'must not poll camera_preview_frame while camera_viewfinder_start is still pending');
+  assert.equal(
+    harness.calls.filter((c) => c.action === 'camera_viewfinder_start').length,
+    1,
+    'must not fire a concurrent duplicate camera_viewfinder_start',
+  );
+
+  resolveStart();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(
+    harness.calls.some((c) => c.action === 'camera_preview_frame'),
+    'previewLoop starts cleanly after camera_viewfinder_start settles',
+  );
+});
+
+test('row 3430: hidden boot followed by failed reopen still initializes gallery thumbnail and error text', async (t) => {
+  const galleryItem = {
+    kind: 'photo',
+    name: 'IMG_1.jpg',
+    path: '/Pictures/Camera/IMG_1.jpg',
+    mime_type: 'image/jpeg',
+    size_bytes: 12000,
+    created_at_ms: 1700000000000,
+    width: 640,
+    height: 480,
+  };
+  let readMediaCalls = 0;
+  const harness = makeCameraHarness({
+    initialHidden: true,
+    callImpl: async (action) => {
+      if (action === 'camera_status') return { state: { ...CAMERA_STATE_IDLE, gallery: [galleryItem] } };
+      if (action === 'camera_viewfinder_start') {
+        throw new Error('sensor busy');
+      }
+      if (action === 'camera_read_media') {
+        readMediaCalls += 1;
+        return { mime_type: 'image/jpeg', data_base64: 'AA==' };
+      }
+      if (action === 'camera_preview_frame') {
+        const err = new Error('Camera viewfinder closed.');
+        err.code = 'CAMERA_VIEWFINDER_NO_WINDOW';
+        throw err;
+      }
+      return {};
+    },
+  });
+
+  const teardown = await bootCameraApp(harness, 'failed-reopen');
+  t.after(teardown);
+  await new Promise((r) => setTimeout(r, 30));
+
+  harness.doc.hidden = false;
+  harness.doc.dispatch('visibilitychange');
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.ok(readMediaCalls >= 1, 'failed reopen after hidden boot must still flush gallery thumbnails');
+  assert.match(harness.getEl('viewfinder-empty-text').textContent, /sensor busy/i);
+});

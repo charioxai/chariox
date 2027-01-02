@@ -449,12 +449,23 @@ function closeLightbox() {
   el('lightbox').classList.add('hidden');
 }
 
+function armChangeFeedFallback() {
+  if (state.firstFramePainted || state.changeFeedFallbackTimer != null) return;
+  // Ensure deferred gallery/change-feed work still starts if a slow sensor delays frame #1.
+  state.changeFeedFallbackTimer = window.setTimeout(() => {
+    state.changeFeedFallbackTimer = null;
+    flushGalleryMedia();
+    ensureChangeFeedStarted();
+  }, 1500);
+}
+
 function ensureViewfinderOpenAndKick() {
   if (document.hidden) {
     state.viewfinderPausedByHide = true;
     previewLoop.stop();
     return;
   }
+  armChangeFeedFallback();
   if (state.cameraState?.viewfinder_open !== true) {
     call('camera_viewfinder_start', {})
       .then((res) => {
@@ -469,8 +480,12 @@ function ensureViewfinderOpenAndKick() {
         previewLoop.start();
         previewLoop.kick();
       })
-      .catch(() => {
+      .catch((err) => {
         if (!document.hidden) {
+          state.firstFramePainted = true;
+          flushGalleryMedia();
+          ensureChangeFeedStarted();
+          el('viewfinder-empty-text').textContent = err?.message || 'Could not start camera.';
           previewLoop.start();
           previewLoop.kick();
         }
@@ -726,15 +741,15 @@ function wireEvents() {
     undoBar.run();
     const wasPausedByHide = state.viewfinderPausedByHide === true;
     state.viewfinderPausedByHide = false;
-    previewLoop.start();
-    if (el('camera-app').dataset.view === 'capture') {
-      if (wasPausedByHide && state.cameraState) {
-        state.cameraState = { ...state.cameraState, viewfinder_open: false };
-      }
-      ensureViewfinderOpenAndKick();
-    } else {
+    if (el('camera-app').dataset.view !== 'capture') {
+      previewLoop.start();
       previewLoop.kick();
+      return;
     }
+    if (wasPausedByHide && state.cameraState) {
+      state.cameraState = { ...state.cameraState, viewfinder_open: false };
+    }
+    ensureViewfinderOpenAndKick();
   });
 
   if (typeof window.matchMedia === 'function') {
@@ -772,12 +787,7 @@ function boot() {
       .catch(() => {});
     return;
   }
-  // Ensure deferred gallery/change-feed work still starts if a slow sensor delays frame #1.
-  state.changeFeedFallbackTimer = window.setTimeout(() => {
-    state.changeFeedFallbackTimer = null;
-    flushGalleryMedia();
-    ensureChangeFeedStarted();
-  }, 1500);
+  armChangeFeedFallback();
   void startCameraBoot({
     startViewfinder: () => call('camera_viewfinder_start', {}),
     fetchStatus: () => call('camera_status', {}),

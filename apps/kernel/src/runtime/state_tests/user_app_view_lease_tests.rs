@@ -155,4 +155,23 @@ async fn row_3430_camera_viewfinder_requires_open_window_and_stops_on_last_windo
         .await
         .expect_err("start_viewfinder after last Camera window closed must be refused");
     assert_eq!(err.code, "CAMERA_VIEWFINDER_NO_WINDOW");
+
+    // Explicit close_user_app_view while StartViewfinder is in flight (TOCTOU race):
+    // open a view, race StartViewfinder against closing the view; either it refuses before
+    // start or stops the viewfinder and refuses after `.await`, never leaving viewfinder open.
+    let view2 = leased_view(&runtime);
+    let (_sig4, r4) = req(serde_json::json!({ "command": { "action": "start_viewfinder" } }));
+    let start_fut = broker.dispatch(r4);
+    runtime.close_user_app_view("alice", &view2);
+    let race_res = start_fut.await;
+    assert!(
+        matches!(&race_res, Err(e) if e.code == "CAMERA_VIEWFINDER_NO_WINDOW"),
+        "StartViewfinder racing with last window close must refuse with CAMERA_VIEWFINDER_NO_WINDOW, got: {race_res:?}"
+    );
+    assert!(
+        !runtime
+            .app_control()
+            .should_stop_camera_viewfinder_on_view_close("alice", "installed"),
+        "camera_viewfinder_owner must stay cleared after raced close"
+    );
 }

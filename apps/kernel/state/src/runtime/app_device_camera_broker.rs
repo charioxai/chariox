@@ -146,7 +146,10 @@ impl AppDeviceCameraBroker {
                 .map_err(map_camera_error)?,
             CameraCommand::StartViewfinder { camera_id, lens } => {
                 self.require_open_camera_window(&host)?;
-                let res = host
+                host.state
+                    .app_control()
+                    .note_camera_viewfinder_owner(&self.owner, &self.installation);
+                let res = match host
                     .state
                     .device_services()
                     .handle_camera_for_actor(
@@ -154,7 +157,30 @@ impl AppDeviceCameraBroker {
                         "ui",
                     )
                     .await
-                    .map_err(map_camera_error)?;
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        host.state.app_control().clear_camera_viewfinder_owner();
+                        return Err(map_camera_error(err));
+                    }
+                };
+                if !host
+                    .state
+                    .app_control()
+                    .has_visible_app_view(&self.owner, &self.installation)
+                {
+                    host.state.app_control().clear_camera_viewfinder_owner();
+                    let _ = host
+                        .state
+                        .device_services()
+                        .handle_camera_for_actor(CameraCommand::StopViewfinder {}, "ui")
+                        .await;
+                    return Err(RemoteError {
+                        code: "CAMERA_VIEWFINDER_NO_WINDOW".into(),
+                        message: "Camera viewfinder requires an open Camera window.".into(),
+                        retryable: Some(false),
+                    });
+                }
                 host.state
                     .app_control()
                     .note_camera_viewfinder_owner(&self.owner, &self.installation);
