@@ -11503,8 +11503,8 @@ test('waitDrain does not busy-poll at 16ms when materializeYielded is true but r
   };
   const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
   mirror.stream(stream);
-  stream.issued = 1; stream.acked = 0; stream.resetAt = 1; stream.bulkSeq = 1; stream.generation = 1; stream.policy = policy;
-  stream.inflightBulk = new Map([[1, 600 * 1024]]);
+  stream.issued = 2; stream.acked = 1; stream.resetAt = 1; stream.bulkSeq = 2; stream.generation = 1; stream.policy = policy;
+  stream.inflightBulk = new Map([[2, 600 * 1024]]);
   stream.materializeYielded = true;
   stream.resources.set('r1', { key: 'r1', kind: 'image', url: 'https://example.test/r1.png', state: 'new', tries: 0 });
   assert.equal(mirror.resourcesReady(stream), false, 'inflightBulk above pipeline cap blocks materialize');
