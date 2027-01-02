@@ -121,9 +121,22 @@ async fn row_3430_camera_viewfinder_requires_open_window_and_stops_on_last_windo
         .expect_err("preview_frame_only without an open Camera window must be refused");
     assert_eq!(err.code, "CAMERA_VIEWFINDER_NO_WINDOW");
 
-    // Once a Camera window view is open, viewfinder ownership is tracked and stops when the
-    // last window closes (explicitly or after lease lapse on a broken connection).
-    let view = leased_view(&runtime);
+    // Once a Camera window view is open (dual-registered in both `user_views` and `views()`,
+    // matching `open_user_app_view_with_lease`), viewfinder ownership is tracked and stops when
+    // the last window closes (explicitly or after lease lapse on a broken connection).
+    let open_dual_registered_view = |rt: &KernelRuntimeState| {
+        let view_id = leased_view(rt);
+        let (binding, _) = rt
+            .app_control()
+            .user_views()
+            .get("alice", &view_id)
+            .expect("leased view binding");
+        rt.app_control()
+            .views()
+            .register(&view_id, &view_id, binding);
+        view_id
+    };
+    let view = open_dual_registered_view(&runtime);
     assert!(runtime
         .app_control()
         .has_visible_app_view("alice", "installed"));
@@ -131,7 +144,7 @@ async fn row_3430_camera_viewfinder_requires_open_window_and_stops_on_last_windo
         .app_control()
         .note_camera_viewfinder_owner("alice", "installed");
 
-    // Simulate a broken connection: lease lapses and closes the last Camera view.
+    // Simulate a broken connection: lease lapses and closes the last dual-registered Camera view.
     pass(CLIENT_LEASE * 2).await;
     assert!(!runtime
         .app_control()
@@ -157,9 +170,9 @@ async fn row_3430_camera_viewfinder_requires_open_window_and_stops_on_last_windo
     assert_eq!(err.code, "CAMERA_VIEWFINDER_NO_WINDOW");
 
     // Explicit close_user_app_view while StartViewfinder is in flight (TOCTOU race):
-    // open a view, race StartViewfinder against closing the view; either it refuses before
-    // start or stops the viewfinder and refuses after `.await`, never leaving viewfinder open.
-    let view2 = leased_view(&runtime);
+    // open a dual-registered view, race StartViewfinder against closing the view; either it
+    // refuses before start or stops the viewfinder and refuses after `.await`, never leaving viewfinder open.
+    let view2 = open_dual_registered_view(&runtime);
     let (_sig4, r4) = req(serde_json::json!({ "command": { "action": "start_viewfinder" } }));
     let start_fut = broker.dispatch(r4);
     runtime.close_user_app_view("alice", &view2);

@@ -466,7 +466,9 @@ function ensureViewfinderOpenAndKick() {
     return;
   }
   armChangeFeedFallback();
-  if (state.cameraState?.viewfinder_open !== true) {
+  const viewfinderOpen =
+    state.cameraState?.active?.viewfinder_open ?? state.cameraState?.viewfinder_open;
+  if (viewfinderOpen !== true) {
     call('camera_viewfinder_start', {})
       .then((res) => {
         if (document.hidden) {
@@ -747,7 +749,13 @@ function wireEvents() {
       return;
     }
     if (wasPausedByHide && state.cameraState) {
-      state.cameraState = { ...state.cameraState, viewfinder_open: false };
+      state.cameraState = {
+        ...state.cameraState,
+        viewfinder_open: false,
+        ...(state.cameraState.active
+          ? { active: { ...state.cameraState.active, viewfinder_open: false } }
+          : {}),
+      };
     }
     ensureViewfinderOpenAndKick();
   });

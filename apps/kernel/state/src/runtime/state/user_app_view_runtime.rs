@@ -572,6 +572,8 @@ impl KernelRuntimeState {
             }
         }
         self.app_control().user_views().close(owner, id);
+        self.app_control().views().forget_session(id);
+        self.app_control().views().keep_pumping(id);
         if let Some(installation) = installation {
             self.app_control()
                 .client_view_vault()
@@ -592,8 +594,6 @@ impl KernelRuntimeState {
                 });
             }
         }
-        self.app_control().views().forget_session(id);
-        self.app_control().views().keep_pumping(id);
     }
 
     /// Open a client-rendered instance of the installation's active release.
