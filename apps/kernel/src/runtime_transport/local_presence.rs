@@ -37,6 +37,7 @@ pub(crate) struct LocalKernelPresenceRecord {
 
 pub(crate) struct LocalKernelPresenceLease {
     path: PathBuf,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
     heartbeat_task: JoinHandle<()>,
 }
 
@@ -95,6 +96,7 @@ impl LocalKernelPresenceLease {
         let machine_presence = Arc::new(std::sync::Mutex::new(machine_presence));
         let write_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_heartbeat = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_for_lease = Arc::clone(&stop_heartbeat);
         let heartbeat_task = tokio::spawn(async move {
             let mut record = record;
             loop {
@@ -139,6 +141,9 @@ impl LocalKernelPresenceLease {
                         }
                     }
                     let _clear = ClearInFlight(write_in_flight);
+                    if stop_heartbeat.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
                     if let Ok(mut guard) = machine_presence.lock() {
                         if let Some(lease) = guard.as_ref() {
                             if let Err(error) = lease.update(identity) {
@@ -146,6 +151,9 @@ impl LocalKernelPresenceLease {
                                 *guard = None;
                             }
                         }
+                    }
+                    if stop_heartbeat.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
                     }
                     if let Err(error) = write_presence_record(&path, &next_record) {
                         crate::logging::warn_with_fields(
@@ -157,12 +165,15 @@ impl LocalKernelPresenceLease {
                             }),
                         );
                         stop_heartbeat.store(true, std::sync::atomic::Ordering::Release);
+                    } else if stop_heartbeat.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = fs::remove_file(&path);
                     }
                 });
             }
         });
         Some(Self {
             path,
+            stopped: stopped_for_lease,
             heartbeat_task,
         })
     }
@@ -170,6 +181,8 @@ impl LocalKernelPresenceLease {
 
 impl Drop for LocalKernelPresenceLease {
     fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
         self.heartbeat_task.abort();
         if let Err(error) = fs::remove_file(&self.path) {
             if error.kind() != std::io::ErrorKind::NotFound {

@@ -1196,6 +1196,25 @@ async fn row2841_frozen_sqlite_and_fenced_writer_still_serve_read_only_queries_a
         LocalDaemonResponse::SessionState { ref session, .. } if session.id() == session_id
     ));
 
+    let resolve_req = LocalDaemonRequest::ResolveSession(ResolveSessionRequest {
+        session_ref: session_id.clone(),
+        workspace_id: None,
+    });
+    let resolve_during_freeze = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-frozen-resolve", None, None, &resolve_req),
+            resolve_req.clone(),
+        ),
+    )
+    .await
+    .expect("ResolveSession must not hang when SQLite is frozen")
+    .expect("ResolveSession must succeed during freeze");
+    assert!(matches!(
+        resolve_during_freeze,
+        LocalDaemonResponse::SessionResolved { ref session } if session.id() == session_id
+    ));
+
     // After the durable writer times out and fences, read-only probes must still succeed
     // (never fail with durable_state.fenced) while a write returns an error promptly.
     router
@@ -1216,6 +1235,21 @@ async fn row2841_frozen_sqlite_and_fenced_writer_still_serve_read_only_queries_a
     assert!(matches!(
         state_after_fence,
         LocalDaemonResponse::SessionState { ref session, .. } if session.id() == session_id
+    ));
+
+    let resolve_after_fence = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-fenced-resolve", None, None, &resolve_req),
+            resolve_req,
+        ),
+    )
+    .await
+    .expect("ResolveSession must not hang after writer fence")
+    .expect("ResolveSession must still serve in-memory state after writer fence");
+    assert!(matches!(
+        resolve_after_fence,
+        LocalDaemonResponse::SessionResolved { ref session } if session.id() == session_id
     ));
 
     let prompt_req = LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {

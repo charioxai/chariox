@@ -1793,3 +1793,86 @@ async fn row2912_unreadable_cache_path_is_kept_beside_while_at_most_once_stays_f
         "separate at-most-once receipt fences must stay fail-closed"
     );
 }
+
+#[tokio::test]
+async fn row2841_concurrent_persist_completed_best_effort_writes_both_receipts_on_healthy_disk() {
+    let dir = crate::test_support::TestTempDir::new("row2841-concurrent-persist");
+    let path = dir.path().join("command-results.jsonl");
+    let cache = std::sync::Arc::new(
+        CommandResultCache::new_with_persistent_path(&path).expect("open cache"),
+    );
+
+    let fp1 = CommandResultCache::fingerprint_from_bytes_for_test(b"cmd-1");
+    let fp2 = CommandResultCache::fingerprint_from_bytes_for_test(b"cmd-2");
+    assert!(matches!(
+        cache.reserve("local:row2841-concurrent-1", &fp1).await,
+        CommandReservation::Dispatch
+    ));
+    assert!(matches!(
+        cache.reserve("local:row2841-concurrent-2", &fp2).await,
+        CommandReservation::Dispatch
+    ));
+
+    let frame1 = KernelOutgoingFrame::Response {
+        kernel: None,
+        request_id: "row2841-concurrent-1".to_string(),
+        response: Box::new(Some(serde_json::json!({"ok": 1}))),
+        error: None,
+    };
+    let frame2 = KernelOutgoingFrame::Response {
+        kernel: None,
+        request_id: "row2841-concurrent-2".to_string(),
+        response: Box::new(Some(serde_json::json!({"ok": 2}))),
+        error: None,
+    };
+
+    let (id1, cached1) = cache
+        .complete_in_memory(
+            "local:row2841-concurrent-1".to_string(),
+            fp1.clone(),
+            &frame1,
+        )
+        .await
+        .expect("persistable entry 1");
+    let (id2, cached2) = cache
+        .complete_in_memory(
+            "local:row2841-concurrent-2".to_string(),
+            fp2.clone(),
+            &frame2,
+        )
+        .await
+        .expect("persistable entry 2");
+
+    // Hold io_lock briefly to simulate an active disk write from another command on a healthy
+    // disk, then release it; both concurrent persist calls must serialize and write durably.
+    let io_guard = cache
+        .persistence
+        .as_ref()
+        .expect("persistent cache")
+        .io_lock
+        .lock()
+        .await;
+    let c1 = std::sync::Arc::clone(&cache);
+    let c2 = std::sync::Arc::clone(&cache);
+    let t1 = tokio::spawn(async move { c1.persist_completed_best_effort(id1, cached1).await });
+    let t2 = tokio::spawn(async move { c2.persist_completed_best_effort(id2, cached2).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    drop(io_guard);
+    t1.await.expect("persist 1");
+    t2.await.expect("persist 2");
+
+    let reopened = CommandResultCache::new_with_persistent_path(&path).expect("reopen cache");
+    for (id, fp, expected) in [
+        ("local:row2841-concurrent-1", fp1, 1),
+        ("local:row2841-concurrent-2", fp2, 2),
+    ] {
+        let CommandReservation::Wait(rx) = reopened.reserve(id, &fp).await else {
+            panic!("durable receipt {id} was silently dropped during concurrent persistence");
+        };
+        let restored = rx.await.expect("restored receipt");
+        assert_eq!(
+            *restored.response_value(),
+            Some(serde_json::json!({"ok": expected}))
+        );
+    }
+}

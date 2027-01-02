@@ -139,6 +139,44 @@ pub fn projected_session_state_response(
     })
 }
 
+pub fn projected_resolve_session_response_in_memory(
+    runtime_state: &KernelRuntimeState,
+    session_projection: &SessionStateProjectionStore,
+    request: &ResolveSessionRequest,
+    caller_user_id: &str,
+) -> Option<Result<LocalDaemonResponse, DaemonError>> {
+    if let Some(session) = session_projection
+        .resolve_session_ref(&request.session_ref, request.workspace_id.as_deref())
+    {
+        return Some(redacted_session_resolved_response_in_memory(
+            runtime_state,
+            session,
+            caller_user_id,
+        ));
+    }
+    if let Some(result) = session_projection.resolve_session_ref_id_from_warmed_list(
+        &request.session_ref,
+        request.workspace_id.as_deref(),
+    ) {
+        let session_id = match result {
+            Ok(session_id) => session_id,
+            Err(error) => return Some(Err(error)),
+        };
+        let session = match session_projection.get(&session_id) {
+            Some(session) => session,
+            None => {
+                return Some(Err(DaemonError::SessionNotFound { session_id }));
+            }
+        };
+        return Some(redacted_session_resolved_response_in_memory(
+            runtime_state,
+            session,
+            caller_user_id,
+        ));
+    }
+    None
+}
+
 pub fn projected_resolve_session_response(
     runtime_state: &KernelRuntimeState,
     session_projection: &SessionStateProjectionStore,
@@ -330,18 +368,60 @@ pub async fn projected_session_read_response(
         }
     }
     if let LocalDaemonRequest::ResolveSession(request) = request {
-        let (rt, proj, req, caller) = (
-            runtime_state.clone(),
-            session_projection.clone(),
-            request.clone(),
-            caller_user_id.to_string(),
-        );
-        if let Ok(Some(response)) = tokio::task::spawn_blocking(move || {
-            projected_resolve_session_response(&rt, &proj, &req, &caller)
-        })
-        .await
+        if runtime_state
+            .durable_state_store()
+            .require_writer_healthy()
+            .is_err()
         {
-            return Some(response);
+            if let Some(response) = projected_resolve_session_response_in_memory(
+                runtime_state,
+                session_projection,
+                request,
+                caller_user_id,
+            ) {
+                return Some(response);
+            }
+        } else {
+            let permit = tokio::time::timeout(
+                SESSION_READ_SQLITE_TIMEOUT,
+                SESSION_READ_SQLITE_SLOTS.acquire(),
+            )
+            .await;
+            let Ok(Ok(permit)) = permit else {
+                if let Some(response) = projected_resolve_session_response_in_memory(
+                    runtime_state,
+                    session_projection,
+                    request,
+                    caller_user_id,
+                ) {
+                    return Some(response);
+                }
+                return None;
+            };
+            let (rt, proj, req, caller) = (
+                runtime_state.clone(),
+                session_projection.clone(),
+                request.clone(),
+                caller_user_id.to_string(),
+            );
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                projected_resolve_session_response(&rt, &proj, &req, &caller)
+            });
+            match tokio::time::timeout(SESSION_READ_SQLITE_TIMEOUT, task).await {
+                Ok(Ok(Some(response))) => return Some(response),
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) | Err(_) => {
+                    if let Some(response) = projected_resolve_session_response_in_memory(
+                        runtime_state,
+                        session_projection,
+                        request,
+                        caller_user_id,
+                    ) {
+                        return Some(response);
+                    }
+                }
+            }
         }
     }
     if matches!(request, LocalDaemonRequest::ListSessions(_)) {
@@ -810,6 +890,27 @@ pub fn projected_session_or_absence(
         }));
     }
     None
+}
+
+fn redacted_session_resolved_response_in_memory(
+    runtime_state: &KernelRuntimeState,
+    mut session: RuntimeSession,
+    caller_user_id: &str,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let caller_user_id =
+        &runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
+    if !session.has_member(caller_user_id) {
+        return Err(DaemonError::SessionAccessDenied {
+            session_id: session.id().to_string(),
+            user_id: caller_user_id.to_string(),
+        });
+    }
+    let activity =
+        runtime_state.agent_activity_in_memory_for_session(&session, Some(caller_user_id));
+    session.apply_projected_agent_activity(&activity);
+    Ok(LocalDaemonResponse::SessionResolved {
+        session: session.redacted_for_user(caller_user_id),
+    })
 }
 
 fn redacted_session_resolved_response(

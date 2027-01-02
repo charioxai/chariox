@@ -861,17 +861,37 @@ impl CommandResultCache {
             .then_some((command_id, cached))
     }
 
-    /// Persists a best-effort command cache entry off Tokio workers, skipping if another
-    /// disk write is already in flight on a stalled volume.
+    /// Persists a best-effort command cache entry off Tokio workers.
+    /// Healthy concurrent writes serialize through `io_lock` so no durable receipt
+    /// is silently dropped, while stalled storage is bounded by a waiter cap and
+    /// lock acquisition timeout so background tasks never pile up.
     pub async fn persist_completed_best_effort(
         &self,
         command_id: String,
         cached: CachedCommandResult,
     ) {
+        static PERSIST_WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+        const PERSIST_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
         let Some(persistence) = &self.persistence else {
             return;
         };
-        let Ok(io_guard) = persistence.io_lock.try_lock() else {
+        let Ok(_waiter) = PERSIST_WAITERS.try_acquire() else {
+            crate::logging::warn_with_fields(
+                "daemon.runtime_transport",
+                "skipping command result cache persistence because storage writers are saturated",
+                serde_json::json!({ "command_id": command_id }),
+            );
+            return;
+        };
+        let Ok(io_guard) =
+            tokio::time::timeout(PERSIST_LOCK_TIMEOUT, persistence.io_lock.lock()).await
+        else {
+            crate::logging::warn_with_fields(
+                "daemon.runtime_transport",
+                "timed out waiting for command result cache lock on stalled storage",
+                serde_json::json!({ "command_id": command_id }),
+            );
             return;
         };
         if let Err(error) = self
