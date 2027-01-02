@@ -61,9 +61,11 @@ export const FilesToolbar = memo(function FilesToolbar(props: ToolbarProps) {
         <span className="files-sync-pill-label">{syncPillLabel(props.activeSync)}</span>
       </> : <><Icon name="transfers" /><span className="files-sync-pill-label">Sync</span></>}
     </button> : null}
-    {props.hasTransfers ? <ActionControl action="files.transfers"><ActionButton ref={props.transfersRef} kind="secondary" className="files-toolbar-action" data-files-transfers-toggle aria-haspopup="dialog" aria-expanded={props.transfersOpen} onClick={event => props.toggleTransfers(event.currentTarget)} aria-label="Transfers" data-tooltip="Transfers" data-files-transfers-running={props.progress ? "" : undefined}>
-      {props.progress ? <><span className="files-transfer-spinner" aria-hidden="true" />{props.progress.percent !== null ? <span className="files-transfers-percent" data-files-transfers-percent>{props.progress.percent}%</span> : null}</> : <Icon name="transfers" />}
-    </ActionButton></ActionControl> : null}
+    <span className="files-toolbar-transfers-slot" data-has-transfers={props.hasTransfers ? "true" : "false"}>
+      {props.hasTransfers ? <ActionControl action="files.transfers"><ActionButton ref={props.transfersRef} kind="secondary" className="files-toolbar-action" data-files-transfers-toggle aria-haspopup="dialog" aria-expanded={props.transfersOpen} onClick={event => props.toggleTransfers(event.currentTarget)} aria-label="Transfers" data-tooltip="Transfers" data-files-transfers-running={props.progress ? "" : undefined}>
+        {props.progress ? <><span className="files-transfer-spinner" aria-hidden="true" />{props.progress.percent !== null ? <span className="files-transfers-percent" data-files-transfers-percent>{props.progress.percent}%</span> : null}</> : <Icon name="transfers" />}
+      </ActionButton></ActionControl> : null}
+    </span>
   </div>
 })
 
