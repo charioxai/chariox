@@ -4074,3 +4074,1071 @@ async fn row_3029_stop_all_waits_on_two_waits_leaves_no_unread_dot_and_starts_no
         "CancelAgentWait on two waits must leave no unread dot in session snapshot"
     );
 }
+
+#[tokio::test]
+async fn row2807_seventy_first_message_after_seventy_stopped_turns_fits_claude_hidden_context() {
+    let f = fixture_with_options(None, true);
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let store = &f.state.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+
+    for i in 1..=70 {
+        let prompt_id = format!("plain-stop-{i:03}");
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: "local".into(),
+                room: room.clone(),
+                agent: agent.into(),
+                prompt: prompt_id.clone(),
+                run: Some(f.run.id().into()),
+                now: now + i as u64,
+            })
+            .unwrap();
+        let task = store.agent_task(&prompt_id).unwrap().unwrap();
+        store
+            .agent_lifecycle(Operation::CancelTask {
+                task: task.task_id,
+                owner: "local".into(),
+                revision: task.revision,
+            })
+            .unwrap();
+    }
+
+    assert_eq!(
+        store
+            .agent_task_cancellation_notices(room, agent)
+            .unwrap()
+            .len(),
+        70,
+        "plain stops must keep emitting work_cancelled notices for the next turn"
+    );
+
+    let follow_up = "turn-71-after-plain-stops";
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: follow_up.into(),
+            run: Some(f.run.id().into()),
+            now: now + 100,
+        })
+        .unwrap();
+    let hint = f
+        .state
+        .owned
+        .agent_task_context_hint(room, agent, follow_up)
+        .unwrap()
+        .unwrap();
+    let block_start = hint
+        .find("<chariox-owner-cancellations>")
+        .expect("71st turn must carry bounded owner-cancellation block");
+    let block_end = hint[block_start..]
+        .find("</chariox-owner-cancellations>")
+        .expect("closing tag")
+        + "</chariox-owner-cancellations>".len();
+    let block = &hint[block_start..block_start + block_end];
+    assert!(
+        block.len() <= crate::durable_state::agent_lifecycle::MAX_CANCELLATION_CONTEXT_BYTES,
+        "owner-cancellation block must stay <= 2,048 bytes, got {} bytes: {block}",
+        block.len()
+    );
+    assert!(block.contains("plain-stop-070"), "{block}");
+    assert!(
+        block.contains("Plus 67 older cancelled work/wait notices."),
+        "{block}"
+    );
+    // Include realistic mandatory prompt overhead (~12 KiB: system instructions, skills, origin).
+    let combined = format!("{}\n{hint}", "s".repeat(12_000));
+    assert!(
+        crate::provider::fit_claude_native_hidden_context(f.run.id(), combined).is_ok(),
+        "the 71st message must fit Claude's 48 KiB hidden-context budget (hint {} bytes)",
+        hint.len()
+    );
+    // Once delivered and settled, all 70 notices clear so the 72nd turn starts clean.
+    store
+        .agent_lifecycle(Operation::MarkCancellationNoticeTurnDelivered {
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: follow_up.into(),
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: follow_up.into(),
+            run: f.run.id().into(),
+            has_answer: true,
+            cancelled: false,
+            now: now + 200,
+        })
+        .unwrap();
+    assert!(
+        store
+            .agent_task_cancellation_notices(room, agent)
+            .unwrap()
+            .is_empty(),
+        "all 70 plain-stop notices must settle after the delivered 71st turn ends"
+    );
+}
+
+#[tokio::test]
+async fn row2807_already_stuck_agent_with_128_legacy_notices_recovers_on_first_delivered_turn() {
+    let f = fixture_with_options(None, true);
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let store = &f.state.owned.durable_state_store;
+    for i in 1..=128 {
+        store
+            .agent_lifecycle(Operation::Occur(
+                crate::durable_state::agent_lifecycle::occurrence(
+                    room,
+                    agent,
+                    &format!("legacy-stop-{i}"),
+                    "owner-cancelled",
+                    "work_cancelled",
+                    serde_json::json!({
+                        "cancelled_work_id": format!("legacy-stop-{i}"),
+                        "reason": "Stopped by you",
+                        "message": "The owner cancelled this work and everything it kept open. Keep it cancelled unless the owner starts new work.",
+                    }),
+                ),
+            ))
+            .unwrap();
+    }
+
+    let session = f.state.owned.session_store.get_session(room).unwrap();
+    let first = PromptQueueItem::new(
+        "first-after-update",
+        &f.request.attachment_id,
+        agent,
+        "Hello after update",
+        PromptStatus::Running,
+    );
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(&session, agent, Some(first.clone()));
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: first.id().into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+
+    let hint = f
+        .state
+        .owned
+        .agent_task_context_hint(room, agent, first.id())
+        .unwrap()
+        .unwrap();
+    assert!(hint.contains("<chariox-owner-cancellations>"), "{hint}");
+    assert!(
+        hint.contains("Plus 125 older cancelled work/wait notices."),
+        "{hint}"
+    );
+    assert!(hint.contains("legacy-stop-128"), "{hint}");
+    assert!(
+        crate::provider::fit_claude_native_hidden_context(f.run.id(), hint.clone()).is_ok(),
+        "already-stuck agent's first message must fit Claude native hidden context: {} bytes",
+        hint.len()
+    );
+
+    f.state
+        .owned
+        .mark_active_prompt_delivery(
+            room,
+            agent,
+            first.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(f.run.id().into()),
+            None,
+        )
+        .unwrap();
+    f.state
+        .owned
+        .settle_agent_task(room, agent, &first, f.run.id(), false)
+        .unwrap();
+
+    let second = "second-after-update";
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: second.into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let next_hint = f
+        .state
+        .owned
+        .agent_task_context_hint(room, agent, second)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !next_hint.contains("<chariox-owner-cancellations>"),
+        "settled notices must not repeat on the second turn: {next_hint}"
+    );
+}
+
+#[tokio::test]
+async fn row2807_undelivered_turn_preserves_cancellation_notice_until_delivered_turn_ends() {
+    let f = fixture_with_options(None, true);
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let store = &f.state.owned.durable_state_store;
+    let original = waiting_task(&f, "wait-for-cancel");
+    let request = serde_json::json!({"CancelAgentWork":{
+        "session_id": room,
+        "attachment_id": f.request.attachment_id,
+        "work_id": original.task_id,
+        "revision": original.revision,
+    }});
+    cancel_request(&f, request).await.unwrap();
+
+    let undelivered = PromptQueueItem::new(
+        "undelivered-turn",
+        &f.request.attachment_id,
+        agent,
+        "First try",
+        PromptStatus::Dispatching,
+    );
+    let session = f.state.owned.session_store.get_session(room).unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(&session, agent, Some(undelivered.clone()));
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: undelivered.id().into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let hint_1 = f
+        .state
+        .owned
+        .agent_task_context_hint(room, agent, undelivered.id())
+        .unwrap()
+        .unwrap();
+    assert!(hint_1.contains(&original.task_id), "{hint_1}");
+    f.state
+        .owned
+        .end_failed_agent_task_with_reason(
+            room,
+            agent,
+            &undelivered,
+            f.run.id(),
+            "provider failed before prompt delivery",
+        )
+        .unwrap();
+    f.state
+        .owned
+        .complete_local_prompt_without_advance(room, agent, Some(f.run.id()))
+        .unwrap();
+
+    let delivered = PromptQueueItem::new(
+        "delivered-turn",
+        &f.request.attachment_id,
+        agent,
+        "Second try",
+        PromptStatus::Running,
+    );
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(&session, agent, Some(delivered.clone()));
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: delivered.id().into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let hint_2 = f
+        .state
+        .owned
+        .agent_task_context_hint(room, agent, delivered.id())
+        .unwrap()
+        .unwrap();
+    assert!(
+        hint_2.contains(&original.task_id),
+        "notice must survive undelivered turn: {hint_2}"
+    );
+    f.state
+        .owned
+        .mark_active_prompt_delivery(
+            room,
+            agent,
+            delivered.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(f.run.id().into()),
+            None,
+        )
+        .unwrap();
+    f.state
+        .owned
+        .settle_agent_task(room, agent, &delivered, f.run.id(), false)
+        .unwrap();
+
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: "third-turn".into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let hint_3 = f
+        .state
+        .owned
+        .agent_task_context_hint(room, agent, "third-turn")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !hint_3.contains("<chariox-owner-cancellations>"),
+        "notice must be told once: {hint_3}"
+    );
+}
+
+#[tokio::test]
+async fn row2807_tight_context_dropping_owner_cancellations_keeps_notice_pending_for_next_turn() {
+    let f = fixture_with_options(None, true);
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let store = &f.state.owned.durable_state_store;
+    let original = waiting_task(&f, "wait-for-tight-drop");
+    let request = serde_json::json!({"CancelAgentWork":{
+        "session_id": room,
+        "attachment_id": f.request.attachment_id,
+        "work_id": original.task_id,
+        "revision": original.revision,
+    }});
+    cancel_request(&f, request).await.unwrap();
+
+    // Turn 2 builds the hint (recording agent_cancel_notice_turns), but Claude native fitting
+    // drops <chariox-owner-cancellations> because mandatory hidden context leaves almost no room.
+    let tight_turn = PromptQueueItem::new(
+        "tight-turn",
+        &f.request.attachment_id,
+        agent,
+        "Busy prompt with huge mandatory context",
+        PromptStatus::Running,
+    );
+    let session = f.state.owned.session_store.get_session(room).unwrap();
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(&session, agent, Some(tight_turn.clone()));
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: tight_turn.id().into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let hint_tight = f
+        .state
+        .owned
+        .agent_task_context_hint(room, agent, tight_turn.id())
+        .unwrap()
+        .unwrap();
+    assert!(hint_tight.contains(&original.task_id), "{hint_tight}");
+
+    let without_cancellations_len = hint_tight
+        .find(crate::prompt_assembly::OWNER_CANCELLATIONS_OPEN)
+        .expect("cancellations block present");
+    let huge_base = "m".repeat(47_980usize.saturating_sub(without_cancellations_len + 1));
+    let combined = format!("{huge_base}\n{hint_tight}");
+    let fitted = crate::provider::fit_claude_native_hidden_context(f.run.id(), combined).unwrap();
+    assert!(
+        !crate::provider::claude_hidden_context_carries_owner_cancellations(&fitted),
+        "block must have been dropped under tight context: {fitted}"
+    );
+    f.state
+        .owned
+        .clear_cancellation_notice_turn(room, agent, tight_turn.id());
+
+    // Turn 2 is delivered and ends: because the block was dropped before delivery, the notice
+    // MUST remain pending and appear in Turn 3.
+    f.state
+        .owned
+        .mark_active_prompt_delivery(
+            room,
+            agent,
+            tight_turn.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(f.run.id().into()),
+            None,
+        )
+        .unwrap();
+    f.state
+        .owned
+        .settle_agent_task(room, agent, &tight_turn, f.run.id(), false)
+        .unwrap();
+    f.state
+        .owned
+        .complete_local_prompt_without_advance(room, agent, Some(f.run.id()))
+        .unwrap();
+
+    let next_turn = PromptQueueItem::new(
+        "after-tight-turn",
+        &f.request.attachment_id,
+        agent,
+        "Normal prompt",
+        PromptStatus::Running,
+    );
+    f.state
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(&session, agent, Some(next_turn.clone()));
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: room.clone(),
+            agent: agent.into(),
+            prompt: next_turn.id().into(),
+            run: Some(f.run.id().into()),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    let hint_next = f
+        .state
+        .owned
+        .agent_task_context_hint(room, agent, next_turn.id())
+        .unwrap()
+        .unwrap();
+    assert!(
+        hint_next.contains(&original.task_id),
+        "dropped notice must stay pending and appear on the next turn: {hint_next}"
+    );
+
+    // Turn 3 carries the notice in full, is delivered, and settles it.
+    f.state
+        .owned
+        .mark_active_prompt_delivery(
+            room,
+            agent,
+            next_turn.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(f.run.id().into()),
+            None,
+        )
+        .unwrap();
+    f.state
+        .owned
+        .settle_agent_task(room, agent, &next_turn, f.run.id(), false)
+        .unwrap();
+    assert_eq!(
+        store
+            .agent_cancellation_notice_summary(room, agent, 3)
+            .unwrap()
+            .total,
+        0
+    );
+}
+
+#[tokio::test]
+async fn row2807_leased_claude_compacted_cancellation_notice_survives_ack_and_settles_on_fitting_turn(
+) {
+    use crate::app::remote_lease::PreparedLeasedProviderRun;
+    use crate::app::{DaemonApp, KernelPreparedPromptSubmission, RemoteLeaseRuntime};
+    use crate::provider::{
+        AgentEndpointMode, LaunchProviderRequest, ProviderClientInterface, ProviderLaunchResult,
+        RuntimeProviderRun,
+    };
+    use crate::runtime::relay_peer_authority::test_projection_authority;
+    use crate::terminal::TerminalOutputKind;
+    use crate::transport::relay_peer::{
+        RelayPeerEvent, RemoteGitTurnContext, RELAY_PEER_PROTOCOL_VERSION,
+    };
+    use chariox_kernel_base::app::provider_output_claude_native::permission::{
+        write_claude_headless_submit_retry, write_claude_native_marker,
+    };
+    use chariox_kernel_base::app::provider_output_claude_native::ProviderOutputClaudeNativeBridge;
+    use chariox_kernel_base::test_temp_dir::TestTempDir;
+
+    const WORKER_KERNEL_ID: &str = "worker-kernel-row2807";
+
+    // Separate home and worker DurableKernelStateStores.
+    let f = fixture_with_options(None, true);
+    let room = &f.request.session_id;
+    let agent = f.request.target_agent_id.as_deref().unwrap();
+    let home_store = &f.state.owned.durable_state_store;
+    let original = waiting_task(&f, "wait-for-leased-claude");
+    let request = serde_json::json!({"CancelAgentWork":{
+        "session_id": room,
+        "attachment_id": f.request.attachment_id,
+        "work_id": original.task_id,
+        "revision": original.revision,
+    }});
+    cancel_request(&f, request).await.unwrap();
+    assert_eq!(
+        home_store
+            .agent_cancellation_notice_summary(room, agent, 3)
+            .unwrap()
+            .total,
+        1
+    );
+
+    let mut worker_config = crate::config::DaemonConfig::for_tests();
+    worker_config.accept_remote_leases = true;
+    let mut worker_app = DaemonApp::bootstrap(worker_config).unwrap();
+    let lease = RemoteLeaseRuntime::new(&mut worker_app)
+        .create_execution_lease("home-kernel", room, agent, false, "user-home")
+        .unwrap();
+    let leased_agent = RemoteLeaseRuntime::new(&mut worker_app)
+        .create_leased_agent(
+            &lease.id,
+            "managed-dev-stub",
+            "default",
+            Some("default".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut binding = crate::agent::RemoteAgentBinding {
+        worker_kernel_id: WORKER_KERNEL_ID.into(),
+        worker_machine_id: "worker-machine-row2807".into(),
+        execution_lease_id: lease.id.clone(),
+        leased_agent_id: leased_agent.id.clone(),
+        active_worker_provider_run_id: None,
+        relay_url: None,
+        relay_token: None,
+        relay_peer_protocol_version: Some(RELAY_PEER_PROTOCOL_VERSION),
+        worker_worktree_id: None,
+    };
+    f.state
+        .owned
+        .agent_store
+        .bind_remote_execution(agent, binding.clone())
+        .unwrap();
+
+    // Helper: submit one home prompt, assemble its hidden context (recording through_sequence on
+    // home), and admit it on the worker (recording the worker's local tracking row).
+    let submit_leased_turn =
+        |home_prompt_id: &str,
+         prompt_text: &str,
+         worker_app: &mut DaemonApp,
+         binding: &mut crate::agent::RemoteAgentBinding| {
+            let prepared = KernelPreparedPromptSubmission {
+                session_id: room.clone(),
+                prompt: PromptQueueItem::new(
+                    home_prompt_id,
+                    &f.request.attachment_id,
+                    agent,
+                    prompt_text,
+                    PromptStatus::Queued,
+                ),
+                force_queue: false,
+                refresh_projection: true,
+            };
+            let submission = f
+                .state
+                .owned
+                .submit_remote_prepared_prompt(&prepared)
+                .unwrap()
+                .unwrap();
+            let crate::session::PromptSubmissionOutcome::Started {
+                prompt: home_prompt,
+            } = submission.outcome
+            else {
+                panic!("leased home prompt should start");
+            };
+            home_store
+                .agent_lifecycle(Operation::Begin {
+                    owner: "local".into(),
+                    room: room.clone(),
+                    agent: agent.into(),
+                    prompt: home_prompt.id().into(),
+                    run: None,
+                    now: crate::session::unix_epoch_ms(),
+                })
+                .unwrap();
+            let hidden_context = f
+                .state
+                .owned
+                .agent_task_context_hint(room, agent, home_prompt.id())
+                .unwrap()
+                .unwrap();
+            assert!(
+                hidden_context.contains(&original.task_id),
+                "home must include pending work_cancelled notice in SubmitLeasedPrompt: {hidden_context}"
+            );
+
+            let git_context = RemoteGitTurnContext {
+                home_session_id: room.clone(),
+                home_agent_id: agent.to_string(),
+                home_prompt_id: home_prompt.id().to_string(),
+                home_turn_id: home_prompt.id().to_string(),
+                source_attachment_id: Some(f.request.attachment_id.clone()),
+                workspace_live_sync_mode: None,
+                prompt_origin: Some(crate::session::PromptOrigin::Chariox),
+                external_provider: None,
+                external_provider_session_id: None,
+                external_provider_turn_id: None,
+                prompt_summary: prompt_text.to_string(),
+            };
+            RemoteLeaseRuntime::new(worker_app)
+                .begin_leased_prompt_receipt(&leased_agent.id, home_prompt.id())
+                .unwrap();
+            let prepared_worker = RemoteLeaseRuntime::new(worker_app)
+                .prepare_leased_prompt_submission(
+                    &leased_agent.id,
+                    prompt_text,
+                    &hidden_context,
+                    Vec::new(),
+                    None,
+                    Some(git_context),
+                    Vec::new(),
+                    crate::extension::RemoteExtensionManifest::default(),
+                    Default::default(),
+                )
+                .unwrap();
+            let worker_run_id = match &prepared_worker.provider_run {
+                PreparedLeasedProviderRun::Ready(run_id) => run_id.clone(),
+                PreparedLeasedProviderRun::LaunchRequired(req) => worker_app
+                    .launch_leased_provider(req.clone())
+                    .unwrap()
+                    .id()
+                    .to_string(),
+            };
+            let (worker_run_id, worker_outcome, _) = RemoteLeaseRuntime::new(worker_app)
+                .finish_prepared_leased_prompt_submission_holding_dispatch(
+                    prepared_worker,
+                    worker_run_id,
+                )
+                .unwrap();
+            let crate::session::PromptSubmissionOutcome::Started {
+                prompt: backing_prompt,
+            } = worker_outcome
+            else {
+                panic!("worker backing prompt should start");
+            };
+            binding.active_worker_provider_run_id = Some(worker_run_id.clone());
+            f.state
+                .owned
+                .agent_store
+                .bind_remote_execution(agent, binding.clone())
+                .unwrap();
+            let projected_run =
+                crate::provider::projected_leased_provider_run_id(&leased_agent.id, &worker_run_id);
+            f.state
+                .owned
+                .bind_agent_task_run(room, agent, home_prompt.id(), &projected_run)
+                .unwrap();
+            (home_prompt, hidden_context, backing_prompt, worker_run_id)
+        };
+
+    let hook_dir = TestTempDir::new("row2807-leased-claude-receipt-hook");
+    let context_file = hook_dir.path().join("context.txt");
+    let events_file = hook_dir.path().join("events.jsonl");
+    let context_path = context_file.to_string_lossy().to_string();
+    let make_hook_run = |run_id: &str| {
+        let req = LaunchProviderRequest::new(
+            &leased_agent.backing_session_id,
+            "claude",
+            "claude",
+            "default",
+            "haiku",
+        )
+        .with_agent_id(&leased_agent.backing_agent_id)
+        .with_client_interface(ProviderClientInterface::NativeTui);
+        let mut run = RuntimeProviderRun::new(
+            run_id,
+            &req,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "row2807-hook-test".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::from([
+                    ("CHARIOX_CLAUDE_NATIVE_CONTEXT".into(), context_path.clone()),
+                    (
+                        "CHARIOX_CLAUDE_NATIVE_EVENTS".into(),
+                        events_file.to_string_lossy().to_string(),
+                    ),
+                    ("CHARIOX_CLAUDE_NATIVE_CONTEXT_RECEIPTS".into(), "1".into()),
+                ]),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: None,
+            },
+        );
+        run.mark_running();
+        run
+    };
+
+    // Turn 1: worker marks delivery, then the real Claude receipt hook runs with compacted
+    // context that omits specific cancellation details. First verify a transient store failure
+    // on DELETE propagates before writing the hook response and never confirms delivery; then
+    // verify the real hook clears the already-marked row once the store succeeds.
+    let (home_prompt_1, hidden_1, backing_prompt_1, worker_run_id) = submit_leased_turn(
+        "leased-tight-turn-1",
+        "Busy prompt whose worker context compacts cancellation details",
+        &mut worker_app,
+        &mut binding,
+    );
+    assert!(worker_app
+        .durable_state_store()
+        .has_cancellation_notice_turn(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            backing_prompt_1.id(),
+        )
+        .unwrap());
+    let without_cancellations_len = hidden_1
+        .find(crate::prompt_assembly::OWNER_CANCELLATIONS_OPEN)
+        .expect("cancellations block present");
+    let huge_base = "m".repeat(47_980usize.saturating_sub(without_cancellations_len + 1));
+    let fitted_1 = crate::provider::fit_claude_native_hidden_context(
+        &worker_run_id,
+        format!("{huge_base}\n{hidden_1}"),
+    )
+    .unwrap();
+    assert!(
+        !crate::provider::claude_hidden_context_carries_owner_cancellations(&fitted_1),
+        "tight worker context must drop or compact specific cancellation details: {fitted_1}"
+    );
+    // Mark delivery BEFORE the late receipt hook runs so a regression to an undelivered-only
+    // guard in provider_output_claude_native would leave the row behind.
+    worker_app
+        .mark_active_prompt_delivery(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            backing_prompt_1.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(worker_run_id.clone()),
+            None,
+        )
+        .unwrap();
+    assert!(worker_app
+        .durable_state_store()
+        .has_delivered_cancellation_notice_turn(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            backing_prompt_1.id(),
+        )
+        .unwrap());
+
+    let hook_run_1 = make_hook_run(&worker_run_id);
+    std::fs::write(&context_file, &fitted_1).unwrap();
+    write_claude_native_marker(
+        &context_path,
+        &format!("injected:{}", backing_prompt_1.id()),
+    );
+    write_claude_headless_submit_retry(
+        &context_path,
+        backing_prompt_1.id(),
+        0,
+        crate::session::unix_epoch_ms(),
+        backing_prompt_1.prompt(),
+    );
+    let compact_hook_event = serde_json::json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": backing_prompt_1.prompt(),
+        "hook_context_request_id": "leased-compact-1",
+    })
+    .to_string();
+    let hook_response_1 = hook_dir
+        .path()
+        .join("hook-context-responses/leased-compact-1.txt");
+
+    // Inject a transient DELETE failure on agent_cancel_notice_turns.
+    let fault_conn = rusqlite::Connection::open(worker_app.durable_state_store().path()).unwrap();
+    fault_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_cancel_notice_delete \
+             BEFORE DELETE ON agent_cancel_notice_turns \
+             BEGIN SELECT RAISE(ABORT, 'injected cancel notice delete failure'); END;",
+        )
+        .unwrap();
+    std::fs::write(&events_file, &compact_hook_event).unwrap();
+    let failed_hook = ProviderOutputClaudeNativeBridge::new(&mut worker_app).process(
+        &leased_agent.backing_session_id,
+        &worker_run_id,
+        &hook_run_1,
+        None,
+    );
+    assert!(
+        failed_hook.is_err(),
+        "receipt hook must propagate store failure instead of sending omitted context"
+    );
+    assert!(
+        !hook_response_1.exists(),
+        "failed clear must abort before writing the hook context response"
+    );
+    assert!(
+        !RemoteLeaseRuntime::new(&mut worker_app)
+            .leased_prompt_owner_cancellations_delivered(&leased_agent.id, backing_prompt_1.id())
+            .unwrap(),
+        "failed clear must never confirm owner_cancellations_delivered even with stale delivered=1"
+    );
+
+    // Drop the transient fault and re-drive the real receipt hook: it must clear the already-marked row.
+    fault_conn
+        .execute_batch("DROP TRIGGER fail_cancel_notice_delete;")
+        .unwrap();
+    drop(fault_conn);
+    std::fs::write(&events_file, &compact_hook_event).unwrap();
+    ProviderOutputClaudeNativeBridge::new(&mut worker_app)
+        .process(
+            &leased_agent.backing_session_id,
+            &worker_run_id,
+            &hook_run_1,
+            None,
+        )
+        .unwrap();
+    assert!(
+        hook_response_1.exists(),
+        "receipt hook must write response once clear succeeds"
+    );
+    assert!(!worker_app
+        .durable_state_store()
+        .has_cancellation_notice_turn(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            backing_prompt_1.id(),
+        )
+        .unwrap());
+    assert!(!worker_app
+        .durable_state_store()
+        .has_delivered_cancellation_notice_turn(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            backing_prompt_1.id(),
+        )
+        .unwrap());
+
+    // Home receives a successful worker ACK (e.g. recovered_dispatch -> mark_active_prompt_delivery).
+    // Home must NOT mark its own cancellation notice turn delivered on ACK alone.
+    f.state
+        .owned
+        .mark_active_prompt_delivery(
+            room,
+            agent,
+            home_prompt_1.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(worker_run_id.clone()),
+            None,
+        )
+        .unwrap();
+    assert!(
+        !home_store
+            .has_delivered_cancellation_notice_turn(room, agent, home_prompt_1.id())
+            .unwrap(),
+        "worker ACK alone must not mark home cancellation notice turn delivered"
+    );
+
+    let completed_at_1 = RemoteLeaseRuntime::new(&mut worker_app)
+        .leased_agent_snapshot_for_test(&leased_agent.id)
+        .and_then(|a| a.active_home_prompt_started_at_ms)
+        .unwrap()
+        .saturating_add(1);
+    worker_app.terminal_mut().fan_out_output(
+        &leased_agent.backing_session_id,
+        &worker_run_id,
+        Some(&leased_agent.backing_agent_id),
+        TerminalOutputKind::ProviderOutput,
+        None,
+        vec![leased_agent.backing_attachment_id.clone()],
+        b"turn 1 answer",
+    );
+    worker_app
+        .terminal_mut()
+        .record_assistant_message_completion(
+            &leased_agent.backing_session_id,
+            &worker_run_id,
+            Some(&leased_agent.backing_agent_id),
+            vec![leased_agent.backing_attachment_id.clone()],
+            "worker-complete-1",
+            completed_at_1,
+        );
+    let (_, event_1) = RemoteLeaseRuntime::new(&mut worker_app)
+        .drain_leased_runtime_projection(&leased_agent.id, &worker_run_id, false)
+        .unwrap()
+        .expect("worker drain must emit turn 1 completion");
+    let RelayPeerEvent::LeasedRuntimeProjection {
+        completions: ref c1,
+        ..
+    } = event_1;
+    assert_eq!(c1.len(), 1);
+    assert!(
+        !c1[0].owner_cancellations_delivered,
+        "worker must not confirm owner_cancellations_delivered when details were compacted/dropped"
+    );
+    let mut auth_1 = test_projection_authority(WORKER_KERNEL_ID);
+    auth_1.expected_binding = Some(binding.clone());
+    auth_1.expected_prompt_id = Some(home_prompt_1.id().to_string());
+    f.state
+        .project_remote_runtime_projection_event(auth_1, event_1)
+        .await
+        .unwrap();
+    assert_eq!(
+        home_store
+            .agent_cancellation_notice_summary(room, agent, 3)
+            .unwrap()
+            .total,
+        1,
+        "home must preserve pending work_cancelled notice when worker omitted details"
+    );
+
+    // Turn 2: specific <chariox-owner-cancellations> details fit on the worker through the
+    // real receipt hook and are delivered.
+    let (home_prompt_2, hidden_2, backing_prompt_2, worker_run_id_2) = submit_leased_turn(
+        "leased-fitting-turn-2",
+        "Normal prompt whose worker context keeps cancellation details",
+        &mut worker_app,
+        &mut binding,
+    );
+    let fitted_2 =
+        crate::provider::fit_claude_native_hidden_context(&worker_run_id_2, hidden_2).unwrap();
+    assert!(
+        crate::provider::claude_hidden_context_carries_owner_cancellations(&fitted_2),
+        "fitting worker context must keep specific cancellation details: {fitted_2}"
+    );
+    worker_app
+        .mark_active_prompt_delivery(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            backing_prompt_2.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(worker_run_id_2.clone()),
+            None,
+        )
+        .unwrap();
+    let hook_run_2 = make_hook_run(&worker_run_id_2);
+    std::fs::write(&context_file, &fitted_2).unwrap();
+    write_claude_native_marker(
+        &context_path,
+        &format!("injected:{}", backing_prompt_2.id()),
+    );
+    write_claude_headless_submit_retry(
+        &context_path,
+        backing_prompt_2.id(),
+        0,
+        crate::session::unix_epoch_ms(),
+        backing_prompt_2.prompt(),
+    );
+    std::fs::write(
+        &events_file,
+        serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": backing_prompt_2.prompt(),
+            "hook_context_request_id": "leased-fit-2",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    ProviderOutputClaudeNativeBridge::new(&mut worker_app)
+        .process(
+            &leased_agent.backing_session_id,
+            &worker_run_id_2,
+            &hook_run_2,
+            None,
+        )
+        .unwrap();
+    assert!(
+        hook_dir
+            .path()
+            .join("hook-context-responses/leased-fit-2.txt")
+            .exists(),
+        "fitting receipt hook must write its hook context response"
+    );
+    assert!(worker_app
+        .durable_state_store()
+        .has_delivered_cancellation_notice_turn(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+            backing_prompt_2.id(),
+        )
+        .unwrap());
+    f.state
+        .owned
+        .mark_active_prompt_delivery(
+            room,
+            agent,
+            home_prompt_2.id(),
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(worker_run_id_2.clone()),
+            None,
+        )
+        .unwrap();
+
+    let completed_at_2 = RemoteLeaseRuntime::new(&mut worker_app)
+        .leased_agent_snapshot_for_test(&leased_agent.id)
+        .and_then(|a| a.active_home_prompt_started_at_ms)
+        .unwrap()
+        .saturating_add(1);
+    worker_app.terminal_mut().fan_out_output(
+        &leased_agent.backing_session_id,
+        &worker_run_id_2,
+        Some(&leased_agent.backing_agent_id),
+        TerminalOutputKind::ProviderOutput,
+        None,
+        vec![leased_agent.backing_attachment_id.clone()],
+        b"turn 2 answer",
+    );
+    worker_app
+        .terminal_mut()
+        .record_assistant_message_completion(
+            &leased_agent.backing_session_id,
+            &worker_run_id_2,
+            Some(&leased_agent.backing_agent_id),
+            vec![leased_agent.backing_attachment_id.clone()],
+            "worker-complete-2",
+            completed_at_2,
+        );
+    let (_, event_2) = RemoteLeaseRuntime::new(&mut worker_app)
+        .drain_leased_runtime_projection(&leased_agent.id, &worker_run_id_2, false)
+        .unwrap()
+        .expect("worker drain must emit turn 2 completion");
+    let RelayPeerEvent::LeasedRuntimeProjection {
+        completions: ref c2,
+        ..
+    } = event_2;
+    assert_eq!(c2.len(), 1);
+    assert!(
+        c2[0].owner_cancellations_delivered,
+        "worker must confirm owner_cancellations_delivered when details survived fitting"
+    );
+    let mut auth_2 = test_projection_authority(WORKER_KERNEL_ID);
+    auth_2.expected_binding = Some(binding.clone());
+    auth_2.expected_prompt_id = Some(home_prompt_2.id().to_string());
+    f.state
+        .project_remote_runtime_projection_event(auth_2, event_2)
+        .await
+        .unwrap();
+    assert_eq!(
+        home_store
+            .agent_cancellation_notice_summary(room, agent, 3)
+            .unwrap()
+            .total,
+        0,
+        "home must settle work_cancelled notice once worker confirms specific details survived"
+    );
+}

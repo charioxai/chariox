@@ -304,7 +304,10 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
+/// Peer 510 (row 2807): `RelayProjectedCompletion` and `RelayPeerResponse::LeasedPromptCompleted`
+/// carry `owner_cancellations_delivered` so home settles `work_cancelled` notices only when
+/// specific details survived worker-side provider context fitting and delivery.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 510;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2173,6 +2176,8 @@ pub enum RelayPeerResponse {
         git_observations: Vec<RemoteGitObservation>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_live_sync_change: Option<crate::git_observer::WorkspaceLiveSyncChange>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        owner_cancellations_delivered: bool,
         completion: PromptCompletion,
     },
     LeasedGitObserved {
@@ -2328,6 +2333,10 @@ pub struct RelayProjectedCompletion {
     /// Native background notifications consumed by this exact answering turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_notifications: Vec<crate::provider::ProviderBackgroundNotification>,
+    /// True when the worker confirmed that specific `<chariox-owner-cancellations>` details
+    /// survived provider context fitting and delivery for this turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_cancellations_delivered: bool,
     pub message_id: String,
     pub completed_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2551,6 +2560,7 @@ mod tests {
             |message_id: &str, home_prompt_id: Option<&str>| RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 message_id: message_id.into(),
                 completed_at_ms: 1,
                 home_prompt_id: home_prompt_id.map(str::to_owned),
@@ -2575,6 +2585,7 @@ mod tests {
         let completion = RelayProjectedCompletion {
             model_usage: Vec::new(),
             background_notifications: Vec::new(),
+            owner_cancellations_delivered: false,
             failure: None,
             message_id: "assistant-msg-1".to_string(),
             completed_at_ms: 1_234,
@@ -2699,7 +2710,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
+            "7c137927c49d705afdea4e7b38b13dfc257ff8645633dc3a0b0c434614303b5f",
         );
     }
 
@@ -2799,6 +2810,7 @@ mod tests {
         let completion = RelayProjectedCompletion {
             model_usage: Vec::new(),
             background_notifications: Vec::new(),
+            owner_cancellations_delivered: false,
             message_id: "failed-turn".into(),
             completed_at_ms: 1234,
             home_prompt_id: Some("home-prompt".into()),
@@ -2854,6 +2866,7 @@ mod tests {
             let completion = RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "assistant-msg-1".to_string(),
                 completed_at_ms: provider_termination.timestamp_ms,

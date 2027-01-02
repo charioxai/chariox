@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -291,6 +291,10 @@ pub struct DaemonApp {
     leased_turns_waiting_for_capacity: VecDeque<remote_lease::LeasedTurnWaitingForCapacity>,
     pub remote_git_turn_snapshots: crate::git_observer::GitTurnSnapshotStore,
     completed_git_turn_snapshots: crate::git_observer::CompletedGitTurnSnapshotStore,
+    /// Turns whose omitted `<chariox-owner-cancellations>` failed to clear in SQLite, fenced
+    /// in memory so `owner_cancellations_delivered_for_turn` fails closed without growing on
+    /// ordinary turns.
+    pub(crate) omitted_cancellation_notice_turns: BTreeSet<(String, String, String)>,
     slices: crate::slice::SliceStore,
     pub next_execution_lease_number: u64,
     next_leased_agent_number: u64,
@@ -580,6 +584,7 @@ impl DaemonApp {
             remote_git_turn_snapshots: crate::git_observer::GitTurnSnapshotStore::default(),
             completed_git_turn_snapshots:
                 crate::git_observer::CompletedGitTurnSnapshotStore::default(),
+            omitted_cancellation_notice_turns: BTreeSet::new(),
             slices: crate::slice::SliceStore::default(),
             next_execution_lease_number: 0,
             next_leased_agent_number: 0,
@@ -747,6 +752,25 @@ impl DaemonApp {
 
     pub fn durable_state_store(&self) -> DurableKernelStateStore {
         self.durable_state.clone()
+    }
+
+    /// True only when `prompt` both kept `<chariox-owner-cancellations>` through provider fitting
+    /// (not fenced as omitted in memory) and has its durable delivery mark in `durable_state`.
+    pub fn owner_cancellations_delivered_for_turn(
+        &self,
+        room: &str,
+        agent: &str,
+        prompt: &str,
+    ) -> Result<bool, DaemonError> {
+        if self.omitted_cancellation_notice_turns.contains(&(
+            room.to_string(),
+            agent.to_string(),
+            prompt.to_string(),
+        )) {
+            return Ok(false);
+        }
+        self.durable_state
+            .has_delivered_cancellation_notice_turn(room, agent, prompt)
     }
 
     pub fn provider_account_profiles(

@@ -1058,131 +1058,144 @@ impl KernelRuntimeState {
             Ok(waiter) => waiter.wait().await,
             Err(error) => Err(error),
         };
-        let (remote_provider_run_id, provider_diagnostic, provider_termination) =
-            match completion_response {
-                Ok(RelayPeerResponse::LeasedPromptCompleted {
-                    provider_run_id,
+        let (
+            remote_provider_run_id,
+            provider_diagnostic,
+            provider_termination,
+            owner_cancellations_delivered,
+        ) = match completion_response {
+            Ok(RelayPeerResponse::LeasedPromptCompleted {
+                provider_run_id,
+                provider_diagnostic,
+                provider_termination,
+                git_observations,
+                workspace_live_sync_change,
+                owner_cancellations_delivered,
+                ..
+            }) => {
+                revalidate_receipt()?;
+                if provider_run_id.as_deref()
+                    != remote_execution.active_worker_provider_run_id.as_deref()
+                {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "complete remote prompt",
+                        message: "completion receipt names another provider run".into(),
+                    });
+                }
+                if let Err(error) = crate::git_observer::append_observations(
+                    &owned.operational_history_store,
+                    git_observations,
+                ) {
+                    crate::logging::warn_with_fields(
+                        "daemon.git_observer",
+                        "failed to append remote git observations",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": target_agent_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
+                if let Some(change) = workspace_live_sync_change {
+                    self.record_and_fanout_workspace_live_sync_change(
+                        change,
+                        Some(&remote_execution.worker_kernel_id),
+                        Some(&remote_execution.worker_machine_id),
+                    )
+                    .await;
+                }
+                revalidate_receipt()?;
+                (
+                    provider_run_id.unwrap_or_else(|| "remote-provider-run-completed".to_string()),
                     provider_diagnostic,
                     provider_termination,
-                    git_observations,
-                    workspace_live_sync_change,
-                    ..
-                }) => {
-                    revalidate_receipt()?;
-                    if provider_run_id.as_deref()
-                        != remote_execution.active_worker_provider_run_id.as_deref()
-                    {
-                        return Err(DaemonError::LocalTransport {
-                            operation: "complete remote prompt",
-                            message: "completion receipt names another provider run".into(),
-                        });
-                    }
-                    if let Err(error) = crate::git_observer::append_observations(
-                        &owned.operational_history_store,
-                        git_observations,
-                    ) {
-                        crate::logging::warn_with_fields(
-                            "daemon.git_observer",
-                            "failed to append remote git observations",
-                            serde_json::json!({
-                                "session_id": session_id,
-                                "agent_id": target_agent_id,
-                                "error": error.to_string(),
-                            }),
-                        );
-                    }
-                    if let Some(change) = workspace_live_sync_change {
-                        self.record_and_fanout_workspace_live_sync_change(
-                            change,
-                            Some(&remote_execution.worker_kernel_id),
-                            Some(&remote_execution.worker_machine_id),
-                        )
-                        .await;
-                    }
-                    revalidate_receipt()?;
-                    (
-                        provider_run_id
-                            .unwrap_or_else(|| "remote-provider-run-completed".to_string()),
-                        provider_diagnostic,
-                        provider_termination,
-                    )
-                }
-                Err(error) if error.is_leased_prompt_run_changed() => {
-                    // The same prompt still runs on the worker; the home settles nothing until it
-                    // follows the successor run and the completion names it.
-                    crate::logging::warn_with_fields(
-                        "daemon.remote_prompt_dispatch",
-                        "remote prompt completion names a provider run the worker left",
-                        serde_json::json!({
-                            "session_id": session_id,
-                            "agent_id": target_agent_id,
-                            "worker_kernel_id": remote_execution.worker_kernel_id,
-                            "leased_agent_id": remote_execution.leased_agent_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    return Err(DaemonError::LocalTransport {
-                        operation: "complete remote prompt",
-                        message: "the worker prompt moved to another provider run; retry the completion once the home follows it".to_string(),
-                    });
-                }
-                Err(error) if remote_prompt_completion_should_treat_as_settled(&error) => {
-                    crate::logging::warn_with_fields(
-                        "daemon.remote_prompt_dispatch",
-                        "remote prompt completion already settled on worker",
-                        serde_json::json!({
-                            "session_id": session_id,
-                            "agent_id": target_agent_id,
-                            "worker_kernel_id": remote_execution.worker_kernel_id,
-                            "leased_agent_id": remote_execution.leased_agent_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    (
-                        remote_execution
-                            .active_worker_provider_run_id
-                            .clone()
-                            .or_else(|| owned_provider_run_id.clone())
-                            .unwrap_or_else(|| "remote-provider-run-completed".to_string()),
-                        None,
-                        None,
-                    )
-                }
-                Err(error)
-                    if remote_prompt_error_should_refresh_binding(&error)
-                        && remote_prompt_completion_should_wait_for_binding_repair(
-                            owned
-                                .agent_store
-                                .get_agent(target_agent_id)?
-                                .remote_execution(),
-                            &remote_execution,
-                        ) =>
-                {
-                    crate::logging::warn_with_fields(
-                        "daemon.remote_prompt_dispatch",
-                        "remote prompt completion waiting for stale binding repair",
-                        serde_json::json!({
-                            "session_id": session_id,
-                            "agent_id": target_agent_id,
-                            "worker_kernel_id": remote_execution.worker_kernel_id,
-                            "leased_agent_id": remote_execution.leased_agent_id,
-                            "error": error.to_string(),
-                        }),
-                    );
-                    return Err(DaemonError::LocalTransport {
-                        operation: "complete remote prompt",
-                        message: "remote prompt worker binding is being repaired; retry completion"
-                            .to_string(),
-                    });
-                }
-                Err(error) => return Err(error),
-                Ok(other) => {
-                    return Err(DaemonError::LocalTransport {
-                        operation: "complete remote prompt",
-                        message: format!("unexpected remote prompt completion response: {other:?}"),
-                    });
-                }
-            };
+                    owner_cancellations_delivered,
+                )
+            }
+            Err(error) if error.is_leased_prompt_run_changed() => {
+                // The same prompt still runs on the worker; the home settles nothing until it
+                // follows the successor run and the completion names it.
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "remote prompt completion names a provider run the worker left",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": target_agent_id,
+                        "worker_kernel_id": remote_execution.worker_kernel_id,
+                        "leased_agent_id": remote_execution.leased_agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                return Err(DaemonError::LocalTransport {
+                    operation: "complete remote prompt",
+                    message: "the worker prompt moved to another provider run; retry the completion once the home follows it".to_string(),
+                });
+            }
+            Err(error) if remote_prompt_completion_should_treat_as_settled(&error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "remote prompt completion already settled on worker",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": target_agent_id,
+                        "worker_kernel_id": remote_execution.worker_kernel_id,
+                        "leased_agent_id": remote_execution.leased_agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                (
+                    remote_execution
+                        .active_worker_provider_run_id
+                        .clone()
+                        .or_else(|| owned_provider_run_id.clone())
+                        .unwrap_or_else(|| "remote-provider-run-completed".to_string()),
+                    None,
+                    None,
+                    false,
+                )
+            }
+            Err(error)
+                if remote_prompt_error_should_refresh_binding(&error)
+                    && remote_prompt_completion_should_wait_for_binding_repair(
+                        owned
+                            .agent_store
+                            .get_agent(target_agent_id)?
+                            .remote_execution(),
+                        &remote_execution,
+                    ) =>
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_prompt_dispatch",
+                    "remote prompt completion waiting for stale binding repair",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "agent_id": target_agent_id,
+                        "worker_kernel_id": remote_execution.worker_kernel_id,
+                        "leased_agent_id": remote_execution.leased_agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+                return Err(DaemonError::LocalTransport {
+                    operation: "complete remote prompt",
+                    message: "remote prompt worker binding is being repaired; retry completion"
+                        .to_string(),
+                });
+            }
+            Err(error) => return Err(error),
+            Ok(other) => {
+                return Err(DaemonError::LocalTransport {
+                    operation: "complete remote prompt",
+                    message: format!("unexpected remote prompt completion response: {other:?}"),
+                });
+            }
+        };
+        if owner_cancellations_delivered {
+            owned.mark_cancellation_notice_turn_delivered(
+                session_id,
+                target_agent_id,
+                completion_prompt.id(),
+            );
+        }
         let completion = self
             .settle_remote_prompt_receipt(
                 session_id,

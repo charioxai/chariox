@@ -255,6 +255,10 @@ impl ProviderOutputClaudeNativeBridge<'_> {
         if pending.managed {
             write_claude_native_marker(context_file, &format!("accepted:{}", pending.prompt_id));
             self.consume_accepted_failed_request_context(session_id, agent_id, context_file)?;
+            self.mark_cancellation_notice_turn_delivered(session_id, agent_id, &pending.prompt_id);
+            if prompt_id != pending.prompt_id {
+                self.mark_cancellation_notice_turn_delivered(session_id, agent_id, prompt_id);
+            }
         }
         // A typed native command is resubmitted as a managed turn that no
         // dispatch consumed the handoff for, so the acceptance must.

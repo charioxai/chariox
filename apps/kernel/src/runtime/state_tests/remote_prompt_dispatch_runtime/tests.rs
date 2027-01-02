@@ -1299,6 +1299,7 @@ mod receipt_reconciliation {
                         completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                             model_usage: Vec::new(),
                             background_notifications: Vec::new(),
+                            owner_cancellations_delivered: false,
                             failure: None,
                             message_id: "cancel-claimed-completion".to_string(),
                             completed_at_ms: 1,
@@ -1750,6 +1751,7 @@ mod receipt_reconciliation {
                         completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                             model_usage: Vec::new(),
                             background_notifications: Vec::new(),
+                            owner_cancellations_delivered: false,
                             failure: None,
                             message_id: "completed-receipt-assistant-message".to_string(),
                             completed_at_ms: 1,
@@ -3741,6 +3743,7 @@ mod receipt_reconciliation {
                     completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         message_id: "successor-completion".to_string(),
                         completed_at_ms: 1,
                         home_prompt_id: Some(successor_prompt_id.clone()),
@@ -4763,6 +4766,7 @@ mod receipt_reconciliation {
             completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "assistant-message-1".to_string(),
                 completed_at_ms: 1,
@@ -4786,6 +4790,7 @@ mod receipt_reconciliation {
             completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "assistant-message-other".to_string(),
                 completed_at_ms: 2,
@@ -5118,6 +5123,7 @@ fn completed_worker_projection(
         completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
             model_usage: Vec::new(),
             background_notifications: Vec::new(),
+            owner_cancellations_delivered: false,
             failure: None,
             message_id: "assistant-completed".to_string(),
             completed_at_ms: crate::session::unix_epoch_ms(),
@@ -5942,6 +5948,7 @@ mod projection_drain {
                     crate::transport::relay_peer::RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         failure: None,
                         message_id: "completion-final".to_string(),
                         completed_at_ms: 1,
@@ -9370,6 +9377,7 @@ mod projection_acknowledgement {
                     vec![crate::transport::relay_peer::RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         message_id: "ack-cancel-completion".to_string(),
                         completed_at_ms: 1,
                         home_prompt_id: Some(fixture.dispatch.prompt_id.clone()),

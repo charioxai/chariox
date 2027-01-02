@@ -17,6 +17,7 @@ pub fn prepare_catalog(
     }
     // The loader turn ended here: the runtime settles no turn when it hands the task over.
     super::unread_steers::turn_ended(tx, &room, &agent, &prompt)?;
+    super::cancel_notices::turn_ended(tx, &room, &agent, &prompt, true)?;
     super::replies::turn_ended(tx, &room, &task.task_id, &prompt, true)?;
     // A catalog change grants no authority to resume an explicit block, wait,
     // cancellation, completed task, or a different retained dispatch intent.

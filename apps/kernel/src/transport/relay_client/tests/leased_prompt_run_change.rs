@@ -181,6 +181,7 @@ async fn home_does_not_settle_a_completion_the_worker_refuses_for_a_run_change_a
                                     provider_termination: None,
                                     git_observations: Vec::new(),
                                     workspace_live_sync_change: None,
+                                    owner_cancellations_delivered: false,
                                     completion: crate::session::PromptCompletion {
                                         completed: crate::session::PromptQueueItem::new(
                                             completed,

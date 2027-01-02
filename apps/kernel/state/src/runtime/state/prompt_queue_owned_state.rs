@@ -638,6 +638,17 @@ impl KernelRuntimeOwnedState {
         prompt: &crate::session::PromptQueueItem,
     ) {
         self.acknowledge_agent_release_note(agent_id, prompt.id());
+        // Leased prompts run provider context fitting on the worker; only the
+        // worker's completion receipt can confirm that specific cancellation
+        // notices survived fitting.
+        if self
+            .agent_store
+            .get_agent(agent_id)
+            .ok()
+            .is_none_or(|agent| agent.remote_execution().is_none())
+        {
+            self.mark_cancellation_notice_turn_delivered(session.id(), agent_id, prompt.id());
+        }
         if let Some(run) = prompt.durable_delivery_provider_run_id() {
             self.prompt_state_owner
                 .fold_pending_held_turn(session, agent_id, run, prompt);

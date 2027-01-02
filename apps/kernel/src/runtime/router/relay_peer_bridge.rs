@@ -1008,6 +1008,19 @@ impl CommandRouter {
         .await
     }
 
+    pub(crate) async fn relay_leased_prompt_owner_cancellations_delivered(
+        &self,
+        leased_agent_id: &str,
+        backing_prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        relay_peer_runtime::relay_leased_prompt_owner_cancellations_delivered(
+            &self.runtime_state,
+            leased_agent_id,
+            backing_prompt_id,
+        )
+        .await
+    }
+
     pub(crate) async fn relay_provider_run_terminal_diagnostic(
         &self,
         provider_run_id: &str,

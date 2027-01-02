@@ -114,6 +114,7 @@ fn completion_of(home_prompt_id: &str) -> crate::transport::relay_peer::RelayPro
     crate::transport::relay_peer::RelayProjectedCompletion {
         model_usage: Vec::new(),
         background_notifications: Vec::new(),
+        owner_cancellations_delivered: false,
         failure: None,
         message_id: format!("completion-of-{home_prompt_id}"),
         completed_at_ms: crate::session::unix_epoch_ms(),
@@ -155,6 +156,7 @@ fn rest_of_first_turn(
                     .then(|| crate::transport::relay_peer::RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         failure,
                         message_id: "late-completion".to_string(),
                         completed_at_ms: 1,
@@ -3336,6 +3338,7 @@ fn row2598_unaccepted_projection_does_not_acknowledge_unless_stopped_run_note_wr
             completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "stopped-turn-completion".to_string(),
                 completed_at_ms: 1,
@@ -3988,6 +3991,7 @@ fn row3096_unaccepted_projection_does_not_acknowledge_unless_stopped_run_note_wr
             completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "stopped-turn-completion".to_string(),
                 completed_at_ms: 1,
@@ -4111,6 +4115,7 @@ fn row3096_discharged_stop_preserves_ack_across_transient_failure_dedup_and_cras
                 completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: format!("completion-{prompt_id}"),
                     completed_at_ms: 1,
@@ -4382,6 +4387,7 @@ fn row3096_retried_post_ack_error_still_dispatches_promoted_waiting_message() {
                     tool_use_id: Some("bg-tool-1".to_string()),
                     task_id: None,
                 }],
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "completion-first-with-bg".to_string(),
                 completed_at_ms: 1,
@@ -4511,6 +4517,7 @@ fn row3096_notification_and_unsettled_turn_never_discharge_stop_or_ack() {
                 completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "completion-unsettled".to_string(),
                     completed_at_ms: 3,
@@ -4569,6 +4576,7 @@ fn row3096_notification_and_unsettled_turn_never_discharge_stop_or_ack() {
             completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: format!(
                     "{}bg-1",
@@ -4615,6 +4623,7 @@ fn row3096_notification_and_unsettled_turn_never_discharge_stop_or_ack() {
                 completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "completion-wrong-run".to_string(),
                     completed_at_ms: 2,
@@ -4696,6 +4705,7 @@ fn row3096_two_store_redelivery_race_merges_noted_stopped_into_active_retry() {
             completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "completion-race".to_string(),
                 completed_at_ms: 1,

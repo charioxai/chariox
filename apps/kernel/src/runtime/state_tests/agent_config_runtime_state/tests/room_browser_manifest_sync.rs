@@ -333,6 +333,7 @@ async fn ordinary_completion_dispatches_workflow_head_after_projection() {
                         completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                             model_usage: Vec::new(),
                             background_notifications: Vec::new(),
+                            owner_cancellations_delivered: false,
                             failure: None,
                             message_id: "ordinary-completes-before-workflow".to_string(),
                             completed_at_ms: crate::session::unix_epoch_ms(),
@@ -727,6 +728,7 @@ async fn project_completion_answering_harvest(
                         completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                             model_usage: Vec::new(),
                             background_notifications: Vec::new(),
+                            owner_cancellations_delivered: false,
                             failure: None,
                             message_id,
                             completed_at_ms: crate::session::unix_epoch_ms(),

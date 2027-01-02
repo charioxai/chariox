@@ -79,7 +79,7 @@ impl KernelRuntimeState {
             .prompt_state_owner
             .adopted_provider_turn(&session, agent_id, run.id())
             .filter(|prompt| prompt.status() == crate::session::PromptStatus::Running);
-        let context = match notification {
+        let context = match notification.as_ref() {
             Some(prompt) => {
                 let origin = crate::prompt_assembly::agent_message_origin_context(prompt.id());
                 let task = owned
@@ -97,6 +97,17 @@ impl KernelRuntimeState {
                 &request.request_id,
                 &context,
             )?;
+            if let Some(prompt) = notification.as_ref() {
+                if crate::provider::claude_hidden_context_carries_owner_cancellations(&context) {
+                    owned.mark_cancellation_notice_turn_delivered(
+                        session_id,
+                        agent_id,
+                        prompt.id(),
+                    );
+                } else {
+                    owned.clear_cancellation_notice_turn(session_id, agent_id, prompt.id());
+                }
+            }
         }
         Ok(())
     }

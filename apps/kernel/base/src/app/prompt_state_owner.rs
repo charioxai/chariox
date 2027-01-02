@@ -501,6 +501,25 @@ impl DaemonApp {
                     );
             }
         }
+        if phase == crate::session::DurablePromptDeliveryPhase::Delivered
+            && self
+                .agents
+                .get_agent(agent_id)
+                .ok()
+                .is_none_or(|agent| agent.remote_execution().is_none())
+            && self
+                .durable_state
+                .has_undelivered_cancellation_notice_turn(session_id, agent_id, prompt_id)
+                .unwrap_or(false)
+        {
+            let _ = self.durable_state.agent_lifecycle(
+                crate::durable_state::agent_lifecycle::Operation::MarkCancellationNoticeTurnDelivered {
+                    room: session_id.to_string(),
+                    agent: agent_id.to_string(),
+                    prompt: prompt_id.to_string(),
+                },
+            );
+        }
         Ok(prompt)
     }
 

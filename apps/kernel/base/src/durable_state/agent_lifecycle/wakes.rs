@@ -1736,6 +1736,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
                 super::replies::recipient_removed(tx, &e, now)?;
             }
+            super::cancel_notices::retire_recipient(tx, &room, agent.as_deref())?;
             Ok(Outcome::Wakes(retired))
         }
         _ => Err(error("invalid wake operation")),

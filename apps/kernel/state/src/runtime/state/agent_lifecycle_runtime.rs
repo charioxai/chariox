@@ -240,13 +240,22 @@ impl KernelRuntimeOwnedState {
         );
         // Unrelated inbox receipts remain deferred during task-bound sudo work.
         if self.sudo_work_task(room, agent).is_none() {
-            let cancellations = self
-                .durable_state_store
-                .agent_task_cancellation_notices(room, agent)?;
-            if !cancellations.is_empty() {
-                let notices = serde_json::to_string(&cancellations)
-                    .map_err(|_| ledger::error("task cancellation context encoding failed"))?;
-                context.push_str(&format!("\n<chariox-owner-cancellations>The work and waits below were cancelled. Keep that work cancelled. After handling each notice, use chariox.events.ack with its sequence and handled:true; do not restart that work or send a courtesy reply.\n{notices}\n</chariox-owner-cancellations>"));
+            let cancellations = self.durable_state_store.agent_cancellation_notice_summary(
+                room,
+                agent,
+                ledger::MAX_FULL_CANCELLATION_NOTICES,
+            )?;
+            if let Some(block) = ledger::render_owner_cancellations_context(&cancellations) {
+                self.durable_state_store.agent_lifecycle(
+                    Operation::RecordCancellationNoticeTurn {
+                        room: room.into(),
+                        agent: agent.into(),
+                        prompt: prompt.into(),
+                        through_sequence: cancellations.max_sequence,
+                    },
+                )?;
+                context.push('\n');
+                context.push_str(&block);
             }
             if let Some(queued) = self.queued_messages_notice(room, agent)? {
                 context.push('\n');
@@ -322,6 +331,78 @@ impl KernelRuntimeOwnedState {
                 task: prompt.into(),
             })?;
         Ok(())
+    }
+
+    /// Marks that `prompt` reached the provider so any cancellation notices it carried settle
+    /// automatically when the turn ends.
+    pub fn mark_cancellation_notice_turn_delivered(&self, room: &str, agent: &str, prompt: &str) {
+        let needs_mark = match self
+            .durable_state_store
+            .has_undelivered_cancellation_notice_turn(room, agent, prompt)
+        {
+            Ok(needs) => needs,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.agent_task",
+                    "failed to check cancellation notice delivery mark",
+                    serde_json::json!({"session_id": room, "agent_id": agent, "prompt_id": prompt, "error": error.to_string()}),
+                );
+                return;
+            }
+        };
+        if !needs_mark {
+            return;
+        }
+        if let Err(error) = self.durable_state_store.agent_lifecycle(
+            Operation::MarkCancellationNoticeTurnDelivered {
+                room: room.into(),
+                agent: agent.into(),
+                prompt: prompt.into(),
+            },
+        ) {
+            crate::logging::warn_with_fields(
+                "daemon.agent_task",
+                "failed to record cancellation notice turn delivery",
+                serde_json::json!({"session_id": room, "agent_id": agent, "prompt_id": prompt, "error": error.to_string()}),
+            );
+        }
+    }
+
+    /// Clears the cancellation-notice tracking row for `prompt` when provider context fitting
+    /// omitted or replaced the specific notices before delivery, keeping them pending for the
+    /// next turn.
+    pub fn clear_cancellation_notice_turn(&self, room: &str, agent: &str, prompt: &str) {
+        let needs_clear = match self
+            .durable_state_store
+            .has_cancellation_notice_turn(room, agent, prompt)
+        {
+            Ok(needs) => needs,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "daemon.agent_task",
+                    "failed to check omitted cancellation notice turn",
+                    serde_json::json!({"session_id": room, "agent_id": agent, "prompt_id": prompt, "error": error.to_string()}),
+                );
+                return;
+            }
+        };
+        if !needs_clear {
+            return;
+        }
+        if let Err(error) =
+            self.durable_state_store
+                .agent_lifecycle(Operation::ClearCancellationNoticeTurn {
+                    room: room.into(),
+                    agent: agent.into(),
+                    prompt: prompt.into(),
+                })
+        {
+            crate::logging::warn_with_fields(
+                "daemon.agent_task",
+                "failed to clear omitted cancellation notice turn",
+                serde_json::json!({"session_id": room, "agent_id": agent, "prompt_id": prompt, "error": error.to_string()}),
+            );
+        }
     }
     fn entries_answer_prompt(
         entries: &[crate::history::SessionHistoryEntry],

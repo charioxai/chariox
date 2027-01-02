@@ -460,9 +460,15 @@ impl RemoteLeaseRuntime<'_> {
                     &turn.final_provider_run_id,
                     &turn.backing_prompt_id,
                 )?;
+            let owner_cancellations_delivered = self.app.owner_cancellations_delivered_for_turn(
+                &turn.binding.backing_session_id,
+                &turn.binding.backing_agent_id,
+                &turn.backing_prompt_id,
+            )?;
             completions.push(RelayProjectedCompletion {
                 model_usage,
                 background_notifications,
+                owner_cancellations_delivered,
                 failure: turn
                     .ending
                     .outcome

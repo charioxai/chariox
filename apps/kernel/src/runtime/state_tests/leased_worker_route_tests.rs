@@ -140,6 +140,7 @@ async fn prompt_completion_uses_the_connected_worker_without_new_discovery() {
             provider_termination: None,
             git_observations: vec![],
             workspace_live_sync_change: None,
+            owner_cancellations_delivered: false,
             completion: PromptCompletion {
                 completed: PromptQueueItem::new(
                     "worker-prompt",

@@ -882,3 +882,232 @@ async fn a_leased_worker_run_does_not_drop_notification_end_when_output_publicat
         "notification-end must be emitted exactly once even when output_publication_pending skips prompt settlement: {notif_ids:?}"
     );
 }
+
+#[tokio::test]
+async fn row2807_adopted_claude_notification_context_clears_omitted_and_settles_delivered_cancellations(
+) {
+    use crate::durable_state::agent_lifecycle::{AgentWake, Operation, Outcome};
+    let team = idle_child("own-turn-cancel-hook", false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let now = crate::session::unix_epoch_ms();
+
+    // Stop a task that kept a timer armed so one real `work_cancelled` notice is pending.
+    let stopped_task_id = "stopped-task-with-open-timer-for-adopted-hook-check";
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "owner".into(),
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: stopped_task_id.into(),
+            run: Some(team.child_run.clone()),
+            now,
+        })
+        .unwrap();
+    let timer: AgentWake = serde_json::from_value(serde_json::json!({
+        "id": "wake-r2807-adopt",
+        "task_id": stopped_task_id,
+        "room_id": team.room,
+        "agent_id": team.child,
+        "registration_id": "completion-wake-r2807-adopt",
+        "kind": "timer",
+        "label": "pending build timer whose cancellation notice must survive tight adopted hooks",
+        "state": "scheduled",
+        "created_at_ms": now,
+        "verified_at_ms": now,
+        "next_due_ms": now + 60_000,
+        "interval_ms": null,
+        "command": [],
+        "match_text": null,
+        "matched_at_ms": null,
+        "pid": null,
+        "exit_code": null,
+        "fire_count": 0,
+        "missed_fires": 0,
+        "last_fired_at_ms": null,
+        "last_sequence": null,
+        "last_delivery": null,
+        "last_delivered_at_ms": null,
+        "last_acknowledged_at_ms": null,
+        "alerted_sequence": null,
+    }))
+    .unwrap();
+    store
+        .agent_lifecycle(Operation::CreateWake {
+            task: stopped_task_id.into(),
+            prompt: stopped_task_id.into(),
+            wake: timer,
+        })
+        .unwrap();
+    let open = store.agent_task(stopped_task_id).unwrap().unwrap();
+    let Outcome::Task(_) = store
+        .agent_lifecycle(Operation::CancelTask {
+            task: open.task_id,
+            owner: "owner".into(),
+            revision: open.revision,
+        })
+        .unwrap()
+    else {
+        panic!("expected cancelled task");
+    };
+    assert_eq!(
+        store
+            .agent_cancellation_notice_summary(&team.room, &team.child, 3)
+            .unwrap()
+            .total,
+        1
+    );
+
+    let hook = crate::test_support::TestWorktree::new("own-turn-cancel-hook-resp");
+    let run = crate::provider::RuntimeProviderRun::new(
+        &team.child_run,
+        &crate::provider::LaunchProviderRequest::new(
+            &team.room, "claude", "claude", "default", "haiku",
+        )
+        .with_agent_id(&team.child),
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "claude:stream-json".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: [(
+                "CHARIOX_CLAUDE_NATIVE_CONTEXT".into(),
+                hook.path().join("dispatched.txt").display().to_string(),
+            )]
+            .into(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        },
+    );
+
+    // 1. Tight adopted turn: mandatory framing leaves room for the 1-line compact fallback but not
+    // the full cancellation block. `reply_to_claude_notification_context` must clear the tracking
+    // row so settling the turn does NOT silently acknowledge the undelivered notice.
+    let tight_id = format!(
+        "own-tight-{}",
+        "x".repeat((crate::provider::CLAUDE_NATIVE_SAFE_HIDDEN_CONTEXT_BYTES - 950) / 3)
+    );
+    let tight_prompt = crate::session::PromptQueueItem::new(
+        &tight_id,
+        "attachment",
+        &team.child,
+        "",
+        crate::session::PromptStatus::Running,
+    );
+    let session = team
+        .runtime
+        .owned
+        .session_store
+        .get_session(&team.room)
+        .unwrap();
+    assert!(matches!(
+        team.runtime.owned.prompt_state_owner.adopt_provider_turn(
+            &session,
+            tight_prompt.clone(),
+            &team.child_run,
+            OwnTurnBinding::Fresh,
+        ),
+        ProviderTurnAdoption::Adopted { .. }
+    ));
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "owner".into(),
+            room: team.room.clone(),
+            agent: team.child.clone(),
+            prompt: tight_id.clone(),
+            run: Some(team.child_run.clone()),
+            now: now + 1,
+        })
+        .unwrap();
+    team.runtime
+        .reply_to_claude_notification_context(
+            &team.room,
+            &run,
+            &crate::provider::ClaudeNotificationContext {
+                request_id: "notif-tight".into(),
+                deadline_ms: crate::session::unix_epoch_ms() + 5_000,
+                ended_tool_use_id: None,
+            },
+        )
+        .unwrap();
+    let tight_ctx =
+        std::fs::read_to_string(hook.path().join("hook-context-responses/notif-tight.txt"))
+            .unwrap();
+    assert!(
+        !crate::provider::claude_hidden_context_carries_owner_cancellations(&tight_ctx),
+        "tight adopted hook must compact or drop specific cancellation notices"
+    );
+    assert!(
+        !store
+            .has_undelivered_cancellation_notice_turn(&team.room, &team.child, &tight_id)
+            .unwrap(),
+        "omitted cancellation tracking row must be cleared on the adoption hook path"
+    );
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+        .unwrap();
+    team.runtime
+        .owned
+        .settle_agent_task(
+            &team.room,
+            &team.child,
+            &tight_prompt,
+            &team.child_run,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .agent_cancellation_notice_summary(&team.room, &team.child, 3)
+            .unwrap()
+            .total,
+        1,
+        "notice omitted by tight adopted hook must stay pending for the next turn"
+    );
+
+    // 2. Normal adopted turn carries the notice in full, marks delivery, and auto-settles on end.
+    apply(&team, own_turn_start()).await;
+    let normal_adopted = active_prompt(&team).expect("adopted normal turn");
+    team.runtime
+        .reply_to_claude_notification_context(
+            &team.room,
+            &run,
+            &crate::provider::ClaudeNotificationContext {
+                request_id: "notif-full".into(),
+                deadline_ms: crate::session::unix_epoch_ms() + 5_000,
+                ended_tool_use_id: None,
+            },
+        )
+        .unwrap();
+    let full_ctx =
+        std::fs::read_to_string(hook.path().join("hook-context-responses/notif-full.txt")).unwrap();
+    assert!(
+        crate::provider::claude_hidden_context_carries_owner_cancellations(&full_ctx),
+        "normal adopted hook must carry the pending cancellation notice: {full_ctx}"
+    );
+    assert!(full_ctx.contains(stopped_task_id));
+    team.runtime
+        .owned
+        .complete_local_prompt_without_advance(&team.room, &team.child, Some(&team.child_run))
+        .unwrap();
+    team.runtime
+        .owned
+        .settle_agent_task(
+            &team.room,
+            &team.child,
+            &normal_adopted,
+            &team.child_run,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .agent_cancellation_notice_summary(&team.room, &team.child, 3)
+            .unwrap()
+            .total,
+        0,
+        "delivered cancellation notice must auto-settle when the adopted turn ends"
+    );
+}

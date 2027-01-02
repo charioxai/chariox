@@ -189,6 +189,7 @@ fn assert_home_run_identity(native: bool) {
                     vec![RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         failure: None,
                         message_id: "worker-completion".into(),
                         completed_at_ms: crate::session::unix_epoch_ms(),

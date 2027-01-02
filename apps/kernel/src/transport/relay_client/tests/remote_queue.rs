@@ -343,6 +343,7 @@ fn remote_completion_dispatches_prompts_queued_by_detached_clients() {
             completions: vec![RelayProjectedCompletion {
                 model_usage: Vec::new(),
                 background_notifications: Vec::new(),
+                owner_cancellations_delivered: false,
                 failure: None,
                 message_id: "first-remote-turn-completed".to_string(),
                 completed_at_ms: crate::session::unix_epoch_ms(),

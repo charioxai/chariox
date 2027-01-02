@@ -1022,6 +1022,7 @@ async fn assert_leased_failed_projection_ends_task(goal: bool) {
                 completions: vec![RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "partial-answer".into(),
                     completed_at_ms: now,
@@ -1077,6 +1078,7 @@ async fn mp11_provider_stopped_answering(
                 completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     message_id: format!("quiet:{prompt}"),
                     completed_at_ms: crate::session::unix_epoch_ms(),
                     home_prompt_id: Some(prompt.into()),
@@ -1352,6 +1354,7 @@ async fn assert_leased_check_reply_is_correlated(has_reply: bool) {
                 completions: vec![RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: None,
                     message_id: "check-completed".into(),
                     completed_at_ms: now,
@@ -2603,6 +2606,7 @@ async fn leased_failure_without_termination_reaches_home_history() {
                 completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     message_id: "failed-turn".into(),
                     completed_at_ms: crate::session::unix_epoch_ms(),
                     home_prompt_id: Some(prompt.id().into()),
@@ -2764,6 +2768,7 @@ async fn projected_remote_completion_waits_for_prompt_state_writes_so_stale_mirr
                 completions: vec![crate::transport::relay_peer::RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     message_id: "done-turn".into(),
                     completed_at_ms: crate::session::unix_epoch_ms(),
                     home_prompt_id: Some(prompt.id().into()),

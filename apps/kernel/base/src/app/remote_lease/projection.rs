@@ -276,6 +276,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: completion_failure,
                     message_id: record.message_id,
                     completed_at_ms: record.completed_at_ms,
@@ -850,6 +851,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     completions.push(RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         failure: failure.clone().or_else(|| replay.failure.clone()),
                         message_id: replay.message_id.clone(),
                         completed_at_ms: replay.completed_at_ms,
@@ -922,6 +924,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 completions.push(RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: failure.clone().or(failure_without_turn),
                     message_id,
                     completed_at_ms,
@@ -1014,6 +1017,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 completions.push(RelayProjectedCompletion {
                     model_usage: Vec::new(),
                     background_notifications: Vec::new(),
+                    owner_cancellations_delivered: false,
                     failure: failure.clone().or_else(|| replay.failure.clone()),
                     message_id: replay.message_id.clone(),
                     completed_at_ms: replay.completed_at_ms,
@@ -1124,12 +1128,24 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .app
                 .durable_state_store()
                 .provider_background_notifications(provider_run_id, backing_prompt)?;
+            let notice_prompt_id = receipt_backing_prompt_id
+                .as_deref()
+                .or(workflow_backing_prompt_id.as_deref())
+                .or(backing_active_prompt_id.as_deref())
+                .or(completed_turn.as_ref().map(|turn| turn.prompt_id.as_str()))
+                .unwrap_or(backing_prompt);
+            let owner_cancellations_delivered = self.app.owner_cancellations_delivered_for_turn(
+                &leased_agent.backing_session_id,
+                &leased_agent.backing_agent_id,
+                notice_prompt_id,
+            )?;
             for completion in &mut completions {
                 if !completion.is_notification_end() && completion.home_prompt_id == home_prompt_id
                 {
                     completion
                         .background_notifications
                         .clone_from(&notifications);
+                    completion.owner_cancellations_delivered = owner_cancellations_delivered;
                 }
             }
         }
@@ -5322,6 +5338,7 @@ mod explicit_completion_tests {
                     completions: vec![RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         failure: None,
                         message_id: "active-prompt-complete".to_string(),
                         completed_at_ms: crate::session::unix_epoch_ms(),
@@ -5395,6 +5412,7 @@ mod explicit_completion_tests {
                     completions: vec![RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         failure: None,
                         message_id: "ordinary-prompt-complete".to_string(),
                         completed_at_ms: crate::session::unix_epoch_ms(),
@@ -5535,6 +5553,7 @@ mod mp11_projection_admission_tests {
                     completions: vec![RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
+                        owner_cancellations_delivered: false,
                         failure: None,
                         message_id: "prompt-complete:worker-turn".into(),
                         completed_at_ms: crate::session::unix_epoch_ms(),
