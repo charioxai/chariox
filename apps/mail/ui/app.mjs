@@ -173,6 +173,7 @@ function setStatus(text) {
 }
 
 let toastTimer = null;
+let calendarDisconnectedNotice = null;
 /** `undoToken`: what the machine takes back; `undo`: what this page takes back, and says so itself. */
 function showToast(text, { undoToken = null, undo = null, tone = null } = {}) {
   const bar = el('toast-bar');
@@ -286,6 +287,27 @@ function updateHealthBanner() {
       onAction: () => composer.openOutbox(state.outboxPending),
     });
     return;
+  }
+  if (calendarDisconnectedNotice) {
+    const { accountId, email, host } = calendarDisconnectedNotice;
+    const acc = state.accounts.find((a) => a.id === accountId);
+    if (!acc) {
+      calendarDisconnectedNotice = null;
+    } else {
+      showGlobalBanner(
+        `Mail account ${email} was saved. Calendar (${host}) was disconnected because the new Vault entry does not authorize it.`,
+        {
+          tone: 'warn',
+          actionLabel: 'Set up again',
+          onAction: () => {
+            calendarDisconnectedNotice = null;
+            updateHealthBanner();
+            settings.open(state, 'setup', { account: acc });
+          },
+        },
+      );
+      return;
+    }
   }
   showGlobalBanner('');
 }
@@ -799,6 +821,15 @@ const settings = createSettingsController({
   callbacks: {
     onTabChange: () => settings.render(state),
     onAccountsChanged: (detail) => {
+      if (detail?.disconnectedCalendarHost) {
+        calendarDisconnectedNotice = {
+          accountId: detail.accountId,
+          email: detail.email || '',
+          host: detail.disconnectedCalendarHost,
+        };
+      } else if (detail?.accountId && calendarDisconnectedNotice?.accountId === detail.accountId) {
+        calendarDisconnectedNotice = null;
+      }
       if (detail?.added) {
         // The form stays until the mail server has let the account in, or says why not.
         letIn.delete(detail.accountId);
@@ -1294,7 +1325,10 @@ el('btn-settings')?.addEventListener('click', () => settings.open(state, 'displa
 el('btn-raw-close')?.addEventListener('click', () => el('raw-headers-modal')?.classList.add('hidden'));
 el('btn-action-close')?.addEventListener('click', closeActionModal);
 el('btn-action-cancel')?.addEventListener('click', closeActionModal);
-el('btn-banner-dismiss')?.addEventListener('click', () => showGlobalBanner(''));
+el('btn-banner-dismiss')?.addEventListener('click', () => {
+  calendarDisconnectedNotice = null;
+  showGlobalBanner('');
+});
 el('btn-toast-close')?.addEventListener('click', () => el('toast-bar')?.classList.add('hidden'));
 el('btn-toast-undo')?.addEventListener('click', async () => {
   const undo = state.lastUndo;

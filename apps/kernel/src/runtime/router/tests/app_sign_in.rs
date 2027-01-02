@@ -1955,7 +1955,7 @@ async fn row_3134_resave_keeps_binding_label_guard_hostless_refusal_and_calendar
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn row_3134_cal1_r2_calendar_resave_and_vault_dedup() {
+async fn row_3134_calendar_resave_and_vault_dedup() {
     use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
     use crate::local::{
         KernelConnectionClass, LocalDaemonRequest, LocalDaemonResponse, OwnerVaultRequest,
@@ -2298,4 +2298,184 @@ async fn row_3134_cal1_r2_calendar_resave_and_vault_dedup() {
         .filter(|e| e.description.as_deref().map(str::trim) == Some("retry-after-fail"))
         .count();
     assert_eq!(retry_entries, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_3134_vault_entry_reuse_guards_shared_website_and_site_login() {
+    use crate::config::{VaultUseBinding, VaultUseTarget, VaultValueKind};
+    use crate::local::{
+        KernelConnectionClass, LocalDaemonRequest, LocalDaemonResponse, OwnerVaultRequest,
+        OwnerVaultResult, VaultPassphrase,
+    };
+    use crate::runtime::command::KernelCommand;
+    crate::test_support::isolated_env_test!();
+
+    let mail_caps = json!({
+        "tcp": {
+            "allowedPorts": [143, 443, 465, 587, 993, 2525],
+            "allowDynamicHosts": true,
+            "requireTls": true,
+            "allowStartTls": true
+        }
+    });
+    let machine = Machine::with_app(mail_caps, true);
+    let state = machine.router.runtime_state();
+    let mail_id = install_builtin_mail_fixture(&machine.store);
+    let endpoints = json!([
+        { "host": "imap.mail.me.com", "port": 993, "starttls": false },
+        { "host": "smtp.mail.me.com", "port": 587, "starttls": true }
+    ]);
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+
+    // MUST 2(a): an owner-created Password entry with the same name that also serves another
+    // website (`portal.example.com`) must NOT be overwritten or stripped when typing a new Mail
+    // app password; Mail must create a new Vault entry and leave the shared website entry intact.
+    let shared_req = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Create {
+        name: "shared-site-mail".into(),
+        kind: "Password".into(),
+        use_binding: VaultUseBinding {
+            target: VaultUseTarget::site("https://portal.example.com").unwrap(),
+            extra_targets: vec![
+                VaultUseTarget::site("https://imap.mail.me.com").unwrap(),
+                VaultUseTarget::site("https://smtp.mail.me.com").unwrap(),
+            ],
+            value_kind: VaultValueKind::Secret,
+        },
+        value: VaultPassphrase::new("keep-portal-secret"),
+    });
+    let mut shared_cmd =
+        KernelCommand::from_local_request("r3134-shared-site-create", None, None, &shared_req);
+    shared_cmd.caller.connection_class = Some(KernelConnectionClass::Terminal);
+    let shared_id = match machine
+        .router
+        .dispatch(shared_cmd, shared_req)
+        .await
+        .expect("shared website Vault entry creation must succeed")
+    {
+        LocalDaemonResponse::OwnerVault {
+            result: OwnerVaultResult::Saved { id },
+        } => id,
+        other => panic!("unexpected owner vault response: {other:?}"),
+    };
+    let bound_shared = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "shared-site-mail",
+                "vaultCredentialId": shared_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("picking shared website entry for Mail must succeed");
+    let shared_binding_id = bound_shared["bindingId"].as_str().unwrap().to_owned();
+
+    let rotated_shared = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "shared-site-mail",
+                "password": "new-mail-only-app-password",
+                "expectedBindingId": shared_binding_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("typing a new app password after a shared website entry must succeed");
+    assert_ne!(
+        rotated_shared["vaultCredentialId"].as_str(),
+        Some(shared_id.as_str()),
+        "typing a new Mail password must create a new Vault entry instead of overwriting an entry shared with another website"
+    );
+    let shared_after = registry
+        .get(&shared_id)
+        .unwrap()
+        .expect("shared website entry must remain in Vault");
+    assert!(
+        shared_after
+            .allowed_hosts
+            .iter()
+            .any(|h| h == "https://portal.example.com"),
+        "shared website entry must keep its portal.example.com host: {:?}",
+        shared_after.allowed_hosts
+    );
+    let secret_svc = state.home_runtime_secret_service().unwrap();
+    let (_, portal_secret) = secret_svc
+        .app_tcp_account_secret(&shared_id, "portal.example.com", 443)
+        .expect("shared website entry secret must remain readable for portal.example.com");
+    assert_eq!(
+        portal_secret.as_str(),
+        "keep-portal-secret",
+        "shared website entry secret must stay untouched"
+    );
+
+    // MUST 2(b): a site login (username + password) with the same name must NOT be passed to
+    // rekinded_credential (which refuses site logins); typing a new Mail app password must create
+    // a new Password entry and leave the site login untouched.
+    let site_login_req = LocalDaemonRequest::OwnerVault(OwnerVaultRequest::Create {
+        name: "site-login-mail".into(),
+        kind: "Password".into(),
+        use_binding: VaultUseBinding {
+            target: VaultUseTarget::site("https://imap.mail.me.com").unwrap(),
+            extra_targets: Vec::new(),
+            value_kind: VaultValueKind::SiteLogin,
+        },
+        value: VaultPassphrase::new(r#"{"username":"alice","password":"site-login-secret"}"#),
+    });
+    let mut site_login_cmd =
+        KernelCommand::from_local_request("r3134-site-login-create", None, None, &site_login_req);
+    site_login_cmd.caller.connection_class = Some(KernelConnectionClass::Terminal);
+    let site_login_id = match machine
+        .router
+        .dispatch(site_login_cmd, site_login_req)
+        .await
+        .expect("site login Vault entry creation must succeed")
+    {
+        LocalDaemonResponse::OwnerVault {
+            result: OwnerVaultResult::Saved { id },
+        } => id,
+        other => panic!("unexpected owner vault response: {other:?}"),
+    };
+    let bound_site_login = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "site-login-mail",
+                "vaultCredentialId": site_login_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("picking site login entry for Mail must succeed");
+    let site_login_binding_id = bound_site_login["bindingId"].as_str().unwrap().to_owned();
+
+    let rotated_site_login = state
+        .mail_save_app_password(
+            OWNER.into(),
+            mail_id.clone(),
+            json!({
+                "account": "site-login-mail",
+                "password": "new-password-after-site-login",
+                "expectedBindingId": site_login_binding_id,
+                "endpoints": endpoints,
+            }),
+        )
+        .await
+        .expect("typing a new app password after a site login entry must succeed with a new entry");
+    assert_ne!(
+        rotated_site_login["vaultCredentialId"].as_str(),
+        Some(site_login_id.as_str()),
+        "typing a new Mail password after a site login must create a new Vault entry"
+    );
+    let site_login_after = registry
+        .get(&site_login_id)
+        .unwrap()
+        .expect("site login entry must remain in Vault");
+    assert!(
+        crate::config::vault_kind::VaultKind::is_site_login(&site_login_after),
+        "original site login must keep its SiteLogin kind intact"
+    );
 }

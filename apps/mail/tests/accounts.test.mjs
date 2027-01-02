@@ -373,3 +373,66 @@ test('row 3134 points 2 & 4: form blocks legacy acc-* vaultAccountLabel takeover
   await form.getByRole('button', { name: 'Save account' }).click();
   await page.waitForFunction(() => window.calls.filter(([m]) => m === 'mail_connect_caldav').length === 2, null, { timeout: 3000 });
 });
+
+test('row 3134: calendar disconnected notice stays visible in global banner after the setup form closes', inChrome, async (t) => {
+  const { page, mail } = await packed.open(t);
+  await page.evaluate(() => {
+    const known = window.answers.view_state;
+    const savedAcc = {
+      id: 'icloud-switch',
+      email: 'switch@icloud.com',
+      vaultAccountLabel: 'icloud-switch',
+      vaultBindingId: 'vb-switched-2',
+      displayName: 'Switch',
+      color: '#2563eb',
+      status: 'connected',
+      serverReached: true,
+      authKind: 'app_password',
+    };
+    window.switchedSaved = false;
+    window.answers.view_state = () => ({
+      ...known(),
+      accounts: window.switchedSaved ? [...known().accounts, savedAcc] : known().accounts,
+    });
+    window.answers['chariox.account.vault_entries'] = () => ({
+      entries: [
+        {
+          id: 'owner-99999999999999999999999999999999',
+          description: 'Other Mail Entry',
+          kind: 'Password',
+          allowedHosts: ['imap.mail.me.com', 'smtp.mail.me.com'],
+        },
+      ],
+    });
+    window.answers['chariox.account.save_password'] = () => ({
+      bindingId: 'vb-switched-2',
+      vaultCredentialId: 'owner-99999999999999999999999999999999',
+      calendarDisconnected: true,
+      disconnectedCalendarHost: 'caldav.icloud.com',
+    });
+    window.answers.mail_account_register = () => {
+      window.switchedSaved = true;
+      return { account: savedAcc, calendarDisconnected: true, disconnectedCalendarHost: 'caldav.icloud.com' };
+    };
+  });
+
+  await mail.getByRole('button', { name: 'Add account' }).first().click();
+  const form = mail.locator('#settings-panel-setup');
+  const field = (label) => form.locator('label.field', { hasText: label }).locator('input, select').first();
+  await form.locator('input[type=email]').fill('switch@icloud.com');
+  await form.locator('summary.setup-manual-summary').click();
+  await field('Sign-in method').selectOption('app_password');
+  await field('Name in Vault').fill('icloud-switch');
+  await field('Or use a Vault entry').selectOption('owner-99999999999999999999999999999999');
+  await field('Incoming server (IMAP)').fill('imap.mail.me.com');
+  await field('Outgoing server (SMTP)').fill('smtp.mail.me.com');
+  await form.getByRole('button', { name: 'Save account' }).click();
+
+  // Wait for followNewAccount to close the setup modal once connected, and verify the global
+  // banner stays visible with the Calendar-disconnected notice.
+  await mail.locator('#settings-modal').waitFor({ state: 'hidden', timeout: 8000 });
+  const banner = mail.locator('#global-banner');
+  await banner
+    .getByText('Mail account switch@icloud.com was saved. Calendar (caldav.icloud.com) was disconnected because the new Vault entry does not authorize it.')
+    .waitFor({ timeout: 3000 });
+});

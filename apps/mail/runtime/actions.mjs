@@ -440,14 +440,14 @@ export class MailActions {
     assertSupportedPort(input.smtp?.port, 'SMTP');
     const normalizedEmail = String(input.email).trim().toLowerCase();
     const prev = this.db.getAccount(input.id);
-    // The Vault label is the account's name in Mail: a second mailbox under it would take the place of the first,
-    // including older accounts whose id has the form acc-... while vaultAccountLabel holds the Vault name.
+    // The Vault label is the account's name in Mail: no living row with another id may hold it
+    // (whatever its email), and the same id may not be taken over by a different mailbox email.
     const existingOwner = this.db.listAccounts().find(
       (a) =>
-        (a.id === input.id ||
-          a.id === input.vaultAccountLabel ||
-          a.vaultAccountLabel === input.vaultAccountLabel) &&
-        String(a.email || '').trim().toLowerCase() !== normalizedEmail,
+        (a.id !== input.id &&
+          (a.id === input.vaultAccountLabel || a.vaultAccountLabel === input.vaultAccountLabel)) ||
+        (a.id === input.id &&
+          String(a.email || '').trim().toLowerCase() !== normalizedEmail),
     );
     if (existingOwner) {
       throw Object.assign(

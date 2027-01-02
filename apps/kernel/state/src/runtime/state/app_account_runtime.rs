@@ -278,7 +278,8 @@ impl KernelRuntimeState {
             .app_control()
             .try_admit()
             .map_err(|_| view_error("BUSY", "Try again in a moment."))?;
-        let (existing_secret_cred_id, existing_calendar_host) = tokio::task::spawn_blocking(move || {
+        let (existing_secret_cred_id, existing_calendar_host, existing_row_hosts) =
+            tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let denied = || {
                 view_error(
@@ -348,7 +349,19 @@ impl KernelRuntimeState {
                         .find(|ep| ep.port == 443)
                         .map(|ep| ep.host.trim().trim_end_matches('.').to_ascii_lowercase())
                 });
-            Ok((existing_secret_cred_id, existing_calendar_host))
+            let existing_row_hosts: std::collections::BTreeSet<String> = existing_secret
+                .map(|row| {
+                    row.tcp_endpoints
+                        .iter()
+                        .map(|ep| ep.host.trim().trim_end_matches('.').to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok((
+                existing_secret_cred_id,
+                existing_calendar_host,
+                existing_row_hosts,
+            ))
         })
         .await
         .map_err(|_| view_error("BUSY", "Try saving the account again."))??;
@@ -407,17 +420,29 @@ impl KernelRuntimeState {
                 .map_err(map_vault_error)?;
             let registry =
                 crate::credential::CharioxCredentialRegistry::user().map_err(map_vault_error)?;
-            // Update this account's own Vault password entry in place when re-typing a password,
-            // avoiding duplicate Vault entries with the same name.
+            // Update this account's own Vault password entry in place only when it is not a site
+            // login and every host it serves already belongs to this account's existing row (IMAP,
+            // SMTP, Calendar); otherwise create a new entry so owner entries shared with websites
+            // or site logins are never overwritten or refused.
             let reusable_prev = existing_secret_cred_id
                 .as_deref()
                 .and_then(|id| registry.get(id).ok().flatten())
                 .filter(|prev| {
                     prev.description.as_deref().map(str::trim) == Some(account.as_str())
                         && crate::config::vault_kind::VaultKind::made_by_owner(prev)
+                        && !crate::config::vault_kind::VaultKind::is_site_login(prev)
                         && crate::config::vault_kind::VaultKind::of(prev)
                             == Some(crate::config::vault_kind::VaultKind::Password)
                         && usable_mail_vault_entry(prev)
+                        && !prev.allowed_hosts.is_empty()
+                        && prev.allowed_hosts.iter().all(|allowed| {
+                            let trimmed = allowed.trim();
+                            let host = trimmed.strip_prefix("https://").unwrap_or(trimmed);
+                            !host.is_empty()
+                                && !host.contains(['/', ':', '*', '?', '#'])
+                                && existing_row_hosts
+                                    .contains(&host.trim_end_matches('.').to_ascii_lowercase())
+                        })
                 });
             let id = if let Some(prev_entry) = reusable_prev {
                 let mut updated =

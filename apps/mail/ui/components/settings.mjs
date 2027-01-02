@@ -346,10 +346,12 @@ export function createSettingsController({
     /** Says so when the label belongs to another mailbox, before a sign-in or password save could take that one's place. */
     const labelIsFree = (email, candidateLabel = null) => {
       const label = normalizeAccountLabel(candidateLabel ?? vaultLabel.inp.value, 'mail-acct');
+      const existing = existingAccountFor(email);
+      const targetId = existing?.id || label;
       const owner = (state?.accounts ?? []).find(
         (a) =>
-          (a.id === label || a.vaultAccountLabel === label) &&
-          String(a.email).toLowerCase() !== email.toLowerCase(),
+          (a.id !== targetId && (a.id === label || a.vaultAccountLabel === label)) ||
+          (a.id === targetId && String(a.email).toLowerCase() !== email.toLowerCase()),
       );
       if (!owner) return true;
       errBox.textContent = `"${label}" is already the Vault label of ${owner.email}. Choose another label for ${email}.`;
@@ -442,10 +444,11 @@ export function createSettingsController({
         accountLabelOverride ||
         (rawLabel && rawLabel !== 'mail-acct' ? rawLabel : defaultVaultLabelFor(email));
       const vaultAccountLabel = normalizeAccountLabel(effectiveLabel, 'mail-default');
+      const id = existing?.id || vaultAccountLabel;
       const labelConflict = (state?.accounts ?? []).find(
         (a) =>
-          (a.id === vaultAccountLabel || a.vaultAccountLabel === vaultAccountLabel) &&
-          String(a.email || '').trim().toLowerCase() !== email.toLowerCase(),
+          (a.id !== id && (a.id === vaultAccountLabel || a.vaultAccountLabel === vaultAccountLabel)) ||
+          (a.id === id && String(a.email || '').trim().toLowerCase() !== email.toLowerCase()),
       );
       if (labelConflict) {
         throw Object.assign(
@@ -458,7 +461,6 @@ export function createSettingsController({
         throw Object.assign(new Error('Enter a CalDAV server name without a path.'), { code: 'INVALID_INPUT' });
       }
       // Renew an existing account in place (preserving legacy acc-* IDs, drafts, identities, and grants).
-      const id = existing?.id || vaultAccountLabel;
       const imap = {
         host: imapHost.inp.value.trim(),
         port: checkImap.port,
@@ -540,10 +542,8 @@ export function createSettingsController({
             { code: calErr?.code || 'CALENDAR_CONNECT_FAILED', accountSaved: true, accountId: id },
           );
         }
-      } else if (disconnectedCalendarHost) {
-        statusMsg.textContent = `Mail account ${email} was saved. Calendar (${disconnectedCalendarHost}) was disconnected because the new Vault entry does not authorize it.`;
       }
-      return id;
+      return { accountId: id, disconnectedCalendarHost };
     };
 
     cancelOAuthBtn.addEventListener('click', async () => {
@@ -640,13 +640,18 @@ export function createSettingsController({
               } else if (flow.binding_status === 'bound') {
                 stopOAuthPoll();
                 try {
-                  const accountId = await registerAccount(
+                  const { accountId, disconnectedCalendarHost } = await registerAccount(
                     flow.bound_account?.account || payload.account,
                     flow.bound_account?.vault_binding_id || '',
                   );
                   latestDiscovery = null;
                   waitForServer(accountId, email);
-                  callbacks.onAccountsChanged?.({ added: true, accountId });
+                  callbacks.onAccountsChanged?.({
+                    added: true,
+                    accountId,
+                    email,
+                    ...(disconnectedCalendarHost ? { disconnectedCalendarHost } : {}),
+                  });
                 } catch (regErr) {
                   statusMsg.textContent = '';
                   errBox.textContent = regErr?.message || 'Sign-in succeeded, but saving the mail account failed.';
@@ -689,10 +694,15 @@ export function createSettingsController({
       }
       if (!labelIsFree(email)) return;
       try {
-        const accountId = await registerAccount();
+        const { accountId, disconnectedCalendarHost } = await registerAccount();
         latestDiscovery = null;
         waitForServer(accountId, email);
-        callbacks.onAccountsChanged?.({ added: true, accountId });
+        callbacks.onAccountsChanged?.({
+          added: true,
+          accountId,
+          email,
+          ...(disconnectedCalendarHost ? { disconnectedCalendarHost } : {}),
+        });
       } catch (err) {
         errBox.textContent = err?.message || 'Could not save account.';
       }

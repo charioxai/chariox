@@ -296,3 +296,47 @@ test('row 3134 point 3: mailAccountRegisterPreview names the Vault label and cho
   assert.equal(byLabel['Vault entry'], 'owner-abcdef0123456789abcdef0123456789');
   db.close();
 });
+
+test('row 3134: another account id cannot take over a living account label even with the same email', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mail-same-email-label-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const db = new MailDatabase(dir);
+  let connectCalled = 0;
+  const tcp = {
+    async connectAccount() {
+      connectCalled += 1;
+      return { bindingId: 'vb-duplicate-takeover' };
+    },
+  };
+  const actions = new MailActions({ tcp, db, sync: { stopIdle() {}, startIdle() {} }, outbox: {}, uiActions: [] });
+  db.upsertAccount({
+    id: 'acc-legacy-same-email',
+    email: 'alice@example.test',
+    displayName: 'Alice Legacy',
+    color: '#2563eb',
+    authKind: 'app_password',
+    vaultAccountLabel: 'work',
+    vaultBindingId: 'vb-legacy-owner',
+    providerId: 'generic',
+    imap: SERVERS.imap,
+    smtp: SERVERS.smtp,
+  });
+
+  await assert.rejects(
+    actions.mailAccountRegister({
+      id: 'work',
+      email: 'alice@example.test',
+      displayName: 'Alice Duplicate Id',
+      authKind: 'app_password',
+      vaultAccountLabel: 'work',
+      vaultBindingId: '',
+      imap: SERVERS.imap,
+      smtp: SERVERS.smtp,
+    }),
+    { code: 'LABEL_IN_USE' },
+  );
+  assert.equal(connectCalled, 0, 'tcp.connectAccount must never run when another living account id owns the label');
+  assert.equal(db.getAccount('acc-legacy-same-email')?.vaultBindingId, 'vb-legacy-owner');
+  assert.equal(db.getAccount('work'), null);
+  db.close();
+});
