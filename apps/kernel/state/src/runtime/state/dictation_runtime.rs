@@ -463,9 +463,14 @@ impl KernelRuntimeState {
     /// Background lifecycle for the better speech model on phones (`Better::for_this_machine`):
     /// 1. Downloads/resumes automatically over Wi-Fi when no call is open and the person has not
     ///    explicitly chosen the small model or an unsupported language.
-    /// 2. Once ready and chosen, pre-loads once after boot if memory (>= 1.5 GB left after load),
-    ///    battery, and temperature allow, so even the first press is warm without reloading on
-    ///    every screen-on.
+    /// 2. If the better model is already on disk without an explicit user opt-out, runs its
+    ///    one-shot smoke check (`let_better_work`) so it can take over.
+    /// 3. Keeps the chosen better model loaded across unlocked and locked rest (reloading before
+    ///    the next press once memory/thermal/battery pressure clears).
+    #[cfg(any(
+        any(test, feature = "test-support"),
+        all(target_os = "linux", not(chariox_device_unsupported))
+    ))]
     pub async fn auto_download_better_model_loop(&self) {
         if self.owned.dictation.better.is_none() {
             return;
@@ -490,6 +495,14 @@ impl KernelRuntimeState {
                 _ = network.changed() => {}
                 () = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
             }
+        }
+        if self.owned.dictation.better_is_ready()
+            && !self.owned.dictation.better_is_chosen()
+            && !calls.call_open()
+            && device.speech_rest_when_kept(false) == crate::speech_rest::Rest::Kept
+        {
+            let dictation = Arc::clone(&self.owned.dictation);
+            let _ = tokio::task::spawn_blocking(move || dictation.let_better_work()).await;
         }
         loop {
             if self.owned.dictation.better_is_chosen()

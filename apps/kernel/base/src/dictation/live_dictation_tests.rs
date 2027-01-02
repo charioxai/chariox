@@ -2206,3 +2206,182 @@ async fn row3205_chosen_better_model_stays_loaded_across_30_min_rest_and_reloads
     assert_eq!(small_engine.transcribe_calls.load(Ordering::SeqCst), 0);
     assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn row3142_review_p2_cold_or_low_ram_partial_and_prewarm_and_transfer_and_smoke_gates() {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingBetter {
+        loaded: AtomicBool,
+        warm_calls: AtomicUsize,
+        transcribe_calls: AtomicUsize,
+        release_calls: AtomicUsize,
+        fail_transcribe: AtomicBool,
+    }
+    impl SpeechEngine for CountingBetter {
+        fn warm(&self, _model: &Path) -> Result<(), String> {
+            self.warm_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn is_loaded(&self) -> bool {
+            self.loaded.load(Ordering::SeqCst)
+        }
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_transcribe.load(Ordering::SeqCst) {
+                return Err("smoke failed".into());
+            }
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(Transcription {
+                text: "better words".into(),
+                language: languages.label(),
+            })
+        }
+        fn release(&self) {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(false, Ordering::SeqCst);
+        }
+    }
+    struct CountingSmall {
+        transcribe_calls: AtomicUsize,
+    }
+    impl SpeechEngine for CountingSmall {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Transcription {
+                text: "small words".into(),
+                language: languages.label(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("chariox-r3142-review-p2");
+    let small_spec = ModelSpec {
+        id: "small.bin".into(),
+        file_name: "small.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 5,
+    };
+    let better_spec = ModelSpec {
+        id: "better.bin".into(),
+        file_name: "better.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 6,
+    };
+    std::fs::write(small_spec.path(dir.path()), b"small").unwrap();
+    std::fs::write(better_spec.path(dir.path()), b"better").unwrap();
+
+    let small_engine = Arc::new(CountingSmall {
+        transcribe_calls: AtomicUsize::new(0),
+    });
+    let better_engine = Arc::new(CountingBetter {
+        loaded: AtomicBool::new(false),
+        warm_calls: AtomicUsize::new(0),
+        transcribe_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+        fail_transcribe: AtomicBool::new(false),
+    });
+    let service = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec,
+        small_engine.clone(),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec,
+            better_engine.clone(),
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+
+    // P2 #5: let_better_work gates on memory_allows_preload() before smoke transcribe.
+    service.set_memory_allows_preload(Arc::new(|| false));
+    service.let_better_work();
+    assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 0);
+
+    // P2 #3: with memory_allows_preload=false, AppendAudio (prewarm), partial, and Stop all use
+    // small model and never warm or transcribe on better.
+    let pcm: Vec<u8> = (0..16_000)
+        .flat_map(|i| {
+            let sample = if i % 40 < 20 { 6000i16 } else { -6000i16 };
+            sample.to_le_bytes()
+        })
+        .collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "u1".into(),
+                offset: 0,
+                pcm_base64: b64.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let _ = service
+        .handle(
+            OWNER,
+            DictationCommand::TranscribePartial {
+                upload_id: "u1".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap();
+    let res = service.transcribe(OWNER, "u1", None).await.unwrap();
+    assert!(matches!(res, DictationResult::Transcript { text, .. } if text == "small words"));
+    assert_eq!(better_engine.warm_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 0);
+    assert!(small_engine.transcribe_calls.load(Ordering::SeqCst) >= 1);
+
+    // P2 #4: zero-timestamp Transfer normalizes to Local and never triggers dictation_service_changed.
+    service
+        .handle(
+            OWNER,
+            DictationCommand::SetService {
+                service: DictationProvider::Openai,
+                origin: Some(crate::local::DictationServiceOrigin {
+                    by: crate::local::DictationServiceOriginKind::Transfer,
+                    at_ms: 0,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(service.selected_service(), DictationProvider::Local);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "u2".into(),
+                offset: 0,
+                pcm_base64: b64,
+            },
+        )
+        .await
+        .unwrap();
+    let res2 = service.transcribe(OWNER, "u2", None).await.unwrap();
+    assert!(matches!(res2, DictationResult::Transcript { text, .. } if text == "small words"));
+
+    // P2 #5: failed smoke check calls release() on the better engine.
+    service.set_memory_allows_preload(Arc::new(|| true));
+    better_engine.fail_transcribe.store(true, Ordering::SeqCst);
+    service.let_better_work();
+    assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 1);
+    assert!(better_engine.release_calls.load(Ordering::SeqCst) >= 1);
+}

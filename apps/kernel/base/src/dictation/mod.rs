@@ -116,6 +116,9 @@ pub struct Inner {
     settings: Settings,
     pub uploads: AudioUploads,
     partials: StreamingPartialTracker,
+    /// Fixed per-upload local model choice (`true` = better, `false` = small), decided once on
+    /// upload start so `prewarm_for_dictation`, streaming partials, and Stop use the same model.
+    upload_use_better: std::collections::HashMap<(String, String), bool>,
     partial_slow_threshold: Duration,
     partials_slow_until: Option<std::time::Instant>,
     consecutive_slow_short_partials: u8,
@@ -264,6 +267,7 @@ impl DictationService {
                 settings,
                 uploads: AudioUploads::default(),
                 partials: StreamingPartialTracker::default(),
+                upload_use_better: std::collections::HashMap::new(),
                 partial_slow_threshold: PARTIAL_SLOW_THRESHOLD,
                 partials_slow_until: None,
                 consecutive_slow_short_partials: 0,
@@ -401,9 +405,15 @@ impl DictationService {
                         Ok((received, evicted)) => {
                             if let Some(evicted_id) = evicted {
                                 inner.partials.clear(owner, &evicted_id);
+                                inner
+                                    .upload_use_better
+                                    .remove(&(owner.to_owned(), evicted_id));
                             }
                             if offset == 0 {
                                 inner.partials.clear(owner, &upload_id);
+                                inner
+                                    .upload_use_better
+                                    .remove(&(owner.to_owned(), upload_id.clone()));
                             }
                             received
                         }
@@ -413,7 +423,10 @@ impl DictationService {
                     }
                 };
                 if offset == 0 {
-                    self.prewarm_for_dictation(self.selected_service());
+                    let selected = self.selected_service();
+                    let use_better = selected == DictationProvider::Local
+                        && self.local_model_for_upload(owner, &upload_id);
+                    self.prewarm_for_dictation(selected, use_better);
                 }
                 Ok(DictationResult::AudioAccepted {
                     upload_id,
@@ -581,8 +594,16 @@ impl DictationService {
         let Some(better) = &self.better else {
             return;
         };
-        if !better.ready(&self.dir) {
+        if !better.ready(&self.dir) || !self.memory_allows_preload() {
             return;
+        }
+        {
+            let inner = self.lock();
+            if inner.settings.small_model_explicit
+                || !models::better_knows(&inner.settings.recognition)
+            {
+                return;
+            }
         }
         let smoke = vec![0.0_f32; DICTATION_SAMPLE_RATE_HZ as usize / 2];
         if let Err(error) = better.model.engine.transcribe(
@@ -594,11 +615,14 @@ impl DictationService {
                 %error,
                 "the better speech model did not pass its first-write check; keeping the small model"
             );
+            better.model.engine.release();
             return;
         }
         let mut inner = self.lock();
         if inner.settings.small_model_explicit || !models::better_knows(&inner.settings.recognition)
         {
+            drop(inner);
+            better.model.engine.release();
             return;
         }
         let mut next = inner.settings.clone();
@@ -609,6 +633,8 @@ impl DictationService {
         }
         if let Err(error) = self.save_settings(&next) {
             tracing::warn!(%error, "the better speech model could not take over");
+            drop(inner);
+            better.model.engine.release();
             return;
         }
         inner.settings = next;
@@ -616,6 +642,9 @@ impl DictationService {
         // Its sentence may still be worked out.
         drop(inner);
         self.small.engine.release();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.release_model_when_idle();
+        }
     }
 
     fn better_for(&self, owner: &str) -> Result<&models::Better, DaemonError> {
@@ -957,6 +986,9 @@ impl DictationService {
     pub fn discard_upload(&self, owner: &str, upload_id: &str) {
         let mut inner = self.lock();
         inner.partials.clear(owner, upload_id);
+        inner
+            .upload_use_better
+            .remove(&(owner.to_owned(), upload_id.to_owned()));
         let _ = inner.uploads.take(owner, upload_id);
     }
 
@@ -964,7 +996,30 @@ impl DictationService {
     pub fn take_recording(&self, owner: &str, upload_id: &str) -> Result<Vec<u8>, DaemonError> {
         let mut inner = self.lock();
         inner.partials.clear(owner, upload_id);
+        inner
+            .upload_use_better
+            .remove(&(owner.to_owned(), upload_id.to_owned()));
         inner.uploads.take(owner, upload_id).map_err(audio_refusal)
+    }
+
+    fn local_model_for_upload(self: &Arc<Self>, owner: &str, upload_id: &str) -> bool {
+        let key = (owner.to_owned(), upload_id.to_owned());
+        if let Some(&chosen) = self.lock().upload_use_better.get(&key) {
+            return chosen;
+        }
+        let chosen = self.select_model_for_press();
+        self.lock().upload_use_better.insert(key, chosen);
+        chosen
+    }
+
+    fn local_model_for_choice(&self, use_better: bool) -> &models::Model {
+        if use_better {
+            self.model()
+        } else if self.small.ready(&self.dir) {
+            &self.small
+        } else {
+            self.model()
+        }
     }
 
     /// Clones the full buffered PCM for `upload_id` without consuming it (for pre-transcription filtering).
@@ -1211,6 +1266,10 @@ impl DictationService {
                     at_ms: now_epoch_ms(),
                 }),
             };
+            if next.service != DictationProvider::Local && next.service_origin.is_none() {
+                next.service = DictationProvider::Local;
+                next.service_explicit = false;
+            }
             self.save_settings(&next)?;
             inner.settings = next;
         }
@@ -1260,7 +1319,10 @@ impl DictationService {
         hints: Vec<String>,
         pcm_override: Option<FinalPcmOverride>,
     ) -> Result<DictationResult, DaemonError> {
-        let service_changed = self.lock().settings.service != provider;
+        let service_changed = {
+            let inner = self.lock();
+            self.effective_service_locked(&inner) != provider
+        };
         if service_changed {
             return Err(refuse("dictation_service_changed", "The dictation service changed while waiting for the Vault. Record again with the selected service.", true));
         }
@@ -1491,16 +1553,18 @@ impl DictationService {
         let owner_owned = owner.to_owned();
         let local_attempted_inner = local_attempted.clone();
         let fallback_reason_inner = fallback_reason_slot.clone();
-        let use_better = provider == DictationProvider::Local && self.select_model_for_press();
+        let use_better = if provider == DictationProvider::Local {
+            let chosen = self.local_model_for_upload(owner, upload_id);
+            self.lock()
+                .upload_use_better
+                .remove(&(owner.to_owned(), upload_id.to_owned()));
+            chosen
+        } else {
+            false
+        };
         let attempt = tokio::task::spawn_blocking(move || {
             if provider == DictationProvider::Local {
-                let model = if use_better {
-                    service.model()
-                } else if service.small.ready(&service.dir) {
-                    &service.small
-                } else {
-                    service.model()
-                };
+                let model = service.local_model_for_choice(use_better);
                 let samples = prepare_local_samples(&decode_pcm, !model.is_parakeet());
                 let heard = model
                     .engine
@@ -2053,9 +2117,11 @@ impl DictationService {
             } else {
                 (0, false, Vec::new(), piece_pcm)
             };
+        let use_better =
+            provider == DictationProvider::Local && self.local_model_for_upload(owner, upload_id);
         let was_loaded = if provider == DictationProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);
-            self.model().engine.is_loaded()
+            self.local_model_for_choice(use_better).engine.is_loaded()
         } else {
             false
         };
@@ -2100,7 +2166,7 @@ impl DictationService {
                     words: Vec::new(),
                 });
             }
-            let model = service.model();
+            let model = service.local_model_for_choice(use_better);
             let samples = prepare_local_samples(&decode_pcm, !model.is_parakeet());
             if is_commit_piece {
                 model
@@ -2257,18 +2323,28 @@ impl DictationService {
 }
 
 impl DictationService {
-    fn prewarm_for_dictation(self: &Arc<Self>, provider: DictationProvider) {
+    fn prewarm_for_dictation(self: &Arc<Self>, provider: DictationProvider, use_better: bool) {
         if provider == DictationProvider::Local {
             if !self.model_ready() {
                 return;
             }
             self.model_use.fetch_add(1, Ordering::SeqCst);
+            if use_better {
+                // Better model is already loaded for this upload; keep its idle timer fresh.
+                self.release_model_when_idle();
+                return;
+            }
+            if !self.small.ready(&self.dir) {
+                return;
+            }
             let service = self.clone();
             tokio::spawn(async move {
                 let warm_service = service.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let model = warm_service.model();
-                    let _ = model.engine.warm(&model.path(&warm_service.dir));
+                    let _ = warm_service
+                        .small
+                        .engine
+                        .warm(&warm_service.small.path(&warm_service.dir));
                 })
                 .await;
                 service.release_model_when_idle();
