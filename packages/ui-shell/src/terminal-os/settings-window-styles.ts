@@ -35,7 +35,7 @@ export const settingsWindowStyles = `
 .terminal-os .settings-kernel-program .placeholder-view { min-height: calc(var(--room-panel-w) - var(--density-gap) * 2); border: var(--rule); border-style: dashed; border-radius: var(--density-radius); background: color-mix(in srgb, var(--panel) 55%, transparent); }
 .terminal-os .settings-kernels { display: grid; gap: calc(var(--density-pad-block) / 2); }
 .terminal-os :is(.settings-kernel-inventory, .settings-terminal-inventory) { display: grid; gap: var(--density-gap); }
-.terminal-os :is(.settings-kernel-management-row, .settings-terminal-management-row) { display: flex; align-items: center; gap: var(--density-gap); }
+.terminal-os :is(.settings-kernel-management-row, .settings-terminal-management-row) { display: flex; align-items: center; gap: var(--density-gap); border-radius: 0; }
 .terminal-os :is(.settings-kernel-management-row, .settings-terminal-management-row) > button { flex: 0 0 auto; }
 .terminal-os .settings-terminal-management-row > span { display: grid; min-width: 0; flex: 1; }
 .terminal-os .settings-kernel-offline > div { display: grid; gap: var(--density-gap); }
@@ -93,6 +93,7 @@ export const settingsWindowStyles = `
 .terminal-os .settings-shell .inner-panel-tabs { align-content: start; grid-auto-rows: max-content; overflow-y: auto; }
 .terminal-os .settings-shell .inner-panel-tabs .settings-window-rule { margin: var(--density-gap) var(--density-pad-block); }
 .terminal-os .settings-window > small.nav-row-count, .terminal-os .settings-kernels > small.nav-row-count { color: var(--muted); }
+.terminal-os [data-settings-browser-sites] > small.nav-row-count { padding-top: var(--density-pad-block); }
 .terminal-os [data-dictation-settings] .nav-row-compact + .settings-window-rule { display: none; }
 .terminal-os [data-dictation-settings] .choice-row-split + .settings-window-rule { display: none; }
 .terminal-os .settings-sidebar-group { padding: var(--density-pad-block) var(--density-pad-inline); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
