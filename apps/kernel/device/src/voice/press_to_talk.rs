@@ -1092,6 +1092,12 @@ struct Piece {
     /// true when no `owner_filter` is configured). Unfiltered `shown` previews are only eligible
     /// for delivery fallback when `preview_safe` is true.
     preview_safe: bool,
+    /// True once this piece has already used its single allowed retry during listening so retries
+    /// stay strictly bounded to <= 1 per piece and never pile up after Stop.
+    retried: bool,
+    /// Hard STT error from a final failed retry on this piece, preserved so a talk with no
+    /// understood words still surfaces `LockTalkState::Failed` instead of `NothingHeard`.
+    hard_err: Option<DaemonError>,
     status: PieceStatus,
 }
 
@@ -1432,6 +1438,11 @@ impl ManualSpeechClock {
 /// shared FIFO finish queue (`cal1` 1014670 #1). On timeout, already-understood/shown words are sent.
 pub const MANUAL_FINISH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Plain-word notice shown on screen and spoken aloud when `MANUAL_FINISH_TIMEOUT` ends
+/// recognition early and sends only the already-understood start of the turn.
+pub const PARTIAL_END_NOTICE: &str =
+    "I sent what I understood. The end is missing, please say it again.";
+
 struct ManualClockSnapshot {
     noise_floor_db: f32,
     floor_min_db: f32,
@@ -1605,7 +1616,12 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                 match event {
                     WorkerEvent::Committed { index, result } => {
                         pending_commits = pending_commits.saturating_sub(1);
+                        let mut retry_range: Option<(usize, usize)> = None;
                         if let Some(piece) = pieces.get_mut(index) {
+                            let prev_first = match &mut piece.status {
+                                PieceStatus::NeedsRetry(first) => first.take(),
+                                _ => None,
+                            };
                             match result {
                                 WorkerCommitResult::AllStranger { segments_dropped } => {
                                     // F6: clear unfiltered preview so stranger words can never be re-injected.
@@ -1617,7 +1633,10 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                                     consecutive_empty_commits =
                                         consecutive_empty_commits.saturating_add(1);
                                 }
-                                WorkerCommitResult::Words { text, segments_dropped } => {
+                                WorkerCommitResult::Words {
+                                    text,
+                                    segments_dropped,
+                                } => {
                                     if segments_dropped > 0 {
                                         piece.shown.clear();
                                         piece.min_words = 0;
@@ -1626,13 +1645,29 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                                         piece.preview_safe = true;
                                     }
                                     let got_words = text.split_whitespace().count();
-                                    if got_words < piece.min_words {
-                                        // Rule 2 & cal1 #3: shorter than shown -> mark NeedsRetry
-                                        // while keeping the first text as fallback.
+                                    if got_words < piece.min_words && !piece.retried {
+                                        // Retry once during listening (1 decode at a time) so
+                                        // retries never pile up after Stop on long holds.
+                                        piece.retried = true;
                                         piece.status = PieceStatus::NeedsRetry(Some(text));
+                                        retry_range = Some((piece.start, piece.end));
                                     } else {
                                         drained_segments_dropped += segments_dropped;
-                                        piece.status = PieceStatus::Ready(text);
+                                        let shown = if piece.preview_safe {
+                                            piece.shown.as_str()
+                                        } else {
+                                            ""
+                                        };
+                                        let chosen = if piece.retried {
+                                            best_candidate(
+                                                shown,
+                                                prev_first.as_deref(),
+                                                Some(&text),
+                                            )
+                                        } else {
+                                            text
+                                        };
+                                        piece.status = PieceStatus::Ready(chosen);
                                         spoke_any = true;
                                         consecutive_empty_commits = 0;
                                         last_speech_at = Instant::now();
@@ -1647,17 +1682,26 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                                         piece.preview_safe = false;
                                         drained_segments_dropped += segments_dropped;
                                         piece.status = PieceStatus::Ready(String::new());
+                                    } else if piece.has_speech && !piece.retried {
+                                        piece.preview_safe = true;
+                                        piece.retried = true;
+                                        piece.status = PieceStatus::NeedsRetry(prev_first);
+                                        retry_range = Some((piece.start, piece.end));
                                     } else if piece.has_speech {
                                         piece.preview_safe = true;
-                                        // Rule 2: empty on spoken piece -> mark only, retry once at end.
-                                        piece.status = PieceStatus::NeedsRetry(None);
+                                        let chosen = best_candidate(
+                                            piece.shown.as_str(),
+                                            prev_first.as_deref(),
+                                            None,
+                                        );
+                                        piece.status = PieceStatus::Ready(chosen);
                                     } else {
                                         piece.preview_safe = true;
                                         piece.status = PieceStatus::Ready(String::new());
                                     }
                                 }
                                 WorkerCommitResult::Failed {
-                                    error: _,
+                                    error,
                                     segments_dropped,
                                 } => {
                                     // Preserve the segment-filter verdict independently of STT
@@ -1670,9 +1714,45 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                                     } else {
                                         piece.preview_safe = true;
                                     }
-                                    // Rule 2: failed -> mark only, retry once at end (zero retry storm).
-                                    piece.status = PieceStatus::NeedsRetry(None);
+                                    if !piece.retried {
+                                        piece.retried = true;
+                                        piece.status = PieceStatus::NeedsRetry(prev_first);
+                                        retry_range = Some((piece.start, piece.end));
+                                    } else {
+                                        let shown = if piece.preview_safe {
+                                            piece.shown.as_str()
+                                        } else {
+                                            ""
+                                        };
+                                        let chosen =
+                                            best_candidate(shown, prev_first.as_deref(), None);
+                                        if chosen.is_empty() {
+                                            piece.hard_err = Some(error);
+                                        }
+                                        piece.status = PieceStatus::Ready(chosen);
+                                    }
                                 }
+                            }
+                        }
+                        if let Some((start, end)) = retry_range {
+                            let pcm = piece_of(&heard, start, end, &cuts);
+                            if !pcm.is_empty() {
+                                if let Some(tx) = commit_tx.as_ref() {
+                                    let _ = tx.send(CommitJob { index, pcm });
+                                    pending_commits += 1;
+                                }
+                            } else if let Some(piece) = pieces.get_mut(index) {
+                                let shown = if piece.preview_safe {
+                                    piece.shown.as_str()
+                                } else {
+                                    ""
+                                };
+                                let prev = match &piece.status {
+                                    PieceStatus::NeedsRetry(first) => first.as_deref(),
+                                    _ => None,
+                                };
+                                piece.status =
+                                    PieceStatus::Ready(best_candidate(shown, prev, None));
                             }
                         }
                         let (_new_prefix, new_frontier) = recompute_frontier(&pieces);
@@ -1841,7 +1921,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                 let min_words = if covers_preview {
                     let prev_words = active_preview.split_whitespace().count();
                     if saw_breath_since_preview
-                        && last_voiced_end > active_preview_end + 5 * VAD_FRAME_BYTES
+                        && last_voiced_end > active_preview_end + 20 * VAD_FRAME_BYTES
                     {
                         prev_words + 1
                     } else {
@@ -1858,6 +1938,8 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                     min_words,
                     shown,
                     preview_safe: !requires_owner_filter,
+                    retried: false,
+                    hard_err: None,
                     status: PieceStatus::Pending,
                 });
                 let pcm = piece_of(&heard, queued_end, split_at, &cuts);
@@ -1891,7 +1973,7 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                 let min_words = if covers_preview {
                     let prev_words = active_preview.split_whitespace().count();
                     if saw_breath_since_preview
-                        && last_voiced_end > active_preview_end + 5 * VAD_FRAME_BYTES
+                        && last_voiced_end > active_preview_end + 20 * VAD_FRAME_BYTES
                     {
                         prev_words + 1
                     } else {
@@ -1908,6 +1990,8 @@ pub async fn capture_manual_stop<S: AsyncRead + Unpin>(
                     min_words,
                     shown,
                     preview_safe: !requires_owner_filter,
+                    retried: false,
+                    hard_err: None,
                     status: PieceStatus::Pending,
                 });
                 let pcm = piece_of(&heard, queued_end, cut_at, &cuts);
@@ -2082,7 +2166,7 @@ pub async fn finish_manual_stop(
             let min_words = if same_tail && heard_ref.len() >= active_preview_end {
                 let prev_words = active_preview.split_whitespace().count();
                 if saw_breath_since_preview
-                    && last_voiced_end > active_preview_end + 5 * VAD_FRAME_BYTES
+                    && last_voiced_end > active_preview_end + 20 * VAD_FRAME_BYTES
                 {
                     prev_words + 1
                 } else {
@@ -2099,6 +2183,8 @@ pub async fn finish_manual_stop(
                 min_words,
                 shown,
                 preview_safe: !requires_owner_filter,
+                retried: false,
+                hard_err: None,
                 status: PieceStatus::Pending,
             });
             let pcm = piece_of(heard_ref, queued_end, heard_ref.len(), cuts_ref);
@@ -2120,6 +2206,10 @@ pub async fn finish_manual_stop(
             if let WorkerEvent::Committed { index, result } = ev {
                 *pending_ref = pending_ref.saturating_sub(1);
                 if let Some(piece) = pieces_ref.get_mut(index) {
+                    let prev_first = match &mut piece.status {
+                        PieceStatus::NeedsRetry(first) => first.take(),
+                        _ => None,
+                    };
                     match result {
                         WorkerCommitResult::AllStranger { segments_dropped } => {
                             piece.shown.clear();
@@ -2139,11 +2229,22 @@ pub async fn finish_manual_stop(
                             } else {
                                 piece.preview_safe = true;
                             }
-                            if text.split_whitespace().count() < piece.min_words {
+                            if text.split_whitespace().count() < piece.min_words && !piece.retried {
                                 piece.status = PieceStatus::NeedsRetry(Some(text));
                             } else {
                                 *drained_dropped_ref += segments_dropped;
-                                piece.status = PieceStatus::Ready(text);
+                                let chosen =
+                                    if piece.retried && segments_dropped == 0 && piece.preview_safe
+                                    {
+                                        best_candidate(
+                                            piece.shown.as_str(),
+                                            prev_first.as_deref(),
+                                            Some(&text),
+                                        )
+                                    } else {
+                                        text
+                                    };
+                                piece.status = PieceStatus::Ready(chosen);
                             }
                         }
                         WorkerCommitResult::Empty { segments_dropped } => {
@@ -2153,16 +2254,24 @@ pub async fn finish_manual_stop(
                                 piece.preview_safe = false;
                                 *drained_dropped_ref += segments_dropped;
                                 piece.status = PieceStatus::Ready(String::new());
+                            } else if piece.has_speech && !piece.retried {
+                                piece.preview_safe = true;
+                                piece.status = PieceStatus::NeedsRetry(prev_first);
                             } else if piece.has_speech {
                                 piece.preview_safe = true;
-                                piece.status = PieceStatus::NeedsRetry(None);
+                                let chosen = best_candidate(
+                                    piece.shown.as_str(),
+                                    prev_first.as_deref(),
+                                    None,
+                                );
+                                piece.status = PieceStatus::Ready(chosen);
                             } else {
                                 piece.preview_safe = true;
                                 piece.status = PieceStatus::Ready(String::new());
                             }
                         }
                         WorkerCommitResult::Failed {
-                            error: _,
+                            error,
                             segments_dropped,
                         } => {
                             if segments_dropped > 0 {
@@ -2173,7 +2282,20 @@ pub async fn finish_manual_stop(
                             } else {
                                 piece.preview_safe = true;
                             }
-                            piece.status = PieceStatus::NeedsRetry(None);
+                            if !piece.retried {
+                                piece.status = PieceStatus::NeedsRetry(prev_first);
+                            } else {
+                                let shown = if piece.preview_safe {
+                                    piece.shown.as_str()
+                                } else {
+                                    ""
+                                };
+                                let chosen = best_candidate(shown, prev_first.as_deref(), None);
+                                if chosen.is_empty() {
+                                    piece.hard_err = Some(error);
+                                }
+                                piece.status = PieceStatus::Ready(chosen);
+                            }
                         }
                     }
                 }
@@ -2294,7 +2416,9 @@ pub async fn finish_manual_stop(
             {
                 return (Ok(last_shown.clone()), voiced_at.elapsed(), false);
             }
-            if let Some(err) = last_hard_err {
+            if let Some(err) = last_hard_err
+                .or_else(|| pieces_ref.iter_mut().rev().find_map(|p| p.hard_err.take()))
+            {
                 return (Err(err), voiced_at.elapsed(), false);
             }
         }
@@ -2410,7 +2534,10 @@ pub async fn finish_manual_stop(
             if cap.owner.is_some() && !matches!(settled_voice, Some((VoiceMatch::Fits, _))) {
                 talk(Failed, "")
             } else if !fallback.is_empty() {
-                talk(Heard, &fallback)
+                LockTalk {
+                    answer: PARTIAL_END_NOTICE.to_owned(),
+                    ..talk(Heard, &fallback)
+                }
             } else {
                 talk(Failed, "")
             }
