@@ -32,6 +32,10 @@ pub enum AppPublisherError {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum AppPublisherMutation {
+    BindPersonalIdentity {
+        key_id: String,
+        public_key: [u8; 32],
+    },
     BindDevIdentity {
         public_key: [u8; 32],
     },
@@ -195,6 +199,16 @@ pub fn execute(connection: &mut Connection, request: AppPublisherRequest) {
     let mut registry = PublisherTrustRegistry::new(connection);
     let check = || budget.check().map_err(|_| PublisherTrustError::Stopped);
     let result = match mutation {
+        AppPublisherMutation::BindPersonalIdentity { key_id, public_key } => {
+            check().and_then(|_| {
+                registry.bind_personal_identity(
+                    &owner_id,
+                    &key_id,
+                    public_key,
+                    crate::session::unix_epoch_ms(),
+                )
+            })
+        }
         AppPublisherMutation::BindDevIdentity { public_key } => {
             check().and_then(|_| registry.bind_dev_identity(&owner_id, public_key))
         }

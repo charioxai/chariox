@@ -1078,9 +1078,11 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     let mut config = DaemonConfig::for_tests();
     config.room_agent_tools = true;
     let vault = fixture.0.join("personal-vault.json");
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
     config.user_config.credential_vault.path = vault.display().to_string();
     crate::secret::unlock_chariox_encrypted_vault(
-        vault,
+        &vault,
         "personal-install-test",
         crate::secret::VaultUnlockLease::KernelShutdown,
     )
@@ -1309,7 +1311,24 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         "export const handlers = {};",
     )
     .unwrap();
-    let reply = build(request.clone()).await.unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    let pending = build(request.clone());
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut pending)
+            .await
+            .is_err()
+    );
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(30), pending)
+        .await
+        .expect("unlock must resume the original release")
+        .unwrap();
     let operation = &reply.payload["AppInstallOperationStatus"]["operation"];
     let Some(id) = operation["request_id"].as_str() else {
         panic!("expected an install reservation: {:?}", reply.payload)

@@ -128,7 +128,7 @@ impl KernelRuntimeState {
             .map_err(|_| app_error("Pass only the person's current App request."))?;
         let state = self.clone();
         let current = run.clone();
-        let (agent, directory, private) = tokio::task::spawn_blocking(move || {
+        let (agent, directory, id, consent, update) = tokio::task::spawn_blocking(move || {
             let Project {
                 id,
                 directory,
@@ -151,19 +151,75 @@ impl KernelRuntimeState {
                 .into_os_string()
                 .into_string()
                 .map_err(|_| unavailable())?;
-            Ok((
-                agent,
-                directory,
-                PrivateBuild {
-                    app_id: id,
-                    consent,
-                },
-            ))
+            let update = crate::runtime::app_install_control::dev_push::build_target(
+                state.durable_state_store(),
+                agent.owner_user_id(),
+                &id,
+                None,
+            )
+            .map_err(|_| app_error("Check the installed App and try again."))?;
+            Ok((agent, directory, id, consent, update))
         })
         .await
         .map_err(|_| unavailable())??;
+        let vault = self.wait_for_personal_release(&consent).await?;
+        let private = PrivateBuild {
+            app_id: id,
+            consent,
+            update,
+            _vault: vault,
+        };
         self.push_app_source(run, &agent, directory, None, Some(private))
             .await
+    }
+
+    // A locked Vault pauses this turn before it occupies a compiler slot.
+    // Re-check the turn on wake so an abandoned request never releases an App.
+    async fn wait_for_personal_release(
+        &self,
+        consent: &crate::durable_state::app_installation_operations::OwnerTurnConsent,
+    ) -> Result<crate::runtime::state::VaultUnlockGuard, DaemonError> {
+        use crate::runtime::state::{
+            runtime_vault_unlock_state::expand_vault_path,
+            vault_unlock_requests::vault_unlock_notifications, VaultUnlockGuard,
+        };
+        let config = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        if config.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
+            return Ok(VaultUnlockGuard::not_required());
+        }
+        let path = expand_vault_path(&config.path);
+        let mut unlocks = vault_unlock_notifications(&path);
+        let mut announced = false;
+        loop {
+            if self
+                .owner_agent_install_consent_for_run(&consent.session_id, &consent.agent_id)
+                .as_ref()
+                != Some(consent)
+            {
+                return Err(unavailable());
+            }
+            if let Some(guard) =
+                VaultUnlockGuard::for_existing_unlock(path.clone(), &consent.agent_id)?
+            {
+                return Ok(guard);
+            }
+            if !announced {
+                self.record_owner_agent_install_notice(
+                    consent,
+                    "Release will continue when you open the Vault.".into(),
+                );
+                announced = true;
+            }
+            tokio::select! {
+                result = unlocks.changed() => result.map_err(|_| unavailable())?,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            }
+        }
     }
 
     fn private_project(

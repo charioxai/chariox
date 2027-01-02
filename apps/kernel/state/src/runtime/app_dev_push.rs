@@ -7,6 +7,8 @@ pub(super) use build::Build;
 pub(super) const PRIVATE_APP_PREFIX: &str = "local.private.a";
 
 pub(super) struct PrivateBuild {
+    pub update: Option<crate::durable_state::app_installation_operations::UpdateTarget>,
+    pub _vault: crate::runtime::state::VaultUnlockGuard,
     pub app_id: String,
     pub consent: crate::durable_state::app_installation_operations::OwnerTurnConsent,
 }
@@ -185,6 +187,7 @@ impl AppDevPushControl {
         };
         let scratch = parent.join("app-dev-builds");
         let key = (owner.clone(), id.clone());
+        let mut personal_release = false;
         {
             let entries = self
                 .entries
@@ -209,11 +212,15 @@ impl AppDevPushControl {
                             message: error.message.clone(),
                         }
                     }
-                    Phase::Installing => {}
+                    Phase::Installing => personal_release = !entry.developer_room,
                 }
             }
         }
-        match self.installs.dev_push_status(&owner, &session, &id).await {
+        match self
+            .installs
+            .dev_push_status(&owner, &session, &id, personal_release)
+            .await
+        {
             Ok(Some(value)) => return value,
             Err(code) => return failed(code),
             Ok(None) => {}
@@ -285,7 +292,13 @@ impl AppDevPushControl {
         let response_id = id.clone();
         jobs.spawn(async move {
             let _slot = slot;
-            let build = tokio::task::spawn_blocking(move || build::build(&PathBuf::from(directory), &scratch, &stopped, private)).await;
+            let signer = installs.clone();
+            let build_owner = owner.clone();
+            let build = tokio::task::spawn_blocking(move || {
+                let mut built = build::build(&PathBuf::from(directory), &scratch, &stopped, private)?;
+                signer.sign_private_build(&build_owner, &mut built)?;
+                Ok::<_, Failure>(built)
+            }).await;
             let result = match build {
                 Ok(Ok(build)) => stage(&owner, &session, &id, build, uploads, installs, admission).await.map_err(|message| Failure { code: AppDevPushFailureCode::InstallFailed, message }),
                 Ok(Err(error)) => Err(error),

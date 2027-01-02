@@ -564,6 +564,11 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
             if let Some(consent) = current
                 .input
                 .as_ref()
+                // A personal update needing new rights goes through the usual Inbox.
+                .filter(|input| {
+                    input.update.is_none()
+                        || binding.publisher_id() != chariox_app_package::v2::PERSONAL_PUBLISHER_ID
+                })
                 .and_then(|input| input.owner_turn_consent.as_ref())
             {
                 binding

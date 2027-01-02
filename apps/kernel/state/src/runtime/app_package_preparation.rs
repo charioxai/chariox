@@ -121,6 +121,43 @@ pub struct AppPackagePreparation {
 }
 
 impl AppPackagePreparation {
+    fn personal_scope(&self, owner: &str) -> String {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        hash.update((self.kernel_id.len() as u64).to_be_bytes());
+        hash.update(self.kernel_id.as_bytes());
+        hash.update(owner.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    pub(super) fn sign_personal_release(
+        &self,
+        owner: &str,
+        bytes: &[u8],
+        generation: u64,
+    ) -> Result<Vec<u8>, &'static str> {
+        use crate::durable_state::app_publishers::AppPublisherMutation;
+        let key_id = self.personal_scope(owner);
+        let key =
+            crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &self.vault_config)
+                .and_then(|vault| vault.personal_app_signing_key(&key_id))
+                .map_err(|_| "Open the Vault and release the App again.")?;
+        let signed = chariox_app_package::dev_bundle::sign_personal_bundle(
+            bytes,
+            &key,
+            &Limits::default(),
+            &key_id,
+            generation,
+        )
+        .map_err(|_| "Check the App files and release again.")?;
+        self.store.mutate_app_publisher_with_budget(
+            owner,
+            AppPublisherMutation::BindPersonalIdentity { key_id, public_key: key.verifying_key().to_bytes() },
+            super::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
+        ).map_err(|_| "Could not confirm this App belongs to you on this computer. Check the Vault and retry.")?;
+        Ok(signed)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_node_runtime(&self, worker: std::path::PathBuf, node: std::path::PathBuf) {
         *self
@@ -372,6 +409,11 @@ impl AppPackagePreparation {
                     .cmp(&chariox_app_package::v2::APP_CONTRACT_VERSION_V2),
             ),
         };
+        if claimed.id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID
+            && claimed.key_id != self.personal_scope(owner)
+        {
+            return Err(PreparationError::PublisherNotEnrolled);
+        }
         let trust = match self
             .store
             .trusted_app_publisher(owner, &claimed.id, &claimed.key_id)
