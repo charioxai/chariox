@@ -2265,7 +2265,17 @@ impl KernelRuntimeState {
         agent: &crate::agent::AgentInstance,
         capability_name: Option<&str>,
     ) -> Result<(), DaemonError> {
-        self.record_agent_durable_event(kind, agent, capability_name)
+        let state = self.clone();
+        let agent = agent.clone();
+        let capability_name = capability_name.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            state.record_agent_durable_event(kind, &agent, capability_name.as_deref())
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "persist agent event",
+            message: format!("agent event persistence task failed: {error}"),
+        })?
     }
 
     pub fn record_agent_durable_event(
@@ -2276,11 +2286,23 @@ impl KernelRuntimeState {
     ) -> Result<(), DaemonError> {
         #[cfg(any(test, feature = "test-support"))]
         crate::agent::agent_write_hook::run(agent.id());
+        // Serialize whole-agent durable events with durable profile writers so a
+        // concurrent rename/config update and a durable profile/resume save never
+        // overwrite each other on disk when replayed after restart.
+        let _durable_guard = self.owned.agent_store.lock_durable_profile_write();
+        let latest = if kind == "agent.deleted" {
+            agent.clone()
+        } else {
+            self.owned
+                .agent_store
+                .get_agent(agent.id())
+                .unwrap_or_else(|_| agent.clone())
+        };
         self.owned.durable_state_store.append_event(
             kind,
-            Some(agent.id().to_string()),
+            Some(latest.id().to_string()),
             serde_json::json!({
-                "agent": agent,
+                "agent": &latest,
                 "capability_name": capability_name,
             }),
         )?;

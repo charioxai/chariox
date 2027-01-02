@@ -603,10 +603,16 @@ impl AgentServiceStore {
             serde_json::json!({ "agent": &updated }),
         )?;
         Ok(self.patch_committed_agent(agent_id, updated, |live| {
-            live.set_model(model);
-            live.set_effort(effort);
-            if service_tier.is_some() {
-                live.set_service_tier(service_tier);
+            if live.provider() == expected_provider
+                && live.provider_account_profile() == expected_account_profile
+                && live.model() == expected_model
+                && live.effort() == expected_effort
+            {
+                live.set_model(model);
+                live.set_effort(effort);
+                if service_tier.is_some() {
+                    live.set_service_tier(service_tier);
+                }
             }
         }))
     }
@@ -662,7 +668,9 @@ impl AgentServiceStore {
             serde_json::json!({ "agent": &updated, "provider_run_id": provider_run_id }),
         )?;
         Ok(self.patch_committed_agent(agent_id, updated, |live| {
-            live.set_provider_resume_state(merged_resume);
+            if (live.provider(), live.provider_account_profile()) == run_selection {
+                live.set_provider_resume_state(merged_resume);
+            }
         }))
     }
 
@@ -706,7 +714,9 @@ impl AgentServiceStore {
             payload,
         )?;
         Ok(self.patch_committed_agent(agent_id, updated, |live| {
-            live.set_provider_resume_state(merged_resume);
+            if (live.provider(), live.provider_account_profile()) == expected_selection {
+                live.set_provider_resume_state(merged_resume);
+            }
         }))
     }
 
@@ -755,10 +765,29 @@ impl AgentServiceStore {
                 "reason": reason,
             }),
         )?;
+        let mut outcome = ProviderResumeClearOutcome::Cleared;
         let _ = self.patch_committed_agent(agent_id, updated, |live| {
-            live.set_provider_resume_state(replacement_resume_state);
+            match live.provider_resume_state().provider_session_id(provider) {
+                None => outcome = ProviderResumeClearOutcome::AlreadyAbsent,
+                Some(current) if current != expected_provider_session_id => {
+                    outcome = ProviderResumeClearOutcome::Superseded {
+                        current_provider_session_id: current.to_string(),
+                    };
+                }
+                Some(_) => {
+                    if live
+                        .provider_resume_state()
+                        .required_native_session()
+                        .is_some()
+                    {
+                        outcome = ProviderResumeClearOutcome::Required;
+                    } else {
+                        live.set_provider_resume_state(replacement_resume_state);
+                    }
+                }
+            }
         });
-        Ok(ProviderResumeClearOutcome::Cleared)
+        Ok(outcome)
     }
 
     pub fn set_remote_extension_manifest_sync(

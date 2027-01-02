@@ -162,19 +162,24 @@ impl KernelRuntimeState {
                 Some((current, updated, next_pending)) if updated != current => {
                     // Persist outside both `prompt_state_owner` and `agent_store` locks.
                     owned.persist_agent_profile_record(&updated)?;
-                    owned
-                        .prompt_state_owner
-                        .with_active_prompt(session, agent_id, |active| {
-                            if active.is_none() {
-                                return Ok(None);
-                            }
-                            let committed = owned.agent_store.patch_committed_agent(
-                                agent_id,
-                                updated,
-                                |live| live.set_pending_profile(next_pending),
-                            );
-                            Ok(Some((current, committed)))
-                        })?
+                    // Disk already has `updated`, so memory must always follow the committed
+                    // `next_pending` even if the turn ended during the disk write.
+                    let committed =
+                        owned
+                            .agent_store
+                            .patch_committed_agent(agent_id, updated, |live| {
+                                live.set_pending_profile(next_pending)
+                            });
+                    let still_active = owned.prompt_state_owner.with_active_prompt(
+                        session,
+                        agent_id,
+                        |active| Ok(active.is_some()),
+                    )?;
+                    if !still_active {
+                        None
+                    } else {
+                        Some((current, committed))
+                    }
                 }
                 Some((current, updated, _)) => Some((current, updated)),
             }
@@ -444,30 +449,20 @@ impl KernelRuntimeOwnedState {
             };
             // Persist outside `prompt_state_owner`, `provider_store`, and `agent_store`.
             self.persist_agent_profile_record(&current)?;
-            self.prompt_state_owner
-                .with_active_prompt(session, agent_id, |active| {
-                    if active.is_some() {
-                        return Ok(false);
-                    }
-                    let Ok(live) = self.agent_store.get_agent(agent_id) else {
-                        return Ok(false);
-                    };
-                    if live.pending_profile() != Some(&pending) {
-                        return Ok(false);
-                    }
-                    let _ = self
-                        .agent_store
-                        .patch_committed_agent(agent_id, current, |live| {
-                            live.set_provider(pending.provider.clone());
-                            live.set_account_profile(Some(pending.account_profile.clone()));
-                            live.set_model(pending.model.clone());
-                            live.set_effort(pending.effort.clone());
-                            live.set_service_tier(pending.service_tier.clone());
-                            live.set_provider_resume_state(resume);
-                            live.set_pending_profile(None);
-                        });
-                    Ok(true)
-                })?
+            // Disk already has the applied profile, so memory must always follow disk
+            // under `_durable_guard`.
+            let _ = self
+                .agent_store
+                .patch_committed_agent(agent_id, current, |live| {
+                    live.set_provider(pending.provider.clone());
+                    live.set_account_profile(Some(pending.account_profile.clone()));
+                    live.set_model(pending.model.clone());
+                    live.set_effort(pending.effort.clone());
+                    live.set_service_tier(pending.service_tier.clone());
+                    live.set_provider_resume_state(resume);
+                    live.set_pending_profile(None);
+                });
+            true
         };
         if applied {
             self.invalidate_workflow_copies_after_source_agent_change(session.id(), agent_id)?;

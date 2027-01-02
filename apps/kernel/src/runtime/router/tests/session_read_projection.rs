@@ -1681,3 +1681,352 @@ async fn row2841_durable_resume_save_preserves_concurrent_runtime_fields_and_two
         "two refused saves across turn_end and service_store must keep committed state"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2841_concurrent_rename_and_turn_end_during_disk_wait_stay_consistent_across_restart() {
+    let config = DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config.clone()).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new("workspace", "worktree"))
+        .expect("session should be created");
+    let agent_id = agent.id().to_string();
+    let owner_user_id = agent.owner_user_id().to_string();
+    let provider = agent.provider().to_string();
+    let account_profile = agent.provider_account_profile().to_string();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 16);
+
+    // 1. Concurrent `alias_agent` rename during a stalled durable resume save:
+    //    both the rename AND the native session must survive a real restart from SQLite.
+    let db_path = router
+        .runtime_state()
+        .durable_state_store()
+        .path()
+        .to_path_buf();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer_blocker = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite for writer lock");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("acquire sqlite write lock");
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    locked_rx.recv().expect("sqlite write lock acquired");
+
+    let agent_store = router.runtime_state().owned.agent_store.clone();
+    let durable_store = router.runtime_state().durable_state_store().clone();
+    let save_agent_id = agent_id.clone();
+    let save_provider = provider.clone();
+    let save_account = account_profile.clone();
+    let save_handle = tokio::task::spawn_blocking(move || {
+        agent_store.set_agent_provider_resume_state_durably(
+            &durable_store,
+            &save_agent_id,
+            crate::provider::ProviderResumeState::from_codex_thread_id("sess-with-rename"),
+            "provider-run-rename",
+            (&save_provider, &save_account),
+        )
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let rename_state = router.runtime_state().clone();
+    let rename_session_id = session.id().to_string();
+    let rename_agent_id = agent_id.clone();
+    let rename_owner = owner_user_id.clone();
+    let rename_handle = tokio::spawn(async move {
+        rename_state
+            .alias_agent(
+                &rename_session_id,
+                &rename_agent_id,
+                &rename_owner,
+                Some("renamed-during-wait".to_string()),
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let _ = release_tx.send(());
+    writer_blocker.join().expect("release sqlite writer lock");
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), save_handle)
+        .await
+        .expect("resume save finishes")
+        .expect("resume save joins")
+        .expect("resume save succeeds");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rename_handle)
+        .await
+        .expect("rename finishes")
+        .expect("rename joins")
+        .expect("rename succeeds");
+
+    let live_after_rename = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent exists");
+    assert_eq!(live_after_rename.alias(), Some("renamed-during-wait"));
+    assert_eq!(
+        live_after_rename.provider_resume_state().codex_thread_id(),
+        Some("sess-with-rename")
+    );
+
+    // 2. Turn ends during disk wait in `defer_active_agent_profile_update` (postponed):
+    //    memory must follow the committed disk write (`pending_profile = Some(...)`).
+    let _ = router
+        .runtime_state()
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt(
+            &session,
+            crate::session::PromptQueueItem::new(
+                "prompt-row2841-postpone",
+                "att-1",
+                &agent_id,
+                "work",
+                crate::session::PromptStatus::Running,
+            ),
+            false,
+        )
+        .expect("submit active prompt");
+
+    let db_path2 = router
+        .runtime_state()
+        .durable_state_store()
+        .path()
+        .to_path_buf();
+    let (locked2_tx, locked2_rx) = std::sync::mpsc::channel();
+    let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+    let writer_blocker2 = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path2).expect("open sqlite for writer lock 2");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("acquire sqlite write lock 2");
+        let _ = locked2_tx.send(());
+        let _ = release2_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    locked2_rx.recv().expect("sqlite write lock 2 acquired");
+
+    let defer_state = router.runtime_state().clone();
+    let defer_session = session.clone();
+    let defer_original = live_after_rename.clone();
+    let defer_owner = owner_user_id.clone();
+    let defer_provider = provider.clone();
+    let defer_account = account_profile.clone();
+    let defer_handle = tokio::spawn(async move {
+        let mut context = crate::runtime::state::SettingsContext::person();
+        context.at_turn_end = true;
+        defer_state
+            .defer_active_agent_profile_update(
+                &defer_session,
+                &defer_original,
+                &defer_owner,
+                crate::runtime::state::agent_profile_owned_state::AgentProfileSelections {
+                    provider: Some(defer_provider),
+                    account_profile: Some(defer_account),
+                    model: Some("postponed-model-row2841".to_string()),
+                    effort: None,
+                    service_tier: None,
+                    continue_limit: None,
+                },
+                &context,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(router
+        .runtime_state()
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &agent_id)
+        .is_some());
+
+    let _ = release2_tx.send(());
+    writer_blocker2
+        .join()
+        .expect("release sqlite writer lock 2");
+    let defer_res = tokio::time::timeout(std::time::Duration::from_secs(5), defer_handle)
+        .await
+        .expect("defer finishes")
+        .expect("defer joins")
+        .expect("defer succeeds");
+    assert!(
+        defer_res.is_none(),
+        "defer returns None when turn ended during disk wait"
+    );
+    let live_after_postpone = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent exists");
+    assert_eq!(
+        live_after_postpone
+            .pending_profile()
+            .and_then(|pending| pending.model.as_deref()),
+        Some("postponed-model-row2841"),
+        "memory must match committed disk pending_profile even when turn ended during disk wait"
+    );
+
+    // 3. Turn ends during disk wait in `defer_active_agent_profile_update` (cancelled):
+    //    apply the previous pending profile so prompt admission opens, start a new active turn,
+    //    stage another pending profile, then cancel it while the turn ends during the disk wait;
+    //    memory must follow the committed disk write (`pending_profile = None`).
+    assert!(router
+        .runtime_state()
+        .owned
+        .apply_agent_profile_after_turn(&session, &agent_id)
+        .expect("apply previous pending profile"));
+    let _ = router
+        .runtime_state()
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt(
+            &session,
+            crate::session::PromptQueueItem::new(
+                "prompt-row2841-cancel",
+                "att-1",
+                &agent_id,
+                "work",
+                crate::session::PromptStatus::Running,
+            ),
+            false,
+        )
+        .expect("submit second active prompt");
+    let before_stage_cancel = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent exists");
+    {
+        let mut context = crate::runtime::state::SettingsContext::person();
+        context.at_turn_end = true;
+        let staged = router
+            .runtime_state()
+            .defer_active_agent_profile_update(
+                &session,
+                &before_stage_cancel,
+                &owner_user_id,
+                crate::runtime::state::agent_profile_owned_state::AgentProfileSelections {
+                    provider: Some(provider.clone()),
+                    account_profile: Some(account_profile.clone()),
+                    model: Some("to-be-cancelled-model-row2841".to_string()),
+                    effort: None,
+                    service_tier: None,
+                    continue_limit: None,
+                },
+                &context,
+            )
+            .await
+            .expect("stage pending profile before cancel")
+            .expect("turn is active");
+        assert_eq!(
+            staged
+                .pending_profile()
+                .and_then(|pending| pending.model.as_deref()),
+            Some("to-be-cancelled-model-row2841")
+        );
+    }
+
+    let db_path3 = router
+        .runtime_state()
+        .durable_state_store()
+        .path()
+        .to_path_buf();
+    let (locked3_tx, locked3_rx) = std::sync::mpsc::channel();
+    let (release3_tx, release3_rx) = std::sync::mpsc::channel();
+    let writer_blocker3 = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path3).expect("open sqlite for writer lock 3");
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .expect("acquire sqlite write lock 3");
+        let _ = locked3_tx.send(());
+        let _ = release3_rx.recv();
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    locked3_rx.recv().expect("sqlite write lock 3 acquired");
+
+    let cancel_state = router.runtime_state().clone();
+    let cancel_session = session.clone();
+    let cancel_original = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent exists");
+    let cancel_owner = owner_user_id.clone();
+    let cancel_provider = provider.clone();
+    let cancel_account = account_profile.clone();
+    let cancel_model = Some("postponed-model-row2841".to_string());
+    let cancel_handle = tokio::spawn(async move {
+        let mut context = crate::runtime::state::SettingsContext::person();
+        context.at_turn_end = true;
+        cancel_state
+            .defer_active_agent_profile_update(
+                &cancel_session,
+                &cancel_original,
+                &cancel_owner,
+                crate::runtime::state::agent_profile_owned_state::AgentProfileSelections {
+                    provider: Some(cancel_provider),
+                    account_profile: Some(cancel_account),
+                    model: cancel_model,
+                    effort: None,
+                    service_tier: None,
+                    continue_limit: None,
+                },
+                &context,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(router
+        .runtime_state()
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &agent_id)
+        .is_some());
+
+    let _ = release3_tx.send(());
+    writer_blocker3
+        .join()
+        .expect("release sqlite writer lock 3");
+    let cancel_res = tokio::time::timeout(std::time::Duration::from_secs(5), cancel_handle)
+        .await
+        .expect("cancel defer finishes")
+        .expect("cancel defer joins")
+        .expect("cancel defer succeeds");
+    assert!(cancel_res.is_none());
+    let live_after_cancel = router
+        .runtime_state()
+        .owned
+        .agent_store
+        .get_agent(&agent_id)
+        .expect("agent exists");
+    assert!(
+        live_after_cancel.pending_profile().is_none(),
+        "cancelled pending_profile must clear in memory even when turn ended during disk wait"
+    );
+
+    // 4. Real restart from SQLite: rename, native session, and cleared pending_profile all survive.
+    drop(router);
+    let restarted = DaemonApp::bootstrap(config).expect("daemon should restart from durable state");
+    let replayed = restarted
+        .agents()
+        .get_agent(&agent_id)
+        .expect("restarted daemon should replay agent");
+    assert_eq!(
+        replayed.alias(),
+        Some("renamed-during-wait"),
+        "rename completed during stalled durable resume save must survive restart"
+    );
+    assert_eq!(
+        replayed.provider_resume_state().codex_thread_id(),
+        Some("sess-with-rename"),
+        "native session saved concurrently with rename must survive restart"
+    );
+    assert!(
+        replayed.pending_profile().is_none(),
+        "cancelled pending_profile must remain cleared after restart"
+    );
+}
