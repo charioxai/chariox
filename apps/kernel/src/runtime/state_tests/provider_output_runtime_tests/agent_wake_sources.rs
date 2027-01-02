@@ -7472,3 +7472,45 @@ async fn row2760_an_answered_question_never_joins_a_notification() {
         assert_eq!(promoted.inbox_wakes(), wanted.as_slice());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_runtime_tool_after_an_urgent_message_preserves_the_result() {
+    use crate::durable_state::agent_lifecycle::occurrence;
+    let f = fixture("result-after-tool", true).await;
+    let task = f.begin(&f.prompt_id);
+    let token = f.app.lock().await.providers.get_run(&f.run).unwrap()
+        .runtime_mcp_auth_token().unwrap().to_string();
+    let mut note = occurrence(
+        &f.room, "lead", &f.agent, "update", "message",
+        serde_json::json!({"message":"Started picking"}),
+    );
+    note.urgent = true;
+    let apply = |op| f.store().agent_lifecycle(op).unwrap();
+    let Outcome::Event(sent) = apply(Operation::Send {
+        task: task.task_id.clone(),
+        prompt: task.prompt_id.clone(),
+        event: note,
+    }) else {
+        panic!()
+    };
+    apply(Operation::Ack {
+        room: f.room.clone(),
+        agent: "lead".into(),
+        sequence: sent.sequence,
+        handled: true,
+        now: crate::session::unix_epoch_ms(),
+        reader: None,
+    });
+    let reply = f.runtime.dispatch_authenticated_runtime_tool_call(
+        &token, "chariox.whats_new", serde_json::json!({}),
+    ).await.unwrap();
+    assert!(reply.ok);
+    let finish = occurrence(
+        &f.room, "lead", &f.agent, "finished", "child_finished",
+        serde_json::json!({"success":true,"child_task_id":task.task_id,"notify":"results"}),
+    );
+    let Outcome::Event(row) = apply(Operation::Occur(finish)) else {
+        panic!()
+    };
+    assert_eq!(f.store().agent_delivery_front(&f.room, "lead").unwrap(), Some(row));
+}

@@ -749,3 +749,108 @@ fn the_same_peer_turn_with_background_work_has_one_wake_per_choice() {
         assert_eq!(f.store.agent_inbox(ROOM, LEAD, 0).unwrap().len(), 2);
     }
 }
+
+#[test]
+fn releasing_an_ordinary_message_for_an_idle_leader_preserves_the_result() {
+    for peer in [false, true] {
+        let f = tests::Fixture::new();
+        start_child(&f);
+        let mut note = occurrence(
+            ROOM,
+            LEAD,
+            "elm",
+            "status",
+            "message",
+            json!({"message":"Started picking","sender_room_id":ROOM,"sender_prompt_id":"pick"}),
+        );
+        let sent = if peer {
+            note.source_id = "peer:south:elm".into();
+            note.payload["sender_kernel_id"] = "south".into();
+            record(&f.store, note)
+        } else {
+            let Outcome::Event(row) = f.apply(Operation::Send {
+                task: "pick".into(),
+                prompt: "pick".into(),
+                event: note,
+            }) else {
+                panic!()
+            };
+            row
+        };
+        assert!(!sent.urgent);
+        f.apply(Operation::ReleaseQueuedMessage {
+            room: ROOM.into(),
+            agent: LEAD.into(),
+            sequence: sent.sequence,
+        });
+        let started = front(&f.store).unwrap();
+        assert_eq!(started.sequence, sent.sequence);
+        handled(&f.store, &started);
+        let reopened = DurableKernelStateStore::open_owned(f.root.join("state.sqlite")).unwrap();
+        let finish = if peer {
+            occurrence(
+                ROOM, LEAD, "south/garden/elm", "task-terminal-pick", "peer_event",
+                json!({"success":true,"turn":{"agent_id":"elm","turn_ref":"pick"}}),
+            )
+        } else {
+            end("elm", "pick", json!({"notify":"results"}))
+        };
+        let row = record(&reopened, finish);
+        assert_eq!(front(&reopened), Some(row), "peer={peer}");
+    }
+}
+
+#[test]
+fn explicitly_waiting_on_an_inbox_only_peer_overrides_the_brief() {
+    for early in [false, true] {
+        let f = tests::Fixture::new();
+        f.begin("p");
+        let source = "south/orchard/elm";
+        f.apply(Operation::Subscribe {
+            task: "p".into(),
+            prompt: "p".into(),
+            registration: Registration {
+                id: "reg".into(),
+                task_id: "p".into(),
+                source_id: source.into(),
+                obligation_id: None,
+                source_cursor: 0,
+                live: true,
+                peer: true,
+            },
+        });
+        let result = Operation::PeerReported {
+            room: "room".into(),
+            source: source.into(),
+            occurrence: "task-terminal-pick".into(),
+            success: true,
+            public_answer: None,
+            notice: Some(peer_notice::PeerNotice {
+                prompt: "pick".into(),
+                continuing: false,
+                replaced: false,
+                started_by_creator: false,
+                requesters: [("parent".into(), finish_notice::Notify::InboxOnly)].into(),
+                creator_overrides: Default::default(),
+                notify: None,
+            }),
+            now: 4,
+        };
+        let next = || f.store.agent_delivery_front("room", "parent").unwrap();
+        if early {
+            f.apply(result.clone());
+            assert!(next().is_none());
+        }
+        f.yield_now();
+        f.settle("p", true);
+        if !early {
+            f.apply(result.clone());
+        }
+        let row = next().expect("explicit cross-Room wait lost");
+        assert_eq!(row.kind, "peer_event");
+        assert_eq!(row.source_id, source);
+        f.apply(result);
+        assert_eq!(next(), Some(row));
+        assert_eq!(f.store.agent_inbox("room", "parent", 0).unwrap().len(), 1);
+    }
+}
