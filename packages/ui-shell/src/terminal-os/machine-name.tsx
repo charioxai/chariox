@@ -3,6 +3,7 @@
 // Keeps a disambiguating machine ending (a system code like " (53AB)" or the trailing part that separates
 // two machines sharing a prefix) intact when space is tight, putting the ellipsis on the shared prefix.
 import { useLayoutEffect, useRef, type HTMLAttributes } from "react"
+import { syncPromptHost } from "./fit-name.js"
 
 const DISAMBIGUATOR = /^(.+?)( \([A-Z0-9]{4,}\))$/
 const SEPARATOR = /[\s\-_./(]/
@@ -53,6 +54,8 @@ function SplitMachineName({ base, suffix, className, ...rest }: { readonly base:
       if (syncing) return
       syncing = true
       try {
+        const collapsed = split.closest<HTMLElement>(".prompt-settings-collapsed")
+        if (collapsed && syncPromptHost(collapsed)) return
         const wasHidden = split.dataset.suffixOnly === "true"
         if (wasHidden) delete split.dataset.suffixOnly
         const splitBox = split.getBoundingClientRect()

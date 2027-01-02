@@ -450,7 +450,7 @@ export async function runDispatchNewRoomSend(deps: DispatchNewRoomSendDeps): Pro
           preferred: machineId,
           now: Date.now(),
         })
-        return actions.resolveAndEnsureDefaultAssistant({
+        const ensured = await actions.resolveAndEnsureDefaultAssistant({
           machineId,
           launch: currentLaunch,
           formRows: resolvedFooter.kernel === machineId ? resolvedFooter.form.rows : undefined,
@@ -458,6 +458,16 @@ export async function runDispatchNewRoomSend(deps: DispatchNewRoomSendDeps): Pro
           ensure: onEnsureDefaultAssistant,
           refuse: notify,
         })
+        const chosenServiceTier = resolvedFooter.supportsServiceTier
+          ? (resolvedFooter.form.rows.find(row => row.key === "serviceTier")?.value || undefined)
+          : undefined
+        if (ensured?.session_id && ensured.agent_id && chosenServiceTier) {
+          await navigator.prompts.updateProfile(
+            { kernelId: ensured.kernel_id, sessionId: ensured.session_id, agentId: ensured.agent_id },
+            { serviceTier: chosenServiceTier },
+          ).catch(error => reportUiError("agent-settings.write", error))
+        }
+        return ensured
       },
       adopt: (req, row) => {
         const before = recipientState.current

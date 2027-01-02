@@ -10,7 +10,7 @@ import { ActionControl } from "./action-control.js"
 import { FitName } from "./fit-name.js"
 import { Icon } from "./icon.js"
 import { OptionChooser, PromptOptionsMenu, SubstitutesDialog } from "./lazy-surfaces.js"
-import { PhoneModelDetails } from "./phone-model-details.js"
+import { PhoneModelDetails, PhoneModelName } from "./phone-model-details.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { ProviderIcon } from "./provider-icon.js"
@@ -75,7 +75,7 @@ const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent
       onClick={() => { if (config) setSheetOpen(true) }}
     >
       {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
-      <span className="phone-model-trigger-name">{modelLabel}</span>
+      <PhoneModelName name={modelLabel} />
       <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessLabel} variant={effortSummary} fast={fast} />
     </button>
     {phoneSheetOpen && config ? (
@@ -210,7 +210,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
   return <span ref={root} className={`prompt-settings${compact ? " collapsed" : ""}`} aria-label="Prompt configuration">
     <span ref={full} className="prompt-settings-full">
       {kernel}{assistantMode ? null : place}
-      {settings.config ? applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).filter(field => !assistantMode || field === "model" || field === "account").map(field => {
+      {settings.config ? applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).filter(field => !assistantMode || field === "model" || field === "account" || field === "effort").map(field => {
         const config = settings.config!
         const access = accessModeOf(config.mode, config.permission)
         const text = field === "access" ? accessModeLabel(access) : settings.label(field)
@@ -245,7 +245,6 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
           </button></ActionControl>
         )
       }) : null}
-      {assistantMode && (variant || fast) ? <span className="prompt-setting prompt-setting-effort" data-prompt-config-field="effort" data-tooltip={`Variant: ${[variant, tierWord].filter(Boolean).join(" · ")}`}><Icon name="sliders" />{variant ? <span>{variant}</span> : null}{speed}</span> : null}
       {canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? <button type="button" className="prompt-setting prompt-setting-substitutes" data-action="open-substitutes" aria-haspopup="dialog" aria-expanded={substitutesOpen} data-tooltip="Fallback substitutes" onClick={() => { setKernelMenu(null); settings.close(); setSubstitutesOpen(true) }}><Icon name="return" /><span>{settings.config!.substitutes?.length ? `Substitutes (${settings.config!.substitutes.length})` : "Substitutes"}</span></button> : null}
     </span>
     {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config ? <span className="prompt-setting-slot prompt-compact-slot">
@@ -267,7 +266,9 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
         )
       })()}
       {menu ? <PromptOptionsMenu settings={settings} assistantMode={assistantMode} trigger={compactTrigger.current!} substitutes={canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? settings.config!.substitutes?.length ?? 0 : null} close={closeMenu} openSubstitutes={() => { setMenu(false); setSubstitutesOpen(true) }} /> : null}
-    </span> : null}</span> : null}
+    </span> : null}{settings.config && applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).includes("account") && settings.label("account") ? (
+      <ActionControl action="agent.setting"><button type="button" className="prompt-setting prompt-setting-account" data-prompt-config-field="account" data-tooltip={`Account: ${settings.label("account")}`} aria-label={`Account: ${settings.label("account")}`} aria-haspopup="menu" aria-expanded={settings.open?.field === "account"} disabled={readOnly} onClick={event => { setKernelMenu(null); setMenu(false); settings.toggle("account", event.currentTarget) }}><Icon name="agent" /><FitName>{settings.label("account")}</FitName></button></ActionControl>
+    ) : null}</span> : null}
     {kernelMenu ? <OptionChooser anchor={kernelMenu} label="Choose machine" selected={kernelChoices.selected} choices={kernelChoices.choices} renderLabel={choice => <>{kernels.byId[choice.value] ? <KernelStatusOf kernels={kernels} id={choice.value} /> : null}<MachineName name={choice.label} /></>} onClose={() => setKernelMenu(null)} onChoose={chooseKernel} /> : null}
     {substitutesOpen && canConfigureSubstitutes && settings.config ? <SubstitutesDialog navigator={navigator} agent={agent} config={settings.config} onClose={() => setSubstitutesOpen(false)} /> : null}
     <AgentChoices settings={settings} />
