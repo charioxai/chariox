@@ -1753,3 +1753,161 @@ fn outdated_open_screen_refusal_names_older_web_version_and_clears_after_reload(
     assert_eq!(listed.as_array().unwrap()[0]["live"], json!(true));
     assert!(listed.as_array().unwrap()[0].get("outdated").is_none());
 }
+
+#[test]
+fn row_2572_reopened_stream_preserves_mismatch_with_other_screens_open() {
+    let surfaces = UiSurfaces::default();
+    let stale_stream = open(&surfaces, "sub-old-1", "client-old");
+    let _other_a = open(&surfaces, "sub-other-a", "client-other-a");
+    let _other_b = open(&surfaces, "sub-other-b", "client-other-b");
+    surfaces
+        .register(
+            &ui_client("client-other-a"),
+            registration("sub-other-a", "Mac · Safari", UiSurfaceKind::Desktop, 10),
+        )
+        .unwrap();
+    surfaces
+        .register(
+            &ui_client("client-other-b"),
+            registration("sub-other-b", "iPhone", UiSurfaceKind::Phone, 20),
+        )
+        .unwrap();
+
+    let mut stale = registration("sub-old-1", "Linux · Chrome", UiSurfaceKind::Desktop, 1);
+    stale.state["page_protocol"] = json!(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION - 1);
+    stale.registrations[0].input_schema = json!({"type": "object"});
+    assert_eq!(
+        surfaces
+            .register(&ui_client("client-old"), stale)
+            .unwrap_err()
+            .code,
+        "ui_action_mismatch"
+    );
+
+    // Relay reconnect drops the old stream and opens a new ui_surface subscription; an older page
+    // remembers the refusal on the same kernel process and does not send RegisterUiSurface again.
+    drop(stale_stream);
+    let _reopened_stream = open(&surfaces, "sub-old-2", "client-old");
+
+    let err = resolve(&surfaces, &UiTarget::default(), Some("client-old")).unwrap_err();
+    assert_eq!(err.code, "UI_CLIENT_VERSION_MISMATCH", "{}", err.message);
+    assert!(
+        err.message.contains("Linux · Chrome")
+            && err.message.contains("older web version")
+            && err.message.to_ascii_lowercase().contains("reload")
+            && err
+                .message
+                .contains("Do not open it on another screen unless the person asks."),
+        "{}",
+        err.message
+    );
+
+    let listed = clients(&surfaces, Some("client-old"));
+    let old_row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == json!("client-old"))
+        .expect("origin client listed");
+    assert_eq!(old_row["live"], json!(false));
+    assert_eq!(old_row["outdated"], json!(true));
+    assert_eq!(old_row["action_required"], json!("reload_page"));
+}
+
+#[test]
+fn row_2572_prompt_from_refused_client_without_stream_reports_version_mismatch() {
+    let surfaces = UiSurfaces::default();
+    let stale_stream = open(&surfaces, "sub-old-1", "client-old");
+    let _other = open(&surfaces, "sub-other", "client-other");
+    surfaces
+        .register(
+            &ui_client("client-other"),
+            registration("sub-other", "Mac · Safari", UiSurfaceKind::Desktop, 10),
+        )
+        .unwrap();
+
+    let mut stale = registration("sub-old-1", "Linux · Chrome", UiSurfaceKind::Desktop, 1);
+    stale.state["page_protocol"] = json!(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION - 1);
+    stale.registrations[0].input_schema = json!({"type": "object"});
+    assert_eq!(
+        surfaces
+            .register(&ui_client("client-old"), stale)
+            .unwrap_err()
+            .code,
+        "ui_action_mismatch"
+    );
+
+    // Explicit unsubscribe (e.g. client release/retain with remembered refusal) ends the stream.
+    surfaces.end_subscription("sub-old-1");
+    drop(stale_stream);
+
+    // While no new prompt has come from the closed/unsubscribed client, it stays UI_CLIENT_NOT_OPEN.
+    let closed_err = resolve(&surfaces, &UiTarget::default(), Some("client-old")).unwrap_err();
+    assert_eq!(closed_err.code, "UI_CLIENT_NOT_OPEN");
+
+    // When the person submits a prompt from that still-open older page without reopening ui_surface,
+    // the kernel knows the refused page is open and tells the agent the true reload reason.
+    surfaces.note_origin("att-old", &ui_client("client-old"));
+    let err = resolve(&surfaces, &UiTarget::default(), Some("client-old")).unwrap_err();
+    assert_eq!(err.code, "UI_CLIENT_VERSION_MISMATCH", "{}", err.message);
+    assert!(
+        err.message.contains("Linux · Chrome")
+            && err.message.contains("older web version")
+            && err.message.to_ascii_lowercase().contains("reload")
+            && err
+                .message
+                .contains("Do not open it on another screen unless the person asks."),
+        "{}",
+        err.message
+    );
+
+    let listed = clients(&surfaces, Some("client-old"));
+    let old_row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == json!("client-old"))
+        .expect("origin client listed");
+    assert_eq!(old_row["outdated"], json!(true));
+    assert_eq!(old_row["action_required"], json!("reload_page"));
+
+    // After the person reloads the page and registers cleanly, the refusal clears.
+    let _fresh = open(&surfaces, "sub-fresh", "client-old");
+    let surface_id = surfaces
+        .register(
+            &ui_client("client-old"),
+            registration("sub-fresh", "Linux · Chrome", UiSurfaceKind::Desktop, 20),
+        )
+        .unwrap();
+    assert_eq!(
+        resolve(&surfaces, &UiTarget::default(), Some("client-old")).unwrap(),
+        surface_id
+    );
+}
+
+#[test]
+fn row_2572_decode_refusal_survives_stream_reopen() {
+    let surfaces = UiSurfaces::default();
+    let stale_stream = open(&surfaces, "sub-decode-1", "client-old");
+    let state = json!({"page_protocol": crate::local::LOCAL_DAEMON_PROTOCOL_VERSION - 1});
+    surfaces.note_registration_refusal(
+        Some("sub-decode-1"),
+        &ui_client("client-old"),
+        Some("Linux · Chrome".into()),
+        Some(UiSurfaceKind::Desktop),
+        "unknown variant".into(),
+        Some(&state),
+    );
+    drop(stale_stream);
+    let _reopened = open(&surfaces, "sub-decode-2", "client-old");
+
+    let err = resolve(&surfaces, &UiTarget::default(), Some("client-old")).unwrap_err();
+    assert_eq!(err.code, "UI_CLIENT_OUTDATED", "{}", err.message);
+    assert!(
+        err.message.contains("Linux · Chrome")
+            && err.message.contains("older web version")
+            && err.message.to_ascii_lowercase().contains("reload"),
+        "{}",
+        err.message
+    );
+}

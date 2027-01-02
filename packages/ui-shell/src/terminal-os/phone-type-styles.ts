@@ -25,6 +25,7 @@ export const phoneTypeStyles = `
   .terminal-os .prompt-composer[data-composer-collapsed="true"]::placeholder,
   .terminal-os .quick-tile.ds-button, .terminal-os dialog.phone-quick { font-size: var(--ui-text); }
   .terminal-os .quick-tile small, .terminal-os .phone-status-bar { font-size: var(--ui-text-small); }
+  .terminal-os .shell :is(.phone-controls, .phone-bar) > .reload-notice { font-size: var(--ui-text-small) !important; }
   .terminal-os :is(.shell, .device-lock-screen, dialog.call-layer), .terminal-os .shell .agent-terminal.ap { line-height: ${s.lineHeight}; }
   .terminal-os .shell .prompt-bar textarea { font-size: ${s.prompt} !important; }
   .terminal-os .shell :is(.app-tile-badge[data-tile-badge], .dock-start .dock-totals, .bar-button .phone-working-count, .nav-row-action .nav-row-count) { font-size: ${s.caption} !important; }

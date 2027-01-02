@@ -59,12 +59,13 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell[data-phone-window="true"][data-local-restarted="true"] > .local-restarted-notice { margin-top: calc(60 * var(--px) + env(safe-area-inset-top)); }
   .terminal-os .shell:not([data-phone-window="true"])[data-local-restarted="true"] > .local-restarted-notice { margin-top: var(--system-row-h); }
   .terminal-os .shell[data-local-restarted="true"] .window-body { padding-top: var(--density-gap); }
-  .terminal-os .phone-controls > .reload-notice { position: absolute; top: 0; bottom: 0; left: var(--reload-notice-left, 0px); right: var(--reload-notice-right, 0px); z-index: var(--z-lifted); height: var(--touch-target); gap: var(--size-2); padding: 0 var(--size-4) 0 var(--size-8); justify-content: space-between; text-align: left; background: var(--panel); }
+  .terminal-os .phone-controls > .reload-notice { position: absolute; top: 0; bottom: 0; left: var(--reload-notice-left, 0px); right: var(--reload-notice-right, 0px); z-index: var(--z-lifted); height: var(--touch-target); gap: var(--size-2); padding: 0 var(--size-6) 0 var(--size-10); justify-content: space-between; text-align: left; background: var(--panel); }
   .terminal-os[data-look] .shell .phone-controls > .reload-notice { background: var(--panel); }
-  .terminal-os .phone-controls > .reload-notice .reload-notice-tail { flex: 0 0 auto; }
-  .terminal-os .phone-controls > .reload-notice .reload-notice-actions { gap: var(--size-1); }
-  .terminal-os .phone-controls > .reload-notice .window-tab-action { padding: 0 var(--size-4); }
-  .terminal-os .phone-controls > .reload-notice .window-tab-action[aria-label="Dismiss notification"] { min-width: var(--size-20); width: var(--size-20); padding: 0; }
+  .terminal-os .shell :is(.phone-controls, .phone-bar) > .reload-notice > .reload-notice-message:not(.reload-notice-split) { white-space: normal; line-height: 1.15; }
+  .terminal-os :is(.phone-controls, .phone-bar) > .reload-notice .reload-notice-tail { flex: 0 0 auto; }
+  .terminal-os :is(.phone-controls, .phone-bar) > .reload-notice .reload-notice-actions { gap: var(--size-1); }
+  .terminal-os :is(.phone-controls, .phone-bar) > .reload-notice .window-tab-action { padding: 0 var(--size-4); }
+  .terminal-os :is(.phone-controls, .phone-bar) > .reload-notice .window-tab-action[aria-label="Dismiss notification"] { min-width: var(--size-20); width: var(--size-20); padding: 0; }
   .terminal-os .phone-controls[data-reload-notice="true"] > .phone-window-title { visibility: hidden; }
   .terminal-os .phone-controls[data-reload-notice="true"] .phone-status-group > :not(.phone-more-trigger) { visibility: hidden; }
   .terminal-os[data-look] .shell .phone-controls[data-reload-notice="true"] > .phone-status-group,
