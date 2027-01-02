@@ -9,10 +9,11 @@ import {agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
 // MP-08 / MP-09 / MP-10 / MP-11: runtime bytes never enter the control-plane request.
 async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET", "POST"], parser: {kind: "json"}, mode: "async"}) {
   const control = Fastify(), metadata: Array<{url: string; body: unknown; cookie: string | undefined}> = [], requests: unknown[] = [], reads: unknown[] = [], replies: TriggerReply[] = []
-  let denied = 0, closed = 0, caller: unknown, visitorsRefused = false
+  let denied = 0, operateDenied = 0, closed = 0, caller: unknown, visitorsRefused = false
   control.post("/admission-service/deployments/:id/admission", async (request, reply) => {
     metadata.push({url: request.url, body: request.body, cookie: request.headers.cookie})
     if (denied) return reply.code(denied).send({error: "refused"})
+    if (operateDenied && request.url.includes("access=operate")) return reply.code(operateDenied).send({error: "refused"})
     reply.header("content-security-policy", "default-src 'self'; frame-ancestors 'none'")
     reply.header("x-content-type-options", "nosniff")
     reply.header("x-internal-admission", "not-public")
@@ -31,7 +32,7 @@ async function fixture(options: AgentHttpOptions = {route: "/", methods: ["GET",
       return {AgentTriggerInvoked: {invocation: {status: "accepted", prompt_id: `prompt-${requests.length}`, outcome: "queued", visitor: `visitor-${requests.length}`}}}
     }, close: async () => {closed++}}
   }) as never})
-  return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number) => {denied = status}, admitAs: (value: unknown) => {caller = value}, refuseVisitors: () => {visitorsRefused = true}, close: async () => {await app.close();await control.close()}}
+  return {app, metadata, requests, reads, replies, closed: () => closed, deny: (status: number) => {denied = status}, denyOperate: (status: number) => {operateDenied = status}, admitAs: (value: unknown) => {caller = value}, refuseVisitors: () => {visitorsRefused = true}, close: async () => {await app.close();await control.close()}}
 }
 
 test("hosted runtime ingress preserves JSON, form, text and large bodies without sending them to Cloud", async () => {
@@ -72,6 +73,61 @@ test("hosted viewer keeps history browser-to-kernel; GET, HEAD, prefetch and sig
     f.deny(401)
     const login = await f.app.inject({url: "/agent-triggers/deployment/?prompt=PRIVATE", headers: {accept: "text/html"}})
     assert.equal(login.statusCode, 302);assert.equal(login.headers.location, "/auth/login?returnTo=%2Fagent-triggers%2Fdeployment%2F")
+  } finally {await f.close()}
+})
+
+test("an empty question, HEAD and a prefetch never reach the kernel at any hosted address", async () => {
+  const f = await fixture({route: "/run", methods: ["GET"], parser: {kind: "query_params"}, mode: "async"}), base = "/agent-triggers/deployment/"
+  try {
+    for (const query of ["?", "?prompt=", "?prompt=%20", "?prompt=&detail=one", "?utm_source="]) {
+      const page = await f.app.inject({url: base + query, headers: {accept: "*/*"}})
+      assert.equal(page.statusCode, 200);assert.match(page.body, /data-cloud-deployment="deployment"/)
+    }
+    // More than the three requests the rate limit lets through: none of them counts.
+    for (let n = 0; n < 4; n++) {
+      const head = await f.app.inject({method: "HEAD", url: base + "run"})
+      assert.deepEqual([head.statusCode, head.headers.allow], [405, "GET, POST"])
+      assert.equal((await f.app.inject({url: base + "run", headers: {"sec-purpose": "prefetch;prerender"}})).statusCode, 503)
+    }
+    assert(f.metadata.every(item => item.url.includes("access=read")))
+    assert.deepEqual([f.closed(), f.reads.length, f.requests.length], [0, 0, 0])
+    assert.equal((await f.app.inject({url: base + "run", headers: {"x-chariox-browser-session": "owner"}})).statusCode, 202)
+    assert.equal(f.requests.length, 1, "a route of its own still starts without a question")
+  } finally {await f.close()}
+})
+
+test("a link's origin shows the hosted page, unless the trigger declares that name as its input now", async () => {
+  const options: AgentHttpOptions = {route: "/", methods: ["GET"], parser: {kind: "query_params"}, mode: "async", input_schema: {type: "object", properties: {topic: {type: "string"}}}}
+  const f = await fixture(options), url = "/agent-triggers/deployment/?utm_source=share"
+  const showsThePage = async (why: string) => {
+    const page = await f.app.inject({url})
+    assert.equal(page.statusCode, 200, why);assert.match(page.body, /data-cloud-deployment="deployment"/, why)
+  }
+  try {
+    // More than the three requests the rate limit lets through: a page that is only shown counts for none.
+    for (let n = 0; n < 4; n++) await showsThePage("not declared")
+    assert.deepEqual([f.requests.length, f.closed()], [0, 4])
+    options.input_schema = {type: "object", properties: {utm_source: {type: "string"}}}
+    const started = await f.app.inject({url, headers: {accept: "application/json"}})
+    assert.equal(started.statusCode, 202)
+    assert.deepEqual({...(f.requests[0] as {InvokeAgentTrigger: {input: object}}).InvokeAgentTrigger.input}, {utm_source: "share"})
+    assert(!JSON.stringify(f.metadata).includes("utm_source"), "the query never reaches the admission service")
+    options.parser = {kind: "json"}
+    await showsThePage("the JSON parser reads only the prompt of an address")
+    options.parser = {kind: "query_params"};options.route = "/run"
+    await showsThePage("the trigger has a route of its own")
+    assert.equal(f.requests.length, 1)
+  } finally {await f.close()}
+})
+
+test("whoever may only read the hosted page still gets it at a link with an origin", async () => {
+  const f = await fixture({route: "/", methods: ["GET"], parser: {kind: "query_params"}, mode: "async", input_schema: {type: "object", properties: {utm_source: {type: "string"}}}})
+  try {
+    f.denyOperate(403)
+    const page = await f.app.inject({url: "/agent-triggers/deployment/?utm_source=share"})
+    assert.equal(page.statusCode, 200);assert.match(page.body, /data-cloud-deployment="deployment"/)
+    assert.equal((await f.app.inject({url: "/agent-triggers/deployment/?topic=one"})).statusCode, 403)
+    assert.equal(f.requests.length, 0)
   } finally {await f.close()}
 })
 

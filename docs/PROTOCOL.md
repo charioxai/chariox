@@ -4938,7 +4938,8 @@ artifacts, outputs, or traces.
 Public deployment URL contract:
 
 - HTTP triggers are rooted at `public_base_url`
-- `GET /` opens the human/browser-compatible viewer or form
+- `GET /` without a question opens the human/browser-compatible viewer or form, for every caller; a blank `prompt` and a link's tracking values (`utm_…`, `fbclid`) are no question
+- `HEAD` of any address answers without starting the workflow; a prefetch starts nothing either and is refused where opening the address would
 - `GET /<prompt>` invokes the workflow with an address-bar prompt path
 - `POST /invoke` invokes the workflow from a form or API request
 - `GET /.well-known/chariox/publication/status` returns publication status

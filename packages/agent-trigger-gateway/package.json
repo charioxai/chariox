@@ -15,6 +15,7 @@
     "./live": "./dist/agent-trigger-live.js",
     "./images": "./dist/agent-trigger-images.js",
     "./unconfirmed": "./dist/agent-trigger-unconfirmed.js",
+    "./start-rule": "./dist/start-rule.js",
     "./origin-guard": "./dist/agent-trigger-origin-guard.js"
   },
   "scripts": {

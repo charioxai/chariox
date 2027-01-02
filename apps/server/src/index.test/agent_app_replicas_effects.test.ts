@@ -85,6 +85,9 @@ test("agent app replica selection preserves caller affinity across hidden sessio
   })
 
   try {
+    assert.equal((await app.inject({ method: "HEAD", url: "/add/apples" })).statusCode, 200)
+    assert.equal((await app.inject({ method: "GET", url: "/add/apples", headers: { "sec-purpose": "prefetch" } })).statusCode, 503)
+    assert.deepEqual(selectedReplicas, [], "HEAD and a prefetch start nothing")
     const callerA = await app.inject({ method: "GET", url: "/add/apples", headers: { accept: "text/html" } })
     const callerACookie = firstSetCookieValue(callerA.headers["set-cookie"])
     await app.inject({ method: "GET", url: "/add/bananas", headers: { accept: "text/html", "x-chariox-agent-app-caller": "caller-b" } })

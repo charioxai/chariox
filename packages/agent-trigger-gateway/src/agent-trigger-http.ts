@@ -1,4 +1,5 @@
 import { parseAndValidateRequest } from "./publication-parser.js"
+import { asksPrompt, asksSomething, isPrefetch, PREFETCH_REFUSAL } from "./start-rule.js"
 
 /** MP-08 / MP-09 / MP-10 / MP-11: the Workflows panel's HTTP trigger options, as the kernel keeps them. */
 export type AgentHttpOptions = {
@@ -83,6 +84,12 @@ export function matchesInvocationPath(path: string, options: AgentHttpOptions): 
   return want.length === got.length && want.every((part, index) => part.startsWith(":") ? got[index]!.length > 0 : part === got[index])
 }
 
+/** Whether a link's origin at the page's own address is this trigger's input; the JSON parser reads only the prompt there. */
+export function declaresLinkOrigin(url: string, options: AgentHttpOptions): boolean {
+  const schema = options.input_schema as { properties?: object } | null | undefined
+  return options.parser.kind !== "json" && matchesInvocationPath("/", options) && asksSomething(url, schema?.properties)
+}
+
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpTriggerResponse =>
   ({ status, headers: { "cache-control": "no-store", ...headers }, body })
 
@@ -102,6 +109,9 @@ export async function invokeHttpTrigger(request: HttpTriggerRequest, kernel: Htt
   if (!matchesInvocationPath(request.path, options)) return json(404, { error: "trigger not found" })
   if (!(options.methods as string[]).includes(request.method)) return json(405, { error: `use ${options.methods.join(" or ")}` }, { allow: options.methods.join(", ") })
   if (!enabled) return json(403, { error: "trigger disabled" })
+  if (isPrefetch(request)) return PREFETCH_REFUSAL
+  // At the page's own address a GET has no body, so the JSON parser reads only the prompt: without one, this visitor wants the page.
+  if (request.method === "GET" && request.path === "/" && options.parser.kind === "json" && !asksPrompt(request.search)) return json(303, {}, { location: base })
   let input: unknown
   // A webhook's headers are part of what the agent reads; a browser's cookies say who it is and are not.
   const { cookie: _cookie, ...headers } = request.headers

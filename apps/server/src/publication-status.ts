@@ -15,7 +15,7 @@ import type {
 import type { VerifiedPublicationCallerClaims } from "./publication-caller-claims.js"
 import { publicationRunAccessibleToCaller, resolvePublicationRunScope } from "./publication-run-access.js"
 import { defaultKernelEndpoint } from "./kernel-publication-client.js"
-import { publicationTakesRequests } from "./publication-config.js"
+import { publicationHttpMethods, publicationTakesRequests } from "./publication-config.js"
 import { normalizeFinalOutput } from "./publication-final-output.js"
 import { pumpPublicationRuntime } from "./publication-runtime-pump.js"
 import { publicationHealthDetails } from "./publication-provider-readiness.js"
@@ -65,7 +65,7 @@ function basePublicationStatusPayload(publication: WorkflowPublicationConfig) {
   if (publicationTakesRequests(publication)) {
     payload.mode = publication.mode ?? "sync"
     payload.route = publication.route ?? "/*"
-    payload.methods = publication.methods ?? ["GET", "POST"]
+    payload.methods = publicationHttpMethods(publication)
   }
   return payload
 }

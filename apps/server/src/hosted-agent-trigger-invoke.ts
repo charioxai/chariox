@@ -1,5 +1,5 @@
 import type { FastifyReply, FastifyRequest } from "fastify"
-import { decodeBody, invokeHttpTrigger, sendPageMessage, visitorCookie, visitorOfCookies, type AgentHttpOptions, type HttpTriggerKernel, type HttpTriggerResponse, type Invocation, type TriggerReply } from "@chariox/agent-trigger-gateway/http-trigger"
+import { declaresLinkOrigin, decodeBody, invokeHttpTrigger, sendPageMessage, visitorCookie, visitorOfCookies, type AgentHttpOptions, type HttpTriggerKernel, type HttpTriggerResponse, type Invocation, type TriggerReply } from "@chariox/agent-trigger-gateway/http-trigger"
 import { agentTriggerErrorPage } from "@chariox/agent-trigger-gateway/page"
 export type AgentTriggerBinding = {kernelId: string; sessionId: string; triggerId: string}
 
@@ -20,9 +20,10 @@ function ingressKernel(kernel: TriggerIngressConnection, binding: AgentTriggerBi
 
 // MP-08 / MP-09 / MP-10 / MP-11: ingress accepts work and reads only its own firing's reply; it never attaches to output.
 // `path` is the request path below the trigger's base; "send" is the trigger page's own message box.
+// `showPage` is there when the request starts something only if the trigger declares a name in its query.
 // `program` is asked after the last admission check, which `connect` makes.
 export async function invokeAgentTrigger(request: FastifyRequest, reply: FastifyReply, binding: AgentTriggerBinding,
-  base: string, path: string, connect: () => Promise<TriggerIngressConnection>, program: () => boolean): Promise<unknown> {
+  base: string, path: string, connect: () => Promise<TriggerIngressConnection>, program: () => boolean, showPage?: () => unknown): Promise<unknown> {
   const raw = request.body instanceof Buffer ? request.body : Buffer.alloc(0)
   const contentType = String(request.headers["content-type"] ?? "text/plain")
   const decoded = decodeBody(request.method, raw, contentType)
@@ -33,6 +34,8 @@ export async function invokeAgentTrigger(request: FastifyRequest, reply: Fastify
   try {
     kernel = await connect()
     const operations = ingressKernel(kernel, binding)
+    if (showPage && !declaresLinkOrigin(request.url, (await operations.options()).options)) return showPage()
+    showPage = undefined
     let result: HttpTriggerResponse
     if (path === "send") {
       const prompt = (decoded.body as {prompt?: unknown} | null)?.prompt
@@ -54,6 +57,8 @@ export async function invokeAgentTrigger(request: FastifyRequest, reply: Fastify
   } catch (error) {
     const rawStatus = (error as {statusCode?: unknown}).statusCode
     const status = typeof rawStatus === "number" && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : undefined
+    // Whoever may not start the trigger may still read its page: the first admission said so.
+    if (showPage && (status === 401 || status === 403)) return showPage()
     if (status && status !== 503) return reply.code(status).send({error: status === 502 ? "delivery unconfirmed; check agent history before sending again" : "agent request refused"})
   } finally {
     try {
