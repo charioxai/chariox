@@ -61,7 +61,7 @@ export const vaultStyles = `
 .terminal-os .vault-window-toolbar { display: flex; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-start; align-items: center; min-height: calc(var(--density-row) + var(--density-gap)); gap: var(--density-pad-block) var(--density-gap); padding: var(--density-pad-block) calc(var(--density-gap) + var(--density-pad-block)); border-bottom: var(--rule); }
 .terminal-os .vault-state { display: inline-flex; gap: var(--density-gap); align-items: baseline; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; color: var(--muted); }
 .terminal-os .vault-state > strong { color: var(--ink); font-weight: 600; }
-.terminal-os .vault-lease { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .vault-lease { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .terminal-os .vault-window-body { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .terminal-os .vault-window-body > .vault-design, .terminal-os .vault-window-body > .vault-placeholder { flex: 1; min-height: 0; }
 .terminal-os .vault-toolbar-spacer { flex: 1; }
