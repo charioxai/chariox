@@ -141,32 +141,167 @@ test('Row 1449: observeLayout retires on Inspector.targetCrashed, tears down if 
 // --- real Chrome: each page-side trigger reaches Node as a report ---
 const chrome=process.env.CHARIOX_TEST_CHROMIUM||(existsSync('/usr/bin/google-chrome')?'/usr/bin/google-chrome':null);
 const real=chrome?test:test.skip;
-async function launch(){
-  const dir=await mkdtemp(path.join(process.env.TMPDIR??tmpdir(),'layout-observer-'));
-  const child=spawn(chrome,['--headless=new','--no-sandbox','--disable-gpu','--remote-debugging-port=0',`--user-data-dir=${dir}`,'--window-size=800,600','about:blank'],{stdio:'ignore'});
-  let port,browserPath;
-  for(let i=0;i<100&&!port;i++){
-    try{[port,browserPath]=(await readFile(path.join(dir,'DevToolsActivePort'),'utf8')).split('\n');}catch{await new Promise(r=>setTimeout(r,100));}
-  }
-  assert.ok(port,'chrome did not start');
-  const ws=new WebSocket(`ws://127.0.0.1:${port}${browserPath}`),pending=new Map(),listeners=new Set();let id=0;
-  await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
-  ws.onmessage=event=>{
-    const m=JSON.parse(event.data);
-    if(m.id&&pending.has(m.id)){const [resolve,reject]=pending.get(m.id);pending.delete(m.id);m.error?reject(Error(m.error.message)):resolve(m.result);}
-    else listeners.forEach(fn=>fn(m));
-  };
-  const connection={
-    send:(method,params={},sessionId)=>new Promise((resolve,reject)=>{pending.set(++id,[resolve,reject]);ws.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}));}),
-    subscribe:fn=>{listeners.add(fn);return()=>listeners.delete(fn);},
-  };
-  const {targetInfos}=await connection.send('Target.getTargets');
-  const target=targetInfos.find(t=>t.type==='page');
-  const {sessionId}=await connection.send('Target.attachToTarget',{targetId:target.targetId,flatten:true});
-  for(const domain of ['Page','Runtime'])await connection.send(`${domain}.enable`,{},sessionId);
-  const page=expression=>connection.send('Runtime.evaluate',{expression,awaitPromise:true},sessionId);
-  return {connection,sessionId,page,async close(){ws.close();child.kill('SIGTERM');await new Promise(r=>child.once('exit',r));await rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});}};
+const DEVTOOLS_LISTEN_RE=/DevTools listening on (ws:\/\/\S+)/;
+function parseDevToolsActivePort(raw){
+  const [portLine,pathLine]=raw.split(/\r?\n/);
+  const port=portLine?.trim()??'';
+  const browserPath=pathLine?.trim()??'';
+  if(!/^\d+$/.test(port)||Number(port)<=0||!browserPath.startsWith('/'))return null;
+  return `ws://127.0.0.1:${port}${browserPath}`;
 }
+async function stopChrome(child){
+  if(child.exitCode!==null||child.signalCode!==null)return;
+  await new Promise(resolve=>{
+    let settled=false;
+    const done=()=>{if(settled)return;settled=true;clearTimeout(killTimer);resolve();};
+    child.once('exit',done);
+    const killTimer=setTimeout(()=>{
+      if(child.exitCode===null&&child.signalCode===null){try{child.kill('SIGKILL');}catch{}}
+    },5000);
+    killTimer.unref?.();
+    try{child.kill('SIGTERM');}catch{done();}
+    if(child.exitCode!==null||child.signalCode!==null)done();
+  });
+}
+function waitForDevToolsUrl(child,dir,signal){
+  return new Promise((resolve,reject)=>{
+    let settled=false,stderr='',pollTimer=null;
+    const finish=(fn,value)=>{
+      if(settled)return;
+      settled=true;
+      if(pollTimer)clearTimeout(pollTimer);
+      child.off('error',onError);
+      child.off('exit',onExit);
+      child.stderr?.off('data',onStderr);
+      signal?.removeEventListener('abort',onAbort);
+      fn(value);
+    };
+    const onError=error=>finish(reject,new Error(`chrome failed to start: ${error.message}`));
+    const onExit=(code,sig)=>{
+      const detail=stderr.trim()?` stderr=${stderr.trim()}`:'';
+      finish(reject,new Error(`chrome exited before DevTools was ready (code=${code} signal=${sig})${detail}`));
+    };
+    const onAbort=()=>finish(reject,new Error(`chrome start aborted: ${signal.reason??'aborted'}`));
+    const onStderr=chunk=>{
+      stderr=(stderr+chunk.toString('utf8')).slice(-2048);
+      const match=DEVTOOLS_LISTEN_RE.exec(stderr);
+      if(match)finish(resolve,match[1]);
+    };
+    const poll=async()=>{
+      if(settled)return;
+      try{
+        const url=parseDevToolsActivePort(await readFile(path.join(dir,'DevToolsActivePort'),'utf8'));
+        if(url){finish(resolve,url);return;}
+      }catch{}
+      if(!settled){pollTimer=setTimeout(poll,50);pollTimer.unref?.();}
+    };
+    child.on('error',onError);
+    child.on('exit',onExit);
+    child.stderr?.on('data',onStderr);
+    if(signal){
+      if(signal.aborted){onAbort();return;}
+      signal.addEventListener('abort',onAbort,{once:true});
+    }
+    if(child.exitCode!==null||child.signalCode!==null){onExit(child.exitCode,child.signalCode);return;}
+    void poll();
+  });
+}
+async function launch(signal,{chromePath=chrome,args=null}={}){
+  const dir=await mkdtemp(path.join(process.env.TMPDIR??tmpdir(),'layout-observer-'));
+  const chromeArgs=args??['--headless=new','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--no-first-run','--no-default-browser-check','--remote-debugging-port=0',`--user-data-dir=${dir}`,'--window-size=800,600','about:blank'];
+  const child=spawn(chromePath,chromeArgs,{stdio:['ignore','ignore','pipe'],env:{...process.env,TMPDIR:dir,XDG_CONFIG_HOME:dir,XDG_CACHE_HOME:dir}});
+  let ws=null;
+  const cleanup=async()=>{
+    try{ws?.close();}catch{}
+    await stopChrome(child);
+    await rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+  };
+  try{
+    const wsUrl=await waitForDevToolsUrl(child,dir,signal);
+    ws=new WebSocket(wsUrl);
+    const pending=new Map(),listeners=new Set();let id=0;
+    await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject;});
+    ws.onmessage=event=>{
+      const m=JSON.parse(event.data);
+      if(m.id&&pending.has(m.id)){const [resolve,reject]=pending.get(m.id);pending.delete(m.id);m.error?reject(Error(m.error.message)):resolve(m.result);}
+      else listeners.forEach(fn=>fn(m));
+    };
+    const connection={
+      send:(method,params={},sessionId)=>new Promise((resolve,reject)=>{pending.set(++id,[resolve,reject]);ws.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}));}),
+      subscribe:fn=>{listeners.add(fn);return()=>listeners.delete(fn);},
+    };
+    const {targetInfos}=await connection.send('Target.getTargets');
+    const target=targetInfos.find(t=>t.type==='page');
+    const {sessionId}=await connection.send('Target.attachToTarget',{targetId:target.targetId,flatten:true});
+    for(const domain of ['Page','Runtime'])await connection.send(`${domain}.enable`,{},sessionId);
+    const page=expression=>connection.send('Runtime.evaluate',{expression,awaitPromise:true},sessionId);
+    return {connection,sessionId,page,close:cleanup};
+  }catch(error){
+    await cleanup();
+    throw error;
+  }
+}
+test('MP-11 Chrome launch waits for complete DevToolsActivePort state, fails fast on exit, and cleans up on abort',async()=>{
+  // 1. Waits past a partial DevToolsActivePort write until both port and browser path are present.
+  const dir1=await mkdtemp(path.join(process.env.TMPDIR??tmpdir(),'layout-observer-unit-'));
+  const slowWriter=spawn(process.execPath,['-e',`
+    const fs=require('node:fs'),p=require('node:path');
+    fs.writeFileSync(p.join(process.argv[1],'DevToolsActivePort'),'41234\\n');
+    setTimeout(()=>fs.writeFileSync(p.join(process.argv[1],'DevToolsActivePort'),'41234\\n/devtools/browser/ready\\n'),120);
+    setInterval(()=>{},1000);
+  `,dir1],{stdio:['ignore','ignore','pipe']});
+  try{
+    const url=await waitForDevToolsUrl(slowWriter,dir1);
+    assert.equal(url,'ws://127.0.0.1:41234/devtools/browser/ready');
+  }finally{
+    await stopChrome(slowWriter);
+    await rm(dir1,{recursive:true,force:true});
+  }
+
+  // 2. Fails immediately with stderr detail when Chrome exits before writing DevTools state.
+  const dir2=await mkdtemp(path.join(process.env.TMPDIR??tmpdir(),'layout-observer-unit-'));
+  const crashing=spawn(process.execPath,['-e','process.stderr.write("fatal chrome init\\n");process.exit(1);'],{stdio:['ignore','ignore','pipe']});
+  try{
+    await assert.rejects(()=>waitForDevToolsUrl(crashing,dir2),/exited before DevTools was ready.*code=1.*fatal chrome init/);
+  }finally{
+    await stopChrome(crashing);
+    await rm(dir2,{recursive:true,force:true});
+  }
+
+  // 3. When launch() fails/aborts after spawning Chrome, the child process is terminated and its temp dir is removed.
+  const pidDir=await mkdtemp(path.join(process.env.TMPDIR??tmpdir(),'layout-observer-pid-'));
+  const pidFile=path.join(pidDir,'child.pid');
+  const controller=new AbortController();
+  const waitAndAbort=async()=>{
+    const deadline=Date.now()+10_000;
+    while(Date.now()<deadline){
+      try{
+        const n=Number((await readFile(pidFile,'utf8')).trim());
+        if(Number.isInteger(n)&&n>0){
+          controller.abort('startup-cancelled');
+          return n;
+        }
+      }catch{}
+      await new Promise(r=>setTimeout(r,25));
+    }
+    controller.abort('pid-wait-timeout');
+    throw new Error('fake chrome never wrote child.pid');
+  };
+  try{
+    const launchPromise=launch(controller.signal,{
+      chromePath:process.execPath,
+      args:['-e',`const fs=require('node:fs');fs.writeFileSync(process.argv[1]+'.tmp',String(process.pid));fs.renameSync(process.argv[1]+'.tmp',process.argv[1]);setInterval(()=>{},1000);`,pidFile],
+    });
+    const [pid]=await Promise.all([
+      waitAndAbort(),
+      assert.rejects(()=>launchPromise,/chrome start aborted/),
+    ]);
+    assert.ok(Number.isInteger(pid)&&pid>0,'fake chrome recorded its pid');
+    assert.throws(()=>process.kill(pid,0),{code:'ESRCH'},'aborted launch must terminate the started Chrome process');
+  }finally{
+    await rm(pidDir,{recursive:true,force:true});
+  }
+});
 // Two animation frames guarantee Chrome completed a full rendering update (style -> layout ->
 // ResizeObserver -> microtask -> binding call); awaiting the CDP evaluate reply drains every
 // prior Runtime.bindingCalled queued on the FIFO WebSocket.
@@ -184,8 +319,8 @@ const waitForRetire=(connection,observer,label,timeoutMs=5000)=>{
     if(!observer.valid()){clearTimeout(timer);off();resolve();}
   });
 };
-real('MP-11 real Chrome: every layout-changing signal reaches the observer, scrolling alone does not',async()=>{
-  const browser=await launch();
+real('MP-11 real Chrome: every layout-changing signal reaches the observer, scrolling alone does not',async t=>{
+  const browser=await launch(t.signal);
   try{
     const {connection,sessionId,page}=browser;
     await page(`document.body.style.margin='0';document.body.innerHTML='<div style="height:2000px">tall</div>';`);
@@ -224,8 +359,8 @@ real('MP-11 real Chrome: every layout-changing signal reaches the observer, scro
     observer.close();
   }finally{await browser.close();}
 });
-real('MP-11 real Chrome: close disconnects every page-side observer and listener',async()=>{
-  const browser=await launch();
+real('MP-11 real Chrome: close disconnects every page-side observer and listener',async t=>{
+  const browser=await launch(t.signal);
   try{
     const {connection,sessionId,page}=browser;
     await page(`document.body.innerHTML='<p>x</p>'`);
@@ -247,8 +382,8 @@ real('MP-11 real Chrome: close disconnects every page-side observer and listener
     assert.equal(reports.length,0,'no page-side observer fired after close');
   }finally{await browser.close();}
 });
-real('MP-11 real Chrome: an install that throws midway leaves no page-side observer behind',async()=>{
-  const browser=await launch();
+real('MP-11 real Chrome: an install that throws midway leaves no page-side observer behind',async t=>{
+  const browser=await launch(t.signal);
   try{
     const {page}=browser;
     const res=await page(`(()=>{
@@ -263,8 +398,8 @@ real('MP-11 real Chrome: an install that throws midway leaves no page-side obser
     assert.equal((await page(`typeof globalThis.cxbStop`)).result.value,'undefined');
   }finally{await browser.close();}
 });
-real('MP-11 real Chrome: the observer world is invisible to page scripts',async()=>{
-  const browser=await launch();
+real('MP-11 real Chrome: the observer world is invisible to page scripts',async t=>{
+  const browser=await launch(t.signal);
   try{
     const {connection,sessionId,page}=browser;
     const observer=await observeLayout(connection,sessionId,()=>0);
