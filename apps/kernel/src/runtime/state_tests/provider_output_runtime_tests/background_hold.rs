@@ -2955,10 +2955,10 @@ async fn row2840_a_real_refusal_blocks_both_releases_until_the_exact_write_lands
     }
     assert!(
         team.runtime
-            .flush_session_provider_history(&team.room)
+            .flush_provider_history(&team.child_run)
             .await
             .is_err(),
-        "session flush must also fail while leased output is refused"
+        "run flush must keep failing while leased output is refused"
     );
     disk.execute_batch("DROP TRIGGER reject_notification")
         .unwrap();

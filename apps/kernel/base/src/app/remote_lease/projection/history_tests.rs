@@ -2466,25 +2466,21 @@ fn row2840_frozen_pending_delivery_is_never_overwritten_by_another_run() {
         .is_none());
     assert!(app.pending_leased_deliveries.contains_key(&leased.id));
 
-    // Pump commits "run-2"'s frozen delivery durably and delivers its words;
-    // "run-2"'s acknowledged drain also still receives it from durable unacknowledged.
+    // Pump commits "run-2"'s frozen delivery durably without emitting an unnumbered
+    // push (which would double-store on home alongside the retained numbered batch);
+    // "run-2"'s authoritative acknowledged drain then delivers it once under its sequence.
     let pumped = RemoteLeaseRuntime::new(&mut app)
         .pump_leased_runtime_projections()
         .unwrap();
-    assert_eq!(pumped.len(), 1);
-    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &pumped[0].1;
-    let pumped_bytes: Vec<u8> = output_chunks
-        .iter()
-        .flat_map(|row| row.bytes.clone())
-        .collect();
     assert!(
-        String::from_utf8_lossy(&pumped_bytes).contains("frozen run-2 answer"),
-        "expected pump to finish and deliver frozen run-2 answer once writes succeed"
+        pumped.is_empty(),
+        "pump must not emit a frozen Acknowledged batch as an unnumbered relay push"
     );
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
     let sent = RemoteLeaseRuntime::new(&mut app)
         .drain_acknowledged_leased_runtime_projection(&leased.id, "run-2", false, false, 0)
         .unwrap()
-        .expect("frozen run-2 delivery must remain retained for run-2 ack drain");
+        .expect("frozen run-2 delivery must be delivered once by run-2 ack drain");
     let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &sent.event;
     let combined: Vec<u8> = output_chunks
         .iter()
@@ -2603,14 +2599,30 @@ fn row2840_pump_commit_preserves_live_ack_and_new_run_keeps_frozen_delivery() {
     );
     assert!(app.pending_leased_deliveries.contains_key(&leased.id));
 
-    // Disk recovers: pump commits the frozen batch durably and delivers its words.
+    // Disk recovers: pump commits the frozen batch durably into unacknowledged
+    // without emitting a duplicate unnumbered push; "run-prev"'s numbered drain
+    // delivers its words once, and then "run-next" proceeds normally without wedging.
     disk.execute_batch("DROP TRIGGER reject_delivery_save")
         .unwrap();
     let recovered = RemoteLeaseRuntime::new(&mut app)
         .pump_leased_runtime_projections()
         .unwrap();
-    assert_eq!(recovered.len(), 1);
-    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &recovered[0].1;
+    assert!(
+        recovered.is_empty(),
+        "pump must not emit a frozen Acknowledged batch as an unnumbered relay push"
+    );
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+    let prev = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(
+            &leased.id,
+            "run-prev",
+            false,
+            false,
+            first.sequence,
+        )
+        .unwrap()
+        .expect("previous turn's frozen batch must be delivered via numbered drain");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &prev.event;
     let recovered_bytes: Vec<u8> = output_chunks
         .iter()
         .flat_map(|row| row.bytes.clone())
@@ -2619,7 +2631,9 @@ fn row2840_pump_commit_preserves_live_ack_and_new_run_keeps_frozen_delivery() {
         String::from_utf8_lossy(&recovered_bytes).contains("previous turn tail"),
         "expected previous turn's frozen words to be delivered once writes succeed"
     );
-    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+    RemoteLeaseRuntime::new(&mut app)
+        .acknowledge_leased_runtime_projection(&leased.id, prev.sequence)
+        .unwrap();
 
     // Now "run-next" proceeds normally without wedging.
     app.operational_history_store()
@@ -2735,14 +2749,23 @@ fn row2840_stopping_queued_prompt_keeps_frozen_delivery_of_earlier_turn() {
         "stopping a queued prompt must never discard an earlier turn's frozen delivery"
     );
 
-    // Once disk space returns, the earlier turn's words are delivered.
+    // Once disk space returns, pump commits the frozen batch durably without
+    // emitting a duplicate unnumbered push, and "run-prev"'s numbered drain delivers it once.
     disk.execute_batch("DROP TRIGGER reject_delivery_save")
         .unwrap();
     let recovered = RemoteLeaseRuntime::new(&mut app)
         .pump_leased_runtime_projections()
         .unwrap();
-    assert_eq!(recovered.len(), 1);
-    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &recovered[0].1;
+    assert!(
+        recovered.is_empty(),
+        "pump must not emit a frozen Acknowledged batch as an unnumbered relay push"
+    );
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+    let prev = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-prev", false, false, 0)
+        .unwrap()
+        .expect("earlier turn's frozen words must be delivered via numbered drain");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &prev.event;
     let recovered_bytes: Vec<u8> = output_chunks
         .iter()
         .flat_map(|row| row.bytes.clone())
@@ -2817,14 +2840,23 @@ fn row2840_idle_pump_finishes_frozen_delivery_when_live_run_changes() {
     );
     assert!(app.pending_leased_deliveries.contains_key(&leased.id));
 
-    // Once disk space returns, the idle pump finishes and delivers "run-old"'s frozen batch.
+    // Once disk space returns, the idle pump commits "run-old"'s frozen batch durably
+    // without emitting a duplicate unnumbered push, and "run-old"'s numbered drain delivers it once.
     disk.execute_batch("DROP TRIGGER reject_delivery_save")
         .unwrap();
     let recovered = RemoteLeaseRuntime::new(&mut app)
         .pump_leased_runtime_projections()
         .unwrap();
-    assert_eq!(recovered.len(), 1);
-    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &recovered[0].1;
+    assert!(
+        recovered.is_empty(),
+        "pump must not emit a frozen Acknowledged batch as an unnumbered relay push"
+    );
+    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
+    let old = RemoteLeaseRuntime::new(&mut app)
+        .drain_acknowledged_leased_runtime_projection(&leased.id, "run-old", false, false, 0)
+        .unwrap()
+        .expect("old run's frozen words must be delivered via numbered drain");
+    let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = &old.event;
     let recovered_bytes: Vec<u8> = output_chunks
         .iter()
         .flat_map(|row| row.bytes.clone())
@@ -2833,5 +2865,4 @@ fn row2840_idle_pump_finishes_frozen_delivery_when_live_run_changes() {
         String::from_utf8_lossy(&recovered_bytes).contains("old run tail"),
         "expected old run's frozen words to be delivered when writes succeed again"
     );
-    assert!(!app.pending_leased_deliveries.contains_key(&leased.id));
 }

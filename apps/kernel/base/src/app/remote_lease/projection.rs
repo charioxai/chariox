@@ -1507,11 +1507,12 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 return self.drain_leased_runtime_projection(&leased_agent.id, &pending_run, false);
             }
             // Retry committing a frozen Acknowledged batch so it becomes durably retained
-            // in `unacknowledged` and is delivered once writes succeed again, rather than
-            // wedging newer runs or discarding drained inputs silently.
-            return Ok(self
-                .commit_pending_delivery(&leased_agent.id)?
-                .map(|outbound| (outbound.target, outbound.event)));
+            // in `unacknowledged` once writes succeed again, rather than wedging newer runs
+            // or discarding drained inputs silently. Do not emit it as an unnumbered relay
+            // push: the home's authoritative numbered drain will deliver and acknowledge it
+            // once under its durable sequence, avoiding duplicate writes on home.
+            let _ = self.commit_pending_delivery(&leased_agent.id)?;
+            return Ok(None);
         }
         if let Some(run) = self
             .app

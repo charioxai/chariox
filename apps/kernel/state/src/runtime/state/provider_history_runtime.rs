@@ -230,6 +230,7 @@ impl Default for ProviderHistoryAppends {
     }
 }
 pub struct ProviderHistoryLease {
+    run_id: String,
     run: HistoryRun,
     tail: tokio::sync::OwnedMutexGuard<Option<HistoryJob>>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -251,6 +252,7 @@ impl ProviderHistoryAppends {
             .clone();
         let tail = gate.tail.clone().lock_owned().await;
         Ok(ProviderHistoryLease {
+            run_id: run_id.to_owned(),
             run: gate,
             tail,
             permit,
@@ -267,6 +269,7 @@ impl ProviderHistoryAppends {
         #[cfg(any(test, feature = "test-support"))]
         let previous_job_id = previous.as_ref().map(|previous| previous.id());
         let permit = lease.permit;
+        let run_id = lease.run_id;
         let run = lease.run;
         #[cfg(any(test, feature = "test-support"))]
         let job_probe = write_probe.clone();
@@ -292,10 +295,10 @@ impl ProviderHistoryAppends {
                     probe.released_signal.notify_one();
                 }
             }
-            let leased = entries
-                .first()
-                .and_then(|item| item.context.provider_run_id.as_deref())
-                .is_some_and(|run_id| owned.provider_run_projection.is_leased_provider_run(run_id));
+            let leased = owned
+                .provider_run_projection
+                .is_leased_provider_run(&run_id);
+            let had_retained_refusal = run.has_refusal();
             let run_for_write = run.clone();
             let current =
                 tokio::task::spawn_blocking(move || run_for_write.write(&owned, entries, leased))
@@ -303,10 +306,11 @@ impl ProviderHistoryAppends {
                     .map_err(|e| history_task_error(e.to_string()));
             drop(permit);
             current??;
-            // A successful successor included its predecessor's refused rows.
+            // A successful successor included its predecessor's retained refused rows.
             match previous_error {
-                None | Some(DaemonError::StorageFull { .. }) => Ok(()),
-                Some(_) if leased && !run.has_refusal() => Ok(()),
+                None => Ok(()),
+                Some(DaemonError::StorageFull { .. }) => Ok(()),
+                Some(_) if had_retained_refusal && !run.has_refusal() => Ok(()),
                 Some(error) => Err(error),
             }
         });
@@ -397,8 +401,7 @@ impl ProviderHistoryAppends {
             // A producer cannot overtake this barrier while its tail is awaited.
             let mut tail = gate.tail.lock().await;
             // Only the provider pump retries a refused transaction. A reader
-            // fences earlier appends, then reads the committed prefix (except
-            // for leased runs, where refused output must stay an error until saved).
+            // fences earlier appends, then reads the committed prefix.
             if let Some(owned) = owned.filter(|_| tail.is_none() && gate.has_refusal()) {
                 let owned = owned.clone();
                 let run = gate.clone();
@@ -413,13 +416,9 @@ impl ProviderHistoryAppends {
                 tail.take();
                 match result {
                     Err(DaemonError::StorageFull { .. })
-                        if owned.is_none() && gate.has_refusal() && !gate.has_leased_refusal() => {}
+                        if owned.is_none() && gate.has_refusal() => {}
                     other => other?,
                 }
-            } else if owned.is_none() && gate.has_leased_refusal() {
-                return Err(history_task_error(
-                    "Could not save leased worker output. Check disk space before retrying.".into(),
-                ));
             }
         }
         Ok(())
@@ -596,11 +595,12 @@ mod tests {
             Err(DaemonError::StorageFull { volume: None })
         }));
         drop(lease);
-        // Leased refusals must fail on both session-flush (owned = None) and flush_all,
-        // even after the first job is awaited, until the refused batch is actually saved.
-        assert!(appends.flush_run("run", None).await.is_err());
+        // Readers (`owned = None`) fence and read the committed prefix even while
+        // StorageFull is pending (#4765), while `flush_all` (and `flush_provider_history`)
+        // keep failing until the refused leased batch is actually saved.
+        assert!(appends.flush_run("run", None).await.is_ok());
         assert!(appends.flush_all().await.is_err());
-        assert!(appends.flush_run("run", None).await.is_err());
+        assert!(appends.flush_all().await.is_err());
 
         // Non-leased StorageFull refusals keep #4765's reader-friendly session-flush behavior.
         let mut local = appends.reserve("local-run").await.unwrap();
