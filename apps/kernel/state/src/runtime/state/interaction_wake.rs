@@ -467,6 +467,10 @@ impl KernelRuntimeOwnedState {
             && resolution.status == "answered"
             && resolution.choice_id.as_deref() == Some("secret");
         let has_username = stored && resolution.site_login;
+        let answerer_user_id = answerer.and_then(|a| a.user_id.as_deref()).or(caller);
+        let answered_by_guest = resolution.status == "answered"
+            && answerer_user_id
+                .is_some_and(|uid| !self.config_projection.is_the_kernel_owners_login(uid));
         self.durable_state_store
             .agent_lifecycle(Operation::WakeOccurred {
                 id: wake.id.clone(),
@@ -481,11 +485,14 @@ impl KernelRuntimeOwnedState {
                         "credential_id": secret_entry,
                         "stored": stored,
                         "answered_by": answerer.map(|a| a.caller_id.as_str()).or(caller),
-                        "user_id": answerer.and_then(|a| a.user_id.as_deref()).or(caller),
+                        "user_id": answerer_user_id,
                         "agent_id": answerer.and_then(|a| a.metaagent_id.as_deref()),
                         "client_id": answerer.map(|a| a.client_id.as_deref().unwrap_or(&a.caller_id)),
                         "connection_class": answerer.and_then(|a| a.connection_class),
                     });
+                    if answered_by_guest {
+                        payload["for_a_guest"] = true.into();
+                    }
                     if has_username {
                         payload["has_username"] = true.into();
                     }

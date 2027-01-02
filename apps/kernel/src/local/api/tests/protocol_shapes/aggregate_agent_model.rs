@@ -25,7 +25,7 @@ fn mp08_mp10_mp11_aggregate_agent_model_protocol_snapshot_and_hash() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "070cc23a6634473eedb6102bc6bff8f621fb3e8ca49f64c22984c2fed3a74afe"
+        "0f535644aef93e2ace3589785f6afec2174fee7a033ed557e240ddfe62a0c94f"
     );
     for wire in snapshot["requests"].as_array().unwrap() {
         let typed: LocalDaemonRequest = serde_json::from_value(wire.clone()).unwrap();

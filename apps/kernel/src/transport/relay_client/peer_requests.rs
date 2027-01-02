@@ -1742,6 +1742,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     provider_run_id,
                     attachment_id,
                     data_base64,
+                    for_a_guest,
                 } => {
                     let sent = router
                         .relay_send_leased_native_provider_input(
@@ -1749,6 +1750,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                             &provider_run_id,
                             &attachment_id,
                             &data_base64,
+                            for_a_guest,
                         )
                         .await;
                     match sent {

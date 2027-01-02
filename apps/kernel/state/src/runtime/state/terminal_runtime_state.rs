@@ -176,6 +176,7 @@ impl KernelRuntimeState {
                                     provider_run_id: worker_provider_run_id,
                                     attachment_id: attachment_id.clone(),
                                     data_base64: data_base64.to_string(),
+                                    for_a_guest: is_guest_attachment,
                                 },
                                 crate::transport::relay_ports::PeerRequestTimeout::ConfigDefault,
                                 Some(&authorize),

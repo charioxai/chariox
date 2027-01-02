@@ -188,6 +188,7 @@ async fn check_lease_release(fixture: &LiveWorker) {
             provider_run_id: runs[2].id().to_string(),
             attachment_id: "lease-release-drill".to_string(),
             data_base64: "b2sK".to_string(),
+            for_a_guest: false,
         },
     )
     .await;

@@ -222,6 +222,7 @@ pub(crate) async fn send_relay_leased_native_provider_input(
     provider_run_id: &str,
     attachment_id: &str,
     data_base64: &str,
+    for_a_guest: bool,
 ) -> Result<usize, DaemonError> {
     runtime_state
         .send_relay_leased_native_provider_input(
@@ -229,6 +230,7 @@ pub(crate) async fn send_relay_leased_native_provider_input(
             provider_run_id,
             attachment_id,
             data_base64,
+            for_a_guest,
         )
         .await
 }

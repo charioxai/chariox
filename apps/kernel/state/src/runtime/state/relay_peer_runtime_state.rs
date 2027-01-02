@@ -719,14 +719,45 @@ impl KernelRuntimeState {
         provider_run_id: &str,
         attachment_id: &str,
         data_base64: &str,
+        for_a_guest: bool,
     ) -> Result<usize, DaemonError> {
         let leased_agent_id = leased_agent_id.to_string();
         let provider_run_id = provider_run_id.to_string();
         let attachment_id = attachment_id.to_string();
         let data_base64 = data_base64.to_string();
+        let owned = self.owned.clone();
         self.with_app_side_effect(move |app| {
             let mut runtime = RemoteLeaseRuntime::new(app);
             runtime.consume_leased_agent_authorization(&leased_agent_id)?;
+            if for_a_guest {
+                if let Some(leased) = app.leased_agents.get(&leased_agent_id).cloned() {
+                    let backing_session =
+                        owned.session_store.get_session(&leased.backing_session_id);
+                    let now = crate::session::unix_epoch_ms();
+                    if let Ok(session_ref) = backing_session {
+                        let _ = owned.prompt_state_owner.mark_turn_written_by(
+                            &session_ref,
+                            &leased.backing_agent_id,
+                            Ok((crate::session::PromptWriter::Guest, None)),
+                            now,
+                        );
+                    }
+                    owned
+                        .provider_store
+                        .write()
+                        .set_agent_took_guest_words_since_owner_turn(
+                            &leased.backing_session_id,
+                            &leased.backing_agent_id,
+                            true,
+                        );
+                    app.providers.set_agent_took_guest_words_since_owner_turn(
+                        &leased.backing_session_id,
+                        &leased.backing_agent_id,
+                        true,
+                    );
+                }
+            }
+            let mut runtime = RemoteLeaseRuntime::new(app);
             runtime.send_leased_native_provider_input(
                 &leased_agent_id,
                 &provider_run_id,

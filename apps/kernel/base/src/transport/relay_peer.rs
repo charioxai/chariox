@@ -305,7 +305,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
 /// Peer 506 (local 1169, rows 2773, 2775, 2776, 2823, 2852, 2853): `for_a_guest` on leased prompt submission and steering, and `works_for_a_guest` on execution lease creation.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 506;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 511;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1492,6 +1492,7 @@ pub enum RelayPeerRequest {
         provider_run_id: String,
         attachment_id: String,
         data_base64: String,
+        for_a_guest: bool,
     },
     ResizeLeasedProviderTerminal {
         leased_agent_id: String,
@@ -2745,7 +2746,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "e16d18da3a3fb322b418c8bde39ffce42f200d3141af126c26f046b1e0eee129",
+            "f95219cae010e429b45c44ef0702db0fc1f631cd5cee7c9f2ef07a9b8b5d67b1",
         );
     }
 
@@ -3765,5 +3766,32 @@ mod run_agent_command_shapes {
             "actor":{"kind":"agent","agent_id":"agent-2"},"operation":{"operation":"exec_list"}})
         )
         .is_err());
+    }
+
+    #[test]
+    fn send_leased_native_provider_input_pins_for_a_guest_bool() {
+        for flag in [true, false] {
+            let request = serde_json::json!({
+                "kind": "send_leased_native_provider_input",
+                "leased_agent_id": "leased-1",
+                "provider_run_id": "run-1",
+                "attachment_id": "att-1",
+                "data_base64": "b2sK",
+                "for_a_guest": flag,
+            });
+            let typed: RelayPeerRequest = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(typed).unwrap(), request);
+        }
+        assert!(
+            serde_json::from_value::<RelayPeerRequest>(serde_json::json!({
+                "kind": "send_leased_native_provider_input",
+                "leased_agent_id": "leased-1",
+                "provider_run_id": "run-1",
+                "attachment_id": "att-1",
+                "data_base64": "b2sK",
+            }))
+            .is_err(),
+            "missing for_a_guest must be rejected"
+        );
     }
 }
