@@ -56,6 +56,7 @@ const shell = ".terminal-os[data-look] :is(.shell, .call-layer)"
 // Locked phone mounts dialog.call-layer directly under .terminal-os (outside .shell), so every call-screen rule matches both.
 const callSurface = ":is(.shell .phone-incall, .call-layer .phone-incall, .shell [data-agent-call-fullscreen], .call-layer[data-agent-call-fullscreen])"
 export const conversationMaterial = `
+.terminal-os .incoming-call-screen-caller + small { font-variant-numeric: tabular-nums; }
 ${shell} :is(.phone-incall-primary,.incoming-call-screen-actions):not(.phone-conversation-actions) > button {
   min-height: calc(56 * var(--px));
   height: auto;
