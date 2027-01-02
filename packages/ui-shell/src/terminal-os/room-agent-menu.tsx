@@ -13,11 +13,11 @@ import { ActionControl } from "./action-control.js"
 import { DeleteAgentConfirm, useRunningAgentsForDelete } from "./delete-agent-confirm.js"
 import { useOutsidePressDismiss } from "./dismiss-gesture.js"
 import { Icon } from "./icon.js"
+import { PhoneSheet } from "./phone-sheet.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
 import { isPhoneSheetMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
-import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import "./press-styles.js"
 
 const edge = 8
@@ -71,11 +71,6 @@ function usePlaced(menu: React.RefObject<HTMLElement | null>, anchor: HTMLElemen
     view.addEventListener("resize", onWindowResize)
     return () => { detachDesktop(); view.removeEventListener("resize", onWindowResize) }
   }, [anchor, menu, below])
-}
-
-function MenuPhoneBack({ onBack }: { readonly onBack: () => void }) {
-  usePhoneScreenBack(onBack)
-  return null
 }
 
 export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, agent, transcripts, anchor, hide, onClose }: {
@@ -143,24 +138,25 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
     return <AgentInstructionsEditor navigator={navigator} target={target} name={agent.name} host={host} onClose={() => { onClose(); anchor.focus() }} />
   }
   return createPortal(<>
-    {compact && !confirmingDelete && !editingInstructions ? <MenuPhoneBack onBack={() => { if (openedRef.current) setOpened(false); else onClose() }} /> : null}
     <div ref={menu} className="provider-menu agent-options-menu agent-row-options-menu room-agent-menu" role="menu" aria-label={`${agent.name} options`}>
+      <PhoneSheet back={() => { if (openedRef.current) setOpened(false); else onClose() }} opener={anchor} deferFocus={compact} />
       <div className="agent-option-list">
         <ActionControl action="agent.setting"><MenuRow className="agent-management-option" ref={configuration} role="menuitem" data-action="agent-configuration" aria-haspopup="menu" aria-expanded={opened} autoFocus={!compact} onClick={() => setOpened(true)} onPointerEnter={() => setOpened(true)}><span>Configuration</span><Icon name="chevron" /></MenuRow></ActionControl>
         {hide ? <ActionControl action="room.agent_hide"><MenuRow className="agent-management-option" role="menuitem" data-action="hide-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={() => { hide(); onClose() }}><span>Hide</span><Icon name="eye-closed" /></MenuRow></ActionControl> : null}
         <ActionControl action="room.agent_delete"><MenuRow className="agent-management-option agent-delete-option" role="menuitem" data-action="delete-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={remove}><span>Delete</span><Icon name="trash" /></MenuRow></ActionControl>
       </div>
     </div>
-    {opened && configuration.current ? <ConfigurationMenu navigator={navigator} target={target} anchor={configuration.current} reference={submenu} name={agent.name} controls={controls} onEditInstructions={() => { controls.close(); setEditingInstructions(true) }} /> : null}
+    {opened && configuration.current ? <ConfigurationMenu navigator={navigator} target={target} anchor={configuration.current} reference={submenu} name={agent.name} controls={controls} onBack={() => setOpened(false)} onEditInstructions={() => { controls.close(); setEditingInstructions(true) }} /> : null}
   </>, host)
 })
 
-const ConfigurationMenu = memo(function ConfigurationMenu({ navigator, target, anchor, reference, name, controls, onEditInstructions }: { readonly navigator: Navigator; readonly target: AgentRef; readonly anchor: HTMLElement; readonly reference: React.RefObject<HTMLDivElement | null>; readonly name: string; readonly controls: ReturnType<typeof useAgentSettings>; readonly onEditInstructions: () => void }) {
+const ConfigurationMenu = memo(function ConfigurationMenu({ navigator, target, anchor, reference, name, controls, onBack, onEditInstructions }: { readonly navigator: Navigator; readonly target: AgentRef; readonly anchor: HTMLElement; readonly reference: React.RefObject<HTMLDivElement | null>; readonly name: string; readonly controls: ReturnType<typeof useAgentSettings>; readonly onBack: () => void; readonly onEditInstructions: () => void }) {
   const compact = useCompact()
   usePlaced(reference, anchor, false)
   useFastTouchTap(reference, compact, ".agent-option-row", ".provider-menu, .agent-option-list")
   return (
     <div ref={reference} className="provider-menu agent-options-menu agent-row-options-menu room-agent-configuration" role="menu" aria-label={`${name} configuration`}>
+      <PhoneSheet back={onBack} opener={anchor} deferFocus={compact} />
       <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={controls} menu /><AgentInstructionsOption navigator={navigator} target={target} onEdit={onEditInstructions} onEnter={controls.close} /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={controls.close} otherOpen={controls.open !== null} /></div>
       <AgentChoices settings={controls} hover />
     </div>

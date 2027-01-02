@@ -227,3 +227,47 @@ test("3405 / 3286 narrow and wide Room panels render the exact same agent row pa
     assert.doesNotMatch(panel.textContent ?? "", /Waiting for|check CI build/, `${label} panel must not show wait text`)
   }
 })
+
+test("3405 press-and-hold menu on a narrow screen opens as a phone bottom sheet and never stands at the top corner", async t => {
+  const executablePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"]
+    .find((path): path is string => Boolean(path && existsSync(path)))
+  if (!executablePath) {
+    if (process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.CI === "true") assert.fail("Chromium required")
+    return t.skip("Chromium unavailable")
+  }
+  const { phoneWorkSheetStyles } = await import("./phone-work-sheet-styles.js")
+  const shell = await mount(t, { compact: true, beforeStart: ({ kernel }) => {
+    kernel.unread = false
+    kernel.place = { branch: "main", repository: "ready" }
+    kernel.moreAgents = ["builder", "deployer"]
+  } })
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  await shell.click("[data-phone-window-menu]")
+  const targetRow = await appears(() => shell.doc.querySelector<HTMLElement>('[data-room-agent="deployer"]'), "Room panel shows lower agent row")
+  await act(async () => {
+    const down = new shell.doc.defaultView!.Event("pointerdown", { bubbles: true, cancelable: true })
+    Object.assign(down, { pointerType: "touch", pointerId: 12, clientX: 120, clientY: 520 })
+    targetRow.dispatchEvent(down)
+  })
+  await new Promise(resolve => setTimeout(resolve, 480))
+  await act(async () => {
+    const up = new shell.doc.defaultView!.Event("pointerup", { bubbles: true, cancelable: true })
+    Object.assign(up, { pointerType: "touch", pointerId: 12, clientX: 120, clientY: 520 })
+    targetRow.dispatchEvent(up)
+    targetRow.click()
+  })
+  const menuEl = await appears(() => shell.doc.querySelector<HTMLElement>(".room-agent-menu"), "Press-and-hold opens RoomAgentMenu")
+  assert.equal(menuEl.hasAttribute("data-phone-sheet"), true, "RoomAgentMenu on narrow screens must be marked as a phone sheet")
+
+  const { chromium } = await import("playwright-core")
+  const browser = await chromium.launch({ executablePath, args: ["--no-sandbox", "--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, reducedMotion: "reduce" })
+  const styles = [...shell.doc.head.querySelectorAll("style")].map(node => node.outerHTML).join("")
+  await page.setContent(`<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>${terminalOsStyles}${phoneShellStyles}${phoneWorkSheetStyles}</style>${styles}</head>${shell.doc.body.outerHTML}</html>`)
+  const box = await page.locator(".room-agent-menu").boundingBox()
+  assert.ok(box, "RoomAgentMenu renders visibly on 390x844")
+  assert.ok(box.y > 400, `phone agent row menu must open as a bottom sheet, never in the top corner: got y=${box.y}`)
+  assert.ok(box.y + box.height >= 830, `phone agent row menu must sit at the bottom edge of the 844px screen: got bottom=${box.y + box.height}`)
+})
