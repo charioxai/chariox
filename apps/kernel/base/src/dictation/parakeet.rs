@@ -265,6 +265,9 @@ impl SpeechEngine for Parakeet {
             None => self.start(model, stops)?,
         };
         let spans = decode_spans_for_languages(samples, languages);
+        let _boost = self
+            .cores
+            .boost_pid_for_decode(worker.child.id(), samples.len());
         let text = decode_spans(&mut worker, samples, &spans).map_err(|_| {
             "Phone speech recognition stopped. Retry or reinstall the phone speech runtime."
                 .to_string()

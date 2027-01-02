@@ -283,10 +283,8 @@ impl SpeechEngine for WhisperEngine {
         };
         let initial_prompt = super::hints::whisper_initial_prompt(hints);
         let context = self.context(model)?;
-        let _held = self.cores.hold_this_thread();
-        let threads = self
-            .cores
-            .threads()
+        let (_held, decode_threads) = self.cores.hold_this_thread_for_decode(trimmed.len());
+        let threads = decode_threads
             .min(std::thread::available_parallelism().map_or(2, |count| count.get()))
             .max(1);
         let max_audio_ctx = context.model_n_audio_ctx();
