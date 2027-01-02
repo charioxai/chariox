@@ -28,7 +28,7 @@ import { useCompact } from "./use-compact.js"
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { VaultUnlockForm } from "./vault-unlock-form.js"
 import { PaymentDetail } from "./payment-approval-card.js"
-import { AppConfirmationDetail, AppConfirmationSummary } from "./app-confirmation-card.js"
+import { AppConfirmationDetail, AppConfirmationSummary, hasAppConfirmationSummary } from "./app-confirmation-card.js"
 import { CommandApprovalBody } from "./command-approval-body.js"
 import { readPromptFiles } from "./prompt-attachments.js"
 
@@ -275,6 +275,7 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
         const unlock = vaultUnlockOptions(interaction)
         const tabId = interaction.browserTabId ?? interaction.browserRegion?.tab_id
         const confirming = interaction.appConfirmation
+        const hasInlinePreview = Boolean(confirming && hasAppConfirmationSummary(confirming))
         const baseConfirmTitle = confirming ? interaction.title : ""
         const subAsker = askedBy?.(interaction) ?? null
         const confirmTitle = confirming && subAsker && !baseConfirmTitle.includes(subAsker) ? `${subAsker} · ${baseConfirmTitle}` : baseConfirmTitle
@@ -300,7 +301,7 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
           || interaction.customChoice,
         )
         return (
-          <article key={interaction.id} ref={el => { if (el) ownerDocRef.current = el.ownerDocument }} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-work-choice={hasWorkChoice ? "true" : undefined} data-has-inline-reply={hasInlineReply ? "true" : undefined} data-has-inline-preview={confirming ? "true" : undefined} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
+          <article key={interaction.id} ref={el => { if (el) ownerDocRef.current = el.ownerDocument }} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-work-choice={hasWorkChoice ? "true" : undefined} data-has-inline-reply={hasInlineReply ? "true" : undefined} data-has-inline-preview={hasInlinePreview ? "true" : undefined} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
             <span className="work-kind">{kind}</span>
             <ActionControl action="interaction.answer"><button type="button" className="work-copy" data-action="read-interaction" title={shortenedMessage ? interaction.message : undefined} data-tooltip={!shortenedMessage ? (words ?? commandText ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`) : undefined} data-tooltip-overflow={!shortenedMessage ? "span" : undefined} aria-label={`${words ?? commandText ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`}. Read it`} onClick={() => read(interaction)}>
               <span role={failed ? "alert" : undefined}>{failed ?? words ?? (commandApproval ? <>{who(interaction)}{interaction.title ? `${interaction.title} ` : ""}<code className="inline">{commandApproval.command}</code>{commandApproval.extra ? ` · ${commandApproval.extra}` : ""}</> : null)}</span>

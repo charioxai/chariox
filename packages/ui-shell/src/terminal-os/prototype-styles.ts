@@ -279,7 +279,8 @@ export const prototypeStyles = `
 .terminal-os .prompt-bar { grid-area: prompt; z-index: var(--z-chrome); display: flex; flex-direction: column; justify-content: flex-end; gap: calc(var(--density-pad-block) / 2); min-width: 0; padding: var(--size-7) var(--size-9); border-top: var(--rule); background: var(--chrome); backdrop-filter: blur(var(--size-20)); }
 .terminal-os .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, .phone-folded-voice, style) { display: none; }
 .terminal-os .agent-work-stack { container-type: inline-size; display: grid; min-width: 0; min-height: 0; max-height: 50%; flex: 0 1 auto; grid-auto-rows: minmax(var(--size-30), auto); gap: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: 0; border-top: var(--rule); scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; scrollbar-width: thin; }
-.terminal-os .agent-work-stack[data-has-work-choice="true"] { grid-auto-rows: max-content; align-content: start; max-height: 65%; }
+.terminal-os .agent-work-stack[data-has-work-choice="true"] { display: flex; flex-direction: column; max-height: 65%; }
+.terminal-os .agent-work-stack[data-has-work-choice="true"] > :is(.agent-work-item, .pane-work-status) { flex: 0 0 auto; }
 .terminal-os .agent-pane.pane-active .agent-work-stack { background: var(--pane-active-surface); }
 .terminal-os :is(.agent-work-item, .pane-work-status) { display: grid; min-width: 0; align-items: center; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--density-gap); overflow: hidden; border: 0; border-bottom: var(--rule); border-bottom-color: color-mix(in srgb, var(--line) 65%, transparent); border-radius: 0; padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-pad-inline) + var(--density-pad-block)); background: var(--panel); color: var(--ink); }
 .terminal-os :is(.agent-work-item, .pane-work-status):last-child { border-bottom: 0; }
