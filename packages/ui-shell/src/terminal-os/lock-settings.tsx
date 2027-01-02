@@ -464,14 +464,14 @@ export const LockSettingsPage = memo(function LockSettingsPage({
               <ActionButton kind="secondary" disabled={lock.busy} onClick={closeSheet}>
                 Cancel
               </ActionButton>
-              <button
+              <ActionButton
+                kind={sheet === "clear" ? "danger" : "inverted"}
                 type="submit"
-                className={sheet === "clear" ? "button-danger" : "button-inverted"}
                 data-action="lock-pin-submit"
                 disabled={lock.busy}
               >
                 {lock.busy ? "Saving…" : sheet === "clear" ? "Remove PIN" : sheet === "change" ? "Save PIN" : "Set PIN"}
-              </button>
+              </ActionButton>
             </div>
           </form>
         </Overlay>

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Vault passphrase popup: the shared unlock form in an overlay, naming the machine whose Vault it opens. A machine with no Vault gets the creation form instead, with a button for each other open Vault to reuse its passphrase.
 // A refusal shows inside the popup and leaves the field empty and focused.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 
 import { copyWording, type UnlockOutcome, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
@@ -42,10 +43,10 @@ export const VaultUnlockPopup = memo(function VaultUnlockPopup({ machine, option
     setNotice(outcome.message); setBusy(false)
   }
   const close = () => { dismissed.current = true; onClose() }
-  const cancel = <button type="button" className="button-secondary" data-vault-cancel onClick={close}>Cancel</button>
+  const cancel = <ActionButton kind="secondary" data-vault-cancel onClick={close}>Cancel</ActionButton>
   const form = creation
     ? <VaultUnlockForm label={copyWording.create.label(machine)} action={copyWording.create.action} busy={busy} notice={notice} focus={!compact || notice !== null} create={{ confirm: copyWording.create.confirm, mismatch: copyWording.create.mismatch, onCreate: passphrase => void settle(creation.create(passphrase)) }}>
-      {creation.sources.map(source => <button key={source.machine} type="button" className="button-secondary" data-vault-same-passphrase title={copyWording.create.samePassphrase(source.machine)} disabled={busy} onClick={() => void settle(source.use())}><span>{copyWording.create.samePassphrase(source.machine)}</span></button>)}
+      {creation.sources.map(source => <ActionButton key={source.machine} kind="secondary" data-vault-same-passphrase title={copyWording.create.samePassphrase(source.machine)} disabled={busy} onClick={() => void settle(source.use())}><span>{copyWording.create.samePassphrase(source.machine)}</span></ActionButton>)}
       {cancel}
     </VaultUnlockForm>
     : <VaultUnlockForm options={options} label={label} action={copyWording.panelUnlock.action} busy={busy} notice={notice} focus={!compact || notice !== null} onUnlock={(passphrase, duration) => void settle(unlock(passphrase, duration))}>

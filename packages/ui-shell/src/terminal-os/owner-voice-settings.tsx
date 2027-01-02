@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's own voice on calls from their number (Settings -> Voice), off until they record it.
+import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { DictationRecorderError, type DictationRecorder, type DictationRecording, type OutlineKernel } from "@chariox/terminal-domain"
 import { dictationMessage } from "@chariox/terminal-domain/dictation"
@@ -103,11 +104,11 @@ export const OwnerVoiceSettings = memo(function OwnerVoiceSettings({ voice, micr
     <div className="status-row" role="status"><Icon name="mic" /><span>{said}</span></div>
     <div className="dialog-actions">
       {phase === "recording" ? <>
-        <button type="button" className="button-secondary" data-action="cancel-owner-voice" onClick={cancel}>Cancel</button>
-        <button type="button" className="button-inverted" data-action="save-owner-voice" disabled={left > 0} onClick={save}>Save</button>
+        <ActionButton kind="secondary" data-action="cancel-owner-voice" onClick={cancel}>Cancel</ActionButton>
+        <ActionButton kind="inverted" data-action="save-owner-voice" disabled={left > 0} onClick={save}>Save</ActionButton>
       </> : <>
-        {recordedAtMs === null ? null : <button type="button" className="button-danger" data-action="delete-owner-voice" disabled={phase !== "idle"} onClick={() => { setFailure(null); void change(() => voice.deleteOwnerVoice(kernel.id)) }}>Delete my voice</button>}
-        <button type="button" className="button-inverted" data-action="record-owner-voice" disabled={phase !== "idle" || !microphone} onClick={() => { void start() }}>{recordedAtMs === null ? "Record my voice" : "Record again"}</button>
+        {recordedAtMs === null ? null : <ActionButton kind="danger" data-action="delete-owner-voice" disabled={phase !== "idle"} onClick={() => { setFailure(null); void change(() => voice.deleteOwnerVoice(kernel.id)) }}>Delete my voice</ActionButton>}
+        <ActionButton kind="inverted" data-action="record-owner-voice" disabled={phase !== "idle" || !microphone} onClick={() => { void start() }}>{recordedAtMs === null ? "Record my voice" : "Record again"}</ActionButton>
       </>}
     </div>
   </div>

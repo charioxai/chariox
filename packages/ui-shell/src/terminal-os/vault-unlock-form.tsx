@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Vault form every unlock and creation uses, including the agent card popup: the passphrase, how long the Vault stays open, and Unlock.
 // A machine with no Vault gets the same form with a second passphrase field and no duration. The passphrase is read once on submit and the field is cleared at once.
+import { ActionButton } from "../design-system/ActionButton.js"
+import { SelectField } from "../design-system/SelectField.js"
 import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 
 import { copyWording, vaultUnlockDurationKey, vaultUnlockDurationLabel, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
@@ -51,13 +53,13 @@ export const VaultUnlockForm = memo(function VaultUnlockForm({ label, action, bu
         <input ref={field} className="ui-input" type="password" autoComplete="off" maxLength={512} data-autofocus={focus ? true : undefined} disabled={busy} onChange={() => setValidation(null)} /></label>
       {step.create ? <label className="work-editor-field"><span>{step.create.confirm}</span>
         <input ref={again} className="ui-input" type="password" autoComplete="off" maxLength={512} data-vault-confirm disabled={busy} onChange={() => setValidation(null)} /></label> : <label className="work-editor-field"><span>Keep it unlocked</span>
-        <select className="ui-select" value={chosen} disabled={busy} data-vault-unlock-duration onChange={event => setChosen(event.currentTarget.value)}>
+        <SelectField value={chosen} disabled={busy} data-vault-unlock-duration onChange={event => setChosen(event.currentTarget.value)}>
           {step.options.durations.map(duration => <option key={vaultUnlockDurationKey(duration)} value={vaultUnlockDurationKey(duration)}>{vaultUnlockDurationLabel(duration)}</option>)}
-        </select></label>}
+        </SelectField></label>}
       <p className="workflow-settings-notice error" role={alertNotice ? "alert" : undefined}>{alertNotice ?? "\u00a0"}</p>
       <footer className="dialog-actions">
         {children}
-        <button type="submit" className="button-inverted" disabled={busy}>{action}</button>
+        <ActionButton kind="inverted" type="submit" disabled={busy}>{action}</ActionButton>
       </footer>
     </form>
   )
