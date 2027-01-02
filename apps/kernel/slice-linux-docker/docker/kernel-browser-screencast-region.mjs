@@ -274,10 +274,11 @@ export async function tryDirectVideoRegion(host,command,scope,signal){
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions)return null;
  const {kind,...reference}=target,codec=regionCodecs.find(value=>command.codecs.includes(value));
  if(!codec)return null;
- const taintKey=`${reference.document_id}:${reference.region_id}`;
  const mstream=host.mirror.v2.regions.mirror?.service?.require?.(reference.mirror_subscription_id,scope,generation);
+ const taintKey=`${reference.mirror_subscription_id}:${mstream?.resetAt??0}:${reference.document_id}:${reference.region_id}`;
  const attrSeq=mstream?.attrSequence?.get?.(reference.region_id)??0;
- if(host.directVideoTainted?.get(taintKey)===attrSeq)return null;
+ const taintStamp=`${attrSeq}:${mstream?.videoReadyGen??0}`;
+ if(host.directVideoTainted?.get(taintKey)===taintStamp)return null;
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
  let source,stream,encoder=null;
  try{
@@ -331,13 +332,16 @@ export async function tryDirectVideoRegion(host,command,scope,signal){
   if(!await candidate.start()){
    if(candidate.declineReason==='tainted_or_unreadable'){
     host.directVideoTainted??=new Map();
-    if(host.directVideoTainted.size>=64)host.directVideoTainted.delete(host.directVideoTainted.keys().next().value);
-    host.directVideoTainted.set(taintKey,attrSeq);
+    if(host.directVideoTainted.size>=64&&!host.directVideoTainted.has(taintKey))host.directVideoTainted.delete(host.directVideoTainted.keys().next().value);
+    host.directVideoTainted.set(taintKey,taintStamp);
+   } else {
+    host.directVideoTainted?.delete(taintKey);
    }
    await candidate.close().catch(()=>{});
    await lease.close();
    return null;
   }
+  host.directVideoTainted?.delete(taintKey);
   source=candidate;
   assertNotCancelled(signal);
   encoder=new DirectVideoEncoder(candidate,{bitrate:command.bitrate});
@@ -345,7 +349,7 @@ export async function tryDirectVideoRegion(host,command,scope,signal){
   if(fullElementDirect){
    const curR=lease.currentRect?.()??lease.rect;
    const curDirect=typeof lease.directElement==='function'?lease.directElement():null;
-   directCurrentlyClipped=Boolean(curDirect?.clipped);
+   directCurrentlyClipped=curDirect?Boolean(curDirect.clipped):true;
    if(!directCurrentlyClipped)updateCropOrigin(curR.x*motion,curR.y*motion);
   }
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
