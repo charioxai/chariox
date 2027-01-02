@@ -80,6 +80,7 @@ export const phoneWorkSheetStyles = `
   .terminal-os .phone-sheet-controls { position: sticky; top: 0; display: flex; align-items: center; min-height: var(--touch-target); padding-top: var(--density-pad-inline); z-index: var(--z-lifted); background: var(--panel); touch-action: none; }
   .terminal-os .phone-sheet-controls[data-has-back="true"]::before { content: ""; position: absolute; top: var(--density-radius); left: calc(50% - 1.125rem); width: 2.25rem; height: var(--density-pad-block); background: color-mix(in srgb, var(--muted) 42%, transparent); border-radius: var(--density-pad-block); }
   .terminal-os .phone-sheet-controls:not([data-has-back="true"]) { display: none; }
+  .terminal-os [data-phone-sheet] > .phone-sheet-controls:not([data-has-back="true"]) + * { padding-top: calc(var(--density-gap) * 2); }
   .terminal-os [data-wait-detail] .ap-step-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); }
   .terminal-os [data-wait-detail] .ap-wait-stop { min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-tree-row { height: auto; min-height: var(--touch-target); }
