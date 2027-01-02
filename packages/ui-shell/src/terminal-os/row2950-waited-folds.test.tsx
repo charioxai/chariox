@@ -101,12 +101,12 @@ test("row 2950: finished wait ('Waited 14 min 58 s · woken by its source event'
   const toggle = doc.querySelector<HTMLElement>(".ap-run [aria-expanded]")
   assert.ok(toggle, "finished wait renders behind a collapsed CallRun disclosure")
   assert.equal(toggle.getAttribute("aria-expanded"), "false")
-  assert.equal(doc.querySelector(".ap-run.failed"), null, "finished wait must not turn the folded run red")
+  assert.ok(doc.querySelector(".ap-run.failed") === null, "finished wait must not turn the folded run red")
 
   await act(async () => { toggle.click() })
   assert.equal(toggle.getAttribute("aria-expanded"), "true")
   assert.match(doc.body.textContent ?? "", /Waited 14 min 58 s · woken by its source event/, "opening 'Called 1 tool' reveals the wait title")
-  assert.equal(doc.querySelector('[data-action="cancel-wait"]'), null, "finished wait inside opened group has no remove button")
+  assert.ok(doc.querySelector('[data-action="cancel-wait"]') === null, "finished wait inside opened group has no remove button")
 })
 
 test("row 2950: every finished wait ending (timer, message, sub-agent, timed out, cancelled, machine removed, connection lost, source ended) folds cleanly without error styling", async t => {
@@ -137,7 +137,7 @@ test("row 2950: every finished wait ending (timer, message, sub-agent, timed out
     const collapsed = doc.body.textContent ?? ""
     assert.doesNotMatch(collapsed, /Waited |Timed out after/, `${ending.kind} must not show its own line when collapsed`)
     assert.match(collapsed, /Called 1 tool/, `${ending.kind} folds into 'Called 1 tool'`)
-    assert.equal(doc.querySelector(".ap-run.failed"), null, `${ending.kind} must not mark the folded run failed`)
+    assert.ok(doc.querySelector(".ap-run.failed") === null, `${ending.kind} must not mark the folded run failed`)
 
     const toggle = doc.querySelector<HTMLElement>(".ap-run [aria-expanded]")!
     await act(async () => { toggle.click() })
@@ -201,7 +201,7 @@ test("row 2950: live waiting row at bottom of pane stays intact, wait-only turn 
       <TranscriptWaitRow navigator={navigator} agent={agent} events={[]} liveness={undefined} session={session} />
     </PaneWaitContext.Provider>,
   ))
-  assert.equal(doc.querySelector("[data-wait-row]"), null, "bottom Waiting row clears once wait ends")
+  assert.ok(doc.querySelector("[data-wait-row]") === null, "bottom Waiting row clears once wait ends")
   assert.doesNotMatch(doc.body.textContent ?? "", /Waited 5 s/, "finished wait never flashes as its own line when waking in an open turn")
 
   // 3) Turn settles with only that wait (plus person-prompt wait-only turn): folds into 'Called 1 tool', no empty turn.

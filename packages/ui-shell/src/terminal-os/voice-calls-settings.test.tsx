@@ -92,7 +92,7 @@ test("Calls settings omit the removed Confirm outbound calls switch and keep inb
   assert.ok(host.querySelector('[data-calls-list="allowlist"]'), "allowed numbers editor shown")
   assert.ok(host.querySelector('[data-calls-list="blocklist"]'), "blocked numbers editor shown")
 
-  assert.equal(host.querySelector("[data-calls-outbound-confirm]"), null, "Confirm outbound calls switch must be gone")
+  assert.ok(host.querySelector("[data-calls-outbound-confirm]") === null, "Confirm outbound calls switch must be gone")
   assert.equal(/confirm outbound calls/i.test(host.textContent ?? ""), false, "Confirm outbound calls label must be gone")
 
   await act(async () => {

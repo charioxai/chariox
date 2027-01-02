@@ -52,7 +52,7 @@ test("row 2089: a Room's empty Browser window says why the browser cannot start,
   running = true
   await act(async () => { await controller.refreshWindowAccess(true) })
   assert.equal(controller.cannotStart, null)
-  assert.equal(reason() ?? null, null)
+  assert.ok((reason() ?? null) === null)
 })
 
 test("row 548: restarting with an error stays a plain status notice with no empty-pane role=alert", async t => {

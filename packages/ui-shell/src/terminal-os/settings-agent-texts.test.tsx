@@ -101,10 +101,10 @@ test("row 1628: a refused change goes back and says so", async t => {
 
 test("row 1628: a machine that sends no texts, or does not know the switch yet, shows none", async t => {
   const without = await openApps(t, { value: "ask", sendsTexts: false })
-  assert.equal(without.row(), null)
+  assert.ok(without.row() === null)
   assert.ok(!without.shell.kernel.resourceWatches.some(watch => watch.resource === "agent_texts"))
   const older = await openApps(t, { value: "ask", unknown: true })
-  assert.equal(older.row(), null)
+  assert.ok(older.row() === null)
 })
 
 for (const compact of [false, true]) test(`row 2068: Send texts updates live while Settings > Apps stays open when changed elsewhere${compact ? " on a phone" : ""}`, async t => {
@@ -122,7 +122,7 @@ for (const compact of [false, true]) test(`row 2068: Send texts updates live whi
 test("row 1628: no action an agent can run on the person's screen changes what agents may do", async t => {
   const { row } = await openApps(t, { value: "ask" })
   // An agent runs an action by its name; a control without one, or with a person-only one, is out of reach.
-  assert.equal(row()?.querySelector("[data-ui-action]"), null)
+  assert.ok(row()?.querySelector("[data-ui-action]") === null)
   const declared = shellUiDeclarations as readonly { readonly name: string; readonly description: string; readonly inputSchema: unknown }[]
   const says = declared.filter(action => /agent.?(rule|switch|text)|agents may|send texts?\b|chariox:texts/i.test(JSON.stringify(action)))
   assert.deepEqual(says.map(action => action.name), [])

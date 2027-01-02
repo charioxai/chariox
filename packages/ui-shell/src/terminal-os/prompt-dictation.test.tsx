@@ -99,15 +99,15 @@ for (const compact of [false, true]) {
     if (compact) {
       assert.equal(bar.dataset.phoneExpanded, "true", "phone dictation expands to two compact rows")
     }
-    assert.equal(shell.doc.querySelector("[data-dictation-problem]"), null, "no extra top status bar during normal dictation")
-    assert.equal(shell.doc.querySelector("[data-prompt-resize-handle]"), null, "no top resize handle clutter during dictation")
+    assert.ok(shell.doc.querySelector("[data-dictation-problem]") === null, "no extra top status bar during normal dictation")
+    assert.ok(shell.doc.querySelector("[data-prompt-resize-handle]") === null, "no top resize handle clutter during dictation")
 
     const textareaActive = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
     assert.equal(textareaActive.placeholder, "", "prompt placeholder text is omitted during dictation")
 
     const cancelButton = shell.doc.querySelector<HTMLButtonElement>("[data-action='cancel-dictation']")
     assert.ok(cancelButton, "X cancel button replaces the plus button during dictation")
-    assert.equal(shell.doc.querySelector("[data-action='prompt-plus']"), null, "plus button is hidden while X cancel is shown")
+    assert.ok(shell.doc.querySelector("[data-action='prompt-plus']") === null, "plus button is hidden while X cancel is shown")
 
     const waveform = shell.doc.querySelector<HTMLElement>("[data-dictation-waveform='listening']")
     assert.ok(waveform, "audio-reactive waveform renders in the lower row")
@@ -161,11 +161,7 @@ test("row 2449: slow microphone hides listening until capture is keeping sound a
 
   assert.equal(beginCalls, 1, "microphone capture starts immediately on tap")
   assert.equal(pressed(shell), "false", "mic button must not show listening before sound is really being kept")
-  assert.equal(
-    shell.doc.querySelector("[data-dictation-waveform='listening']"),
-    null,
-    "listening waveform must not appear before microphone capture is ready",
-  )
+  assert.ok(shell.doc.querySelector("[data-dictation-waveform='listening']") === null, "listening waveform must not appear before microphone capture is ready")
 
   // Once the slow microphone opens and starts delivering audio pieces, listening appears.
   await act(async () => {
@@ -193,7 +189,7 @@ test("row 2449: slow microphone hides listening until capture is keeping sound a
   })
   assert.equal(aborted, 2, "late-resolving microphone after cancel during start must abort cleanly")
   assert.equal(pressed(shell), "false")
-  assert.equal(shell.doc.querySelector("[data-dictation-waveform='transcribing']"), null)
+  assert.ok(shell.doc.querySelector("[data-dictation-waveform='transcribing']") === null)
 })
 
 test("row 2449: slow kernel status and mute check keep early sound from the tap and hand it over once the line stands", async t => {
@@ -555,7 +551,7 @@ test("row 2437: dictating into the closed phone prompt bar keeps it expanded to 
   assert.equal(bar.dataset.phoneExpanded, "true", "phone prompt stays expanded after dictation so the whole sentence is visible")
   assert.equal(field.dataset.composerCollapsed, undefined, "composer is no longer single-line ellipsis-clipped")
   assert.equal(bar.dataset.phoneTyping, "false", "dictating into the closed bar does not pop up the on-screen keyboard")
-  assert.notEqual(shell.doc.activeElement, field)
+  assert.ok(shell.doc.activeElement !== field)
 
   // First tap on Send sends the prompt immediately without shifting the bar, then collapses the now-empty bar.
   await shell.click("[data-action='send-prompt']")
@@ -1115,7 +1111,7 @@ test("row 2441: listening waits for real audio pieces, retries once, recovers mi
   await shell.click(mic)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)) })
   assert.equal(pressed(shell), "false", "Case 1: must NOT show listening before any audio piece arrives")
-  assert.equal(shell.doc.querySelector("[data-dictation-waveform='listening']"), null)
+  assert.ok(shell.doc.querySelector("[data-dictation-waveform='listening']") === null)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 3150)) })
   assert.equal(attempts, 2, "Case 1: must retry automatically once before giving up")
   assert.equal(pressed(shell), "false")

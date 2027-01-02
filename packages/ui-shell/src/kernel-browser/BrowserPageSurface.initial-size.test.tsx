@@ -372,7 +372,7 @@ test("Row 1666: typing that is thrown away is shown to the person, also in the q
   try {
     await act(async () => { root.render(<BrowserPageSurface view={view} quiet onMode={() => {}} onError={message => { errors.push(message) }} />) })
     await type(256)
-    assert.equal(notice(), null, "typing that only waits is not reported")
+    assert.ok(notice() === null, "typing that only waits is not reported")
     await type(1)
     assert.equal(notice()?.getAttribute("role"), "alert")
     assert.match(notice()!.textContent!, /Type them again/)

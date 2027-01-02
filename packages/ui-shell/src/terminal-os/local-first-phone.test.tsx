@@ -70,7 +70,7 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
 
   // Kiosk phone status bar mounts from localKernelId even when &machine= was omitted from the URL.
   await appears(() => doc.querySelector(".phone-status-bar"), "PhoneStatusBar mounts for Mode A kiosk phone without &machine=")
-  assert.equal(doc.querySelector("[data-settings-window]"), null, "never opens Settings/sign-in on start when local phone is present")
+  assert.ok(doc.querySelector("[data-settings-window]") === null, "never opens Settings/sign-in on start when local phone is present")
 
   await push("", {
     op: "areas",
@@ -106,7 +106,7 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
   })
 
   await appears(() => doc.querySelector("[data-device-lock-screen]"), "locked Mode A phone boots straight into lock screen")
-  assert.equal(doc.querySelector("[data-sim-pin-sheet]"), null, "SIM PIN prompt waits behind device lock screen")
+  assert.ok(doc.querySelector("[data-sim-pin-sheet]") === null, "SIM PIN prompt waits behind device lock screen")
 
   // Unlocking device transitions straight to proactive SIM PIN prompt over Phone Home (no sign-in page).
   await push("lock", {
@@ -124,7 +124,7 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
     },
   })
   await appears(() => doc.querySelector("[data-sim-pin-sheet]"), "SIM PIN prompt appears after unlock")
-  assert.equal(doc.querySelector("[data-device-lock-screen]"), null, "lock screen clears on unlock")
+  assert.ok(doc.querySelector("[data-device-lock-screen]") === null, "lock screen clears on unlock")
   assert.ok(doc.querySelector("[data-sim-pin-sheet][data-sim-unlock-mode='pin']"), "SIM PIN prompt appears after unlock")
   assert.equal(locked, true)
 })
@@ -227,7 +227,7 @@ test("row 1124: Settings -> Machines hides Remove on local phone and omits Last 
   const row = await appears(() => doc.querySelector<HTMLElement>("[data-settings-kernel='phone-1']"), "local phone row renders in Settings -> Machines")
   assert.doesNotMatch(row.textContent ?? "", /Last seen unknown/i, "Mode A local phone never shows 'Last seen unknown'")
   assert.match(row.textContent ?? "", /Connected/)
-  assert.equal(row.querySelector("button[aria-label^='Remove ']"), null, "Mode A local phone has no broken Remove button")
+  assert.ok(row.querySelector("button[aria-label^='Remove ']") === null, "Mode A local phone has no broken Remove button")
 })
 
 test("row 1124: Settings -> Machines never offers Remove for localKernelId even alongside removable Cloud machines", async t => {
@@ -259,7 +259,7 @@ test("row 1124: Settings -> Machines never offers Remove for localKernelId even 
   await appears(() => mixed.doc.querySelector("[data-settings-kernel='desk-1']"), "the Cloud machine's row renders in Settings -> Machines")
   const phoneRow = mixed.doc.querySelector<HTMLElement>("[data-settings-kernel='phone-1']")!
   const remoteRow = mixed.doc.querySelector<HTMLElement>("[data-settings-kernel='desk-1']")!
-  assert.equal(phoneRow.querySelector("button[aria-label^='Remove ']"), null, "local phone never offers Remove even with Cloud machines")
+  assert.ok(phoneRow.querySelector("button[aria-label^='Remove ']") === null, "local phone never offers Remove even with Cloud machines")
   assert.ok(remoteRow.querySelector("button[aria-label='Remove Studio']"), "remote Cloud machine still offers Remove")
   assert.deepEqual(forgotten, [])
 })

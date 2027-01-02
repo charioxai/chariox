@@ -265,13 +265,13 @@ test('viewer focus choice holds past 200 ms relay latency until the kernel answe
 
     // Simulate 800 ms relay delay with no kernel packet yet: must NOT snap focus back to #email!
     await new Promise(resolve => setTimeout(resolve, 800))
-    assert.equal(doc.activeElement, pw, 'focus stays on #pw while waiting for kernel answer past 200 ms')
+    assert.ok(doc.activeElement === pw, 'focus stays on #pw while waiting for kernel answer past 200 ms')
     assert.equal(internal.focusHold?.id, 'n3')
 
     // Once the kernel answers with a packet moving focus away from hold.previous, the hold clears and reconciles.
     await internal.apply(packet(6, 'n3'))
     assert.equal(internal.focusHold, null)
-    assert.equal(doc.activeElement, pw)
+    assert.ok(doc.activeElement === pw)
   } finally {
     renderer.close()
     dom.window.close()
@@ -292,10 +292,10 @@ for (const [label, packets] of [
       for (let i = 1; i <= packets; i += 1) {
         await internal.apply(packet(5 + i, 'n2'))
       }
-      assert.equal(doc.activeElement, pw, 'viewer keeps focus while hold window is active')
+      assert.ok(doc.activeElement === pw, 'viewer keeps focus while hold window is active')
       await new Promise(resolve => setTimeout(resolve, 2200))
       assert.equal(internal.focusHold, null, 'focus hold expires after bounded window')
-      assert.equal(doc.activeElement, email, 'focus reconciles back to kernel focus so typed secrets never land in #email')
+      assert.ok(doc.activeElement === email, 'focus reconciles back to kernel focus so typed secrets never land in #email')
     } finally {
       renderer.close()
       dom.window.close()
@@ -310,7 +310,7 @@ test('kernel mirror_focused reply reconciles a refused focus or button return im
     internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2', { mirror_focused: 'n2' })
     internal.settleFocus()
     assert.equal(internal.focusHold, null, 'refused focus must not arm a 2 s hold once the kernel answered')
-    assert.equal(doc.activeElement, email, 'focus reconciles back to #email immediately on kernel reply')
+    assert.ok(doc.activeElement === email, 'focus reconciles back to #email immediately on kernel reply')
   } finally {
     renderer.close()
     dom.window.close()
@@ -324,10 +324,10 @@ test('kernel mirror_focused reply confirming the new field still shields against
     internal.holdFocus({ kind: 'focus', node_id: 'n3' }, 'n2', { mirror_focused: 'n3' })
     assert.equal(internal.focusHold?.id, 'n3', 'confirmed focus keeps bounded hold until stream catches up')
     await internal.apply(packet(6, 'n2'))
-    assert.equal(doc.activeElement, pw, 'stale in-flight packet must not snap focus back to #email')
+    assert.ok(doc.activeElement === pw, 'stale in-flight packet must not snap focus back to #email')
     await internal.apply(packet(7, 'n3'))
     assert.equal(internal.focusHold, null, 'confirming stream packet clears hold')
-    assert.equal(doc.activeElement, pw)
+    assert.ok(doc.activeElement === pw)
   } finally {
     renderer.close()
     dom.window.close()
@@ -342,10 +342,10 @@ for (const packets of [0, 1]) {
       internal.holdFocus({ kind: 'click', node_id: 'n3' }, 'n2', { accepted: true })
       assert.equal(internal.focusHold?.id, 'n3')
       for (let i = 1; i <= packets; i += 1) await internal.apply(packet(5 + i, 'n2'))
-      assert.equal(doc.activeElement, pw, 'a packet drained before the step does not move the focus at once')
+      assert.ok(doc.activeElement === pw, 'a packet drained before the step does not move the focus at once')
       await new Promise(resolve => setTimeout(resolve, 350))
       assert.equal(internal.focusHold, null)
-      assert.equal(doc.activeElement, email)
+      assert.ok(doc.activeElement === email)
     } finally {
       renderer.close()
       dom.window.close()

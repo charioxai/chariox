@@ -172,8 +172,8 @@ test("row 3036: attaching a 20 MB file avoids FileReader, shows tile and sending
   assert.equal(sha256Hex(stored), expectedSha, "uploaded file sha256 matches source exactly")
   assert.ok(writes.length >= 320, `expected chunked 64 KiB writes (got ${writes.length})`)
 
-  assert.equal(shell.doc.querySelector(".toast"), null, "no error toast on successful large upload")
-  assert.equal(shell.doc.querySelector("[data-pane-status='error']"), null, "no red Error in pane header")
+  assert.ok(shell.doc.querySelector(".toast") === null, "no error toast on successful large upload")
+  assert.ok(shell.doc.querySelector("[data-pane-status='error']") === null, "no red Error in pane header")
 })
 
 test("row 3036: multiple medium files exceeding the 12 MiB relay limit combined automatically transfer via WriteKernelFile", async t => {
@@ -252,7 +252,7 @@ test("row 3036: upload failure restores draft and file for retry with plain word
   const toast = shell.doc.querySelector(".toast")?.textContent ?? ""
   assert.ok(toast.length > 0, "plain failure notice shown")
   assert.doesNotMatch(toast, /file\.transfer|WriteKernelFile/i, "no internal command names in notice")
-  assert.equal(shell.doc.querySelector("[data-pane-status='error']"), null, "healthy agent header stays free of red Error")
+  assert.ok(shell.doc.querySelector("[data-pane-status='error']") === null, "healthy agent header stays free of red Error")
 
   // Second attempt succeeds without re-selecting the file.
   shouldFail = false
@@ -410,7 +410,7 @@ test("row 3036: client-only pending upload handles are stripped from localStorag
   assert.ok(pendingRow.querySelector(".freeform-attachment-chip"), "large image without inline base64 renders as a crisp file tile")
   assert.match(pendingRow.textContent ?? "", /huge-photo\.png/)
   assert.match(pendingRow.textContent ?? "", /5\.0 MB/)
-  assert.equal(pendingRow.querySelector(".ap-prompt-images img"), null, "no broken empty PaneImage rendered")
+  assert.ok(pendingRow.querySelector(".ap-prompt-images img") === null, "no broken empty PaneImage rendered")
 
   releaseUpload()
   await settle(10)
@@ -449,7 +449,7 @@ test("row 3036: on phone with Assistant closed, a large-file upload opens the As
     await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
     await settle()
 
-    assert.equal(shell.doc.querySelector("[data-pending-prompt]"), null, "sheet starts closed on phone Desk")
+    assert.ok(shell.doc.querySelector("[data-pending-prompt]") === null, "sheet starts closed on phone Desk")
     const file = new File([patternedBytes(5 * 1024 * 1024, 0x31)], "phone-5mb.bin", { type: "application/octet-stream" })
     await act(async () => { attachFiles(shell, [file]) })
     await settle()
@@ -496,7 +496,7 @@ test("row 3036: on phone with Assistant closed, a large-file upload opens the As
     await act(async () => { pressEnter(phoneArea) })
     await settle(8)
 
-    assert.equal(phoneShell.doc.querySelector(".phone-assistant"), null, "refused plain send must not open an empty phone Assistant")
+    assert.ok(phoneShell.doc.querySelector(".phone-assistant") === null, "refused plain send must not open an empty phone Assistant")
     assert.equal(inputOf(phoneShell).value, "refused plain phone prompt", "refused plain prompt stays in the composer")
 
     const deskShell = await mount(st, { storage: memoryStorage({ freshPanel: false }) })
@@ -565,11 +565,11 @@ test("row 3036: taking back an uploading prompt cancels the transfer, leaves zer
   releaseChunk()
   await settle(10)
 
-  assert.equal(shell.doc.querySelector("[data-pending-prompt]"), null, "pending row removed after taking back")
+  assert.ok(shell.doc.querySelector("[data-pending-prompt]") === null, "pending row removed after taking back")
   assert.equal(submitRequests(shell.kernel).length, 0, "SubmitPrompt must never be sent for a taken-back prompt")
   assert.equal(area.value, "cancel this upload", "text restored into composer after take-back")
   assert.ok(shell.doc.querySelector("[data-attachment-tile]"), "file tile restored into composer after take-back")
-  assert.equal(shell.doc.querySelector(".toast"), null, "taking back by choice shows no error toast")
+  assert.ok(shell.doc.querySelector(".toast") === null, "taking back by choice shows no error toast")
   assert.equal(filesKernel.partials.size, 0, "no half-uploaded partial files may remain on the machine after cancel")
 
   // Re-sending the taken-back prompt succeeds cleanly with a fresh upload and exact checksum.
@@ -618,7 +618,7 @@ test("row 3036: reloading the page halfway through an upload restores text and s
       await settle(6)
 
       // Live tab must not flash the reload note while still uploading.
-      assert.equal(first.doc.querySelector("[data-interrupted-draft-note]"), null)
+      assert.ok(first.doc.querySelector("[data-interrupted-draft-note]") === null)
 
       // Simulate hard page reload mid-upload: dispose first shell, mount a fresh one on the same storage.
       await first.dispose()
@@ -674,7 +674,7 @@ test("row 3036: line lost halfway through upload keeps text and file, shows plai
   const toast = shell.doc.querySelector(".toast")?.textContent ?? ""
   assert.equal(toast.trim(), "The file was not sent because the connection was lost.", "one plain connection-lost sentence shown")
   assert.doesNotMatch(toast, /WebSocket|target_not_connected|WriteKernelFile/i, "no internal transport words in toast")
-  assert.equal(shell.doc.querySelector("[data-pane-status='error']"), null)
+  assert.ok(shell.doc.querySelector("[data-pane-status='error']") === null)
 
   dropLine = false
   await act(async () => { pressEnter(area) })
@@ -749,7 +749,7 @@ test("row 3036: file larger than free disk (ENOSPC) shows one plain sentence wit
   assert.equal(submitRequests(shell.kernel).length, 0)
   assert.equal(area.value, "too big for disk", "draft text kept on ENOSPC")
   assert.ok(shell.doc.querySelector("[data-attachment-tile]"), "file tile kept on ENOSPC")
-  assert.equal(shell.doc.querySelector("[data-pane-status='error']"), null, "no red Error in pane header")
+  assert.ok(shell.doc.querySelector("[data-pane-status='error']") === null, "no red Error in pane header")
   assert.equal(filesKernel.partials.size, 0, "half-uploaded partial cleaned up after ENOSPC")
 
   const toast = shell.doc.querySelector(".toast")?.textContent ?? ""

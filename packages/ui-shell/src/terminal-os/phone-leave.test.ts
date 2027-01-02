@@ -42,7 +42,7 @@ test("row 1394: a closed phone sheet moves out without taking a touch, and is go
   try {
     assert.ok(host.contains(layer), "it goes back for its movement")
     assert.equal(layer.inert, true); assert.equal(layer.getAttribute("aria-hidden"), "true"); assert.equal(layer.dataset.leaving, "")
-    assert.equal(host.querySelector("[aria-modal]"), null, "it is no open dialog any more")
+    assert.ok(host.querySelector("[aria-modal]") === null, "it is no open dialog any more")
     layer.firstElementChild!.dispatchEvent(new window.Event("animationend", { bubbles: true })); assert.ok(host.contains(layer), "the end of a part is not its end")
     layer.dispatchEvent(new window.Event("animationend")); assert.ok(!host.contains(layer))
   } finally { host.remove() }

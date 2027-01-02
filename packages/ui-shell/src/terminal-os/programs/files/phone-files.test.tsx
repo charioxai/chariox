@@ -54,7 +54,7 @@ test("Row 1662: phone file preview renders a visible Back control and active fil
   )
 
   // Before opening a file, the preview header is absent.
-  assert.equal(container.querySelector("[data-phone-files-preview-bar]"), null)
+  assert.ok(container.querySelector("[data-phone-files-preview-bar]") === null)
 
   // Open the file in preview mode.
   rerender(

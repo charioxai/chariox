@@ -85,11 +85,7 @@ test("Row 1456: PhoneFieldDictation does not mount over the composer mic when Te
     xtermTextarea.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }))
   })
   await settle()
-  assert.equal(
-    doc.querySelector("[data-phone-field-dictation]"),
-    null,
-    "Terminal focus must not mount [data-phone-field-dictation] over the composer microphone",
-  )
+  assert.ok(doc.querySelector("[data-phone-field-dictation]") === null, "Terminal focus must not mount [data-phone-field-dictation] over the composer microphone")
 
   // Focusing a legitimate external text field still mounts the floating Dictate pill.
   await act(async () => {
@@ -110,11 +106,7 @@ test("Row 1456: PhoneFieldDictation does not mount over the composer mic when Te
     xtermTextarea.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }))
   })
   await settle()
-  assert.equal(
-    doc.querySelector("[data-phone-field-dictation]"),
-    null,
-    "Returning focus to Terminal dismisses any previously shown field Dictate pill",
-  )
+  assert.ok(doc.querySelector("[data-phone-field-dictation]") === null, "Returning focus to Terminal dismisses any previously shown field Dictate pill")
 })
 
 test("Row 1650: the Dictate pill lies above the prompt and its Send button, and above the keyboard when that is higher", async t => {
@@ -301,7 +293,7 @@ test("Row 2430: Browser page fields dictate via phone keyboard mic -> BrowserKey
   assert.equal(kbd().hidden, false)
   assert.equal(dictateKey().dataset.dictateKey, "dictate", "Browser search field shows microphone key")
   assert.ok(dictateKey().querySelector("svg"), "Microphone key renders mic icon")
-  assert.equal(doc.querySelector("[data-action='field-dictation-mic']"), null, "No duplicate floating Dictate pill while keyboard is visible")
+  assert.ok(doc.querySelector("[data-action='field-dictation-mic']") === null, "No duplicate floating Dictate pill while keyboard is visible")
 
   await tapKey(grid(), win, "dictate")
   await settle()
@@ -371,7 +363,7 @@ test("Row 2430: Browser page fields dictate via phone keyboard mic -> BrowserKey
   await act(async () => { password.focus(); password.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
   await settle()
   assert.equal(dictateKey().dataset.dictateKey, "at", "Password input gets no microphone")
-  assert.equal(doc.querySelector("[data-action='field-dictation-mic']"), null, "Password input gets no floating Dictate pill")
+  assert.ok(doc.querySelector("[data-action='field-dictation-mic']") === null, "Password input gets no floating Dictate pill")
 
   await act(async () => { address.focus(); address.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
   await settle()
@@ -565,7 +557,7 @@ test("Row 2430 review (A): Messages mic routing, non-dictatable fields get no de
   await tapKey(grid(), win, "dictate")
   await settle()
   assert.equal(kbd().hidden, false, "Rejected dictation request must NOT close the keyboard")
-  assert.equal(doc.querySelector("[data-dictation-inline='listening']"), null, "Rejected request does not start listening")
+  assert.ok(doc.querySelector("[data-dictation-inline='listening']") === null, "Rejected request does not start listening")
   assert.equal(promptMicClicks, 0, "Rejected request does not fall through to prompt bar mic")
 })
 
@@ -703,7 +695,7 @@ test("Row 2430 review (B): connected Chariox fields keep dictated words on focus
   await settle()
   assert.equal(firstInput.value, "orig final words", "Connected Chariox field receives its final dictated words even after focus moved elsewhere")
   assert.equal(secondInput.value, "other", "Other field is untouched")
-  assert.equal(doc.querySelector("[data-dictation-problem]"), null, "No false field-gone banner for a connected Chariox field")
+  assert.ok(doc.querySelector("[data-dictation-problem]") === null, "No false field-gone banner for a connected Chariox field")
 
   // Case 2: Chariox field is actually removed from the DOM while recording -> preserves dictated words in the field-gone banner.
   nextPartial = "before removal"
@@ -846,7 +838,7 @@ test("waiting microphone in phone field clears phoneFieldDictating on second Mic
   await act(async () => { assert.equal(requestPhoneFieldDictation({ kind: "field", field: input }), true) })
   await settle()
   assert.equal(isPhoneFieldDictating(), true, "phoneFieldDictating turns on when waiting starts")
-  assert.equal(doc.querySelector("[data-dictation-inline]"), null, "no listening controls before first sound")
+  assert.ok(doc.querySelector("[data-dictation-inline]") === null, "no listening controls before first sound")
 
   const staleEmit = deps.emitPcm()
   await act(async () => { assert.equal(requestPhoneFieldDictation({ kind: "field", field: input }), true) })
@@ -855,7 +847,7 @@ test("waiting microphone in phone field clears phoneFieldDictating on second Mic
 
   await act(async () => { staleEmit?.(deps.speech) })
   await settle()
-  assert.equal(doc.querySelector("[data-dictation-inline]"), null, "late sound after cancel must not start listening")
+  assert.ok(doc.querySelector("[data-dictation-inline]") === null, "late sound after cancel must not start listening")
   assert.equal(input.value, "hello world")
 })
 
@@ -904,7 +896,7 @@ test("waiting microphone in phone field cancels on typing before first sound and
   await act(async () => { staleEmit(deps.speech) })
   await settle()
   await settle()
-  assert.equal(doc.querySelector("[data-dictation-inline]"), null, "late sound after typing must not start listening")
+  assert.ok(doc.querySelector("[data-dictation-inline]") === null, "late sound after typing must not start listening")
   assert.equal(input.value, "hello edited world", "person's typed text must stay intact")
 })
 
@@ -952,7 +944,7 @@ test("floating Dictate pill stays visible as starting during waiting, cancels on
   assert.equal(pillStarting.getAttribute("data-dictation-phase"), "starting")
   assert.match(pillStarting.textContent ?? "", /starting/i, "pill says the microphone is starting")
   assert.equal(doc.querySelector<HTMLElement>("[data-phone-field-dictation]")?.style.top, topBefore, "pill stays in the same place during starting")
-  assert.equal(doc.querySelector("[data-dictation-inline]"), null, "no listening waveform before first sound")
+  assert.ok(doc.querySelector("[data-dictation-inline]") === null, "no listening waveform before first sound")
 
   // Second tap on the starting pill cancels cleanly, clears state, and ignores late sound.
   const staleEmit1 = deps.emitPcm()
@@ -961,7 +953,7 @@ test("floating Dictate pill stays visible as starting during waiting, cancels on
   await settle()
   assert.equal(deps.aborted(), 1, "second tap on starting pill aborts waiting microphone")
   assert.equal(isPhoneFieldDictating(), false, "phoneFieldDictating clears on second tap")
-  assert.equal(doc.querySelector("[data-phone-field-dictation]"), null, "pill hides once cancelled from blurred field")
+  assert.ok(doc.querySelector("[data-phone-field-dictation]") === null, "pill hides once cancelled from blurred field")
   await act(async () => { staleEmit1(deps.speech) })
   await settle()
   assert.equal(input.value, "hello world", "late audio after cancel does not alter field")
@@ -983,7 +975,7 @@ test("floating Dictate pill stays visible as starting during waiting, cancels on
   await settle()
   assert.equal(deps.aborted(), 2, "Escape aborts waiting microphone")
   assert.equal(isPhoneFieldDictating(), false, "Escape clears phoneFieldDictating")
-  assert.equal(doc.querySelector("[data-phone-field-dictation]"), null, "pill hides after Escape")
+  assert.ok(doc.querySelector("[data-phone-field-dictation]") === null, "pill hides after Escape")
   await act(async () => { staleEmit2?.(deps.speech) })
   await settle()
   assert.equal(input.value, "hello world")

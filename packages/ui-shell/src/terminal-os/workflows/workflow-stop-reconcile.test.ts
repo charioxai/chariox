@@ -5,6 +5,7 @@ import test from "node:test"
 import type { KernelLink } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowRunSummary } from "@chariox/kernel-transport/runtime-types"
 import { resolveActiveWorkflowRun, WorkflowSessionStore } from "@chariox/terminal-domain/workflows"
+import { recordedSessionStateReply } from "@chariox/terminal-domain/dist/kernel-wire/recorded-kernel-wire.fixture.js"
 import { startWorkflowSession } from "../data/workflow-session.js"
 
 function makeRun(id: string, status: string): RuntimeWorkflowRunSummary {
@@ -54,19 +55,17 @@ test("Row 1576: CancelWorkflowRun settles the workflow bar to Idle and saves Sto
       if ("DetachFromSession" in request) return {}
       if ("GetSessionState" in request) {
         // Real kernel strips session.workflow_runs (without_room_workflow_details), while room_workflows reflects active runs.
-        return {
-          SessionState: {
-            session: { id: "room-1", agents: [] },
-            room_workflows: {
-              revision: serverRunStatus === "Running" ? "rev-1" : "rev-2",
-              workflows: [{
-                workflow_id: "wf-1",
-                state: serverRunStatus === "Running" ? "running" : "idle",
-                runs: serverRunStatus === "Running" ? [{ run_id: "run-1", status: "Running" }] : [],
-              }],
-            },
+        return recordedSessionStateReply({
+          session: { id: "room-1", agents: [] },
+          room_workflows: {
+            revision: serverRunStatus === "Running" ? "rev-1" : "rev-2",
+            workflows: [{
+              workflow_id: "wf-1",
+              state: serverRunStatus === "Running" ? "running" : "idle",
+              runs: serverRunStatus === "Running" ? [{ run_id: "run-1", status: "Running" }] : [],
+            }],
           },
-        }
+        })
       }
       if ("ListWorkflows" in request) {
         return { WorkflowsListed: { workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }] } }
@@ -152,7 +151,7 @@ function machineWithRun(first: string) {
     close: async () => {},
     send: async (request: Record<string, unknown>) => {
       if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-wf", session_id: "room-1" } } }
-      if ("GetSessionState" in request) return { SessionState: { session: { id: "room-1", agents: [] }, room_workflows: { revision: status, workflows: [{ workflow_id: "wf-1", runs: ended() ? [] : [{ run_id: "run-1", status }] }] } } }
+      if ("GetSessionState" in request) return recordedSessionStateReply({ session: { id: "room-1", agents: [] }, room_workflows: { revision: status, workflows: [{ workflow_id: "wf-1", runs: ended() ? [] : [{ run_id: "run-1", status }] }] } })
       if ("ListWorkflows" in request) return { WorkflowsListed: { workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }] } }
       if ("ListWorkflowRuns" in request) return { WorkflowRunsListed: { workflow_runs: [makeRun("run-1", status)] } }
       if ("ResumeWorkflowRun" in request) { status = "Waiting"; return { WorkflowRunResumed: { workflow_run: makeRun("run-1", status), session: { id: "room-1", agents: [] } } } }
@@ -207,11 +206,9 @@ test("row 2335: recoverable lock/unlock keeps workflow attachment and avoids red
   let roomPhase: "loading" | "ready" | "offline" = "ready"
   const roomSubs = new Set<() => void>()
   const bump = (kind: string) => { counts[kind] = (counts[kind] ?? 0) + 1 }
-  const stateReply = () => ({
-    SessionState: {
-      session: { id: "room-1", agents: [] },
-      room_workflows: { revision, workflows: [{ workflow_id: "wf-1", runs: [] }] },
-    },
+  const stateReply = () => recordedSessionStateReply({
+    session: { id: "room-1", agents: [] },
+    room_workflows: { revision, workflows: [{ workflow_id: "wf-1", runs: [] }] },
   })
   const link = {
     kernelId: "kernel-1",
@@ -293,12 +290,10 @@ test("row 2335: workflow-session hydrates ListWorkflowRuns when a new active run
     send: async (request: Record<string, unknown>) => {
       if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-wf", session_id: "room-1" } } }
       if ("GetSessionState" in request) {
-        return {
-          SessionState: {
-            session: { id: "room-1", agents: [] },
-            room_workflows: { revision: "rev-1", workflows: [{ workflow_id: "wf-1", runs: activeRuns }] },
-          },
-        }
+        return recordedSessionStateReply({
+          session: { id: "room-1", agents: [] },
+          room_workflows: { revision: "rev-1", workflows: [{ workflow_id: "wf-1", runs: activeRuns }] },
+        })
       }
       if ("ListWorkflows" in request) return { WorkflowsListed: { workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }] } }
       if ("ListWorkflowRuns" in request) {

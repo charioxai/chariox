@@ -316,7 +316,7 @@ test("Row 1717: moving an agent across status groups animates without ever overl
   for (const [label, run] of [["desktop-down", desktopDown], ["phone-down", phoneDown]] as const) {
     assert.equal(run.capturedAtFlush.length, 0, `${label}: nothing slides, settles or fades`)
     assert.ok(run.itemsAfter.some(element => itemName(element) === "title blocked"), `${label}: the new group's title is there`)
-    assert.deepEqual(run.itemsAfter.filter(element => element.style.opacity !== "" || element.style.transform !== ""), [], `${label}: every row and title is drawn in its place`)
+    assert.equal(run.itemsAfter.filter(element => element.style.opacity !== "" || element.style.transform !== "").length, 0, `${label}: every row and title is drawn in its place`)
   }
 
   // Moving UP across groups (Idle -> Working above Idle): headings are never covered and staying rows still slide.

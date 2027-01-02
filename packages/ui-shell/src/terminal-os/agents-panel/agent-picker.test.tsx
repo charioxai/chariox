@@ -71,7 +71,7 @@ test("the list holds the agents and Assistants of all the person's own machines,
   const { names } = open()
   assert.equal(document.querySelector("[role=dialog]")?.getAttribute("aria-label"), "Choose an agent for Todo")
   assert.deepEqual(names().sort(), ["Ada", "Bob", "Deployer", "Planner", "Writer"])
-  assert.equal(document.querySelector("[data-one-machine]"), null, "the machine filter is offered")
+  assert.ok(document.querySelector("[data-one-machine]") === null, "the machine filter is offered")
 })
 
 test("an agent on another machine is named with it, and picking it stores permission directly", async () => {
@@ -82,7 +82,7 @@ test("an agent on another machine is named with it, and picking it stores permis
   apart = true
   click("[data-agent]")
   await settle()
-  assert.equal(document.querySelector("[data-agent-pick-question]"), null, "no second confirmation dialog")
+  assert.ok(document.querySelector("[data-agent-pick-question]") === null, "no second confirmation dialog")
   assert.equal(document.querySelector("[role=alert]")?.textContent, "Todo’s machine isn’t connected to your account, so it can’t reach Server. Connect it first, or choose an agent on its own machine.")
   assert.equal(chosen.length, 0)
   apart = false
@@ -111,7 +111,7 @@ test("picking an agent stores always permission directly without a second questi
   refuses = true
   click('[data-agent="a1"], [data-agent]')
   await settle()
-  assert.equal(document.querySelector("[data-agent-pick-question]"), null, "no second confirmation dialog")
+  assert.ok(document.querySelector("[data-agent-pick-question]") === null, "no second confirmation dialog")
   assert.ok(document.querySelector("[data-agent-picker]"), "the picker stays open on save failure")
   assert.equal(document.querySelector("[role=alert]")?.textContent, "Your choice couldn’t be saved. Try again.")
   assert.equal(chosen.length, 0)
@@ -130,7 +130,7 @@ test("closing the picker decides nothing; clicking an Assistant stores permissio
   assert.deepEqual([chosen, sent], [[null], []])
   click("[data-assistant]")
   await settle()
-  assert.equal(document.querySelector("[data-agent-pick-question]"), null)
+  assert.ok(document.querySelector("[data-agent-pick-question]") === null)
   assert.deepEqual(sent, [{ installation_id: "app-todo", agent_id: "a-ada", decision: "always" }])
   assert.deepEqual(chosen.at(-1), { id: "a-ada", kind: "assistant", name: "Ada", roomId: "room-of-s1", roomName: "" })
 })
@@ -138,7 +138,7 @@ test("closing the picker decides nothing; clicking an Assistant stores permissio
 test("an agent the App knows returns at once only when already allowed; otherwise the picker list stays open for a real click", async () => {
   const first = open({ id: "a9", machineId: "k-away" })
   await settle()
-  assert.equal(document.querySelector("[data-agent-pick-question]"), null, "no second question")
+  assert.ok(document.querySelector("[data-agent-pick-question]") === null, "no second question")
   assert.ok(document.querySelector("[data-agent-picker]"), "unpermitted known agent shows the list instead of auto-granting")
   assert.equal(first.chosen.length, 0)
   assert.equal(sent.length, 0)
@@ -194,7 +194,7 @@ test("the App's call waits for the person, a second one is refused, and closing 
   await settle()
   fireEvent.click(document.querySelector("[data-agent]")!)
   assert.equal((await first as { agent: AppPickedAgent }).agent.id, "a1")
-  assert.equal(document.querySelector("[role=dialog]"), null)
+  assert.ok(document.querySelector("[role=dialog]") === null)
   assert.equal(returned, 1, "the App's page takes the keyboard back")
 
   const second = call("chariox.ui.pickAgent", {})

@@ -9,18 +9,19 @@ import {
   test,
 } from "../shell-executor-agents-remote.test-support.js"
 import type { AgentInstance } from "../shell-executor-agents-remote.test-support.js"
+import { recordedSessionStateReply } from "../recorded-kernel-wire.test-support.js"
 
 test("executeShellCommand lists agents for current session", async () => {
   const agents = [makeAgent(), makeAgent({ id: "agent-2", agent_ref: "agent-2", alias: "reviewer" })]
   const fake = fakeClient((request) => {
     assert.deepEqual(request, { GetSessionState: { session_id: "session-1" } })
-    return { SessionState: { session: makeSession({
+    return recordedSessionStateReply({ replaceSession: makeSession({
       agents,
       host_daemon_id: "home-kernel",
       host_machine_id: "home-machine",
       owner_user_id: "user-1",
       workspace_live_sync_mode: "tracked",
-    }) } }
+    }) })
   })
   const context = createDefaultShellContext({ workspace: "/repo", worktree: "/repo", sessionId: "session-1" })
   const result = await executeShellCommand(parseShellCommand("agent list"), context, { client: fake.client })
@@ -57,10 +58,10 @@ test("executeShellCommand lists remote agents with slice placement and manifest 
   const fake = fakeClient((request) => {
     requests.push(request)
     if ("GetSessionState" in request) {
-      return { SessionState: { session: makeSession({
+      return recordedSessionStateReply({ replaceSession: makeSession({
         agents: [agent],
         focused_agent_id: agent.id,
-      }) } }
+      }) })
     }
     if ("ListSlices" in request) {
       return {
@@ -139,7 +140,7 @@ test("executeShellCommand lists blocked remote worker provider runs inline", asy
   })
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
-      return { SessionState: { session: makeSession({
+      return recordedSessionStateReply({ replaceSession: makeSession({
         agents: [agent],
         focused_agent_id: agent.id,
         agent_activity: {
@@ -156,7 +157,7 @@ test("executeShellCommand lists blocked remote worker provider runs inline", asy
           },
         },
         agent_activity_revision: 1,
-      }) } }
+      }) })
     }
     if ("ListSlices" in request) {
       return { SlicesListed: { slices: [] } }
@@ -185,7 +186,7 @@ test("executeShellCommand lists remote agents with no grants without manifest pe
   })
   const fake = fakeClient((request) => {
     if ("GetSessionState" in request) {
-      return { SessionState: { session: makeSession({ agents: [agent], focused_agent_id: agent.id }) } }
+      return recordedSessionStateReply({ replaceSession: makeSession({ agents: [agent], focused_agent_id: agent.id }) })
     }
     if ("ListSlices" in request) {
       return { SlicesListed: { slices: [] } }
@@ -219,7 +220,7 @@ test("executeShellCommand inspects local agent placement and policy", async () =
       return { AgentsListed: { agents: [agent] } }
     }
     if ("GetSessionState" in request) {
-      return { SessionState: { session: makeSession({
+      return recordedSessionStateReply({ replaceSession: makeSession({
         agents: [agent],
         focused_agent_id: agent.id,
         active_provider_run_id: "run-session",
@@ -227,7 +228,7 @@ test("executeShellCommand inspects local agent placement and policy", async () =
         host_machine_id: "home-machine",
         owner_user_id: "user-1",
         workspace_live_sync_mode: "managed",
-      }) } }
+      }) })
     }
     if ("GetProviderRun" in request) {
       return { ProviderRun: { provider_run: { id: "run-session", agent_instance_id: "agent-2" } } }
@@ -267,7 +268,7 @@ test("executeShellCommand inspects remote agents with no grants without manifest
       return { AgentsListed: { agents: [agent] } }
     }
     if ("GetSessionState" in request) {
-      return { SessionState: { session: makeSession({ agents: [agent], focused_agent_id: agent.id }) } }
+      return recordedSessionStateReply({ replaceSession: makeSession({ agents: [agent], focused_agent_id: agent.id }) })
     }
     if ("ListSlices" in request) {
       return { SlicesListed: { slices: [] } }
@@ -290,7 +291,7 @@ test("executeShellCommand reports unknown provider run owner when lookup fails",
       return { AgentsListed: { agents: [agent] } }
     }
     if ("GetSessionState" in request) {
-      return { SessionState: { session: makeSession({ agents: [agent], focused_agent_id: agent.id, active_provider_run_id: "run-missing" }) } }
+      return recordedSessionStateReply({ replaceSession: makeSession({ agents: [agent], focused_agent_id: agent.id, active_provider_run_id: "run-missing" }) })
     }
     if ("GetProviderRun" in request) {
       throw new Error("provider run disappeared")
@@ -336,7 +337,7 @@ test("executeShellCommand inspects remote agent lease and manifest state", async
       return { AgentsListed: { agents: [agent] } }
     }
     if ("GetSessionState" in request) {
-      return { SessionState: { session: makeSession({ agents: [agent], focused_agent_id: agent.id, active_provider_run_id: "run-session", workspace_live_sync_mode: "tracked" }) } }
+      return recordedSessionStateReply({ replaceSession: makeSession({ agents: [agent], focused_agent_id: agent.id, active_provider_run_id: "run-session", workspace_live_sync_mode: "tracked" }) })
     }
     if ("GetProviderRun" in request) {
       return { ProviderRun: { provider_run: { id: "run-session", agent_instance_id: "agent-remote" } } }

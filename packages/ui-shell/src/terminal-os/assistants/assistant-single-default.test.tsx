@@ -127,11 +127,11 @@ test("row 2393: AssistantsWindow shows Default on exactly one assistant across m
   const b3Row = host.querySelector<HTMLElement>(`[data-assistant-item="${assistantKey(assistantsAcrossMachines[0]!)}"]`)!
   const macRow = host.querySelector<HTMLElement>(`[data-assistant-item="${assistantKey(assistantsAcrossMachines[1]!)}"]`)!
   assert.ok(b3Row.querySelector(".assistant-window-row-default"), "newest default_since_ms row shows Default")
-  assert.equal(macRow.querySelector(".assistant-window-row-default"), null, "older machine default must not show Default")
+  assert.ok(macRow.querySelector(".assistant-window-row-default") === null, "older machine default must not show Default")
   assert.match(b3Row.getAttribute("aria-label") ?? "", /, default$/, "default row aria-label marks default")
   assert.doesNotMatch(macRow.getAttribute("aria-label") ?? "", /, default$/, "non-default row aria-label must not mark default")
   assert.ok(host.querySelector("[data-assistant-default-badge]"), "footer marks the winning person default")
-  assert.equal(host.querySelector('[data-action="set-default-assistant"]'), null)
+  assert.ok(host.querySelector('[data-action="set-default-assistant"]') === null)
   const clearBtn = host.querySelector<HTMLButtonElement>('[data-action="clear-default-assistant"]')
   assert.ok(clearBtn, "footer offers Clear default on the winning person default")
   await act(async () => clearBtn.click())
@@ -140,7 +140,7 @@ test("row 2393: AssistantsWindow shows Default on exactly one assistant across m
   // 2) Selecting the older machine's assistant (Mac Studio, whose own kernel still has is_default=true)
   await renderWith(assistantKey(assistantsAcrossMachines[1]!))
   assert.equal(host.querySelectorAll(".assistant-window-row-default").length, 1, "still exactly one Default row when older machine default is selected")
-  assert.equal(host.querySelector("[data-assistant-default-badge]"), null, "footer must not show Default assistant for superseded machine default")
+  assert.ok(host.querySelector("[data-assistant-default-badge]") === null, "footer must not show Default assistant for superseded machine default")
   const setBtn = host.querySelector<HTMLButtonElement>('[data-action="set-default-assistant"]')
   assert.ok(setBtn, "footer must offer Set as default so the person can promote the older machine's assistant")
   await act(async () => setBtn.click())
@@ -176,7 +176,7 @@ test("row 2393: AssistantsMenuSection shows Default on at most one assistant acr
   })
   assert.equal(host.querySelectorAll(".assistant-default-tag").length, 1, "unfiltered AgentsPanel Assistants section must show Default on exactly one row")
   assert.ok(host.querySelector(`[data-assistant="${winnerKey}"] .assistant-default-tag`), "newest default across machines carries the Default badge")
-  assert.equal(host.querySelector(`[data-assistant="${assistantKey(assistantsAcrossMachines[1]!)}"] .assistant-default-tag`), null, "older machine default has no Default badge")
+  assert.ok(host.querySelector(`[data-assistant="${assistantKey(assistantsAcrossMachines[1]!)}"] .assistant-default-tag`) === null, "older machine default has no Default badge")
 
   // Filtered to Mac Studio while b3 holds the person-wide default
   await act(async () => {
@@ -250,8 +250,8 @@ test("row 2739: after default clear, AssistantsWindow and AssistantsMenuSection 
 
   assert.equal(host.querySelectorAll(".assistant-window-row-default").length, 0)
   assert.equal(host.querySelectorAll(".assistant-default-tag").length, 0)
-  assert.equal(host.querySelector("[data-assistant-default-badge]"), null)
-  assert.equal(host.querySelector('[data-action="clear-default-assistant"]'), null)
+  assert.ok(host.querySelector("[data-assistant-default-badge]") === null)
+  assert.ok(host.querySelector('[data-action="clear-default-assistant"]') === null)
   assert.ok(host.querySelector('[data-action="set-default-assistant"]'))
-  assert.equal(host.querySelector('[role="dialog"], [role="alertdialog"]'), null)
+  assert.ok(host.querySelector('[role="dialog"], [role="alertdialog"]') === null)
 })

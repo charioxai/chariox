@@ -90,7 +90,7 @@ test("the phone clock anchors the panel in its shell and tracks midnight until a
   view.rerender(clock(new Date(2028, 2, 1)))
   await screen.findByText("Tomorrow")
   assert.equal(panel.querySelector('[aria-current="date"]')?.textContent, "1")
-  assert.equal(screen.queryByText("Upcoming"), null)
+  assert.ok(screen.queryByText("Upcoming") === null)
   fireEvent.click(screen.getByRole("button", { name: "Previous month" }))
   assert.ok(panel.textContent!.includes("February 2028"))
   await screen.findByText("No events")

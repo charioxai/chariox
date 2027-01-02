@@ -64,8 +64,8 @@ test("isAssistantsLoading waits only for machines that can answer and excludes n
       emptyText={loading ? null : "No assistants yet."}
     />,
   )
-  assert.equal(container.querySelector(".agents-section-title small"), null)
-  assert.equal(container.querySelector("[data-assistants-empty]"), null)
+  assert.ok(container.querySelector(".agents-section-title small") === null)
+  assert.ok(container.querySelector("[data-assistants-empty]") === null)
   assert.doesNotMatch(container.textContent ?? "", /No assistants yet|Assistants\s*0/)
 
   const settled = isAssistantsLoading(kernelsWith([["k1", { state: "needs-update", protocol: 1000 }]]), {}, 0)
@@ -101,7 +101,7 @@ test("Batch 9 #61: PhoneFiles stays quiet before loaderDelayMs during initial fo
       restore={() => {}}
     />,
   )
-  assert.equal(container.querySelector(".loading-mark"), null)
+  assert.ok(container.querySelector(".loading-mark") === null)
 })
 
 test("Batch 9 #62: CompactPersonCallBanner phone 44px controls override base compact rules in cascade order", () => {
@@ -294,7 +294,7 @@ test("Batch 9 #62/#63 real browser (390/360/344/320px, light & dark, English/Mut
       <CompactPersonCallBanner navigator={nav} kernel={reconnectingKernel} callId="c-4989" initialCall={initialCall} reconnecting={true} nowMs={43_000} expanded={false} />
     </DataProvider>,
   )
-  assert.equal(noHandOverRender.container.querySelector('[data-action="phone-hand-to-agent"]'), null, "cold reconnect without status omits Let agent take over")
+  assert.ok(noHandOverRender.container.querySelector('[data-action="phone-hand-to-agent"]') === null, "cold reconnect without status omits Let agent take over")
   const noHandOverHtml = noHandOverRender.container.innerHTML.replace(`data-person-call-banner="c-4989"`, `data-person-call-banner="c-4989-no-handover"`)
   noHandOverRender.unmount()
 

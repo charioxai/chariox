@@ -70,12 +70,12 @@ test("row 2276: closing a choice menu does not focus an inert or out-of-reach op
     })
 
     await render(true)
-    assert.notEqual(document.activeElement, opener, `${item.name}: open menu takes focus`)
+    assert.ok(document.activeElement !== opener, `${item.name}: open menu takes focus`)
 
     // A newly opened sheet marks the previous sheet inert/out-of-reach as the menu closes.
     item.hide(sheetBehind)
     await render(false)
-    assert.notEqual(document.activeElement, opener, `${item.name}: closing menu must not focus opener behind newly opened sheet`)
+    assert.ok(document.activeElement !== opener, `${item.name}: closing menu must not focus opener behind newly opened sheet`)
   }
 })
 
@@ -91,7 +91,7 @@ test("row 2276: closing a choice menu still restores focus when the opener remai
   })
 
   await render(true)
-  assert.notEqual(document.activeElement, opener)
+  assert.ok(document.activeElement !== opener)
   await render(false)
-  assert.equal(document.activeElement, opener)
+  assert.ok(document.activeElement === opener)
 })

@@ -76,7 +76,7 @@ test("row 1596: a machine that prefers Claude's setup token offers it first for 
 test("row 1596: on the person's own computer a new Claude account keeps the subscription sign-in and no other choice", async t => {
   const { host } = await show(t, undefined)
   const form = await addAccount(host)
-  assert.equal(form.querySelector('select[aria-label="Sign in with"]'), null)
+  assert.ok(form.querySelector('select[aria-label="Sign in with"]') === null)
   assert.match(form.textContent!, /Claude subscription/)
   assert.doesNotMatch(form.textContent!, /setup token/)
 })

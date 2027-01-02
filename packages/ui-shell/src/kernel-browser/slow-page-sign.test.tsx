@@ -44,7 +44,7 @@ test("a page whose server has not answered yet shows that it is loading, not a f
   await press("Reload")
   await act(async () => { await new Promise(resolve => setTimeout(resolve, BAND_SAME_DOCUMENT_MS + 100)) })
   assert.equal(sign(host), "Loading Example")
-  assert.equal(host.querySelector('[role="alert"]'), null)
+  assert.ok(host.querySelector('[role="alert"]') === null)
 })
 
 test("a real interruption ends the loading sign and is reported", async t => {

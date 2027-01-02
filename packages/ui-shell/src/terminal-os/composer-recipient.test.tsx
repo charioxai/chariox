@@ -89,7 +89,7 @@ test("Row 2401: Assistants window focused with stale selected key leaves 'Loadin
       assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1", "on confirmed deletion the empty composer follows the default")
       assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
       assert.equal(promptInput(shell.doc).readOnly, false)
-      assert.equal(shell.doc.querySelector("[data-recipient-removed]"), null)
+      assert.ok(shell.doc.querySelector("[data-recipient-removed]") === null)
       assert.equal(shell.doc.querySelector("[data-assistant-removed]") !== null, true, "Assistants window agrees the assistant was removed")
       const newButton = shell.doc.querySelector<HTMLButtonElement>('[data-action="create-first-assistant"]')
       assert.equal(newButton?.classList.contains("button-inverted"), true, "New assistant button uses DESIGN_SPEC inverted button")
@@ -160,7 +160,7 @@ test("Row 2401: Assistants window focused with a key from a removed machine sett
 
   assert.equal(promptBar(shell.doc).dataset.composerRecipient, "initial:k1")
   assert.equal(promptInput(shell.doc).placeholder, "Ask an assistant…")
-  assert.equal(shell.doc.querySelector("[data-recipient-removed]"), null)
+  assert.ok(shell.doc.querySelector("[data-recipient-removed]") === null)
   assert.equal(promptInput(shell.doc).readOnly, false)
 })
 

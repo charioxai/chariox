@@ -16,6 +16,16 @@ const args = process.argv.slice(2)
 const flag = name => args.includes(`--${name}`)
 const option = name => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : undefined)
 
+function parseOnly(argv) {
+  const index = argv.indexOf('--only')
+  if (index === -1) return undefined
+  const raw = argv[index + 1]
+  if (!raw || raw.startsWith('--')) throw new Error('--only requires at least one check name')
+  const names = raw.split(',').map(name => name.trim()).filter(Boolean)
+  if (names.length === 0) throw new Error('--only requires at least one check name')
+  return names
+}
+
 // What a check may look at: tracked files, their text, a line search, and the diff against the merge base.
 function context(root, baseline) {
   const files = trackedFiles(root)
@@ -64,14 +74,32 @@ function context(root, baseline) {
   }
 }
 
-async function loadChecks(only) {
-  const names = readdirSync(here).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && f !== 'run.mjs').sort()
+async function loadChecks(root, only) {
+  const dirs = [here]
+  const pinnedUiChecks = resolve(root, 'oss-ui/scripts/checks')
+  if (pinnedUiChecks !== here && existsSync(pinnedUiChecks)) dirs.push(pinnedUiChecks)
+  const seen = new Set()
   const checks = []
-  for (const file of names) {
-    const check = (await import(pathToFileURL(resolve(here, file)).href)).default
-    if (!only || only.includes(check.name)) checks.push(check)
+  for (const dir of dirs) {
+    const names = readdirSync(dir).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && f !== 'run.mjs').sort()
+    for (const file of names) {
+      const check = (await import(pathToFileURL(resolve(dir, file)).href)).default
+      if (seen.has(check.name)) continue
+      seen.add(check.name)
+      if (!only || only.includes(check.name)) checks.push(check)
+    }
   }
-  return checks
+  if (only) {
+    const missing = [...new Set(only.filter(name => !seen.has(name)))]
+    if (missing.length) {
+      const hint = pinnedUiChecks !== here && !existsSync(pinnedUiChecks)
+        ? ' (oss-ui/scripts/checks is missing; refresh oss-ui first)'
+        : ''
+      throw new Error(`unknown check(s) in --only: ${missing.join(', ')}${hint}`)
+    }
+  }
+  if (checks.length === 0) throw new Error('no checks loaded')
+  return checks.sort((a, b) => a.name.localeCompare(b.name))
 }
 
 // One entry per line keeps a shrinking diff to the lines that went.
@@ -86,8 +114,11 @@ const listOf = check => {
 
 async function main() {
   const root = resolve(option('root') ?? resolve(here, '../..'))
-  const only = option('only')?.split(',')
-  const checks = await loadChecks(only)
+  let checks
+  try {
+    const only = parseOnly(args)
+    checks = await loadChecks(root, only)
+  } catch (error) { console.error(`lint:rules: ${error.message}`); process.exit(1) }
   const env = process.env
   const ratcheted = checks.filter(check => check.ratchet !== 'diff' && check.ratchet !== 'none')
   let accepted

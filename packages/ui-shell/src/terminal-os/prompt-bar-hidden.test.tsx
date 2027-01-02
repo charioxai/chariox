@@ -27,7 +27,7 @@ test("row 2924: single PromptBar toggles between docked and hidden on desktop an
 
   assert.equal(shell.doc.querySelectorAll("[data-prompt-input]").length, 1, "one prompt component only")
   assert.ok(shell.doc.querySelector("[data-action='hide-prompt-bar']"))
-  assert.equal(shell.doc.querySelector("[data-action='show-prompt-bar']"), null)
+  assert.ok(shell.doc.querySelector("[data-action='show-prompt-bar']") === null)
 
   await shell.click("[data-action='hide-prompt-bar']")
   assert.ok(shell.doc.querySelector(".shell")!.classList.contains("prompt-hidden"))
@@ -63,7 +63,7 @@ test("row 2924: typing, Escape, outside click, Enter send, inline send refusal, 
   await shell.press({ key: "h" })
   assert.equal(bar.dataset.desktopFloating, "true")
   assert.equal(textarea.value, "h")
-  assert.equal(shell.doc.activeElement, textarea)
+  assert.ok(shell.doc.activeElement === textarea)
 
   // Escape dismisses floating prompt while keeping draft.
   await act(async () => {
@@ -165,7 +165,7 @@ test("row 2924: five live leaks (button Space, switch, file input, resize handle
   await act(async () => { shell.doc.dispatchEvent(imeEvent) })
   assert.equal(bar.dataset.desktopFloating, "true")
   assert.equal(imeEvent.defaultPrevented, false)
-  assert.equal(shell.doc.activeElement, shell.doc.querySelector("[data-prompt-input]"))
+  assert.ok(shell.doc.activeElement === shell.doc.querySelector("[data-prompt-input]"))
 })
 
 test("row 2924: compact phone screen hides desktop chevrons and never enters desktop hidden mode", async t => {
@@ -173,8 +173,8 @@ test("row 2924: compact phone screen hides desktop chevrons and never enters des
   storage.write(desktopPromptVisibilityKey("person-1"), "hidden")
   const shell = await startDesktop(t, { storage, compact: true })
   assert.equal(shell.doc.querySelector(".shell")!.classList.contains("prompt-hidden"), false)
-  assert.equal(shell.doc.querySelector("[data-action='hide-prompt-bar']"), null)
-  assert.equal(shell.doc.querySelector("[data-action='show-prompt-bar']"), null)
+  assert.ok(shell.doc.querySelector("[data-action='hide-prompt-bar']") === null)
+  assert.ok(shell.doc.querySelector("[data-action='show-prompt-bar']") === null)
   assert.equal(shell.doc.querySelector("[data-prompt-bar]")?.getAttribute("data-desktop-hidden"), null)
 })
 
@@ -191,8 +191,8 @@ test("row 2924: narrow floating + menu exposes Read aloud and Live talk, Escape 
   await act(async () => {
     shell.doc.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
   })
-  assert.equal(shell.doc.querySelector(".prompt-plus-menu"), null, "+ menu closed on Escape")
-  assert.equal(shell.doc.activeElement, textarea, "Escape from + menu returns focus to textarea")
+  assert.ok(shell.doc.querySelector(".prompt-plus-menu") === null, "+ menu closed on Escape")
+  assert.ok(shell.doc.activeElement === textarea, "Escape from + menu returns focus to textarea")
 })
 
 test("row 2924 round 2 breaks: inert hidden box, Escape/click-outside after send refusal, Alt+f guard, and unrelated dialog click-outside", async t => {
@@ -211,7 +211,7 @@ test("row 2924 round 2 breaks: inert hidden box, Escape/click-outside after send
   await act(async () => {
     showBtn.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
   })
-  assert.notEqual(shell.doc.activeElement, textarea, "Escape on bottom-right restore button must not focus hidden textarea")
+  assert.ok(shell.doc.activeElement !== textarea, "Escape on bottom-right restore button must not focus hidden textarea")
 
   // Break 3: Alt+f never opens floating prompt; Option-composed accent 'é' does.
   shell.doc.body.focus()
@@ -239,7 +239,7 @@ test("row 2924 round 2 breaks: inert hidden box, Escape/click-outside after send
     await new Promise(resolve => setTimeout(resolve, 25))
   })
   assert.equal(bar.dataset.desktopFloating, "true")
-  assert.equal(shell.doc.activeElement, textarea, "refused send must keep keyboard focus in textarea")
+  assert.ok(shell.doc.activeElement === textarea, "refused send must keep keyboard focus in textarea")
   assert.ok(shell.doc.querySelector("[data-prompt-send-error]"))
   await act(async () => {
     textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
@@ -276,7 +276,7 @@ test("row 2924 commit 3 polish: Escape keeps draft with no badge, next letter ap
   })
   assert.equal(bar.dataset.desktopFloating, "false")
   assert.equal(corner.textContent?.trim(), "", "no kept-draft indicator when hidden after Escape")
-  assert.equal(shell.doc.activeElement, priorButton, "Escape returns focus to prior button")
+  assert.ok(shell.doc.activeElement === priorButton, "Escape returns focus to prior button")
 
   // Even with a kept non-empty draft ("hi"), Backspace, Delete, and Ctrl+A must never reopen the hidden prompt or delete text.
   textarea.setSelectionRange(2, 2)
@@ -297,12 +297,12 @@ test("row 2924 commit 3 polish: Escape keeps draft with no badge, next letter ap
   // Tabbing inside .prompt-box (e.g. onto .prompt-plus) and pressing Escape restores prior focus too.
   const plusBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!
   plusBtn.focus()
-  assert.equal(shell.doc.activeElement, plusBtn)
+  assert.ok(shell.doc.activeElement === plusBtn)
   await act(async () => {
     plusBtn.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
   })
   assert.equal(bar.dataset.desktopFloating, "false", "Escape from prompt-box child dismisses floating prompt")
-  assert.equal(shell.doc.activeElement, priorButton, "Escape from prompt-box child restores prior focus instead of dropping to body")
+  assert.ok(shell.doc.activeElement === priorButton, "Escape from prompt-box child restores prior focus instead of dropping to body")
 })
 
 test("row 2924 part-3 breaks + point (a): fixed left/bottom origin, execCommand undo path, stop dialog & skill picker stay inside", async t => {
@@ -403,7 +403,7 @@ test("row 2924 part-3 breaks + point (a): fixed left/bottom origin, execCommand 
     await new Promise(resolve => setTimeout(resolve, 40))
   })
   assert.equal(bar.dataset.desktopFloating, "true", "attaching a file or note while hidden opens the floating composer")
-  assert.equal(shell.doc.activeElement, textarea, "attaching a file or note while hidden focuses the floating textarea")
+  assert.ok(shell.doc.activeElement === textarea, "attaching a file or note while hidden focuses the floating textarea")
   assert.ok(bar.textContent?.includes("note.txt"), "attached file tile renders inside the floating composer")
 })
 
@@ -525,7 +525,7 @@ test("row 2924 late package (a): slowed fetch keeps ordinary bar shown while loa
 
   assert.equal(loads, 1, "desktop hidden start kicks floating package immediately without waiting for first key")
   assert.equal(bar.getAttribute("data-desktop-hidden"), null, "bar stays shown while floating package is still loading")
-  assert.equal(shell.doc.querySelector(".prompt-pending-sink"), null, "no stand-in sink exists")
+  assert.ok(shell.doc.querySelector(".prompt-pending-sink") === null, "no stand-in sink exists")
 
   await shell.press({ key: "h" })
   assert.equal(shell.doc.activeElement === textarea, true, "first key focuses the ordinary textarea directly")
@@ -592,9 +592,9 @@ test("row 2924 late package (b): offline fetch failure keeps ordinary prompt are
   assert.equal(box.hasAttribute("inert"), false, "docked prompt box stays interactive")
   assert.equal(textarea.value, "offline", "typed letters stay intact in the ordinary prompt area")
   assert.equal(shell.doc.activeElement === textarea, true, "ordinary prompt textarea keeps focus")
-  assert.equal(shell.doc.querySelector("[data-prompt-send-error]"), null, "no send error notice on offline fallback")
-  assert.equal(shell.doc.querySelector("[role='alert']"), null, "no alert notice on offline fallback")
-  assert.equal(shell.doc.querySelector(".prompt-bar-note[role='status']"), null, "no status line on offline fallback")
+  assert.ok(shell.doc.querySelector("[data-prompt-send-error]") === null, "no send error notice on offline fallback")
+  assert.ok(shell.doc.querySelector("[role='alert']") === null, "no alert notice on offline fallback")
+  assert.ok(shell.doc.querySelector(".prompt-bar-note[role='status']") === null, "no status line on offline fallback")
 })
 
 test("row 2924 late package (c): phone layout fetches nothing of the desktop floating package", async t => {
@@ -621,11 +621,11 @@ test("row 2924: modal question card closes floating prompt keeping draft, and pr
   // Open + panel and focus textarea, then hide -> panel closes and textarea blurs.
   await shell.click("[data-action='prompt-plus']")
   textarea.focus()
-  assert.equal(shell.doc.activeElement, textarea)
+  assert.ok(shell.doc.activeElement === textarea)
   await shell.click("[data-action='hide-prompt-bar']")
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
   assert.equal(bar.dataset.desktopHidden, "true")
-  assert.notEqual(shell.doc.activeElement, textarea, "hiding blurs prompt textarea")
+  assert.ok(shell.doc.activeElement !== textarea, "hiding blurs prompt textarea")
   assert.equal(shell.doc.querySelector("[data-action='prompt-plus']")?.getAttribute("aria-expanded"), "false", "hiding closes open + panel")
 
   // Type draft into floating prompt, then move focus into a question card ([role=dialog] / [aria-modal=true]).
@@ -744,7 +744,7 @@ test("row 2924 follow-up #2: microphone fault opens hidden bar once; Escape and 
     textarea.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
   })
   assert.equal(bar.dataset.desktopFloating, "false", "Escape must close floating bar when microphone fault stands")
-  assert.equal(shell.doc.querySelector("[data-dictation-problem]"), null, "Escape must dismiss microphone fault banner")
+  assert.ok(shell.doc.querySelector("[data-dictation-problem]") === null, "Escape must dismiss microphone fault banner")
 
   // Trigger again and dismiss with an outside pointerdown -> must stay closed and NOT re-anchor at click point.
   await shell.press({ key: "!" })
@@ -755,7 +755,7 @@ test("row 2924 follow-up #2: microphone fault opens hidden bar once; Escape and 
     shell.doc.body.dispatchEvent(new view.MouseEvent("pointerdown", { bubbles: true, clientX: 300, clientY: 200 }))
   })
   assert.equal(bar.dataset.desktopFloating, "false", "outside click must close floating bar when microphone fault stands")
-  assert.equal(shell.doc.querySelector("[data-dictation-problem]"), null, "outside click must dismiss microphone fault banner")
+  assert.ok(shell.doc.querySelector("[data-dictation-problem]") === null, "outside click must dismiss microphone fault banner")
 })
 
 test("row 2924 follow-up #3: switching focused Room while late chunk loads keeps drafts per Room on the ordinary bar", async t => {
@@ -881,8 +881,8 @@ test("row 2924 commit 8: narrow floating box collapsed PromptOptionsMenu -> seco
       await shell.press({ key: "k", code: "KeyK", ctrlKey: true })
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
       assert.equal(bar().dataset.desktopFloating, "false", `${field}: Ctrl+K must close floating box`)
-      assert.equal(shell.doc.querySelector(".prompt-options-menu"), null, `${field}: PromptOptionsMenu must close on Ctrl+K`)
-      assert.equal(shell.doc.querySelector(secondSel), null, `${field}: second list (${secondSel}) must close on Ctrl+K`)
+      assert.ok(shell.doc.querySelector(".prompt-options-menu") === null, `${field}: PromptOptionsMenu must close on Ctrl+K`)
+      assert.ok(shell.doc.querySelector(secondSel) === null, `${field}: second list (${secondSel}) must close on Ctrl+K`)
       assert.equal(shell.doc.querySelector(`[data-prompt-bar] [data-prompt-config-field="${field}"]`)?.getAttribute("aria-expanded"), "false", `${field}: settings.open second list must be cleared on Ctrl+K (not left mounted on detached menu host)`)
       assert.equal(shell.doc.activeElement?.tagName, "INPUT", `${field}: focus must stay on Ctrl+K search input`)
       assert.equal(ta().value, "keep draft", `${field}: draft must be preserved`)
@@ -899,10 +899,10 @@ test("row 2924 commit 8: narrow floating box collapsed PromptOptionsMenu -> seco
       await act(async () => { cardInput.focus() })
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
       assert.equal(bar().dataset.desktopFloating, "false", `${field}: card focus must close floating box`)
-      assert.equal(shell.doc.querySelector(".prompt-options-menu"), null, `${field}: PromptOptionsMenu must close on card focus`)
-      assert.equal(shell.doc.querySelector(secondSel), null, `${field}: second list (${secondSel}) must close on card focus`)
+      assert.ok(shell.doc.querySelector(".prompt-options-menu") === null, `${field}: PromptOptionsMenu must close on card focus`)
+      assert.ok(shell.doc.querySelector(secondSel) === null, `${field}: second list (${secondSel}) must close on card focus`)
       assert.equal(shell.doc.querySelector(`[data-prompt-bar] [data-prompt-config-field="${field}"]`)?.getAttribute("aria-expanded"), "false", `${field}: settings.open second list must be cleared on card focus`)
-      assert.equal(shell.doc.activeElement, cardInput, `${field}: focus must stay on card input (not pulled back)`)
+      assert.ok(shell.doc.activeElement === cardInput, `${field}: focus must stay on card input (not pulled back)`)
       assert.equal(ta().value, "keep draft", `${field}: draft must be preserved`)
       cardInput.remove()
     }
@@ -920,10 +920,10 @@ test("row 2924 commit 8: narrow floating box collapsed PromptOptionsMenu -> seco
       await act(async () => { btn.focus() })
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
       assert.equal(bar().dataset.desktopFloating, "false", `${field}: modal focus must close floating box`)
-      assert.equal(shell.doc.querySelector(".prompt-options-menu"), null, `${field}: PromptOptionsMenu must close on modal focus`)
-      assert.equal(shell.doc.querySelector(secondSel), null, `${field}: second list (${secondSel}) must close on modal focus`)
+      assert.ok(shell.doc.querySelector(".prompt-options-menu") === null, `${field}: PromptOptionsMenu must close on modal focus`)
+      assert.ok(shell.doc.querySelector(secondSel) === null, `${field}: second list (${secondSel}) must close on modal focus`)
       assert.equal(shell.doc.querySelector(`[data-prompt-bar] [data-prompt-config-field="${field}"]`)?.getAttribute("aria-expanded"), "false", `${field}: settings.open second list must be cleared on modal focus`)
-      assert.equal(shell.doc.activeElement, btn, `${field}: focus must stay on modal button`)
+      assert.ok(shell.doc.activeElement === btn, `${field}: focus must stay on modal button`)
       dlg.remove()
     }
   }
@@ -940,7 +940,7 @@ test("row 2924 commit 8: narrow floating box collapsed PromptOptionsMenu -> seco
       other.click()
     })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
-    assert.equal(shell.doc.querySelector(secondSel), null, "choosing an option closes second list cleanly")
+    assert.ok(shell.doc.querySelector(secondSel) === null, "choosing an option closes second list cleanly")
     assert.ok(shell.kernel.requests.slice(beforeCount).some(req => "UpdateAgentConfig" in req || "UpdateAgentProfile" in req), "normal choice in second list must still send UpdateAgentConfig/UpdateAgentProfile")
   }
 })
@@ -1042,7 +1042,7 @@ test("row 2924 ready-only hidden shape: window made wide, hide before chunk read
     const setVal = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, "value")!.set!
     await shell.press({ key: "Dead" })
     assert.equal(bar.dataset.desktopFloating, "true", "dead key opens ready floating prompt")
-    assert.equal(shell.doc.activeElement, ta, "dead key focuses ordinary textarea directly")
+    assert.ok(shell.doc.activeElement === ta, "dead key focuses ordinary textarea directly")
     await act(async () => {
       ta.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
     })
@@ -1915,7 +1915,7 @@ test("row 2924 reveal: keeps focus, text, and caret when already typing before r
           ta.dispatchEvent(new dom.window.Event("input", { bubbles: true }))
           ta.setSelectionRange(4, 4)
         })
-        assert.equal(dom.window.document.activeElement, ta, "textarea focused before reveal")
+        assert.ok(dom.window.document.activeElement === ta, "textarea focused before reveal")
       }
 
       // Trigger reveal via the 80 ms initial-hide timeout (and verify chunk arrival afterwards causes no second reveal).
@@ -1925,11 +1925,11 @@ test("row 2924 reveal: keeps focus, text, and caret when already typing before r
       assert.equal(root.style.visibility, "", "root is visible after reveal")
       assert.equal(dom.window.document.documentElement.dataset.terminalBoot, "ready")
       assert.equal(app.childNodes.length, 1)
-      assert.equal(app.firstChild, root)
+      assert.ok(app.firstChild === root)
 
       if (focusBeforeReveal) {
         assert.equal(replaceCalls, 0, "careful sibling removal must not call replaceChildren when typing in box")
-        assert.equal(dom.window.document.activeElement, ta, "focus stays in textarea across reveal")
+        assert.ok(dom.window.document.activeElement === ta, "focus stays in textarea across reveal")
         assert.equal(blurCount, 0, "textarea never blurs across reveal")
         assert.equal(ta.value, "hei mundo", "text survives reveal")
         assert.equal(ta.selectionStart, 4, "caret start survives reveal")
