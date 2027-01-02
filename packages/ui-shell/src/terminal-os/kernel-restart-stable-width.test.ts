@@ -7,6 +7,7 @@ import test from "node:test"
 import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { kernelRestartMinimumProtocolVersion, type KernelId } from "@chariox/terminal-domain"
+import { tokenStyles } from "../styles/tokens.js"
 import { KernelRestartButton, kernelRestartButtonStyles } from "./kernel-restart-button.js"
 import { terminalOsStyles } from "./styles.js"
 
@@ -49,7 +50,7 @@ test("KernelRestartButton keeps constant width while restarting", async t => {
 
   for (const width of [1200, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 800 }, reducedMotion: "reduce" })
-    const html = (busy: boolean) => `<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}${kernelRestartButtonStyles}</style></head><body>
+    const html = (busy: boolean) => `<!doctype html><html data-theme="light"><head><style>${tokenStyles}${terminalOsStyles}${kernelRestartButtonStyles}</style></head><body>
       <div class="terminal-os"><div class="shell"><div style="display:flex;align-items:center;gap:8px;width:360px">
         <button type="button" class="button-secondary" data-action="restart-kernel" data-restart="${busy ? "restarting" : "idle"}">${busy ? "Restarting…" : "Restart"}</button>
         <button type="button" class="button-secondary" data-neighbor>Unlink</button>
