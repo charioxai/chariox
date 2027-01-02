@@ -1543,15 +1543,16 @@ async fn personal_archive_is_refused_by_ordinary_installs_on_the_signing_machine
         .preparation
         .sign_personal_release("alice", &dev_bundle, 1, &|| true)
         .unwrap();
-    for source in [
-        AcquisitionSource::LocalFile,
-        AcquisitionSource::Register,
-        AcquisitionSource::Library,
-        AcquisitionSource::DirectFeed,
+    for (source, consented) in [
+        (AcquisitionSource::LocalFile, false),
+        (AcquisitionSource::Register, false),
+        (AcquisitionSource::Library, false),
+        (AcquisitionSource::DirectFeed, false),
+        (AcquisitionSource::LocalFile, true),
     ] {
-        let request_id = format!("ordinary-{source:?}");
+        let request_id = format!("ordinary-{source:?}-{consented}");
         let (upload_handle, expected_package_digest) = f
-            .upload_bytes(&format!("upload-{source:?}"), &archive)
+            .upload_bytes(&format!("upload-{request_id}"), &archive)
             .await;
         let begin = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
             source,
@@ -1560,10 +1561,23 @@ async fn personal_archive_is_refused_by_ordinary_installs_on_the_signing_machine
             upload_handle,
             expected_package_digest,
         });
-        assert_eq!(
-            status(f.request("alice", begin).await).phase,
-            AppInstallOperationPhase::Preparing
-        );
+        let reply = if consented {
+            let mut command = KernelCommand::from_local_request("install-test", None, None, &begin);
+            command.caller.user_id = Some("alice".into());
+            let consent = crate::durable_state::app_installation_operations::OwnerTurnConsent {
+                agent_id: "agent-assistant".into(),
+                agent_name: "Assistant".into(),
+                session_id: f.session.clone(),
+                turn_id: "prompt-owner-42".into(),
+            };
+            f.control()
+                .execute_with_consent(&f.state, &command, &begin, Some(consent))
+                .await
+                .unwrap()
+        } else {
+            f.request("alice", begin).await
+        };
+        assert_eq!(status(reply).phase, AppInstallOperationPhase::Preparing);
         f.until(|| {
             shared
                 .store

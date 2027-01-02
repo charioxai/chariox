@@ -88,6 +88,9 @@ pub struct InstallOperation {
 pub struct InstallInput {
     #[serde(default)]
     pub source: chariox_app_runtime::installation::channel::AcquisitionSource,
+    /// Set only by the kernel builder when it signs the owner's personal release.
+    /// A normal file upload can also have owner consent, so consent alone is insufficient.
+    pub personal_release: bool,
     /// Dev signing changes the archive digest; retries retain the uploaded revision.
     #[serde(default)]
     pub expected_upload_digest: Option<String>,

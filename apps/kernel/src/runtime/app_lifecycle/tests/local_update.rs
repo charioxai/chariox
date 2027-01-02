@@ -49,6 +49,7 @@ pub(super) fn stage_update(
             request,
             InstallInput {
                 source: Default::default(),
+                personal_release: false,
                 expected_upload_digest: None,
                 session_id: "session".into(),
                 upload_handle: format!("upload_{}", "b".repeat(64)),

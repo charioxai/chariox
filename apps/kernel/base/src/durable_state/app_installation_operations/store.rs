@@ -177,6 +177,7 @@ pub fn load(
             let input = match (session, upload) {
                 (Some(session_id), Some(upload_handle)) => Some(InstallInput {
                     source: Default::default(),
+                    personal_release: false,
                     expected_upload_digest: None,
                     session_id,
                     upload_handle,

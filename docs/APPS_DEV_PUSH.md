@@ -19,7 +19,9 @@ ability to release updates and tells you when it has done so. Existing Apps
 and their entries stay in place. Only your own active request can authorize
 recovery. An earlier local identity can return only if it remains enrolled.
 A guest, an autonomous agent, a transfer or a different computer
-cannot do it. Personal releases stay on this computer.
+cannot do it. Personal releases stay on this computer. To install or update
+one, ask the builder to release it. Importing a copy of the package as a file,
+through the Store, from a library or from a feed is refused even here.
 
 ## Pushing development builds
 

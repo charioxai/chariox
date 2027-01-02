@@ -960,6 +960,7 @@ async fn recovery_and_direct_start_cannot_bypass_prequiescence_barrier() {
             "req-recovery-update",
             InstallInput {
                 source: Default::default(),
+                personal_release: false,
                 expected_upload_digest: None,
                 session_id: "session".into(),
                 upload_handle: format!("upload_{}", "c".repeat(64)),

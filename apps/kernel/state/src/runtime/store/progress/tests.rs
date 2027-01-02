@@ -266,6 +266,7 @@ fn row_2425_store_install_progress_never_reports_awaiting_approval_for_staged_li
             "store-req-1",
             InstallInput {
                 source: AcquisitionSource::Library,
+                personal_release: false,
                 expected_upload_digest: None,
                 session_id: String::new(),
                 upload_handle: format!("upload_{}", "a".repeat(64)),
