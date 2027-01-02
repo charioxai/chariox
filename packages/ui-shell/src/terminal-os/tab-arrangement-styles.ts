@@ -29,7 +29,7 @@ export const tabArrangementStyles = `
 .terminal-os .custom-grid-stepper button:hover { background: var(--surface-hover); }
 .terminal-os .custom-grid-stepper .icon { width: var(--ap-small); height: var(--ap-small); }
 .terminal-os .custom-grid-stepper { display: flex; align-items: center; border: var(--rule); border-radius: var(--density-radius); }
-.terminal-os .custom-grid-stepper output { min-width: calc(var(--ap-kind) * 2); font-weight: 600; text-align: center; }
+.terminal-os .custom-grid-stepper output { min-width: calc(var(--ap-kind) * 2); font-weight: 600; font-variant-numeric: tabular-nums; text-align: center; }
 .terminal-os .arrangement-start { display: grid; min-height: calc(var(--room-panel-w) + var(--density-gap) * 5); align-content: center; justify-items: center; gap: var(--density-pad-block); padding: calc(var(--density-gap) * 3); color: var(--muted); text-align: center; }
 .terminal-os .arrangement-start strong { color: var(--ink); }
 .terminal-os .arrangement-start span { max-width: calc(var(--density-row) * 10); }
