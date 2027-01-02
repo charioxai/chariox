@@ -343,6 +343,22 @@ fn load_scoped_agent_outline(
                 prompt.sequence,
                 sequence_end,
             )?;
+        // The row of an earlier start of a prompt its worker put back lies in the turn before it.
+        let mut started_again = BTreeSet::new();
+        for event in &events {
+            if event.sequence != prompt.sequence
+                && operational_history.prompt_started_again_later(session_id, agent_id, event)?
+            {
+                started_again.insert(event.sequence);
+            }
+        }
+        events.retain(|event| !started_again.contains(&event.sequence));
+        // A hidden check turn's reply sits between two visible prompts.
+        events.retain(|event| {
+            !event.is_completion_check_turn()
+                && !event.is_internal_prompt_echo()
+                && !event.is_internal_dispatch_diagnostic()
+        });
         if let Some(prompt_id) = prompt.prompt_id.as_deref().or(prompt.turn_id.as_deref()) {
             // A held task may settle after a newer prompt starts. Its latest outcome belongs
             // to its own turn, regardless of which sequence range contains that settlement.
@@ -354,6 +370,14 @@ fn load_scoped_agent_outline(
                         .or(event.turn_id.as_deref())
                         .is_none_or(|owner| owner == prompt_id)
             });
+            // Stop the turn before orphan events of a different prompt (for example, across a
+            // restored history island gap or a single missing user_prompt row).
+            if let Some(cut) = events.iter().position(|event| {
+                event.sequence != prompt.sequence
+                    && event_belongs_to_different_prompt(prompt_id, event)
+            }) {
+                events.truncate(cut);
+            }
             if let Some(settlement) =
                 operational_history.load_prompt_settlement_event(session_id, agent_id, prompt_id)?
             {
@@ -386,22 +410,6 @@ fn load_scoped_agent_outline(
                 }
             }
         }
-        // The row of an earlier start of a prompt its worker put back lies in the turn before it.
-        let mut started_again = BTreeSet::new();
-        for event in &events {
-            if event.sequence != prompt.sequence
-                && operational_history.prompt_started_again_later(session_id, agent_id, event)?
-            {
-                started_again.insert(event.sequence);
-            }
-        }
-        events.retain(|event| !started_again.contains(&event.sequence));
-        // A hidden check turn's reply sits between two visible prompts.
-        events.retain(|event| {
-            !event.is_completion_check_turn()
-                && !event.is_internal_prompt_echo()
-                && !event.is_internal_dispatch_diagnostic()
-        });
         let lifecycle_events = scoped_history_events(events, agent_import);
         let suppress_external_observed = outline_turn_prompt_origin(prompt).is_chariox_prompt();
         if let Some(mut turn) = outline_turn_from_events_with_lifecycle(
@@ -441,6 +449,39 @@ fn load_scoped_agent_outline(
         notices,
         next_cursor,
     })
+}
+
+fn event_belongs_to_different_prompt(prompt_id: &str, event: &HistoryEvent) -> bool {
+    let Some(event_prompt_id) = event.prompt_id.as_deref() else {
+        return false;
+    };
+    if event_prompt_id == prompt_id {
+        return false;
+    }
+    if crate::durable_state::agent_lifecycle::goals::is_catalog_continuation_prompt_id(
+        event_prompt_id,
+    ) {
+        return false;
+    }
+    if crate::durable_state::agent_lifecycle::goals::task_id_from_follow_up_prompt(event_prompt_id)
+        == Some(prompt_id)
+    {
+        return false;
+    }
+    if let Some(rest) = event_prompt_id
+        .strip_prefix(crate::durable_state::agent_lifecycle::goals::CORRECTION_PROMPT_PREFIX)
+    {
+        if rest == prompt_id
+            || rest.strip_prefix(prompt_id).is_some_and(|tail| {
+                tail.strip_prefix('-').is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn load_turnless_agent_notices(
