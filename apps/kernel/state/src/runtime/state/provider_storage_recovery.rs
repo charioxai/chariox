@@ -496,7 +496,7 @@ impl Recovery {
 
 #[cfg(any(test, feature = "test-support"))]
 impl KernelRuntimeState {
-    pub fn check_late_poll_for_test(
+    pub async fn check_late_poll_for_test(
         &self,
         room: &str,
         agent: &str,
@@ -521,11 +521,28 @@ impl KernelRuntimeState {
             settlement_retry_attempt: 0,
         };
         let provider = self.owned.provider_store.get_run(run).unwrap();
-        let recovered = self.pending_answer(room, agent, &provider, Some(prompt), &[late], false);
+        let recovered = self.pending_answer(
+            room,
+            agent,
+            &provider,
+            Some(prompt),
+            std::slice::from_ref(&late),
+            false,
+        );
         assert!(
             recovered.entries.is_empty() && !recovered.settled(),
             "saved a previous prompt's reply"
         );
+        self.defer_for_storage(room, run, vec![late], false).await;
+        let storage = &self.owned.provider_storage_waits;
+        assert!(
+            storage
+                .records
+                .get(&turn_key(room, agent, prompt.id()))
+                .is_none(),
+            "a stale poll left an interruption marker on the replacement turn"
+        );
+        assert!(storage.waiting_since(run, prompt.id()).is_none());
     }
 
     pub fn fill_stale_answer_slots_for_test(&self) {

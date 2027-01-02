@@ -4103,7 +4103,9 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
             })),
         );
     if matches!(refusal, Refusal::LatePoll) {
-        runtime.check_late_poll_for_test(session.id(), agent.id(), run.id(), &prompt);
+        runtime
+            .check_late_poll_for_test(session.id(), agent.id(), run.id(), &prompt)
+            .await;
         return;
     }
     let history = &runtime.owned.operational_history_store;

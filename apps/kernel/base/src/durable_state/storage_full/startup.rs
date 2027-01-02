@@ -56,6 +56,12 @@ mod tests {
         assert_eq!(path.metadata().unwrap().len(), BYTES);
         maintain(dir, 0).unwrap();
         assert!(!path.exists());
+        // The reserve can run out of space while being created.
+        std::fs::write(&path, MARK).unwrap();
+        maintain(dir, 128 * BYTES).unwrap();
+        assert_eq!(path.metadata().unwrap().len(), BYTES);
+        maintain(dir, 0).unwrap();
+        assert!(!path.exists());
         std::fs::write(&path, [1; 100]).unwrap();
         maintain(dir, 0).unwrap();
         assert!(path.exists());
