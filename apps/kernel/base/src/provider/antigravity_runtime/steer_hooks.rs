@@ -22,6 +22,7 @@ const HOOK_SCRIPT_NAME: &str = "chariox-steer-hook.mjs";
 const PENDING_DIR_NAME: &str = "pending";
 const CLAIMED_DIR_NAME: &str = "claimed";
 const TAKEN_DIR_NAME: &str = "taken";
+const CONTINUATION_DIR_NAME: &str = "continuation";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
 const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
 const BOUNCE_ON_PAUSE_FILE_NAME: &str = "bounce-on-pause";
@@ -227,40 +228,43 @@ impl AntigravitySteerChannel {
         clear_directory_files(&self.claimed_dir());
     }
 
-    /// Drains positive claim receipts written by `steer_hook.mjs` into `taken/` right before
-    /// emitting injected steers to Antigravity.
-    pub fn take_claimed_steer_prompt_ids(&self) -> Vec<String> {
-        let taken_dir = self.taken_dir();
-        let Ok(entries) = fs::read_dir(&taken_dir) else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
-            .collect();
-        names.sort();
-
-        let mut prompt_ids = Vec::new();
-        for name in names {
-            let path = taken_dir.join(&name);
-            if let Ok(raw) = fs::read(&path) {
-                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                    if let Some(prompt_id) = parsed
-                        .get("promptId")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                    {
-                        if !prompt_ids.iter().any(|existing| existing == prompt_id) {
-                            prompt_ids.push(prompt_id.to_string());
-                        }
-                    }
-                }
-            }
-            let _ = fs::remove_file(&path);
+    /// Persists continuation steer prompt IDs on disk beside `taken/` once real progress or clean
+    /// completion lands, so a crash or handover before `ClaimSteer` commits does not duplicate them.
+    pub fn record_continuation_steers(&self, prompt_ids: &[String]) {
+        if prompt_ids.is_empty() {
+            return;
         }
-        prompt_ids
+        let dir = self.continuation_dir();
+        if !dir.is_dir()
+            && create_private_dir(&dir, "prepare antigravity continuation dir").is_err()
+        {
+            return;
+        }
+        for (idx, prompt_id) in prompt_ids.iter().enumerate() {
+            let trimmed = prompt_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let payload = json!({ "promptId": trimmed });
+            let Ok(serialized) = serde_json::to_vec(&payload) else {
+                continue;
+            };
+            let file_name = format!("{idx:04}-{:08x}.json", rand::random::<u32>());
+            let tmp = dir.join(format!(".tmp-{file_name}"));
+            let dst = dir.join(&file_name);
+            if write_private_file(&tmp, &serialized, "antigravity_continuation_write").is_ok()
+                && fs::rename(&tmp, &dst).is_err()
+            {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    /// Reads positive claim receipts written by `steer_hook.mjs` into `taken/` or persisted in
+    /// `continuation/` after real continuation progress. Non-destructive: files remain on disk
+    /// until `remove_claimed_steer_receipts` runs after durable SQLite commit.
+    pub fn take_claimed_steer_prompt_ids(&self) -> Vec<String> {
+        read_claimed_steer_prompt_ids(&self.root)
     }
 
     pub fn take_unclaimed_steers(&self) -> Vec<UnclaimedAntigravitySteer> {
@@ -457,8 +461,8 @@ impl AntigravitySteerChannel {
         self.root.join(CLAIMED_DIR_NAME)
     }
 
-    fn taken_dir(&self) -> PathBuf {
-        self.root.join(TAKEN_DIR_NAME)
+    fn continuation_dir(&self) -> PathBuf {
+        self.root.join(CONTINUATION_DIR_NAME)
     }
 
     fn stop_allowed_path(&self) -> PathBuf {
@@ -495,8 +499,80 @@ impl Drop for AntigravitySteerChannel {
             registry.remove(&self.provider_run_id);
         }
         drop(registry);
-        if self.owned {
+        if self.owned && read_claimed_steer_prompt_ids(&self.root).is_empty() {
             cleanup_antigravity_steer_hook_dir(&self.root);
+        }
+    }
+}
+
+/// Reads all steer `promptId`s positively recorded in `taken/*.json` or `continuation/*.json`.
+pub fn read_claimed_steer_prompt_ids(root: &Path) -> Vec<String> {
+    let mut prompt_ids = Vec::new();
+    for dir in [root.join(TAKEN_DIR_NAME), root.join(CONTINUATION_DIR_NAME)] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
+            .collect();
+        names.sort();
+        for name in names {
+            let path = dir.join(&name);
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if let Some(prompt_id) = parsed
+                .get("promptId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if !prompt_ids.iter().any(|existing| existing == prompt_id) {
+                    prompt_ids.push(prompt_id.to_string());
+                }
+            }
+        }
+    }
+    prompt_ids
+}
+
+/// Removes `taken/*.json` and `continuation/*.json` receipt files for prompt IDs whose durable
+/// `ClaimSteer` / `record_provider_claimed_steers` commit has already succeeded.
+pub fn remove_claimed_steer_receipts(root: &Path, prompt_ids: &[String]) {
+    if prompt_ids.is_empty() {
+        return;
+    }
+    for dir in [root.join(TAKEN_DIR_NAME), root.join(CONTINUATION_DIR_NAME)] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.ends_with(".json") || name.starts_with('.') {
+                continue;
+            }
+            let path = dir.join(&name);
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if parsed
+                .get("promptId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| prompt_ids.iter().any(|target| target == id))
+            {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
 }
@@ -537,6 +613,10 @@ pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, 
     create_private_dir(
         &root.path().join(TAKEN_DIR_NAME),
         "prepare antigravity steer taken dir",
+    )?;
+    create_private_dir(
+        &root.path().join(CONTINUATION_DIR_NAME),
+        "prepare antigravity steer continuation dir",
     )?;
 
     write_private_file(

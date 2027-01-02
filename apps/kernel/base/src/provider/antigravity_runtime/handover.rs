@@ -347,6 +347,7 @@ pub unsafe fn adopt(
         exit_reported: false,
         steer_channel,
         pending_claimed_steer_prompt_ids: Vec::new(),
+        pending_continuation_steer_prompt_ids: Vec::new(),
         native_approval_origin: None,
         tool_calls: handover.turn.tool_calls,
         last_background_tool_id: handover.turn.last_background_tool_id,

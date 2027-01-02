@@ -198,6 +198,9 @@ pub struct AntigravityRuntimeState {
     /// Positive steer claim receipts drained before a poll batch (for example during abort or
     /// child retirement) so the runtime marks them shown/claimed before turn settlement.
     pub pending_claimed_steer_prompt_ids: Vec<String>,
+    /// Unclaimed steer prompt IDs sent via a continuation `session/prompt` that are NOT claimed
+    /// until Antigravity emits real non-error continuation progress or clean completion.
+    pub pending_continuation_steer_prompt_ids: Vec<String>,
     pub native_approval_origin: Option<NativeInteractionOrigin>,
     /// Metadata for tool calls observed during the active turn so `tool_call_update`
     /// keeps each call's name/input and tracks native background/subagent launches.

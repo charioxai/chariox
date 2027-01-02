@@ -620,6 +620,7 @@ impl KernelRuntimeOwnedState {
                 local_claimed.push(prompt_id.clone());
             }
         }
+        let mut committed_prompt_ids = Vec::new();
         if !leased_claimed.is_empty() {
             let resolved_run_id = provider_run_id.map(str::to_string).or_else(|| {
                 self.provider_store
@@ -637,22 +638,25 @@ impl KernelRuntimeOwnedState {
                     .map(|prompt| prompt.id().to_string())
             });
             if let (Some(run_id), Some(prompt_id)) = (resolved_run_id, resolved_prompt_id) {
-                if let Err(error) = self.durable_state_store.record_provider_claimed_steers(
+                match self.durable_state_store.record_provider_claimed_steers(
                     &run_id,
                     &prompt_id,
                     &leased_claimed,
                 ) {
-                    crate::logging::warn_with_fields(
-                        "daemon.provider.antigravity",
-                        "failed to record claimed leased Antigravity steers",
-                        serde_json::json!({
-                            "room_id": room,
-                            "agent_id": agent,
-                            "provider_run_id": run_id,
-                            "backing_prompt_id": prompt_id,
-                            "error": error.to_string(),
-                        }),
-                    );
+                    Ok(()) => committed_prompt_ids.extend(leased_claimed),
+                    Err(error) => {
+                        crate::logging::warn_with_fields(
+                            "daemon.provider.antigravity",
+                            "failed to record claimed leased Antigravity steers",
+                            serde_json::json!({
+                                "room_id": room,
+                                "agent_id": agent,
+                                "provider_run_id": run_id,
+                                "backing_prompt_id": prompt_id,
+                                "error": error.to_string(),
+                            }),
+                        );
+                    }
                 }
             }
         }
@@ -670,12 +674,15 @@ impl KernelRuntimeOwnedState {
                         now,
                     }) {
                     Ok(ledger::Outcome::ClaimedSteers(events)) => {
+                        committed_prompt_ids.push(prompt_id);
                         for event in events {
                             self.record_woken_waits(&waiting, &event);
                             newly_claimed.push(event);
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        committed_prompt_ids.push(prompt_id);
+                    }
                     Err(error) => {
                         crate::logging::warn_with_fields(
                             "daemon.provider.antigravity",
@@ -689,6 +696,22 @@ impl KernelRuntimeOwnedState {
                         );
                     }
                 }
+            }
+        }
+        if !committed_prompt_ids.is_empty() {
+            let hook_dir = provider_run_id
+                .and_then(|run_id| self.provider_store.get_run(run_id).ok())
+                .or_else(|| self.provider_store.get_run_for_agent(room, agent))
+                .and_then(|run| {
+                    run.process_environment()
+                        .get(crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
+                        .cloned()
+                });
+            if let Some(hook_dir) = hook_dir {
+                crate::provider::antigravity_runtime::remove_claimed_steer_receipts(
+                    std::path::Path::new(&hook_dir),
+                    &committed_prompt_ids,
+                );
             }
         }
         newly_claimed

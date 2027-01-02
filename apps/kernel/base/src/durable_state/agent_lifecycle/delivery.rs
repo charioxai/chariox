@@ -1033,6 +1033,8 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                         }
                     }
                     claimed.push(e);
+                } else if e.state == "submitting" {
+                    claimed.push(e);
                 }
             }
             Ok(Outcome::ClaimedSteers(claimed))

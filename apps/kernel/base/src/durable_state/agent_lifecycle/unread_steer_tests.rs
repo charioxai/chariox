@@ -483,3 +483,56 @@ fn row3324_refused_steer_clears_pre_send_shown_without_clearing_inbox_read() {
         "refused steer must clear pre-send shown marker"
     );
 }
+
+#[test]
+fn claim_steer_while_submitting_returns_event_and_marks_shown() {
+    let f = Fixture::new();
+    f.begin("turn-1");
+    let mut msg = occurrence(
+        ROOM,
+        AGENT,
+        "peer-a",
+        "m-submitting-claim",
+        "message",
+        serde_json::json!({"message": "urgent while submitting"}),
+    );
+    msg.urgent = true;
+    let Outcome::Event(msg) = f.apply(Operation::Occur(msg)) else {
+        panic!("msg");
+    };
+    f.apply(Operation::Attempt {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        sequence: msg.sequence,
+        prompt: "steer-submitting-claim-1".into(),
+        target: Some("turn-1".into()),
+        run: Some("run-1".into()),
+        now: 10,
+        work: None,
+        through: 0,
+    });
+    assert_eq!(row(&f.store, msg.sequence).state, "submitting");
+
+    let Outcome::ClaimedSteers(claimed) = f.apply(Operation::ClaimSteer {
+        room: ROOM.into(),
+        agent: AGENT.into(),
+        prompt_id: "steer-submitting-claim-1".into(),
+        now: 11,
+    }) else {
+        panic!("expected ClaimedSteers");
+    };
+    assert_eq!(
+        claimed.len(),
+        1,
+        "ClaimSteer while submitting must return the event so record_woken_waits runs"
+    );
+    assert_eq!(claimed[0].sequence, msg.sequence);
+    assert!(
+        f.store
+            .agent_inbox_event(msg.sequence)
+            .unwrap()
+            .expect("event")
+            .1,
+        "ClaimSteer while submitting must mark the row shown"
+    );
+}

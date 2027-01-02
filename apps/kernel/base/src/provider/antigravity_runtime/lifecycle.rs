@@ -284,6 +284,7 @@ fn initialize_antigravity_runtime_inner(
         exit_reported: false,
         steer_channel,
         pending_claimed_steer_prompt_ids: Vec::new(),
+        pending_continuation_steer_prompt_ids: Vec::new(),
         native_approval_origin: None,
         tool_calls: std::collections::BTreeMap::new(),
         last_background_tool_id: None,
@@ -1476,19 +1477,17 @@ fn settle_schedule_paused_antigravity_turn(
                     });
             match resume_delivery {
                 Ok(next_request_id) => {
-                    for steer in &unclaimed {
-                        if let Some(prompt_id) =
-                            steer.prompt_id.as_deref().filter(|value| !value.is_empty())
-                        {
-                            if !batch
-                                .claimed_steer_prompt_ids
-                                .iter()
-                                .any(|existing| existing == prompt_id)
-                            {
-                                batch.claimed_steer_prompt_ids.push(prompt_id.to_string());
-                            }
-                        }
-                    }
+                    state.pending_continuation_steer_prompt_ids = unclaimed
+                        .iter()
+                        .filter_map(|steer| {
+                            steer
+                                .prompt_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_string)
+                        })
+                        .collect();
                     let handed_over_count = timers.len();
                     record_handed_over_timers(run.id(), timers);
                     crate::logging::info_with_fields(
@@ -1577,6 +1576,7 @@ fn settle_idle_stopped_antigravity_turn(
         return;
     }
     if state.turn_emitted_assistant_output && unclaimed.is_empty() {
+        super::events::flush_pending_continuation_steers(state, batch);
         let message_id = state
             .session_id
             .as_ref()
@@ -1679,6 +1679,7 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.active_schedule_calls.clear();
     state.last_turn_progress_ms = 0;
     state.yield_requested = false;
+    state.pending_continuation_steer_prompt_ids.clear();
 }
 
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {

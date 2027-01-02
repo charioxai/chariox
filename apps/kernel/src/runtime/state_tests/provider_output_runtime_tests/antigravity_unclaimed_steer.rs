@@ -756,10 +756,43 @@ async fn row3324_provider_restart_requeues_unclaimed_antigravity_steer_for_next_
     let fx = setup_active_antigravity_turn("r3324-restart", None, handler, "RESTART_READY").await;
     let payload = "ROW3324_PROVIDER_RESTART_MSG";
     let seq = enqueue_urgent_peer_message(&fx, "occ-restart", payload);
-
     deliver_and_reap(&fx).await;
     assert_eq!(inbox_row(&fx, seq).state, "accepted");
+
+    let claimed_payload = "ROW3324_PROVIDER_RESTART_CLAIMED_MSG";
+    let claimed_seq = enqueue_urgent_peer_message(&fx, "occ-restart-claimed", claimed_payload);
+    deliver_and_reap(&fx).await;
+    assert_eq!(inbox_row(&fx, claimed_seq).state, "accepted");
+    assert_ne!(
+        inbox_row(&fx, seq).prompt_id,
+        inbox_row(&fx, claimed_seq).prompt_id,
+        "each steer must have its own prompt_id so claiming one leaves the other unclaimed"
+    );
     assert_eq!(count_prompt_deliveries(&fx.prompts_log, payload), 0);
+
+    // Simulate hook positively claiming the second steer right before the provider exits and
+    // liveness reconciliation clears the runtime slot BEFORE settlement runs.
+    let claimed_prompt_id = inbox_row(&fx, claimed_seq)
+        .prompt_id
+        .clone()
+        .expect("claimed steer prompt_id");
+    let hook_dir = fx
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&fx.run_id)
+        .unwrap()
+        .process_environment()
+        .get(crate::provider::antigravity_runtime::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
+        .cloned()
+        .expect("steer hook dir");
+    std::fs::write(
+        std::path::Path::new(&hook_dir)
+            .join("taken")
+            .join("00000000000000000001.json"),
+        serde_json::json!({"promptId": claimed_prompt_id}).to_string(),
+    )
+    .expect("write taken receipt before clear_runtime");
 
     fx.runtime.owned.provider_store.clear_runtime(&fx.run_id);
     fx.runtime
@@ -794,10 +827,53 @@ async fn row3324_provider_restart_requeues_unclaimed_antigravity_steer_for_next_
         "pending",
         "unclaimed steer from dropped run-1 must return to pending across provider restart"
     );
+    assert_eq!(
+        inbox_row(&fx, claimed_seq).state,
+        "acknowledged",
+        "hook-claimed steer must be preserved across clear_runtime teardown and settled without requeue"
+    );
+    assert_eq!(
+        inbox_row(&fx, claimed_seq).prompt_id.as_deref(),
+        Some(claimed_prompt_id.as_str()),
+        "hook-claimed steer must keep its run-1 prompt_id"
+    );
 
     deliver_and_reap(&fx).await;
     wait_for_prompt_delivery_count(&run2_prompts_log, payload, 1).await;
     assert_eq!(count_prompt_deliveries(&run2_prompts_log, payload), 1);
+    assert_eq!(
+        std::fs::read_to_string(&run2_prompts_log)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1,
+        "only the requeued unclaimed steer should dispatch a prompt on run-2"
+    );
+    assert_eq!(
+        inbox_row(&fx, claimed_seq).state,
+        "acknowledged",
+        "hook-claimed steer must remain acknowledged after run-2 delivery"
+    );
+    assert_eq!(
+        inbox_row(&fx, claimed_seq).prompt_id.as_deref(),
+        Some(claimed_prompt_id.as_str()),
+        "hook-claimed steer must not be re-dispatched on run-2"
+    );
+    assert_ne!(
+        inbox_row(&fx, seq).prompt_id.as_deref(),
+        Some(claimed_prompt_id.as_str()),
+        "requeued unclaimed steer must dispatch under a new run-2 prompt_id"
+    );
+    assert_eq!(
+        inbox_row(&fx, claimed_seq).provider_run_id.as_deref(),
+        Some(fx.run_id.as_str()),
+        "hook-claimed steer must stay bound to run-1 and never re-bind to run-2"
+    );
+    assert_eq!(
+        inbox_row(&fx, seq).provider_run_id.as_deref(),
+        Some("run-r3324-restart-2"),
+        "unclaimed steer must re-bind to run-2"
+    );
 
     deliver_and_reap(&fx).await;
     assert_eq!(count_prompt_deliveries(&run2_prompts_log, payload), 1);
