@@ -2577,9 +2577,22 @@ fn row2987_antigravity_yielded_turn_settles_only_on_positive_stop_and_protects_s
         std::fs::remove_file(hook_dir.path().join("model-in-flight")).unwrap();
         std::fs::remove_file(hook_dir.path().join("stop-allowed")).unwrap();
 
-        // 3. Background build or sub-agent in active_background_tools: stays undisturbed even
-        // when continuation-paused is on disk.
+        // 3a. `continuation-paused` (fullyIdle=false) means Antigravity is NOT idle -> undisturbed
+        // even with zero tracked tools.
         std::fs::write(hook_dir.path().join("continuation-paused"), "1").unwrap();
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "continuation-paused alone must never settle an open yielded turn"
+        );
+        std::fs::remove_file(hook_dir.path().join("continuation-paused")).unwrap();
+
+        // 3b. Background build or sub-agent in active_background_tools: stays undisturbed even
+        // when stop-allowed is on disk.
+        std::fs::write(hook_dir.path().join("stop-allowed"), "1").unwrap();
         {
             let mut activity = runtime.owned.prompt_activity.write();
             let entry = activity.entry(initial_run_id.clone()).or_default();
@@ -2627,6 +2640,114 @@ fn row2987_antigravity_yielded_turn_settles_only_on_positive_stop_and_protects_s
                 entry.active_background_tools.clear();
             }
         }
+
+        // 3c. An in-flight (`submitting`) or `uncertain` urgent steer must block retirement so we
+        // never tear down the active Antigravity run out from under a staged/unconfirmed steer.
+        let submitting_seq = {
+            let store = runtime.owned.durable_state_store.clone();
+            let mut urgent = crate::durable_state::agent_lifecycle::occurrence(
+                &peer_room,
+                &peer_id,
+                rooms.sender.id(),
+                "row2987-submitting-urgent",
+                "message",
+                serde_json::json!({
+                    "message": "steer in flight",
+                    "sender_agent_id": rooms.sender.id(),
+                    "sender_room_id": rooms.home,
+                }),
+            );
+            urgent.urgent = true;
+            let crate::durable_state::agent_lifecycle::Outcome::Event(sent) =
+                store.agent_lifecycle(Operation::Occur(urgent)).unwrap()
+            else {
+                unreachable!()
+            };
+            store
+                .agent_lifecycle(Operation::Attempt {
+                    room: peer_room.clone(),
+                    agent: peer_id.clone(),
+                    sequence: sent.sequence,
+                    prompt: "steer-submitting-1".into(),
+                    target: Some(active_prompt_id.clone()),
+                    run: Some(initial_run_id.clone()),
+                    now,
+                    work: None,
+                    through: 0,
+                })
+                .unwrap();
+            sent.sequence
+        };
+        let tasks_now = runtime
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(&peer_room), Some(&peer_id))
+            .unwrap();
+        assert!(
+            !runtime
+                .agent_has_deliverable_inbox_work(&peer_room, &peer_id, &tasks_now)
+                .unwrap(),
+            "submitting urgent steer must not count as deliverable inbox work"
+        );
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "submitting urgent steer must block yielded-turn retirement"
+        );
+        // Move to `uncertain` via Receipt(state="uncertain") -> must STILL block retirement.
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Receipt {
+                room: peer_room.clone(),
+                agent: peer_id.clone(),
+                sequence: submitting_seq,
+                state: "uncertain".into(),
+                now,
+            })
+            .unwrap();
+        assert!(
+            !runtime
+                .agent_has_deliverable_inbox_work(&peer_room, &peer_id, &tasks_now)
+                .unwrap(),
+            "uncertain urgent steer must not count as deliverable inbox work"
+        );
+        assert_eq!(
+            runtime
+                .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
+                .await
+                .unwrap(),
+            YieldedTurnSettle::NotYielded,
+            "uncertain urgent steer must block yielded-turn retirement"
+        );
+        // Clear the synthetic urgent row (`uncertain` -> `shown` -> `handled`) so subsequent steps
+        // test clean wake settlement.
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Receipt {
+                room: peer_room.clone(),
+                agent: peer_id.clone(),
+                sequence: submitting_seq,
+                state: "accepted".into(),
+                now,
+            })
+            .unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Ack {
+                room: peer_room.clone(),
+                agent: peer_id.clone(),
+                sequence: submitting_seq,
+                handled: true,
+                reader: None,
+                now,
+            })
+            .unwrap();
 
         // 4. Single waiting timer per (room, agent) when the lane is contended: never a chain.
         {

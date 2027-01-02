@@ -204,37 +204,39 @@ impl KernelRuntimeState {
     }
 
     /// Whether `agent` currently has a pending wake or urgent message waiting to be delivered.
+    /// Returns `false` whenever an urgent row is `submitting` or `uncertain` so an in-flight or
+    /// unconfirmed steer never triggers run retirement.
     pub fn agent_has_deliverable_inbox_work(
         &self,
         room: &str,
         agent: &str,
         tasks: &[ledger::AgentTaskExecution],
     ) -> Result<bool, DaemonError> {
-        Ok(self
+        if let Some(urgent_front) = self
             .owned
             .durable_state_store
             .agent_urgent_delivery_front(room, agent)?
-            .is_some()
-            || self
-                .owned
-                .durable_state_store
-                .agent_work_delivery_front(room, agent, None)?
-                .is_some_and(|front| {
-                    front.state == "pending"
-                        && ((front.kind == "message" && front.urgent)
-                            || (front.kind != "message"
-                                && matches!(
-                                    wake_disposition(&front, tasks),
-                                    WakeDisposition::Deliver
-                                )))
-                }))
+        {
+            return Ok(urgent_front.state == "pending");
+        }
+        Ok(self
+            .owned
+            .durable_state_store
+            .agent_work_delivery_front(room, agent, None)?
+            .is_some_and(|front| {
+                front.state == "pending"
+                    && ((front.kind == "message" && front.urgent)
+                        || (front.kind != "message"
+                            && matches!(wake_disposition(&front, tasks), WakeDisposition::Deliver)))
+            }))
     }
 
     /// Row 2987 (second half), Antigravity ONLY: when an Antigravity agent already committed
     /// `chariox.events.yield` (`Working` + `task.wait.is_some()`), settle the lingering turn ONLY
-    /// on a positive provider sign (`Stop` wrote readable `stop-allowed` or `continuation-paused`,
-    /// `model-in-flight` is absent, zero foreground tools, zero `active_background_tools`, and zero
-    /// in-flight Chariox runtime tool calls — rechecked after taking the lane and pumping output).
+    /// on a positive provider sign (final idle `Stop` wrote readable `stop-allowed`,
+    /// `model-in-flight` is absent, zero foreground tools, zero `active_background_tools`, zero
+    /// in-flight Chariox runtime tool calls, and no `submitting`/`uncertain` urgent steer —
+    /// rechecked after taking the lane and pumping output).
     /// Never uses a silence timeout; if the sign is missing/unreadable or any work is active,
     /// returns `NotYielded` so behaviour matches `main` (and non-Antigravity providers are untouched).
     pub async fn settle_open_yielded_turn_if_ready(
@@ -297,7 +299,15 @@ impl KernelRuntimeState {
                 })
                 || self.owned.runtime_tool_call_activity.active_count(run_id) > 0
         };
+        let has_in_flight_urgent_steer = || -> Result<bool, DaemonError> {
+            Ok(self
+                .owned
+                .durable_state_store
+                .agent_urgent_delivery_front(room, agent)?
+                .is_some_and(|front| front.state != "pending"))
+        };
         if has_in_flight_activity(run.id())
+            || has_in_flight_urgent_steer()?
             || !crate::provider::antigravity_positive_yield_stop_ready(std::path::Path::new(
                 &hook_dir,
             ))
@@ -369,6 +379,7 @@ impl KernelRuntimeState {
         // Recheck all positive stop conditions and fresh output after acquiring the lane and
         // draining output.
         if has_in_flight_activity(refreshed_run.id())
+            || has_in_flight_urgent_steer()?
             || refreshed_run.last_output_at_ms() > initial_last_output_ms
             || !crate::provider::antigravity_positive_yield_stop_ready(std::path::Path::new(
                 &hook_dir,

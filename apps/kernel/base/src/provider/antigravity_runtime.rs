@@ -4575,7 +4575,7 @@ for raw in sys.stdin:
         assert!(!hook_root.join("model-in-flight").exists());
         assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
 
-        // Stop(NO_TOOL_CALL, fullyIdle: false) -> writes continuation-paused -> ready.
+        // Stop(NO_TOOL_CALL, fullyIdle: false) -> writes continuation-paused (NOT idle) -> false.
         assert_eq!(
             invoke_hook(serde_json::json!({
                 "hookEventName": "Stop",
@@ -4585,7 +4585,10 @@ for raw in sys.stdin:
             serde_json::json!({ "decision": "allow" })
         );
         assert!(hook_root.join("continuation-paused").is_file());
-        assert!(super::antigravity_positive_yield_stop_ready(&hook_root));
+        assert!(
+            !super::antigravity_positive_yield_stop_ready(&hook_root),
+            "continuation-paused means Antigravity is not idle and must never trigger settlement"
+        );
 
         // Stop(NO_TOOL_CALL, fullyIdle: true) -> writes stop-allowed -> ready.
         assert_eq!(

@@ -385,8 +385,9 @@ impl AntigravitySteerChannel {
 }
 
 /// Positive-sign check for settling an open yielded Antigravity turn: returns `true` ONLY when
-/// `Stop` has positively written a readable `stop-allowed` or `continuation-paused` marker AND
-/// no `model-in-flight` marker exists (fail-closed if unreadable or missing).
+/// a final idle `Stop` (`fullyIdle != false`, `continuationActive != true`) has positively written
+/// a readable `stop-allowed` marker AND no `model-in-flight` marker exists (fail-closed if
+/// unreadable or missing; `continuation-paused` means Antigravity is NOT idle and never qualifies).
 pub fn antigravity_positive_yield_stop_ready(root: &Path) -> bool {
     if !root.is_dir() {
         return false;
@@ -396,7 +397,6 @@ pub fn antigravity_positive_yield_stop_ready(root: &Path) -> bool {
         Ok(true) | Err(_) => return false,
     }
     fs::read(root.join(STOP_ALLOWED_FILE_NAME)).is_ok()
-        || fs::read(root.join(CONTINUATION_PAUSED_FILE_NAME)).is_ok()
 }
 
 /// Reads all steer `promptId`s positively recorded in `taken/*.json` (by Antigravity's hook) or
