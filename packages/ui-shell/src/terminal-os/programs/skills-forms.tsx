@@ -41,13 +41,13 @@ export const InstallForm = memo(function InstallForm({ catalog, scope, disabled,
     <SelectField aria-label="Source" value={sourceKind} onChange={event => { setSourceKind(event.target.value as typeof sourceKind); setValue("") }}>
       <option value="folder">Folder on the machine</option><option value="url">Web address</option><option value="content">Pasted SKILL.md</option>
     </SelectField>
-    {sourceKind === "content" ? <TextAreaField aria-label="SKILL.md" required rows={4} spellCheck={false} value={value} onChange={event => setValue(event.target.value)} />
-      : <TextField aria-label={sourceKind === "url" ? "Source URL" : "Absolute folder on the machine"} required value={value} onChange={event => setValue(event.target.value)} />}
+    {sourceKind === "content" ? <TextAreaField aria-label="SKILL.md" placeholder="Paste SKILL.md contents" required rows={4} spellCheck={false} value={value} onChange={event => setValue(event.target.value)} />
+      : <TextField aria-label={sourceKind === "url" ? "Source URL" : "Absolute folder on the machine"} placeholder={sourceKind === "url" ? "https://example.com/SKILL.md" : "/path/to/skill-folder"} required value={value} onChange={event => setValue(event.target.value)} />}
     {preset.kind === "install" ? <>
       <SelectField aria-label="If the name is taken" value={collision} onChange={event => { setCollision(event.target.value); setReplacement("") }}>
         <option value="reject">Refuse a name that is taken</option><option value="rename">Install under another name</option><option value="replace">Replace the installed skill</option>
       </SelectField>
-      {collision === "rename" ? <TextField aria-label="New name" required value={replacement} onChange={event => setReplacement(event.target.value)} /> : null}
+      {collision === "rename" ? <TextField aria-label="New name" placeholder="New skill name" required value={replacement} onChange={event => setReplacement(event.target.value)} /> : null}
       {collision === "replace" ? <SelectField aria-label="Installed skill to replace" required value={replacement} onChange={event => setReplacement(event.target.value)}>
         <option value="">Choose a skill</option>{catalog.skills.map(found => <option key={found.skill.id} value={found.skill.id}>{found.skill.name} · {found.skill.scope.kind === "project" ? "Project" : "Chariox"}</option>)}
       </SelectField> : null}
@@ -103,7 +103,7 @@ export const NativeImport = memo(function NativeImport({ selection, catalog, pro
     <div className="skills-form-title">Import ${selection.name}</div>
     <SelectField aria-label="Import into" value={target} onChange={event => setTarget(event.target.value as typeof target)}><option value="chariox">Chariox</option>{projectId ? <option value="project">This Project</option> : null}</SelectField>
     <SelectField aria-label="If the name is taken" value={collision} onChange={event => setCollision(event.target.value)}><option value="reject">Refuse a name that is taken</option><option value="rename">Install under another name</option><option value="replace">Replace the installed skill</option></SelectField>
-    {collision !== "reject" ? <TextField aria-label={collision === "rename" ? "New name" : "Installed skill to replace"} required value={name} onChange={event => setName(event.target.value)} /> : null}
+    {collision !== "reject" ? <TextField aria-label={collision === "rename" ? "New name" : "Installed skill to replace"} placeholder={collision === "rename" ? "New skill name" : "Skill ID to replace"} required value={name} onChange={event => setName(event.target.value)} /> : null}
     <span className="skills-form-actions">
       <ActionControl action="skills.manage"><ActionButton kind="inverted" type="submit" disabled={disabled || !current}>Review import</ActionButton></ActionControl>
       <ActionControl action="skills.manage"><ActionButton kind="secondary" onClick={done}>Cancel</ActionButton></ActionControl>
