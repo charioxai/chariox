@@ -188,6 +188,23 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    pub fn persist_workflow_runtime_session_with_deleted_publications(
+        &self,
+        session_id: &str,
+        reason: &str,
+        deleted_publications: &[(String, String)],
+        activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.persist_workflow_runtime_session_inner(
+            session_id,
+            reason,
+            None,
+            deleted_publications,
+            activity_mutation,
+            || {},
+        )
+    }
+
     /// Restores a caller-owned mutation before releasing the activity boundary when the
     /// authoritative snapshot or its durable append fails.
     pub fn persist_workflow_runtime_session_with_activity_mutation_and_rollback(
@@ -211,6 +228,25 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         reason: &str,
         prompt_agent_id: Option<&str>,
+        activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
+        rollback: impl FnOnce(),
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        self.persist_workflow_runtime_session_inner(
+            session_id,
+            reason,
+            prompt_agent_id,
+            &[],
+            activity_mutation,
+            rollback,
+        )
+    }
+
+    fn persist_workflow_runtime_session_inner(
+        &self,
+        session_id: &str,
+        reason: &str,
+        prompt_agent_id: Option<&str>,
+        deleted_publications: &[(String, String)],
         activity_mutation: super::managed_activity_runtime_state::ManagedActivityMutation<'_>,
         rollback: impl FnOnce(),
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
@@ -240,6 +276,13 @@ impl KernelRuntimeOwnedState {
                             &session,
                             agent_id,
                             reason,
+                        ),
+                    None if !deleted_publications.is_empty() => self
+                        .durable_state_store
+                        .persist_workflow_runtime_transition_with_deleted_publications(
+                            &session,
+                            reason,
+                            deleted_publications,
                         ),
                     None => self
                         .durable_state_store

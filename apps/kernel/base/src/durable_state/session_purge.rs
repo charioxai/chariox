@@ -1022,6 +1022,40 @@ impl DurableKernelStateStore {
         Ok(marks.into_iter().collect())
     }
 
+    /// Reads opaque `(owner_id, publication_id)` deletion marks recorded on `session_id`'s latest
+    /// `session.deleted` tombstone (empty if none were recorded).
+    pub fn deleted_session_publication_marks(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(String, String)>, DaemonError> {
+        let connection = self.lock_connection("durable_state.deleted_session_publication_marks")?;
+        let read_err = |error: rusqlite::Error| DaemonError::LocalTransport {
+            operation: "durable_state.deleted_session_publication_marks",
+            message: error.to_string(),
+        };
+        let raw: Option<String> = connection
+            .query_row(
+                "SELECT json_extract(payload_json, '$.deleted_publication_ids')
+                 FROM durable_state_events
+                 WHERE kind = 'session.deleted'
+                   AND subject_id = ?1
+                   AND json_valid(payload_json)
+                   AND json_extract(payload_json, '$.deleted_publication_ids') IS NOT NULL
+                 ORDER BY sequence DESC LIMIT 1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(read_err)?;
+        let Some(raw) = raw else {
+            return Ok(Vec::new());
+        };
+        serde_json::from_str(&raw).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.deleted_session_publication_marks",
+            message: error.to_string(),
+        })
+    }
+
     /// Positive proof lookup of every deleted deployment copy session whose latest lifecycle event
     /// is `session.deleted` (with `DEPLOYMENT_COPY_DELETE_REASON`) and which is no longer in
     /// `retired_sessions`.

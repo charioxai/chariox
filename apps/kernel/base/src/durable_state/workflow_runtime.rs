@@ -69,6 +69,36 @@ impl DurableKernelStateStore {
         )
     }
 
+    pub fn persist_workflow_runtime_transition_with_deleted_publications(
+        &self,
+        session: &RuntimeSession,
+        reason: &str,
+        deleted_publications: &[(String, String)],
+    ) -> Result<u64, DaemonError> {
+        let deleted_publications_mark = if deleted_publications.is_empty() {
+            None
+        } else {
+            let mark_event_id = format!("state_evt_{}_{}", unix_epoch_ms(), super::rand_suffix());
+            let mark_payload_json = serde_json::to_string(&serde_json::json!({
+                "deleted_publication_ids": deleted_publications,
+            }))
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.encode_workflow_publications_deleted",
+                message: error.to_string(),
+            })?;
+            Some((mark_event_id, mark_payload_json))
+        };
+        self.persist_workflow_runtime_event_with_mark(
+            session,
+            "workflow.runtime.updated",
+            serde_json::json!({"owner_id":session.host_daemon_id(),"session_id":session.id(),"reason":reason}),
+            Vec::new(),
+            None,
+            None,
+            deleted_publications_mark,
+        )
+    }
+
     pub fn persist_workflow_runtime_transition_with_provenance(
         &self,
         session: &RuntimeSession,
@@ -153,6 +183,7 @@ impl DurableKernelStateStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn persist_workflow_runtime_event(
         &self,
         session: &RuntimeSession,
@@ -164,6 +195,31 @@ impl DurableKernelStateStore {
             String,
             super::workflow_invocation_provenance::PeerWorkflowStartRecord,
         )>,
+    ) -> Result<u64, DaemonError> {
+        self.persist_workflow_runtime_event_with_mark(
+            session,
+            event_kind,
+            payload,
+            prompt_state_jsons,
+            invocation_creator,
+            peer_workflow_start,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_workflow_runtime_event_with_mark(
+        &self,
+        session: &RuntimeSession,
+        event_kind: &'static str,
+        payload: serde_json::Value,
+        prompt_state_jsons: Vec<String>,
+        invocation_creator: Option<super::workflow_invocation_provenance::WorkflowUserInvocation>,
+        peer_workflow_start: Option<(
+            String,
+            super::workflow_invocation_provenance::PeerWorkflowStartRecord,
+        )>,
+        deleted_publications_mark: Option<(String, String)>,
     ) -> Result<u64, DaemonError> {
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", super::rand_suffix());
@@ -189,6 +245,7 @@ impl DurableKernelStateStore {
                 prompt_state_jsons,
                 invocation_creator,
                 peer_workflow_start,
+                deleted_publications_mark,
             })?;
         // Keep instructions available until the terminal state actually commits.
         if let Some(root) = &self.workflow_instruction_root {
@@ -314,10 +371,11 @@ impl DurableKernelStateStore {
 
     /// Durable positive mark recording that explicit workflow removal deleted these source
     /// `(owner_id, publication_id)` publications, so deployment-copy cleanup can finish on retry
-    /// or after a hard stop without inferring deletion from missing Rooms.
+    /// or after a hard stop without inferring deletion from missing Rooms. Uses `subject_id = None`
+    /// so a subsequent delete/purge of the source Room cannot wipe this mark.
     pub fn persist_workflow_publications_deleted(
         &self,
-        session_id: &str,
+        _session_id: &str,
         publications: &[(String, String)],
     ) -> Result<u64, DaemonError> {
         if publications.is_empty() {
@@ -325,7 +383,7 @@ impl DurableKernelStateStore {
         }
         let event = self.append_event(
             super::session_purge::WORKFLOW_PUBLICATIONS_DELETED_EVENT_KIND,
-            Some(session_id.to_string()),
+            None,
             serde_json::json!({
                 "deleted_publication_ids": publications,
             }),

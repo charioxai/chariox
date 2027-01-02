@@ -1534,7 +1534,8 @@ impl KernelRuntimeState {
     }
 
     /// Row 2594: finishes purging leftovers of an already-deleted conversation (confirmed by a
-    /// durable `session.deleted` mark) when the caller deletes it again by ID.
+    /// durable `session.deleted` mark) when the caller deletes it again by ID, including any
+    /// remaining hidden deployment copies of its publications recorded on the tombstone.
     pub async fn purge_previously_deleted_session(
         &self,
         session_id: &str,
@@ -1544,6 +1545,36 @@ impl KernelRuntimeState {
         let removed = self
             .purge_deleted_session_storage(session_id, agent_ids)
             .await?;
+        if !tombstone.is_hidden() {
+            let durable = self.owned.durable_state_store.clone();
+            let sid = session_id.to_string();
+            let deleted_publications = tokio::task::spawn_blocking(move || {
+                durable.deleted_session_publication_marks(&sid)
+            })
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.deleted_session_publication_marks",
+                message: error.to_string(),
+            })??;
+            if !deleted_publications.is_empty() {
+                let _copy_cleanup_guard = self.owned.deployment_copy_cleanup_lock.lock().await;
+                let copy_delete = Box::pin(
+                    super::workflow_publication_runtime_lifecycle::delete_deployment_copies_for_publications_locked(
+                        self,
+                        session_id,
+                        &deleted_publications,
+                    ),
+                )
+                .await;
+                drop(_copy_cleanup_guard);
+                if copy_delete.is_err() {
+                    self.owned
+                        .deleted_deployment_copy_purge_pending
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                copy_delete?;
+            }
+        }
         if removed > 0 {
             crate::logging::info_with_fields(
                 "session.delete",

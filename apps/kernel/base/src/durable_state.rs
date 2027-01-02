@@ -476,6 +476,7 @@ pub enum DurableWriteOperation {
             String,
             workflow_invocation_provenance::PeerWorkflowStartRecord,
         )>,
+        deleted_publications_mark: Option<(String, String)>,
     },
     WorkflowRuntimeMigration {
         owner_id: String,
@@ -2711,6 +2712,7 @@ fn commit_durable_write_batch(
                 prompt_state_jsons,
                 invocation_creator,
                 peer_workflow_start,
+                deleted_publications_mark,
             } => workflow_runtime::write_workflow_runtime_transition(
                 &transaction,
                 workflow_runtime::WorkflowRuntimeTransitionWrite {
@@ -2728,7 +2730,23 @@ fn commit_durable_write_batch(
                     invocation_creator: invocation_creator.as_ref(),
                     peer_workflow_start: peer_workflow_start.as_ref(),
                 },
-            ),
+            )
+            .and_then(|sequence| {
+                if let Some((mark_event_id, mark_payload_json)) = deleted_publications_mark {
+                    transaction.execute(
+                        "INSERT INTO durable_state_events (
+                            event_id, kind, subject_id, timestamp_ms, payload_json
+                         ) VALUES (?1, ?2, NULL, ?3, ?4)",
+                        params![
+                            mark_event_id,
+                            session_purge::WORKFLOW_PUBLICATIONS_DELETED_EVENT_KIND,
+                            *timestamp_ms as i64,
+                            mark_payload_json,
+                        ],
+                    )?;
+                }
+                Ok(sequence)
+            }),
             DurableWriteOperation::WorkflowRuntimeMigration {
                 owner_id,
                 hot_entities,

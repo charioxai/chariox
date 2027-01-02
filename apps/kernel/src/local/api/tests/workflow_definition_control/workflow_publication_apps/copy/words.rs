@@ -1546,3 +1546,128 @@ fn has_session_files_fails_closed_on_non_utf8_legacy_entry() {
         "non-UTF-8 legacy history entry must fail closed (never count as removed)"
     );
 }
+
+#[test]
+fn workflow_remove_mark_survives_subsequent_source_room_delete_and_finishes_copy_cleanup() {
+    // Regression for Fault 1: `workflow.publications_deleted` uses `subject_id = None` so
+    // deleting and purging the source Room afterwards never wipes the pending workflow-remove
+    // publication mark.
+    let setup = setup_retired_after_restart_and_live_copies(
+        "row2836-wfremove-then-room-delete",
+        "wfremovethenroomretiredword",
+        "wfremovethenroomliveword",
+    );
+    let runtime = setup.harness.runtime_state();
+    // Apply WorkflowRemove atomically (writes `workflow.publications_deleted` in the same tx),
+    // WITHOUT running copy deletion yet (simulating a hard stop or failed App uninstall).
+    let (_, removed_pubs) = runtime
+        .owned
+        .workflow_apply_design_op_with_removed_publications(
+            ApplyWorkflowDesignOpRequest {
+                session_id: setup.source_session_id.clone(),
+                origin_client_id: "test-client".to_string(),
+                op_id: "op-wf-remove-atomic".to_string(),
+                op: WorkflowDesignOp::WorkflowRemove {
+                    workflow_id: setup.workflow_id.clone(),
+                },
+            },
+            "local",
+            None,
+        )
+        .expect("atomic workflow remove");
+    assert_eq!(removed_pubs.len(), 2);
+    // Now delete the source Room itself (its publications are already gone, and its purge runs
+    // `DELETE FROM durable_state_events WHERE subject_id = source_session_id`).
+    setup
+        .harness
+        .block_on_test_task(runtime.delete_session_id(&setup.source_session_id))
+        .expect("delete source room after workflow remove");
+    // The `workflow.publications_deleted` mark must still be present and drive copy cleanup.
+    let marks = runtime
+        .owned
+        .durable_state_store
+        .deleted_publication_marks()
+        .expect("read deleted publication marks");
+    assert!(
+        marks.iter().any(|(_, pid)| pid == &setup.retired_pub_id)
+            && marks.iter().any(|(_, pid)| pid == &setup.live_pub_id),
+        "workflow.publications_deleted mark must survive source Room delete+purge: {marks:?}"
+    );
+    runtime
+        .owned
+        .deleted_deployment_copy_purge_pending
+        .store(true, std::sync::atomic::Ordering::Release);
+    setup.harness.block_on_test_task(
+        crate::runtime::state::workflow_publication_runtime_lifecycle::remove_orphaned_deployment_copies(
+            &runtime,
+        ),
+    );
+    assert!(runtime.fixture_session(&setup.retired_copy_id).is_err());
+    assert!(runtime.fixture_session(&setup.live_copy_id).is_err());
+    drop(runtime);
+
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_retired);
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_live);
+
+    let root = setup.root;
+    drop(setup.harness);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn retrying_delete_session_by_id_finishes_pending_deployment_copy_deletion() {
+    // Regression for Fault 3: if DeleteSession(S) wrote `session.deleted` and purged S's own
+    // storage before failing to delete its deployment copies, retrying DeleteSession(S) by ID
+    // (through `purge_previously_deleted_session`) must finish deleting those copies and words.
+    let setup = setup_retired_after_restart_and_live_copies(
+        "row2836-retry-delete-session-copies",
+        "retrydeletecopyretiredword",
+        "retrydeletecopyliveword",
+    );
+    let runtime = setup.harness.runtime_state();
+    let source_snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&setup.source_session_id)
+        .expect("source session");
+    runtime
+        .owned
+        .durable_state_store
+        .persist_session_deleted(&source_snapshot, "user_delete_session")
+        .expect("write durable session.deleted with deleted_publication_ids");
+    let _ = runtime
+        .owned
+        .session_store
+        .remove_restored_session(&setup.source_session_id);
+    // Simulate S's own storage already purged, while its deployment copies still exist.
+    let (tombstone, agent_ids) = runtime
+        .owned
+        .durable_state_store
+        .deleted_session_tombstone(&setup.source_session_id)
+        .expect("read tombstone")
+        .expect("source tombstone exists");
+    setup
+        .harness
+        .block_on_test_task(runtime.purge_previously_deleted_session(
+            &setup.source_session_id,
+            tombstone,
+            &agent_ids,
+        ))
+        .expect("retry delete must finish deployment copy deletion");
+    assert!(
+        runtime.fixture_session(&setup.retired_copy_id).is_err(),
+        "retired copy must be deleted on DeleteSession retry"
+    );
+    assert!(
+        runtime.fixture_session(&setup.live_copy_id).is_err(),
+        "live copy must be deleted on DeleteSession retry"
+    );
+    drop(runtime);
+
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_retired);
+    assert_words_gone(&setup.harness, &setup.config, &setup.written_live);
+
+    let root = setup.root;
+    drop(setup.harness);
+    let _ = std::fs::remove_dir_all(root);
+}
