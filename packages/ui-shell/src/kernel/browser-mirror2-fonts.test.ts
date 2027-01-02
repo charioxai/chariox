@@ -67,3 +67,46 @@ test('mirror2DocumentFontsReady handles missing doc.fonts and indexes required d
   assert.equal(missing.ready, false)
   assert.equal(missing.checkRendered, false)
 })
+
+test('mirror2DocumentFontsReady succeeds when a duplicate-descriptor bucket has one loaded winning face alongside shadowed unloaded placeholders', async () => {
+  const shadowed = {
+    family: 'Proxima Nova',
+    style: 'normal',
+    weight: '400',
+    stretch: 'normal',
+    unicodeRange: 'U+0-10FFFF',
+    status: 'unloaded',
+    async load() { shadowed.status = 'error'; throw new Error('empty placeholder blob') },
+  }
+  const winning = {
+    family: 'Proxima Nova',
+    style: 'normal',
+    weight: '400',
+    stretch: 'normal',
+    unicodeRange: 'U+0-10FFFF',
+    status: 'unloaded',
+    async load() { winning.status = 'loaded'; return winning },
+  }
+  const desc = mirror2FontDescriptor(winning as unknown as FontFace)
+  const digestBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(desc))
+  const digest = Array.from(new Uint8Array(digestBuf), b => b.toString(16).padStart(2, '0')).join('')
+
+  // When both faces fail (neither materialized yet), handover stays held.
+  const pending = {
+    ...winning,
+    status: 'unloaded',
+    async load() { pending.status = 'error'; throw new Error('still pending') },
+  }
+  const pendingSet = new Set([shadowed as unknown as FontFace, pending as unknown as FontFace])
+  const pendingDoc = { fonts: Object.assign(pendingSet, { ready: Promise.resolve(pendingSet) }) } as unknown as Document
+  const notReady = await mirror2DocumentFontsReady(pendingDoc, [digest], new Set())
+  assert.deepEqual(notReady, { ready: false, checkRendered: false, why: 'loading' })
+
+  // Once the winning face loads, the shadowed placeholder must not stall handover.
+  shadowed.status = 'unloaded'
+  const mixedSet = new Set([shadowed as unknown as FontFace, winning as unknown as FontFace])
+  const mixedDoc = { fonts: Object.assign(mixedSet, { ready: Promise.resolve(mixedSet) }) } as unknown as Document
+  const ready = await mirror2DocumentFontsReady(mixedDoc, [digest], new Set())
+  assert.deepEqual(ready, { ready: true, checkRendered: false })
+  assert.equal(winning.status, 'loaded')
+})

@@ -826,11 +826,38 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (v === 'bold') return '700';
       return v;
     };
+    const FONT_STRETCH_KEYWORDS = { 'ultra-condensed': '50%', 'extra-condensed': '62.5%', condensed: '75%', 'semi-condensed': '87.5%', normal: '100%', 'semi-expanded': '112.5%', expanded: '125%', 'extra-expanded': '150%', 'ultra-expanded': '200%' };
     const normalizeFontStretch = value => {
       const v = normalizeFontRange(String(value || '').trim().toLowerCase().replace(/\s+/g, ' '));
-      return !v || v === 'normal' ? '100%' : v;
+      return !v ? '100%' : FONT_STRETCH_KEYWORDS[v] ?? v;
     };
-    const normalizeUnicodeRange = value => String(value || 'U+0-10FFFF').replace(/\s+/g, '').toUpperCase().replace(/(U\+|-)(?:0+(?=[0-9A-F]))/g, '$1');
+    const stripHexZeros = hex => hex.replace(/^0+(?=[0-9A-F])/, '');
+    // Match Chromium's CSS Fonts unicode-range parsing: an invalid/quoted descriptor is ignored and defaults to U+0-10FFFF,
+    // and valid ? wildcard ranges expand to explicit hex bounds.
+    const normalizeUnicodeRange = value => {
+      const raw = String(value || '').replace(/\s+/g, '').toUpperCase();
+      if (!raw) return 'U+0-10FFFF';
+      const parts = raw.split(','), normalized = [];
+      for (const part of parts) {
+        const range = /^U\+([0-9A-F]{1,6})(?:-([0-9A-F]{1,6}))?$/.exec(part);
+        if (range) {
+          const start = parseInt(range[1], 16), end = range[2] !== undefined ? parseInt(range[2], 16) : start;
+          if (start > 0x10ffff || end > 0x10ffff || start > end) return 'U+0-10FFFF';
+          normalized.push(range[2] !== undefined ? `U+${stripHexZeros(range[1])}-${stripHexZeros(range[2])}` : `U+${stripHexZeros(range[1])}`);
+          continue;
+        }
+        const wild = /^U\+([0-9A-F]{0,5})(\?{1,6})$/.exec(part);
+        if (wild && wild[1].length + wild[2].length <= 6) {
+          const low = parseInt(wild[1] + '0'.repeat(wild[2].length), 16);
+          const high = Math.min(0x10ffff, parseInt(wild[1] + 'F'.repeat(wild[2].length), 16));
+          if (low > 0x10ffff) return 'U+0-10FFFF';
+          normalized.push(`U+${low.toString(16).toUpperCase()}-${high.toString(16).toUpperCase()}`);
+          continue;
+        }
+        return 'U+0-10FFFF';
+      }
+      return normalized.join(',');
+    };
     const fontFaceKey = face => JSON.stringify([
       String(face.family || '').replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase(),
       normalizeFontRange(String(face.style || '').trim().toLowerCase().replace(/\s+/g, ' ')) || 'normal',
@@ -4827,19 +4854,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // W0-T1: a file loads once whatever fragments name it (an SVG stack's icons): each fragment's key counts as loaded with it.
     const unhashed = url => { const at = url.indexOf('#'); return at < 0 ? url : url.slice(0, at); };
     const activeFontKeys = () => {
-      if (!fontFaceDescriptors.size) return { active: [] };
+      if (!fontFaceDescriptors.size) return { active: [], known: [] };
       const active = new Set();
       for (const doc of resourceDocuments()) {
         for (const font of doc.fonts ?? []) {
           if (font.status === 'loaded' || font.status === 'loading') active.add(fontFaceKey(font));
         }
       }
-      if (!active.size) return { active: [] };
+      const known = [...fontFaceDescriptors.keys()];
+      if (!active.size) return { active: [], known };
       const keys = [];
       for (const [key, descriptors] of fontFaceDescriptors) {
         for (const desc of descriptors) if (active.has(desc)) { keys.push(key); break; }
       }
-      return { active: keys };
+      return { active: keys, known };
     };
     const loaded = () => { const names = new Set([...timed, ...resourceEntries().map(entry => entry.name)]); for (const img of resourceImages()) if (img.complete && img.naturalWidth && img.currentSrc) { names.add(img.currentSrc); try { names.add(new URL(imageSource(img), img.baseURI).href); } catch {} }
       const files = new Set([...names].map(unhashed)), keys = [];

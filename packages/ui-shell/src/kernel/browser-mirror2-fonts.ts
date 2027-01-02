@@ -287,26 +287,26 @@ export async function mirror2DocumentFontsReady(doc: Document, required: string[
     if (!bucket) { bucket = []; byDigest.set(entry.digest, bucket) }
     bucket.push(entry)
   }
-  const needed: FontEntry[] = []
+  const needed: FontEntry[][] = []
   for (let i = 0; i < required.length; i += 1) {
     const bucket = byDigest.get(required[i]!)
     if (!bucket) return { ready: false, checkRendered: false, why: 'missing' }
-    for (let j = 0; j < bucket.length; j += 1) needed.push(bucket[j]!)
+    needed.push(bucket)
   }
   // A source-loaded face can be offscreen in this viewer. Load its already
   // kernel-materialized URL explicitly, rather than waiting for local layout.
-  const loadPromises = new Array<Promise<boolean>>(needed.length)
-  for (let i = 0; i < needed.length; i += 1) {
-    const entry = needed[i]!
-    loadPromises[i] = (async () => {
-      if (!doc.fonts.has(entry.font) || mirror2FontDescriptor(entry.font) !== entry.descriptor) return false
-      try { await entry.font.load() } catch { return false }
-      return doc.fonts.has(entry.font) && entry.font.status === 'loaded' && mirror2FontDescriptor(entry.font) === entry.descriptor
-    })()
-  }
-  const loaded = await Promise.all(loadPromises)
-  for (let i = 0; i < loaded.length; i += 1) {
-    if (!loaded[i]) return { ready: false, checkRendered: false, why: 'loading' }
+  // Multiple @font-face rules can share one normalized descriptor (duplicate declarations or
+  // an invalid unicode-range falling back to U+0-10FFFF): the native page fetches only the
+  // winning face while shadowed siblings stay unloaded placeholders, so each required digest
+  // is satisfied once at least one face in its bucket loads (still trying all siblings in
+  // parallel so every materialized face preloads).
+  const loadedBuckets = await Promise.all(needed.map(bucket => Promise.all(bucket.map(async entry => {
+    if (!doc.fonts.has(entry.font) || mirror2FontDescriptor(entry.font) !== entry.descriptor) return false
+    try { await entry.font.load() } catch { return false }
+    return doc.fonts.has(entry.font) && entry.font.status === 'loaded' && mirror2FontDescriptor(entry.font) === entry.descriptor
+  }))))
+  for (let i = 0; i < loadedBuckets.length; i += 1) {
+    if (!loadedBuckets[i]!.some(Boolean)) return { ready: false, checkRendered: false, why: 'loading' }
   }
   return { ready: true, checkRendered: false }
 }
