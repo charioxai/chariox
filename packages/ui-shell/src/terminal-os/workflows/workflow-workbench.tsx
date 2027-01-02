@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { registerWorkflowNotificationSourceRequest } from "@chariox/kernel-client/notifications"
 import { ActionControl } from "../action-control.js"
 import { notificationSourcePlace } from "../notification-source-menu.js"
@@ -682,10 +685,10 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   const recovery = state.bridgeLoadFailed ? <div className="workflow-settings" data-chunk-failed><ChunkLoadFailed message="This Workflow did not load." /></div> : null
   if (!workflow || !state.session) return <div className="workflow-stage workflow-stage-empty" aria-label="Empty workflow canvas">
     {recovery}
-    {state.phase === "ready" && state.session && workflows.length === 0 && create ? <ActionControl action="workflow.new"><button type="button" className="desktop-tile desktop-new-room-tile" disabled={creatingWorkflow} onClick={create}>
+    {state.phase === "ready" && state.session && workflows.length === 0 && create ? <ActionControl action="workflow.new"><OpenArea className="desktop-tile desktop-new-room-tile" disabled={creatingWorkflow} onClick={create}>
       <span className="desktop-icon-bubble desktop-add-icon"><Icon name="plus" /></span>
       <span className="desktop-tile-caption"><strong>Create Workflow</strong></span>
-    </button></ActionControl> : null}
+    </OpenArea></ActionControl> : null}
   </div>
   const session = state.session
   const node = workflow.nodes?.find(node => node.id === inspector?.id)
@@ -708,18 +711,18 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   const workflowReady = surface !== "canvas" || graph.nodes.length === 0 || canvasReady
   return <><div ref={workbenchRef} className="workflow-workbench" data-workflow-workbench={workflow.id} data-workflow-ready={workflowReady}>
     <header className="workflow-command-bar">
-      <nav className="workflow-view-tabs" aria-label="Workflow views">{viewOptions.map(([id, title]) => <ActionControl key={id} action="workflow.surface"><button type="button" className={surface === id ? "active" : ""} data-phone-section={id} aria-current={surface === id || undefined} aria-pressed={surface === id} onClick={() => { setSurface(id); setViewMenuOpen(false) }}>{title}</button></ActionControl>)}</nav>
+      <nav className="workflow-view-tabs" aria-label="Workflow views">{viewOptions.map(([id, title]) => <ActionControl key={id} action="workflow.surface"><OpenArea className={surface === id ? "active" : ""} data-phone-section={id} aria-current={surface === id || undefined} aria-pressed={surface === id} onClick={() => { setSurface(id); setViewMenuOpen(false) }}>{title}</OpenArea></ActionControl>)}</nav>
       <div ref={viewMenu} className="workflow-view-overflow">
-        <ActionControl action="workflow.surface"><button type="button" className={`workflow-view-overflow-trigger${viewMenuOpen ? " active" : ""}`} aria-label="Workflow views" aria-haspopup="menu" aria-expanded={viewMenuOpen} onClick={() => setViewMenuOpen(value => !value)}><Icon name="plus" /></button></ActionControl>
+        <ActionControl action="workflow.surface"><ToolbarButton label="Workflow views" className={`workflow-view-overflow-trigger${viewMenuOpen ? " active" : ""}`} aria-haspopup="menu" aria-expanded={viewMenuOpen} onClick={() => setViewMenuOpen(value => !value)}><Icon name="plus" /></ToolbarButton></ActionControl>
         <div className="provider-menu workflow-view-menu" aria-label="Workflow views" role="menu" hidden={!viewMenuOpen}>
-          <div className="agent-option-choices">{viewOptions.map(([id, title]) => <ActionControl key={id} action="workflow.surface"><button type="button" className={`agent-option-choice${surface === id ? " selected" : ""}`} role="menuitemradio" aria-checked={surface === id} onClick={() => { setSurface(id); setViewMenuOpen(false) }}><span>{title}</span></button></ActionControl>)}</div>
+          <div className="agent-option-choices">{viewOptions.map(([id, title]) => <ActionControl key={id} action="workflow.surface"><MenuChoice className={surface === id ? "selected" : ""} role="menuitemradio" aria-checked={surface === id} onClick={() => { setSurface(id); setViewMenuOpen(false) }}><span>{title}</span></MenuChoice></ActionControl>)}</div>
         </div>
       </div>
-      {phone && surface === "canvas" && <ActionControl action="workflow.inspect"><button type="button" className="workflow-settings-button" aria-label="Select by name" data-phone-section="pick" onClick={event => { event.currentTarget.focus(); setPicking(true) }}>Select by name</button></ActionControl>}
+      {phone && surface === "canvas" && <ActionControl action="workflow.inspect"><ToolbarButton label="Select by name" className="workflow-settings-button" data-phone-section="pick" onClick={event => { event.currentTarget.focus(); setPicking(true) }}>Select by name</ToolbarButton></ActionControl>}
       <div className="workflow-run-controls"><span className={`workflow-run-status ${status}`}><span />{status === "running" ? "Running" : status === "paused" ? "Paused" : "Idle"}</span>
-        <ActionControl action="workflow.run"><button type="button" aria-label="Run workflow" disabled={!endpoint || unfinished.length > 0 || starting || creating !== null} onClick={() => endpoint && unfinished.length === 0 && !creating && run(() => workflowOperations(controller, roomId).invokeEndpoint(workflow.id, endpoint.id))}><Icon name="play" /></button></ActionControl>
-        <ActionControl action="workflow.run"><button type="button" aria-label={`${pausePaused ? "Resume" : "Pause"} workflow`} disabled={!pauseTarget} title={pauseReason} onClick={() => pauseTarget && run(() => { const ops = workflowOperations(controller, roomId); return pauseTarget.status?.toLowerCase() === "paused" ? ops.resumeRun(pauseTarget.id) : ops.pauseRun(pauseTarget.id) })}><Icon name={pausePaused ? "play" : "pause"} /></button></ActionControl>
-        <ActionControl action="workflow.run"><button type="button" aria-label="Stop workflow" disabled={!stopTarget} title={stopReason} onClick={() => stopTarget && run(() => workflowOperations(controller, roomId).cancelRun(stopTarget.id))}><Icon name="stop" /></button></ActionControl>
+        <ActionControl action="workflow.run"><ToolbarButton label="Run workflow" disabled={!endpoint || unfinished.length > 0 || starting || creating !== null} onClick={() => endpoint && unfinished.length === 0 && !creating && run(() => workflowOperations(controller, roomId).invokeEndpoint(workflow.id, endpoint.id))}><Icon name="play" /></ToolbarButton></ActionControl>
+        <ActionControl action="workflow.run"><ToolbarButton label={`${pausePaused ? "Resume" : "Pause"} workflow`} disabled={!pauseTarget} title={pauseReason} onClick={() => pauseTarget && run(() => { const ops = workflowOperations(controller, roomId); return pauseTarget.status?.toLowerCase() === "paused" ? ops.resumeRun(pauseTarget.id) : ops.pauseRun(pauseTarget.id) })}><Icon name={pausePaused ? "play" : "pause"} /></ToolbarButton></ActionControl>
+        <ActionControl action="workflow.run"><ToolbarButton label="Stop workflow" disabled={!stopTarget} title={stopReason} onClick={() => stopTarget && run(() => workflowOperations(controller, roomId).cancelRun(stopTarget.id))}><Icon name="stop" /></ToolbarButton></ActionControl>
       </div>
     </header>
     <div className="workflow-workbench-content">
@@ -732,7 +735,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
         inspect(target)
       }} />}
       {inspector ? <ServiceInspector open={inspectorOpen && surface === "canvas"} className="workflow-inspector workflow-settings-inspector" label={`${inspectorTitle[0]} inspector`} back={() => inspect(null)}>
-        <header className="workflow-inspector-head"><span><small>{inspectorTitle[0]}</small><strong data-tooltip={inspectorTitle[1]} data-tooltip-overflow="">{inspectorTitle[1]}</strong></span><ActionControl action="workflow.inspect"><button type="button" aria-label="Close inspector" onClick={() => inspect(null)}><Icon name="close" /></button></ActionControl></header>
+        <header className="workflow-inspector-head"><span><small>{inspectorTitle[0]}</small><strong data-tooltip={inspectorTitle[1]} data-tooltip-overflow="">{inspectorTitle[1]}</strong></span><ActionControl action="workflow.inspect"><ToolbarButton label="Close inspector" onClick={() => inspect(null)}><Icon name="close" /></ToolbarButton></ActionControl></header>
         <div className="workflow-inspector-body">
           {inspector.type === "node" && node ? <NodeSettings key={`${workflow.id}:${node.id}`} node={node} workflow={workflow} agent={agent} controller={controller} room={room} navigator={navigator} kernelId={kernelId} roomId={roomId} requestedTab={requestedTab} /> : null}
           {inspector.type === "node_extensions" && node?.agent_id ? <RoomExtensions key={node.agent_id} navigator={navigator} kernelId={kernelId} roomId={roomId} agentId={node.agent_id} fixedAgent onChanged={() => { void controller.refresh() }} /> : null}
@@ -744,7 +747,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
       </ServiceInspector> : null}</div> : null}
       {surface !== "canvas" ? <WorkflowSurface markedRun={typeof tab.workflowRunId === "string" ? tab.workflowRunId : null} surface={surface} session={session} workflow={workflow} controller={controller} roomId={roomId} run={run} /> : null}
     </div>
-    <footer className={`workflow-console${logs ? " open" : ""}`}><ActionControl action="workflow.logs"><button type="button" className="workflow-console-toggle" data-phone-section="workflow-logs" aria-label="Machine logs" aria-expanded={logs} onClick={() => setLogs(value => !value)}><Icon name="code" /><span>Logs</span><small>{outputLogs.length}</small><span className="workflow-console-chevron">{logs ? "⌄" : "⌃"}</span></button></ActionControl>{logs ? <ServicePage label="Machine logs" back={() => setLogs(false)}><div className="workflow-console-body"><header><span>Machine logs</span><small>inputs / outputs / events</small></header>{outputLogs.map(entry => <div key={entry.id} className="workflow-console-row"><span>{formatLocaleTime(entry.atMs)}</span><span>{entry.event}</span><span>{entry.label}</span><span>{entry.detail}</span></div>)}</div></ServicePage> : null}</footer>
+    <footer className={`workflow-console${logs ? " open" : ""}`}><ActionControl action="workflow.logs"><ToolbarButton label="Machine logs" className="workflow-console-toggle" data-phone-section="workflow-logs" aria-expanded={logs} onClick={() => setLogs(value => !value)}><Icon name="code" /><span>Logs</span><small>{outputLogs.length}</small><span className="workflow-console-chevron">{logs ? "⌄" : "⌃"}</span></ToolbarButton></ActionControl>{logs ? <ServicePage label="Machine logs" back={() => setLogs(false)}><div className="workflow-console-body"><header><span>Machine logs</span><small>inputs / outputs / events</small></header>{outputLogs.map(entry => <div key={entry.id} className="workflow-console-row"><span>{formatLocaleTime(entry.atMs)}</span><span>{entry.event}</span><span>{entry.label}</span><span>{entry.detail}</span></div>)}</div></ServicePage> : null}</footer>
   </div></>
 })
 

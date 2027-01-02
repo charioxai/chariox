@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import {createRoot, type Root} from "react-dom/client"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import {excludeCaptureNode} from './capture-exclusions.js'
 function Notice({message,tone,bottom,hide}:{message:string;tone:'error'|'warning';bottom:string|undefined;hide:()=>void}) {
   return <div className="ds-toast-region" style={{bottom}} onKeyDown={(event) => event.stopPropagation()}>
     <div aria-label={tone==='error'?'Errors':'Capture notice'} aria-live={tone==='error'?'assertive':'polite'} aria-atomic="true">
       <div className="ds-toast" data-tone={tone}>
         <span className="ds-toast-message">{message}</span>
-        <button type="button" className="ds-toast-close" aria-label="Dismiss" onClick={hide}>×</button>
+        <ToolbarButton label="Dismiss" className="ds-toast-close" onClick={hide}>×</ToolbarButton>
       </div>
     </div>
   </div>

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Checkbox } from "../../design-system/Checkbox.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { TextField } from "../../design-system/TextField.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
@@ -119,7 +120,7 @@ export const SourcePrompt = memo(function SourcePrompt({ navigator, outline, sta
       <span className="prompt-toolbar"><ActionControl action="notifications.source"><ToolbarButton className="send-button" data-action="create-send" label="Start" disabled={!text.trim() || unready !== null || progress === "Starting…"} onClick={() => void begin()}><Icon name="send" /></ToolbarButton></ActionControl></span></div>
     {kernel ? <span className="center-runs-on">Runs on <FilesKernelPicker kernels={kernels} selected={kernel} choose={setChosen} label={`Runs on ${kernel.name}`} /></span> : null}
     {progress ?? unready ? <p className="center-text workflow-settings-muted" data-create-status>{progress ?? unready}</p> : null}
-    <div className="center-examples">{sourceExamples.map(([icon, title, prompt]) => <ActionControl key={title} action="notifications.source"><button type="button" className="center-example" data-example={title} onClick={() => setText(prompt)}><Icon name={icon} /><strong>{title}</strong><small>{prompt}</small></button></ActionControl>)}</div>
+    <div className="center-examples">{sourceExamples.map(([icon, title, prompt]) => <ActionControl key={title} action="notifications.source"><OpenArea className="center-example" data-example={title} onClick={() => setText(prompt)}><Icon name={icon} /><strong>{title}</strong><small>{prompt}</small></OpenArea></ActionControl>)}</div>
     <ActionControl action="notifications.source"><ActionButton kind="secondary" data-action="create-cancel" onClick={cancel}>Back to sources</ActionButton></ActionControl>
   </div>
 })
