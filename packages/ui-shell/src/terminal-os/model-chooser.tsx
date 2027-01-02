@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Searchable unified Provider + Model menu, shared by Room and New Room prompt footers.
 import { memo, useEffect, useMemo, useRef, useState } from "react"
+import { MenuChoice } from "../design-system/MenuChoice.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { createPortal } from "react-dom"
 import { launchCatalogScopeKey, normalizeBackendProviderId, providerExecutionModeOptions, providerModelChoices, type BackendProviderId, type KernelLaunch, type ProviderExecutionModeOption, type ProviderModelChoice } from "@chariox/terminal-domain"
 
@@ -155,9 +157,8 @@ export const ModelChooser = memo(function ModelChooser({
               {group.items.map(choice => {
                 const isSelected = choice.provider === selectedBackend && (choice.model === selectedModel || choice.catalogId === selectedModel)
                 return (
-                  <button
+                  <MenuChoice
                     key={choice.key}
-                    type="button"
                     role="menuitemradio"
                     aria-checked={isSelected}
                     data-provider={choice.provider}
@@ -166,14 +167,14 @@ export const ModelChooser = memo(function ModelChooser({
                     data-catalog-id={choice.catalogId}
                     data-tooltip={choice.serviceLabel ? `${choice.groupLabel} · ${choice.label}` : choice.label}
                     data-tooltip-overflow="span"
-                    className={`agent-option-choice${isSelected ? " selected" : ""}`}
+                    className={isSelected ? "selected" : undefined}
                     disabled={busy}
                     onClick={() => select(choice)}
                   >
                     <ProviderIcon provider={choice.provider} />
                     <span>{choice.label}</span>
                     {choice.serviceLabel ? <small className="model-chooser-service">{choice.serviceLabel}</small> : null}
-                  </button>
+                  </MenuChoice>
                 )
               })}
             </div>
@@ -184,9 +185,8 @@ export const ModelChooser = memo(function ModelChooser({
           <small className="model-chooser-mode-label">Execution mode</small>
           <div className="model-chooser-mode-choices">
             {executionModes.map(mode => (
-              <button
+              <OpenArea
                 key={mode.id}
-                type="button"
                 className={`model-chooser-mode-btn${mode.id === selectedBackend ? " selected" : ""}`}
                 aria-pressed={mode.id === selectedBackend}
                 data-execution-mode-choice={mode.id}
@@ -195,7 +195,7 @@ export const ModelChooser = memo(function ModelChooser({
                 onClick={() => selectMode(mode)}
               >
                 {mode.label}
-              </button>
+              </OpenArea>
             ))}
           </div>
         </div>

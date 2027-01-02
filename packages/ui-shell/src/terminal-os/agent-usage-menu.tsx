@@ -4,6 +4,7 @@
 // burn rate (window % for subscriptions, currency for credit accounts), tokens/h, and person-set usage
 // notification threshold. Loaded lazily on first click.
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { createPortal } from "react-dom"
 import type {
   AgentContextView,
@@ -204,7 +205,7 @@ export const AgentUsageMenu = memo(function AgentUsageMenu({
               />
               <span className="agent-usage-alert-unit">{unitSuffix}</span>
               <button type="submit" className="agent-usage-alert-btn" data-action="save-usage-alert" disabled={saving}>Set</button>
-              {alert || confirmedText ? <button type="button" className="agent-usage-alert-btn" data-action="clear-usage-alert" disabled={saving} onClick={() => void clear()}>Clear</button> : null}
+              {alert || confirmedText ? <OpenArea className="agent-usage-alert-btn" data-action="clear-usage-alert" disabled={saving} onClick={() => void clear()}>Clear</OpenArea> : null}
             </div>
             {error ? <p className="agent-usage-alert-error" role="alert" data-agent-usage-alert-error>{error}</p> : null}
           </form>
