@@ -209,6 +209,30 @@ export const COMMANDS: readonly CommandSpec[] = [
     summary: "list configured provider account profiles on this kernel or --kernel NAME, optionally filtered by --provider",
   },
   {
+    name: "accounts rename", brief: "Rename a provider account",
+    flags: [{ name: "--everywhere" }, { name: "--this-machine" }, KERNEL, TIMEOUT, SOCKET],
+    args: ["PROVIDER", "ACCOUNT_PROFILE", "NEW_NAME"],
+    summary: "rename PROVIDER/ACCOUNT_PROFILE to NEW_NAME; updates the same account across all connected and offline machines by default (pass --this-machine to keep it local)",
+  },
+  {
+    name: "accounts set-default", brief: "Make a provider account the default",
+    flags: [KERNEL, TIMEOUT, SOCKET],
+    args: ["PROVIDER", "ACCOUNT_PROFILE"],
+    summary: "set PROVIDER/ACCOUNT_PROFILE as the default account for that provider on this kernel or --kernel NAME",
+  },
+  {
+    name: "accounts remove", brief: "Remove a provider account registration",
+    flags: [KERNEL, TIMEOUT, SOCKET],
+    args: ["PROVIDER", "ACCOUNT_PROFILE"],
+    summary: "remove PROVIDER/ACCOUNT_PROFILE from this kernel or --kernel NAME",
+  },
+  {
+    name: "accounts use-on", brief: "Use a provider account on another owner machine",
+    flags: [{ name: "--to", value: "TARGET_KERNEL", required: true }, { name: "--replace" }, { name: "--operation-id", value: "ID" }, KERNEL, TIMEOUT, SOCKET],
+    args: ["PROVIDER", "ACCOUNT_PROFILE"],
+    summary: "set up PROVIDER/ACCOUNT_PROFILE from this kernel (or --kernel NAME) on another connected machine of the same owner (--to TARGET_KERNEL)",
+  },
+  {
     name: "accounts offers", brief: "List provider accounts offered by other owner kernels",
     flags: [KERNEL, TIMEOUT, SOCKET],
     summary: "list signed-in provider accounts on other connected kernels of the same owner that can be copied onto this kernel or --kernel NAME",

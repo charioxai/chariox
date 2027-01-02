@@ -69,6 +69,9 @@ pub struct AccountAgentUsageShare {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_label: Option<String>,
+    /// True when the agent was an assistant, so historical/deleted rows format as "Deleted assistant".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_assistant: bool,
     /// Share of attributed account usage across agents in the window (0..=100, sums to 100).
     pub share_percent: f64,
     /// Attributed percentage points of the subscription window meter (sums to the account's window use).

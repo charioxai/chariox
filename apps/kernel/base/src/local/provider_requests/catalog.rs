@@ -922,8 +922,8 @@ fn claude_profile_auth_status(
             } else {
                 crate::account_profile::ProviderAccountAuthState::Error
             },
-            None,
-            None,
+            profile.identity_summary.clone(),
+            profile.plan.clone(),
             None,
             None,
         )?;
@@ -933,8 +933,8 @@ fn claude_profile_auth_status(
         provider: provider.to_string(),
         account_profile: profile.profile_id.clone(),
         auth_state: "authenticated".into(),
-        identity_summary: None,
-        plan: None,
+        identity_summary: profile.identity_summary.clone(),
+        plan: profile.plan.clone(),
         detected_version: claude_version().ok(),
         login_hint: None,
     })

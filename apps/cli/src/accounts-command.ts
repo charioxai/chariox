@@ -6,7 +6,15 @@ import { reportFailure, withAgentKernel } from "./kernels-command.js"
 const LIST_TIMEOUT_SECONDS = 60
 // Kernel gateway deadline for CopyProviderAccountFromKernel is 450s (300s consent + 140s peer copy).
 export const COPY_TIMEOUT_SECONDS = 450
-const USAGE = ["accounts list", "accounts offers", "accounts copy"].map(usageOf).join(" | ")
+const USAGE = [
+  "accounts list",
+  "accounts rename",
+  "accounts set-default",
+  "accounts remove",
+  "accounts use-on",
+  "accounts offers",
+  "accounts copy",
+].map(usageOf).join(" | ")
 
 type Flags = Map<string, string | true>
 
@@ -314,6 +322,117 @@ function matchUnavailablePeerFrom(
   return peers.find(peer => peer.peer_label.toLowerCase() === normalized) ?? null
 }
 
+export async function runAccountsRenameRequest(
+  { flags, positionals }: ReturnType<typeof parseArguments>,
+  send: SendRequest,
+) {
+  const provider = nonEmpty(positionals[0], "PROVIDER")
+  const accountProfile = nonEmpty(positionals[1], "ACCOUNT_PROFILE")
+  const label = nonEmpty(positionals[2], "NEW_NAME")
+  const everywhere = !flags.has("--this-machine")
+  const response = await send({
+    RenameProviderAccountProfile: {
+      provider,
+      account_profile: accountProfile,
+      label,
+      everywhere,
+    },
+  }) as { ProviderAccountProfile?: { profile?: unknown } } | null
+  const profile = response?.ProviderAccountProfile?.profile
+  if (!isPlainRecord(profile)) {
+    throw new CommandFailure("kernel_error", "kernel returned an unexpected account rename response")
+  }
+  return { profile, everywhere }
+}
+
+export async function runAccountsSetDefaultRequest(
+  { positionals }: ReturnType<typeof parseArguments>,
+  send: SendRequest,
+) {
+  const provider = nonEmpty(positionals[0], "PROVIDER")
+  const accountProfile = nonEmpty(positionals[1], "ACCOUNT_PROFILE")
+  const response = await send({
+    SetDefaultProviderAccountProfile: {
+      provider,
+      account_profile: accountProfile,
+    },
+  }) as { ProviderAccountProfile?: { profile?: unknown } } | null
+  const profile = response?.ProviderAccountProfile?.profile
+  if (!isPlainRecord(profile)) {
+    throw new CommandFailure("kernel_error", "kernel returned an unexpected set-default response")
+  }
+  return { profile }
+}
+
+export async function runAccountsRemoveRequest(
+  { positionals }: ReturnType<typeof parseArguments>,
+  send: SendRequest,
+) {
+  const provider = nonEmpty(positionals[0], "PROVIDER")
+  const accountProfile = nonEmpty(positionals[1], "ACCOUNT_PROFILE")
+  const response = await send({
+    RemoveProviderAccountProfile: {
+      provider,
+      account_profile: accountProfile,
+    },
+  }) as { ProviderAccountProfileRemoved?: { profile?: unknown } } | null
+  const profile = response?.ProviderAccountProfileRemoved?.profile
+  if (!isPlainRecord(profile)) {
+    throw new CommandFailure("kernel_error", "kernel returned an unexpected account remove response")
+  }
+  return { profile }
+}
+
+export async function runAccountsUseOnRequest(
+  { flags, positionals }: ReturnType<typeof parseArguments>,
+  send: SendRequest,
+  options: { readonly generateOperationId?: () => string } = {},
+) {
+  const provider = nonEmpty(positionals[0], "PROVIDER")
+  const accountProfile = nonEmpty(positionals[1], "ACCOUNT_PROFILE")
+  const to = nonEmpty(flags.get("--to") as string | undefined, "--to")
+  const replace = flags.has("--replace")
+  const operationId = flags.has("--operation-id")
+    ? nonEmpty(flags.get("--operation-id") as string | undefined, "--operation-id")
+    : (options.generateOperationId ?? randomUUID)()
+  const listed = (await send({ ListGatewayKernels: {} }) as {
+    GatewayKernelsListed?: { kernels?: Array<GatewayKernelEntry & { key_thumbprint?: string; public_key_thumbprint?: string }> }
+  } | null)?.GatewayKernelsListed?.kernels ?? []
+  const targetKernelId = matchGatewayKernelId(listed, to)
+  if (!targetKernelId) {
+    throw new CommandFailure("not_found", `no connected machine matched --to "${to}"`)
+  }
+  const targetEntry = listed.find(kernel => kernel.kernel_id === targetKernelId)
+  // ListGatewayKernels does not return a key thumbprint; when omitted, the kernel resolves
+  // the enrolled same-owner peer's verified public key thumbprint from owner authority.
+  const thumbprint = targetEntry?.key_thumbprint ?? targetEntry?.public_key_thumbprint ?? ""
+  const response = await send({
+    CopyProviderAccountToKernel: {
+      provider,
+      account_profile: accountProfile,
+      operation_id: operationId,
+      target_kernel_id: targetKernelId,
+      target_key_thumbprint: thumbprint,
+      replace,
+    },
+  })
+  if (isPlainRecord(response) && Object.hasOwn(response, "ProviderAccountCopyWaiting")) {
+    return {
+      status: "waiting_for_unlock" as const,
+      wait: readOwnProperty(response.ProviderAccountCopyWaiting, "wait"),
+      operation_id: operationId,
+    }
+  }
+  if (isPlainRecord(response) && Object.hasOwn(response, "ProviderAccountCopied")) {
+    return {
+      status: "ready" as const,
+      receipt: readOwnProperty(response.ProviderAccountCopied, "receipt"),
+      operation_id: operationId,
+    }
+  }
+  throw new CommandFailure("kernel_error", "kernel returned an unexpected use-on response")
+}
+
 export async function runAccountsOffersRequest(send: SendRequest) {
   const response = await send({ ListProviderAccountCopyOffers: {} })
   const offers = readOffers(response)
@@ -437,7 +556,7 @@ export async function runAccountsCommand(argv: readonly string[]): Promise<boole
     console.log(USAGE)
     return true
   }
-  if (!["list", "offers", "copy"].includes(sub)) {
+  if (!["list", "rename", "set-default", "remove", "use-on", "offers", "copy"].includes(sub)) {
     reportFailure(new CommandFailure("usage", USAGE))
     return true
   }
@@ -457,6 +576,27 @@ export async function runAccountsCommand(argv: readonly string[]): Promise<boole
       if (flags.has("--provider")) nonEmpty(flags.get("--provider") as string | undefined, "--provider")
       const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsListRequest(parsed, send))
       console.log(JSON.stringify(result, null, 2))
+    } else if (sub === "rename") {
+      targetKernel = flags.get("--kernel") as string | undefined
+      const timeoutSeconds = timeoutOf(flags, LIST_TIMEOUT_SECONDS)
+      const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsRenameRequest(parsed, send))
+      console.log(JSON.stringify(result, null, 2))
+    } else if (sub === "set-default") {
+      targetKernel = flags.get("--kernel") as string | undefined
+      const timeoutSeconds = timeoutOf(flags, LIST_TIMEOUT_SECONDS)
+      const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsSetDefaultRequest(parsed, send))
+      console.log(JSON.stringify(result, null, 2))
+    } else if (sub === "remove") {
+      targetKernel = flags.get("--kernel") as string | undefined
+      const timeoutSeconds = timeoutOf(flags, LIST_TIMEOUT_SECONDS)
+      const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsRemoveRequest(parsed, send))
+      console.log(JSON.stringify(result, null, 2))
+    } else if (sub === "use-on") {
+      targetKernel = flags.get("--kernel") as string | undefined
+      const timeoutSeconds = timeoutOf(flags, COPY_TIMEOUT_SECONDS)
+      const result = await withAgentKernel({ socket, kernel: targetKernel, timeoutSeconds }, send => runAccountsUseOnRequest(parsed, send))
+      console.log(JSON.stringify(result, null, 2))
+      if (result.status === "waiting_for_unlock") process.exitCode = 6
     } else if (sub === "offers") {
       targetKernel = flags.get("--kernel") as string | undefined
       const timeoutSeconds = timeoutOf(flags, LIST_TIMEOUT_SECONDS)

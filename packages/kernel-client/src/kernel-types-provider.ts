@@ -268,6 +268,8 @@ export type ProviderAccountProfile = {
   materializations?: ProviderAccountMaterializationStatus[]
   /** Absent means a managed Machine's context transfer can carry the login, a Vault login included. */
   context_transfer?: "available" | "unavailable"
+  preferred_login_method?: string | null
+  pending_rename_peers?: string[]
 }
 
 export type ProviderAccountMaterializationStatus = {
@@ -377,6 +379,7 @@ export type AccountAgentUsageShare = {
   session_alias?: string
   agent_id: string
   agent_label?: string
+  is_assistant?: boolean
   share_percent: number
   window_percent?: number
   spend_nanodollars?: string

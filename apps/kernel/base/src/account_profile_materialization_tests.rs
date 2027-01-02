@@ -165,7 +165,7 @@ fn mp08_mp10_claude_account_export_ignores_large_provider_state() {
         .registry
         .export_managed_context_materialization("owner", "claude", &profile.profile_id)
         .expect_err("managed context must refuse Claude native login files");
-    assert!(managed_error.to_string().contains("setup token"));
+    assert!(managed_error.to_string().contains("Settings > Accounts"));
 }
 
 #[test]

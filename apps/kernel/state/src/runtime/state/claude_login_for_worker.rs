@@ -85,16 +85,16 @@ fn worker_login_for_spawn(
 
 /// The refusal names the one step and where it happens.
 pub fn setup_token_refusal(label: &str, profile_id: &str, card_raised: bool) -> DaemonError {
+    let name = if label.is_empty() { profile_id } else { label };
     let step = if card_raised {
         "A card is waiting on your computer: choose Create login and sign in to Claude there once"
     } else {
-        "On your own computer sign in to Claude once to create the login (Provider Accounts: Create setup token, or /provider setup-token claude <account-profile> --run)"
+        "On your own computer open Settings > Accounts, sign in to Claude for other machines once, or use Use on another machine"
     };
     DaemonError::LocalTransport {
         operation: "agent.spawn",
         message: format!(
-            "Claude account {} ({profile_id}) is signed in only on your computer, so another machine cannot use it yet. {step}, then spawn the agent again. Nothing needs doing on the other machine.",
-            if label.is_empty() { profile_id } else { label },
+            "Claude account {name} is signed in only on your computer, so another machine cannot use it yet. {step}, then spawn the agent again. Nothing needs doing on the other machine.",
         ),
     }
 }
@@ -221,6 +221,7 @@ impl KernelRuntimeState {
         };
         let state = self.clone();
         let profile_id = profile_id.to_string();
+        let name = name.to_string();
         let owner = self.provider_account_authority_owner_user_id(&request.owner_user_id);
         tokio::spawn(async move {
             let resolution = tokio::time::timeout(Duration::from_secs(600), receiver).await;
@@ -257,7 +258,7 @@ impl KernelRuntimeState {
                         &session_id,
                         &agent_id,
                         true,
-                        format!("Claude sign-in could not start for {profile_id}. Check that Claude is installed on this computer, then spawn the agent again to get the card back."),
+                        format!("Claude sign-in could not start for {name}. Check that Claude is installed on this computer, then spawn the agent again to get the card back."),
                     );
                     return;
                 }
@@ -481,10 +482,11 @@ mod tests {
     fn the_refusal_names_the_one_step_and_where_it_happens() {
         for (card, expected) in [
             (true, "A card is waiting on your computer"),
-            (false, "/provider setup-token claude"),
+            (false, "Settings > Accounts"),
         ] {
-            let text = setup_token_refusal("Work", "claude-1", card).to_string();
+            let text = setup_token_refusal("Work", "claude1", card).to_string();
             assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("setup token"), "{text}");
             assert!(text.contains("on your computer") || text.contains("your own computer"));
             assert!(text.contains("Nothing needs doing on the other machine"));
             assert!(!text.contains("on that machine run"));

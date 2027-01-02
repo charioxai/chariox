@@ -710,6 +710,32 @@ impl KernelRuntimeState {
                             .operational_history_store
                             .has_pending_claude_model_usage(session_id, &agent_id, claude_sid)
                     });
+                let attribution = {
+                    let session = owned.session_store.get_session(session_id).ok();
+                    let agent = owned.agent_store.get_agent(&agent_id).ok();
+                    let agent_label = agent
+                        .as_ref()
+                        .and_then(|a| a.alias())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    let session_alias = session
+                        .as_ref()
+                        .and_then(|s| s.alias())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    let is_assistant = provider_run.is_assistant()
+                        || session
+                            .as_ref()
+                            .zip(agent.as_ref())
+                            .is_some_and(|(s, a)| s.is_assistant_agent(a));
+                    crate::history::model_usage::AgentUsageAttribution {
+                        agent_label,
+                        session_alias,
+                        is_assistant,
+                    }
+                };
                 if claude_deferred_behind_pending {
                     // Keep cumulative Claude reports for the same session strictly ordered behind
                     // any earlier failed report without delaying turn completion.
@@ -726,13 +752,14 @@ impl KernelRuntimeState {
                             owner_user_id: provider_run.owner_user_id().to_string(),
                             recorded_at_ms,
                             usage: poll_result.model_usage.clone(),
+                            attribution,
                         },
                     );
                 } else {
                     let recorded = if let Some(claude_session_id) = claude_session_id.as_deref() {
                         owned
                             .operational_history_store
-                            .save_claude_model_usage_with_account(
+                            .save_claude_model_usage_with_attribution(
                                 session_id,
                                 &agent_id,
                                 &prompt_id,
@@ -741,11 +768,12 @@ impl KernelRuntimeState {
                                 account_profile,
                                 recorded_at_ms,
                                 &poll_result.model_usage,
+                                &attribution,
                             )
                     } else {
                         owned
                             .operational_history_store
-                            .save_model_usage_with_account(
+                            .save_model_usage_with_attribution(
                                 session_id,
                                 &agent_id,
                                 &prompt_id,
@@ -754,6 +782,7 @@ impl KernelRuntimeState {
                                 account_profile,
                                 recorded_at_ms,
                                 &poll_result.model_usage,
+                                &attribution,
                             )
                     };
                     if let Err(error) = recorded {
@@ -772,6 +801,7 @@ impl KernelRuntimeState {
                                 owner_user_id: provider_run.owner_user_id().to_string(),
                                 recorded_at_ms,
                                 usage: poll_result.model_usage.clone(),
+                                attribution,
                             },
                         );
                         tracing::warn!(

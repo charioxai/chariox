@@ -405,6 +405,8 @@ impl ProviderAccountProfileRegistry {
                 transferred_from: None,
                 local_credential_source: None,
                 signed_in_once: Some(true),
+                lineage_id: None,
+                label_stamp: None,
             });
             next.remember_claude_merges();
             self.persist_locked(&next)?;

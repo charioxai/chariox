@@ -191,11 +191,7 @@ export function buildAccountItems(input: string, context: CommandCenterDynamicCo
             ? { tone: "warning" as const }
             : {}),
       }
-    }), ...(context.providerAccountCopyOffers ?? []).filter(offer => offer.provider === providerAccountFamily(context.currentProvider)).map(offer => ({
-      id: `account-copy-${offer.source_kernel_id}-${offer.account_profile}`,
-      label: "Copy login to this machine", description: `${offer.label} · on ${offer.source_label}`,
-      kind: "command" as const, value: `/provider accounts copy ${offer.source_kernel_id} ${offer.account_profile}`,
-    }))],
+    })],
     query,
   )
 }
