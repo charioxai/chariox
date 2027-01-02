@@ -253,3 +253,156 @@ fn row3419_claude_mode_persist_failure_rolls_back_in_memory_state() {
         "failed remote persist must not leave in-memory claude_mode mutated"
     );
 }
+
+#[test]
+fn row3419_startup_preserves_interactive_for_existing_claude_headless_accounts_and_survives_rollback(
+) {
+    let dir = TestTempDir::new("row3419-startup-preserve");
+    let state_path = dir.join("state.db");
+    let worktree = crate::test_support::TestWorktree::new("row3419-startup-wt");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.user_config.state.path = Some(state_path.display().to_string());
+
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let (acc_interactive, acc_standard, acc_both, acc_empty, session_id);
+    {
+        // Pre-upgrade state: 4 Claude accounts with no claude_mode set yet, and existing agents.
+        let mut app = crate::app::DaemonApp::bootstrap(config.clone()).expect("initial boot");
+        let reg = app.provider_account_profiles().clone();
+        acc_interactive = reg
+            .create_managed(owner, "claude", "Interactive Only")
+            .unwrap();
+        acc_standard = reg
+            .create_managed(owner, "claude", "Standard Only")
+            .unwrap();
+        acc_both = reg.create_managed(owner, "claude", "Mixed Modes").unwrap();
+        acc_empty = reg.create_managed(owner, "claude", "No Agents").unwrap();
+        for acc in [&acc_interactive, &acc_standard, &acc_both, &acc_empty] {
+            assert_eq!(acc.claude_mode, None);
+        }
+
+        let (session, _) = app
+            .create_session(worktree.session_request())
+            .expect("create room");
+        session_id = session.id().to_string();
+
+        app.spawn_agent(
+            crate::agent::CreateAgentRequest::new(&session_id, "claude-headless")
+                .with_alias("ag-int")
+                .with_account_profile(acc_interactive.profile_id.clone()),
+        )
+        .expect("spawn interactive agent");
+        app.spawn_agent(
+            crate::agent::CreateAgentRequest::new(&session_id, "claude-p")
+                .with_alias("ag-std")
+                .with_account_profile(acc_standard.profile_id.clone()),
+        )
+        .expect("spawn standard agent");
+        app.spawn_agent(
+            crate::agent::CreateAgentRequest::new(&session_id, "claude-headless")
+                .with_alias("ag-both-int")
+                .with_account_profile(acc_both.profile_id.clone()),
+        )
+        .expect("spawn mixed interactive agent");
+        app.spawn_agent(
+            crate::agent::CreateAgentRequest::new(&session_id, "claude-p")
+                .with_alias("ag-both-std")
+                .with_account_profile(acc_both.profile_id.clone()),
+        )
+        .expect("spawn mixed standard agent");
+    }
+
+    // Upgrade boot: accounts with existing claude-headless agents must become Interactive automatically.
+    let app = crate::app::DaemonApp::bootstrap(config.clone()).expect("upgrade boot");
+    let reg = app.provider_account_profiles().clone();
+    assert_eq!(
+        reg.claude_mode_for_account(owner, &acc_interactive.profile_id),
+        ClaudeAccountMode::Interactive,
+        "account with existing Interactive (claude-headless) agents must stay Interactive"
+    );
+    assert_eq!(
+        reg.claude_mode_for_account(owner, &acc_standard.profile_id),
+        ClaudeAccountMode::Standard,
+        "account with only Standard (claude-p) agents must stay Standard"
+    );
+    assert_eq!(
+        reg.claude_mode_for_account(owner, &acc_both.profile_id),
+        ClaudeAccountMode::Interactive,
+        "account with both Interactive and Standard agents must stay Interactive so Interactive agents do not switch silently"
+    );
+    assert_eq!(
+        reg.claude_mode_for_account(owner, &acc_empty.profile_id),
+        ClaudeAccountMode::Standard,
+        "account with no agents must stay Standard"
+    );
+
+    // Rollback compatibility: persisted accounts.json must still parse under pre-Row-3419 schema
+    // (no claude_mode field), and persisted agents must keep their original provider ids untouched.
+    #[derive(serde::Deserialize)]
+    struct OldAccountEntry {
+        profile_id: String,
+        provider: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct OldRegistryDoc {
+        profiles: Vec<OldAccountEntry>,
+    }
+    let raw_accounts = std::fs::read_to_string(config.account_profile_registry_path())
+        .expect("read persisted accounts.json");
+    let parsed_old: OldRegistryDoc = serde_json::from_str(&raw_accounts)
+        .expect("old kernel must parse accounts.json on rollback");
+    for expected_id in [
+        &acc_interactive.profile_id,
+        &acc_standard.profile_id,
+        &acc_both.profile_id,
+        &acc_empty.profile_id,
+    ] {
+        assert!(
+            parsed_old
+                .profiles
+                .iter()
+                .any(|p| &p.profile_id == expected_id && p.provider == "claude"),
+            "old kernel must still see Claude account {expected_id} after rollback"
+        );
+    }
+    let agents = app.agents().list_agents();
+    assert_eq!(
+        agents
+            .iter()
+            .find(|a| a.alias() == Some("ag-int"))
+            .map(|a| a.provider()),
+        Some("claude-headless"),
+        "existing claude-headless agent must keep claude-headless on disk for rollback"
+    );
+    assert_eq!(
+        agents
+            .iter()
+            .find(|a| a.alias() == Some("ag-std"))
+            .map(|a| a.provider()),
+        Some("claude-p"),
+        "existing claude-p agent must keep claude-p on disk for rollback"
+    );
+
+    // Explicit user choice of Standard on acc_interactive must NOT be overwritten on a later restart.
+    reg.set_claude_mode_with_propagation(
+        owner,
+        "claude",
+        &acc_interactive.profile_id,
+        ClaudeAccountMode::Standard,
+        false,
+        "kernel-a",
+        5_000,
+    )
+    .expect("explicitly switch account to Standard");
+    drop(app);
+
+    let app_restarted =
+        crate::app::DaemonApp::bootstrap(config).expect("restart after explicit Standard");
+    assert_eq!(
+        app_restarted
+            .provider_account_profiles()
+            .claude_mode_for_account(owner, &acc_interactive.profile_id),
+        ClaudeAccountMode::Standard,
+        "explicit Standard choice must survive restart even when legacy claude-headless agent exists"
+    );
+}

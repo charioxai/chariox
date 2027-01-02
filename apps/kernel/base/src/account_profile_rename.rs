@@ -706,6 +706,74 @@ impl ProviderAccountProfileRegistry {
             .to_string()
     }
 
+    /// Row 3419: silently preserves `Interactive` mode on upgrade for existing Claude accounts
+    /// that do not yet have an explicit `claude_mode` (`claude_mode.is_none()` and no HLC stamp)
+    /// when any active agent on that account runs `claude-headless`. Accounts with only
+    /// `claude-p` agents, accounts with no agents, and accounts with an explicit `claude_mode`
+    /// choice are left untouched.
+    pub fn seed_interactive_claude_modes_for_existing_agents<I>(
+        &self,
+        interactive_accounts: I,
+    ) -> Result<usize, DaemonError>
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        let targets: Vec<(String, String)> = interactive_accounts.into_iter().collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut document = self.write_document()?;
+        let mut next = document.clone();
+        let mut changed = 0usize;
+        for (owner_user_id, account_profile) in targets {
+            let Ok(index) =
+                resolved_profile_index(&next, &owner_user_id, "claude", &account_profile)
+            else {
+                continue;
+            };
+            let holder_id = next
+                .name_holder(&next.profiles[index])
+                .public
+                .profile_id
+                .clone();
+            let Some(holder_index) = next.profiles.iter().position(|stored| {
+                stored.public.owner_user_id == owner_user_id
+                    && stored.public.provider == "claude"
+                    && stored.public.profile_id == holder_id
+            }) else {
+                continue;
+            };
+            let group_ids: BTreeSet<String> = next
+                .account_group(&next.profiles[holder_index])
+                .into_iter()
+                .map(|stored| stored.public.profile_id.clone())
+                .collect();
+            let already_decided = next.profiles.iter().any(|stored| {
+                stored.public.owner_user_id == owner_user_id
+                    && stored.public.provider == "claude"
+                    && group_ids.contains(&stored.public.profile_id)
+                    && (stored.public.claude_mode.is_some() || stored.claude_mode_stamp.is_some())
+            });
+            if already_decided {
+                continue;
+            }
+            for stored in &mut next.profiles {
+                if stored.public.owner_user_id == owner_user_id
+                    && stored.public.provider == "claude"
+                    && group_ids.contains(&stored.public.profile_id)
+                {
+                    stored.public.claude_mode = Some(ClaudeAccountMode::Interactive);
+                }
+            }
+            changed += 1;
+        }
+        if changed > 0 {
+            self.persist_locked(&next)?;
+            *document = next;
+        }
+        Ok(changed)
+    }
+
     /// Sets `claude_mode` (`Standard` or `Interactive`) on a Claude account profile, stamps it
     /// with an HLC timestamp, and optionally queues offline-converging cross-machine propagation
     /// (`everywhere == true`).

@@ -604,6 +604,7 @@ impl DaemonApp {
         app.restore_durable_state()?;
         app.finish_account_join()?;
         app.enroll_existing_local_state()?;
+        app.preserve_interactive_claude_modes_on_startup()?;
         let local_owner = app.config_projection.local_owner_user_id();
         if let Err(error) = app.durable_state.notify(
             crate::durable_state::workflow_notifications::NotificationOperation::ClearKernelPresence {
@@ -747,6 +748,37 @@ impl DaemonApp {
 
     pub fn durable_state_store(&self) -> DurableKernelStateStore {
         self.durable_state.clone()
+    }
+
+    /// Row 3419: on upgrade, existing Claude accounts that have not had `claude_mode` explicitly
+    /// chosen yet stay `Interactive` automatically if any active agent on that account runs
+    /// `claude-headless`.
+    fn preserve_interactive_claude_modes_on_startup(&self) -> Result<(), DaemonError> {
+        let active_sessions: std::collections::BTreeSet<String> = self
+            .sessions
+            .list_non_ended_sessions_including_hidden()
+            .into_iter()
+            .map(|session| session.id().to_string())
+            .collect();
+        let interactive_accounts: Vec<(String, String)> = self
+            .agents
+            .list_agents()
+            .into_iter()
+            .filter(|agent| {
+                active_sessions.contains(agent.session_id())
+                    && agent.provider().eq_ignore_ascii_case("claude-headless")
+            })
+            .map(|agent| {
+                let owner = crate::account_profile::provider_account_authority_owner_user_id(
+                    &self.config,
+                    agent.owner_user_id(),
+                );
+                (owner, agent.provider_account_profile().to_string())
+            })
+            .collect();
+        self.provider_account_profiles
+            .seed_interactive_claude_modes_for_existing_agents(interactive_accounts)?;
+        Ok(())
     }
 
     pub fn provider_account_profiles(
