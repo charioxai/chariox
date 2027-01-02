@@ -732,6 +732,7 @@ fn create_session_with_blank_or_default_agent_selection_placeholders_stays_provi
                 provider: "default".to_string(),
                 model: Some("default".to_string()),
                 effort: Some("  ".to_string()),
+                effort_inherited: false,
                 service_tier: Some("default".to_string()),
                 account_profile: Some(" default ".to_string()),
                 execution_mode: None,

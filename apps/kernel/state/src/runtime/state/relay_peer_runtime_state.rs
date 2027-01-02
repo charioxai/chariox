@@ -323,6 +323,7 @@ impl KernelRuntimeState {
         account_profile: &str,
         model: Option<String>,
         effort: Option<String>,
+        effort_inherited: Option<bool>,
         service_tier: Option<String>,
         service_tier_inherited: Option<bool>,
         execution_mode: Option<AgentExecutionMode>,
@@ -342,7 +343,7 @@ impl KernelRuntimeState {
                 move |app| RemoteLeaseRuntime::new(app).execution_lease_owner(&lease_id)
             })
             .await?;
-        let effort_source = if effort.is_some() {
+        let effort_source = if effort.is_some() && !effort_inherited.unwrap_or(false) {
             super::ModelSource::Named
         } else {
             super::ModelSource::Inherited

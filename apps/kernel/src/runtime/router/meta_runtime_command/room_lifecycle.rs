@@ -72,6 +72,7 @@ fn create_request(
                 provider,
                 model,
                 effort,
+                effort_inherited: false,
                 service_tier: None,
                 account_profile,
                 execution_mode: None,

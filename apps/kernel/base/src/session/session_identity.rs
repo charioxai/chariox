@@ -50,6 +50,8 @@ pub struct SessionAgentDefaults {
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub effort_inherited: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +68,7 @@ impl Default for SessionAgentDefaults {
             provider: "default".to_string(),
             model: None,
             effort: None,
+            effort_inherited: false,
             service_tier: None,
             account_profile: None,
             execution_mode: None,
@@ -89,6 +92,12 @@ impl SessionAgentDefaults {
 
     pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
         self.effort = Some(effort.into());
+        self.effort_inherited = false;
+        self
+    }
+
+    pub fn with_effort_inherited(mut self, inherited: bool) -> Self {
+        self.effort_inherited = inherited && self.effort.is_some();
         self
     }
 

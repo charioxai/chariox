@@ -304,7 +304,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// Peer 492 (row 3025): optional `alias` on `RelayPeerResponse::PeerAgentSubscribed` so a
 /// following kernel names a cross-machine peer by its alias even when subscribed by raw agent ID.
 /// Peer 494 (Build 6 local trial; local 1138): joins peer 493 (row 2989) + row 3025 (PeerAgentSubscribed.alias).
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 494;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 509;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1301,6 +1301,8 @@ pub enum RelayPeerRequest {
         account_profile: String,
         model: Option<String>,
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort_inherited: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         service_tier: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2699,7 +2701,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "3cadd1d80f0e5086743139bfbf2390705cc39ee9c6d8f3a91b0e368b288ad888",
+            "dacd26595c3710201cff5d7d8fe6ed6baea6e8acdf32ab8138ed867e06131f8d",
         );
     }
 

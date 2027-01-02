@@ -125,7 +125,9 @@ impl<'a> KernelSessionService<'a> {
             agent_request = agent_request.with_model(model.to_string());
         }
         if let Some(effort) = defaults.effort.as_deref() {
-            agent_request = agent_request.with_effort(effort.to_string());
+            agent_request = agent_request
+                .with_effort(effort.to_string())
+                .with_effort_inherited(defaults.effort_inherited);
         }
         if let Some(service_tier) = defaults.service_tier.as_deref() {
             agent_request = agent_request.with_service_tier(service_tier.to_string());

@@ -8,10 +8,15 @@ impl KernelRuntimeOwnedState {
     pub fn configured_session_agent_defaults(&self) -> Option<SessionAgentDefaults> {
         let providers = self.config_projection.snapshot().user_config.providers;
         let provider = providers.default.filter(|value| !value.trim().is_empty())?;
+        let effort = providers.effort;
+        let effort_inherited = effort
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
         Some(SessionAgentDefaults {
             provider,
             model: providers.model,
-            effort: providers.effort,
+            effort,
+            effort_inherited,
             service_tier: None,
             // Account defaults are kernel-registry state keyed by owner and provider.
             // They are resolved at launch time rather than duplicated in config.toml.

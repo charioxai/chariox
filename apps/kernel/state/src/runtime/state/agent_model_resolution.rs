@@ -108,7 +108,7 @@ impl KernelRuntimeState {
                 .validate_unstarted_agent_model_and_effort(&agent)
                 .await?
             {
-                if resolved_effort != stored_effort {
+                if resolved_effort != stored_effort || agent.effort_inherited() {
                     self.owned
                         .agent_store
                         .resolve_agent_model_selection_durably(
@@ -124,9 +124,12 @@ impl KernelRuntimeState {
                         )?;
                     let _ = self.owned.session_snapshot(session_id)?;
                 }
+                return Ok(());
             }
         }
-        if stored_model.is_some() && (stored_effort.is_some() || has_prior_run) {
+        if stored_model.is_some()
+            && ((stored_effort.is_some() && !agent.effort_inherited()) || has_prior_run)
+        {
             return Ok(());
         }
         // When authentication does not depend on discovering the catalog default model, enforce

@@ -2033,3 +2033,318 @@ async fn row_2974_explicit_spawn_effort_is_preserved_across_first_prompt_resolut
         "explicit SpawnAgent.effort must not be overwritten on first prompt"
     );
 }
+
+/// Row 2974: a plain new Room seeded with BOTH a preset model (`opencode/big-pickle`) and an
+/// unsupported preset effort (`"low"`) must mark `effort_inherited = true` via
+/// `agent_request_from_session_defaults` and adapt to the model default (`None`) on the first
+/// prompt; an explicitly named effort on Room creation must keep `effort_inherited = false` and
+/// stay preserved.
+#[tokio::test]
+async fn row_2974_plain_room_with_preset_model_and_unsupported_preset_effort_adapts_while_named_effort_stays(
+) {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2974-preset-model-and-effort");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let mut config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    config.user_config.providers.default = Some("opencode".to_string());
+    config.user_config.providers.model = Some("opencode/big-pickle".to_string());
+    config.user_config.providers.effort = Some("low".to_string());
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile_id = seed_row_2974_opencode_account(&app, owner, "big-pickle").await;
+
+    // 1. Plain new Room (no explicit agent_defaults): inherits preset model + preset effort.
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        session: plain_session,
+        agent: Some(plain_agent),
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
+    )
+    .await
+    .expect("plain CreateSession with preset model+effort must succeed")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(plain_agent.model(), Some("opencode/big-pickle"));
+    assert_eq!(plain_agent.effort(), Some("low"));
+    assert!(
+        plain_agent.effort_inherited(),
+        "plain Room seeded from config.providers.effort must mark effort_inherited = true"
+    );
+
+    // Seed catalog and run first-prompt resolution: unsupported inherited effort must drop to None.
+    seed_row_2974_catalog(&app, owner, &profile_id, "big-pickle").await;
+    let runtime = owned_runtime_state(&app).await;
+    runtime
+        .resolve_prompt_agent_selection(plain_session.id(), plain_agent.id())
+        .await
+        .expect("first-prompt selection should adapt inherited preset effort");
+    let resolved_plain = runtime
+        .list_agents()
+        .into_iter()
+        .find(|a| a.id() == plain_agent.id())
+        .expect("resolved plain agent");
+    assert_eq!(resolved_plain.model(), Some("opencode/big-pickle"));
+    assert_eq!(
+        resolved_plain.effort(),
+        None,
+        "preset model + unsupported preset effort in plain Room must adapt to model default"
+    );
+    assert!(!resolved_plain.effort_inherited());
+
+    // 2. Room with explicitly named effort on the same variantless model keeps effort_inherited = false.
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        session: named_session,
+        agent: Some(named_agent),
+        ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile_id.clone()),
+                    effort: Some("low".to_string()),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                        .with_model("opencode/big-pickle")
+                }),
+        ),
+    )
+    .await
+    .expect("explicit CreateSession with named effort must succeed")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(named_agent.effort(), Some("low"));
+    assert!(!named_agent.effort_inherited());
+    seed_row_2974_catalog(&app, owner, &profile_id, "big-pickle").await;
+    runtime
+        .resolve_prompt_agent_selection(named_session.id(), named_agent.id())
+        .await
+        .expect("first-prompt selection must keep explicitly named effort");
+    let resolved_named = runtime
+        .list_agents()
+        .into_iter()
+        .find(|a| a.id() == named_agent.id())
+        .expect("resolved named agent");
+    assert_eq!(
+        resolved_named.effort(),
+        Some("low"),
+        "explicitly named effort at Room creation must be preserved across first prompt"
+    );
+}
+
+/// Row 2974: `effort_inherited` survives a kernel restart before the first prompt so a plain Room
+/// still adapts its unsupported preset effort after restart while a named effort stays preserved.
+#[tokio::test]
+async fn row_2974_preset_model_and_unsupported_preset_effort_survives_restart_before_first_prompt()
+{
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2974-restart-before-first-prompt");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let mut config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    config.user_config.providers.default = Some("opencode".to_string());
+    config.user_config.providers.model = Some("opencode/big-pickle".to_string());
+    config.user_config.providers.effort = Some("low".to_string());
+
+    let (owner, profile_id, plain_sid, plain_aid, named_sid, named_aid) = {
+        let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
+        let router =
+            crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID.to_string();
+        let profile_id = seed_row_2974_opencode_account(&app, &owner, "big-pickle").await;
+
+        let crate::local::LocalDaemonResponse::SessionCreated {
+            session: plain_session,
+            agent: Some(plain_agent),
+            ..
+        } = dispatch_local_command(
+            &router,
+            crate::local::LocalDaemonRequest::CreateSession(worktree.session_request()),
+        )
+        .await
+        .expect("plain CreateSession must succeed")
+        else {
+            panic!("expected SessionCreated");
+        };
+        assert!(plain_agent.effort_inherited());
+
+        let crate::local::LocalDaemonResponse::SessionCreated {
+            session: named_session,
+            agent: Some(named_agent),
+            ..
+        } = dispatch_local_command(
+            &router,
+            crate::local::LocalDaemonRequest::CreateSession(
+                worktree.session_request().with_agent_defaults(
+                    crate::session::SessionAgentDefaults {
+                        account_profile: Some(profile_id.clone()),
+                        effort: Some("low".to_string()),
+                        ..crate::session::SessionAgentDefaults::new("opencode")
+                            .with_model("opencode/big-pickle")
+                    },
+                ),
+            ),
+        )
+        .await
+        .expect("named CreateSession must succeed")
+        else {
+            panic!("expected SessionCreated");
+        };
+        assert!(!named_agent.effort_inherited());
+
+        (
+            owner,
+            profile_id,
+            plain_session.id().to_string(),
+            plain_agent.id().to_string(),
+            named_session.id().to_string(),
+            named_agent.id().to_string(),
+        )
+    };
+
+    // Restart kernel cleanly before any prompt is sent.
+    let restarted = crate::test_support::bootstrap_after_test_owner_exit(config).await;
+    let app = Arc::new(Mutex::new(restarted));
+    seed_row_2974_catalog(&app, &owner, &profile_id, "big-pickle").await;
+    let runtime = owned_runtime_state(&app).await;
+
+    let restored_plain = runtime
+        .list_agents()
+        .into_iter()
+        .find(|a| a.id() == plain_aid)
+        .expect("plain agent restored");
+    assert!(
+        restored_plain.effort_inherited(),
+        "effort_inherited must survive kernel restart before first prompt"
+    );
+    let restored_named = runtime
+        .list_agents()
+        .into_iter()
+        .find(|a| a.id() == named_aid)
+        .expect("named agent restored");
+    assert!(!restored_named.effort_inherited());
+
+    runtime
+        .resolve_prompt_agent_selection(&plain_sid, &plain_aid)
+        .await
+        .expect("restarted plain agent must adapt inherited effort");
+    runtime
+        .resolve_prompt_agent_selection(&named_sid, &named_aid)
+        .await
+        .expect("restarted named agent must keep explicit effort");
+
+    let after_plain = runtime
+        .list_agents()
+        .into_iter()
+        .find(|a| a.id() == plain_aid)
+        .expect("after plain agent");
+    let after_named = runtime
+        .list_agents()
+        .into_iter()
+        .find(|a| a.id() == named_aid)
+        .expect("after named agent");
+    assert_eq!(after_plain.effort(), None);
+    assert_eq!(after_named.effort(), Some("low"));
+}
+
+/// Row 2974: remote leased spawn (`SpawnLeasedAgent` -> `create_relay_leased_agent`) adapts an
+/// inherited unsupported effort (`effort_inherited = Some(true)`) to the worker model's default
+/// while preserving an explicit effort (`effort_inherited = None`).
+#[tokio::test]
+async fn row_2974_remote_leased_spawn_adapts_inherited_effort_and_preserves_explicit_effort() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2974-remote-leased-effort");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let mut config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    config.accept_remote_leases = true;
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile_id = seed_row_2974_opencode_account(&app, owner, "big-pickle").await;
+    seed_row_2974_catalog(&app, owner, &profile_id, "big-pickle").await;
+
+    let runtime = owned_runtime_state(&app).await;
+    let lease = runtime
+        .create_relay_execution_lease(
+            "home-kernel-2974",
+            "home-session-2974",
+            "remote-agent-2974",
+            false,
+            owner,
+        )
+        .await
+        .expect("create execution lease");
+    let lease_id = lease.id;
+    // 1. Inherited unsupported effort on remote leased spawn adapts to model default (None).
+    let leased_inherited = runtime
+        .create_relay_leased_agent(
+            &lease_id,
+            "opencode",
+            &profile_id,
+            Some("opencode/big-pickle".to_string()),
+            Some("low".to_string()),
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(worktree.path().display().to_string()),
+            None,
+        )
+        .await
+        .expect("leased spawn with inherited unsupported effort must succeed");
+    assert_eq!(
+        leased_inherited.model.as_deref(),
+        Some("opencode/big-pickle")
+    );
+    assert_eq!(
+        leased_inherited.effort, None,
+        "remote leased spawn with effort_inherited = Some(true) must adapt unsupported effort"
+    );
+
+    // 2. Explicit effort on remote leased spawn (`effort_inherited = None`) is preserved.
+    let leased_explicit = runtime
+        .create_relay_leased_agent(
+            &lease_id,
+            "opencode",
+            &profile_id,
+            Some("opencode/big-pickle".to_string()),
+            Some("low".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(worktree.path().display().to_string()),
+            None,
+        )
+        .await
+        .expect("leased spawn with explicit effort must succeed");
+    assert_eq!(
+        leased_explicit.model.as_deref(),
+        Some("opencode/big-pickle")
+    );
+    assert_eq!(
+        leased_explicit.effort.as_deref(),
+        Some("low"),
+        "remote leased spawn with explicit effort must preserve it"
+    );
+}
