@@ -205,6 +205,7 @@ impl KernelRuntimeState {
         owner: &str,
         mut handle: RemoteSpokenHandle,
         talk_owner: crate::device::TalkDisplayToken,
+        notice: &str,
     ) {
         let phone = Phone {
             runtime: self,
@@ -215,6 +216,10 @@ impl KernelRuntimeState {
             talk_owner,
         };
         let (say, rx) = mpsc::unbounded_channel();
+        if !notice.is_empty() {
+            phone.show(LockTalkState::Thinking, notice);
+            let _ = say.send(notice.to_owned());
+        }
         let root = handle.root.take().unwrap_or_default();
         let mut session = Session {
             phone: &phone,

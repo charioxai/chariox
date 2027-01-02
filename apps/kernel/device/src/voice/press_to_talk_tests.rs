@@ -5771,3 +5771,208 @@ async fn step6b_short_sentence_never_exceeds_main_post_stop_owner_checks() {
         res_mixed.words
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn r3150_long_hold_decodes_during_listening_without_post_stop_retry_storm() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct PhoneSpeedHoldStt {
+        stopped: Arc<AtomicBool>,
+        calls_after_stop: Arc<AtomicUsize>,
+    }
+
+    impl CallTranscriber for PhoneSpeedHoldStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let after_stop = self.stopped.load(Ordering::SeqCst);
+            if after_stop {
+                self.calls_after_stop.fetch_add(1, Ordering::SeqCst);
+            }
+            let dur_ms = (sound.len() as u64 * 1_000) / (SECOND_OF_SOUND as u64);
+            let sleep_ms = (dur_ms * 35) / 100;
+            // Detect unique final marker amplitude (~14_000) vs normal speech (~6_000).
+            let mut max_amp = 0i32;
+            for chunk in sound.chunks_exact(2) {
+                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+                max_amp = max_amp.max(s.abs());
+            }
+            let text = if max_amp >= 11_000 {
+                "final saturday map".to_owned()
+            } else if max_amp >= 3_000 {
+                "hello trail granada".to_owned()
+            } else {
+                String::new()
+            };
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                Ok(text)
+            })
+        }
+    }
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let calls_after_stop = Arc::new(AtomicUsize::new(0));
+    let stt = Arc::new(PhoneSpeedHoldStt {
+        stopped: Arc::clone(&stopped),
+        calls_after_stop: Arc::clone(&calls_after_stop),
+    });
+
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    let stopped_feed = Arc::clone(&stopped);
+    tokio::spawn(async move {
+        let make_frame = |amp: f32| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(VAD_FRAME_BYTES);
+            for i in 0..320usize {
+                let s = ((i as f32 * 0.25).sin() * amp) as i16;
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            buf
+        };
+        let quiet = make_frame(10.0);
+        let speech = make_frame(6_000.0);
+        let final_speech = make_frame(14_000.0);
+        // 5 minutes (60 x 5 s cycles): 2.2 s speech, 0.5 s gap, 1.5 s speech, 0.8 s gap,
+        // then unique final phrase in the last 3 s.
+        for _ in 0..60usize {
+            for frame_idx in 0..250usize {
+                let frame = if frame_idx < 110 || (135..210).contains(&frame_idx) {
+                    &speech
+                } else {
+                    &quiet
+                };
+                if writer.write_all(frame).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        for frame_idx in 0..150usize {
+            let frame = if frame_idx < 120 {
+                &final_speech
+            } else {
+                &quiet
+            };
+            if writer.write_all(frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stopped_feed.store(true, Ordering::SeqCst);
+        drop(writer);
+    });
+
+    let cap = capture_manual_stop(reader, stt, None, None, None, |_| {}).await;
+    let stop_at = tokio::time::Instant::now();
+    let done = finish_manual_stop(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    let post_stop = stop_at.elapsed();
+    let after = calls_after_stop.load(Ordering::SeqCst);
+
+    assert_eq!(done.state, LockTalkState::Heard, "done={done:?}");
+    assert!(
+        done.words.contains("final saturday map"),
+        "missing known final phrase after 5-min hold: tail={:?}",
+        done.words
+            .chars()
+            .rev()
+            .take(80)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>()
+    );
+    assert!(
+        after <= 3,
+        "expected <= 3 STT calls after Stop on 5-min hold, got {after} (post_stop={post_stop:?})"
+    );
+    assert!(
+        post_stop < Duration::from_secs(6),
+        "5-min hold post-Stop finish must be < 6 s, got {post_stop:?} (calls_after_stop={after})"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn r3150_real_60s_timeout_sends_partial_words_with_plain_notice() {
+    struct HangingTailStt;
+
+    impl CallTranscriber for HangingTailStt {
+        fn early_decode(&self) -> bool {
+            true
+        }
+        fn decodes_slowly(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            let mut max_amp = 0i32;
+            for chunk in sound.chunks_exact(2) {
+                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+                max_amp = max_amp.max(s.abs());
+            }
+            if max_amp >= 11_000 {
+                // Simulate a genuinely hung STT helper on the tail piece.
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok("first part understood".to_owned())
+                })
+            }
+        }
+    }
+
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let make_frame = |amp: f32| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(VAD_FRAME_BYTES);
+            for i in 0..320usize {
+                let s = ((i as f32 * 0.25).sin() * amp) as i16;
+                buf.extend_from_slice(&s.to_le_bytes());
+            }
+            buf
+        };
+        let quiet = make_frame(10.0);
+        let first = make_frame(6_000.0);
+        let tail = make_frame(14_000.0);
+        // Seed 400 ms quiet startup so ManualSpeechClock sets its noise floor below speech,
+        // then Piece 1 (2.4 s) + 1.0 s pause so piece 1 commits cleanly during listening,
+        // then tail piece (2.0 s) that hangs in STT.
+        for _ in 0..20 {
+            let _ = writer.write_all(&quiet).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..120 {
+            let _ = writer.write_all(&first).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..50 {
+            let _ = writer.write_all(&quiet).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for _ in 0..100 {
+            let _ = writer.write_all(&tail).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(writer);
+    });
+
+    let cap = capture_manual_stop(reader, Arc::new(HangingTailStt), None, None, None, |_| {}).await;
+    let stop_at = tokio::time::Instant::now();
+    let done = finish_manual_stop(cap, MANUAL_FINISH_TIMEOUT, |_| {}).await;
+    let elapsed = stop_at.elapsed();
+
+    assert!(
+        elapsed >= MANUAL_FINISH_TIMEOUT
+            && elapsed < MANUAL_FINISH_TIMEOUT + Duration::from_secs(2),
+        "hung helper must still end at 60 s limit, got {elapsed:?}"
+    );
+    assert_eq!(done.state, LockTalkState::Heard, "done={done:?}");
+    assert_eq!(done.words, "first part understood");
+    assert_eq!(
+        done.answer, "I sent what I understood. The end is missing, please say it again.",
+        "partial timeout must carry the exact plain-word notice"
+    );
+}

@@ -553,6 +553,7 @@ pub(super) enum FinishedTurn {
     },
     RemoteReady {
         handle: phone_peer::RemoteSpokenHandle,
+        notice: String,
     },
     RemoteFailed {
         heard: LockTalk,
@@ -586,6 +587,41 @@ pub(super) struct LiveMicHandoff {
     pub(super) handed_at: Instant,
     pub(super) recorder: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     pub(super) pre_roll: Vec<u8>,
+}
+
+/// Drops dead leading silence from a handed-off `"Hey phone"` pre-roll while keeping a 40 ms
+/// lead-in before any speech already spoken during double-press.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn trim_leading_silence_pre_roll(pre_roll: Vec<u8>) -> Vec<u8> {
+    const FRAME_BYTES: usize = 640; // 20 ms @ 16 kHz mono s16le
+    const VOICE_ONSET_DBFS: f32 = -42.0;
+    const LEAD_IN_FRAMES: usize = 2; // 40 ms before first voiced frame
+    let n_frames = pre_roll.len() / FRAME_BYTES;
+    if n_frames == 0 {
+        return Vec::new();
+    }
+    let first_voiced = (0..n_frames).find(|&i| {
+        let frame = &pre_roll[i * FRAME_BYTES..(i + 1) * FRAME_BYTES];
+        let mut sum_sq = 0.0_f64;
+        for s in frame.chunks_exact(2) {
+            let v = i16::from_le_bytes([s[0], s[1]]) as f64 / 32768.0;
+            sum_sq += v * v;
+        }
+        let rms = (sum_sq / 320.0).sqrt();
+        let db = if rms > 1e-9 {
+            20.0 * rms.log10() as f32
+        } else {
+            -120.0
+        };
+        db >= VOICE_ONSET_DBFS
+    });
+    match first_voiced {
+        Some(idx) => {
+            let keep_from = idx.saturating_sub(LEAD_IN_FRAMES) * FRAME_BYTES;
+            pre_roll[keep_from..].to_vec()
+        }
+        None => Vec::new(),
+    }
 }
 
 /// Coordinates single microphone ownership, zero-gap live recorder handoff from `"Hey phone"` to
@@ -825,7 +861,10 @@ impl KernelRuntimeState {
                     .begin_remote_spoken(owner, &target, heard.words.clone(), started_locked)
                     .await
                 {
-                    Ok(handle) => FinishedTurn::RemoteReady { handle },
+                    Ok(handle) => FinishedTurn::RemoteReady {
+                        handle,
+                        notice: heard.answer,
+                    },
                     Err(state) => FinishedTurn::RemoteFailed {
                         heard,
                         target,
@@ -951,13 +990,17 @@ impl KernelRuntimeState {
                         );
                     }
                 };
-                show(LockTalkState::Thinking, "");
+                let notice = heard.answer.trim();
+                show(LockTalkState::Thinking, notice);
                 let asked = std::time::Instant::now();
                 // Row 3205 step 3: open the speaker only after listening ended and the question
                 // was accepted so microphone capture, Bluetooth routing, music, and empty turns
                 // are untouched, while warming `pw-play` while the model thinks.
                 let prestarted_speaker = self.prestart_talk_speaker(owner);
                 let (sentences, to_say) = tokio::sync::mpsc::unbounded_channel();
+                if !notice.is_empty() {
+                    let _ = sentences.send(notice.to_owned());
+                }
                 let write = self.stream_local_reply_pieces(
                     &mut reply,
                     started_locked,
@@ -985,9 +1028,10 @@ impl KernelRuntimeState {
                 }
                 true
             }
-            FinishedTurn::RemoteReady { handle } => {
+            FinishedTurn::RemoteReady { handle, notice } => {
                 if may_speak() {
-                    self.stream_remote_spoken(owner, handle, talk_owner).await;
+                    self.stream_remote_spoken(owner, handle, talk_owner, notice.trim())
+                        .await;
                 }
                 true
             }
@@ -2256,7 +2300,9 @@ impl KernelRuntimeState {
         }
         // Keep the answer/notice visible until the person ends it via Stop/Power/new press,
         // call, lock, or a bounded grace elapses (so a missing/crashed page never strands Talk).
-        let final_state = device.talk().map_or(LockTalkState::Answered, |talk| talk.state);
+        let final_state = device
+            .talk()
+            .map_or(LockTalkState::Answered, |talk| talk.state);
         let dismiss_grace = tokio::time::sleep(unlocked_talk_terminal_grace(final_state));
         tokio::pin!(dismiss_grace);
         let dismiss_call = self.call_opens();
@@ -2330,12 +2376,17 @@ impl KernelRuntimeState {
         }
         let audio: Box<dyn tokio::io::AsyncRead + Send + Unpin> = match handoff {
             Some((recorder, pre_roll)) => {
+                let raw_len = pre_roll.len();
+                let trimmed = trim_leading_silence_pre_roll(pre_roll);
                 crate::logging::info_with_fields(
                     "voice.press_to_talk",
                     "reused live wake-word microphone for locked double-press",
-                    serde_json::json!({ "pre_roll_bytes": pre_roll.len() }),
+                    serde_json::json!({
+                        "pre_roll_bytes": trimmed.len(),
+                        "pre_roll_raw_bytes": raw_len,
+                    }),
                 );
-                Box::new(PreRollAudio::new(pre_roll, recorder))
+                Box::new(PreRollAudio::new(trimmed, recorder))
             }
             None => {
                 let Some(Ok(recorder)) = device
@@ -4992,5 +5043,44 @@ mod row_2557_finishable_audio_tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), wait)
             .await
             .expect("unlocked talk terminal wait must not hang when the page is gone");
+    }
+
+    #[test]
+    fn r3150_live_mic_handoff_trims_leading_silence_but_preserves_early_speech() {
+        let make_frame = |amp: i16| -> Vec<u8> {
+            let mut out = Vec::with_capacity(640);
+            for i in 0..320usize {
+                let s = ((i as f32 * 0.25).sin() * (amp as f32)) as i16;
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out
+        };
+        let quiet = make_frame(10);
+        let speech = make_frame(4_000);
+
+        // 1. 200 ms (10 frames) of pure pre-press silence is dropped cleanly.
+        let mut pure_silence = Vec::new();
+        for _ in 0..10 {
+            pure_silence.extend_from_slice(&quiet);
+        }
+        assert!(
+            super::trim_leading_silence_pre_roll(pure_silence).is_empty(),
+            "pure pre-press silence must not inflate heard/owner/STT buffers"
+        );
+
+        // 2. 6 quiet frames + 4 speech frames keeps 2 lead-in frames + all 4 speech frames (6 frames).
+        let mut early_speech = Vec::new();
+        for _ in 0..6 {
+            early_speech.extend_from_slice(&quiet);
+        }
+        for _ in 0..4 {
+            early_speech.extend_from_slice(&speech);
+        }
+        let kept = super::trim_leading_silence_pre_roll(early_speech);
+        assert_eq!(
+            kept.len(),
+            6 * 640,
+            "must preserve 40 ms lead-in plus all early speech frames"
+        );
     }
 }
