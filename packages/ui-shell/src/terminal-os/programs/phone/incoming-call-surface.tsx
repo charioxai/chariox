@@ -203,6 +203,13 @@ export const incomingCallStyles = `
 .terminal-os .center-view.incoming-call-banners .call-banner-guidance .prompt-icon-button,
 .terminal-os .center-view.incoming-call-banners .call-banner-guidance .send-button { width: var(--density-row-compact); height: var(--density-row-compact); border-radius: calc(var(--px) * 999); flex: 0 0 auto; }
 .terminal-os .center-view.incoming-call-banners .call-guidance-note { text-align: left; }
+@media (max-width: 700px) {
+  .terminal-os .incoming-call-screen .call-phone-prompt .call-prompt-input,
+  .terminal-os .center-view.incoming-call-banners .call-banner-guidance input { height: auto; min-height: var(--touch-target); box-sizing: border-box; }
+  .terminal-os .incoming-call-screen .call-phone-prompt :is(.prompt-icon-button, .send-button),
+  .terminal-os .center-view.incoming-call-banners .call-banner-guidance :is(.prompt-icon-button, .send-button) { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os .center-view.incoming-call-banners :is(.center-card-actions, [data-call-actions]) > :is(.button-inverted.button-inverted, .button-danger.button-danger, .button-success.button-success, .button-secondary.button-secondary, button) { height: auto; min-height: var(--touch-target); box-sizing: border-box; }
+}
 `
 
 const fallbackDictationNavigator: Pick<Navigator, "dictation" | "openViewLink"> = {
