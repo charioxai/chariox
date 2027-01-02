@@ -383,16 +383,24 @@ impl KernelRuntimeState {
         let (success, source_answer) =
             self.task_source_answer(task, failure, public_answer.as_ref());
         if let Some(run) = task.provider_run_id.as_deref().filter(|_| success) {
-            self.owned.durable_state_store.continued_after_message(run, |arrived| {
-                let entries = self.owned.operational_history_store.load_prompt_turn_history_entries(
-                    &task.room_id,
-                    &task.agent_id,
-                    &task.prompt_id,
-                )?;
-                Ok(super::agent_task_projection::worked_after_message(
-                    &entries, &task.prompt_id, run, arrived,
-                ))
-            })?;
+            self.owned
+                .durable_state_store
+                .continued_after_message(run, |arrived| {
+                    let entries = self
+                        .owned
+                        .operational_history_store
+                        .load_prompt_turn_history_entries(
+                            &task.room_id,
+                            &task.agent_id,
+                            &task.prompt_id,
+                        )?;
+                    Ok(super::agent_task_projection::worked_after_message(
+                        &entries,
+                        &task.prompt_id,
+                        run,
+                        arrived,
+                    ))
+                })?;
         }
         let other_unfinished = self
             .owned

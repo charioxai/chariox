@@ -787,12 +787,17 @@ fn releasing_an_ordinary_message_for_an_idle_leader_preserves_the_result() {
         assert_eq!(started.sequence, sent.sequence);
         handled(&f.store, &started);
         let mut f = f;
-        let temporary = DurableKernelStateStore::open_owned(f.root.join("temporary.sqlite")).unwrap();
+        let temporary =
+            DurableKernelStateStore::open_owned(f.root.join("temporary.sqlite")).unwrap();
         drop(std::mem::replace(&mut f.store, temporary));
         f.store = DurableKernelStateStore::open_owned(f.root.join("state.sqlite")).unwrap();
         let finish = if peer {
             occurrence(
-                ROOM, LEAD, "south/garden/elm", "task-terminal-pick", "peer_event",
+                ROOM,
+                LEAD,
+                "south/garden/elm",
+                "task-terminal-pick",
+                "peer_event",
                 json!({"success":true,"turn":{"agent_id":"elm","turn_ref":"pick"}}),
             )
         } else {

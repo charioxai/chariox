@@ -555,30 +555,36 @@ pub(super) fn worked_after_message(
             }
         }
     }
-    prompt_turn_entries(entries, prompt).into_iter().any(|entry| {
-        if entry.timestamp_ms <= arrived
-            || task_answer_history_run(entry.provider_run_id.as_deref()) != run
-        {
-            return false;
-        }
-        match entry.kind {
-            Kind::ProviderReasoning => !entry.text.trim().is_empty(),
-            Kind::ProviderTool => {
-                let Ok(tool) = serde_json::from_str::<serde_json::Value>(&entry.text) else {
-                    return true;
-                };
-                let name = ["tool", "name", "tool_name", "title"]
-                    .into_iter()
-                    .find_map(|field| tool[field].as_str());
-                !matches!(
-                    name,
-                    Some("chariox.send_agent_message" | "chariox_send_agent_message"
-                        | "mcp__chariox__chariox_send_agent_message" | "send_agent_message")
-                )
+    prompt_turn_entries(entries, prompt)
+        .into_iter()
+        .any(|entry| {
+            if entry.timestamp_ms <= arrived
+                || task_answer_history_run(entry.provider_run_id.as_deref()) != run
+            {
+                return false;
             }
-            _ => false,
-        }
-    })
+            match entry.kind {
+                Kind::ProviderReasoning => !entry.text.trim().is_empty(),
+                Kind::ProviderTool => {
+                    let Ok(tool) = serde_json::from_str::<serde_json::Value>(&entry.text) else {
+                        return true;
+                    };
+                    let name = ["tool", "name", "tool_name", "title"]
+                        .into_iter()
+                        .find_map(|field| tool[field].as_str());
+                    !matches!(
+                        name,
+                        Some(
+                            "chariox.send_agent_message"
+                                | "chariox_send_agent_message"
+                                | "mcp__chariox__chariox_send_agent_message"
+                                | "send_agent_message"
+                        )
+                    )
+                }
+                _ => false,
+            }
+        })
 }
 
 /// The answer a turn ended with: its last message, not what the agent said between its tool calls.
@@ -944,7 +950,14 @@ mod tests {
             (said("provider_output", Some("status"), "Checking"), true),
             (said("provider_reasoning", None, "One more step"), true),
             (said("provider_tool", None, r#"{"name":"read"}"#), true),
-            (said("provider_tool", None, r#"{"name":"chariox.send_agent_message"}"#), false),
+            (
+                said(
+                    "provider_tool",
+                    None,
+                    r#"{"name":"chariox.send_agent_message"}"#,
+                ),
+                false,
+            ),
         ] {
             let entries = [prompt.clone(), middle, answer.clone()];
             assert_eq!(worked_after_message(&entries, "p", "run", 0), continued);

@@ -41,7 +41,10 @@ impl DurableKernelStateStore {
             .query_row(
                 "SELECT sequence,arrived FROM agent_result_messages
                  WHERE run_id=?1 AND arrived>=?2 ORDER BY sequence DESC LIMIT 1",
-                params![run, sql_integer(crate::session::unix_epoch_ms())? - MESSAGE_WINDOW_MS],
+                params![
+                    run,
+                    sql_integer(crate::session::unix_epoch_ms())? - MESSAGE_WINDOW_MS
+                ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
