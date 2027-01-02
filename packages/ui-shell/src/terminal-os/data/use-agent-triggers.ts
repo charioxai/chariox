@@ -2,10 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { type AgentRef, type Navigator, type RoomBanner, type VisitorPermission } from "@chariox/terminal-domain"
-import { requestVisitorAccess } from "@chariox/terminal-domain/workflows"
+import { requestPublicAddress, requestVisitorAccess } from "@chariox/terminal-domain/workflows"
 import { useOptimisticAction } from "./use-action.js"
 
 type TriggerPrediction = { readonly kind: "toggle"; readonly enabled: boolean } | { readonly kind: "delete" }
+
+/** The switch that opens the address, beside those for single permissions. */
+const everybody = "everybody"
+type VisitorSwitch = VisitorPermission | typeof everybody
+const isOn = (banner: RoomBanner | undefined, name: VisitorSwitch) => name === everybody ? banner?.publicAddress?.open : banner?.visitorAccess?.[name]
 
 /**
  * Shared optimistic trigger actions for RoomWork (Row 670): toggling or deleting an agent trigger updates the row immediately
@@ -33,9 +38,9 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
     })
     setAllowed(current => {
       const waiting = [...current].filter(([key, on]) => {
-        const [triggerId, permission] = key.split("\n") as [string, VisitorPermission]
-        const access = banners.find(item => item.triggerId === triggerId)?.visitorAccess
-        return access !== undefined && access[permission] !== on
+        const [triggerId, name] = key.split("\n") as [string, VisitorSwitch]
+        const banner = banners.find(item => item.triggerId === triggerId)
+        return banner?.visitorAccess !== undefined && isOn(banner, name) !== on
       })
       return waiting.length === current.size ? current : new Map(waiting)
     })
@@ -93,16 +98,18 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
     failureDetails: () => ({ machineName: navigator.kernels?.get().byId[agent.kernelId]?.name }),
   })
 
-  const allow = useOptimisticAction<[string, VisitorPermission, boolean]>("room-work.trigger.visitors", {
-    key: (triggerId, permission) => `${triggerId}\n${permission}`,
-    apply: (triggerId, permission, on) => {
-      const key = `${triggerId}\n${permission}`
+  const allow = useOptimisticAction<[string, VisitorSwitch, boolean]>("room-work.trigger.visitors", {
+    key: (triggerId, name) => `${triggerId}\n${name}`,
+    apply: (triggerId, name, on) => {
+      const key = `${triggerId}\n${name}`
       setAllowed(current => new Map(current).set(key, on))
       return () => setAllowed(current => { const next = new Map(current); next.delete(key); return next })
     },
-    send: (triggerId, permission, on) => requestVisitorAccess(navigator, agent.kernelId, agent.sessionId, triggerId, permission, on),
-    failureMessage: "Couldn’t change what visitors’ agents may use",
-    failureDetails: (_triggerId, _permission, on) => ({
+    send: (triggerId, name, on) => name === everybody
+      ? requestPublicAddress(navigator, agent.kernelId, agent.sessionId, triggerId, on).then(() => {})
+      : requestVisitorAccess(navigator, agent.kernelId, agent.sessionId, triggerId, name, on),
+    failureMessage: (_triggerId, name, on) => name !== everybody ? "Couldn’t change what visitors’ agents may use" : on ? "Couldn’t open the address" : "Couldn’t close the address",
+    failureDetails: (_triggerId, _name, on) => ({
       machineName: navigator.kernels?.get().byId[agent.kernelId]?.name,
       revertedTo: on ? "Off" : "On",
     }),
@@ -116,7 +123,12 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
       if (prediction?.kind === "delete") return []
       const shown = prediction ? { ...banner, triggerEnabled: prediction.enabled } : banner
       const pressed = banner.visitorAccess ? [...allowed].filter(([key]) => key.startsWith(`${banner.triggerId}\n`)) : []
-      return [pressed.length ? { ...shown, visitorAccess: { ...banner.visitorAccess, ...Object.fromEntries(pressed.map(([key, on]) => [key.split("\n")[1], on])) } } : shown]
+      if (!pressed.length) return [shown]
+      const states = new Map(pressed.map(([key, on]) => [key.split("\n")[1] as VisitorSwitch, on]))
+      const open = states.get(everybody)
+      states.delete(everybody)
+      return [{ ...shown, visitorAccess: { ...banner.visitorAccess, ...Object.fromEntries(states) },
+        ...(open !== undefined && banner.publicAddress ? { publicAddress: { ...banner.publicAddress, open, changing: true } } : {}) }]
     })
   }, [banners, predictions, allowed])
 
@@ -125,5 +137,5 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
     [navigator, agent.kernelId],
   )
 
-  return { banners: shownBanners, toggle: toggle.run, remove: remove.run, newKey: newKey.run, allow: allow.run, ask }
+  return { banners: shownBanners, toggle: toggle.run, remove: remove.run, newKey: newKey.run, allow: allow.run, ask, openToEverybody: (triggerId: string, open: boolean) => allow.run(triggerId, everybody, open) }
 }

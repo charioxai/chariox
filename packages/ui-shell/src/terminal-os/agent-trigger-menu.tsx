@@ -3,7 +3,7 @@
 import { PhoneSheet } from "./phone-sheet.js"
 import { Fragment, memo, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
-import { plainFailureText, type AgentRef, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
+import { plainFailureText, type AgentRef, type RoomBanner, type VisitorPermission, type VisitorPermissions } from "@chariox/terminal-domain"
 import { createAgentHttpTriggerRequest, createAgentScheduleTriggerRequest, previewWorkflowScheduleRequest, readAgentVisitorAccessRequest, visitorPermissions } from "@chariox/terminal-domain/workflows"
 import { ActionControl } from "./action-control.js"
 import { reportUiError } from "./ui-error.js"
@@ -19,7 +19,7 @@ installNotificationMenuStyles(notificationMenuStyles)
 type Ask = (request: Record<string, unknown>) => Promise<unknown>
 
 /** What the owner should know before people use the address: each has an agent of their own, or none is answered. */
-const VisitorAccess = memo(function VisitorAccess({ agent, ask, choices }: { readonly agent: AgentRef; readonly ask: Ask; /** What the owner can allow; shown once the machine says that people are answered. */ readonly choices?: ReactNode }) {
+const VisitorAccess = memo(function VisitorAccess({ agent, ask, publicAddress, openToEverybody, choices }: { readonly agent: AgentRef; readonly ask: Ask; readonly publicAddress?: RoomBanner["publicAddress"]; readonly openToEverybody?: (open: boolean) => void; /** What the owner can allow; shown once the machine says that people are answered. */ readonly choices?: ReactNode }) {
   // Undefined until the machine has answered.
   const [refused, setRefused] = useState<string | null | undefined>(undefined), [failed, setFailed] = useState(false)
   const { sessionId, agentId } = agent
@@ -37,6 +37,7 @@ const VisitorAccess = memo(function VisitorAccess({ agent, ask, choices }: { rea
     })
     return () => { open = false }
   }, [sessionId, agentId])
+  const visitorsAllowed = refused === null && !failed
   const text = failed ? "Chariox could not check who can use this address."
     : refused === undefined ? ""
     : refused !== null ? `Only programs can use this address: ${refused}.`
@@ -44,7 +45,9 @@ const VisitorAccess = memo(function VisitorAccess({ agent, ask, choices }: { rea
     : `Each person who uses this address gets their own agent. ${choices
       ? "These agents can read this folder, and anything more only if you turn it on here."
       : "These agents can read this folder but not change it, and they cannot see each other's files."} Programs that call this address share one agent.`
-  return <><p className="workflow-settings-muted" data-visitor-access aria-live="polite">{text}</p>{refused === null && !failed ? choices ?? null : null}</>
+  // Keep OpenToEverybody in one stable React slot so toggling open never unmounts the switch or moves keyboard focus.
+  const showOpenToEverybody = Boolean(publicAddress && openToEverybody && (publicAddress.open || visitorsAllowed))
+  return <><p className="workflow-settings-muted" data-visitor-access aria-live="polite">{text}</p>{showOpenToEverybody ? <OpenToEverybody address={publicAddress!} open={openToEverybody!} /> : null}{visitorsAllowed ? choices ?? null : null}</>
 })
 
 /** Each choice with what it means for the owner, in one sentence. */
@@ -77,11 +80,34 @@ const VisitorSwitches = memo(function VisitorSwitches({ access, allow }: { reado
   </div>
 })
 
-type AddressVisitorsProps = { readonly agent: AgentRef; readonly ask: Ask; readonly access: VisitorPermissions; readonly allow: Allow }
+/** Off until the owner opens it. The machine has the address from Cloud, and it stays the same when it is closed and opened again. */
+const OpenToEverybody = memo(function OpenToEverybody({ address, open }: { readonly address: NonNullable<RoomBanner["publicAddress"]>; readonly open: (open: boolean) => void }) {
+  const id = useId()
+  const [copied, setCopied] = useState(false)
+  const { url } = address
+  const clipboard = globalThis.navigator?.clipboard
+  useEffect(() => setCopied(false), [url, address.open])
+  return <div role="group" className="visitor-permissions" aria-label="Public address">
+    <ActionControl action="agent.trigger"><button type="button" role="switch" aria-checked={address.open} aria-describedby={id} className="inner-list-row nav-row nav-row-compact" data-open-to-everybody onClick={() => open(!address.open)}>
+      <span className="settings-kernel-name">Open to everybody</span><small className="nav-row-count">{address.open ? "On" : "Off"}</small></button></ActionControl>
+    <p id={id} className="settings-accounts-note">Anyone with the address can use this agent in a browser, without an account. You pay for the turns, up to a limit each day.</p>
+    {address.open ? <p className="settings-accounts-note" data-public-address aria-live="polite">{url
+      ? <><span className="visitor-address">{url}</span>{clipboard ? <ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="copy-public-address" onClick={() => { void clipboard.writeText(url).then(() => setCopied(true), error => reportUiError("agent.trigger", error)) }}>{copied ? "Copied" : "Copy"}</button></ActionControl> : null}</>
+      : address.changing ? "Getting the address…" : "This machine is not connected to Chariox Cloud, so it has no address to give away."}</p> : null}
+  </div>
+})
+
+type AddressVisitorsProps = { readonly agent: AgentRef; readonly ask: Ask; readonly access: VisitorPermissions; readonly allow: Allow; readonly publicAddress: RoomBanner["publicAddress"]; readonly openToEverybody: (open: boolean) => void }
 
 /** Who answers the people who use an address, and what those agents may use. On a phone it lies in the address's own sheet. */
-export const AddressVisitors = memo(function AddressVisitors({ agent, ask, access, allow }: AddressVisitorsProps) {
-  return <VisitorAccess agent={agent} ask={ask} choices={<VisitorSwitches access={access} allow={allow} />} />
+export const AddressVisitors = memo(function AddressVisitors({ agent, ask, access, allow, publicAddress, openToEverybody }: AddressVisitorsProps) {
+  return <VisitorAccess
+    agent={agent}
+    ask={ask}
+    publicAddress={publicAddress}
+    openToEverybody={openToEverybody}
+    choices={<VisitorSwitches access={access} allow={allow} />}
+  />
 })
 
 /** The same beside the address's row. */
