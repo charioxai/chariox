@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { registeredProviders } from "../launch/provider-catalog.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import type { ProviderAccountIdentity, ProviderAccountProfile, ProviderAccountRequestPort, ProviderAccountPort, ProviderAccountsGroup, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
-import { listProviderAccountProfilesRequest, removeProviderAccountProfileRequest, renameProviderAccountProfileRequest, setDefaultProviderAccountProfileRequest, startProviderLoginRequest, getProviderLoginStatusRequest, sendProviderLoginInputRequest, sendProviderLoginVaultEntryRequest, cancelProviderLoginRequest } from "@chariox/kernel-transport/provider-account-requests"
+import type { PendingProviderAccountRemoval, ProviderAccountIdentity, ProviderAccountProfile, ProviderAccountRequestPort, ProviderAccountPort, ProviderAccountsGroup, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
+import { listProviderAccountProfilesRequest, removeProviderAccountProfileRequest, renameProviderAccountProfileRequest, setDefaultProviderAccountProfileRequest, startProviderLoginRequest, getProviderLoginStatusRequest, sendProviderLoginInputRequest, sendProviderLoginVaultEntryRequest, cancelProviderLoginRequest, undoRemoveProviderAccountProfileRequest } from "@chariox/kernel-transport/provider-account-requests"
 
 /** Providers the existing account editor can add or sign in to: the ones the kernel lists. */
 export function providerAccountProviders(): readonly { readonly id: string; readonly label: string }[] {
@@ -73,11 +73,20 @@ function openCodeManagementUrl(profile: ProviderAccountProfile): string | null {
   return hasZen && (url === "https://opencode.ai/console" || url === "https://opencode.ai/zen") ? url : null
 }
 
-export async function listProviderAccounts(port: ProviderAccountRequestPort): Promise<readonly ProviderAccountProfile[]> {
+export async function listProviderAccountSnapshot(port: ProviderAccountRequestPort): Promise<{
+  readonly profiles: readonly ProviderAccountProfile[]
+  readonly pendingRemovals: readonly PendingProviderAccountRemoval[]
+}> {
   const response = await port.send(listProviderAccountProfilesRequest())
   const profiles = field(response, "ProviderAccountProfilesListed", "profiles")
   if (!Array.isArray(profiles) || !profiles.every(isProfile)) throw Error("Machine returned an invalid provider account profile list.")
-  return profiles
+  const rawRemovals = field(response, "ProviderAccountProfilesListed", "pending_removals")
+  const pendingRemovals = Array.isArray(rawRemovals) ? rawRemovals.filter(isPendingAccountRemoval) : []
+  return { profiles, pendingRemovals }
+}
+
+export async function listProviderAccounts(port: ProviderAccountRequestPort): Promise<readonly ProviderAccountProfile[]> {
+  return (await listProviderAccountSnapshot(port)).profiles
 }
 
 export async function chooseProviderAccount(port: ProviderAccountRequestPort, account: ProviderAccountIdentity): Promise<void> {
@@ -90,9 +99,22 @@ export async function renameProviderAccount(port: ProviderAccountRequestPort, ac
   accountResponse(response, "ProviderAccountProfile", account)
 }
 
-export async function removeProviderAccount(port: ProviderAccountRequestPort, account: ProviderAccountIdentity): Promise<void> {
+export async function removeProviderAccount(port: ProviderAccountRequestPort, account: ProviderAccountIdentity): Promise<PendingProviderAccountRemoval | null> {
   const response = await port.send(removeProviderAccountProfileRequest(account.provider, account.profile_id))
   accountResponse(response, "ProviderAccountProfileRemoved", account)
+  const pending = field(response, "ProviderAccountProfileRemoved", "pending_removal")
+  return isPendingAccountRemoval(pending) ? pending : null
+}
+
+export async function undoRemoveProviderAccount(port: ProviderAccountRequestPort, removalId: string): Promise<{
+  readonly profile: ProviderAccountProfile
+  readonly alreadyUndone: boolean
+}> {
+  const response = await port.send(undoRemoveProviderAccountProfileRequest(removalId))
+  const profile = field(response, "ProviderAccountProfileRemovalUndone", "profile")
+  if (!isProfile(profile)) throw Error("Machine returned an invalid provider account undo response.")
+  const alreadyUndone = field(response, "ProviderAccountProfileRemovalUndone", "already_undone") === true
+  return { profile, alreadyUndone }
 }
 
 export async function signInProviderAccount(port: ProviderAccountPort, account: ProviderAccountIdentity, method: string | null): Promise<ProviderLoginStart> {
@@ -153,4 +175,12 @@ export function isProfile(value: unknown): value is ProviderAccountProfile {
   return record(value) && ["owner_user_id", "provider", "profile_id", "label"].every(key => typeof value[key] === "string")
     && typeof value.is_default === "boolean" && ["default", "chariox_created", "linked"].includes(String(value.origin))
     && ["unknown", "not_configured", "authenticated", "expired", "error"].includes(String(value.auth_state))
+}
+
+export function isPendingAccountRemoval(value: unknown): value is PendingProviderAccountRemoval {
+  return record(value)
+    && ["removal_id", "provider", "profile_id", "label"].every(key => typeof value[key] === "string" && value[key] !== "")
+    && ["removed_at_ms", "undo_display_ms", "undo_display_until_ms", "finalize_at_ms"].every(
+      key => typeof value[key] === "number" && Number.isFinite(value[key]),
+    )
 }

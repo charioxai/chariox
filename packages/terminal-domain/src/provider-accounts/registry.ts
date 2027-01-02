@@ -8,7 +8,7 @@ import type { ProviderAccountCopyModel } from "./copy-model.js"
 import { VaultEntriesModel } from "../vault/entries-model.js"
 import { KernelVaultModel, vaultUnlockRefusalFor, type UnlockOutcome } from "./vault-model.js"
 import type { ProviderAccountPort } from "./types.js"
-import { providerAccountCopiesResource, providerAccountsResource, vaultEntriesResource, vaultStatusResource } from "../data/vault-and-accounts-resources.js"
+import { providerAccountCopiesResource, providerAccountRemovalsResource, providerAccountsResource, vaultEntriesResource, vaultStatusResource } from "../data/vault-and-accounts-resources.js"
 
 /** One account model per kernel, kept for as long as the window is open so that switching kernels shows the last list at once. */
 export class ProviderAccountsRegistry {
@@ -29,6 +29,7 @@ export class ProviderAccountsRegistry {
     const model = new Model(kernelId, this.portFor(kernelId))
     this.models.set(kernelId, model)
     this.watches.push(this.source.watchKernelResource(kernelId, providerAccountsResource, undefined, {}, profiles => model.show(profiles)))
+    this.watches.push(this.source.watchKernelResource(kernelId, providerAccountRemovalsResource, undefined, {}, removals => model.showPendingRemovals(removals)))
     return model
   }
 

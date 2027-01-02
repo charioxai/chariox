@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::path::PathBuf;
 
 use crate::error::DaemonError;
@@ -56,6 +58,9 @@ pub async fn execute_provider_account_request(
                 None,
             )
             .await
+        }
+        LocalDaemonRequest::UndoRemoveProviderAccountProfile(request) => {
+            execute_undo_profile_removal(&registry, &owner_user_id, request.removal_id).await
         }
         LocalDaemonRequest::DeleteProviderAccountProfileData(request) => {
             execute_profile_removal(
@@ -137,6 +142,11 @@ pub async fn execute_provider_account_request(
             Ok(LocalDaemonResponse::ProviderAccountProfilesListed {
                 profiles,
                 copies: runtime_for_checks.provider_account_copy_progress(&owner_user_id),
+                pending_removals: registry.list_pending_removals(
+                    &owner_user_id,
+                    request.provider.as_deref(),
+                    crate::session::unix_epoch_ms(),
+                )?,
             })
         }
         LocalDaemonRequest::GetProviderAccountProfile(request) => {
@@ -267,13 +277,20 @@ pub async fn execute_provider_account_request(
             serde_json::json!({ "error": error.to_string() }),
         );
     }
-    if let Ok(LocalDaemonResponse::ProviderAccountProfile { profile }) = &response {
+    if let Ok(
+        LocalDaemonResponse::ProviderAccountProfile { profile }
+        | LocalDaemonResponse::ProviderAccountProfileRemovalUndone { profile, .. },
+    ) = &response
+    {
         runtime_state
             .reconcile_provider_account_sign_in_notice(profile)
             .await?;
     }
     if let Ok(
-        LocalDaemonResponse::ProviderAccountProfileRemoved { profile }
+        LocalDaemonResponse::ProviderAccountProfileRemoved {
+            profile,
+            pending_removal: None,
+        }
         | LocalDaemonResponse::ProviderAccountProfileDataDeleted { profile },
     ) = &response
     {
@@ -390,71 +407,338 @@ async fn execute_profile_removal(
                 false,
             )?;
         }
-        let (removed, (agents, aliases)) =
-            registry.remove_local_account(&config, &expected, || {
-                // The one permitted binding is an idle, never-signed-in trial. Capture
-                // its references while the name and default still resolve to this ID.
-                let agents = agents_of_removed_profile(
+        let collect_agents = || -> Result<
+            (
+                Vec<crate::account_profile::PendingRemovalAgentFallback>,
+                Vec<String>,
+            ),
+            DaemonError,
+        > {
+            // The one permitted binding is an idle, never-signed-in trial. Capture
+            // its references while the name and default still resolve to this ID.
+            let agents = agents_of_removed_profile(
+                &runtime_for_checks,
+                &registry,
+                &owner_user_id,
+                &profile,
+            )?;
+            let mut aliases = Vec::new();
+            if agents.is_empty() {
+                ensure_profile_idle(
                     &runtime_for_checks,
                     &registry,
                     &owner_user_id,
-                    &profile,
+                    &profile.provider,
+                    target_profile,
                 )?;
-                let mut aliases = Vec::new();
-                if agents.is_empty() {
-                    ensure_profile_idle(
-                        &runtime_for_checks,
+            } else {
+                for name in [
+                    profile.profile_id.as_str(),
+                    profile.label.as_str(),
+                    "default",
+                ] {
+                    if account_profile_reference_matches(
                         &registry,
                         &owner_user_id,
                         &profile.provider,
-                        target_profile,
-                    )?;
-                } else {
-                    for name in [
-                        profile.profile_id.as_str(),
-                        profile.label.as_str(),
-                        "default",
-                    ] {
-                        if account_profile_reference_matches(
-                            &registry,
-                            &owner_user_id,
-                            &profile.provider,
-                            name,
-                            &profile.profile_id,
-                        ) {
-                            aliases.push(name);
-                        }
+                        name,
+                        &profile.profile_id,
+                    ) {
+                        aliases.push(name.to_string());
                     }
                 }
-                invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
-                Ok((agents, aliases))
-            })?;
-        runtime_for_checks.fallback_broken_provider_account_agents(
-            &agents,
-            &profile.provider,
-            &profile.label,
-            |account_profile| aliases.contains(&account_profile.trim()),
-        )?;
-        let _ = runtime_for_checks
-            .durable_state_store()
-            .clear_usage_alert_rule(
-                &owner_user_id,
-                crate::local::UsageAlertTarget::Account {
-                    provider: removed.provider.clone(),
-                    profile_id: removed.profile_id.clone(),
-                },
-            );
-        Ok(if confirmation_profile_id.is_some() {
-            LocalDaemonResponse::ProviderAccountProfileDataDeleted { profile: removed }
+            }
+            invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
+            let fallback_agents = agents
+                .into_iter()
+                .map(|(session_id, agent_id, agent_label)| {
+                    crate::account_profile::PendingRemovalAgentFallback {
+                        session_id,
+                        agent_id,
+                        agent_label,
+                    }
+                })
+                .collect();
+            Ok((fallback_agents, aliases))
+        };
+        if confirmation_profile_id.is_some() {
+            let (removed, (fallback_agents, aliases)) =
+                registry.remove_local_account(&config, &expected, collect_agents)?;
+            let agents = fallback_agents
+                .into_iter()
+                .map(|entry| (entry.session_id, entry.agent_id, entry.agent_label))
+                .collect::<Vec<_>>();
+            runtime_for_checks.fallback_broken_provider_account_agents(
+                &agents,
+                &profile.provider,
+                &profile.label,
+                |account_profile| aliases.iter().any(|alias| alias == account_profile.trim()),
+            )?;
+            let _ = runtime_for_checks
+                .durable_state_store()
+                .clear_usage_alert_rule(
+                    &owner_user_id,
+                    crate::local::UsageAlertTarget::Account {
+                        provider: removed.provider.clone(),
+                        profile_id: removed.profile_id.clone(),
+                    },
+                );
+            Ok(LocalDaemonResponse::ProviderAccountProfileDataDeleted { profile: removed })
         } else {
-            LocalDaemonResponse::ProviderAccountProfileRemoved { profile: removed }
-        })
+            let now_ms = crate::session::unix_epoch_ms();
+            let (removed, pending_removal) = registry.begin_undoable_local_removal(
+                &config,
+                &expected,
+                now_ms,
+                collect_agents,
+            )?;
+            Ok(LocalDaemonResponse::ProviderAccountProfileRemoved {
+                profile: removed,
+                pending_removal: Some(pending_removal),
+            })
+        }
     })
     .await
     .map_err(|error| DaemonError::LocalTransport {
         operation: "provider account request",
         message: error.to_string(),
     })?
+}
+
+async fn execute_undo_profile_removal(
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    removal_id: String,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let registry = registry.clone();
+    let owner_user_id = owner_user_id.to_string();
+    let now_ms = crate::session::unix_epoch_ms();
+    let undone = tokio::task::spawn_blocking(move || {
+        registry.undo_local_removal(&owner_user_id, &removal_id, now_ms)
+    })
+    .await
+    .map_err(|error| DaemonError::LocalTransport {
+        operation: "undo provider account removal",
+        message: error.to_string(),
+    })??;
+    Ok(LocalDaemonResponse::ProviderAccountProfileRemovalUndone {
+        profile: undone.profile,
+        already_undone: undone.already_undone,
+    })
+}
+
+fn apply_completed_provider_account_removals(
+    runtime_state: &KernelRuntimeState,
+    completed: Vec<crate::account_profile::CompletedLocalAccountRemoval>,
+) -> bool {
+    let registry = runtime_state.provider_account_profile_registry();
+    let mut had_error = false;
+    for entry in completed {
+        let mut entry_ok = true;
+        if !entry.fallback_agents.is_empty() {
+            let label = entry
+                .profile
+                .as_ref()
+                .map(|profile| profile.label.as_str())
+                .unwrap_or(entry.profile_id.as_str());
+            let agents = entry
+                .fallback_agents
+                .iter()
+                .map(|item| {
+                    (
+                        item.session_id.clone(),
+                        item.agent_id.clone(),
+                        item.agent_label.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let aliases = entry.fallback_aliases;
+            if let Err(error) = runtime_state.fallback_broken_provider_account_agents(
+                &agents,
+                &entry.provider,
+                label,
+                |account_profile| aliases.iter().any(|alias| alias == account_profile.trim()),
+            ) {
+                tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not move agents off finalized removed account");
+                entry_ok = false;
+            }
+        }
+        if let Err(error) = runtime_state.durable_state_store().clear_usage_alert_rule(
+            &entry.owner,
+            crate::local::UsageAlertTarget::Account {
+                provider: entry.provider.clone(),
+                profile_id: entry.profile_id.clone(),
+            },
+        ) {
+            tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not clear usage alert rule for finalized removed account");
+            entry_ok = false;
+        }
+        if let Some(profile) = entry.profile.as_ref() {
+            if let Err(error) = runtime_state.clear_provider_account_sign_in_notice(profile) {
+                tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not clear sign-in notice for finalized removed account");
+                entry_ok = false;
+            }
+        }
+        if entry_ok {
+            if let Err(error) = registry.acknowledge_runtime_cleanup(
+                &entry.owner,
+                &entry.provider,
+                &entry.profile_id,
+                entry.removal_id.as_deref(),
+            ) {
+                tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not persist runtime cleanup acknowledgement for removed account");
+                had_error = true;
+            }
+        } else {
+            had_error = true;
+        }
+    }
+    had_error
+}
+
+/// Synchronously finalizes due account removals once `KernelRuntimeState` is constructed so
+/// bootstrap finishes local cleanup and reconciles bound idle agents before the first request.
+pub fn finalize_due_provider_account_removals_on_bootstrap(runtime_state: &KernelRuntimeState) {
+    let config = runtime_state.config_projection_snapshot();
+    let now_ms = crate::session::unix_epoch_ms();
+    match runtime_state
+        .provider_account_profile_registry()
+        .finish_due_account_removals_at(&config, now_ms)
+    {
+        Ok((completed, failure)) => {
+            if let Some(error) = failure {
+                tracing::warn!(%error, "A removed account still needs local cleanup");
+            }
+            if !completed.is_empty() {
+                let _ = apply_completed_provider_account_removals(runtime_state, completed);
+                runtime_state.record_room_list_change();
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Pending provider account removal bootstrap finalizer failed");
+        }
+    }
+}
+
+const FINALIZER_RETRY_BASE_MS: u64 = 1_000;
+const FINALIZER_RETRY_MAX_MS: u64 = 30_000;
+
+fn next_finalizer_retry_backoff_ms(prev_ms: u64) -> u64 {
+    if prev_ms == 0 {
+        FINALIZER_RETRY_BASE_MS
+    } else {
+        prev_ms.saturating_mul(2).min(FINALIZER_RETRY_MAX_MS)
+    }
+}
+
+fn finalizer_wait_ms(
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+    had_error: bool,
+    retry_backoff_ms: u64,
+) -> Option<u64> {
+    let retry_ms = retry_backoff_ms.max(FINALIZER_RETRY_BASE_MS);
+    match deadline_ms {
+        Some(deadline_ms) => {
+            let remaining = deadline_ms.saturating_sub(now_ms);
+            if remaining == 0 {
+                Some(retry_ms)
+            } else if had_error {
+                // Retry the failing entry with backoff without delaying an earlier
+                // healthy Undo deadline past its own expiry.
+                Some(remaining.min(retry_ms))
+            } else {
+                Some(remaining)
+            }
+        }
+        None if had_error => Some(retry_ms),
+        None => None,
+    }
+}
+
+async fn finalize_due_provider_account_removals_with_status(
+    runtime_state: &KernelRuntimeState,
+    now_ms: u64,
+) -> Result<(usize, bool), DaemonError> {
+    let registry = runtime_state.provider_account_profile_registry().clone();
+    let config = runtime_state.config_snapshot().await;
+    let (completed, failure) = tokio::task::spawn_blocking(move || {
+        registry.finish_due_account_removals_at(&config, now_ms)
+    })
+    .await
+    .map_err(|error| DaemonError::LocalTransport {
+        operation: "finalize pending provider account removals",
+        message: error.to_string(),
+    })??;
+    let mut had_failure = failure.is_some();
+    if let Some(error) = failure {
+        tracing::warn!(%error, "A removed account still needs local cleanup");
+    }
+    let count = completed.len();
+    if apply_completed_provider_account_removals(runtime_state, completed) {
+        had_failure = true;
+    }
+    if count > 0 {
+        runtime_state
+            .with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
+            .await;
+        runtime_state.record_room_list_change();
+    }
+    Ok((count, had_failure))
+}
+
+/// Finalizes all pending local provider account removals whose Undo window has expired at `now_ms`.
+pub async fn finalize_due_provider_account_removals_at(
+    runtime_state: &KernelRuntimeState,
+    now_ms: u64,
+) -> Result<usize, DaemonError> {
+    let (count, _) =
+        finalize_due_provider_account_removals_with_status(runtime_state, now_ms).await?;
+    Ok(count)
+}
+
+/// Sleeps until the next pending account removal's Undo deadline (or until a new removal is
+/// staged), finalizing due removals without polling while idle.
+pub async fn run_provider_account_removal_finalizer(runtime_state: KernelRuntimeState) {
+    let registry = runtime_state.provider_account_profile_registry().clone();
+    let mut retry_backoff_ms = 0_u64;
+    loop {
+        let now_ms = crate::session::unix_epoch_ms();
+        let had_error = match finalize_due_provider_account_removals_with_status(
+            &runtime_state,
+            now_ms,
+        )
+        .await
+        {
+            Ok((_, had_failure)) => had_failure,
+            Err(error) => {
+                tracing::warn!(%error, "Pending provider account removal finalizer failed");
+                true
+            }
+        };
+        let notified = registry.pending_removal_change_notified();
+        tokio::pin!(notified);
+        // Register the waiter before inspecting deadlines so a concurrent begin_undoable_local_removal
+        // notify_waiters() cannot be missed between reading the deadline and awaiting.
+        notified.as_mut().enable();
+        let deadline_ms = registry.next_pending_removal_deadline_ms();
+        let after_ms = crate::session::unix_epoch_ms();
+        let overdue_remaining = deadline_ms.is_some_and(|d| d <= after_ms);
+        if had_error || overdue_remaining {
+            retry_backoff_ms = next_finalizer_retry_backoff_ms(retry_backoff_ms);
+        } else {
+            retry_backoff_ms = 0;
+        }
+        let Some(wait_ms) = finalizer_wait_ms(deadline_ms, after_ms, had_error, retry_backoff_ms)
+        else {
+            notified.await;
+            continue;
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+            _ = &mut notified => {}
+        }
+    }
 }
 
 fn ensure_profile_has_no_active_agents_or_runs(
@@ -882,5 +1166,36 @@ mod tests {
             &profile.profile_id,
         ));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row2952_finalizer_backoff_prevents_zero_ms_spin_on_error_or_overdue() {
+        use super::{
+            finalizer_wait_ms, next_finalizer_retry_backoff_ms, FINALIZER_RETRY_BASE_MS,
+            FINALIZER_RETRY_MAX_MS,
+        };
+        // Normal future deadline with no error waits exact remaining duration.
+        assert_eq!(finalizer_wait_ms(Some(10_500), 10_000, false, 0), Some(500));
+        assert_eq!(finalizer_wait_ms(None, 10_000, false, 0), None);
+        // Past deadline (wait_ms == 0) uses bounded non-zero retry backoff.
+        let b1 = next_finalizer_retry_backoff_ms(0);
+        assert_eq!(b1, FINALIZER_RETRY_BASE_MS);
+        assert_eq!(
+            finalizer_wait_ms(Some(9_000), 10_000, false, b1),
+            Some(FINALIZER_RETRY_BASE_MS)
+        );
+        let b2 = next_finalizer_retry_backoff_ms(b1);
+        assert_eq!(b2, FINALIZER_RETRY_BASE_MS * 2);
+        // Error with no remaining Undo deadline still retries with bounded backoff.
+        assert_eq!(finalizer_wait_ms(None, 10_000, true, b2), Some(b2));
+        // Error with a closer healthy future Undo deadline never delays that deadline.
+        assert_eq!(finalizer_wait_ms(Some(10_500), 10_000, true, b2), Some(500));
+        // Error with a farther future Undo deadline wakes earlier at retry backoff.
+        assert_eq!(finalizer_wait_ms(Some(20_000), 10_000, true, b2), Some(b2));
+        // Backoff caps cleanly at FINALIZER_RETRY_MAX_MS.
+        assert_eq!(
+            next_finalizer_retry_backoff_ms(FINALIZER_RETRY_MAX_MS),
+            FINALIZER_RETRY_MAX_MS
+        );
     }
 }

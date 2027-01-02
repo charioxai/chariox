@@ -16,6 +16,7 @@ The feed column names the subscription that supplies new data. A dash means the 
 | --- | --- | --- | --- | --- | --- |
 | `accounts` | kernel | persist | kernel-feed | provider_accounts | settings |
 | `accounts.copies` | kernel | memory | kernel-feed | provider_account_copies | settings |
+| `accounts.removals` | kernel | memory | kernel-feed | provider_account_removals | settings |
 | `agents.assistant_tool_loading` | kernel | persist | kernel-poll | — | settings |
 | `agents.offload_without_asking` | kernel | persist | kernel-poll | — | settings |
 | `agents.room_agent_tool_loading` | kernel | persist | kernel-poll | — | settings |

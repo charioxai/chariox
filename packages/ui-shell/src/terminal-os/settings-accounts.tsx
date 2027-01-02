@@ -11,7 +11,7 @@ import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 
 import {
   kernelEntrySupportsUsageAlert,
-  type AccountUsageFreshness, type AccountUsageSummary, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountCopyOffer, type ProviderAccountIdentity, type ProviderAccountsRegistry, type ProviderAccountView, type ProviderLoginStart, type ProviderLoginState, type UsageAlertRule, type UsageAlertUnit, type VaultEntry,
+  type AccountUsageFreshness, type AccountUsageSummary, type KernelId, type Navigator, type OutlineKernel, type PendingProviderAccountRemovalView, type ProviderAccountCopyOffer, type ProviderAccountIdentity, type ProviderAccountsRegistry, type ProviderAccountView, type ProviderLoginStart, type ProviderLoginState, type UsageAlertRule, type UsageAlertUnit, type VaultEntry,
   providerFamilyName,
 } from "@chariox/terminal-domain"
 import {
@@ -113,6 +113,25 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
   const vaultEntries = useStore(services.registry.entriesForKernel(kernel.id).state).entries
   const [menu, setMenu] = useState<{ readonly account: ProviderAccountView; readonly trigger: HTMLElement } | null>(null)
   const [dialog, setDialog] = useState<Dialog | null>(null)
+  const [undoNow, setUndoNow] = useState(() => Date.now())
+  const [undoingId, setUndoingId] = useState<string | null>(null)
+  useEffect(() => {
+    if (state.pendingRemovals.length === 0) return
+    setUndoNow(Date.now())
+    const timer = setInterval(() => setUndoNow(Date.now()), 250)
+    return () => clearInterval(timer)
+  }, [state.pendingRemovals.length])
+  const visibleRemovals = state.pendingRemovals.filter(entry => entry.displayUntilMs > undoNow || undoingId === entry.removalId)
+  const undoRemoval = (entry: PendingProviderAccountRemovalView) => {
+    if (undoingId === entry.removalId) return
+    setUndoingId(entry.removalId)
+    void model.undoRemove(entry.removalId)
+      .catch(error => {
+        reportUiError("accounts.undo-remove", error)
+        notify(reason(error))
+      })
+      .finally(() => setUndoingId(current => (current === entry.removalId ? null : current)))
+  }
   // The list comes from the kernel resource feed (remembered first, then every change the kernel pushes): nothing here reads it.
   const receivedList = useRef(false)
   if (state.phase === "ready") receivedList.current = true
@@ -175,7 +194,11 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
   const loaded = receivedList.current || state.providers.length > 0 || state.phase === "ready"
   const waiting = (connected || connecting) && !loaded && state.phase !== "failed"
   const supportedProviders = providersFor(kernel)
-  const groups = [...supportedProviders.map(entry => entry.id as string), ...state.providers.map(group => group.provider).filter(provider => !supportedProviders.some(entry => entry.id === provider))]
+  const extraProviders = [
+    ...state.providers.map(group => group.provider),
+    ...visibleRemovals.map(entry => entry.provider),
+  ].filter((provider, index, list) => !supportedProviders.some(entry => entry.id === provider) && list.indexOf(provider) === index)
+  const groups = [...supportedProviders.map(entry => entry.id as string), ...extraProviders]
   const choose = (account: ProviderAccountView, choice: AccountMenuChoice) => {
     setMenu(null)
     if (choice === "default") void model.choose(account.identity).catch(error => reportUiError("accounts.default", error))
@@ -196,6 +219,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
     <>
       {groups.map(provider => {
         const accounts = state.providers.find(group => group.provider === provider)?.accounts ?? []
+        const pendingRemovals = visibleRemovals.filter(entry => entry.provider === provider)
         const supported = supportedProviders.some(entry => entry.id === provider)
         return (
           <section key={provider} className="settings-account-group" data-account-provider={provider}>
@@ -204,11 +228,20 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
               <button type="button" className="button-secondary button-compact settings-account-add" data-action="add-account" disabled={!connected || !supported} onClick={() => setDialog({ kind: "add", provider })}><Icon name="plus" /><span>Add account</span></button>
             </header>
             {waiting ? <div className="settings-account settings-account-placeholder" aria-hidden="true"><span className="settings-account-bar" /></div>
-              : accounts.length === 0 && loaded ? <p className="settings-account-empty">No {providerLabel(provider)} accounts yet.</p> : null}
+              : accounts.length === 0 && pendingRemovals.length === 0 && loaded ? <p className="settings-account-empty">No {providerLabel(provider)} accounts yet.</p> : null}
             {accounts.map(account => {
               const usageKey = `${kernel.id}:${account.identity.provider}:${account.identity.profile_id}`
               return <AccountRow key={account.key} account={account} connected={connected} summary={services.usageSummaries?.[usageKey]} freshness={services.usageFreshness?.[usageKey]} now={now} alert={services.usageAlerts?.[usageKey]} open={menu?.account.key === account.key} onSignIn={() => choose(account, "sign-in")} onMenu={trigger => setMenu(menu?.account.key === account.key ? null : { account, trigger })} />
             })}
+            {pendingRemovals.map(entry => (
+              <PendingAccountRemovalRow
+                key={entry.removalId}
+                entry={entry}
+                now={undoNow}
+                busy={undoingId === entry.removalId}
+                onUndo={() => undoRemoval(entry)}
+              />
+            ))}
           </section>
         )
       })}
@@ -318,6 +351,30 @@ const AccountRow = memo(function AccountRow({ account, connected, summary, fresh
   )
 })
 
+const PendingAccountRemovalRow = memo(function PendingAccountRemovalRow({ entry, now, busy, onUndo }: { readonly entry: PendingProviderAccountRemovalView; readonly now: number; readonly busy: boolean; readonly onUndo: () => void }) {
+  const effectiveNow = Math.max(now, Date.now())
+  const remainingMs = Math.min(entry.displayMs, Math.max(0, entry.displayUntilMs - effectiveNow))
+  const secondsLeft = Math.max(1, Math.ceil(remainingMs / 1000))
+  return (
+    <div className="settings-account settings-account-removing" role="status" data-pending-account-removal={entry.removalId} data-removed-profile={entry.profileId}>
+      <div className="inner-list-row status-row settings-account-body">
+        <ProviderIcon provider={entry.provider} />
+        <div className="settings-account-main">
+          <span className="settings-account-text">
+            <strong>{`Removed ${entry.label}`}</strong>
+            <small>{`Deleting local sign-in in ${secondsLeft}s`}</small>
+          </span>
+          <span className="settings-account-meta">
+            <button type="button" className="button-secondary button-compact settings-account-undo" data-action="undo-remove-account" aria-label={`Undo removing ${entry.label}`} disabled={busy} onClick={onUndo}>
+              {busy ? "Undoing…" : "Undo"}
+            </button>
+          </span>
+        </div>
+      </div>
+    </div>
+  )
+})
+
 const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, onClose, onStarted }: { readonly model: ProviderAccountsModel; readonly kernel: OutlineKernel; readonly provider: string; readonly onClose: () => void; readonly onStarted: (account: ProviderAccountIdentity, login: ProviderLoginStart, method: string) => void }) {
   const connected = outlineKernelIsConnected(kernel)
   const supportedProviders = providersFor(kernel)
@@ -371,13 +428,16 @@ const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notif
   const remove = () => {
     setError(null)
     setBusy(true)
-    model.remove(account).then(() => { notify(`Removed ${account.label}`); onClose() }).catch(failure => { reportUiError("accounts.remove", failure); setError(reason(failure)); setBusy(false) })
+    model.remove(account).then(pending => {
+      if (!pending) notify(`Removed ${account.label}`)
+      onClose()
+    }).catch(failure => { reportUiError("accounts.remove", failure); setError(reason(failure)); setBusy(false) })
   }
   return (
     <Overlay label={`Remove ${account.label}`} className="app-popup settings-account-popup" layer="app-popup-layer" onClose={() => { if (!busy) onClose() }}>
       <div className="app-popup-body" data-remove-account>
         <p>Remove this {providerLabel(account.provider)} account from this machine?</p>
-        <p className="settings-account-hint">Chariox deletes the sign-in and account folder it manages here. Linked folders and copies on other machines stay.</p>
+        <p className="settings-account-hint">Chariox removes this account from this machine and deletes its local sign-in and managed folder after a short Undo window. Linked folders and copies on other machines stay.</p>
         {error ? <p className="settings-account-error" role="alert" data-remove-account-error>{error}</p> : null}
         <footer className="dialog-actions">
           <button type="button" className="button-secondary" data-autofocus disabled={busy} onClick={onClose}>Cancel</button>

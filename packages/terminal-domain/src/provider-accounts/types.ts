@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
-export type { ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
+import type { PendingProviderAccountRemoval, ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
+export type { PendingProviderAccountRemoval, ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
 import type { KernelId } from "../platform/kernel-link.js"
 
 export type ProviderLoginStart = {
@@ -54,6 +54,15 @@ export interface ProviderAccountView {
   readonly managementUrl: string | null
   readonly preferredLoginMethod: string | null
 }
+export interface PendingProviderAccountRemovalView {
+  readonly removalId: string
+  readonly provider: string
+  readonly profileId: string
+  readonly label: string
+  readonly displayMs: number
+  readonly displayUntilMs: number
+  readonly finalizeAtMs: number
+}
 export interface ProviderAccountsGroup {
   readonly provider: string
   readonly accounts: readonly ProviderAccountView[]
@@ -62,6 +71,7 @@ export interface ProviderAccountsState {
   readonly kernelId: KernelId
   readonly phase: "idle" | "loading" | "ready" | "failed"
   readonly providers: readonly ProviderAccountsGroup[]
-  readonly pending: "add" | "sign-in" | "choose" | "rename" | "remove" | null
+  readonly pendingRemovals: readonly PendingProviderAccountRemovalView[]
+  readonly pending: "add" | "sign-in" | "choose" | "rename" | "remove" | "undo-remove" | null
   readonly error: string | null
 }

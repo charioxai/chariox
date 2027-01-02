@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Registry signals for machine-level account discovery.
 //!
 //! The registry is the one place every authentication change passes through, so
@@ -117,6 +119,9 @@ fn auth_digest(document: &RegistryDocument) -> u64 {
         format!("{:?}", profile.auth_state).hash(&mut hasher);
         profile.identity_summary.hash(&mut hasher);
         stored.provider_account_id.hash(&mut hasher);
+    }
+    for pending in &document.pending_account_removals {
+        pending.hash_for_auth_digest(&mut hasher);
     }
     hasher.finish()
 }

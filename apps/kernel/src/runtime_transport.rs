@@ -911,6 +911,13 @@ where
     );
     let launch_admission_task =
         tokio::spawn(async move { launch_admission_state.run_provider_turn_admission().await });
+    let account_removal_finalizer_state = router.runtime_state();
+    let account_removal_finalizer_task = tokio::spawn(async move {
+        crate::runtime::provider_account_control::run_provider_account_removal_finalizer(
+            account_removal_finalizer_state,
+        )
+        .await;
+    });
     #[cfg(unix)]
     router.adopt_handed_over_waiting_tool_calls();
     let _restart_recovery_task = router.runtime_state().spawn_durable_restart_recovery();
@@ -988,6 +995,7 @@ where
                 }
                 drop(_restart_recovery_task);
                 launch_admission_task.abort();
+                account_removal_finalizer_task.abort();
                 wake_scheduler_task.abort();
                 contended_claim_task.abort();
                 machine_notice_task.abort();

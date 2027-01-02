@@ -247,6 +247,7 @@ pub enum LocalDaemonRequest {
     SetDefaultProviderAccountProfile(SetDefaultProviderAccountProfileRequest),
     RefreshProviderAccountProfile(RefreshProviderAccountProfileRequest),
     RemoveProviderAccountProfile(RemoveProviderAccountProfileRequest),
+    UndoRemoveProviderAccountProfile(UndoRemoveProviderAccountProfileRequest),
     DeleteProviderAccountProfileData(DeleteProviderAccountProfileDataRequest),
     SetProviderAccountCredential(SetProviderAccountCredentialRequest),
     CopyProviderAccountToKernel(CopyProviderAccountToKernelRequest),

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-registered Vault and Provider Account resources (kept out of the cold Room bundle until Vault or Settings loads).
-import { isProfile } from "../provider-accounts/accounts.js"
+import { isPendingAccountRemoval, isProfile } from "../provider-accounts/accounts.js"
 import { readCopyProgress, readCopyUnlockRequests, type CopyProgress, type CredentialVaultUnlockState } from "../provider-accounts/copy.js"
-import type { ProviderAccountProfile } from "../provider-accounts/types.js"
+import type { PendingProviderAccountRemoval, ProviderAccountProfile } from "../provider-accounts/types.js"
 import { vaultEntries, type VaultEntry } from "../vault/entries.js"
 import { parseVaultUnlockOptions } from "../vault/unlock-duration.js"
 import { mergeById, mergeValue } from "./merge.js"
@@ -68,4 +68,15 @@ export const providerAccountCopiesResource = defineResource<readonly CopyProgres
   name: "accounts.copies", scope: "kernel", params: noParams, cache: "memory", maxBytes: 32 * 1024, schema: 1,
   revision: "kernel-feed", feed: "provider_account_copies", owners: ["settings"],
   sanitize: readCopyProgress, merge: mergeValue,
+})
+
+/** Local account removals currently inside their Undo window on this kernel. */
+export const providerAccountRemovalsResource = defineResource<readonly PendingProviderAccountRemoval[], undefined>({
+  name: "accounts.removals", scope: "kernel", params: noParams, cache: "memory", maxBytes: 32 * 1024, schema: 1,
+  revision: "kernel-feed", feed: "provider_account_removals", owners: ["settings"],
+  sanitize: value => {
+    const entries = Array.isArray(value) ? value : isRecord(value) && Array.isArray(value.pending_removals) ? value.pending_removals : undefined
+    return entries && withoutSecretShapedFields(entries.filter(isPendingAccountRemoval))
+  },
+  merge: mergeValue,
 })

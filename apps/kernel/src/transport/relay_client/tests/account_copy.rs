@@ -1694,8 +1694,18 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                     )
                     .unwrap();
                     assert!(secrets.vault_slot_holds_value(&handle).unwrap());
-                    source_request(&target_router, remove).await.unwrap();
+                    let remove_reply = source_request(&target_router, remove).await.unwrap();
+                    let finalize_at_ms = remove_reply["ProviderAccountProfileRemoved"]
+                        ["pending_removal"]["finalize_at_ms"]
+                        .as_u64()
+                        .expect("pending removal deadline");
                     assert!(target_profiles.get("local", "claude", installed).is_err());
+                    crate::runtime::provider_account_control::finalize_due_provider_account_removals_at(
+                        &target_router.runtime_state(),
+                        finalize_at_ms,
+                    )
+                    .await
+                    .unwrap();
                     assert!(!secrets.vault_slot_holds_value(&handle).unwrap());
                     assert!(!crate::provider::provider_account_credential_registered(
                         "local", "claude", installed,

@@ -153,6 +153,7 @@ enum FeedResource {
     VaultEntries,
     ProviderAccounts,
     ProviderAccountCopies,
+    ProviderAccountRemovals,
     ArchivedRooms,
     AppInstallations {
         session_id: Option<String>,
@@ -209,6 +210,7 @@ impl FeedResource {
             "provider_accounts" => allow_only(&[]).map(|()| Self::ProviderAccounts),
             "owner_view" => allow_only(&[]).map(|()| Self::OwnerView),
             "provider_account_copies" => allow_only(&[]).map(|()| Self::ProviderAccountCopies),
+            "provider_account_removals" => allow_only(&[]).map(|()| Self::ProviderAccountRemovals),
             "archived_rooms" => allow_only(&[]).map(|()| Self::ArchivedRooms),
 
             "device_areas" => allow_only(&[]).map(|()| Self::DeviceAreas),
@@ -515,6 +517,7 @@ impl Feed {
                 | FeedResource::Messages
                 | FeedResource::AgentTexts
                 | FeedResource::ProviderAccounts
+                | FeedResource::ProviderAccountRemovals
                 | FeedResource::DeviceArea { .. }
                 | FeedResource::DeviceAreas => false,
             }
@@ -540,6 +543,9 @@ impl Feed {
             || self
                 .watched
                 .contains_key(&FeedResource::ProviderAccountCopies)
+            || self
+                .watched
+                .contains_key(&FeedResource::ProviderAccountRemovals)
     }
 
     /// A snapshot of every watched resource whose projection changed. The device resources are
@@ -743,6 +749,7 @@ impl Feed {
                     .await?;
                 if let Some(accounts) = accounts.as_object_mut() {
                     accounts.remove("copies");
+                    accounts.remove("pending_removals");
                 }
                 without_validation_times(&mut accounts);
                 Ok(accounts)
@@ -755,6 +762,17 @@ impl Feed {
                     .await?;
                 Ok(accounts
                     .get_mut("copies")
+                    .map(Value::take)
+                    .unwrap_or_else(|| serde_json::json!([])))
+            }
+            FeedResource::ProviderAccountRemovals => {
+                let mut accounts = self
+                    .read_request(LocalDaemonRequest::ListProviderAccountProfiles(
+                        ListProviderAccountProfilesRequest { provider: None },
+                    ))
+                    .await?;
+                Ok(accounts
+                    .get_mut("pending_removals")
                     .map(Value::take)
                     .unwrap_or_else(|| serde_json::json!([])))
             }
@@ -1503,7 +1521,9 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                     .filter(|resource| {
                         matches!(
                             resource,
-                            FeedResource::ProviderAccounts | FeedResource::ProviderAccountCopies
+                            FeedResource::ProviderAccounts
+                                | FeedResource::ProviderAccountCopies
+                                | FeedResource::ProviderAccountRemovals
                         )
                     })
                     .cloned()

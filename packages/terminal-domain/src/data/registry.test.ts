@@ -13,7 +13,7 @@ import { agentTextsSwitchResource, appAgentExceptionsResource } from "./app-agen
 import { appFolderGrantsResource } from "./app-folder-grants-resource.js"
 import { filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource } from "./files-resources.js"
 import { resources as eagerResources } from "./resources.js"
-import { providerAccountCopiesResource, providerAccountsResource, vaultEntriesResource, vaultStatusResource } from "./vault-and-accounts-resources.js"
+import { providerAccountCopiesResource, providerAccountRemovalsResource, providerAccountsResource, vaultEntriesResource, vaultStatusResource } from "./vault-and-accounts-resources.js"
 import { decodeWindowResources } from "./window-resources.js"
 import { archivedRoomsResource } from "../room/archived-rooms.js"
 import { kernelAddressesResource } from "../room/kernel-addresses.js"
@@ -21,7 +21,7 @@ import { messagesThreadDetailResource, messagesThreadsResource } from "../messag
 
 await decodeWindowResources()
 
-const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, agentTextsSwitchResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, projectEnvironmentResource, archivedRoomsResource, kernelAddressesResource, messagesThreadsResource, messagesThreadDetailResource]
+const resources = [...eagerResources, appInstallationsResource, appDevModeResource, appFolderGrantsResource, appAgentPermissionsResource, agentTextsSwitchResource, appAgentExceptionsResource, filesFileResource, filesFolderResource, filesFolderSyncsResource, filesHomeResource, filesTransfersResource, vaultStatusResource, vaultEntriesResource, providerAccountsResource, providerAccountCopiesResource, providerAccountRemovalsResource, projectEnvironmentResource, archivedRoomsResource, kernelAddressesResource, messagesThreadsResource, messagesThreadDetailResource]
 
 const secret = "SECRET-VALUE-that-must-never-be-stored"
 const snapshot = { schema_version: 14, inventory_version: "i", structural_version: "s", activity_revision: "r", sessions: [{ id: "room-1", title: "Room", api_token: secret, agents: [{ id: "a", private_key: secret }] }], projects: [{ id: "p", name: "Main", relay_token: secret }], access_token: secret }
@@ -94,6 +94,7 @@ const fixtures: Readonly<Record<string, unknown>> = {
     { cardId: "n2", roomId: "room-1", snoozedUntilMs: null, kind: "notice", notice: { agentId: "a1", agentName: null, title: "Kept", body: null, link: null, priority: "high", origin: "agent", action: null, createdAtMs: 1, read: true, token: secret }, secret },
   ], mutes: [{ session_id: "room-1", agent_id: "a1", password: secret }], secret },
   "accounts.copies": [{ status: "failed", operation_id: "op", code: "provider_account_copy_cancelled", token: secret }],
+  "accounts.removals": [{ removal_id: "acct-rm-1", provider: "codex", profile_id: "p", label: "Work", removed_at_ms: 1, undo_display_ms: 5_000, undo_display_until_ms: 5_001, finalize_at_ms: 7_001, token: secret }],
   "agents.search": [{ room_id: "r1", agent_id: "a1", sequence: 7, timestamp_ms: 1, line: "the match", token: secret }],
   pending_kernel_removals: [{ targetId: "t1", kernelName: "laptop", removedAt: "2026-11-22T00:00:00Z", undoUntil: "2026-11-23T00:00:00Z", token: secret }],
   person_doc: { themes: { mine: { name: "Mine", tokens: { global: { accent: "#7aa2f7" }, services: {} }, api_key: secret } }, appearance: { active: "mine", overrides: { original: { accent: "#00ff00" } }, token: secret }, layout: { desktop: { dock: { apps: {} } }, phone: { dock: { apps: {} } } }, deviceOnly: [], password: secret },
@@ -156,7 +157,7 @@ test("dp-S2 sanitize drops secret-shaped fields wherever they are, for every res
 
 test("dp-S2 sanitize refuses a value of the wrong shape instead of storing it", () => {
   // A list resource keeps an empty list: the kernel said there is nothing.
-  const lists = new Set(["kernels", "app.agent_exceptions", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "room.collaborators", "files.transfers", "vault.entries", "accounts", "accounts.copies", "kernel.addresses", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived", "messages.threads"])
+  const lists = new Set(["kernels", "app.agent_exceptions", "app.agent_permissions", "agents.search", "kernel.terminals", "room.finished_work", "room.collaborators", "files.transfers", "vault.entries", "accounts", "accounts.copies", "accounts.removals", "kernel.addresses", "kernel.apps", "kernel.app_installations", "kernel.slices", "room.apps", "kernel_access.grants", "pending_kernel_removals", "component_updates", "phone.history", "contacts.list", "files.folder_syncs", "rooms.archived", "messages.threads"])
   for (const resource of resources) for (const wrong of [null, "text", 7, []]) assert.ok(resource.sanitize(wrong) === undefined || (Array.isArray(wrong) && lists.has(resource.name)), `${resource.name} kept ${JSON.stringify(wrong)}`)
   assert.deepEqual(resources.find(resource => resource.name === "kernels")!.sanitize([]), [], "an empty directory is a value")
   assert.ok(resources.find(resource => resource.name === "room_list")!.sanitize({ ...snapshot, sessions_next_cursor: "more" }) === undefined, "a page of the Room list is not the Room list")

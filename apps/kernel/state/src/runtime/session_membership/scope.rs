@@ -919,6 +919,7 @@ pub fn request_session_scope(request: &LocalDaemonRequest) -> Option<SessionMemb
         | LocalDaemonRequest::SetDefaultProviderAccountProfile(_)
         | LocalDaemonRequest::RefreshProviderAccountProfile(_)
         | LocalDaemonRequest::RemoveProviderAccountProfile(_)
+        | LocalDaemonRequest::UndoRemoveProviderAccountProfile(_)
         | LocalDaemonRequest::DeleteProviderAccountProfileData(_)
         | LocalDaemonRequest::CopyProviderAccountToKernel(_)
         | LocalDaemonRequest::ListProviderAccountCopyOffers(_)

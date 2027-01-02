@@ -1108,6 +1108,7 @@ impl CommandRouter {
             | LocalDaemonRequest::SetDefaultProviderAccountProfile(_)
             | LocalDaemonRequest::RefreshProviderAccountProfile(_)
             | LocalDaemonRequest::RemoveProviderAccountProfile(_)
+            | LocalDaemonRequest::UndoRemoveProviderAccountProfile(_)
             | LocalDaemonRequest::DeleteProviderAccountProfileData(_)) => {
                 boxed_handler(|| async move {
                     let caller_user_id = command_caller_user_id(&command);

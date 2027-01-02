@@ -3702,7 +3702,9 @@ fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequ
         FeedResource::VaultEntries => {
             Some(LocalDaemonRequest::ListCredentials(ListCredentialsRequest))
         }
-        FeedResource::ProviderAccounts | FeedResource::ProviderAccountCopies => {
+        FeedResource::ProviderAccounts
+        | FeedResource::ProviderAccountCopies
+        | FeedResource::ProviderAccountRemovals => {
             Some(LocalDaemonRequest::ListProviderAccountProfiles(
                 ListProviderAccountProfilesRequest { provider: None },
             ))
@@ -3814,6 +3816,7 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
         FeedResource::VaultEntries,
         FeedResource::ProviderAccounts,
         FeedResource::ProviderAccountCopies,
+        FeedResource::ProviderAccountRemovals,
         FeedResource::ArchivedRooms,
         FeedResource::AppInstallations { session_id: None },
         FeedResource::OwnerView,

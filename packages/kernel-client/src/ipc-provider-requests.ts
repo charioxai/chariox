@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 export function listProviderProcessesRequest(provider?: string | null) {
   return {
     ListProviderProcesses: {
@@ -163,6 +165,10 @@ export function refreshProviderAccountProfileRequest(provider: string, accountPr
 
 export function removeProviderAccountProfileRequest(provider: string, accountProfile: string) {
   return { RemoveProviderAccountProfile: { provider, account_profile: accountProfile } }
+}
+
+export function undoRemoveProviderAccountProfileRequest(removalId: string) {
+  return { UndoRemoveProviderAccountProfile: { removal_id: removalId } }
 }
 
 export function deleteProviderAccountProfileDataRequest(provider: string, accountProfile: string, confirmationProfileId: string) {
