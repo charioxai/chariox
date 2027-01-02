@@ -11256,3 +11256,83 @@ test('Row 3138: observer mirrors selected <picture><source> width/height onto <i
     obs.dispose();
   }
 });
+
+test('Row 3386: visible cross-origin frames beyond MAX_FRAMES (16) become opaque tiles instead of blank deferred frames, while off-screen frames stay deferred; rebalance requests resync if a deferred frame enters view at full visible capacity', async () => {
+  const host = {
+    pageSize: () => ({ width: 1440, height: 900 }),
+    scales: new Map([['tab', 1]]),
+    browser: {
+      connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'doc1' } } }) },
+      documentIdsByTarget: new Map([['target', 'doc1']]),
+    },
+    protection: {},
+  };
+  const mirror = new Mirror2({ host });
+  const frames = mirror.frames;
+  const tab = { tab_id: 'tab', target_id: 'target', document_id: 'doc1' };
+  const world = { ref: 'world', connection: host.browser.connection, sessionId: 's' };
+  const stream = {
+    tab_id: 'tab',
+    world,
+    frames: new Map(),
+    frameSlots: new Map(),
+    deferredFrames: new Map(),
+    frameSlot: 0,
+    scrollDirY: 0,
+    scrollDirX: 0,
+  };
+
+  // 20 visible cross-origin frames in a 5x4 grid inside 1440x900 + 1 off-screen frame (n21).
+  const rects = {};
+  const ownerMap = new Map();
+  const foreignIds = [];
+  for (let i = 1; i <= 20; i++) {
+    const id = `n${i}`;
+    const col = (i - 1) % 5, row = Math.floor((i - 1) / 5);
+    rects[id] = [col * 280 + 10, row * 210 + 10, 260, 190];
+    ownerMap.set(id, { id: `frame-${i}` });
+    foreignIds.push(id);
+  }
+  rects.n21 = [10, 2400, 260, 190]; // off-screen
+  ownerMap.set('n21', { id: 'frame-21' });
+  foreignIds.push('n21');
+
+  frames.owners = async () => ownerMap;
+  frames.measureRects = async (_w, ids) => Object.fromEntries(ids.map(id => [id, rects[id]]));
+  frames.mount = async (_host, hostSlot, st, owner, _frame, _policy, _tab, depth) => {
+    const slot = ++st.frameSlot;
+    st.frames.set(owner, { slot, owner, hostSlot, depth, child: {}, loaderId: `L${slot}` });
+    st.frameSlots.set(slot, st.frames.get(owner));
+    st.deferredFrames?.delete(owner);
+    return { records: [{ id: `n${slot * 1e9 + 1}`, parent: owner, kind: 'document' }], ops: [], sheetOps: [], resources: [] };
+  };
+
+  const attached = await frames.attach(world, stream, foreignIds, {}, tab, 0, 1, false);
+  assert.equal(stream.frames.size, 16, 'first 16 visible frames attach into stream.frames');
+  assert.deepEqual(
+    attached.opaque.sort(),
+    ['n17', 'n18', 'n19', 'n20'],
+    'visible overflow frames 17..20 must go to out.opaque (kind=tile) instead of staying blank deferred frames',
+  );
+  assert.deepEqual(
+    [...stream.deferredFrames.keys()],
+    ['n21'],
+    'off-screen frame n21 must remain in deferredFrames for scroll rebalancing',
+  );
+
+  // Applying mirror.opaque() marks n17..n20 as kind='tile' so opaqueBoxes() will paint them.
+  const nodes = foreignIds.map(id => ({ id, kind: 'frame', tag: 'iframe', foreign: true }));
+  mirror.opaque(nodes, attached.opaque);
+  for (const id of ['n17', 'n18', 'n19', 'n20']) {
+    const rec = nodes.find(n => n.id === id);
+    assert.equal(rec.kind, 'tile', `${id} must become kind=tile`);
+    assert.equal(rec.reason, 'cross_origin_frame', `${id} must carry cross_origin_frame reason`);
+  }
+  assert.equal(nodes.find(n => n.id === 'n21').kind, 'frame', 'off-screen deferred n21 stays kind=frame');
+
+  // If n21 later enters the viewport while all 16 attached frames are still visible (no evictable victim),
+  // rebalance() must signal resync so n21 transitions to an opaque tile rather than staying blank.
+  rects.n21 = [10, 700, 260, 190];
+  const rebalanced = await frames.rebalance(stream, {}, tab, false);
+  assert.equal(rebalanced.resync, true, 'rebalance must signal resync when a deferred frame becomes visible with all 16 slots occupied by visible frames');
+});

@@ -2038,6 +2038,7 @@ export class Mirror2 {
       if (stream.deferredFrames?.size > 0 && typeof this.frames.rebalance === 'function' && (scrolled || stream.scrollRebalancePending)) {
         stream.scrollRebalancePending = false;
         rebalanced = await this.frames.rebalance(stream, maskPolicy(stream, policy), tab, holdBulk);
+        if (rebalanced?.resync) return { resync: 'visible_deferred_overflow' };
         if (rebalanced.ops?.length) ops.push(...rebalanced.ops);
         if (rebalanced.sheetOps?.length) childSheets.push(...rebalanced.sheetOps);
         if (rebalanced.resources?.length) resources.push(...rebalanced.resources);

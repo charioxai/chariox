@@ -306,8 +306,7 @@ export class MirrorFrames {
     }
     for (const item of candidates) {
       if ((stream.frameSlot ?? 0) >= 999) {
-        if (hostSlot === 0) (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth, pendingPublish: true });
-        else out.opaque.push(item.id);
+        out.opaque.push(item.id);
         continue;
       }
       if (stream.frames.size >= MAX_FRAMES) {
@@ -324,6 +323,10 @@ export class MirrorFrames {
           }
           if (victim) {
             this.evict(stream, victim.entry, out.ops);
+          } else if (item.score?.tier === 0) {
+            // Visible overflow beyond MAX_FRAMES with all 16 slots visible: paint as opaque tile rather than blank frame.
+            out.opaque.push(item.id);
+            continue;
           } else {
             (stream.deferredFrames ??= new Map()).set(item.id, { hostSlot, depth, pendingPublish: true });
             continue;
@@ -371,6 +374,7 @@ export class MirrorFrames {
       .sort((a, b) => comparePriority(b.score, a.score));
     const plan = [];
     let available = freeSlots;
+    let visibleOverflow = false;
     const usedVictims = new Set();
     for (const item of wanting) {
       if (available > 0) {
@@ -378,11 +382,15 @@ export class MirrorFrames {
         available--;
       } else {
         const victim = victims.find(v => !usedVictims.has(v.entry.owner) && canEvictVictim(item.score, v.score, viewport));
-        if (!victim) continue;
+        if (!victim) {
+          if (item.score.tier === 0) visibleOverflow = true;
+          continue;
+        }
         usedVictims.add(victim.entry.owner);
         plan.push({ item, victim: victim.entry });
       }
     }
+    if (visibleOverflow) return { ...out, resync: true };
     if (!plan.length) return out;
     const owners = await this.owners(parent);
     for (const { item, victim } of plan) {
