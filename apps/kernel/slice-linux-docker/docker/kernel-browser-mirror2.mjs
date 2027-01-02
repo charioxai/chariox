@@ -219,7 +219,7 @@ export const NEAR_VIDEO_STILL_BUDGET = 96 * 1024;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
 // of 4) of at most a packet budget; during recent input keep resource slices under
 // BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
-const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024, JUMBO_FONT_BASE64 = 2 * RESOURCE_PACKET_BYTES;
+const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024, JUMBO_FONT_BASE64 = 2 * RESOURCE_PACKET_BYTES, MATERIALIZE_SLICE_MS = 150;
 // Protocol 489: a body from this size travels deflated in the subscription's
 // context (sync flush per packet, a fresh context per reset); smaller ones
 // (echoes) stay plain and outside the context.
@@ -1309,7 +1309,7 @@ export class Mirror2 {
   }
   stream(stream) {
     this.host.timing?.(`mirror2_subscribe ${this.service.streams.size}`, timestamp());
-    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, inkStills: new Set(), dormantInkStills: new Set(), fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
+    Object.assign(stream, { wire: 2, issued: 0, resetAt: 0, chain: Promise.resolve(), resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), tilesAt: 0, tileKeys: '', hasOpaque: false, scrollTilesPending: false, inkStills: new Set(), dormantInkStills: new Set(), fallback: null, frames: new Map(), frameSlots: new Map(), deferredFrames: new Map(), frameSlot: 0, movedAt: 0, scrollInputAt: 0, scrollInputSeq: 0, materializeYielded: false, scrollDirY: 0, scrollDirX: 0, lastScrollPos: null, lastElementScrollPos: new Map(), scrollRebalancePending: false, ownScrolls: new Map(), ownRootTarget: null, reconciledScrolls: new Map(), wheelNodes: new Set(), sentWheelNodes: new Set(), wheelEligible: new Set() });
     return stream;
   }
   // Closed shadow roots (owner decision: opaque regions): inspect only hosts
@@ -1445,10 +1445,11 @@ export class Mirror2 {
     if (command.after_sequence > 0 && command.after_sequence <= (stream.issued ?? 0)) {
       const prevAcked = stream.acked ?? 0;
       const wasBulkBlocked = !this.bulkReady(stream);
+      const wasDomBulkBlocked = !this.domBulkReady(stream);
       const wasResBlocked = !this.resourcesReady(stream);
       stream.acked = Math.max(prevAcked, command.after_sequence);
       this.pruneInflightBulk(stream);
-      if ((wasBulkBlocked && this.bulkReady(stream)) || (wasResBlocked && this.resourcesReady(stream))) this.wake(stream);
+      if ((wasBulkBlocked && this.bulkReady(stream)) || (wasDomBulkBlocked && this.domBulkReady(stream)) || (wasResBlocked && this.resourcesReady(stream))) this.wake(stream);
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
@@ -1840,7 +1841,7 @@ export class Mirror2 {
       this.cancelPostScrollRehover(stream);
       // Observer copy numbers start at a random value in each document.
       stream.snapshotCopy = undefined;
-      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
+      stream.copies = []; stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.domBulkSeq = 0; stream.inViewPending = false; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.opaqueCount = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0; stream.scrollInputSeq = 0; stream.materializeYielded = false;
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false; stream.inkStills = new Set(); stream.dormantInkStills = new Set(); stream.videoReadyGen = 0; stream.videoStills = new Set(); stream.unreadableStills = new Map();
@@ -1864,8 +1865,9 @@ export class Mirror2 {
         throw new BrowserActionError('stale_document_reference', 'browser mirror document retired');
     };
     const drain = () => {
-      const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-      const args = command.flush ? `${holdContinuation},true` : holdContinuation ? 'true' : '';
+      const holdContinuation = this.continuationHold(stream);
+      const holdArg = holdContinuation === true ? 'true' : holdContinuation === 'offscreen' ? "'offscreen'" : '';
+      const args = command.flush ? `${holdArg || 'false'},true` : holdArg;
       const known = stream.pushedDeltas?.length ?? 0, handed = stream.handed === true;
       stream.handed = true; // until the answer says that nothing was taken
       const delta = this.evaluate(world, `${world.ref}.drain(${args})`, false, undefined, true);
@@ -2113,8 +2115,9 @@ export class Mirror2 {
         while (!reset && source.pressed > 0 && !source.ops?.length && !moved()) {
           const remaining = Math.min(source.pressed, holdDeadline - Date.now());
           if (remaining <= 0) break;
-          const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-          const drained = await waitDrain(moveWatch, holdContinuation ? `${remaining},true` : `${remaining}`);
+          const holdContinuation = this.continuationHold(stream);
+          const holdArg = holdContinuation === true ? ',true' : holdContinuation === 'offscreen' ? ",'offscreen'" : '';
+          const drained = await waitDrain(moveWatch, `${remaining}${holdArg}`);
           this.askBehindRead(stream, world);
           const more = await processDelta(drained);
           assertNotCancelled(signal);
@@ -2166,9 +2169,11 @@ export class Mirror2 {
           if (!retriedSettled && (stream.responseSettledSeq ?? 0) > settledBefore) { retriedSettled = true; continue; }
         }
         retriedSettled = false;
-        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
-        const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
-        const drained = await waitDrain(moveWatch, holdContinuation ? `${waitMs},true` : `${waitMs}`);
+        const materializeYieldCap = stream.materializeYielded && this.resourcesReady(stream) && !this.inputBurst(stream) && !(yieldable && stream.regionWaiting > 0) ? 16 : 500;
+        const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), materializeYieldCap, deadline - Date.now()));
+        const holdContinuation = this.continuationHold(stream);
+        const holdArg = holdContinuation === true ? ',true' : holdContinuation === 'offscreen' ? ",'offscreen'" : '';
+        const drained = await waitDrain(moveWatch, `${waitMs}${holdArg}`);
         assertLiveStream();
         this.askBehindRead(stream, world);
         const more = await processDelta(drained);
@@ -2176,6 +2181,16 @@ export class Mirror2 {
         assertNotCancelled(signal);
         if (more.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
+        // When an ack relaxes continuationHold from full hold (true) during waitDrain, immediately
+        // re-drain with the relaxed hold so unblocked in-viewport continuation does not wait behind
+        // an image-only packet materialized from the empty wake.
+        if (holdContinuation === true && this.continuationHold(stream) !== true && this.empty(stream, source)) {
+          const nextDelta = await read(moveWatch);
+          assertLiveStream();
+          assertNotCancelled(signal);
+          if (nextDelta.resync) { reset = true; source = await read(moveWatch); this.register(stream, source); break; }
+          this.register(stream, nextDelta); source = this.merge(source, nextDelta);
+        }
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
           assertLiveStream();
@@ -2428,7 +2443,7 @@ export class Mirror2 {
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.domBulkSeq = 0; stream.inflightBulk?.clear(); stream.ackTimed?.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
     // A position the viewer did not set has reached it: echoes count again.
@@ -2445,6 +2460,7 @@ export class Mirror2 {
     const sentAt = Date.now();
     if (wireBytes >= BULK_PACKET_BYTES) {
       stream.bulkSeq = sequence;
+      if (reset || !resources.length || this.nonResourceBulk(packet)) stream.domBulkSeq = sequence;
       (stream.inflightBulk ??= new Map()).set(sequence, { bytes: wireBytes, sentAt });
     } else if (reset) {
       (stream.ackTimed ??= new Map()).set(sequence, sentAt);
@@ -2603,7 +2619,11 @@ export class Mirror2 {
   // A packet's resource budget; smaller within a second of viewer input.
   // Resource bytes ride a packet without DOM changes, a streaming viewport-first rest, or (P9) any packet without recent
   // input: a settling document's images then follow its DOM in the same packets, and an echo never queues behind them.
+  // Right after a scroll while in-viewport deferred DOM is still waiting, keep packets (both continuation
+  // chunks and urgent DOM bursts that yielded continuation to the next credit) free of large resource
+  // batches so visible sections clear immediately; once visible sections finish, resources ride as usual.
   resourcesRide(stream, source) {
+    if (Date.now() - (stream.scrollInputAt ?? 0) < QUIET_MS && (stream.inViewPending === true || source?.in_view_pending === true)) return false;
     return this.empty(stream, source) || this.streamingRest(stream, source) || !this.recentInput(stream);
   }
   // DOM mutations that can introduce elements or selector states whose rules were pruned from first-paint CSS.
@@ -2706,7 +2726,30 @@ export class Mirror2 {
     return this.bulkReady(stream) ? 0 : this.resourcePipelineBytes(stream);
   }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
-  resourcesReady(stream) { return this.recentInput(stream) ? this.bulkReady(stream) : this.inflightBulkBytes(stream) < this.resourcePipelineBytes(stream); }
+  domBulkReady(stream) { return (stream.domBulkSeq ?? 0) <= (stream.acked ?? 0); }
+  // Pipelined image packets bump bulkSeq so offscreen backfill pauses, but in-viewport deferred DOM
+  // must not starve behind image batches while no large DOM/sheet/tile packet is unacknowledged.
+  continuationHold(stream) {
+    if (!this.domBulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream)) return true;
+    return this.bulkReady(stream) ? false : 'offscreen';
+  }
+  nonResourceBulk(packet) {
+    const tilesBytes = packet.tiles?.length ? Buffer.byteLength(JSON.stringify(packet.tiles)) : 0;
+    if (tilesBytes >= BULK_PACKET_BYTES) return true;
+    const domBytes = (packet.ops?.length ? Buffer.byteLength(JSON.stringify(packet.ops)) : 0)
+      + (packet.sheets?.length ? Buffer.byteLength(JSON.stringify(packet.sheets)) : 0);
+    return domBytes >= BULK_PACKET_BYTES;
+  }
+  inViewScrollWindow(stream) {
+    return stream.header?.snapshot_complete === 'false' && stream.inViewPending === true && Date.now() - (stream.scrollInputAt ?? 0) < QUIET_MS;
+  }
+  resourcesReady(stream) {
+    // Only pause image pipelining behind an unacknowledged post-reset DOM bulk packet during a recent
+    // scroll while in-viewport deferred DOM is still pending; non-scroll loads and settled/offscreen
+    // views keep main's full resourcePipelineBytes pipelining.
+    if (!this.domBulkReady(stream) && (stream.domBulkSeq ?? 0) > (stream.resetAt ?? 0) && this.inViewScrollWindow(stream)) return false;
+    return this.recentInput(stream) ? this.bulkReady(stream) : this.inflightBulkBytes(stream) < this.resourcePipelineBytes(stream);
+  }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
@@ -2738,6 +2781,7 @@ export class Mirror2 {
   // Resource bytes are kept by the renderer for the document's lifetime: a
   // same-document reset (lost base) does not send them again.
   register(stream, source) {
+    if (source && 'snapshot_complete' in source) stream.inViewPending = source.in_view_pending === true;
     for (const descriptor of source?.resources ?? []) if (!stream.resources.has(descriptor.key)) stream.resources.set(descriptor.key, { ...descriptor, state: 'new', tries: 0, sent: false });
     if (opsMayNeedFontGlyphs(source?.ops)) stream.fontsDirty = true;
   }
@@ -2888,8 +2932,19 @@ export class Mirror2 {
       };
       return [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && matchPass(entry) && isDue(entry));
     };
+    const sliceMs = this.materializeSliceMs ?? MATERIALIZE_SLICE_MS;
+    const sliceDeadline = sliceMs > 0 ? Date.now() + sliceMs : Infinity;
+    const startedMovedAt = stream?.movedAt ?? 0;
+    const startedScrollEpoch = stream?.scrollEpoch ?? 0;
+    const startedScrollInputSeq = stream?.scrollInputSeq ?? 0;
+    const budgetState = { attempted: 0, yielded: false };
+    const sliceExpired = () => budgetState.attempted > 0 && (
+      Date.now() >= sliceDeadline
+      || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq))
+    );
     // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
     for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
+      if (budgetState.yielded || sliceExpired()) { budgetState.yielded = true; break; }
       let steps = [...worlds.keys()].map(slot => ({ slot, viewportOnly: false }));
       const children = pass === null ? [...worlds.keys()].filter(slot => slot > 0 && dueFor(slot, pass).length > 0) : [];
       const areas = children.length ? await this.visibleFrameSlots(main, stream, children) : new Map();
@@ -2899,12 +2954,15 @@ export class Mirror2 {
         steps = [{ slot: 0, viewportOnly: true }, ...(shownOnly ? visible : [...visible, 0, ...children.filter(slot => !areas.has(slot))]).map(slot => ({ slot, viewportOnly: false }))];
       }
       for (const { slot, viewportOnly } of steps) {
+        if (budgetState.yielded || sliceExpired()) { budgetState.yielded = true; break; }
         const remaining = room();
-        if (remaining <= 0) return out;
+        if (remaining <= 0) { if (stream) stream.materializeYielded = false; return out; }
         const due = dueFor(slot, pass);
-        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
+        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font', sliceDeadline, startedMovedAt, startedScrollEpoch, startedScrollInputSeq, budgetState }));
       }
+      if (budgetState.yielded) break;
     }
+    if (stream) stream.materializeYielded = budgetState.yielded;
     return out;
   }
   // Row 342: a first visit's sheets parse in the kernel's keepalive blank page (the same Chrome and CSSOM, so the same text) instead
@@ -2942,7 +3000,7 @@ export class Mirror2 {
     if (typeof rb?.hasInFlight === 'function') return rb.hasInFlight(world, url);
     return rb?.isPending?.(world, url) === true;
   }
-  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
+  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false, sliceDeadline = Infinity, startedMovedAt = stream?.movedAt ?? 0, startedScrollEpoch = stream?.scrollEpoch ?? 0, startedScrollInputSeq = stream?.scrollInputSeq ?? 0, budgetState = null } = {}) {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
@@ -2950,11 +3008,13 @@ export class Mirror2 {
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
-      // The view is re-measured only after a root/container scroll, a packet or a page load:
-      // an idle long poll does not walk the page's images twice a second.
-      const margin = viewportOnly ? 0 : NEAR_PX;
+      // Defer offscreen NEAR_PX image lookahead only while an in-viewport section is actively pending
+      // right after a scroll; as soon as visible sections finish, resume NEAR_PX lookahead immediately
+      // so near-bottom photos are fetched before reaching the bottom.
+      const deferOffscreen = this.inViewScrollWindow(stream);
+      const margin = viewportOnly || deferOffscreen ? 0 : NEAR_PX;
       const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}`;
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}|${margin}`;
       if (stamp === stream[stampKey]) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
       const elements = new Set(view.all), sized = list => list.map(([key, width, height]) => [key, [width, height]]);
@@ -2990,6 +3050,14 @@ export class Mirror2 {
     const expectedOopifDoc = oopifTarget ? (world.documentId ?? world.frame.loaderId ?? null) : null;
     for (const [at, entry] of due.entries()) {
       if (bytes >= budget) break;
+      if ((budgetState ? budgetState.attempted > 0 : at > 0) && (
+        Date.now() >= sliceDeadline
+        || (stream && (stream.movedAt !== startedMovedAt || (stream.scrollEpoch ?? 0) !== startedScrollEpoch || (stream.scrollInputSeq ?? 0) !== startedScrollInputSeq))
+      )) {
+        if (budgetState) budgetState.yielded = true;
+        break;
+      }
+      if (budgetState) budgetState.attempted++;
       if (targetId && expectedDoc) {
         const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
         if (live && live !== expectedDoc) { stale = true; break; }
@@ -3108,7 +3176,7 @@ export class Mirror2 {
       }
       emitSlice(entry);
     }
-    if (!stale) for (const entry of deferredJumbo) { if (bytes >= budget) break; emitSlice(entry); }
+    if (!stale && !budgetState?.yielded) for (const entry of deferredJumbo) { if (bytes >= budget) break; emitSlice(entry); }
     // What was read ahead and did not fit serves the next packet; no more than one round of it is kept.
     const ahead = [...stream?.resources?.values() ?? []].filter(entry => entry.reading);
     for (const entry of ahead.slice(0, -READS_AT_ONCE)) entry.reading = null;
@@ -3771,7 +3839,11 @@ export class Mirror2 {
     // Only interactive echo inputs (click/key/text/focus/set/selection) throttle background bytes;
     // scroll, scroll_to, move, and leave must never starve newly-visible images, stylesheets, or continuation.
     if (!['scroll', 'scroll_to', 'move', 'leave'].includes(action.kind)) stream.inputAt = inputNow;
-    else if (action.kind === 'scroll' || action.kind === 'scroll_to') stream.scrollInputAt = inputNow;
+    else if (action.kind === 'scroll' || action.kind === 'scroll_to') {
+      stream.scrollInputAt = inputNow;
+      stream.scrollInputSeq = (stream.scrollInputSeq ?? 0) + 1;
+      if (stream.header?.snapshot_complete === 'false') stream.inViewPending = true;
+    }
     // Scroll inputs use scrollTilesPending (SETTLE_MS) instead of 24 ms inputTilesDue so wheel
     // glides over pages with unbacked <video>/<canvas> tiles do not flood PNG stills mid-scroll;
     // wheel events aimed directly at an opaque tile (e.g. map/chart zoom) still repaint promptly.

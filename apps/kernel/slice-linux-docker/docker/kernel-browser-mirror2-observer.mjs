@@ -680,7 +680,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const urlKeys = new Map(), usedKeys = new Set(), cssKeys = new Set(); let snapshotted = false;
     let selectedDoc = null; // the document whose selection changed last
     const tileDeferredSince = new Map();
-    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, scrollCheckTimer = 0, gutterTimer = 0, guttersDue = false, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
+    let tileTimer = 0, focusCheckTimer = 0, clickFocusTimer = 0, scrollCheckTimer = 0, scrollWakeTimer = 0, gutterTimer = 0, guttersDue = false, lastFocusedNode = null, lastFocusVisible = false, lastSelection = null, cachedScroll = [scrollX, scrollY];
     let newResources = [], pendingSheets = [], adoptedDirty = false, lastFormCheck = 0, formCursor = 0, lastStateCheck = 0, stateCursor = 0, lastHostCheck = 0, hostIterator = null, lastClosedCheck = 0, observerBornAt = performance.now(), pressedAt = -Infinity, clickedAt = -Infinity, lastInputAt = -Infinity;
     // Decision G (Row 1319): a pointer press holds focus/selection briefly (12 ms) while the button is down,
     // and a completed click holds a focus-only packet for one frame + timer margin (50 ms max) so an overlay
@@ -1150,7 +1150,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
+    const dispose = () => { cancelFrameWake(); clearTimeout(pushTimer); pushTimer = 0; clearTimeout(scrollWakeTimer); scrollWakeTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); blockingWaitCancel?.(); blockingWaitCancel = null; importWaitCancel?.(); importWaitCancel = null; clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; snapshotted = false; wakeWaiters(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -2344,6 +2344,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const dir = r.bottom <= 0 ? -1 : r.top >= innerHeight ? 1 : 0;
         return [1, dy + dx, dir];
       };
+      const entryInView = entry => Boolean(entry && (entry.urgent || entry.rank?.[0] === 0));
       const entryInBand = entry => {
         if (!entry) return false;
         if (flushRequested || entry.urgent) return true;
@@ -2412,9 +2413,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const now = performance.now(), b = bandBounds();
         const view = `${scrollX},${scrollY},${innerWidth},${innerHeight},${visualViewport?.scale ?? 1},${viewportScrollGen},${scrolls},${Math.round(b.above)},${Math.round(b.below)},${flushRequested ? 1 : 0}`;
         if (ranked === view && now - rankedAt < Math.max(100, rankCost * 10)) return;
+        if (rankedAt > 0 && !flushRequested && now - rankedAt < Math.max(50, rankCost * 10)) return;
         for (const entry of later) rankOne(entry);
         later.sort(nearestLast);
         ranked = view; rankedAt = performance.now(); rankCost = rankedAt - now;
+      };
+      const hasInView = () => {
+        if (flushRequested || !deferral?.walked) return stack.length > 0 || Boolean(pending) || later.length > 0;
+        if (stack.length > 0 && stack[0].node?.nodeType === 1 && viewportRank(stack[0].node, stack[0].id)[0] === 0) return true;
+        if (!later.length) return false;
+        rankLater();
+        return entryInView(later.at(-1));
       };
       const hasInBand = () => {
         if (flushRequested) return stack.length > 0 || Boolean(pending) || later.length > 0;
@@ -2437,11 +2446,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const iterator = {
         [Symbol.iterator]() { return iterator; },
         reprioritize,
+        hasInView,
         hasInBand,
         hasInStack,
         promoteNode,
         invalidateRank,
-        next() {
+        nextRankAt: () => (rankedAt > 0 ? rankedAt + Math.max(50, rankCost * 10) : 0),
+        next(inViewOnly = false) {
           for (;;) {
             if (fresh) { fresh = false; return { value: null, done: false }; }
             if (flushThen()) continue;
@@ -2462,7 +2473,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
               }
               if (later.length) {
                 rankLater();
-                if (streamWalk && deferral?.walked && !entryInBand(later.at(-1))) return { value: null, done: false, paused: true };
+                if (streamWalk && deferral?.walked && !(inViewOnly ? entryInView(later.at(-1)) : entryInBand(later.at(-1)))) return { value: null, done: false, paused: true };
                 const next = later.pop();
                 if (next.frames) { stack.push(...next.frames); pending = next.pending; fresh = next.fresh; }
                 else { next.list = [...next.node.childNodes]; stack.push(next); }
@@ -2634,12 +2645,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // head/header prefix is not a usable navigation. Large documents keep the
     // bounded viewport prefix and viewer-driven continuations. The 532 transport
     // interleaves every reply in 16 KiB frames; atomic here never means one wire write.
-    const chunk = (visits = 4096, minimum = 256) => {
+    const chunk = (visits = 4096, minimum = 256, inViewOnly = false) => {
       continuation?.reprioritize?.();
+      if (inViewOnly && continuation && deferral?.walked && !continuation.hasInView?.()) return [];
       const atomic = !progressive, limit = atomic ? 8 * 1024 * 1024 : 128 * 1024;
       const out = [], end = performance.now() + 8, viewport = deferral && !deferral.walked; let bytes = budget.bytes;
       for (let i = 0; continuation && i < (atomic ? 40000 : visits); i++) {
-        const item = continuation.next();
+        const item = continuation.next(inViewOnly);
         if (item.done) { continuation = null; break; }
         if (item.paused) break;
         if (item.value) out.push(item.value);
@@ -3130,7 +3142,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         return count;
       };
-      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying, ...(videoReadyGen ? { video_ready_gen: videoReadyGen } : {}) };
+      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), ...(continuation && deferral?.walked && continuation.hasInView?.() ? { in_view_pending: true } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), ...(pendingImports ? { pending_imports: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying, ...(videoReadyGen ? { video_ready_gen: videoReadyGen } : {}) };
     };
     // The next pruned sheet's full text, while its node still has that text (a changed sheet already sent its own).
     const fullSheet = () => { for (const [id, text] of fullSheets) { fullSheets.delete(id); if (styleNodes.get(id)?.text === text) return { id, css: text }; } return null; };
@@ -3145,7 +3157,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
-      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; cancelFrameWake(); clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
+      clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; cancelFrameWake(); clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(scrollWakeTimer); scrollWakeTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
@@ -3457,18 +3469,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Echoes and page changes go alone for one credit; the continuation then resumes even on a busy page.
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
       // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
-      const continuationReady = () => {
+      const continuationReady = (inViewOnly = false) => {
         if (!continuation) return false;
         if (flushRequested || !deferral?.walked) return true;
         const activeEl = deepActive();
         if (activeEl && !mirrored(activeEl) && continuation.promoteNode?.(activeEl)) return true;
-        return continuation.hasInBand?.() ?? true;
+        return inViewOnly ? (continuation.hasInView?.() ?? false) : (continuation.hasInBand?.() ?? true);
       };
-      if (!holdBulk && continuationReady() && (yielded || !urgent && !ops.length)) {
+      const inViewDue = holdBulk !== true && continuationReady(true);
+      const bandDue = holdBulk === false && continuationReady(false);
+      if (inViewDue && !urgent) {
         yielded = false;
         for (const root of [document, ...roots.values()]) collectClocks(root);
-        ops.push(...continuationOps(chunk(4096, flushRequested ? 1024 : 512)));
-      } else if (!holdBulk && continuationReady()) yielded = true;
+        ops.push(...continuationOps(chunk(4096, 1024, holdBulk === 'offscreen')));
+      } else if (bandDue && (yielded || !urgent && !ops.length)) {
+        yielded = false;
+        for (const root of [document, ...roots.values()]) collectClocks(root);
+        ops.push(...continuationOps(chunk(4096, flushRequested ? 1024 : 512, false)));
+      } else if (inViewDue || bandDue) yielded = true;
       if (continuation && deferral?.walked && !flushRequested) armQuietLookahead();
       // Keep urgent non-scroll attribute echoes free of synchronous scrollX/scrollY layout reads;
       // when scrolled and layout-affecting mutations arrive, reconcile any Blink scroll-anchor
@@ -4671,6 +4689,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (node?.nodeType === 9 && node.defaultView) { node.defaultView.scrollTo(at(request.x, request.y)); pos = [node.defaultView.scrollX, node.defaultView.scrollY]; if (node === document) cachedScroll = pos; }
         else { const element = live(request.node_id, request.copy), id = mirrored(element); if (element.nodeType !== 1) throw new Error('mirror2 element required'); element.scrollTo(at(request.x, request.y)); pos = [element.scrollLeft, element.scrollTop]; if (!id || !pos[0] && !pos[1]) scrolledIds.delete(id); else scrolledIds.add(id); }
       }
+      if (continuation) {
+        if (request.node_id) continuation.invalidateRank?.();
+        if (!scrollWakeTimer) {
+          const remaining = (continuation.nextRankAt?.() ?? 0) - performance.now();
+          const delay = remaining > 0 ? Math.ceil(remaining) + 1 : 0;
+          scrollWakeTimer = setTimeout(() => {
+            scrollWakeTimer = 0;
+            if (continuation && waiters.length) wake();
+          }, delay);
+        }
+      }
       if (!Array.isArray(request.watch) || !request.watch.length) return clamped ? { pos, clamped } : pos;
       const regions = [];
       for (const id of request.watch) { try { regions.push(regionShape(id)); } catch {} }
@@ -4781,15 +4810,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else { const id = owner && mirrored(owner); if (id && styleNodes.has(id)) dirty.cssom.add(owner); }
       wake(); return true;
     };
-    const continuationDue = () => {
+    const continuationDue = (inViewOnly = false) => {
       if (!continuation) return false;
       if (flushRequested || !deferral?.walked) return true;
       const activeEl = deepActive();
       if (activeEl && !mirrored(activeEl) && continuation.promoteNode?.(activeEl)) return true;
-      return continuation.hasInBand?.() ?? true;
+      return inViewOnly ? (continuation.hasInView?.() ?? false) : (continuation.hasInBand?.() ?? true);
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || videoReadyGen !== reportedVideoReadyGen || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || videoReadyGen !== reportedVideoReadyGen || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || (reportedPendingImports && !importsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (holdBulk === false ? continuationDue(false) : holdBulk === 'offscreen' ? continuationDue(true) : false) || deferred.size > 0 || (records.length > 0 && !frameCoalescing()) || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. Non-input DOM mutations

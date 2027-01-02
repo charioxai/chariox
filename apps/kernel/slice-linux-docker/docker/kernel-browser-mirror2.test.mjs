@@ -3153,7 +3153,7 @@ test('holdBulk bounds child frame drain and pending fonts while still delivering
   browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]), whenDocumentMoves: () => ({ promise: new Promise(() => {}), cancel() {} }) },
  };
  const stream = {
-  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
+  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, domBulkSeq: 2, document_id: 'D1', policy, fallback: null,
   header: {}, resources: new Map([['r1', { key: 'r1', kind: 'font', state: 'new', url: 'https://example.com/a.woff2' }]]),
   attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
   tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], deferredAt: 0, loadedCount: 1, inputAt: 0,
@@ -3241,7 +3241,7 @@ test('actual MirrorFrames.drain holds child stylesheets while bulkSeq is unacked
  };
  const childEntry = { slot: 1, owner: 'n5', child: childWorld, loaderId: 'C1', hostSlot: 0, depth: 1, documentId: 'n1000000001', scroll: '[0,0]', fragment: null, focus: { focused: null, focus_visible: false, selection: null }, playing: false, pendingSheets: [] };
  const stream = {
-  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, document_id: 'D1', policy, fallback: null,
+  id: 's', scope: 'scope', tab_id: 't', issued: 2, acked: 1, bulkSeq: 2, domBulkSeq: 2, document_id: 'D1', policy, fallback: null,
   header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(),
   frames: new Map([['n5', childEntry]]), frameSlots: new Map([[1, childEntry]]), frameSlot: 1,
   tileKeys: '', chain: Promise.resolve(), world, deferredSheets: [], deferredAt: 0, loadedCount: 1, inputAt: 0,
@@ -11255,4 +11255,282 @@ test('Row 3138: observer mirrors selected <picture><source> width/height onto <i
   } finally {
     obs.dispose();
   }
+});
+
+test('holdBulk offscreen streams in-viewport deferred sections immediately without yielding to background DOM mutations while keeping offscreen sections paused and urgent echoes first', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let scrollY = 0;
+  const rects = new WeakMap();
+  let docRef = null;
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+      id: attrs.id ?? '', parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      ownerDocument: null, style: { cssText: '' },
+      get parentElement() { return el.parentNode?.nodeType === 1 ? el.parentNode : null; },
+      get firstChild() { return el.childNodes[0] ?? null; },
+      get lastChild() { return el.childNodes.at(-1) ?? null; },
+      get firstElementChild() { return el.childNodes.find(c => c.nodeType === 1) ?? null; },
+      get lastElementChild() { for (let i = el.childNodes.length - 1; i >= 0; i--) if (el.childNodes[i].nodeType === 1) return el.childNodes[i]; return null; },
+      get nextSibling() { const list = el.parentNode?.childNodes ?? []; return list[list.indexOf(el) + 1] ?? null; },
+      get previousSibling() { const list = el.parentNode?.childNodes ?? []; return list[list.indexOf(el) - 1] ?? null; },
+      getRootNode: () => docRef,
+      get textContent() { return ''; },
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null,
+      setAttribute(n, v) { map.set(n, String(v)); el.attributes = [...map.entries()].map(([k, val]) => ({ name: k, value: val })); },
+      hasAttribute: n => map.has(n),
+      getBoundingClientRect() {
+        const y = rects.get(el);
+        const top = y === undefined ? -scrollY : y - scrollY;
+        const h = y === undefined ? 20000 : 500;
+        return { x: 0, y: top, left: 0, top, right: 1200, bottom: top + h, width: 1200, height: h };
+      },
+      querySelectorAll: () => [],
+      matches: () => false,
+    };
+    return el;
+  };
+  const mkText = data => ({ nodeType: 3, data, parentNode: null, isConnected: true, ownerDocument: null });
+  const append = (p, c) => { c.parentNode = p; p.childNodes.push(c); return c; };
+  const html = mkEl('html');
+  const head = append(html, mkEl('head'));
+  const body = append(html, mkEl('body'));
+  const topSec = append(body, mkEl('section', { id: 'top' }));
+  rects.set(topSec, 0);
+  append(topSec, mkText('top'));
+  const midSec = append(body, mkEl('section', { id: 'mid' }));
+  rects.set(midSec, 6000);
+  const farSec = append(body, mkEl('section', { id: 'far' }));
+  rects.set(farSec, 12000);
+
+  let moCb = null;
+  const docListeners = new Map();
+  const allEls = [html, head, body, topSec, midSec, farSec];
+  for (const [sec, y, label] of [[midSec, 6000, 'mid-visible-after-scroll'], [farSec, 12000, 'far-offscreen']]) {
+    for (let i = 0; i < 60; i++) {
+      const p = append(sec, mkEl('p'));
+      rects.set(p, y + 10);
+      append(p, mkText(i === 0 ? label : `filler-${i}`));
+      allEls.push(p);
+    }
+  }
+  const doc = {
+    nodeType: 9, isConnected: true, documentElement: html, head, body, childNodes: [html], scrollingElement: html,
+    compatMode: 'CSS1Compat', readyState: 'complete', styleSheets: [], adoptedStyleSheets: [],
+    activeElement: null, fullscreenElement: null, URL: 'https://example.test/', baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', origin: 'https://example.test', hash: '' },
+    documentURI: 'https://example.test/', characterSet: 'UTF-8', title: 'Test',
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    getAnimations: () => [],
+    getSelection: () => null,
+    querySelectorAll: () => [],
+    getElementsByTagName: () => allEls,
+    addEventListener(type, fn) { (docListeners.get(type) ?? docListeners.set(type, []).get(type)).push(fn); },
+    removeEventListener() {},
+  };
+  docRef = doc;
+  html.parentNode = doc;
+  for (const e of allEls) e.ownerDocument = doc;
+  const win = {
+    document: doc, location: { href: 'https://example.test/', origin: 'https://example.test', hash: '' },
+    devicePixelRatio: 1, innerWidth: 1200, innerHeight: 800,
+    visualViewport: { scale: 1, addEventListener() {}, removeEventListener() {} },
+    get scrollX() { return 0; }, get scrollY() { return scrollY; },
+    getComputedStyle: () => ({
+      display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+      rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible',
+      fontFamily: 'sans-serif', position: 'static', float: 'none', overflowX: 'visible', overflowY: 'visible',
+      backgroundImage: 'none', content: 'normal', boxSizing: 'border-box',
+      marginTop: '0px', marginBottom: '0px', paddingTop: '0px', paddingBottom: '0px',
+      borderTopWidth: '0px', borderBottomWidth: '0px', getPropertyValue: () => '',
+    }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { constructor(cb) { moCb = cb; } observe() {} disconnect() {} takeRecords() { return []; } },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync() {} },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+    performance: { now: () => Date.now(), getEntriesByType: () => [] },
+    requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+    setTimeout, clearTimeout, queueMicrotask, console, AbortController, URLSearchParams, TextEncoder, CSS: { escape: s => s }, URL,
+  };
+  win.window = win; win.self = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression('s-inview'), win);
+  const obs = win.__charioxMirror2.get('s-inview');
+  try {
+    const snap = obs.snapshot([], { viewport_first: true });
+    assert.equal(snap.snapshot_complete, false);
+    const hasText = (ops, needle) => ops.some(op => (op.nodes ?? []).some(n => n.kind === 'text' && n.text === needle));
+
+    // 1. At scrollY=0, mid (y=6000) and far (y=12000) are offscreen -> holdBulk='offscreen' emits zero continuation ops.
+    const d0 = obs.drain('offscreen');
+    assert.equal(hasText(d0.ops, 'mid-visible-after-scroll'), false, 'offscreen mid section must stay held under holdBulk=offscreen');
+    assert.equal(hasText(d0.ops, 'far-offscreen'), false, 'offscreen far section must stay held under holdBulk=offscreen');
+
+    // 2. Scroll to y=6000 (mid is in viewport, far is still offscreen) + emit a non-urgent background attr mutation.
+    scrollY = 6000;
+    topSec.setAttribute('data-scrolled', '1');
+    moCb([{ type: 'attributes', target: topSec, attributeName: 'data-scrolled' }]);
+    const d1 = obs.drain('offscreen');
+    assert.equal(hasText(d1.ops, 'mid-visible-after-scroll'), true, 'in-viewport deferred section must stream immediately under holdBulk=offscreen even alongside non-urgent ops');
+    assert.equal(hasText(d1.ops, 'far-offscreen'), false, 'offscreen far section must NOT spill into holdBulk=offscreen chunk');
+
+    // 3. Scroll to y=12000, but trigger an urgent keydown echo -> urgent echo must still go alone first.
+    scrollY = 12000;
+    for (const fn of docListeners.get('keydown') ?? []) fn({ type: 'keydown', target: topSec });
+    topSec.setAttribute('data-key', '1');
+    moCb([{ type: 'attributes', target: topSec, attributeName: 'data-key' }]);
+    const dUrgent = obs.drain('offscreen');
+    assert.equal(hasText(dUrgent.ops, 'far-offscreen'), false, 'urgent user input echo must still precede in-viewport continuation');
+    const dAfterUrgent = obs.drain('offscreen');
+    assert.equal(hasText(dAfterUrgent.ops, 'far-offscreen'), true, 'in-viewport deferred section streams immediately on the next drain after urgent echo');
+  } finally {
+    obs.dispose();
+  }
+});
+
+test('materialize yields after wall-clock slice budget and resumes remaining resources without stalling', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(24).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { settled: 1 } } } });
+  mirror.materializeSliceMs = 35;
+  const keys = Array.from({ length: 16 }, (_, i) => `r${i + 1}`);
+  const entries = keys.map(key => ({ key, kind: 'image', url: `https://example.test/${key}.png`, state: 'new', tries: 0 }));
+  const stream = { issued: 1, movedAt: 0, scrollEpoch: 0, pageScroll: '0,0', loadedCount: 0, frameSlots: new Map(), resources: new Map(entries.map(e => [e.key, e])) };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) return { all: keys, near: keys.map(k => [k, 100, 100, 10000]), hidden: [] };
+    return 1;
+  };
+  mirror.readSource = async () => {
+    await new Promise(r => setTimeout(r, 12));
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const t0 = Date.now();
+  const first = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  const dt = Date.now() - t0;
+  assert.ok(first.length >= 1 && first.length < keys.length, `expected partial slice before full batch, got ${first.length}/${keys.length}`);
+  assert.equal(stream.materializeYielded, true, 'stream.materializeYielded must be true when slice budget stops early');
+  assert.ok(dt < 130, `expected bounded slice (<130ms), took ${dt}ms`);
+
+  const delivered = new Set(first.map(r => r.key));
+  for (let i = 0; i < 20 && delivered.size < keys.length; i++) {
+    stream.issued++;
+    const more = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+    for (const r of more) delivered.add(r.key);
+  }
+  assert.equal(delivered.size, keys.length, 'subsequent credits must deliver all remaining resources');
+  assert.equal(stream.materializeYielded, false, 'materializeYielded clears once remaining resources finish within budget');
+});
+
+test('materialize stops immediately when a scroll arrives mid-slice', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(24).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { settled: 1 } } } });
+  mirror.materializeSliceMs = 5_000;
+  const keys = Array.from({ length: 10 }, (_, i) => `r${i + 1}`);
+  const entries = keys.map(key => ({ key, kind: 'image', url: `https://example.test/${key}.png`, state: 'new', tries: 0 }));
+  const stream = { issued: 1, movedAt: 100, scrollEpoch: 1, pageScroll: '0,0', loadedCount: 0, frameSlots: new Map(), resources: new Map(entries.map(e => [e.key, e])) };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) return { all: keys, near: keys.map(k => [k, 100, 100, 10000]), hidden: [] };
+    return 1;
+  };
+  let calls = 0;
+  mirror.readSource = async () => {
+    calls++;
+    if (calls === 1) {
+      stream.movedAt = 250;
+      stream.scrollEpoch = 2;
+    }
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const first = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  assert.equal(first.length, 1, 'must yield right after the in-flight entry once scroll arrives');
+  assert.equal(stream.materializeYielded, true, 'scroll preemption sets materializeYielded');
+  stream.issued++;
+  const rest = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  assert.equal(rest.length, keys.length - 1, 'next credit delivers the remaining resources cleanly');
+  assert.equal(stream.materializeYielded, false);
+});
+
+test('materialize stops immediately on mid-slice wheel scroll input (scrollInputSeq) before movedAt updates', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(24).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { settled: 1 } } } });
+  mirror.materializeSliceMs = 5_000;
+  const keys = Array.from({ length: 8 }, (_, i) => `r${i + 1}`);
+  const entries = keys.map(key => ({ key, kind: 'image', url: `https://example.test/${key}.png`, state: 'new', tries: 0 }));
+  const stream = mirror.stream({ issued: 1, scrollEpoch: 1, pageScroll: '0,0', loadedCount: 0 });
+  assert.equal(stream.scrollInputSeq, 0);
+  assert.equal(stream.materializeYielded, false);
+  for (const e of entries) stream.resources.set(e.key, e);
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) return { all: keys, near: keys.map(k => [k, 100, 100, 10000]), hidden: [] };
+    return 1;
+  };
+  let calls = 0;
+  mirror.readSource = async () => {
+    calls++;
+    if (calls === 1) {
+      // Simulate wheel scroll arrival in resolveInput: scrollInputSeq increments before movedAt/scrollEpoch change.
+      stream.scrollInputSeq += 1;
+    }
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const first = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  assert.equal(first.length, 1, 'wheel scrollInputSeq must preempt materialize mid-slice even when movedAt/scrollEpoch are unchanged');
+  assert.equal(stream.materializeYielded, true);
+  stream.issued++;
+  const rest = await mirror.materialize({ ref: 'm' }, stream, null, 1);
+  assert.equal(rest.length, keys.length - 1);
+  assert.equal(stream.materializeYielded, false);
+});
+
+test('waitDrain does not busy-poll at 16ms when materializeYielded is true but resourcesReady is false', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't1', target_id: 'tgt1', document_id: 'doc1' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'doc1' } } }) };
+  const world = { ref: 'm', connection, sessionId: 's1', frame: { id: 'f1', loaderId: 'doc1' } };
+  const host = {
+    protection: policy, generation: 1, pageSize: () => ({ width: 1280, height: 800 }), scales: new Map(),
+    tabs: new Map([['t1', tab]]), displayTarget: async () => tab, mirrorTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['tgt1', 'doc1']]), sessionsByTarget: new Map([['tgt1', 's1']]), responseBodies: { settled: 1 } },
+  };
+  const stream = {
+    tab_id: 't1', document_id: 'doc1', policy, world, issued: 1, acked: 0, resetAt: 1, bulkSeq: 1,
+    inflightBulk: new Map([[1, 600 * 1024]]), hurry: 0,
+    header: { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
+  mirror.stream(stream);
+  stream.issued = 2; stream.acked = 1; stream.resetAt = 1; stream.bulkSeq = 2; stream.generation = 1; stream.policy = policy;
+  stream.inflightBulk = new Map([[2, 600 * 1024]]);
+  stream.materializeYielded = true;
+  stream.resources.set('r1', { key: 'r1', kind: 'image', url: 'https://example.test/r1.png', state: 'new', tries: 0 });
+  assert.equal(mirror.resourcesReady(stream), false, 'inflightBulk above pipeline cap blocks materialize');
+  const waitArgs = [];
+  mirror.world = async () => world;
+  mirror.frames = { attach: async () => ({ records: [], ops: [], resources: [], opaque: new Set() }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, s) => s, opaqueBoxes: async () => [] };
+  mirror.encode = async (_s, packet) => packet;
+  mirror.sheetOps = async () => [];
+  mirror.tiles = async () => [];
+  mirror.markClosedHosts = async () => {};
+  mirror.syncScriptFonts = async () => {};
+  mirror.refreshFonts = async () => {};
+  mirror.askBehindRead = () => {};
+  mirror.askWheel = async () => {};
+  mirror.askWheelBackground = () => {};
+  const quiet = { snapshot_complete: true, ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.waitDrain(')) {
+      const m = expr.match(/waitDrain\((\d+)/);
+      if (m) waitArgs.push(Number(m[1]));
+      await new Promise(r => setTimeout(r, 130));
+      return quiet;
+    }
+    return quiet;
+  };
+  await mirror.buildLive(stream, { subscription_id: 's', tab_id: 't1', after_sequence: 1, wait_ms: 120, generation: 1 }, 'scope1', new AbortController().signal, Date.now() + 120, stream.hurry);
+  assert.ok(waitArgs.length >= 1, 'waitDrain must be called');
+  assert.ok(waitArgs[0] >= 80, `expected waitDrain to wait ~120ms instead of 16ms busy-poll when resourcesReady=false, got ${waitArgs[0]}ms`);
 });

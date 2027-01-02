@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { Mirror2 } from './kernel-browser-mirror2.mjs';
+import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
 
 const pageSize = () => ({ width: 1280, height: 800 });
 
@@ -271,4 +273,266 @@ test('coalesced ack detects slow link, large reset samples once, hidden-tab ack 
   mirror.invalidate(stream);
   assert.equal(stream.inflightBulk.size, 0, 'invalidate() must clear inflightBulk');
   assert.equal(stream.ackTimed.size, 0, 'invalidate() must clear ackTimed');
+});
+
+test('pipelined resource batches hold offscreen continuation without starving in-viewport continuation, while large DOM/sheet packets hold all continuation', async () => {
+  const { mirror, stream, pushDomOp } = makeFixture({ batches: [160 * 1024, 160 * 1024] });
+  const drainExprs = [];
+  const origEval = mirror.evaluate;
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('drain(') || expr.includes('waitDrain(')) drainExprs.push(expr);
+    return origEval(w, expr);
+  };
+
+  // 1. Send a 160 KB resource-only packet: bulkSeq advances, domBulkSeq stays 0 -> continuationHold is 'offscreen'.
+  const p1 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(p1.sequence, 2);
+  assert.equal(stream.bulkSeq, 2);
+  assert.equal(stream.domBulkSeq ?? 0, 0, 'resource-only bulk packet must not bump domBulkSeq');
+  assert.equal(mirror.bulkReady(stream), false);
+  assert.equal(mirror.domBulkReady(stream), true);
+  assert.equal(mirror.continuationHold(stream), 'offscreen');
+
+  // 2. While p1 is unacked, the next credit passes 'offscreen' to drain() (allowing in-viewport deferred DOM).
+  drainExprs.length = 0;
+  const p2 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(p2.sequence, 3);
+  assert.ok(drainExprs.some(e => e.includes(".drain('offscreen')")), `expected .drain('offscreen'), got ${JSON.stringify(drainExprs)}`);
+  assert.equal(stream.domBulkSeq ?? 0, 0, 'second resource-only batch must still keep domBulkSeq clear');
+
+  // 3. A DOM continuation packet (>= 32 KB raw ops, even when carrying images) bumps domBulkSeq -> continuationHold becomes true until acked.
+  stream.acked = 3;
+  mirror.pruneInflightBulk(stream);
+  assert.equal(mirror.continuationHold(stream), false);
+  assert.equal(mirror.nonResourceBulk({ ops: [{ op: 'text', id: 'n2', text: 'C'.repeat(40 * 1024) }], resources: [{ key: 'r1', data_base64: 'A'.repeat(40 * 1024) }] }), true, '32-96 KB DOM packet carrying images must count as nonResourceBulk');
+  pushDomOp({ op: 'text', id: 'n2', text: 'B'.repeat(48 * 1024), continued: true });
+  const p3 = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 3, wait_ms: 500 }, 'scope');
+  assert.equal(p3.sequence, 4);
+  assert.equal(stream.domBulkSeq, 4, '32+ KB DOM packet must bump domBulkSeq');
+  assert.equal(mirror.continuationHold(stream), true, 'unacked DOM bulk packet must hold all continuation');
+
+  // 4. Acking p3 clears domBulkSeq and releases continuationHold.
+  stream.acked = 4;
+  mirror.pruneInflightBulk(stream);
+  assert.equal(mirror.continuationHold(stream), false);
+});
+
+test('recent-scroll continuation packets do not ride large image batches, and ack-relaxed waitDrain re-drains before materializing images', async () => {
+  const { mirror, stream } = makeFixture({ batches: [160 * 1024] });
+
+  // 1. resourcesRide blocks image piggybacking right after a scroll (< QUIET_MS) whenever an in-view
+  // continuation is still pending (both on continuation chunks and on urgent non-continuation DOM bursts
+  // that deferred continuation to the next credit), while keeping offscreen and non-scroll loads unchanged.
+  stream.scrollInputAt = Date.now();
+  stream.inViewPending = true;
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'children', id: 'n2', nodes: [], continued: true }], snapshot_complete: false, in_view_pending: true }), false, 'recent-scroll in-view continuation packet must not carry large image batches');
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'text', id: 'n2', text: 'x' }], snapshot_complete: false, in_view_pending: true }), false, 'urgent DOM burst while in-view continuation is pending must not carry large image batches');
+  stream.inViewPending = false;
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'children', id: 'n2', nodes: [], continued: true }], snapshot_complete: false, in_view_pending: false }), true, 'offscreen continuation with no in-view section pending still rides resources');
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'text', id: 'n2', text: 'x' }], snapshot_complete: false, in_view_pending: false }), true, 'non-continuation packet with no in-view continuation pending still rides resources');
+  stream.scrollInputAt = 0;
+  stream.inViewPending = true;
+  assert.equal(mirror.resourcesRide(stream, { ops: [{ op: 'children', id: 'n2', nodes: [], continued: true }], snapshot_complete: false, in_view_pending: true }), true, 'initial load before scroll still rides resources');
+
+  // 2. On a long page WITHOUT a scroll, an unacked post-reset DOM bulk packet keeps main's image pipelining
+  // (up to resourcePipelineBytes); ONLY during a recent scroll while in-view continuation is still pending
+  // does resourcesReady pause new image batches behind the unacked DOM bulk packet.
+  stream.header.snapshot_complete = 'false';
+  stream.resetAt = 1;
+  stream.domBulkSeq = 2;
+  stream.bulkSeq = 2;
+  stream.acked = 1;
+  stream.inflightBulk = new Map([[2, { bytes: 48 * 1024, sentAt: Date.now() }]]);
+  stream.scrollInputAt = 0;
+  stream.inViewPending = false;
+  assert.equal(mirror.resourcesReady(stream), true, 'long page without scroll must keep main image pipelining even with unacked post-reset DOM bulk');
+  stream.scrollInputAt = Date.now();
+  stream.inViewPending = false;
+  assert.equal(mirror.resourcesReady(stream), true, 'scrolled page with no in-view continuation pending keeps image pipelining');
+  stream.inViewPending = true;
+  assert.equal(mirror.resourcesReady(stream), false, 'recent scroll with in-view continuation still pending pauses new image batches behind unacked DOM bulk');
+
+  // 3. When waitDrain starts with holdContinuation=true and an ack relaxes continuationHold during the wait,
+  // Mirror2 re-drains with the relaxed hold instead of materializing an image-only packet first.
+  const drainCalls = [];
+  const origEval = mirror.evaluate;
+  const baseDelta = { snapshot_complete: false, in_view_pending: true, ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 };
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.waitDrain(')) {
+      drainCalls.push(expr);
+      // Simulate ack arriving during waitDrain(waitMs, true) so continuationHold relaxes to false.
+      stream.acked = 2;
+      mirror.pruneInflightBulk(stream);
+      return { ...baseDelta };
+    }
+    if (expr.includes('.drain(')) {
+      drainCalls.push(expr);
+      if (drainCalls.length >= 3) {
+        return { ...baseDelta, ops: [{ op: 'text', id: 'n2', text: 'unblocked-inview', continued: true }] };
+      }
+      return { ...baseDelta };
+    }
+    return origEval(w, expr);
+  };
+  stream.scrollInputAt = Date.now();
+  const pkt = await mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 500 }, 'scope');
+  assert.equal(pkt.ops?.some(op => op.continued && op.text === 'unblocked-inview'), true, `expected re-drained continuation op, got ${JSON.stringify(pkt)}`);
+  assert.equal(pkt.resources?.length ?? 0, 0, 're-drained recent-scroll continuation packet must not wait behind image batch');
+  assert.ok(drainCalls.some(e => e.includes('.waitDrain(') && e.includes(',true')), 'initial waitDrain had full hold');
+  assert.ok(drainCalls.at(-1).includes('.drain()'), `expected immediate relaxed .drain(), got ${JSON.stringify(drainCalls)}`);
+});
+
+test('scrolling an incomplete page defers offscreen images only while in-view continuation is pending, then fetches near-bottom photos ahead of the bottom', async () => {
+  const { mirror, stream } = makeFixture({ batches: [] });
+  delete mirror.materialize;
+  stream.header.snapshot_complete = 'false';
+  let inViewPending = true;
+  const evaluate = mirror.evaluate;
+  mirror.evaluate = async (world, expr) => {
+    if (expr.includes('.nearImages(')) {
+      const near = [['r1', 320, 200, 64000]];
+      if (!expr.includes('.nearImages(0)')) near.push(['r2', 320, 200, 0]);
+      return { near, all: ['r1', 'r2'] };
+    }
+    const result = await evaluate(world, expr);
+    return { ...result, snapshot_complete: false, in_view_pending: inViewPending, loaded: 2 };
+  };
+  for (const key of ['r1', 'r2']) {
+    const resource = { key, resource_id: key.slice(1).repeat(64), mime_type: 'image/jpeg', data_base64: 'A'.repeat(48000) };
+    stream.resources.set(key, { key, kind: 'image', state: 'ok', resource, sent: false });
+  }
+  const next = after_sequence => mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence, wait_ms: 500 }, 'scope');
+  // 1. Right after scroll with in-view deferred DOM still pending: only visible r1 is fetched (margin = 0).
+  stream.scrollInputAt = Date.now();
+  stream.inViewPending = true;
+  const moving = await next(1);
+  assert.deepEqual(moving.resources.map(r => r.key), ['r1']);
+  assert.deepEqual(await mirror.materialize(stream.world, stream, null, 2), []);
+
+  // 2. Once in-view continuation finishes (inViewPending = false), STILL within the scroll window,
+  // offscreen NEAR_PX lookahead resumes immediately so near-bottom r2 is fetched BEFORE reaching the bottom.
+  inViewPending = false;
+  stream.scrollInputAt = Date.now();
+  const ahead = await next(moving.sequence);
+  assert.deepEqual(ahead.resources.map(r => r.key), ['r2'], 'near-bottom image r2 must be fetched ahead once in-view continuation finishes, even while still scrolling');
+});
+
+test('scrollTo wakes a genuinely parked offscreen waiter asynchronously with zero synchronous geometry calls and paces fast scroll bursts', async () => {
+  let rectCalls = 0;
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', backgroundImage: 'none', fontFamily: 'sans-serif',
+    overflowX: 'visible', overflowY: 'visible', position: 'static', zIndex: 'auto', content: 'normal',
+    float: 'none', transform: 'none', boxSizing: 'border-box',
+    marginTop: '0px', marginBottom: '0px', marginLeft: '0px', marginRight: '0px',
+    paddingTop: '0px', paddingBottom: '0px', paddingLeft: '0px', paddingRight: '0px',
+    borderTopWidth: '0px', borderBottomWidth: '0px', borderLeftWidth: '0px', borderRightWidth: '0px',
+    flexDirection: 'row', flexWrap: 'nowrap', writingMode: 'horizontal-tb', getPropertyValue: () => '',
+  };
+  function Element() {}
+  function HTMLElement() {}
+  HTMLElement.prototype = Object.create(Element.prototype);
+  function Document() {}
+  const ctx = {
+    innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0, visualViewport: { scale: 1 },
+    scrollTo(x, y) { ctx.scrollX = typeof x === 'object' ? (x.left || 0) : x; ctx.scrollY = typeof x === 'object' ? (x.top || 0) : y; },
+    devicePixelRatio: 1, location: { href: 'https://example.com/' },
+    getComputedStyle: el => el._style || defaultStyle,
+    addEventListener() {}, removeEventListener() {},
+    requestAnimationFrame: cb => setTimeout(() => cb(performance.now()), 16),
+    cancelAnimationFrame: id => clearTimeout(id),
+    setTimeout, clearTimeout, queueMicrotask, performance, URL, AbortController,
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    CSS: { escape: s => String(s) },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+    Element, HTMLElement, Document,
+    HTMLImageElement: function() {}, HTMLVideoElement: function() {}, HTMLCanvasElement: function() {},
+    HTMLIFrameElement: function() {}, HTMLInputElement: function() {}, HTMLTextAreaElement: function() {},
+    HTMLSelectElement: function() {}, HTMLStyleElement: function() {}, HTMLLinkElement: function() {},
+    SVGElement: function() {}, ShadowRoot: function() {},
+    MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    IntersectionObserver: class { observe() {} disconnect() {} },
+  };
+  ctx.window = ctx; ctx.self = ctx; ctx.globalThis = ctx;
+  const makeEl = (tag, yPos, h = 200) => {
+    const el = Object.create(HTMLElement.prototype);
+    return Object.assign(el, {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag.toLowerCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: [], childNodes: [], children: [], firstChild: null, lastChild: null, parentNode: null, parentElement: null,
+      isConnected: true, ownerDocument: null, baseURI: 'https://example.com/', scrollLeft: 0, scrollTop: 0,
+      scrollWidth: 1280, scrollHeight: h, clientWidth: 1280, clientHeight: h, offsetWidth: 1280, offsetHeight: h,
+      getAttribute: () => null, hasAttribute: () => false, getRootNode: () => doc,
+      getBoundingClientRect() { rectCalls++; const top = yPos - ctx.scrollY; return { left: 0, top, right: 1280, bottom: top + h, width: 1280, height: h, x: 0, y: top }; },
+      querySelectorAll: () => [], matches: () => false,
+    });
+  };
+  const N = 250;
+  const html = makeEl('html', 0, N * 200), head = makeEl('head', 0, 0), body = makeEl('body', 0, N * 200);
+  html.childNodes = [head, body]; html.children = [head, body]; html.firstChild = head; html.lastChild = body;
+  head.parentNode = html; head.parentElement = html; body.parentNode = html; body.parentElement = html;
+  for (let i = 0; i < N; i++) {
+    const sec = makeEl('section', i * 200, 200), p1 = makeEl('p', i * 200, 100), p2 = makeEl('p', i * 200 + 100, 100);
+    const t1 = { nodeType: 3, nodeValue: `A${i}`, data: `A${i}`, parentNode: p1, isConnected: true };
+    const t2 = { nodeType: 3, nodeValue: `B${i}`, data: `B${i}`, parentNode: p2, isConnected: true };
+    p1.childNodes = [t1]; p1.firstChild = t1; p1.lastChild = t1; p1.parentNode = sec; p1.parentElement = sec;
+    p2.childNodes = [t2]; p2.firstChild = t2; p2.lastChild = t2; p2.parentNode = sec; p2.parentElement = sec;
+    sec.childNodes = [p1, p2]; sec.children = [p1, p2]; sec.firstChild = p1; sec.lastChild = p2;
+    sec.parentNode = body; sec.parentElement = body; body.childNodes.push(sec); body.children.push(sec);
+  }
+  body.firstChild = body.childNodes[0]; body.lastChild = body.childNodes.at(-1);
+  const allEls = [html, head, body, ...body.children.flatMap(s => [s, ...s.children])];
+  const doc = Object.assign(Object.create(Document.prototype), {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], children: [html], firstChild: html, lastChild: html,
+    scrollingElement: html, readyState: 'complete', visibilityState: 'visible', title: 'T', URL: 'https://example.com/',
+    baseURI: 'https://example.com/', location: ctx.location, styleSheets: [],
+    fonts: { ready: Promise.resolve(), forEach() {}, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function*() {} },
+    addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [],
+    getElementsByTagName: t => (t === '*' ? allEls : []), getElementById: () => null, getSelection: () => null,
+    elementsFromPoint: () => [], createTreeWalker: () => ({ nextNode: () => null }), nodeName: '#document',
+  });
+  html.parentNode = doc; for (const el of allEls) el.ownerDocument = doc;
+  ctx.document = doc;
+
+  const api = vm.runInNewContext(`${mirror2ObserverExpression()}; globalThis.__charioxMirror2.get('t');`, ctx);
+  try {
+    api.snapshot([], { viewport_first: true });
+    for (let k = 0; k < 20; k++) {
+      const raw = api.drain(false, false);
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (parsed.snapshot_viewport_complete || parsed.snapshot_complete) break;
+    }
+    api.drain('offscreen', false);
+
+    // 1. Genuinely park waitDrain(500, 'offscreen'), then scrollTo into deferred sections.
+    let resolved = false;
+    const wait1 = api.waitDrain(500, 'offscreen').then(raw => { resolved = true; return typeof raw === 'string' ? JSON.parse(raw) : raw; });
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(resolved, false, 'waitDrain(500, offscreen) must genuinely park when nothing is in view');
+    rectCalls = 0;
+    const t0 = performance.now();
+    api.scrollTo({ x: 0, y: 20000 });
+    assert.equal(rectCalls, 0, 'scrollTo must not measure deferred sections synchronously');
+    assert.equal(resolved, false, 'scrollTo must not run the parked drain synchronously');
+    const pkt1 = await wait1;
+    const wake1Ms = performance.now() - t0;
+    assert.ok(wake1Ms < 200, `parked waiter should wake promptly after scrollTo, took ${wake1Ms.toFixed(1)} ms`);
+    assert.ok((pkt1.ops?.length ?? 0) > 0, 'woken drain should ship newly in-view deferred sections');
+
+    // 2. Rapid burst immediately after: next scroll wake is paced (>= 40 ms) and trailing scroll still wakes.
+    let resolved2 = false;
+    const wait2 = api.waitDrain(500, 'offscreen').then(raw => { resolved2 = true; return typeof raw === 'string' ? JSON.parse(raw) : raw; });
+    await new Promise(r => setTimeout(r, 5));
+    assert.equal(resolved2, false, 'second waitDrain should park after draining current viewport');
+    rectCalls = 0;
+    const tBurst = performance.now();
+    api.scrollTo({ x: 0, y: 30000 });
+    api.scrollTo({ x: 0, y: 40000 });
+    assert.equal(rectCalls, 0, 'burst scrollTo calls must remain O(1) with zero synchronous geometry reads');
+    const pkt2 = await wait2;
+    const wake2Ms = performance.now() - tBurst;
+    assert.ok(wake2Ms >= 30 && wake2Ms < 250, `paced trailing wake should fire after minGap and before timeout, got ${wake2Ms.toFixed(1)} ms`);
+    assert.ok((pkt2.ops?.length ?? 0) > 0, 'trailing scroll wake should ship deferred sections at final scroll position');
+  } finally {
+    api.dispose();
+  }
 });
