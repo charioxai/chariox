@@ -598,3 +598,235 @@ async fn claude_profile_update_clears_stale_home_copy_status_when_worker_lost_co
     task.abort();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn prompt_to_forgotten_worker_refuses_before_account_copy_or_prompt_send() {
+    crate::test_support::isolated_env_test!();
+    let (
+        app,
+        runtime,
+        session_id,
+        agent_id,
+        home_profile_id,
+        target_config,
+        _home_public_key,
+        _relay_state,
+        mut priority_rx,
+    ) = setup_remote_claude_profile_fixture().await;
+    {
+        crate::test_support::authenticate_provider_account(
+            &runtime.owned.provider_account_profiles,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &home_profile_id,
+        )
+        .expect("claude profile should authenticate");
+        let mut guard = app.lock().await;
+        guard
+            .agents_mut()
+            .set_agent_runtime_profile_with_account_profile(
+                &agent_id,
+                "claude",
+                Some("claude-sonnet-4-6".to_string()),
+                None,
+                Some(home_profile_id),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .expect("local agent profile should switch to claude");
+        guard
+            .agents_mut()
+            .bind_remote_execution(
+                &agent_id,
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: "worker-1".to_string(),
+                    worker_machine_id: "machine-1".to_string(),
+                    execution_lease_id: "lease-1".to_string(),
+                    leased_agent_id: "leased-agent-1".to_string(),
+                    active_worker_provider_run_id: None,
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(
+                        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                    ),
+                    worker_worktree_id: None,
+                },
+            )
+            .expect("agent should rebind with cold worker run");
+        let attachment = crate::app::KernelSessionService::new(&mut guard)
+            .attach(crate::attachment::AttachRequest::new(
+                &session_id,
+                "forgotten-worker-account-copy-test",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attachment should join session");
+        let attachment_id = attachment.id().to_string();
+        drop(guard);
+
+        crate::config::DaemonConfig::approve_remote_machine("machine-1")
+            .expect("worker machine should approve");
+        crate::config::DaemonConfig::forget_remote_machine("machine-1", |_| {})
+            .expect("worker machine should forget");
+
+        let submission = runtime
+            .owned
+            .submit_remote_prepared_prompt(&crate::app::KernelPreparedPromptSubmission {
+                session_id: session_id.clone(),
+                prompt: crate::session::PromptQueueItem::new(
+                    "pending:forgotten-worker-prompt",
+                    &attachment_id,
+                    &agent_id,
+                    "hello on forgotten worker",
+                    crate::session::PromptStatus::Queued,
+                ),
+                force_queue: false,
+                refresh_projection: true,
+            })
+            .expect("prepared prompt should enter dispatch")
+            .expect("prepared prompt should yield a remote dispatch");
+        let mut dispatch = submission
+            .remote_dispatch
+            .expect("remote agent should produce a remote dispatch");
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            crate::runtime::state::remote_prompt_worker_submission_runtime::submit_remote_prompt_to_worker_with_binding_refresh(
+                &runtime,
+                &mut dispatch,
+                "hello on forgotten worker".to_string(),
+                Vec::new(),
+            ),
+        )
+        .await;
+
+        if let Ok(chariox_relay::protocol::RelayEnvelope::DaemonPeerRequest {
+            encrypted_request,
+            ..
+        }) = priority_rx.try_recv()
+        {
+            let decrypted = crate::transport::relay_crypto::decrypt_payload_for_private_key(
+                &target_config.relay_private_key,
+                &encrypted_request,
+            )
+            .expect("worker should decrypt leaked request");
+            let leaked: RelayPeerRequest =
+                serde_json::from_slice(&decrypted.plaintext).expect("leaked request should decode");
+            panic!("forgotten worker must receive zero peer requests, got {leaked:?}");
+        }
+
+        let refusal = outcome
+            .expect("submission to forgotten worker must fail immediately without waiting on relay")
+            .expect_err("submission to forgotten worker must be refused");
+        assert!(
+            matches!(
+                &refusal,
+                DaemonError::RelayTransport {
+                    operation: "authorize leased worker",
+                    code,
+                    retryable: false,
+                    ..
+                } if code == "unauthorized"
+            ),
+            "expected authorize leased worker refusal, got {refusal:?}"
+        );
+        assert!(
+            refusal.to_string().contains("was forgotten by the owner"),
+            "refusal should name the forgotten machine: {refusal}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_handoff_and_profile_update_refuse_forgotten_worker_with_zero_peer_requests() {
+    crate::test_support::isolated_env_test!();
+    let (
+        app,
+        runtime,
+        session_id,
+        agent_id,
+        home_profile_id,
+        _target_config,
+        _home_public_key,
+        _relay_state,
+        mut priority_rx,
+    ) = setup_remote_claude_profile_fixture().await;
+    app.lock()
+        .await
+        .agents_mut()
+        .set_agent_runtime_profile_with_account_profile(
+            &agent_id,
+            "claude",
+            Some("claude-sonnet-4-6".to_string()),
+            None,
+            Some(home_profile_id.clone()),
+            crate::provider::ProviderResumeState::default(),
+        )
+        .expect("local agent profile should switch to claude");
+
+    crate::config::DaemonConfig::approve_remote_machine("machine-1")
+        .expect("worker machine should approve");
+    crate::config::DaemonConfig::forget_remote_machine("machine-1", |_| {})
+        .expect("worker machine should forget");
+
+    let ensure_err = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        runtime.ensure_agent_account_on_worker(&agent_id),
+    )
+    .await
+    .expect("ensure_agent_account_on_worker must fail immediately on forgotten worker")
+    .expect_err("ensure_agent_account_on_worker must refuse forgotten worker");
+    assert!(
+        ensure_err
+            .to_string()
+            .contains("was forgotten by the owner"),
+        "unexpected ensure_agent_account_on_worker error: {ensure_err}"
+    );
+    assert!(
+        priority_rx.try_recv().is_err(),
+        "ensure_agent_account_on_worker must send zero peer requests to forgotten worker"
+    );
+
+    let reinstall_err = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        runtime.reinstall_remote_native_account(&agent_id),
+    )
+    .await
+    .expect("reinstall_remote_native_account must fail immediately on forgotten worker")
+    .expect_err("reinstall_remote_native_account must refuse forgotten worker");
+    assert!(
+        reinstall_err
+            .to_string()
+            .contains("was forgotten by the owner"),
+        "unexpected reinstall_remote_native_account error: {reinstall_err}"
+    );
+    assert!(
+        priority_rx.try_recv().is_err(),
+        "reinstall_remote_native_account must send zero peer requests to forgotten worker"
+    );
+
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile_err = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        runtime.update_agent_profile(
+            &session_id,
+            &agent_id,
+            owner,
+            Some("claude".to_string()),
+            Some(home_profile_id),
+            Some("claude-sonnet-4-6".to_string()),
+            None,
+        ),
+    )
+    .await
+    .expect("update_agent_profile must fail immediately on forgotten worker")
+    .expect_err("update_agent_profile must refuse forgotten worker");
+    assert!(
+        profile_err
+            .to_string()
+            .contains("was forgotten by the owner"),
+        "unexpected update_agent_profile error: {profile_err}"
+    );
+    assert!(
+        priority_rx.try_recv().is_err(),
+        "update_agent_profile must send zero peer requests to forgotten worker"
+    );
+}

@@ -15,6 +15,10 @@ impl KernelRuntimeState {
         update: &owned::OwnedRemoteAgentProfileUpdate,
         config: &crate::config::DaemonConfig,
     ) -> Result<String, DaemonError> {
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        if let Some(binding) = agent.remote_execution() {
+            super::worker_lease_trust::ensure_worker_machine_trusted(binding)?;
+        }
         let Some(provider) = crate::provider::canonical_provider_family(&update.provider) else {
             return Ok(update.account_profile.clone());
         };
@@ -142,6 +146,9 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelRemotePromptDispatch,
     ) -> Result<(), DaemonError> {
         let agent = self.owned.agent_store.get_agent(&dispatch.agent_id)?;
+        if let Some(binding) = agent.remote_execution() {
+            super::worker_lease_trust::ensure_worker_machine_trusted(binding)?;
+        }
         if self.uses_tracked_worker_account_copy(&agent) {
             return self
                 .reinstall_remote_native_account(&dispatch.agent_id)
@@ -219,6 +226,7 @@ impl KernelRuntimeState {
         let Some(binding) = agent.remote_execution().cloned() else {
             return Ok(());
         };
+        super::worker_lease_trust::ensure_worker_machine_trusted(&binding)?;
         let Some(provider) =
             self.tracked_worker_copy_provider(agent.provider(), &binding.worker_kernel_id)
         else {
@@ -422,6 +430,7 @@ impl KernelRuntimeState {
         let Some(binding) = agent.remote_execution().cloned() else {
             return Ok(());
         };
+        super::worker_lease_trust::ensure_worker_machine_trusted(&binding)?;
         let Some(provider) =
             self.tracked_worker_copy_provider(agent.provider(), &binding.worker_kernel_id)
         else {
@@ -496,6 +505,9 @@ impl KernelRuntimeState {
         config: &crate::config::DaemonConfig,
     ) -> Result<String, DaemonError> {
         let agent = self.owned.agent_store.get_agent(agent_id)?;
+        if let Some(binding) = agent.remote_execution() {
+            super::worker_lease_trust::ensure_worker_machine_trusted(binding)?;
+        }
         let owner = self.provider_account_authority_owner_user_id(agent.owner_user_id());
         let registry = self.owned.provider_account_profiles.clone();
         let profile = registry.get(&owner, provider, home_profile_selection)?;
@@ -618,6 +630,14 @@ impl KernelRuntimeState {
         }
         // Held until the copy returns.
         let _unlock = unlock;
+        if let Some(binding) = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)?
+            .remote_execution()
+        {
+            super::worker_lease_trust::ensure_worker_machine_trusted(binding)?;
+        }
         let peer = crate::transport::relay_discovery::get_live_kernel(&config, worker_kernel_id)
             .await
             .map_err(|_| lease_copy_failure(TRANSFER_TARGET_NOT_OWNED, provider))?;
