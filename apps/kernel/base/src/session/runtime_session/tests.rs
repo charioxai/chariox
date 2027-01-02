@@ -525,6 +525,45 @@ fn row2448_second_look_failed_and_usage_limited_agents_with_queued_prompts_are_n
         AgentLiveStatus::Inactive,
         "usage-limit-stopped agent with queued prompt or held wake must not be Working or Waiting"
     );
+
+    // 3. Healthy idle agent holding a queued follow-up prompt during the handoff between
+    // prompt N finishing and queued prompt N+1 activating stays Working.
+    let mut healthy_room = RuntimeSession::new(
+        "room-healthy-queued",
+        crate::session::ProjectId::test(),
+        None,
+        "workspace",
+        "worktree",
+        "machine",
+        "daemon",
+    );
+    healthy_room.set_agents(vec![AgentInstance::new(
+        "agent-healthy",
+        "agent-healthy",
+        "room-healthy-queued",
+        None,
+        "codex",
+        None,
+        None,
+        None,
+        GridPosition::new(0, 0, 1, 1),
+    )]);
+    healthy_room.mirror_agent_prompt_state(
+        "agent-healthy",
+        None,
+        std::collections::VecDeque::from([PromptQueueItem::new(
+            "queued-next-turn",
+            "att-3",
+            "agent-healthy",
+            "next queued prompt",
+            PromptStatus::Queued,
+        )]),
+    );
+    assert_eq!(
+        healthy_room.agent_live_status("agent-healthy"),
+        AgentLiveStatus::Working,
+        "healthy agent with a queued follow-up prompt must stay Working across prompt handoff"
+    );
 }
 
 #[test]

@@ -66,6 +66,14 @@ impl KernelRuntimeState {
         let session = self.owned.session_store.get_session(session_id)?;
         if self
             .owned
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| agent.usage_limit_wait().is_some())
+        {
+            return Ok(());
+        }
+        if self
+            .owned
             .prompt_state_owner
             .peek_next_queued_prompt(&session, agent_id)
             .is_some()
@@ -177,6 +185,14 @@ impl KernelRuntimeState {
                     self.owned
                         .prune_non_runnable_queued_workflow_prompts(session_id, agent_id)?;
                     let session = self.owned.session_store.get_session(session_id)?;
+                    if self
+                        .owned
+                        .agent_store
+                        .get_agent(agent_id)
+                        .is_ok_and(|agent| agent.usage_limit_wait().is_some())
+                    {
+                        return Ok(None);
+                    }
                     let Some(queued) = self
                         .owned
                         .prompt_state_owner

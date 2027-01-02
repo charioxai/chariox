@@ -3959,11 +3959,13 @@ mod room_inbox_snapshot_tests {
             "fixture must evict stopped_agent from the 32-task Room window"
         );
 
-        // 3. `agent_room_inbox_snapshot` must still exclude `stopped_agent` from pending wakes.
+        // 3. `agent_room_inbox_snapshot` must still exclude `stopped_agent` from pending wakes
+        // and submitting inbox deliveries.
         let snapshot = store.agent_room_inbox_snapshot(room, 1, 0).unwrap();
         assert!(
-            !snapshot.agents_with_pending_wakes.contains(stopped_agent),
-            "owner-stopped agent must stay excluded from agents_with_pending_wakes past 32 Room turns"
+            !snapshot.agents_with_pending_wakes.contains(stopped_agent)
+                && !snapshot.agents_with_submitting_inbox.contains(stopped_agent),
+            "owner-stopped agent must stay excluded from inbox wake/submitting sets past 32 Room turns"
         );
 
         // 4. Once the owner prompts `stopped_agent` again (new task), a future urgent message counts.
@@ -3991,9 +3993,9 @@ mod room_inbox_snapshot_tests {
         let snapshot_after = store.agent_room_inbox_snapshot(room, 1, 0).unwrap();
         assert!(
             snapshot_after
-                .agents_with_pending_wakes
+                .agents_with_submitting_inbox
                 .contains(stopped_agent),
-            "once owner prompts the agent again, pending wakes count again"
+            "once owner prompts the agent again, a fresh urgent message counts as turn-starting again"
         );
     }
 }

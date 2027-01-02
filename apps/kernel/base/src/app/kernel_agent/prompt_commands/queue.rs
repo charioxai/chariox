@@ -101,6 +101,14 @@ impl<'a> KernelAgentService<'a> {
                 return Ok(None);
             };
             let target_agent_id = peeked.target_agent_id().to_string();
+            if self
+                .app
+                .agents
+                .get_agent(&target_agent_id)
+                .is_ok_and(|agent| agent.usage_limit_wait().is_some())
+            {
+                return Ok(None);
+            }
             let owner = self.app.prompt_state_owner();
             if let Some(workflow_run_id) = peeked.workflow_run_id() {
                 let session = self.app.sessions.get_session(session_id)?;

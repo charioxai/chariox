@@ -1099,6 +1099,9 @@ impl RuntimeSession {
         let turn_starting = !pending_wake_held
             && !usage_limit_auto_resuming
             && (self.agents_with_submitting_inbox.contains(agent_id)
+                || self
+                    .queued_prompts_for_agent(agent_id)
+                    .is_some_and(|queued| !queued.is_empty())
                 || self.agent_work.iter().any(|task| {
                     task.agent_id == agent_id
                         && task.state
