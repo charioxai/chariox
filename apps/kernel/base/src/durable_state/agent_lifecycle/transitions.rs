@@ -1215,10 +1215,24 @@ pub fn recover_source(
     task: &mut AgentTaskExecution,
     mut registration: Registration,
 ) -> Result<(), DaemonError> {
-    // A followed task may end in another room of the owner; its outcome is recorded there.
-    let any_room = registration.peer
-        && super::peer_follows::followed_task(tx, &registration.source_id)?.is_some();
-    let source: Option<(i64,String,bool,Option<String>)> = tx.query_row("SELECT sequence,occurrence_id,success,public_answer FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 AND (peer_only=0 OR ?5) ORDER BY sequence DESC LIMIT 1",params![task.room_id,registration.source_id,sql_integer(registration.source_cursor)?,any_room,registration.peer],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(sql)?;
+    // Match live delivery (SOURCE_TASKS): an admitted peer follow names an agent or
+    // a task across Rooms. The task lookup decides when the follow ends, not where
+    // its outcome was recorded. Other sources stay in the caller's Room.
+    let source: Option<(i64, String, bool, Option<String>)> = tx
+        .query_row(
+            "SELECT sequence,occurrence_id,success,public_answer FROM agent_source_occurrences
+             WHERE source_id=?1 AND sequence>?2 AND (?3 OR (room_id=?4 AND peer_only=0))
+             ORDER BY sequence DESC LIMIT 1",
+            params![
+                registration.source_id,
+                sql_integer(registration.source_cursor)?,
+                registration.peer,
+                task.room_id,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(sql)?;
     if let Some((seq, id, success, answer)) = source {
         if success && super::delegation::unbound(task, &registration) {
             return Ok(());

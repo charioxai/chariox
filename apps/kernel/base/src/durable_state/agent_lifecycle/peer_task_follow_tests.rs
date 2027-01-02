@@ -521,3 +521,151 @@ fn promoting_peer_only_with_answer_does_not_conflict_or_notify_late_same_kernel_
         "late peer must not get prior promoted turn: {late:?}"
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Done,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    Waiting,
+    Subscribing,
+    Ended,
+}
+
+fn cross_room_wait(end: End, order: Order, restart: bool) {
+    let mut f = Fixture::new();
+    lane_task(&f);
+    f.begin("p");
+    let success = matches!(end, End::Done);
+    let finish = |f: &Fixture| {
+        f.apply(Operation::Settle {
+            room: "peer-room".into(),
+            agent: "lane".into(),
+            prompt: TASK.into(),
+            run: "lane-run".into(),
+            has_answer: success,
+            cancelled: matches!(end, End::Stopped),
+            now: 3,
+        });
+        f.apply(Operation::SourceOutcome {
+            room: "peer-room".into(),
+            source: "lane".into(),
+            occurrence: format!("task-terminal-{TASK}"),
+            success,
+            now: 3,
+            public_answer: Some(serde_json::json!({"agent_id":"lane","prompt_id":TASK})),
+        });
+    };
+    let reopen = |f: &mut Fixture| {
+        if restart {
+            let temporary =
+                DurableKernelStateStore::open_owned(f.root.join("temporary.sqlite")).unwrap();
+            drop(std::mem::replace(&mut f.store, temporary));
+            f.store = DurableKernelStateStore::open_owned(f.root.join("state.sqlite")).unwrap();
+        }
+    };
+    let subscribe = |f: &Fixture| {
+        f.apply(Operation::Subscribe {
+            task: "p".into(),
+            prompt: "p".into(),
+            registration: Registration {
+                id: "reg".into(),
+                task_id: "p".into(),
+                source_id: "lane".into(),
+                obligation_id: None,
+                source_cursor: 0,
+                live: true,
+                peer: true,
+            },
+        });
+    };
+    if matches!(order, Order::Ended) {
+        finish(&f);
+        reopen(&mut f);
+    }
+    subscribe(&f);
+    if matches!(order, Order::Subscribing) {
+        // The turn ends between registering interest and yielding the caller's turn.
+        finish(&f);
+        reopen(&mut f);
+    }
+    f.yield_now();
+    f.settle("p", true);
+    if matches!(order, Order::Waiting) {
+        reopen(&mut f);
+        finish(&f);
+    }
+    let events = peer_events(&f);
+    assert_eq!(events.len(), 1, "{end:?} {order:?} restart={restart}");
+    assert_eq!(events[0].payload["turn"]["turn_ref"], TASK);
+    assert_eq!(
+        events[0].payload["event"],
+        if success { "turn_ended" } else { "turn_failed" }
+    );
+    assert!(f
+        .store
+        .agent_pending_inbox_recipients()
+        .unwrap()
+        .contains(&("room".into(), "parent".into())));
+    f.apply(Operation::SourceOutcome {
+        room: "peer-room".into(),
+        source: "lane".into(),
+        occurrence: format!("task-terminal-{TASK}"),
+        success,
+        now: 4,
+        public_answer: Some(serde_json::json!({"agent_id":"lane","prompt_id":TASK})),
+    });
+    assert_eq!(peer_events(&f).len(), 1);
+}
+
+fn check_end(end: End) {
+    for order in [Order::Waiting, Order::Subscribing, Order::Ended] {
+        for restart in [false, true] {
+            cross_room_wait(end, order, restart);
+        }
+    }
+}
+
+#[test]
+fn cross_room_agent_done() {
+    check_end(End::Done);
+}
+
+#[test]
+fn cross_room_agent_failed() {
+    check_end(End::Failed);
+}
+
+#[test]
+fn cross_room_agent_stopped() {
+    check_end(End::Stopped);
+}
+
+#[test]
+fn an_outcome_in_another_room_requires_a_peer_follow_and_a_newer_sequence() {
+    let f = Fixture::new();
+    f.begin("p");
+    lane_task(&f);
+    lane_task_ends(&f);
+    let cursor = f.store.agent_source_cursor().unwrap();
+    for (peer, source_cursor) in [(false, 0), (true, cursor)] {
+        f.apply(Operation::Subscribe {
+            task: "p".into(),
+            prompt: "p".into(),
+            registration: Registration {
+                id: format!("watch-{peer}"),
+                task_id: "p".into(),
+                source_id: TASK.into(),
+                obligation_id: None,
+                source_cursor,
+                live: true,
+                peer,
+            },
+        });
+        assert!(f.store.agent_inbox("room", "parent", 0).unwrap().is_empty());
+    }
+}
