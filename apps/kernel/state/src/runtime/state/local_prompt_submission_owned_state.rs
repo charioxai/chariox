@@ -263,11 +263,23 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         }
         if !queued_while_active && !move_pending && !awaiting_vault && !waiting_for_launch {
-            if let Some(provider_run_id) = provider_run_id.as_deref() {
-                let provider_run =
-                    self.ensure_provider_run_in_session(&session_id, provider_run_id)?;
+            if let Some(run_id) = provider_run_id.as_deref() {
+                let provider_run = self.ensure_provider_run_in_session(&session_id, run_id)?;
                 if provider_run.state() == crate::provider::ProviderRunState::Parked {
-                    let _ = self.resume_provider_run_for_session(&session_id, provider_run_id)?;
+                    match self.resume_provider_run_for_session(&session_id, run_id) {
+                        Ok(_)
+                        | Err(DaemonError::InvalidProviderRunState {
+                            state: crate::provider::ProviderRunState::Running,
+                            ..
+                        }) => {}
+                        Err(DaemonError::InvalidProviderRunState {
+                            state: crate::provider::ProviderRunState::Ended,
+                            ..
+                        }) if expected_provider_run_id.is_none() => {
+                            provider_run_id = None;
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }

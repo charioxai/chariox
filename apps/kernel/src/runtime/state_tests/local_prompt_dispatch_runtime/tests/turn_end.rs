@@ -957,3 +957,348 @@ async fn row2885_after_active_turn_read_queues_metaagent_event_instead_of_failin
         queue[1].hidden_system_context()
     );
 }
+
+#[tokio::test]
+async fn row2885_idle_run_parked_during_turn_end_takes_message_once() {
+    let root = crate::test_support::TestWorktree::new("row2885-parked-turn-end");
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, _) = KernelSessionService::new(&mut app)
+        .create_session(root.session_request())
+        .unwrap();
+    let agent = KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_model("model-a"))
+        .unwrap();
+    let attachment = KernelSessionService::new(&mut app)
+        .attach(AttachRequest::new(
+            session.id(),
+            "orchard",
+            ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let room = session.id().to_string();
+    let target = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+    let runtime = owned_runtime_state(&Arc::new(Mutex::new(app))).await;
+    let owned = runtime.owned.clone();
+
+    let first_text = "SEED_BEFORE_PARK";
+    let first_sub = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: room.clone(),
+            prompt: PromptQueueItem::new(
+                "seed-park",
+                &attachment_id,
+                &target,
+                first_text,
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("seed turn admitted");
+    if let Some(dispatch) = first_sub.dispatch {
+        runtime.enqueue_prompt_dispatch(&dispatch).await.unwrap();
+    }
+    let initial_run = owned
+        .provider_store
+        .get_run_for_agent(&room, &target)
+        .expect("seed run live");
+    let initial_run_id = initial_run.id().to_string();
+
+    {
+        let owned = owned.clone();
+        let room = room.clone();
+        let target = target.clone();
+        let run_id = initial_run_id.clone();
+        AFTER_ACTIVE_TURN_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                owned
+                    .complete_local_prompt_without_advance(&room, &target, Some(&run_id))
+                    .unwrap()
+                    .expect("seed turn ended");
+                let parked = owned
+                    .provider_store
+                    .park_run_provider_only(&room, &run_id)
+                    .unwrap();
+                owned
+                    .clear_active_provider_run_session_pointer(&room, &run_id)
+                    .unwrap();
+                owned.provider_run_projection.update(parked.into_run());
+            }));
+        });
+    }
+
+    let text = "PICK_QUINCES_PARKED_AT_TURN_END";
+    let submission = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: room.clone(),
+            prompt: PromptQueueItem::new(
+                "fruit-park-turn-end",
+                &attachment_id,
+                &target,
+                text,
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("second prompt admitted when run parked at turn end");
+    let dispatch = submission.dispatch.expect("dispatch returned");
+    runtime
+        .enqueue_prompt_dispatch(&dispatch)
+        .await
+        .expect("dispatch must resume or replace a run parked at turn end");
+
+    assert_eq!(provider_inputs_containing(&runtime, text).len(), 1);
+    let current_run = owned
+        .provider_store
+        .get_run_for_agent(&room, &target)
+        .expect("run live after dispatch");
+    owned
+        .complete_local_prompt_without_advance(&room, &target, Some(current_run.id()))
+        .unwrap()
+        .expect("second turn ended");
+    let session = owned.session_store.get_session(&room).unwrap();
+    let (active, queue) = owned.prompt_state_owner.state_parts(&session, &target);
+    assert!(active.is_none() && queue.is_empty());
+    runtime
+        .remove_terminated_provider_processes(vec![current_run.id().into()])
+        .await;
+}
+
+#[tokio::test]
+async fn row2885_idle_run_parked_between_admission_and_dispatch_takes_message_once() {
+    let root = crate::test_support::TestWorktree::new("row2885-parked-before-dispatch");
+    let mut config = DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, _) = KernelSessionService::new(&mut app)
+        .create_session(root.session_request())
+        .unwrap();
+    let agent = KernelSessionService::new(&mut app)
+        .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub").with_model("model-a"))
+        .unwrap();
+    let attachment = KernelSessionService::new(&mut app)
+        .attach(AttachRequest::new(
+            session.id(),
+            "orchard",
+            ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let room = session.id().to_string();
+    let target = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+    let runtime = owned_runtime_state(&Arc::new(Mutex::new(app))).await;
+    let owned = runtime.owned.clone();
+
+    let first_sub = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: room.clone(),
+            prompt: PromptQueueItem::new(
+                "seed-park-2",
+                &attachment_id,
+                &target,
+                "SEED_BEFORE_PARK_2",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("seed turn admitted");
+    if let Some(dispatch) = first_sub.dispatch {
+        runtime.enqueue_prompt_dispatch(&dispatch).await.unwrap();
+    }
+    let initial_run = owned
+        .provider_store
+        .get_run_for_agent(&room, &target)
+        .expect("seed run live");
+    owned
+        .complete_local_prompt_without_advance(&room, &target, Some(initial_run.id()))
+        .unwrap()
+        .expect("seed turn ended");
+
+    let text = "PICK_QUINCES_PARKED_BEFORE_DISPATCH";
+    let submission = runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: room.clone(),
+            prompt: PromptQueueItem::new(
+                "fruit-park-before-dispatch",
+                &attachment_id,
+                &target,
+                text,
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("second prompt admitted");
+    let dispatch = submission.dispatch.expect("dispatch returned");
+
+    // Idle sweep puts the run aside between admission and dispatch.
+    let parked = owned
+        .provider_store
+        .park_run_provider_only(&room, initial_run.id())
+        .unwrap();
+    owned
+        .clear_active_provider_run_session_pointer(&room, initial_run.id())
+        .unwrap();
+    owned.provider_run_projection.update(parked.into_run());
+
+    runtime
+        .enqueue_prompt_dispatch(&dispatch)
+        .await
+        .expect("dispatch must handle a run parked before dispatch");
+
+    assert_eq!(provider_inputs_containing(&runtime, text).len(), 1);
+    let current_run = owned
+        .provider_store
+        .get_run_for_agent(&room, &target)
+        .expect("run live after dispatch");
+    owned
+        .complete_local_prompt_without_advance(&room, &target, Some(current_run.id()))
+        .unwrap()
+        .expect("second turn ended");
+    let session = owned.session_store.get_session(&room).unwrap();
+    let (active, queue) = owned.prompt_state_owner.state_parts(&session, &target);
+    assert!(active.is_none() && queue.is_empty());
+    runtime
+        .remove_terminated_provider_processes(vec![current_run.id().into()])
+        .await;
+}
+
+#[tokio::test]
+async fn row2885_run_ends_right_after_answer_before_queued_advance_takes_message_once() {
+    let fx = retired_turn_fixture("row2885-ended-after-answer").await;
+    let owned = fx.runtime.owned.clone();
+    let text = "PICK_QUINCES_ENDED_AFTER_ANSWER";
+    let queued_item = PromptQueueItem::new(
+        "fruit-after-answer",
+        &fx.attachment_id,
+        &fx.target,
+        text,
+        PromptStatus::Queued,
+    );
+    let submission = fx
+        .runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: fx.room.clone(),
+            prompt: queued_item,
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("second prompt queues behind active turn");
+    let PromptSubmissionOutcome::Queued { prompt: queued } = submission.outcome else {
+        panic!("expected queued outcome");
+    };
+
+    // Program ends right after its answer, before settlement calls queued advance.
+    retire_departing_run(&owned, &fx.room);
+
+    let completion = fx
+        .runtime
+        .complete_local_prompt_with_queued_advance_if_matches(
+            &fx.room,
+            &fx.target,
+            Some("departing"),
+            &queued,
+            Some(fx.first.id()),
+        )
+        .await
+        .expect("settlement must not fail when run ended right after answer")
+        .expect("first turn must still complete when run ended right after answer");
+    assert_eq!(completion.completion.completed.id(), fx.first.id());
+
+    let fresh = owned
+        .provider_store
+        .get_run_for_agent(&fx.room, &fx.target)
+        .expect("replacement run launched for queued message");
+    assert_ne!(fresh.id(), "departing");
+    assert_eq!(provider_inputs_containing(&fx.runtime, text).len(), 1);
+    owned
+        .complete_local_prompt_without_advance(&fx.room, &fx.target, Some(fresh.id()))
+        .unwrap()
+        .expect("second turn ended");
+    let session = owned.session_store.get_session(&fx.room).unwrap();
+    let (active, queue) = owned.prompt_state_owner.state_parts(&session, &fx.target);
+    assert!(active.is_none() && queue.is_empty());
+    fx.runtime
+        .remove_terminated_provider_processes(vec![fresh.id().into()])
+        .await;
+}
+
+#[tokio::test]
+async fn row2885_run_ends_during_structured_dispatch_preparation_takes_message_once() {
+    let fx = retired_turn_fixture("row2885-ended-during-prep").await;
+    let owned = fx.runtime.owned.clone();
+    owned
+        .complete_local_prompt_without_advance(&fx.room, &fx.target, Some("departing"))
+        .unwrap()
+        .expect("seed turn ended");
+
+    let text = "PICK_QUINCES_ENDED_DURING_PREP";
+    let submission = fx
+        .runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: fx.room.clone(),
+            prompt: PromptQueueItem::new(
+                "fruit-during-prep",
+                &fx.attachment_id,
+                &fx.target,
+                text,
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("second prompt admitted onto departing run");
+    let dispatch = submission.dispatch.expect("dispatch returned");
+    assert_eq!(dispatch.provider_run_id, "departing");
+
+    // Hold the room barrier so structured dispatch pauses after dispatch_off_ended_run.
+    let barrier = owned
+        .room_secret_observations
+        .barrier(&fx.room)
+        .expect("room barrier")
+        .write_owned()
+        .await;
+    let runtime_for_dispatch = fx.runtime.clone();
+    let dispatch_handle = tokio::spawn(async move {
+        runtime_for_dispatch
+            .enqueue_prompt_dispatch(&dispatch)
+            .await
+    });
+    // Wait until dispatch reaches the room barrier (after dispatch_off_ended_run passed).
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    retire_departing_run(&owned, &fx.room);
+    drop(barrier);
+
+    dispatch_handle
+        .await
+        .expect("dispatch task joined")
+        .expect("dispatch must reroute when run ends during preparation");
+
+    let fresh = owned
+        .provider_store
+        .get_run_for_agent(&fx.room, &fx.target)
+        .expect("replacement run launched");
+    assert_ne!(fresh.id(), "departing");
+    assert_eq!(provider_inputs_containing(&fx.runtime, text).len(), 1);
+    owned
+        .complete_local_prompt_without_advance(&fx.room, &fx.target, Some(fresh.id()))
+        .unwrap()
+        .expect("second turn ended");
+    let session = owned.session_store.get_session(&fx.room).unwrap();
+    let (active, queue) = owned.prompt_state_owner.state_parts(&session, &fx.target);
+    assert!(active.is_none() && queue.is_empty());
+    fx.runtime
+        .remove_terminated_provider_processes(vec![fresh.id().into()])
+        .await;
+}

@@ -1137,8 +1137,13 @@ impl KernelRuntimeState {
             self.retire_stale_local_run_after_turn_end(session_id, &agent_id)
                 .await;
         }
+        let provider_run_still_running = owned
+            .provider_store
+            .get_run(provider_run_id)
+            .is_ok_and(|run| run.state() == crate::provider::ProviderRunState::Running);
         if defer_queued_prompt
-            || (completion.completion.started_next.is_none() && !provider_run_was_running)
+            || (completion.completion.started_next.is_none()
+                && (!provider_run_was_running || !provider_run_still_running))
         {
             Box::pin(self.advance_project_queued_prompt_after_settlement(session_id, &agent_id))
                 .await;
