@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // the API-backed subset of the whole-window Vault proposal.
 import { memo, useEffect, useRef, useState } from "react"
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { SearchInput } from "../../design-system/SearchInput.js"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 
 import type { OutlineKernel, ProviderAccountsRegistry } from "@chariox/terminal-domain"
@@ -93,18 +95,18 @@ const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels,
   const open = locked === false
   const showUnlockAtStart = open && lockable !== false && supportsUnlockAtStart
   return <div ref={bodyRef} className="vault-window-body" {...cachedViewMarks("vault", locked !== null && !(open && !inventory.received))}>
-    <div className="vault-window-toolbar" data-has-unlock-at-start={showUnlockAtStart ? "true" : undefined} role="toolbar" aria-label="Vault">{open ? <span className="vault-state" data-vault-status><strong>Unlocked</strong><VaultLease expiresAt={expiresAt} singleUse={singleUse} unlockAtStart={unlockAtStart} /></span> : null}<span className="vault-toolbar-spacer" />{showUnlockAtStart ? <button type="button" className="button-secondary" data-vault-unlock-at-start={unlockAtStart ? "on" : "off"} disabled={Boolean(inventory.busy) || locking !== null || togglingStart !== null} onClick={() => void toggleUnlockAtStart()}>{togglingStart === "sending" ? "Sending…" : unlockAtStart ? "Disable auto-unlock" : "Unlock at start"}</button> : null}{open && lockable !== false ? <button type="button" className="button-secondary" data-vault-lock disabled={Boolean(inventory.busy) || locking !== null || togglingStart !== null} onClick={() => void lock()}>{locking === "sending" ? "Sending…" : "Lock"}</button> : null}</div>
+    <div className="vault-window-toolbar" data-has-unlock-at-start={showUnlockAtStart ? "true" : undefined} role="toolbar" aria-label="Vault">{open ? <span className="vault-state" data-vault-status><strong>Unlocked</strong><VaultLease expiresAt={expiresAt} singleUse={singleUse} unlockAtStart={unlockAtStart} /></span> : null}<span className="vault-toolbar-spacer" />{showUnlockAtStart ? <ActionButton kind="secondary" data-vault-unlock-at-start={unlockAtStart ? "on" : "off"} disabled={Boolean(inventory.busy) || locking !== null || togglingStart !== null} onClick={() => void toggleUnlockAtStart()}>{togglingStart === "sending" ? "Sending…" : unlockAtStart ? "Disable auto-unlock" : "Unlock at start"}</ActionButton> : null}{open && lockable !== false ? <ActionButton kind="secondary" data-vault-lock disabled={Boolean(inventory.busy) || locking !== null || togglingStart !== null} onClick={() => void lock()}>{locking === "sending" ? "Sending…" : "Lock"}</ActionButton> : null}</div>
     {copyUnlockRequests.map(request => <div key={request.interactionId} className="vault-window-toolbar" data-vault-copy-unlock>
       <strong>Vault unlock requested</strong>
-      <button type="button" className="button-inverted" onClick={ask}>{awaitingPassphrase ? "Create Vault" : "Unlock"}</button>
-      <button type="button" className="button-secondary" onClick={() => { void model.cancelCopyUnlock(request.interactionId).then(result => { if (!result.ok) setNotice(result.message) }) }}>Cancel</button>
+      <ActionButton kind="inverted" onClick={ask}>{awaitingPassphrase ? "Create Vault" : "Unlock"}</ActionButton>
+      <ActionButton kind="secondary" onClick={() => { void model.cancelCopyUnlock(request.interactionId).then(result => { if (!result.ok) setNotice(result.message) }) }}>Cancel</ActionButton>
     </div>)}
     {locked === null || (locked === false && !inventory.received) ? <LoadingMark data-vault-window />
-      : locked && awaitingPassphrase ? <PlaceholderView icon="vault" title={title} line="No Vault yet" className="vault-placeholder" data-vault-window onClick={ask}><button type="button" className="button-inverted vault-unlock-button" onClick={ask}>Create Vault</button></PlaceholderView>
-      : locked ? <PlaceholderView icon="vault" title={title} line="Locked" className="vault-placeholder" data-vault-window onClick={ask}><p className="vault-locked-line">Unlocking lets your agents use your saved secrets for as long as you choose.</p><button type="button" className="button-inverted vault-unlock-button" onClick={ask}>Unlock</button></PlaceholderView>
+      : locked && awaitingPassphrase ? <PlaceholderView icon="vault" title={title} line="No Vault yet" className="vault-placeholder" data-vault-window onClick={ask}><ActionButton kind="inverted" className="vault-unlock-button" onClick={ask}>Create Vault</ActionButton></PlaceholderView>
+      : locked ? <PlaceholderView icon="vault" title={title} line="Locked" className="vault-placeholder" data-vault-window onClick={ask}><p className="vault-locked-line">Unlocking lets your agents use your saved secrets for as long as you choose.</p><ActionButton kind="inverted" className="vault-unlock-button" onClick={ask}>Unlock</ActionButton></PlaceholderView>
       : <div className="vault-design" data-vault-window aria-label={title}>
       <section className="vault-credentials-page workflow-settings" data-vault-credentials aria-label="Secrets">
-        <div className="vault-filters"><input type="search" className="ui-input" aria-label="Search secrets" placeholder="Search secrets" value={search} onChange={event => setSearch(event.target.value)} /><button type="button" className="button-inverted" data-vault-new disabled={creating} onClick={() => setCreating(true)}>New secret</button></div>
+        <div className="vault-filters"><SearchInput className="ui-input" aria-label="Search secrets" placeholder="Search secrets" value={search} onChange={event => setSearch(event.target.value)} /><ActionButton kind="inverted" data-vault-new disabled={creating} onClick={() => setCreating(true)}>New secret</ActionButton></div>
         <VaultSecretTable close={() => { if (creating) setCreating(false); else select(null) }} newRow={creating ? <VaultNewSecret busy={Boolean(inventory.busy)} cancel={() => setCreating(false)} save={async secret => {
           const outcome = await entries.create(secret)
           if (outcome.ok) {

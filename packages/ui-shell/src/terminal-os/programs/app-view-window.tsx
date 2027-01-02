@@ -64,6 +64,9 @@ import { writeAppClipboard } from "./app-view-clipboard.js"
 import { openAppLink } from "./app-view-link.js"
 import { createAppFileSaver } from "./app-view-save-file.js"
 import { saveBlob } from "./files/save-blob.js"
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { AppButton } from "../../design-system/AppButton.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { ActionControl } from "../action-control.js"
 import { AppIconArtwork } from "../app-icon.js"
 import { InstalledAppIcon } from "../dock.js"
@@ -1172,13 +1175,13 @@ export const AppViewWindow = memo(function AppViewWindow({
           <span className="app-view-recovery-text">{fileHandoff.error ?? "Could not open the selected file."}</span>
           <div className="app-view-recovery-actions">
             {hasFailedOpenWith ? (
-              <button type="button" className="app-view-footer-btn variant-primary" data-action="retry-open-with" onClick={retryFailedOpenWith}>
+              <AppButton className="variant-primary" data-action="retry-open-with" onClick={retryFailedOpenWith}>
                 <span>Retry</span>
-              </button>
+              </AppButton>
             ) : null}
-            <button type="button" className="app-view-footer-btn" data-action="dismiss-file-handoff-error" onClick={() => { setHasFailedOpenWith(false); fileHandoff.clearError() }}>
+            <AppButton data-action="dismiss-file-handoff-error" onClick={() => { setHasFailedOpenWith(false); fileHandoff.clearError() }}>
               <span>Dismiss</span>
-            </button>
+            </AppButton>
           </div>
         </div>
       ) : null}
@@ -1186,18 +1189,18 @@ export const AppViewWindow = memo(function AppViewWindow({
         <div className="app-view-recovery" role="region" aria-label="Draft recovery" data-app-view-recovery={recovery.reason}>
           <span className="app-view-recovery-text">{recovery.message}</span>
           <div className="app-view-recovery-actions">
-            <ActionControl action="room.app_open"><button type="button" className="app-view-footer-btn variant-primary" data-recovery-action="retry" onClick={() => sessionRef.current?.retry()}>
+            <ActionControl action="room.app_open"><AppButton className="variant-primary" data-recovery-action="retry" onClick={() => sessionRef.current?.retry()}>
               <span>Retry</span>
-            </button></ActionControl>
+            </AppButton></ActionControl>
             {recovery.hasDraft ? (
-              <ActionControl action="pane.copy"><button type="button" className="app-view-footer-btn" data-recovery-action="copy" onClick={handleCopyDraft}>
+              <ActionControl action="pane.copy"><AppButton data-recovery-action="copy" onClick={handleCopyDraft}>
                 <span>{copiedDraft ? "Copied" : "Copy draft"}</span>
-              </button></ActionControl>
+              </AppButton></ActionControl>
             ) : null}
             {recovery.hasDraft ? (
-              <ActionControl action="room.app_open"><button type="button" className="app-view-footer-btn variant-danger" data-recovery-action="discard" onClick={() => sessionRef.current?.discardDraft()}>
+              <ActionControl action="room.app_open"><AppButton className="variant-danger" data-recovery-action="discard" onClick={() => sessionRef.current?.discardDraft()}>
                 <span>Discard draft</span>
-              </button></ActionControl>
+              </AppButton></ActionControl>
             ) : null}
           </div>
         </div>
@@ -1276,112 +1279,101 @@ export const AppViewWindow = memo(function AppViewWindow({
               data-app-view-failure-kind={failure?.kind ?? "failed"}
             >
               {isUpdateNeeded ? (
-                <button
-                  type="button"
-                  className="button-inverted"
+                <ActionButton
+                  kind="inverted"
                   data-action="update-app-machine"
                   onClick={() => onOpenMachineUpdate?.(kernelId)}
                 >
                   Update
-                </button>
+                </ActionButton>
               ) : isAppUpdateNeeded ? (
                 appContractUpdate.state.kind === "update-available" || appContractUpdate.state.kind === "failed" ? (
-                  <button
-                    type="button"
-                    className="button-inverted"
+                  <ActionButton
+                    kind="inverted"
                     data-action="update-app-contract"
                     onClick={() => void appContractUpdate.startUpdate()}
                   >
                     Update
-                  </button>
+                  </ActionButton>
                 ) : appContractUpdate.state.kind === "updating" || appContractUpdate.state.kind === "checking" ? (
-                  <button
-                    type="button"
-                    className="button-inverted"
+                  <ActionButton
+                    kind="inverted"
                     data-action="update-app-contract"
                     disabled
                   >
                     {appContractUpdate.state.kind === "checking" ? "Checking…" : "Updating…"}
-                  </button>
+                  </ActionButton>
                 ) : appContractUpdate.state.kind === "developer" ? (
-                  <button
-                    type="button"
-                    className="button-inverted"
+                  <ActionButton
+                    kind="inverted"
                     data-action="retry-app-view"
                     onClick={() => sessionRef.current?.retry()}
                   >
                     Retry
-                  </button>
+                  </ActionButton>
                 ) : (
-                  <button
-                    type="button"
-                    className="button-inverted"
+                  <ActionButton
+                    kind="inverted"
                     data-action="check-app-update"
                     onClick={() => void appContractUpdate.checkAvailability()}
                   >
                     {appContractUpdate.state.kind === "store-error" ? "Try again" : "Check again"}
-                  </button>
+                  </ActionButton>
                 )
               ) : isStartFailed ? (
                 <div className="app-view-failure-actions">
                   {failure.action === "start" ? (
-                    <button
-                      type="button"
-                      className="button-inverted"
+                    <ActionButton
+                      kind="inverted"
                       data-action="start-app-worker"
                       disabled={startAppWorker.busy}
                       onClick={() => void startAppWorker.run()}
                     >
                       {startAppWorker.busy ? "Starting…" : "Start App"}
-                    </button>
+                    </ActionButton>
                   ) : failure.action === "open-settings" && onOpenAppSettings ? (
-                    <button
-                      type="button"
-                      className="button-inverted"
+                    <ActionButton
+                      kind="inverted"
                       data-action="open-app-settings"
                       onClick={() => onOpenAppSettings(kernelId)}
                     >
                       Open Settings
-                    </button>
+                    </ActionButton>
                   ) : failure.action === "update-machine" && hasMachineUpdate && onOpenMachineUpdate ? (
                     <>
-                      <button
-                        type="button"
-                        className="button-inverted"
+                      <ActionButton
+                        kind="inverted"
                         data-action="update-app-machine"
                         onClick={() => onOpenMachineUpdate(kernelId)}
                       >
                         Update Chariox
-                      </button>
-                      <button
-                        type="button"
-                        className="button-secondary"
+                      </ActionButton>
+                      <ActionButton
+                        kind="secondary"
                         data-action="retry-app-view"
                         onClick={() => sessionRef.current?.retry()}
                       >
                         Open again
-                      </button>
+                      </ActionButton>
                     </>
                   ) : (
-                    <button
-                      type="button"
-                      className="button-inverted"
+                    <ActionButton
+                      kind="inverted"
                       data-action="retry-app-view"
                       onClick={() => sessionRef.current?.retry()}
                     >
                       Open again
-                    </button>
+                    </ActionButton>
                   )}
                 </div>
               ) : (
-                <button
-                  type="button"
-                  className="button-inverted"
+                <ActionButton
+                  kind="inverted"
                   data-action="retry-app-view"
                   onClick={() => sessionRef.current?.retry()}
                 >
                   Open again
-                </button>
+                </ActionButton>
               )}
             </PlaceholderView>
           ) : null}
@@ -1422,17 +1414,16 @@ export const AppViewWindow = memo(function AppViewWindow({
       {agentPicker}
       {agentPane.placement === "inline-prompt" ? agentPaneElement : null}
       {appId === CAMERA_APP_ID && phone && footer.items.length === 0 && !devModeOpen && !foldersOpen ? (
-        <button
-          type="button"
+        <ToolbarButton
           hidden
           data-phone-window-action="toggle-app-agent-pane"
           data-action="toggle-app-agent-pane"
           aria-pressed={isAgentPaneVisible(agentPane) ? "true" : "false"}
-          aria-label={isAgentPaneVisible(agentPane) ? "Hide Agent" : "Show Agent"}
+          label={isAgentPaneVisible(agentPane) ? "Hide Agent" : "Show Agent"}
           onClick={handleToggleAgentPane}
         >
           {isAgentPaneVisible(agentPane) ? "Hide Agent" : "Show Agent"}
-        </button>
+        </ToolbarButton>
       ) : (
         <AppViewFooter
           footer={footer}
