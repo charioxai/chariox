@@ -1446,6 +1446,10 @@ type UsageSampleObserver = Arc<dyn Fn(&ProviderAccountProfile) + Send + Sync>;
 pub struct ProviderAccountProfileRegistry {
     path: PathBuf,
     document: Arc<RwLock<RegistryDocument>>,
+    /// Serializes writers across disk persistence without holding `document.write()`
+    /// across `fsync`, so concurrent readers (`list_all`, catalog revision, usage
+    /// refresh) never block on a stalled volume.
+    write_lock: Arc<Mutex<()>>,
     usage_refresh_attempts: Arc<ProviderAccountUsageRefreshCoordinator>,
     /// Counts saved changes, so the relay connector republishes the logins it
     /// advertises when one is added, renamed or signed out after it connected.
@@ -1546,6 +1550,7 @@ impl ProviderAccountProfileRegistry {
         let registry = Self {
             path,
             document: Arc::new(RwLock::new(document)),
+            write_lock: Arc::new(Mutex::new(())),
             usage_refresh_attempts: Arc::new(ProviderAccountUsageRefreshCoordinator::default()),
             generation: Arc::new(AtomicU64::new(0)),
             vault_login_slots: vault_login::VaultLoginSlots::default(),
@@ -1555,7 +1560,7 @@ impl ProviderAccountProfileRegistry {
             usage_sample_observers: Arc::new(Mutex::new(Vec::new())),
         };
         if changed {
-            let document = registry.read_document()?;
+            let document = registry.write_document()?;
             registry.persist_locked(&document)?;
         }
         let interrupted_replicas = {
@@ -4653,18 +4658,28 @@ impl ProviderAccountProfileRegistry {
         Ok(document)
     }
 
-    pub fn write_document(
-        &self,
-    ) -> Result<std::sync::RwLockWriteGuard<'_, RegistryDocument>, DaemonError> {
-        self.document
-            .write()
-            .map_err(|error| registry_error("write account profile registry", error.to_string()))
+    pub fn write_document(&self) -> Result<RegistryDocumentWriteGuard<'_>, DaemonError> {
+        let write_lock = self
+            .write_lock
+            .lock()
+            .map_err(|error| registry_error("write account profile registry", error.to_string()))?;
+        let working = self.read_document()?.clone();
+        Ok(RegistryDocumentWriteGuard {
+            _write_lock: write_lock,
+            working,
+        })
     }
 
     pub fn persist_locked(&self, document: &RegistryDocument) -> Result<(), DaemonError> {
         let bytes = serde_json::to_vec_pretty(document)
             .map_err(|error| registry_error("write account profile registry", error.to_string()))?;
         atomic_write_private_internal(&self.path, &bytes, true)?;
+        {
+            let mut live = self.document.write().map_err(|error| {
+                registry_error("publish account profile registry", error.to_string())
+            })?;
+            *live = document.clone();
+        }
         self.generation.fetch_add(1, Ordering::Release);
         self.auth_changes.observe(document);
         Ok(())
@@ -4672,6 +4687,25 @@ impl ProviderAccountProfileRegistry {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+}
+
+pub struct RegistryDocumentWriteGuard<'a> {
+    _write_lock: std::sync::MutexGuard<'a, ()>,
+    working: RegistryDocument,
+}
+
+impl std::ops::Deref for RegistryDocumentWriteGuard<'_> {
+    type Target = RegistryDocument;
+
+    fn deref(&self) -> &Self::Target {
+        &self.working
+    }
+}
+
+impl std::ops::DerefMut for RegistryDocumentWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.working
     }
 }
 
@@ -11940,6 +11974,31 @@ echo "$3" >> "$HOME/calls"
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].profile_id, signed.profile_id);
         assert!(remaining[0].is_default);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row2841_account_registry_reads_do_not_block_while_writer_holds_write_lock() {
+        let (root, registry) = fixture();
+        let initial = registry.list_all().unwrap().len();
+        let mut guard = registry.write_document().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = registry.clone();
+        std::thread::spawn(move || {
+            let count = reader.list_all().unwrap().len();
+            let _ = done_tx.send(count);
+        });
+        let read_count = done_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect(
+                "list_all() must not block while a writer holds write_document() across disk I/O",
+            );
+        assert_eq!(read_count, initial);
+        let next_version = guard.version.saturating_add(1);
+        guard.version = next_version;
+        registry.persist_locked(&guard).unwrap();
+        drop(guard);
+        assert_eq!(registry.read_document().unwrap().version, next_version);
         let _ = fs::remove_dir_all(root);
     }
 }
