@@ -1486,9 +1486,11 @@ fn row1864_apply_copied_account_labels_keeps_collided_automatic_and_explicit_leg
         "collided automatic alias pull ('claude1-2') must stay AutomaticAlias and upgrade on identity refresh"
     );
 
-    // 2. Collided AutomaticIdentity pull: target already has "carol" (carol@one.example),
-    // pulls another automatic "carol" (carol@two.example) -> installed as "carol-2" / disambiguated ->
-    // apply_copied_account_labels must not freeze it as Explicit.
+    // 2. Collided AutomaticIdentity pull in real Claude pull order (identity_summary = None):
+    // target already has "carol" (carol@one.example), pulls another automatic "carol" with
+    // identity_summary = None -> installed as "carol-2" (AutomaticIdentity), then
+    // apply_copied_account_labels runs BEFORE update_observation. Must keep AutomaticIdentity
+    // (not freeze as Explicit) so later update_observation disambiguates to "carol@two.example".
     let binding_ident = mk_binding("op-pull-ident-collision", "src-ident-col");
     let meta_ident = crate::provider_account_copy::ProviderAccountCopyMetadata {
         label: Some("carol".into()),
@@ -1518,18 +1520,6 @@ fn row1864_apply_copied_account_labels_keeps_collided_automatic_and_explicit_leg
         "carol-2"
     );
     registry
-        .update_observation(
-            "owner-a",
-            "claude",
-            &ident_copy_id,
-            ProviderAccountAuthState::Authenticated,
-            Some("carol@two.example".into()),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-    registry
         .apply_copied_account_labels(
             "owner-a",
             "claude",
@@ -1538,14 +1528,6 @@ fn row1864_apply_copied_account_labels_keeps_collided_automatic_and_explicit_leg
             Some("mach-home-1864b"),
         )
         .unwrap();
-    assert_eq!(
-        registry
-            .get("owner-a", "claude", &ident_copy_id)
-            .unwrap()
-            .label,
-        "carol@two.example",
-        "apply_copied_account_labels must keep disambiguated automatic identity label immediately"
-    );
     let ident_refreshed = registry
         .update_observation(
             "owner-a",
@@ -1560,7 +1542,57 @@ fn row1864_apply_copied_account_labels_keeps_collided_automatic_and_explicit_leg
         .unwrap();
     assert_eq!(
         ident_refreshed.label, "carol@two.example",
-        "collided automatic identity pull must remain AutomaticIdentity and disambiguate by email domain"
+        "collided automatic identity pull with identity_summary=None must remain AutomaticIdentity and disambiguate on later observation"
+    );
+
+    // 2b. Pulling a source AutomaticIdentity profile whose label on the source kernel was
+    // collision-suffixed (e.g. "erin-2" with identity_summary="erin@one.example"): install
+    // upgrades it to "erin", and apply_copied_account_labels(..., Some("erin-2"), ...) must
+    // preserve "erin" and AutomaticIdentity instead of resetting to "erin-2" (Explicit).
+    let binding_suffixed = mk_binding("op-pull-ident-suffixed-src", "src-ident-suf");
+    let meta_suffixed = crate::provider_account_copy::ProviderAccountCopyMetadata {
+        label: Some("erin-2".into()),
+        label_source: Some(ProviderAccountLabelSource::AutomaticIdentity),
+        label_stamp: None,
+        identity_summary: Some("erin@one.example".into()),
+        provider_account_id: None,
+        lineage_id: Some("lin-row1864b-suffixed".into()),
+    };
+    registry
+        .install_account_copy_with_metadata(
+            &config,
+            "owner-a",
+            &binding_suffixed,
+            &mk_cred("ident-suf"),
+            Some("erin-2"),
+            Some("mach-home-1864b"),
+            Some(&meta_suffixed),
+        )
+        .unwrap();
+    let suffixed_copy_id = binding_suffixed.target_profile_id();
+    assert_eq!(
+        registry
+            .get("owner-a", "claude", &suffixed_copy_id)
+            .unwrap()
+            .label,
+        "erin"
+    );
+    registry
+        .apply_copied_account_labels(
+            "owner-a",
+            "claude",
+            &suffixed_copy_id,
+            Some("erin-2"),
+            Some("mach-home-1864b"),
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .get("owner-a", "claude", &suffixed_copy_id)
+            .unwrap()
+            .label,
+        "erin",
+        "apply_copied_account_labels must preserve authoritative AutomaticIdentity label even when source offer label is collision-suffixed"
     );
 
     // 3. Pulling an account explicitly named "Claude copy" must not be overwritten by apply_copied_account_labels.

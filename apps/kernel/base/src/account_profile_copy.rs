@@ -793,13 +793,10 @@ impl ProviderAccountProfileRegistry {
             source_machine_label: clean_machine.clone(),
         });
         let target_index = if let Some(index) = existing {
-            let can_update_label = (next.profiles[index].label_source
-                != Some(ProviderAccountLabelSource::Explicit)
-                && (next.profiles[index]
-                    .label_source
-                    .is_none_or(|source| source.is_automatic())
-                    || is_generated_copy_label(&public.label, &profile_id)
-                    || is_legacy_provider_copy_label(&public.label, &binding.provider)))
+            let can_update_label = next.profiles[index]
+                .label_source
+                .is_none_or(|source| source.is_automatic())
+                || is_generated_copy_label(&public.label, &profile_id)
                 || meta_label_stamp.as_ref().is_some_and(|incoming| {
                     next.profiles[index].label_stamp.as_ref() < Some(incoming)
                 });
@@ -887,6 +884,11 @@ impl ProviderAccountProfileRegistry {
         if clean_account.is_none() && clean_machine.is_none() {
             return Ok(false);
         }
+        let had_source_account_label = document.profiles[index]
+            .transferred_from
+            .as_ref()
+            .and_then(|o| o.source_account_label.as_deref())
+            .is_some();
         let mut changed = false;
         if let Some(origin) = document.profiles[index].transferred_from.as_mut() {
             if clean_account.is_some() && origin.source_account_label != clean_account {
@@ -898,13 +900,17 @@ impl ProviderAccountProfileRegistry {
                 changed = true;
             }
         }
-        let can_relabel = document.profiles[index].label_source
-            != Some(ProviderAccountLabelSource::Explicit)
+        let is_generated_placeholder =
+            is_generated_copy_label(&document.profiles[index].public.label, profile_id);
+        let keep_authoritative_automatic_identity = had_source_account_label
+            && !is_generated_placeholder
+            && document.profiles[index].label_source
+                == Some(ProviderAccountLabelSource::AutomaticIdentity);
+        let can_relabel = !keep_authoritative_automatic_identity
             && (document.profiles[index]
                 .label_source
                 .is_none_or(|source| source.is_automatic())
-                || is_generated_copy_label(&document.profiles[index].public.label, profile_id)
-                || is_legacy_provider_copy_label(&document.profiles[index].public.label, provider));
+                || is_generated_placeholder);
         if can_relabel {
             let effective_account = clean_account
                 .or_else(|| {
