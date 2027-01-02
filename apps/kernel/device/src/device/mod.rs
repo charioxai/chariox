@@ -826,7 +826,18 @@ impl DeviceServices {
     }
 
     pub fn clear_talk_press_if(&self, pressed_ms: u64) -> bool {
-        self.lock.clear_talk_press_if(pressed_ms)
+        let cleared = self.lock.clear_talk_press_if(pressed_ms);
+        if cleared {
+            let talk = self.lock.talk();
+            let (listening, active) = lock_talk_phase(talk.as_ref());
+            crate::device_interface::KioskScreenFile::write_talk_state(
+                self.environment.runtime_dir.as_deref(),
+                listening,
+                active,
+                self.lock.current_talk_press_ms(),
+            );
+        }
+        cleared
     }
 
     pub fn talk_active_or_just_ended(&self, grace: std::time::Duration) -> bool {
@@ -839,32 +850,8 @@ impl DeviceServices {
 
     pub fn show_talk(&self, talk: Option<crate::local::LockTalk>) {
         let prev = self.lock.talk();
-        let prev_phase = prev.as_ref().map(|t| {
-            (
-                t.state == crate::local::LockTalkState::Listening,
-                matches!(
-                    t.state,
-                    crate::local::LockTalkState::Listening
-                        | crate::local::LockTalkState::Understanding
-                        | crate::local::LockTalkState::Heard
-                        | crate::local::LockTalkState::Thinking
-                        | crate::local::LockTalkState::Answering
-                ),
-            )
-        });
-        let listening = talk
-            .as_ref()
-            .is_some_and(|t| t.state == crate::local::LockTalkState::Listening);
-        let active = talk.as_ref().is_some_and(|t| {
-            matches!(
-                t.state,
-                crate::local::LockTalkState::Listening
-                    | crate::local::LockTalkState::Understanding
-                    | crate::local::LockTalkState::Heard
-                    | crate::local::LockTalkState::Thinking
-                    | crate::local::LockTalkState::Answering
-            )
-        });
+        let prev_phase = prev.as_ref().map(|t| lock_talk_phase(Some(t)));
+        let (listening, active) = lock_talk_phase(talk.as_ref());
         if self.lock.set_talk(talk) {
             // Only rewrite chariox-kiosk-talk-state on phase transitions (never on VU-meter level frames).
             if prev_phase != Some((listening, active)) {
@@ -1633,4 +1620,19 @@ fn could_not_ask(service: &str, error: &zbus::fdo::Error) -> DeviceAvailability 
 
 fn bus_name(name: &str) -> BusName<'_> {
     BusName::try_from(name).expect("device service bus names are valid constants")
+}
+
+fn lock_talk_phase(talk: Option<&crate::local::LockTalk>) -> (bool, bool) {
+    let listening = talk.is_some_and(|t| t.state == crate::local::LockTalkState::Listening);
+    let active = talk.is_some_and(|t| {
+        matches!(
+            t.state,
+            crate::local::LockTalkState::Listening
+                | crate::local::LockTalkState::Understanding
+                | crate::local::LockTalkState::Heard
+                | crate::local::LockTalkState::Thinking
+                | crate::local::LockTalkState::Answering
+        )
+    });
+    (listening, active)
 }
