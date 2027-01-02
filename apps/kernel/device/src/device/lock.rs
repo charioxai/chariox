@@ -120,6 +120,7 @@ impl LockRuntime {
 pub enum TalkStopSource {
     #[default]
     Button,
+    Cancel,
     Power,
     DarkScreen,
 }
@@ -129,6 +130,7 @@ impl TalkStopSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Button => "button",
+            Self::Cancel => "cancel",
             Self::Power => "power",
             Self::DarkScreen => "dark_screen",
         }
@@ -138,12 +140,15 @@ impl TalkStopSource {
 /// Single watched state for kiosk / UI talk key presses and stops (`cal1` 1023255):
 /// - `newest_press` (`N`): monotonic `CLOCK_BOOTTIME` ms of the newest double-press or tap; never cleared.
 /// - `ended_up_to` (`E`): monotonic `CLOCK_BOOTTIME` ms; every talk with start `S <= E` has ended.
+/// - `cancelled_up_to` (`C`): monotonic `CLOCK_BOOTTIME` ms; every talk with start `S <= C` was cancelled
+///   (by UI `LockCommand::CancelTalk` or double-press Power), surviving later stop updates.
 /// - `end_source`: source of the latest advancement of `ended_up_to`.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TalkKeySignal {
     pub newest_press: Option<u64>,
     pub ended_up_to: u64,
+    pub cancelled_up_to: u64,
     pub end_source: TalkStopSource,
 }
 
@@ -158,6 +163,11 @@ impl TalkKeySignal {
     /// True when a talk started at `started_ms` (`S`) has been ended by `E >= S`.
     pub fn ended_talk(&self, started_ms: u64) -> bool {
         self.ended_up_to >= started_ms
+    }
+
+    /// True when a talk started at `started_ms` (`S`) was cancelled (`C >= S`).
+    pub fn cancelled_talk(&self, started_ms: u64) -> bool {
+        self.cancelled_up_to >= started_ms
     }
 }
 
@@ -392,6 +402,9 @@ impl LockController {
                 .max(sig.newest_press.unwrap_or(0))
                 .max(floor);
             sig.ended_up_to = next_e;
+            if source == TalkStopSource::Cancel {
+                sig.cancelled_up_to = sig.cancelled_up_to.max(next_e);
+            }
             sig.end_source = source;
         });
         *self
@@ -952,6 +965,12 @@ impl LockController {
                     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                     let _ = self.start_talk_from_tap();
                 }
+                Ok(self.snapshot())
+            }
+            LockCommand::CancelTalk => {
+                self.cancel_pin_wait();
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                self.record_talk_stop(TalkStopSource::Cancel);
                 Ok(self.snapshot())
             }
             LockCommand::TalkTo { mut agent } => {

@@ -164,9 +164,10 @@ impl CommandRouter {
                             false,
                         ));
                     }
-                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk {
-                        on: false,
-                    }) if !from_device_screen => {
+                    crate::local::DeviceCommand::Lock(
+                        crate::local::LockCommand::Talk { on: false }
+                        | crate::local::LockCommand::CancelTalk,
+                    ) if !from_device_screen => {
                         return Err(crate::voice::refuse(
                             "device_not_locked",
                             "Talking to the locked device starts on its own locked screen.",

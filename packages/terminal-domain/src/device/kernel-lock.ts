@@ -236,6 +236,7 @@ export interface KernelDeviceLock {
   lock(): Promise<DeviceLockState>
   unlock(pin: string): Promise<DeviceLockState>
   talk(on: boolean): Promise<DeviceLockState>
+  cancelTalk(): Promise<DeviceLockState>
   talkTo(agent: LockTalkAgent | null): Promise<DeviceLockState>
   setTalkWhileLocked(on: boolean): Promise<DeviceLockState>
   setHeyPhoneWhileLocked(on: boolean): Promise<DeviceLockState>
@@ -256,6 +257,7 @@ export function startKernelDeviceLock(send: DeviceLockSender): KernelDeviceLock 
     lock: () => call({ action: "lock" }),
     unlock: pin => call({ action: "unlock", pin }),
     talk: on => call({ action: "talk", on }),
+    cancelTalk: () => call({ action: "cancel_talk" }),
     talkTo: agent => call(agent ? { action: "talk_to", agent } : { action: "talk_to" }),
     setTalkWhileLocked: on => call({ action: "set_talk_while_locked", on }),
     setHeyPhoneWhileLocked: on => call({ action: "set_hey_phone_while_locked", on }),

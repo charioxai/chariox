@@ -363,6 +363,9 @@ pub enum LockCommand {
     ClearPin { current_pin: DevicePin },
     /// Starts or stops listening on this device's own locked screen, as a double press of its power key does.
     Talk { on: bool },
+    /// Cancels an active spoken turn on this device's own screen: discards the recording, sends
+    /// nothing, speaks nothing, leaves draft text alone, and does not darken or lock the screen.
+    CancelTalk,
     /// Which agent the person sees on this device's own screen, so that a double press of the power key talks to it.
     /// `None`: the default Assistant.
     TalkTo {

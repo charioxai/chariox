@@ -3365,4 +3365,40 @@ async fn phone_14_locked_restart_exposes_only_focused_room_title_and_none_for_as
             && !locked_assistant_json.contains("secretvaultroom"),
         "no Room name may appear when assistant is focused: {locked_assistant_json}"
     );
+
+    // CancelTalk via router: allowed on device's own screen (locked or unlocked), refused remotely,
+    // harmless when called twice, and never locks the unlocked screen.
+    let cancel_req =
+        serde_json::json!({ "Device": { "command": { "op": "lock", "action": "cancel_talk" } } });
+    assert!(
+        device_screen(&restarted2, cancel_req.clone(), false)
+            .await
+            .is_err(),
+        "remote client must not cancel talk"
+    );
+    device_screen(&restarted2, cancel_req.clone(), true)
+        .await
+        .expect("cancel_talk on locked own screen");
+    device_screen(
+        &restarted2,
+        serde_json::json!({ "Device": { "command": { "op": "lock", "action": "unlock", "pin": "" } } }),
+        true,
+    )
+    .await
+    .expect("unlock without PIN");
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock: after_cancel },
+    } = device_screen(&restarted2, cancel_req.clone(), true)
+        .await
+        .expect("cancel_talk on unlocked own screen")
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert!(
+        !after_cancel.locked,
+        "cancel_talk must not lock unlocked screen"
+    );
+    device_screen(&restarted2, cancel_req, true)
+        .await
+        .expect("second cancel_talk is harmless");
 }
