@@ -74,6 +74,28 @@ fn input() -> InstallInput {
 }
 
 #[test]
+fn stored_install_without_a_personal_release_marker_is_ordinary() {
+    let f = Fixture::new();
+    let initial = f.reserve("request");
+    let changed = Connection::open(f.store.path())
+        .unwrap()
+        .execute(
+            "UPDATE app_installation_operations SET input_json=json_remove(input_json,'$.personal_release')
+             WHERE owner_id='alice' AND request_id='request'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let restored = f
+        .store
+        .first_app_install_status("alice", "request")
+        .unwrap();
+    assert_eq!(restored, initial);
+    assert!(!restored.input.unwrap().personal_release);
+}
+
+#[test]
 fn preparing_ack_replay_and_cancel_survive_reopen_without_creating_a_stage() {
     let f = Fixture::new();
     let initial = f.reserve("request");
