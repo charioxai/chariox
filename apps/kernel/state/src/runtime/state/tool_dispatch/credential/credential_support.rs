@@ -46,14 +46,191 @@ impl KernelRuntimeState {
     }
 }
 
+fn slugify_credential_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches(|c| c == '-' || c == '_').to_string()
+}
+
+/// Row 2989: agents naturally pick ids like `"maren-lind.example"` containing dots or punctuation.
+/// Normalize any non-registry characters into a fitting Vault registry id before opening the card so
+/// Save never fails on `CharioxCredentialRegistry::path_for`.
+fn normalize_runtime_credential_id(
+    raw: &str,
+    target: &crate::config::VaultUseTarget,
+) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DaemonError::InvalidConfig {
+            field: "credential id",
+            message: "value must not be empty",
+        });
+    }
+    if crate::mcp::validate_registry_name(trimmed, "credential id").is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    let normalized = slugify_credential_id(trimmed);
+    if !normalized.is_empty() {
+        return Ok(normalized);
+    }
+    let target_hint = match target {
+        crate::config::VaultUseTarget::Site { origin }
+        | crate::config::VaultUseTarget::HttpHeader { origin, .. }
+        | crate::config::VaultUseTarget::CommandEnvironment { origin, .. }
+        | crate::config::VaultUseTarget::CommandStdin { origin }
+        | crate::config::VaultUseTarget::Totp { origin }
+        | crate::config::VaultUseTarget::WebAuthn { origin, .. } => origin.as_str(),
+        crate::config::VaultUseTarget::File { path } => path.as_str(),
+        crate::config::VaultUseTarget::Wifi { ssid } => ssid.as_str(),
+        crate::config::VaultUseTarget::AnySite
+        | crate::config::VaultUseTarget::MachineLogin { .. } => "",
+    };
+    let from_target = slugify_credential_id(target_hint);
+    if !from_target.is_empty() {
+        Ok(from_target)
+    } else {
+        Ok("credential".to_string())
+    }
+}
+
+fn same_entry_site_and_use(
+    existing: &crate::config::UserCredentialConfig,
+    next: &crate::config::UserCredentialConfig,
+) -> bool {
+    if crate::credential::made_by_sign_in(existing) {
+        return false;
+    }
+    let mut existing_hosts = existing.allowed_hosts.clone();
+    existing_hosts.sort();
+    let mut next_hosts = next.allowed_hosts.clone();
+    next_hosts.sort();
+    if existing_hosts != next_hosts
+        || existing.allowed_uses != next.allowed_uses
+        || existing.injection != next.injection
+    {
+        return false;
+    }
+    let (Some(prev), Some(next_b)) = (
+        existing
+            .metadata
+            .as_ref()
+            .and_then(|m| m.use_binding.as_ref()),
+        next.metadata.as_ref().and_then(|m| m.use_binding.as_ref()),
+    ) else {
+        return false;
+    };
+    if prev.target != next_b.target || prev.extra_targets != next_b.extra_targets {
+        return false;
+    }
+    if prev.value_kind == next_b.value_kind {
+        return true;
+    }
+    matches!(prev.target, crate::config::VaultUseTarget::Site { .. })
+        && prev.extra_targets.is_empty()
+        && matches!(
+            (prev.value_kind, next_b.value_kind),
+            (
+                crate::config::VaultValueKind::Secret,
+                crate::config::VaultValueKind::SiteLogin
+            ) | (
+                crate::config::VaultValueKind::SiteLogin,
+                crate::config::VaultValueKind::Secret
+            )
+        )
+}
+
+/// Row 2989: when normalizing a non-registry agent id (e.g. `"a.b"` -> `"a-b"` or non-Latin ->
+/// site name / `"credential"`), avoid silently overwriting an existing entry for another site/use
+/// by choosing a free `"{base}-2"`, `"{base}-3"`, ... id. Updating an existing entry for the exact
+/// same site and use reuses its id in place. Records `metadata.requested_id` whenever the stored id
+/// differs from the requested spelling so lookups by the old spelling still find this exact entry.
+pub fn resolve_runtime_credential_id_collisions(
+    raw_id: &str,
+    explicit_source: bool,
+    credential: &mut crate::config::UserCredentialConfig,
+    existing_entries: &[crate::config::UserCredentialConfig],
+) {
+    let raw_trimmed = raw_id.trim();
+    if raw_trimmed == credential.id {
+        return;
+    }
+    let vault_key_held_by_other = |key: &str, excluding_id: &str| {
+        existing_entries.iter().any(|entry| {
+            entry.id != excluding_id
+                && matches!(
+                    &entry.source,
+                    crate::config::UserCredentialSourceConfig::Vault { key: used }
+                        if used.trim() == key.trim()
+                )
+        })
+    };
+    let chosen = if let Some(prior) = existing_entries.iter().find(|entry| {
+        (entry.id == raw_trimmed
+            || entry
+                .metadata
+                .as_ref()
+                .and_then(|m| m.requested_id.as_deref())
+                == Some(raw_trimmed))
+            && same_entry_site_and_use(entry, credential)
+            && (explicit_source || !vault_key_held_by_other(&entry.id, &entry.id))
+    }) {
+        prior.id.clone()
+    } else {
+        let base_id = credential.id.as_str();
+        let existing_by_id = existing_entries.iter().find(|entry| entry.id == base_id);
+        let can_use_base = match existing_by_id {
+            None => explicit_source || !vault_key_held_by_other(base_id, base_id),
+            Some(existing) => {
+                same_entry_site_and_use(existing, credential)
+                    && (explicit_source || !vault_key_held_by_other(base_id, base_id))
+            }
+        };
+        if can_use_base {
+            base_id.to_string()
+        } else {
+            let mut suffix = 2u32;
+            loop {
+                let candidate = format!("{base_id}-{suffix}");
+                let id_taken = existing_entries.iter().any(|entry| entry.id == candidate);
+                let key_taken = !explicit_source && vault_key_held_by_other(&candidate, &candidate);
+                if !id_taken && !key_taken {
+                    break candidate;
+                }
+                suffix = suffix.saturating_add(1);
+            }
+        }
+    };
+    credential.id = chosen.clone();
+    let metadata = credential.metadata.get_or_insert_default();
+    if !explicit_source {
+        credential.source = crate::config::UserCredentialSourceConfig::Vault {
+            key: chosen.clone(),
+        };
+        metadata.vault_key = Some(chosen);
+    }
+    metadata.requested_id = if credential.id != raw_trimmed {
+        Some(raw_trimmed.to_string())
+    } else {
+        None
+    };
+}
+
 pub fn credential_from_runtime_input(
     input: crate::transport::runtime_tools::RuntimeCredentialConfigInput,
 ) -> Result<crate::config::UserCredentialConfig, DaemonError> {
+    let id = normalize_runtime_credential_id(&input.id, &input.use_binding.target)?;
     let source = input
         .source
-        .unwrap_or_else(|| crate::config::UserCredentialSourceConfig::Vault {
-            key: input.id.clone(),
-        });
+        .unwrap_or_else(|| crate::config::UserCredentialSourceConfig::Vault { key: id.clone() });
     if !matches!(
         source,
         crate::config::UserCredentialSourceConfig::Vault { .. }
@@ -73,7 +250,7 @@ pub fn credential_from_runtime_input(
         });
     }
     let credential = crate::config::UserCredentialConfig {
-        id: input.id,
+        id,
         description: input.description,
         source,
         allowed_hosts: input.allowed_hosts,
@@ -253,6 +430,10 @@ pub fn stamp_runtime_credential_metadata_for_agent(
         created_at_ms: Some(now_ms),
         updated_at_ms: Some(now_ms),
         copied_from: None,
+        requested_id: credential
+            .metadata
+            .as_ref()
+            .and_then(|m| m.requested_id.clone()),
     });
     credential
 }

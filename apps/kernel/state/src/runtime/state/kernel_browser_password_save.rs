@@ -259,6 +259,7 @@ fn build_saved_password_credential(
             created_at_ms: Some(now_ms),
             updated_at_ms: Some(now_ms),
             copied_from: None,
+            requested_id: None,
         }),
     }
 }

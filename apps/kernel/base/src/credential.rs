@@ -112,7 +112,10 @@ impl CharioxCredentialRegistry {
                 message: error.to_string(),
             })?;
         ensure_private_dir(&self.root, "credential.upsert")?;
-        let path = self.path_for(&credential.id)?;
+        let path = match self.find_path(&credential.id)? {
+            Some(existing) => existing,
+            None => self.path_for(&credential.id)?,
+        };
         let payload =
             serde_yaml::to_string(&credential).map_err(|error| DaemonError::LocalTransport {
                 operation: "credential.upsert",
@@ -140,7 +143,14 @@ impl CharioxCredentialRegistry {
         change: UseChange,
     ) -> Result<(), DaemonError> {
         validate_credential_registration(credential)?;
-        let previous = self.get(&credential.id)?;
+        let existing_path = self.find_path(&credential.id)?;
+        if existing_path.is_none() {
+            validate_registry_name(&credential.id, "credential id")?;
+        }
+        let previous = match existing_path {
+            Some(path) => Some(Self::read_yaml(&path)?),
+            None => None,
+        };
         // What a provider sign-in stored stays with the servers and the use that sign-in gave it:
         // no other write changes them or names its value under another entry.
         let declared = |credential: &UserCredentialConfig| {
@@ -287,8 +297,27 @@ impl CharioxCredentialRegistry {
     }
 
     fn find_path(&self, id: &str) -> Result<Option<PathBuf>, DaemonError> {
-        let path = self.path_for(id)?;
-        Ok(path.exists().then_some(path))
+        if let Ok(path) = self.path_for(id) {
+            return Ok(path.exists().then_some(path));
+        }
+        // Row 2989: existing legacy entries already stored on disk under a dotted id remain
+        // readable, editable, and removable (strictly rejecting any traversal or non-segment id).
+        validate_legacy_dotted_credential_id(id)?;
+        if !self.root.exists() {
+            return Ok(None);
+        }
+        for entry in fs::read_dir(&self.root).map_err(io_error("credential.read"))? {
+            let path = entry.map_err(io_error("credential.read"))?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
+                continue;
+            }
+            if let Ok(credential) = Self::read_yaml(&path) {
+                if credential.id == id {
+                    return Ok(Some(path));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn read_yaml(path: &Path) -> Result<UserCredentialConfig, DaemonError> {
@@ -307,6 +336,23 @@ impl CharioxCredentialRegistry {
 
 // MP-08/MP-10: validate new registrations without making legacy metadata
 // unreadable. Never infer an injection mode from a username or rewrite a handle.
+fn validate_legacy_dotted_credential_id(id: &str) -> Result<(), DaemonError> {
+    if id.is_empty()
+        || !id.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        })
+    {
+        return Err(DaemonError::InvalidConfig {
+            field: "credential id",
+            message: "must contain only ASCII letters, digits, `-`, or `_`",
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_credential_registration(
     credential: &UserCredentialConfig,
 ) -> Result<(), DaemonError> {

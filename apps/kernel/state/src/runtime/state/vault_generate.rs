@@ -216,6 +216,7 @@ impl KernelRuntimeState {
                 created_at_ms: Some(now),
                 updated_at_ms: Some(now),
                 copied_from: None,
+                requested_id: None,
             }),
         };
         let service = self.home_runtime_secret_service()?;

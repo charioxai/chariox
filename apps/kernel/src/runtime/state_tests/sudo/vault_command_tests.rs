@@ -2029,6 +2029,7 @@ async fn remove_capture_refuses_owner_generated_and_foreign_vault_copies() {
                         created_at_ms: None,
                         updated_at_ms: None,
                         copied_from: Some(owner_id.clone()),
+                        requested_id: None,
                     }),
                 },
                 SECRET,

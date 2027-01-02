@@ -380,7 +380,7 @@ impl KernelRuntimeState {
             .home_runtime_secret_service()?
             .with_vault_use_approval(approval);
         let attempt = service.begin_vault_use(
-            id,
+            &credential.id,
             &format!(
                 "Use attempted at {} by {actor}",
                 vault_use_destination(target)

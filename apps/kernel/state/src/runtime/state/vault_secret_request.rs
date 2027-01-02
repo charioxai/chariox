@@ -430,6 +430,7 @@ fn vault_credential(
             created_at_ms: Some(now),
             updated_at_ms: Some(now),
             copied_from: None,
+            requested_id: None,
         }),
     };
     crate::credential::validate_credential_registration(&credential)

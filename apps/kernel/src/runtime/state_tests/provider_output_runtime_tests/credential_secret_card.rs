@@ -1283,3 +1283,589 @@ fn row_2989_older_client_omitted_username_never_stores_prefill_and_preserves_exi
         );
     });
 }
+
+#[test]
+fn row_2989_sign_in_card_normalizes_agent_credential_id_with_dot_and_saves() {
+    on_kernel_stack(|| async {
+        const USER: &str = "maren@maren-lind.example";
+        const PASS: &str = "pass-2989-dot";
+        let f = fixture("signin-dot-id", true).await;
+        let _home = Home::new(&f, "signin-dot-id");
+        f.begin(&f.prompt_id);
+
+        // Agent passes an id containing a dot ("maren-lind.example"): kernel normalizes it into a
+        // valid registry id so Save succeeds instead of failing with a registry-name error.
+        let asked = ask_secret_with(
+            &f,
+            signin_request("maren-lind.example", "https://maren-lind.example", false),
+        )
+        .await
+        .unwrap();
+        let interaction_id = asked["interaction_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            asked["credential_id"].as_str(),
+            Some("maren-lind-example"),
+            "returned credential_id must be the normalized registry id"
+        );
+
+        answer_secret_with_username_result(&f, &interaction_id, "secret", Some(PASS), Some(USER))
+            .await
+            .expect("saving sign-in card with dotted agent id must succeed");
+        assert!(secret_cards(&f).is_empty());
+
+        let answers: Vec<_> = f
+            .store()
+            .agent_inbox(&f.room, &f.agent, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.source_id == interaction_id)
+            .map(|event| event.payload["public_answer"].clone())
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["stored"], true);
+        assert_eq!(answers[0]["has_username"], true);
+        assert_eq!(answers[0]["credential_id"], "maren-lind-example");
+
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let saved = registry
+            .get("maren-lind-example")
+            .unwrap()
+            .expect("normalized credential saved in registry");
+        assert!(crate::config::vault_kind::VaultKind::is_site_login(&saved));
+
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_username_input_for_target_url(
+                    "maren-lind-example",
+                    "https://maren-lind.example/login"
+                )
+                .unwrap(),
+            USER
+        );
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url(
+                    "maren-lind-example",
+                    "https://maren-lind.example/login"
+                )
+                .unwrap(),
+            PASS
+        );
+
+        // Punctuation/spaces normalize cleanly, punctuation-only falls back to the target origin,
+        // and completely empty id is still refused before opening a card.
+        let asked_punct = ask_secret_with(
+            &f,
+            signin_request("user@site.test / login", "https://site.test", false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            asked_punct["credential_id"].as_str(),
+            Some("user-site-test-login")
+        );
+        let asked_fallback =
+            ask_secret_with(&f, signin_request("...", "https://fallback.example", false))
+                .await
+                .unwrap();
+        assert_eq!(
+            asked_fallback["credential_id"].as_str(),
+            Some("https-fallback-example")
+        );
+        assert!(
+            ask_secret_with(&f, signin_request("   ", "https://empty.example", false))
+                .await
+                .is_err(),
+            "empty credential id must still be refused"
+        );
+    });
+}
+
+/// Row 2989 Q1: normalizing a non-registry id ("a.b" -> "a-b", non-Latin -> "credential") must
+/// never silently overwrite an existing entry for another site, another use, or an untyped entry;
+/// it chooses a free suffixed id ("-2", "-3", ...), while same-site/same-use updates in place.
+#[test]
+fn row_2989_normalized_id_collision_picks_free_suffix_and_never_overwrites_other_entry() {
+    on_kernel_stack(|| async {
+        let f = fixture("signin-collision", true).await;
+        let _home = Home::new(&f, "signin-collision");
+        f.begin(&f.prompt_id);
+
+        // 1. Existing "a-b" for https://site-a.example.
+        let asked_a = ask_secret_with(&f, signin_request("a-b", "https://site-a.example", false))
+            .await
+            .unwrap();
+        let id_a = asked_a["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(
+            &f,
+            &id_a,
+            "secret",
+            Some("pass-site-a"),
+            Some("alice@site-a"),
+        )
+        .await
+        .unwrap();
+
+        // 2. Agent requests "a.b" for https://site-b.example with overwrite=true:
+        // must pick free suffix "a-b-2" and leave "a-b" (site-a) untouched.
+        let asked_b = ask_secret_with(&f, signin_request("a.b", "https://site-b.example", true))
+            .await
+            .unwrap();
+        assert_eq!(asked_b["credential_id"].as_str(), Some("a-b-2"));
+        let id_b = asked_b["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(
+            &f,
+            &id_b,
+            "secret",
+            Some("pass-site-b"),
+            Some("bob@site-b"),
+        )
+        .await
+        .unwrap();
+
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        let login_a = service
+            .browser_site_login_for_target_url("a-b", "https://site-a.example/login")
+            .unwrap();
+        assert_eq!(login_a.username(), "alice@site-a");
+        assert_eq!(login_a.password(), "pass-site-a");
+        let login_b = service
+            .browser_site_login_for_target_url("a-b-2", "https://site-b.example/login")
+            .unwrap();
+        assert_eq!(login_b.username(), "bob@site-b");
+        assert_eq!(login_b.password(), "pass-site-b");
+
+        // 3. Requesting "a.b" for the SAME site/use as "a-b" updates "a-b" in place.
+        let asked_a2 = ask_secret_with(&f, signin_request("a.b", "https://site-a.example", true))
+            .await
+            .unwrap();
+        assert_eq!(asked_a2["credential_id"].as_str(), Some("a-b"));
+        let id_a2 = asked_a2["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(
+            &f,
+            &id_a2,
+            "secret",
+            Some("pass-site-a-2"),
+            Some("alice2@site-a"),
+        )
+        .await
+        .unwrap();
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        let login_a2 = service
+            .browser_site_login_for_target_url("a-b", "https://site-a.example/login")
+            .unwrap();
+        assert_eq!(login_a2.username(), "alice2@site-a");
+        assert_eq!(login_a2.password(), "pass-site-a-2");
+
+        // 4. Pre-existing untyped entry ("use_binding: None") at "u-v" is never overwritten by
+        // normalized "u.v".
+        let untyped = crate::config::UserCredentialConfig {
+            id: "u-v".into(),
+            description: Some("Legacy untyped".into()),
+            source: crate::config::UserCredentialSourceConfig::Vault { key: "u-v".into() },
+            allowed_hosts: vec!["https://site-c.example".into()],
+            allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+            injection: crate::config::UserCredentialInjectionConfig::Browser,
+            metadata: None,
+        };
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        f.runtime
+            .home_runtime_secret_service()
+            .unwrap()
+            .upsert_vault_backed_credential_with_secret(
+                &registry,
+                untyped,
+                "legacy-untyped-secret",
+                true,
+            )
+            .unwrap();
+        let asked_uv = ask_secret_with(&f, signin_request("u.v", "https://site-c.example", true))
+            .await
+            .unwrap();
+        assert_eq!(asked_uv["credential_id"].as_str(), Some("u-v-2"));
+        let id_uv = asked_uv["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(
+            &f,
+            &id_uv,
+            "secret",
+            Some("new-uv-pass"),
+            Some("new-uv-user"),
+        )
+        .await
+        .unwrap();
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .vault_secret_for_dictation("u-v")
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "legacy-untyped-secret",
+            "untyped entry must remain untouched"
+        );
+
+        // 5. Two non-Latin ids collapsing to the same site-derived id ("https-api-cloudflare-com")
+        // for different command uses get distinct ids ("https-api-cloudflare-com" and
+        // "https-api-cloudflare-com-2") and neither overwrites the other.
+        let mut req_nl1 = secret_request("密码");
+        req_nl1["credential"]["use_binding"]["target"]["name"] = serde_json::json!("TOKEN_ONE");
+        req_nl1["credential"]["injection"]["name"] = serde_json::json!("TOKEN_ONE");
+        req_nl1["overwrite"] = serde_json::json!(true);
+        let asked_nl1 = ask_secret_with(&f, req_nl1).await.unwrap();
+        assert_eq!(
+            asked_nl1["credential_id"].as_str(),
+            Some("https-api-cloudflare-com")
+        );
+        let id_nl1 = asked_nl1["interaction_id"].as_str().unwrap().to_string();
+        answer_secret(&f, &id_nl1, "secret", Some("val-nl-1")).await;
+
+        let mut req_nl2 = secret_request("令牌");
+        req_nl2["credential"]["use_binding"]["target"]["name"] = serde_json::json!("TOKEN_TWO");
+        req_nl2["credential"]["injection"]["name"] = serde_json::json!("TOKEN_TWO");
+        req_nl2["overwrite"] = serde_json::json!(true);
+        let asked_nl2 = ask_secret_with(&f, req_nl2).await.unwrap();
+        assert_eq!(
+            asked_nl2["credential_id"].as_str(),
+            Some("https-api-cloudflare-com-2")
+        );
+        let id_nl2 = asked_nl2["interaction_id"].as_str().unwrap().to_string();
+        answer_secret(&f, &id_nl2, "secret", Some("val-nl-2")).await;
+
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .environment_secret_input("https-api-cloudflare-com")
+                .unwrap(),
+            "val-nl-1"
+        );
+        assert_eq!(
+            service
+                .environment_secret_input("https-api-cloudflare-com-2")
+                .unwrap(),
+            "val-nl-2"
+        );
+        assert_eq!(
+            service.environment_secret_input("密码").unwrap(),
+            "val-nl-1"
+        );
+        assert_eq!(
+            service.environment_secret_input("令牌").unwrap(),
+            "val-nl-2"
+        );
+    });
+}
+
+/// Row 2989 Q2: the card's answer tells the agent the stored `credential_id`, AND lookups using
+/// the original spelling ("maren-lind.example", "a.b", "api.token.http", "api.token.cmd") still
+/// find the exact entry for browser fill, HTTP, and commands without ever resolving to a colliding
+/// entry.
+#[test]
+fn row_2989_old_spelling_resolves_for_browser_http_and_commands_without_wrong_collision() {
+    on_kernel_stack(|| async {
+        let f = fixture("signin-old-spelling", true).await;
+        let _home = Home::new(&f, "signin-old-spelling");
+        f.begin(&f.prompt_id);
+
+        // 1. Browser sign-in card with dotted id "maren-lind.example".
+        let asked_browser = ask_secret_with(
+            &f,
+            signin_request("maren-lind.example", "https://maren-lind.example", false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            asked_browser["credential_id"].as_str(),
+            Some("maren-lind-example")
+        );
+        let browser_iid = asked_browser["interaction_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        answer_secret_with_username_result(
+            &f,
+            &browser_iid,
+            "secret",
+            Some("maren-pass"),
+            Some("maren@example"),
+        )
+        .await
+        .unwrap();
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        for lookup in ["maren-lind-example", "maren-lind.example"] {
+            let login = service
+                .browser_site_login_for_target_url(lookup, "https://maren-lind.example/login")
+                .unwrap();
+            assert_eq!(login.username(), "maren@example");
+            assert_eq!(login.password(), "maren-pass");
+        }
+
+        // 2. HTTP credential card with dotted id "api.token.http".
+        let http_req = serde_json::json!({
+            "credential": {
+                "id": "api.token.http",
+                "description": "HTTP API token",
+                "allowed_hosts": ["https://api.example.test"],
+                "allowed_uses": ["http"],
+                "injection": {"kind": "header", "name": "Authorization", "value": "Bearer ${secret}"},
+                "use_binding": {"target": {"kind": "http_header", "origin": "https://api.example.test"}}
+            },
+            "prompt": {"message": "Enter HTTP token"}
+        });
+        let asked_http = ask_secret_with(&f, http_req).await.unwrap();
+        assert_eq!(asked_http["credential_id"].as_str(), Some("api-token-http"));
+        let http_iid = asked_http["interaction_id"].as_str().unwrap().to_string();
+        answer_secret(&f, &http_iid, "secret", Some("http-secret-42")).await;
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        for lookup in ["api-token-http", "api.token.http"] {
+            let (cred, _) = service
+                .validate_http_request_target(lookup, "https://api.example.test/v1/items")
+                .unwrap();
+            assert_eq!(cred.id, "api-token-http");
+            assert!(service
+                .prepare_http_request_with_credential(crate::secret::CredentialHttpRequest {
+                    credential_id: lookup.into(),
+                    method: "GET".into(),
+                    url: "https://api.example.test/v1/items".into(),
+                    headers: std::collections::BTreeMap::new(),
+                    body_text: None,
+                    body_json: None,
+                    timeout_ms: 1000,
+                    max_response_bytes: 1024,
+                })
+                .is_ok());
+        }
+
+        // 3. Command environment card with dotted id "api.token.cmd".
+        let asked_cmd = ask_secret_with(&f, secret_request("api.token.cmd"))
+            .await
+            .unwrap();
+        assert_eq!(asked_cmd["credential_id"].as_str(), Some("api-token-cmd"));
+        let cmd_iid = asked_cmd["interaction_id"].as_str().unwrap().to_string();
+        answer_secret(&f, &cmd_iid, "secret", Some("cmd-secret-99")).await;
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        for lookup in ["api-token-cmd", "api.token.cmd"] {
+            assert_eq!(
+                service.environment_secret_input(lookup).unwrap(),
+                "cmd-secret-99"
+            );
+        }
+        let resolved_cmd_ids = f
+            .runtime
+            .resolve_entry_refs(None, ["api.token.cmd"], None)
+            .await
+            .unwrap();
+        assert_eq!(resolved_cmd_ids, vec!["api-token-cmd".to_string()]);
+
+        // 4. Collided "a.b" stored as "a-b-2" resolves "a.b" ONLY to "a-b-2", even when "a-b"
+        // has description "a.b".
+        let mut req_a = signin_request("a-b", "https://site-a.example", false);
+        req_a["credential"]["description"] = serde_json::json!("a.b");
+        let asked_a = ask_secret_with(&f, req_a).await.unwrap();
+        let id_a = asked_a["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(&f, &id_a, "secret", Some("pass-a"), Some("alice@a"))
+            .await
+            .unwrap();
+
+        let asked_b = ask_secret_with(&f, signin_request("a.b", "https://site-b.example", true))
+            .await
+            .unwrap();
+        assert_eq!(asked_b["credential_id"].as_str(), Some("a-b-2"));
+        let id_b = asked_b["interaction_id"].as_str().unwrap().to_string();
+        answer_secret_with_username_result(&f, &id_b, "secret", Some("pass-b"), Some("bob@b"))
+            .await
+            .unwrap();
+
+        let resolved_ab = f
+            .runtime
+            .resolve_entry_refs(None, ["a.b"], None)
+            .await
+            .unwrap();
+        assert_eq!(resolved_ab, vec!["a-b-2".to_string()]);
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        let login_b = service
+            .browser_site_login_for_target_url("a.b", "https://site-b.example/login")
+            .unwrap();
+        assert_eq!(login_b.username(), "bob@b");
+        assert_eq!(login_b.password(), "pass-b");
+        assert!(
+            service
+                .browser_site_login_for_target_url("a.b", "https://site-a.example/login")
+                .is_err(),
+            "collided old spelling must never resolve to site-a's entry"
+        );
+    });
+}
+
+/// Row 2989 Q3: pre-existing stored Vault entries with a dotted id remain readable, editable
+/// (Replace + Update), and deletable by the owner in the Vault, while brand-new dotted or
+/// traversal ids are still refused.
+#[test]
+fn row_2989_existing_dotted_vault_entry_stays_readable_editable_and_deletable() {
+    on_kernel_stack(|| async {
+        let f = fixture("legacy-dotted-vault", true).await;
+        let _home = Home::new(&f, "legacy-dotted-vault");
+
+        // Write a pre-existing legacy entry with a dotted id directly on disk + Vault.
+        let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let legacy_entry = crate::config::UserCredentialConfig {
+            id: "legacy.dot".into(),
+            description: Some("Legacy dotted site".into()),
+            source: crate::config::UserCredentialSourceConfig::Vault {
+                key: "legacy.dot".into(),
+            },
+            allowed_hosts: vec!["https://legacy.example".into()],
+            allowed_uses: vec![crate::config::UserCredentialUse::Browser],
+            injection: crate::config::UserCredentialInjectionConfig::Browser,
+            metadata: Some(crate::config::UserCredentialMetadataConfig {
+                use_binding: Some(crate::config::VaultUseBinding {
+                    target: crate::config::VaultUseTarget::site("https://legacy.example").unwrap(),
+                    extra_targets: Vec::new(),
+                    value_kind: crate::config::VaultValueKind::Secret,
+                }),
+                created_by_kind: Some(
+                    crate::config::vault_kind::VaultKind::Password
+                        .created_by_kind()
+                        .into(),
+                ),
+                vault_key: Some("legacy.dot".into()),
+                ..Default::default()
+            }),
+        };
+        let legacy_root = crate::credential::CharioxCredentialRegistry::user_root().unwrap();
+        let legacy_path = legacy_root.join("legacy.dot.yaml");
+        std::fs::create_dir_all(&legacy_root).unwrap();
+        std::fs::write(&legacy_path, serde_yaml::to_string(&legacy_entry).unwrap()).unwrap();
+        f.runtime
+            .home_runtime_secret_service()
+            .unwrap()
+            .set_vault_secret("legacy.dot", "legacy-pass-1")
+            .unwrap();
+
+        // Readable via registry and RuntimeSecretService.
+        assert!(registry
+            .list()
+            .unwrap()
+            .iter()
+            .any(|c| c.id == "legacy.dot"));
+        assert!(registry.get("legacy.dot").unwrap().is_some());
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url("legacy.dot", "https://legacy.example/login")
+                .unwrap(),
+            "legacy-pass-1"
+        );
+
+        let router =
+            crate::runtime::router::CommandRouter::with_interactive_capacity(f.app.clone(), 8);
+        let owner_caller = crate::runtime::command::KernelCaller::for_source(
+            &crate::runtime::command::KernelCommandSource::LocalCli,
+        )
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+        let dispatch = |tag: &str, req: crate::local::LocalDaemonRequest| {
+            let router = router.clone();
+            let caller = owner_caller.clone();
+            let tag = tag.to_string();
+            async move {
+                let cmd = crate::runtime::command::KernelCommand::from_local_request_with_caller(
+                    &tag,
+                    crate::runtime::command::KernelCommandSource::LocalCli,
+                    caller,
+                    None,
+                    None,
+                    &req,
+                );
+                router.dispatch(cmd, req).await
+            }
+        };
+
+        // 1. Owner Vault Reveal.
+        let revealed = dispatch(
+            "legacy-reveal",
+            crate::local::LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Reveal {
+                id: "legacy.dot".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        match revealed {
+            crate::local::LocalDaemonResponse::OwnerVault {
+                result: crate::local::OwnerVaultResult::Revealed { id, value, .. },
+            } => {
+                assert_eq!(id, "legacy.dot");
+                assert_eq!(value.expose_secret(), "legacy-pass-1");
+            }
+            other => panic!("unexpected reveal response: {other:?}"),
+        }
+
+        // 2. Owner Vault Replace.
+        dispatch(
+            "legacy-replace",
+            crate::local::LocalDaemonRequest::OwnerVault(
+                crate::local::OwnerVaultRequest::Replace {
+                    id: "legacy.dot".into(),
+                    value: crate::local::VaultPassphrase::new("legacy-pass-2"),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.runtime
+                .home_runtime_secret_service()
+                .unwrap()
+                .browser_secret_input_for_target_url("legacy.dot", "https://legacy.example/login")
+                .unwrap(),
+            "legacy-pass-2"
+        );
+
+        // 3. Owner Vault Update (rebind site).
+        dispatch(
+            "legacy-update",
+            crate::local::LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Update {
+                id: "legacy.dot".into(),
+                kind: "Password".into(),
+                use_binding: crate::config::VaultUseBinding {
+                    target: crate::config::VaultUseTarget::site("https://legacy-v2.example")
+                        .unwrap(),
+                    extra_targets: Vec::new(),
+                    value_kind: crate::config::VaultValueKind::Secret,
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let service = f.runtime.home_runtime_secret_service().unwrap();
+        assert_eq!(
+            service
+                .browser_secret_input_for_target_url(
+                    "legacy.dot",
+                    "https://legacy-v2.example/login"
+                )
+                .unwrap(),
+            "legacy-pass-2"
+        );
+        assert!(service
+            .browser_secret_input_for_target_url("legacy.dot", "https://legacy.example/login")
+            .is_err());
+
+        // 4. Owner Vault Delete.
+        dispatch(
+            "legacy-delete",
+            crate::local::LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Delete {
+                id: "legacy.dot".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(registry.get("legacy.dot").unwrap().is_none());
+        assert!(!legacy_path.exists());
+
+        // 5. Brand-new dotted id and traversal id are still refused on direct upsert / lookup.
+        let mut brand_new_dotted = legacy_entry;
+        brand_new_dotted.id = "brand.new.dot".into();
+        assert!(registry.upsert(brand_new_dotted).is_err());
+        assert!(registry.get("../escape").is_err());
+    });
+}

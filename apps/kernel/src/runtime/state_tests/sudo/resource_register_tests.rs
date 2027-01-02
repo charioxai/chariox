@@ -337,6 +337,7 @@ async fn resource_register_http_revoke_uses_vault_and_never_echoes_response() {
             vault_key: Some("service-revoke-key".into()),
             updated_at_ms: Some(42),
             copied_from: None,
+            requested_id: None,
         }),
     };
     f.state

@@ -360,9 +360,17 @@ impl KernelRuntimeState {
         let entries: Vec<super::vault_command::entry_ref::EntryName> = service
             .list_handles()
             .into_iter()
-            .map(|handle| super::vault_command::entry_ref::EntryName {
-                id: handle.id,
-                description: handle.description,
+            .map(|handle| {
+                let requested_id = service
+                    .credential(&handle.id)
+                    .ok()
+                    .and_then(|c| c.metadata.as_ref())
+                    .and_then(|m| m.requested_id.clone());
+                super::vault_command::entry_ref::EntryName {
+                    id: handle.id,
+                    description: handle.description,
+                    requested_id,
+                }
             })
             .collect();
         let requested_ref = args.credential_id.clone();
@@ -376,6 +384,7 @@ impl KernelRuntimeState {
                 ))
             })?
             .clone();
+        args.credential_id = credential.id.clone();
         let is_payment_card = credential
             .metadata
             .as_ref()
