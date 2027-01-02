@@ -4,6 +4,10 @@
 // chunk) both draw, so the panel looks the same before and after its chunk is in and nothing moves when it takes over.
 import { memo, type ReactNode } from "react"
 import { assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { OpenArea } from "../../design-system/OpenArea.js"
+import { SearchInput } from "../../design-system/SearchInput.js"
+import { SettingButton } from "../../design-system/SettingButton.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
@@ -57,15 +61,15 @@ export const PanelTop = memo(function PanelTop({ width, pinned, search, onSearch
 }) {
   return (
     <div className="agents-top">
-      {onBack ? <ActionControl action="panel.open"><button type="button" className="agents-tool" data-start-back aria-label="Back" onClick={onBack}><Icon name="chevron" /></button></ActionControl> : null}
+      {onBack ? <ActionControl action="panel.open"><ToolbarButton className="agents-tool" data-start-back label="Back" onClick={onBack}><Icon name="chevron" /></ToolbarButton></ActionControl> : null}
       <label className="agents-search">
         <Icon name="search" />
-        <input type="search" aria-label="Search agents, Rooms and conversations" placeholder={width === "compact" ? "Search agents, messages" : "Search agents, Rooms and conversations"} value={search} readOnly={!onSearch}
+        <SearchInput aria-label="Search agents, Rooms and conversations" placeholder={width === "compact" ? "Search agents, messages" : "Search agents, Rooms and conversations"} value={search} readOnly={!onSearch}
           onInput={event => onSearch?.(event.currentTarget.value)}
           onKeyDown={event => { if (event.key === "Escape" && search && onSearch) { event.preventDefault(); event.stopPropagation(); onSearch("") } }} />
       </label>
-      <ActionControl action="panel.pin"><button type="button" className={`agents-tool${pinned ? " on" : ""}`} data-action="pin-panel" aria-pressed={pinned} aria-label={pinned ? "Unpin the agents panel" : "Pin the agents panel"} data-tooltip={pinned ? "Unpin" : "Pin: keep the panel open"} onClick={onPin}><Icon name="pin" /></button></ActionControl>
-      <ActionControl action="panel.width"><button type="button" className="agents-tool" data-action="panel-width" aria-label={width === "compact" ? "Expand the agents panel" : "Make the agents panel compact"} data-tooltip={width === "compact" ? "Expand" : "Compact"} onClick={onWidth}><Icon name={width === "compact" ? "expand" : "collapse"} /></button></ActionControl>
+      <ActionControl action="panel.pin"><ToolbarButton className={`agents-tool${pinned ? " on" : ""}`} data-action="pin-panel" aria-pressed={pinned} label={pinned ? "Unpin the agents panel" : "Pin the agents panel"} data-tooltip={pinned ? "Unpin" : "Pin: keep the panel open"} onClick={onPin}><Icon name="pin" /></ToolbarButton></ActionControl>
+      <ActionControl action="panel.width"><ToolbarButton className="agents-tool" data-action="panel-width" label={width === "compact" ? "Expand the agents panel" : "Make the agents panel compact"} data-tooltip={width === "compact" ? "Expand" : "Compact"} onClick={onWidth}><Icon name={width === "compact" ? "expand" : "collapse"} /></ToolbarButton></ActionControl>
     </div>
   )
 })
@@ -74,20 +78,20 @@ export const PanelTop = memo(function PanelTop({ width, pinned, search, onSearch
 export const CompactFilter = memo(function CompactFilter({ summary, chosen, group, open = false, onClick }: { readonly summary: string; readonly chosen: boolean; readonly group: AgentsPanelGroup; readonly open?: boolean; readonly onClick?: (event: React.MouseEvent<HTMLElement>) => void }) {
   return (
     <ActionControl action="panel.filter">
-      <button type="button" className={`prompt-setting agents-filter agents-filter-all${chosen ? " set" : ""}`} data-filter="Filters" aria-haspopup="menu" aria-expanded={open} onClick={onClick}>
+      <SettingButton className={`agents-filter agents-filter-all${chosen ? " set" : ""}`} data-filter="Filters" aria-haspopup="menu" aria-expanded={open} onClick={onClick}>
         <span className="agents-filter-label">Filter</span><span className="agents-filter-value agents-filter-summary">{summary}</span>
         <span className="agents-filter-label agents-filter-by">Group by</span><span className="agents-filter-value">{groupLabel[group]}</span><Icon name="chevron" />
-      </button>
+      </SettingButton>
     </ActionControl>
   )
 })
 
 /** A section's title with its count; collapsible sections (status groups and Hidden) toggle with a chevron; a Room's or Project's title opens it. */
 export const SectionTitle = memo(function SectionTitle({ label, count, hidden, collapsible = false, collapsed, onToggle, openKind, onWarm, onOpen }: { readonly label: string; readonly count: number; readonly hidden: boolean | undefined; readonly collapsible?: boolean; readonly collapsed: boolean | undefined; readonly onToggle?: () => void; readonly openKind?: "room" | "project" | undefined; readonly onWarm?: (() => void) | undefined; readonly onOpen?: () => void }) {
-  if (hidden) return <ActionControl action="panel.hidden"><button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button></ActionControl>
-  if (collapsible) return <ActionControl action="panel.group"><button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button></ActionControl>
-  if (openKind === "project") return <ActionControl action="project.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
-  if (openKind === "room") return <ActionControl action="room.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onPointerEnter={onWarm} onPointerDown={onWarm} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
+  if (hidden) return <ActionControl action="panel.hidden"><OpenArea className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></OpenArea></ActionControl>
+  if (collapsible) return <ActionControl action="panel.group"><OpenArea className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></OpenArea></ActionControl>
+  if (openKind === "project") return <ActionControl action="project.open"><OpenArea className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></OpenArea></ActionControl>
+  if (openKind === "room") return <ActionControl action="room.open"><OpenArea className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onPointerEnter={onWarm} onPointerDown={onWarm} onClick={onOpen}><span>{label}</span><small>{count}</small></OpenArea></ActionControl>
   return <span className="agents-section-title"><span>{label}</span><small>{count}</small></span>
 })
 
@@ -107,7 +111,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
   const inlineRoute = !row.worktree && routeChip !== null
   return (
     <div className={`room-agent-item has-agent-menu agents-item${menuOpen ? " menu-open" : ""}`} data-match-below={matchBelow ? "true" : undefined}>
-      <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onPointerEnter={onWarm} onPointerDown={onWarm} onClick={onOpen}>
+      <ActionControl action="room.open"><OpenArea className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={personAgentKey(row)} data-status={dot} data-waiting-line={waitText ? "true" : undefined} aria-pressed={active} onPointerEnter={onWarm} onPointerDown={onWarm} onClick={onOpen}>
         <span className="room-agent-content agents-cell-agent">
           <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
           {waitText ? <small className="agents-wait-line" data-agent-wait={personAgentKey(row)} data-tooltip={waitText} data-tooltip-overflow>{waitText}</small> : null}
@@ -118,10 +122,10 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
           {!inlineRoute ? routeChip : null}
         </span>
         {columns}
-      </button></ActionControl>
+      </OpenArea></ActionControl>
       {/* The Room panel's dots (room-agent-rows.tsx): it takes the time's place on hover and opens the row's menu. */}
-      <ActionControl action="agent.setting"><button type="button" className="room-agent-menu-trigger" data-action="room-agent-menu" aria-label={`Options for ${row.name}`} aria-haspopup="menu" aria-expanded={menuOpen}
-        onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onMenu?.(event.currentTarget) }}><Icon name="more-vertical" /></button></ActionControl>
+      <ActionControl action="agent.setting"><ToolbarButton className="room-agent-menu-trigger" data-action="room-agent-menu" label={`Options for ${row.name}`} aria-haspopup="menu" aria-expanded={menuOpen}
+        onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onMenu?.(event.currentTarget) }}><Icon name="more-vertical" /></ToolbarButton></ActionControl>
     </div>
   )
 })
@@ -156,9 +160,8 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
       <header className="agents-assistants-head">
         <span className="agents-section-title"><span>Assistants</span>{totalCount !== null ? <small>{totalCount}</small> : null}</span>
         <span className="agents-assistants-actions">
-          <button
-            type="button"
-            className={`prompt-setting assistants-machine-chip${machineFiltered ? " set" : ""}`}
+          <SettingButton
+            className={`assistants-machine-chip${machineFiltered ? " set" : ""}`}
             data-assistants-machine-filter
             aria-label={`Filter assistants by machine: ${machineLabel}`}
             aria-haspopup="menu"
@@ -167,17 +170,16 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
           >
             <MachineName name={machineLabel} className="assistants-machine-chip-value" />
             <Icon name="chevron" />
-          </button>
-          <button
-            type="button"
+          </SettingButton>
+          <ToolbarButton
             className="agents-section-action"
             data-action="new-assistant"
-            aria-label="New assistant"
+            label="New assistant"
             data-tooltip="New assistant"
             onClick={onCreate}
           >
             <Icon name="plus" />
-          </button>
+          </ToolbarButton>
         </span>
       </header>
       {rows.length > 0 ? (
@@ -189,7 +191,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
             const menuOpen = hasMenu && menuKey === key
             return (
               <div key={key} className={`room-agent-item${hasMenu ? " has-agent-menu" : ""}${menuOpen ? " menu-open" : ""}`}>
-                <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row assistant-menu-row${active ? " active" : ""}`} data-assistant={key} data-status={dot} aria-pressed={active} onClick={() => onOpen?.(row)}>
+                <OpenArea className={`inner-list-row nav-row nav-row-compact room-agent-row assistant-menu-row${active ? " active" : ""}`} data-assistant={key} data-status={dot} aria-pressed={active} onClick={() => onOpen?.(row)}>
                   <span className="room-agent-content">
                     <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}>
                       <span className="assistant-menu-name">
@@ -209,21 +211,20 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
                     </span>
                   </span>
-                </button>
+                </OpenArea>
                 {hasMenu ? (
-                  <button
-                    type="button"
+                  <ToolbarButton
                     className="room-agent-menu-trigger"
                     data-action="assistant-row-menu"
                     data-assistant-menu-for={key}
-                    aria-label={`Options for ${row.name}`}
+                    label={`Options for ${row.name}`}
                     aria-haspopup="menu"
                     aria-expanded={menuOpen}
                     onPointerDown={event => event.stopPropagation()}
                     onClick={event => { event.stopPropagation(); onMenu(row, event.currentTarget) }}
                   >
                     <Icon name="more-vertical" />
-                  </button>
+                  </ToolbarButton>
                 ) : null}
               </div>
             )
@@ -241,9 +242,8 @@ export const RoomsSectionHeader = memo(function RoomsSectionHeader({ count, onNe
   return (
     <div className="agents-rooms-head">
       <span className="agents-section-title"><span>Room agents</span><small>{count}</small></span>
-      <button
-        type="button"
-        className="prompt-setting agents-new-room"
+      <SettingButton
+        className="agents-new-room"
         data-action="open-new-room"
         aria-label="New Room"
         data-tooltip="New Room"
@@ -251,7 +251,7 @@ export const RoomsSectionHeader = memo(function RoomsSectionHeader({ count, onNe
       >
         <Icon name="plus" />
         <span>New Room</span>
-      </button>
+      </SettingButton>
     </div>
   )
 })
