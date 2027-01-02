@@ -207,6 +207,10 @@ impl DaemonApp {
         self.reconcile_restored_usage_limit_stops()?;
         self.recover_pending_slice_backup_restores()?;
         self.reconcile_slice_backup_restore_acknowledgements()?;
+        // Restore room environments BEFORE workflow normalization and set-aside access closure
+        // so any damaged room_environment row is already recorded in startup_set_aside for all
+        // downstream preservation and reconciliation gates.
+        self.sessions.write().restore_room_environments()?;
         self.restore_normalized_workflow_runtime_state()?;
         // Admission receipts survive completed prompts, stale session events
         // and snapshots captured before the live projection caught up.
@@ -242,7 +246,6 @@ impl DaemonApp {
                 &self.sessions.read().store().list(),
             );
         }
-        self.sessions.write().restore_room_environments()?;
         if default_named_agents > 0 && !self.durable_state.has_startup_set_aside_records() {
             // Later renames are saved per agent, so the names given above must
             // be saved now or a restart would number the unnamed agents again.
@@ -283,6 +286,20 @@ impl DaemonApp {
                 continue;
             }
             if let Ok(before) = self.sessions.get_session(&room_id) {
+                for publication in before.workflow_publications() {
+                    set_aside.record_workflow_hot_entity(&room_id, "publication", publication.id());
+                }
+                for publication_id in before
+                    .durable_workflow_hot_state()
+                    .workflow_publication_snapshots
+                    .keys()
+                {
+                    set_aside.record_workflow_hot_entity(
+                        &room_id,
+                        "publication_snapshot",
+                        publication_id,
+                    );
+                }
                 let mut after = before.clone();
                 after.close_extra_access_for_set_aside_record();
                 set_aside.record_preserved_room_access_diff(&before, &after);
@@ -325,9 +342,6 @@ impl DaemonApp {
         if !self.durable_state.has_startup_set_aside_records() {
             return;
         }
-        // Re-run access closure after `restore_room_environments()` so any Room whose
-        // environment row was found damaged there also closes extra access in memory.
-        self.close_startup_set_aside_room_access();
         let snapshot = self.durable_state.startup_set_aside().snapshot();
         for (room_id, info) in snapshot.affected_rooms {
             if !self.sessions.has_session(&room_id) {
@@ -1023,15 +1037,25 @@ impl DaemonApp {
             // Normalized runs override the full snapshot at the next startup
             // and feed durable task/goal observers. Commit the recovery outcome
             // there too, so an orphan cannot return as Running after each restart.
-            // Never abort kernel startup because one Room's reconciliation cannot
-            // be saved: keep its reconciled state open in memory and continue.
+            // Isolate only startup set-aside preservation refusals so one set-aside
+            // Room cannot abort kernel startup; real storage/I/O errors still propagate.
             if let Err(error) = self
                 .durable_state
                 .persist_workflow_runtime_transition(&session, "kernel_restart_reconciled")
             {
+                let is_set_aside_refusal = matches!(
+                    &error,
+                    DaemonError::LocalTransport {
+                        operation: "durable_state.persist_workflow_runtime_transition",
+                        message,
+                    } if message.contains("set aside at startup")
+                );
+                if !is_set_aside_refusal {
+                    return Err(error);
+                }
                 crate::logging::warn_with_fields(
                     "durable_state.restore",
-                    "could not persist reconciled runtime state after kernel restart; keeping reconciled in-memory state",
+                    "could not persist reconciled runtime state for set-aside Room after kernel restart; keeping reconciled in-memory state",
                     serde_json::json!({
                         "session_id": session.id(),
                         "error": error.to_string(),

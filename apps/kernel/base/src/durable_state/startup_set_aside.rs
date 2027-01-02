@@ -81,6 +81,7 @@ pub struct PreservedRoomAccess {
     pub removed_members: Vec<serde_json::Value>,
     pub removed_invites: Vec<serde_json::Value>,
     pub removed_workflow_publications: Vec<serde_json::Value>,
+    pub removed_workflow_publication_snapshots: BTreeMap<String, serde_json::Value>,
 }
 
 impl PreservedRoomAccess {
@@ -88,6 +89,7 @@ impl PreservedRoomAccess {
         self.removed_members.is_empty()
             && self.removed_invites.is_empty()
             && self.removed_workflow_publications.is_empty()
+            && self.removed_workflow_publication_snapshots.is_empty()
     }
 }
 
@@ -460,11 +462,27 @@ impl StartupSetAsideStore {
             after_val.get("workflow_publications"),
             publication_key,
         );
+        let after_snapshot_keys: std::collections::BTreeSet<&str> = after_val
+            .get("workflow_publication_snapshots")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flat_map(|map| map.keys().map(String::as_str))
+            .collect();
+        let removed_workflow_publication_snapshots: BTreeMap<String, serde_json::Value> =
+            before_val
+                .get("workflow_publication_snapshots")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flat_map(|map| map.iter())
+                .filter(|(key, _)| !after_snapshot_keys.contains(key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
         let preserved = PreservedRoomAccess {
             owner_user_id: before.owner_user_id().to_string(),
             removed_members,
             removed_invites,
             removed_workflow_publications,
+            removed_workflow_publication_snapshots,
         };
         if preserved.is_empty() {
             return;
@@ -491,6 +509,12 @@ impl StartupSetAsideStore {
                     preserved.removed_workflow_publications,
                     publication_key,
                 );
+                for (pid, snap) in preserved.removed_workflow_publication_snapshots {
+                    existing
+                        .removed_workflow_publication_snapshots
+                        .entry(pid)
+                        .or_insert(snap);
+                }
             }
             None => {
                 guard
@@ -766,6 +790,9 @@ impl StartupSetAsideStore {
                         access.removed_workflow_publications.retain(|item| {
                             publication_key(item).as_deref() != Some(publication_id.as_str())
                         });
+                        access
+                            .removed_workflow_publication_snapshots
+                            .remove(&publication_id);
                         if access.is_empty() {
                             guard.preserved_room_access.remove(&session_id);
                         }
@@ -774,6 +801,7 @@ impl StartupSetAsideStore {
                 PreservedMutation::ClearRoomRemovedWorkflowPublications { session_id } => {
                     if let Some(access) = guard.preserved_room_access.get_mut(&session_id) {
                         access.removed_workflow_publications.clear();
+                        access.removed_workflow_publication_snapshots.clear();
                         if access.is_empty() {
                             guard.preserved_room_access.remove(&session_id);
                         }
@@ -1270,6 +1298,47 @@ fn merge_preserved_session_object(
                     .or_insert_with(|| serde_json::Value::Array(Vec::new()));
                 if let Some(items) = incoming_pubs.as_array_mut() {
                     items.extend(to_append);
+                }
+            }
+        }
+    }
+
+    // Workflow publication snapshots: mirror workflow_publications preservation so legacy
+    // session.updated writes keep paired publication snapshots intact on disk.
+    if !access.removed_workflow_publication_snapshots.is_empty() {
+        if reason.is_some_and(is_publication_removal_reason) && removed_publication_id.is_none() {
+            mutations.push(PreservedMutation::ClearRoomRemovedWorkflowPublications {
+                session_id: id.clone(),
+            });
+        } else {
+            let existing_keys: std::collections::BTreeSet<String> = session_obj
+                .get("workflow_publication_snapshots")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flat_map(|map| map.keys().cloned())
+                .collect();
+            let mut to_insert = Vec::new();
+            for (pid, snap) in &access.removed_workflow_publication_snapshots {
+                if removed_publication_id == Some(pid.as_str()) {
+                    continue;
+                }
+                if existing_keys.contains(pid) {
+                    mutations.push(PreservedMutation::RemoveRoomWorkflowPublication {
+                        session_id: id.clone(),
+                        publication_id: pid.clone(),
+                    });
+                    continue;
+                }
+                to_insert.push((pid.clone(), snap.clone()));
+            }
+            if !to_insert.is_empty() {
+                let incoming_snaps = session_obj
+                    .entry("workflow_publication_snapshots".to_string())
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if let Some(map) = incoming_snaps.as_object_mut() {
+                    for (pid, snap) in to_insert {
+                        map.entry(pid).or_insert(snap);
+                    }
                 }
             }
         }

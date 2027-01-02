@@ -3213,3 +3213,163 @@ fn damaged_preserved_terminal_run_from_snapshot_does_not_fail_startup_reconcilia
         .expect("damaged run row must remain untouched on disk");
     assert_eq!(raw_run, "{\"corrupt_terminal_run\":true}");
 }
+
+#[test]
+fn damaged_room_environment_preserves_healthy_publication_pair_across_workflow_write() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, pub_id, orig_pub_json, orig_snap_json) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "env-damage-pub-pair",
+                "env-damage-pub-pair",
+            ))
+            .unwrap();
+        let room_id = room.id().to_string();
+        let agent_id = agent.id().to_string();
+
+        let wf = app
+            .sessions_mut()
+            .create_workflow(&room_id, Some("env-pub-wf".into()))
+            .unwrap();
+        let node = app
+            .sessions_mut()
+            .add_workflow_node(&room_id, wf.id(), &agent_id)
+            .unwrap();
+        let mut session = app.sessions().get_session(&room_id).unwrap();
+        session
+            .workflow_mut(wf.id())
+            .unwrap()
+            .node_mut(node.id())
+            .unwrap()
+            .set_can_complete_workflow_run(true);
+        app.sessions().restore_session(session);
+        let endpoint = app
+            .sessions_mut()
+            .create_workflow_endpoint(&room_id, wf.id(), node.id(), Some("main".into()))
+            .unwrap();
+        let publication = app
+            .sessions_mut()
+            .create_workflow_publication_idempotent(
+                &room_id,
+                wf.id(),
+                endpoint.id(),
+                None,
+                None,
+                Some("default".into()),
+                Some("healthy-pub-env-damage".into()),
+                Some("event_based".into()),
+                None,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![agent.clone()],
+                "local".into(),
+            )
+            .unwrap();
+        let session = app.sessions().get_session(&room_id).unwrap();
+        store
+            .persist_workflow_runtime_transition(&session, "create_pub_before_env_damage")
+            .unwrap();
+
+        let conn = Connection::open(config.durable_state_path()).unwrap();
+        let orig_pub: String = conn
+            .query_row(
+                "SELECT payload_json FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND entity_kind = 'publication' AND entity_id = ?3",
+                rusqlite::params![&config.daemon_id, &room_id, publication.id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orig_snap: String = conn
+            .query_row(
+                "SELECT payload_json FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND entity_kind = 'publication_snapshot' AND entity_id = ?3",
+                rusqlite::params![&config.daemon_id, &room_id, publication.id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (room_id, publication.id().to_string(), orig_pub, orig_snap)
+    };
+
+    // Corrupt ONLY durable_room_environments for this Room.
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    conn.execute(
+        "INSERT INTO durable_room_environments (owner_id, session_id, payload_json)
+         VALUES (?1, ?2, '{corrupt-environment')",
+        rusqlite::params![&config.daemon_id, &room_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Start (degraded): extra access closes in memory, then a sibling workflow write runs.
+    let mut app = DaemonApp::bootstrap(config.clone())
+        .expect("startup succeeds with damaged room_environment and healthy publication pair");
+    let room = app.sessions().get_session(&room_id).unwrap();
+    assert!(room.workflow_publications().is_empty());
+    assert!(room
+        .durable_workflow_hot_state()
+        .workflow_publication_snapshots
+        .is_empty());
+
+    app.sessions_mut()
+        .create_workflow(&room_id, Some("sibling-after-env-damage".into()))
+        .unwrap();
+    let updated = app.sessions().get_session(&room_id).unwrap();
+    app.durable_state_store()
+        .persist_workflow_runtime_transition(&updated, "sibling_write_after_env_damage")
+        .expect("sibling workflow write must preserve healthy publication pair on disk");
+
+    // Also verify ordinary session.updated preserves workflow_publication_snapshots in event payload.
+    let seq = app
+        .durable_state_store()
+        .append_event(
+            "session.updated",
+            Some(room_id.clone()),
+            json!({ "session": &updated, "reason": "room_renamed" }),
+        )
+        .unwrap()
+        .sequence;
+    let written_event: serde_json::Value =
+        serde_json::from_str(&raw_event_payload(&config.durable_state_path(), seq).unwrap())
+            .unwrap();
+    assert!(
+        written_event["session"]["workflow_publication_snapshots"]
+            .get(&pub_id)
+            .is_some(),
+        "ordinary session.updated on access-closed Room must preserve workflow_publication_snapshots"
+    );
+
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let pub_row: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2
+               AND entity_kind = 'publication' AND entity_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &pub_id],
+            |r| r.get(0),
+        )
+        .expect("publication row must stay untouched on disk after sibling workflow write");
+    assert_eq!(pub_row, orig_pub_json);
+    let snap_row: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2
+               AND entity_kind = 'publication_snapshot' AND entity_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &pub_id],
+            |r| r.get(0),
+        )
+        .expect(
+            "publication_snapshot row must stay untouched on disk after sibling workflow write",
+        );
+    assert_eq!(snap_row, orig_snap_json);
+}
