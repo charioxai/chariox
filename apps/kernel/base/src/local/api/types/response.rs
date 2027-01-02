@@ -568,6 +568,8 @@ pub enum LocalDaemonResponse {
         agents: Vec<SessionHistoryOutlineAgent>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notices: Vec<SessionHistoryPageEntry>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remaining_agent_ids: Vec<String>,
     },
     SessionHistoryBlobContent { blob_id: String, entries: Vec<SessionHistoryPageEntry>, },
     SessionHistoryBlobContents { blobs: Vec<SessionHistoryBlobContentPage>, },

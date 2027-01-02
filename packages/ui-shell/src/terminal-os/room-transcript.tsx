@@ -110,7 +110,7 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
     host.addEventListener("copy", all, true)
     return () => { host.removeEventListener(PANE_COMPLETE, all); host.removeEventListener("copy", all, true) }
   }, [whole])
-  const showStart = !transcript.cursor && !transcript.partial
+  const showStart = !transcript.cursor && !transcript.partial && !transcript.error
   const leadingNotices = useMemo(() => {
     const byIndex = new Map<number, SessionHistoryPageEntry>()
     for (const notice of roomNotices ?? []) byIndex.set(notice.entry_index, notice)
@@ -146,6 +146,7 @@ export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript
   const ownUsageControls = readOnly ? undefined : usageLimitControls
   return <PaneMentionContext.Provider value={context}><PaneOpenRowsContext.Provider value={session}>
     {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${dayAndClockTime(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
+    {transcript.error ? <div className="ap-error-final" role="alert" data-transcript-error><p>{transcript.error}</p><PaneButton onClick={() => void (transcript.error?.startsWith("Could not load earlier turns:") ? session.pageOlder(agentId) : session.refreshHistory([agentId]))}>Try again</PaneButton></div> : null}
     {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <div key={entry.key} data-entry-key={entry.key} className="ap-error-final" role="alert"><p>{entry.text}</p></div> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
     {whole ? null : <span hidden ref={mark} data-transcript-progress />}
     {transcript.turns.map(turn => {

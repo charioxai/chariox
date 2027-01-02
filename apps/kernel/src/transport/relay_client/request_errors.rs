@@ -259,6 +259,7 @@ pub(super) fn relay_request_kind(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::ListSessions(_) => "session.list",
         LocalDaemonRequest::CreateSession(_) => "session.create",
         LocalDaemonRequest::AttachToSession(_) => "session.attach",
+        LocalDaemonRequest::AttachSessionView(_) => "session.view.attach",
         LocalDaemonRequest::OwnerView(_) => "owner_view",
         LocalDaemonRequest::GetSessionState(_) => "session.state.get",
         LocalDaemonRequest::ListFinishedRoomWork(_) => "session.work.finished.list",

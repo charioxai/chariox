@@ -44,7 +44,7 @@ test("row 1477 blocker #2: unfetched member agent stays undefined until its hist
           attachment: { id: "att-1", session_id: "r1" },
           state: sessionState({ activity: { a1: { status: "working", working: true, prompt_status: "running", active_prompt_count: 1, queued_prompt_count: 0, unread_idle_output: false } } }),
           // Kernel initial view omits a1 even though room has only 1 working agent
-          history: { SessionHistoryOutline: { agents: [] } },
+          history: { SessionHistoryOutline: { agents: [], remaining_agent_ids: ["a1"] } },
         },
       }
     }

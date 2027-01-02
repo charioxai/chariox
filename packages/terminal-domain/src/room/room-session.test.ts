@@ -3191,7 +3191,8 @@ function largeRoom(preferred?: string) {
     if ("AttachSessionView" in request) {
       attachAsked = (request.AttachSessionView as { preferred_agent_id: unknown }).preferred_agent_id
       const group = attachAsked === "a8" ? ids.slice(6) : ids.slice(0, 6)
-      return { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: { SessionHistoryOutline: { agents: group.map(agentOutline) } } } }
+      const remaining = ids.filter(id => !group.includes(id))
+      return { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: { SessionHistoryOutline: { agents: group.map(agentOutline), remaining_agent_ids: remaining } } } }
     }
     if ("GetSessionHistoryOutline" in request) return { SessionHistoryOutline: { agents: (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids.map(agentOutline) } }
     return "GetSessionState" in request ? roomState : "ListKernelAccessGrants" in request ? link.accessReply : {}
@@ -3232,7 +3233,7 @@ test("a Room of eight agents opened on agent 8 opens while its event subscriptio
   const ids = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"]
   const agentOutline = (id: string) => ({ agent_id: id, turns: [turn(`${id}-t`, 10, `answer of ${id}`)], next_cursor: null })
   const roomState = recordedSessionStateReply({ session: { id: "r1", agents: ids.map(id => ({ id, alias: id })) }, agent_activity: { a8: { unread_idle_output: true } } })
-  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: { SessionHistoryOutline: { agents: ids.slice(6).map(agentOutline) } } } }
+  link.answer = request => "AttachSessionView" in request ? { SessionViewAttached: { attachment: { id: "attachment", session_id: "r1" }, state: roomState, history: { SessionHistoryOutline: { agents: ids.slice(6).map(agentOutline), remaining_agent_ids: ids.slice(0, 6) } } } }
     : "GetSessionHistoryOutline" in request ? { SessionHistoryOutline: { agents: (request.GetSessionHistoryOutline as { agent_ids: string[] }).agent_ids.map(agentOutline) } }
     : "GetSessionState" in request ? roomState : "ListKernelAccessGrants" in request ? link.accessReply : {}
   const room = startRoomSession({ kernelId: link.kernelId, roomId: "r1", openKernelLink: () => link, preferredAgentId: "a8", acknowledge: async () => ({ acknowledged: true }) })
