@@ -67,4 +67,39 @@ test("InfoPopover opens on click/focus, keeps link reachable by Tab, and closes 
   })
   await settle()
   assert.ok(document.querySelector("[data-info-popover]") === null, "outside pointerdown closes popover")
+
+  // Forward Tab from the last focusable element inside the portaled panel closes the popover
+  // and returns focus to trigger without preventing default so native Tab advances to the next control.
+  await act(async () => { trigger.click() })
+  await settle()
+  const linkAgain = document.querySelector<HTMLAnchorElement>("[data-info-popover] a")!
+  let tabEvent!: KeyboardEvent
+  await act(async () => {
+    linkAgain.focus()
+    tabEvent = new window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })
+    linkAgain.dispatchEvent(tabEvent)
+  })
+  await settle()
+  assert.equal(tabEvent.defaultPrevented, false, "forward Tab is not prevented so focus continues from trigger")
+  assert.ok(document.querySelector("[data-info-popover]") === null, "forward Tab from last focusable closes popover")
+  assert.ok(document.activeElement === trigger, "forward Tab returns focus to trigger for native DOM-order continuation")
+
+  // Escape while trigger is already focused closes without disarming the next focus open.
+  await act(async () => {
+    outside.focus()
+    trigger.focus()
+  })
+  await settle()
+  assert.ok(document.querySelector("[data-info-popover]"), "focusing trigger opens popover")
+  await act(async () => {
+    document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  })
+  await settle()
+  assert.ok(document.querySelector("[data-info-popover]") === null, "Escape while trigger focused closes popover")
+  await act(async () => {
+    outside.focus()
+    trigger.focus()
+  })
+  await settle()
+  assert.ok(document.querySelector("[data-info-popover]"), "next focus after Escape still opens popover")
 })

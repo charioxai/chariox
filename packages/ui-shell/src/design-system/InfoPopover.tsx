@@ -109,9 +109,11 @@ export const InfoPopover = memo(function InfoPopover({
       if (event.key === "Escape") {
         event.stopPropagation()
         cancelClose()
-        suppressFocusOpenRef.current = true
+        if (document.activeElement !== triggerRef.current) {
+          suppressFocusOpenRef.current = true
+          triggerRef.current?.focus()
+        }
         setOpen(false)
-        triggerRef.current?.focus()
       }
     }
     document.addEventListener("pointerdown", onPointerDown, true)
@@ -209,10 +211,19 @@ export const InfoPopover = memo(function InfoPopover({
             setOpen(false)
           }}
           onKeyDown={event => {
-            if (event.key === "Tab" && event.shiftKey) {
-              const focusables = panelRef.current?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])')
-              if (focusables && focusables.length > 0 && event.target === focusables[0]) {
-                event.preventDefault()
+            if (event.key !== "Tab") return
+            const focusables = panelRef.current?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])')
+            if (!focusables || focusables.length === 0) return
+            if (event.shiftKey && event.target === focusables[0]) {
+              event.preventDefault()
+              if (document.activeElement !== triggerRef.current) {
+                suppressFocusOpenRef.current = true
+                triggerRef.current?.focus()
+              }
+            } else if (!event.shiftKey && event.target === focusables[focusables.length - 1]) {
+              cancelClose()
+              setOpen(false)
+              if (document.activeElement !== triggerRef.current) {
                 suppressFocusOpenRef.current = true
                 triggerRef.current?.focus()
               }
