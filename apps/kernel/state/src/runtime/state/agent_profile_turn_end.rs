@@ -200,43 +200,51 @@ impl KernelRuntimeState {
             StagedOutcome::TurnEndedNoPending(committed) => return Ok(Some(committed)),
             StagedOutcome::TurnEndedWithPending(current) => {
                 // The turn finished while `pending_profile` was being written to disk.
-                // Settle it directly so `pending_profile` is never left stranded on an idle
-                // agent blocking prompt admission if an immediate fallthrough would fail.
+                // Settle it directly against a fresh session snapshot so `pending_profile`
+                // is never left stranded on an idle agent blocking prompt admission if an
+                // immediate fallthrough would fail.
                 let owned_settle = owned.clone();
-                let session_settle = session.clone();
+                let settle_session_id = session.id().to_string();
                 let settle_agent_id = agent_id.to_string();
-                tokio::task::spawn_blocking(move || {
-                    owned_settle.apply_agent_profile_after_turn(&session_settle, &settle_agent_id)
+                let applied = tokio::task::spawn_blocking(move || {
+                    let fresh_session =
+                        owned_settle.session_store.get_session(&settle_session_id)?;
+                    owned_settle.apply_agent_profile_after_turn(&fresh_session, &settle_agent_id)
                 })
                 .await
                 .map_err(|error| DaemonError::LocalTransport {
                     operation: "apply pending agent profile after turn",
                     message: format!("pending profile settlement task failed: {error}"),
                 })??;
-                self.resume_idle_agent_trigger_queues(std::collections::BTreeSet::from([(
-                    session.id().to_string(),
-                    agent_id.to_string(),
-                )]));
                 let settled = owned.agent_store.get_agent(agent_id)?;
-                let changes = owned
-                    .agent_settings_view(&current)?
-                    .changes_to(&owned.agent_settings_view(&settled)?);
-                owned.record_settings_change(
-                    agent_id,
-                    &changes,
-                    &context.origin,
-                    context.reason.as_deref(),
-                    SettingsApplies::Now,
-                );
-                owned.announce_settings_change(
-                    session.id(),
-                    agent_id,
-                    &changes,
-                    &context.origin,
-                    false,
-                    false,
-                );
-                return Ok(Some(settled));
+                if applied || settled.pending_profile().is_none() {
+                    self.resume_idle_agent_trigger_queues(std::collections::BTreeSet::from([(
+                        session.id().to_string(),
+                        agent_id.to_string(),
+                    )]));
+                    let changes = owned
+                        .agent_settings_view(&current)?
+                        .changes_to(&owned.agent_settings_view(&settled)?);
+                    owned.record_settings_change(
+                        agent_id,
+                        &changes,
+                        &context.origin,
+                        context.reason.as_deref(),
+                        SettingsApplies::Now,
+                    );
+                    owned.announce_settings_change(
+                        session.id(),
+                        agent_id,
+                        &changes,
+                        &context.origin,
+                        false,
+                        false,
+                    );
+                    return Ok(Some(settled));
+                }
+                // A new turn started before settlement ran; keep the staged pending profile
+                // and record/announce it as `AtTurnEnd`.
+                (current, settled)
             }
         };
 
@@ -452,7 +460,10 @@ impl KernelRuntimeOwnedState {
         session: &crate::session::RuntimeSession,
         agent_id: &str,
     ) -> Result<bool, DaemonError> {
-        if session.active_prompt_for_agent(agent_id).is_some()
+        if self
+            .prompt_state_owner
+            .active_prompt_for_agent(session, agent_id)
+            .is_some()
             || !self.agent_store.has_pending_profile(agent_id)
         {
             return Ok(false);

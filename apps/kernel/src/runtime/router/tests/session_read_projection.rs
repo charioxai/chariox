@@ -1773,23 +1773,43 @@ async fn row2841_concurrent_rename_and_turn_end_during_disk_wait_stay_consistent
     );
 
     // 2. Turn ends during disk wait in `defer_active_agent_profile_update` (postponed):
-    //    memory must follow the committed disk write (`pending_profile = Some(...)`).
+    //    mirror the active prompt into `session_store` and pass that stale `get_session()`
+    //    snapshot (matching production `update_agent_profile_with_selections`) so settling
+    //    must consult `prompt_state_owner` rather than the stale `RuntimeSession` snapshot.
+    let postpone_prompt = crate::session::PromptQueueItem::new(
+        "prompt-row2841-postpone",
+        "att-1",
+        &agent_id,
+        "work",
+        crate::session::PromptStatus::Running,
+    );
     let _ = router
         .runtime_state()
         .owned
         .prompt_state_owner
-        .submit_prepared_prompt(
-            &session,
-            crate::session::PromptQueueItem::new(
-                "prompt-row2841-postpone",
-                "att-1",
-                &agent_id,
-                "work",
-                crate::session::PromptStatus::Running,
-            ),
-            false,
-        )
+        .submit_prepared_prompt(&session, postpone_prompt.clone(), false)
         .expect("submit active prompt");
+    router
+        .runtime_state()
+        .owned
+        .session_store
+        .mirror_agent_prompt_state(
+            session.id(),
+            &agent_id,
+            Some(postpone_prompt),
+            std::collections::VecDeque::new(),
+        )
+        .expect("mirror active prompt into session_store");
+    let defer_session = router
+        .runtime_state()
+        .owned
+        .session_store
+        .get_session(session.id())
+        .expect("fetch session with mirrored active prompt");
+    assert!(
+        defer_session.active_prompt_for_agent(&agent_id).is_some(),
+        "production defer_active_agent_profile_update receives a RuntimeSession snapshot with active_prompt_for_agent = Some"
+    );
 
     let db_path2 = router
         .runtime_state()
@@ -1809,7 +1829,6 @@ async fn row2841_concurrent_rename_and_turn_end_during_disk_wait_stay_consistent
     locked2_rx.recv().expect("sqlite write lock 2 acquired");
 
     let defer_state = router.runtime_state().clone();
-    let defer_session = session.clone();
     let defer_original = live_after_rename.clone();
     let defer_owner = owner_user_id.clone();
     let defer_provider = provider.clone();
