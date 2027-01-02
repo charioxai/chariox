@@ -16,6 +16,7 @@ use crate::provider::{
 };
 use crate::session::PromptOrigin;
 
+pub mod budget;
 pub mod delta;
 pub mod peek;
 pub mod prefetch;
@@ -64,45 +65,175 @@ pub async fn execute_scoped_session_history_outline_request(
             .latest_prompt_count
             .unwrap_or(DEFAULT_LATEST_PROMPT_COUNT)
             .clamp(1, MAX_LATEST_PROMPT_COUNT);
-        let mut agents = Vec::new();
-        for agent_id in agent_ids {
+        let mut notices = if request.cursor.is_none() {
+            load_turnless_room_notices(&operational_history, &request.session_id)?
+        } else {
+            Vec::new()
+        };
+        let id_costs = agent_ids
+            .iter()
+            .map(|id| budget::json_byte_len(id).map(|len| len.saturating_add(1)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut remaining_ids_bytes: usize = id_costs.iter().sum();
+        let mut used_bytes = budget::outline_response_byte_len(&[], &notices, &[])?;
+        let apply_delta = request.cursor.is_none() && request.after_sequence.is_some();
+        let preserve_joining_turn = request.cursor.is_none() && latest_prompt_count >= 2;
+        let prefetch_agent_reserve = if request.include_prefetched_content {
+            prefetch::PREFETCH_AGENT_FRAMING_BYTES
+        } else {
+            0
+        };
+
+        let mut agents = Vec::with_capacity(agent_ids.len());
+        let mut remaining_agent_ids = Vec::new();
+        let mut any_trimmed = false;
+
+        for (index, agent_id) in agent_ids.iter().enumerate() {
+            let next_remaining_ids_bytes = remaining_ids_bytes.saturating_sub(id_costs[index]);
+            let has_more_after = index + 1 < agent_ids.len();
+            let remaining_overhead = if has_more_after {
+                budget::REMAINING_AGENT_IDS_FIELD_OVERHEAD_BYTES
+                    .saturating_add(next_remaining_ids_bytes)
+            } else {
+                0
+            };
+
             let mut agent = load_scoped_agent_outline(
                 &operational_history,
                 &request.session_id,
-                &agent_id,
+                agent_id,
                 latest_prompt_count,
                 request.cursor.as_ref().map(|cursor| cursor.before_sequence),
-                agent_imports.get(&agent_id),
+                agent_imports.get(agent_id),
             )?;
-            if request.cursor.is_none() {
-                if let Some(cursors) = &request.after_sequence {
-                    delta::apply(
-                        &request.session_id,
-                        &mut agent,
-                        if request.include_prefetched_content {
-                            None
-                        } else {
-                            cursors.get(&agent_id)
-                        },
-                    )?;
-                }
+            let delta_cursor = if apply_delta && !request.include_prefetched_content {
+                request
+                    .after_sequence
+                    .as_ref()
+                    .and_then(|cursors| cursors.get(agent_id))
+            } else {
+                None
+            };
+            let raw_backup = (agents.is_empty() && delta_cursor.is_some()).then(|| agent.clone());
+            if apply_delta {
+                delta::apply(&request.session_id, &mut agent, delta_cursor)?;
             }
-            agents.push(agent);
+
+            let separator_bytes = if agents.is_empty() { 0 } else { 1 };
+            let agent_bytes = budget::json_byte_len(&agent)?
+                .saturating_add(separator_bytes)
+                .saturating_add(prefetch_agent_reserve);
+
+            if agents.is_empty() {
+                if !notices.is_empty()
+                    && used_bytes.saturating_add(remaining_overhead)
+                        >= budget::OUTLINE_REPLY_BUDGET_BYTES
+                {
+                    notices.clear();
+                    used_bytes = budget::outline_response_byte_len(&[], &notices, &[])?;
+                }
+                let single_budget = budget::OUTLINE_REPLY_BUDGET_BYTES
+                    .saturating_sub(used_bytes.saturating_add(remaining_overhead))
+                    .saturating_sub(prefetch_agent_reserve);
+                let measured_agent_bytes = agent_bytes.saturating_sub(prefetch_agent_reserve);
+                if measured_agent_bytes > single_budget {
+                    // When a previous reply stripped optional blob previews before recording
+                    // `delta_cursor`, retry delta encoding on the preview-stripped turn so
+                    // unchanged blobs still compress to retained indices.
+                    let mut fitted_via_stripped_delta = false;
+                    if let (Some(raw), Some(cursor)) = (raw_backup.as_ref(), delta_cursor) {
+                        let mut stripped = raw.clone();
+                        for turn in &mut stripped.turns {
+                            for blob in &mut turn.blobs {
+                                blob.preview = None;
+                            }
+                        }
+                        delta::apply(&request.session_id, &mut stripped, Some(cursor))?;
+                        if budget::json_byte_len(&stripped)? <= single_budget {
+                            agent = stripped;
+                            any_trimmed = true;
+                            fitted_via_stripped_delta = true;
+                        }
+                    }
+                    if !fitted_via_stripped_delta {
+                        if let Some(raw) = raw_backup {
+                            agent = raw;
+                        }
+                        budget::fit_single_agent_to_budget(
+                            &mut agent,
+                            single_budget,
+                            preserve_joining_turn,
+                        )?;
+                        any_trimmed = true;
+                        if apply_delta {
+                            delta::apply(&request.session_id, &mut agent, None)?;
+                            if budget::json_byte_len(&agent)? > single_budget {
+                                let cursor_bytes = agent
+                                    .delta_cursor
+                                    .as_ref()
+                                    .map(budget::json_byte_len)
+                                    .transpose()?
+                                    .unwrap_or(0)
+                                    .saturating_add(64);
+                                agent.delta_cursor = None;
+                                if single_budget > cursor_bytes {
+                                    budget::fit_single_agent_to_budget(
+                                        &mut agent,
+                                        single_budget.saturating_sub(cursor_bytes),
+                                        preserve_joining_turn,
+                                    )?;
+                                    delta::apply(&request.session_id, &mut agent, None)?;
+                                    if budget::json_byte_len(&agent)? > single_budget {
+                                        agent.delta_cursor = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    used_bytes = used_bytes
+                        .saturating_add(budget::json_byte_len(&agent)?)
+                        .saturating_add(prefetch_agent_reserve);
+                } else {
+                    used_bytes = used_bytes.saturating_add(agent_bytes);
+                }
+                remaining_ids_bytes = next_remaining_ids_bytes;
+                agents.push(agent);
+            } else if used_bytes
+                .saturating_add(agent_bytes)
+                .saturating_add(remaining_overhead)
+                <= budget::OUTLINE_REPLY_BUDGET_BYTES
+            {
+                remaining_ids_bytes = next_remaining_ids_bytes;
+                used_bytes = used_bytes.saturating_add(agent_bytes);
+                agents.push(agent);
+            } else {
+                remaining_agent_ids.extend_from_slice(&agent_ids[index..]);
+                break;
+            }
         }
+
+        // Preserve exact `main` sorted agent order on small Rooms that fit without spilling.
+        if remaining_agent_ids.is_empty() && !any_trimmed {
+            agents.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
+        }
+
         if request.include_prefetched_content {
+            let actual_used =
+                budget::outline_response_byte_len(&agents, &notices, &remaining_agent_ids)?;
+            let prefetch_budget = budget::OUTLINE_REPLY_BUDGET_BYTES.saturating_sub(actual_used);
             prefetch::prefetch_outline_blobs(
                 &operational_history,
                 &request.session_id,
                 &mut agents,
                 &agent_imports,
+                prefetch_budget,
             )?;
         }
-        let notices = if request.cursor.is_none() {
-            load_turnless_room_notices(&operational_history, &request.session_id)?
-        } else {
-            Vec::new()
-        };
-        Ok(LocalDaemonResponse::SessionHistoryOutline { agents, notices })
+        Ok(LocalDaemonResponse::SessionHistoryOutline {
+            agents,
+            notices,
+            remaining_agent_ids,
+        })
     })
     .await
     .map_err(|error| DaemonError::LocalTransport {
@@ -256,16 +387,15 @@ fn outline_agent_ids(
     request: &GetSessionHistoryOutlineRequest,
 ) -> Result<Vec<String>, DaemonError> {
     if let Some(agent_ids) = request.agent_ids.as_ref() {
-        let mut normalized = agent_ids
-            .iter()
-            .filter_map(|agent_id| {
-                let trimmed = agent_id.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            })
-            .collect::<Vec<_>>();
-        normalized.sort();
-        normalized.dedup();
-        return Ok(normalized);
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::with_capacity(agent_ids.len());
+        for agent_id in agent_ids {
+            let trimmed = agent_id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                ordered.push(trimmed.to_string());
+            }
+        }
+        return Ok(ordered);
     }
     operational_history.list_session_history_agent_ids(&request.session_id)
 }
@@ -327,10 +457,22 @@ fn load_scoped_agent_outline(
             next_cursor: None,
         });
     }
+    let is_split_continuation = match before_sequence {
+        Some(before) => operational_history
+            .load_first_agent_event_from(session_id, agent_id, before)?
+            .is_some_and(|event| {
+                event_belongs_to_external_import(agent_import, &event)
+                    && !event_starts_visible_outline_turn(&event)
+            }),
+        None => false,
+    };
     let mut turns = Vec::new();
     let mut seen_turn_ids = BTreeSet::new();
     for (index, prompt) in prompts.iter().enumerate() {
-        let has_newer_prompt = prompts.get(index + 1).is_some() || before_sequence.is_some();
+        let is_newest_prompt = index + 1 == prompts.len();
+        let turn_is_split_continuation = is_newest_prompt && is_split_continuation;
+        let has_newer_prompt =
+            !is_newest_prompt || (before_sequence.is_some() && !is_split_continuation);
         let sequence_end = prompts
             .get(index + 1)
             .map(|event| event.sequence.saturating_sub(1))
@@ -409,6 +551,7 @@ fn load_scoped_agent_outline(
             &lifecycle_events,
             suppress_external_observed,
             has_newer_prompt,
+            turn_is_split_continuation,
         ) {
             ensure_unique_outline_turn_id(&mut turn, &mut seen_turn_ids);
             turns.push(turn);
@@ -874,22 +1017,42 @@ fn outline_inline_entry_groups<'a>(
         .collect()
 }
 
+fn event_starts_visible_outline_turn(event: &HistoryEvent) -> bool {
+    event.kind == HistoryEventKind::UserPrompt
+        && !projection::is_steering_prompt_event(event)
+        && !event.is_completion_check_turn()
+        && (!event.is_internal_prompt_echo()
+            || event
+                .prompt_id
+                .as_deref()
+                .is_some_and(crate::session::is_agent_inbox_prompt_id)
+            || event
+                .prompt_id
+                .as_deref()
+                .is_some_and(crate::session::is_usage_resume_prompt_id))
+        && !external_observed_tool_call_prompt(event)
+        && !external_recovery_envelope_prompt(event)
+}
+
 #[cfg(test)]
 fn outline_turn_from_events(
     prompt: &HistoryEvent,
     events: Vec<HistoryEvent>,
     has_newer_prompt: bool,
 ) -> Option<SessionHistoryOutlineTurn> {
-    outline_turn_from_events_with_lifecycle(prompt, &events, false, has_newer_prompt)
+    outline_turn_from_events_with_lifecycle(prompt, &events, false, has_newer_prompt, false)
 }
 
 /// `lifecycle_events` settle the turn; a Chariox prompt's turn shows them without what an
 /// external observer recorded of the same reply (`suppress_external_observed`).
+/// When `is_split_continuation` is true, newer rows of the same turn were already returned
+/// in an earlier page, so no intermediate `ProviderOutput` in this piece is promoted to `summary`.
 fn outline_turn_from_events_with_lifecycle(
     prompt: &HistoryEvent,
     lifecycle_events: &[HistoryEvent],
     suppress_external_observed: bool,
     has_newer_prompt: bool,
+    is_split_continuation: bool,
 ) -> Option<SessionHistoryOutlineTurn> {
     let events = lifecycle_events
         .iter()
@@ -941,12 +1104,15 @@ fn outline_turn_from_events_with_lifecycle(
         outline_turn_completed_at_ms(prompt, lifecycle_events, prompt_origin, has_newer_prompt);
     let lifecycle = outline_turn_lifecycle(completed_at_ms, lifecycle_events);
     let outcome = outline_turn_outcome(lifecycle, lifecycle_events);
-    let summary_index = events
-        .iter()
-        .rposition(|event| event.kind == HistoryEventKind::ProviderOutput && has_content(event));
-    let summary_events = summary_index
-        .map(|index| trailing_provider_output_group(&events, index))
-        .unwrap_or_default();
+    let summary_events = if is_split_continuation {
+        Vec::new()
+    } else {
+        events
+            .iter()
+            .rposition(|event| event.kind == HistoryEventKind::ProviderOutput && has_content(event))
+            .map(|index| trailing_provider_output_group(&events, index))
+            .unwrap_or_default()
+    };
     let summary_sequences = summary_events
         .iter()
         .map(|event| event.sequence)

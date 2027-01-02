@@ -310,6 +310,7 @@ fn local_daemon_protocol_session_history_outline_shape_is_versioned() {
             notices: Vec::new(),
         }],
         notices: Vec::new(),
+        remaining_agent_ids: Vec::new(),
     };
     let blob_response = LocalDaemonResponse::SessionHistoryBlobContent {
         blob_id: "history:11:11".to_string(),
@@ -1255,6 +1256,6 @@ fn local_daemon_protocol_session_process_memory_outcomes_are_versioned() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "4b951a2edca24e2b03ad6b4544e5d5caa5f308639dc7e14dd3bf77849719a1cd"
+        "9a1b945c912ad79f785192d6bd08ca21399cb7cc9b3d8ecd75bbdc315b1a402e"
     );
 }

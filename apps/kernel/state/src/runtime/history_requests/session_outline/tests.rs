@@ -5,6 +5,7 @@ use crate::history::{
 use crate::terminal::TerminalOutputKind;
 
 pub mod batch_blob_contents;
+pub mod budget;
 pub mod incremental;
 pub mod pagination_and_promptless;
 pub mod split_tool_calls;

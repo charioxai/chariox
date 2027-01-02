@@ -15,7 +15,13 @@ export function parseSessionHistoryOutlineResponse(
   }
   const agents = (payload as { readonly agents?: unknown }).agents
   const notices = (payload as { readonly notices?: unknown }).notices
-  if (!Array.isArray(agents) || agents.some((agent) => !validHistoryAgent(agent)) || (notices !== undefined && (!Array.isArray(notices) || notices.some((notice) => !validHistoryNotice(notice))))) {
+  const remaining = (payload as { readonly remaining_agent_ids?: unknown }).remaining_agent_ids
+  if (
+    !Array.isArray(agents)
+    || agents.some((agent) => !validHistoryAgent(agent))
+    || (notices !== undefined && (!Array.isArray(notices) || notices.some((notice) => !validHistoryNotice(notice))))
+    || (remaining !== undefined && (!Array.isArray(remaining) || remaining.some((id) => typeof id !== "string")))
+  ) {
     throw new Error("session history payload is malformed")
   }
   return {

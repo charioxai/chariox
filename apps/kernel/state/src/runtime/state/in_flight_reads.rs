@@ -126,6 +126,7 @@ mod tests {
         LocalDaemonResponse::SessionHistoryOutline {
             agents: Vec::new(),
             notices: Vec::new(),
+            remaining_agent_ids: Vec::new(),
         }
     }
 
