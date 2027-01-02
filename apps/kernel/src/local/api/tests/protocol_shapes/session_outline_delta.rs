@@ -7,7 +7,7 @@ fn session_outline_delta_snapshot_and_hash() {
     let bytes = include_bytes!("session-outline-delta-1014.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "6295e9a044c49c9c3a84f41c4a6923ecbea94424e7dbc4a26a6130f0ffa326fe"
+        "1ce720185735c6df6c2209278c3b720fcdf258b8b95253ff62d8e3963f39402d"
     );
     let expected: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(expected["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

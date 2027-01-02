@@ -1032,4 +1032,5 @@ pub use workspace::*;
 /// Local 1134 (row 2739, relay peer unchanged): `AssistantsRequest::ClearDefault` (`after_ms`, `sync_cleared_at_ms`), `after_ms` on `Create`/`EnsureDefault`/`SetDefault`, `AssistantsResult::DefaultCleared`, and `default_cleared_at_ms` on `Listed` & `RoomListSnapshot`.
 /// Local 1138 (Build 6 local trial; relay peer 494): joins Build 5 + local 1137 (provider table login_methods/reports_usage_meters) + row 2739 (durable ClearDefault) + peer 494 (row 3025 PeerAgentSubscribed.alias).
 /// Local 1144 (row 2924, relay peer unchanged): adds `prompt.hide` to the compiled shell UI catalogue so agents can hide and show the desktop prompt area.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1144;
+/// Local 1153 (row 3177 Part B, relay peer unchanged): `browser.input` `scroll_to` on active front mirror tabs returns slim post-eval `{ accepted: true, eval_ms }` without `tabState` and viewers adaptively gate to 1 in-flight `scroll_to` when `eval_ms >= netRtt`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1153;
