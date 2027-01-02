@@ -2675,6 +2675,7 @@ pub struct KernelBootListener {
     listener: Option<StdTcpListener>,
     local_auth: Option<KernelLocalAuth>,
     local_auth_token_file: Option<local_auth::LocalAuthTokenFile>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     shutdown: Option<std::sync::mpsc::Sender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -2719,32 +2720,60 @@ impl KernelBootListener {
                 operation: "configure booting kernel websocket listener",
                 message: error.to_string(),
             })?;
+        let stopping_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stopping = Arc::clone(&stopping_flag);
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("chariox-kernel-boot-listener".to_string())
             .spawn(move || {
+                const BOOT_REQUEST_TOTAL_TIMEOUT: Duration = Duration::from_millis(100);
+                const BOOT_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+                const BOOT_HANDOFF_DRAIN_DEADLINE: Duration = Duration::from_millis(150);
+
                 let body = br#"{"phase":"booting","runtime_ready":false,"event_ready":false}"#;
-                let respond_booting = |mut stream: std::net::TcpStream| {
-                    consume_boot_request(&mut stream);
-                    let response = format!(
-                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.write_all(body);
-                    let _ = stream.flush();
-                };
+                let respond_booting =
+                    |mut stream: std::net::TcpStream, handoff_deadline: Option<std::time::Instant>| {
+                        let now = std::time::Instant::now();
+                        let req_deadline = match handoff_deadline {
+                            Some(limit) => (now + BOOT_REQUEST_TOTAL_TIMEOUT).min(limit),
+                            None => now + BOOT_REQUEST_TOTAL_TIMEOUT,
+                        };
+                        consume_boot_request(&mut stream, req_deadline, &worker_stopping);
+                        let write_timeout = match handoff_deadline {
+                            Some(limit) => match limit.checked_duration_since(std::time::Instant::now()) {
+                                Some(remaining) if !remaining.is_zero() => {
+                                    remaining.min(BOOT_RESPONSE_WRITE_TIMEOUT)
+                                }
+                                _ => return,
+                            },
+                            None => BOOT_RESPONSE_WRITE_TIMEOUT,
+                        };
+                        let _ = stream.set_write_timeout(Some(write_timeout));
+                        let response = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    };
                 loop {
-                    let stopping = shutdown_rx.try_recv().is_ok();
+                    let stopping = worker_stopping.load(std::sync::atomic::Ordering::Acquire)
+                        || shutdown_rx.try_recv().is_ok();
+                    let handoff_deadline =
+                        stopping.then(|| std::time::Instant::now() + BOOT_HANDOFF_DRAIN_DEADLINE);
                     match boot_listener.accept() {
                         Ok((stream, _)) => {
-                            respond_booting(stream);
-                            if stopping {
-                                // Drain any pre-ready backlog connections (bounded so
-                                // a client flood cannot stall handoff).
+                            respond_booting(stream, handoff_deadline);
+                            if let Some(deadline) = handoff_deadline {
+                                // Drain any pre-ready backlog connections within an overall
+                                // handoff budget so slow clients cannot stall startup.
                                 for _ in 0..63 {
+                                    if std::time::Instant::now() >= deadline {
+                                        break;
+                                    }
                                     match boot_listener.accept() {
-                                        Ok((stream, _)) => respond_booting(stream),
+                                        Ok((stream, _)) => respond_booting(stream, Some(deadline)),
                                         Err(_) => break,
                                     }
                                 }
@@ -2769,6 +2798,7 @@ impl KernelBootListener {
             listener: Some(listener),
             local_auth: Some(local_auth),
             local_auth_token_file,
+            stopping: stopping_flag,
             shutdown: Some(shutdown_tx),
             worker: Some(worker),
         })
@@ -2811,6 +2841,8 @@ impl KernelBootListener {
     }
 
     fn stop_worker(&mut self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -2820,13 +2852,24 @@ impl KernelBootListener {
     }
 }
 
-fn consume_boot_request(stream: &mut std::net::TcpStream) {
+fn consume_boot_request(
+    stream: &mut std::net::TcpStream,
+    deadline: std::time::Instant,
+    stopping: &std::sync::atomic::AtomicBool,
+) {
     const MAX_BOOT_REQUEST_HEADER_BYTES: usize = 8 * 1024;
+    const READ_SLICE: Duration = Duration::from_millis(25);
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let mut request = [0_u8; MAX_BOOT_REQUEST_HEADER_BYTES];
     let mut consumed = 0;
     while consumed < request.len() {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(READ_SLICE)));
         match stream.read(&mut request[consumed..]) {
             Ok(0) => break,
             Ok(read) => {
@@ -2844,7 +2887,11 @@ fn consume_boot_request(stream: &mut std::net::TcpStream) {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                break;
+                if stopping.load(std::sync::atomic::Ordering::Acquire)
+                    || std::time::Instant::now() >= deadline
+                {
+                    break;
+                }
             }
             Err(_) => break,
         }

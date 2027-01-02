@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use crate::error::DaemonError;
@@ -140,13 +140,54 @@ struct SliceStoreState {
     backups: BTreeMap<String, SliceBackupRecord>,
     pending_backup_restores: BTreeMap<String, SliceBackupRestoreTransactionRecord>,
     pending_restore_acknowledgements: BTreeMap<String, SliceBackupRestoreAcknowledgementRecord>,
+    pending_restore_rollbacks_in_flight: BTreeSet<String>,
     active_operations: BTreeMap<String, String>,
     environment_uses: BTreeMap<String, usize>,
     environment_route_uses: BTreeMap<String, usize>,
     environment_use_queues: BTreeMap<String, Arc<SliceEnvironmentUseQueue>>,
 }
 
+/// RAII guard preventing concurrent backup-restore rollbacks for the same slice
+/// (for example between deferred startup recovery and an explicit slice start).
+pub struct SliceBackupRestoreRollbackGuard {
+    store: SliceStore,
+    slice_id: String,
+}
+
+impl Drop for SliceBackupRestoreRollbackGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .store
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .pending_restore_rollbacks_in_flight
+            .remove(&self.slice_id);
+    }
+}
+
 impl SliceStore {
+    pub fn try_begin_backup_restore_rollback(
+        &self,
+        slice_id: &str,
+    ) -> Option<SliceBackupRestoreRollbackGuard> {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state
+            .pending_restore_rollbacks_in_flight
+            .insert(slice_id.to_owned())
+        {
+            return None;
+        }
+        Some(SliceBackupRestoreRollbackGuard {
+            store: self.clone(),
+            slice_id: slice_id.to_owned(),
+        })
+    }
+
     pub fn create(
         &self,
         owner_kernel_id: &str,
