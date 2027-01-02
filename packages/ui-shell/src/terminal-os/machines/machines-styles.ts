@@ -42,7 +42,7 @@ export const machinesStyles = inventoryTableStyles + machinesDialogStyles + `
 .terminal-os .machines-no-remote { flex:0 0 auto; margin:0; padding:var(--density-gap) calc(var(--density-gap) * 1.5); color:var(--ink); line-height:1.5; }
 .terminal-os .machines-status .kernel-status-dot { margin-right:0; }
 .terminal-os .machines-status .kernel-status-dot.connecting { color:var(--ink); }
-.terminal-os .machines-step { color:var(--muted); min-width:0; }
+.terminal-os .machines-step { color:var(--muted); min-width:0; font-variant-numeric:tabular-nums; }
 .terminal-os .machines-status > span:not(.machines-step) { flex:none; white-space:nowrap; }
 .terminal-os .machines-status-failed { color:var(--danger); }
 .terminal-os .pane-machine-creation { display:grid; gap:var(--density-gap); padding:var(--density-pad-block) var(--density-pad-block); max-width:calc(var(--px) * 520); }
