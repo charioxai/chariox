@@ -148,6 +148,107 @@ class PolicyTests(unittest.TestCase):
             if result.returncode:
                 self.assertIn("sample@1 needs licence review", result.stderr)
 
+    def _check_speech_runtime_notices(self, voice_catalog, dictation_catalog, licenses_doc, notices_doc):
+        import re
+
+        # Every pinned out-of-process speech runtime version in the catalogs must appear in THIRD_PARTY_LICENSES.md
+        # with its licence, source URL, and (for GPL/LGPL) full licence text + written source offer.
+        piper_versions = set(re.findall(r"rhasspy/piper/releases/download/([^/]+)/", voice_catalog))
+        self.assertTrue(piper_versions, "expected pinned rhasspy/piper version in voice/catalog.rs")
+        for ver in piper_versions:
+            self.assertTrue(ver in licenses_doc, f"THIRD_PARTY_LICENSES.md missing Piper version {ver}")
+            self.assertTrue(ver in notices_doc, f"THIRD_PARTY_NOTICES.md missing Piper version {ver}")
+
+        sherpa_voice_versions = set(re.findall(r"k2-fsa/sherpa-onnx/releases/download/(v[^/]+)/", voice_catalog))
+        sherpa_wheel_versions = set(re.findall(r"sherpa_onnx-([0-9]+\.[0-9]+\.[0-9]+)-", dictation_catalog))
+        numpy_versions = set(re.findall(r"numpy-([0-9]+\.[0-9]+\.[0-9]+)-", dictation_catalog))
+        self.assertTrue(sherpa_voice_versions, "expected pinned macOS sherpa-onnx version in voice/catalog.rs")
+        self.assertTrue(sherpa_wheel_versions, "expected pinned sherpa_onnx wheel version in dictation/catalog.rs")
+        self.assertTrue(numpy_versions, "expected pinned numpy wheel version in dictation/catalog.rs")
+
+        for ver in sherpa_voice_versions | sherpa_wheel_versions:
+            self.assertTrue(ver in licenses_doc, f"THIRD_PARTY_LICENSES.md missing sherpa-onnx version {ver}")
+            self.assertTrue(ver in notices_doc, f"THIRD_PARTY_NOTICES.md missing sherpa-onnx version {ver}")
+        for ver in numpy_versions:
+            self.assertTrue(ver in licenses_doc, f"THIRD_PARTY_LICENSES.md missing NumPy version {ver}")
+
+        for needle in (
+            "espeak-ng",
+            "GPL-3.0-or-later",
+            "https://github.com/espeak-ng/espeak-ng",
+            "https://github.com/rhasspy/piper",
+            "https://github.com/k2-fsa/sherpa-onnx",
+            "alsa-lib",
+            "LGPL-2.1-or-later",
+            "https://github.com/alsa-project/alsa-lib",
+            "GNU GENERAL PUBLIC LICENSE",
+            "Version 3, 29 June 2007",
+            "GNU LESSER GENERAL PUBLIC LICENSE",
+            "Version 2.1, February 1999",
+        ):
+            self.assertTrue(needle in licenses_doc, f"THIRD_PARTY_LICENSES.md missing {needle!r}")
+
+        for needle in ("espeak-ng", "GPL-3.0-or-later", "sherpa-onnx", "libasound", "LGPL-2.1-or-later"):
+            self.assertTrue(needle in notices_doc, f"THIRD_PARTY_NOTICES.md missing {needle!r}")
+
+    def test_speech_runtimes_and_gpl_notices_ship_in_every_package(self):
+        repo_root = HERE.parent.parent
+        voice_catalog = (repo_root / "apps/kernel/device/src/voice/catalog.rs").read_text()
+        dictation_catalog = (repo_root / "apps/kernel/base/src/dictation/catalog.rs").read_text()
+        licenses_doc = (repo_root / "THIRD_PARTY_LICENSES.md").read_text()
+        notices_doc = (repo_root / "THIRD_PARTY_NOTICES.md").read_text()
+        self._check_speech_runtime_notices(voice_catalog, dictation_catalog, licenses_doc, notices_doc)
+
+        # Every Linux, phone, and macOS release packager must ship THIRD_PARTY_LICENSES.md.
+        for rel in (
+            "scripts/build-macos-pkg.mjs",
+            "scripts/package-chariox-setup-macos.mjs",
+            "scripts/package-chariox-setup-linux.mjs",
+            "scripts/prepare-linux-setup.mjs",
+            "scripts/package-runtime-release.mjs",
+            "scripts/release-bundle.mjs",
+            "deploy/runtime-release/boot-release.mjs",
+            "apps/ui/build.mjs",
+            "apps/kernel/slice-linux-docker/docker/Dockerfile",
+        ):
+            self.assertTrue("THIRD_PARTY_LICENSES.md" in (repo_root / rel).read_text(), f"{rel} must ship THIRD_PARTY_LICENSES.md")
+
+    def test_speech_runtime_notice_gate_turns_red_when_runtime_missing(self):
+        repo_root = HERE.parent.parent
+        voice_catalog = (repo_root / "apps/kernel/device/src/voice/catalog.rs").read_text()
+        dictation_catalog = (repo_root / "apps/kernel/base/src/dictation/catalog.rs").read_text()
+        licenses_doc = (repo_root / "THIRD_PARTY_LICENSES.md").read_text()
+        notices_doc = (repo_root / "THIRD_PARTY_NOTICES.md").read_text()
+
+        # Dropping any shipped speech runtime or sound library from THIRD_PARTY_LICENSES.md turns the test red.
+        for dropped in ("2023.11.14-2", "v1.13.8", "2.0.4", "espeak-ng", "alsa-lib", "2.5.5"):
+            with self.subTest(dropped=dropped):
+                with self.assertRaises(AssertionError):
+                    self._check_speech_runtime_notices(
+                        voice_catalog,
+                        dictation_catalog,
+                        licenses_doc.replace(dropped, "REDACTED"),
+                        notices_doc,
+                    )
+
+        # Pinning an undocumented new runtime version in either catalog turns the test red.
+        with self.subTest(undocumented="piper"):
+            with self.assertRaises(AssertionError):
+                self._check_speech_runtime_notices(
+                    voice_catalog + "\nrhasspy/piper/releases/download/2099.01.01-1/piper.tar.gz\n",
+                    dictation_catalog,
+                    licenses_doc,
+                    notices_doc,
+                )
+        with self.subTest(undocumented="sherpa-phone"):
+            with self.assertRaises(AssertionError):
+                self._check_speech_runtime_notices(
+                    voice_catalog,
+                    dictation_catalog + "\nsherpa_onnx-9.9.9-cp313.whl\n",
+                    licenses_doc,
+                    notices_doc,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

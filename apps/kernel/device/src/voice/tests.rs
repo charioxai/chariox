@@ -11,9 +11,10 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use sha2::{Digest, Sha256};
 
-use super::catalog::{FileSpec, RuntimeSpec, VoiceCatalog, VoiceSpec};
+use super::catalog::{FileSpec, RuntimeKind, RuntimeSpec, VoiceCatalog, VoiceSpec};
 use super::download::{
-    download_file, extract_tar_gz_safely, extract_tar_gz_with_limit, file_sha256,
+    download_and_install_runtime, download_file, extract_tar_bz2_safely, extract_tar_gz_safely,
+    extract_tar_gz_with_limit, file_sha256,
 };
 use super::engine::{SynthesizedAudio, TtsEngine};
 use super::pipewire::PipeWirePlayback;
@@ -194,14 +195,17 @@ fn test_catalog(
     VoiceCatalog {
         runtime: Some(RuntimeSpec {
             id: "test-piper".to_string(),
+            kind: RuntimeKind::Piper,
             archive: FileSpec {
                 file_name: "piper-test.tar.gz".to_string(),
                 url: runtime_url,
                 sha256: sha256_hex(runtime_bytes),
                 size_bytes: runtime_bytes.len() as u64,
             },
+            extra_archive: None,
             executable_relpath: "piper/piper".to_string(),
             library_relpath: "piper".to_string(),
+            data_dir_relpath: None,
         }),
         voices: vec![VoiceSpec {
             id: "en_US-test".to_string(),
@@ -458,15 +462,40 @@ fn spoken_truncates_cleanly_at_sentence_boundary_preserving_decimals() {
 
 #[test]
 fn catalog_pins_expected_targets_and_public_domain_voices() {
-    for (os, arch, expected_size) in [
-        ("linux", "x86_64", 26_460_462_u64),
-        ("linux", "aarch64", 26_004_717_u64),
-        ("macos", "aarch64", 19_146_957_u64),
-        ("macos", "x86_64", 19_146_927_u64),
+    for (os, arch, expected_kind, expected_size, has_extra) in [
+        ("linux", "x86_64", RuntimeKind::Piper, 26_460_462_u64, false),
+        (
+            "linux",
+            "aarch64",
+            RuntimeKind::Piper,
+            26_004_717_u64,
+            false,
+        ),
+        (
+            "macos",
+            "aarch64",
+            RuntimeKind::SherpaOnnx,
+            20_314_448_u64,
+            true,
+        ),
+        (
+            "macos",
+            "x86_64",
+            RuntimeKind::SherpaOnnx,
+            22_846_038_u64,
+            true,
+        ),
     ] {
         let runtime = RuntimeSpec::for_target(os, arch).expect("supported target");
+        assert_eq!(runtime.kind, expected_kind);
         assert_eq!(runtime.archive.size_bytes, expected_size);
         assert_eq!(runtime.archive.sha256.len(), 64);
+        assert_eq!(runtime.extra_archive.is_some(), has_extra);
+        if let Some(extra) = &runtime.extra_archive {
+            assert_eq!(extra.size_bytes, 7_252_012);
+            assert_eq!(extra.sha256.len(), 64);
+            assert_eq!(runtime.data_dir_relpath.as_deref(), Some("espeak-ng-data"));
+        }
     }
     assert!(RuntimeSpec::for_target("windows", "x86_64").is_none());
 
@@ -2210,4 +2239,405 @@ async fn row_2176_a_reply_read_aloud_pausing_inside_leading_code_does_not_announ
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(said(), ["Now run the tests."]);
+}
+
+#[test]
+fn row_2203_and_3278_tar_bz2_extraction_and_gpl_notices_beside_runtime() {
+    use std::io::Write as _;
+
+    let tmp = TestTempDir::new("chariox-voice-bz2-");
+    let build_bz2 = |files: &[(&str, &[u8], u32)]| -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (path, content, mode) in files {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(*mode);
+                header.set_cksum();
+                builder.append_data(&mut header, path, *content).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut child = std::process::Command::new("bzip2")
+            .arg("-c")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("bzip2 available in test environment");
+        child.stdin.take().unwrap().write_all(&tar_buf).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+
+    let main_bz2 = build_bz2(&[
+        (
+            "sherpa-test/bin/sherpa-onnx-offline-tts",
+            b"#!/bin/sh\n",
+            0o755,
+        ),
+        ("sherpa-test/lib/libonnxruntime.dylib", b"dylib", 0o644),
+    ]);
+    let data_bz2 = build_bz2(&[("espeak-ng-data/en_dict", b"dict", 0o644)]);
+
+    let archive_path = tmp.path().join("single.tar.bz2");
+    std::fs::write(&archive_path, &main_bz2).unwrap();
+    let single_target = tmp.path().join("single-out");
+    extract_tar_bz2_safely(&archive_path, &single_target, Some("marker-1")).unwrap();
+    assert!(single_target
+        .join("sherpa-test/bin/sherpa-onnx-offline-tts")
+        .is_file());
+
+    // Serve both archives over local HTTP and verify download_and_install_runtime extracts both
+    // and writes COPYING.GPL-3.0-or-later.txt + THIRD_PARTY_SOURCE_OFFER.txt beside the runtime.
+    let main_sha = sha256_hex(&main_bz2);
+    let data_sha = sha256_hex(&data_bz2);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let main_clone = main_bz2.clone();
+    let data_clone = data_bz2.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let n = std::io::Read::read(&mut stream, &mut req).unwrap();
+            let req_str = String::from_utf8_lossy(&req[..n]);
+            let body = if req_str.contains("/main.tar.bz2") {
+                &main_clone
+            } else {
+                &data_clone
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+
+    let runtime = RuntimeSpec {
+        id: "sherpa-onnx-v1.13.8-osx-arm64".to_string(),
+        kind: RuntimeKind::SherpaOnnx,
+        archive: FileSpec {
+            file_name: "main.tar.bz2".to_string(),
+            url: format!("http://127.0.0.1:{port}/main.tar.bz2"),
+            sha256: main_sha,
+            size_bytes: main_bz2.len() as u64,
+        },
+        extra_archive: Some(FileSpec {
+            file_name: "espeak-ng-data.tar.bz2".to_string(),
+            url: format!("http://127.0.0.1:{port}/espeak-ng-data.tar.bz2"),
+            sha256: data_sha,
+            size_bytes: data_bz2.len() as u64,
+        }),
+        executable_relpath: "sherpa-test/bin/sherpa-onnx-offline-tts".to_string(),
+        library_relpath: "sherpa-test/lib".to_string(),
+        data_dir_relpath: Some("espeak-ng-data".to_string()),
+    };
+
+    let voice_dir = tmp.path().join("voice");
+    let received = AtomicU64::new(0);
+    download_and_install_runtime(&runtime, &voice_dir, &received, 0).unwrap();
+    server.join().unwrap();
+
+    assert!(runtime.is_installed(&voice_dir));
+    assert_eq!(received.load(Ordering::Relaxed), runtime.total_size_bytes());
+    let gpl_copy = std::fs::read_to_string(
+        RuntimeSpec::runtime_dir(&voice_dir).join("COPYING.GPL-3.0-or-later.txt"),
+    )
+    .expect("GPL licence text beside runtime");
+    assert!(gpl_copy.contains("GNU GENERAL PUBLIC LICENSE"));
+    assert!(gpl_copy.contains("Version 3, 29 June 2007"));
+    let offer = std::fs::read_to_string(
+        RuntimeSpec::runtime_dir(&voice_dir).join("THIRD_PARTY_SOURCE_OFFER.txt"),
+    )
+    .expect("source offer beside runtime");
+    assert!(offer.contains("ed530aa113046142eb5115cf2fc9157854d0ffe1"));
+    assert!(offer.contains("https://github.com/k2-fsa/sherpa-onnx/tree/v1.13.8"));
+    assert!(offer.contains("three years"));
+}
+
+fn build_fast_local_voice_service(dir: &Path, engine: Arc<dyn TtsEngine>) -> Arc<VoiceService> {
+    let runtime = RuntimeSpec::for_host().expect("host runtime spec");
+    let voice = VoiceSpec {
+        id: "test-en".to_string(),
+        language: "en".to_string(),
+        sample_rate_hz: 22_050,
+        model: FileSpec {
+            file_name: "test-en.onnx".to_string(),
+            url: "http://127.0.0.1/test-en.onnx".to_string(),
+            sha256: String::new(),
+            size_bytes: 4,
+        },
+        config: FileSpec {
+            file_name: "test-en.onnx.json".to_string(),
+            url: "http://127.0.0.1/test-en.onnx.json".to_string(),
+            sha256: String::new(),
+            size_bytes: 2,
+        },
+    };
+    let catalog = VoiceCatalog {
+        runtime: Some(runtime.clone()),
+        voices: vec![voice.clone()],
+    };
+    let service = VoiceService::with_parts(
+        dir.to_path_buf(),
+        catalog,
+        engine,
+        CloudVoiceServices::default(),
+    );
+    let runtime_exe = runtime.executable_path(dir);
+    std::fs::create_dir_all(runtime_exe.parent().unwrap()).unwrap();
+    std::fs::write(&runtime_exe, b"bin").unwrap();
+    if let Some(data_dir) = runtime.data_dir_path(dir) {
+        std::fs::create_dir_all(data_dir).unwrap();
+    }
+    std::fs::write(
+        RuntimeSpec::installed_marker_path(dir),
+        format!("{}\n", runtime.installed_marker_value()),
+    )
+    .unwrap();
+    std::fs::write(voice.model_path(dir), b"onnx").unwrap();
+    std::fs::write(voice.config_path(dir), b"{}").unwrap();
+    service
+}
+
+#[tokio::test]
+async fn row_2203_cancel_speak_cancels_only_own_handle_and_frees_next_utterance() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct HandleAwareEngine {
+        first_entered: Mutex<Option<oneshot::Sender<()>>>,
+        release_calls: Arc<AtomicUsize>,
+    }
+
+    impl TtsEngine for HandleAwareEngine {
+        fn synthesize(
+            &self,
+            _dir: &Path,
+            voice: &VoiceSpec,
+            text: &str,
+        ) -> Result<SynthesizedAudio, DaemonError> {
+            let cancel = crate::calls::piper_worker::current_synthesis_cancel();
+            if text.contains("first") {
+                if let Some(tx) = self.first_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if cancel.wait_timeout(Duration::from_secs(5)) {
+                    return Err(super::refuse(
+                        "voice_cancelled",
+                        "Speech synthesis was cancelled.",
+                        false,
+                    ));
+                }
+                return Err(super::refuse(
+                    "voice_synthesis_timeout",
+                    "timed out waiting for per-utterance cancel handle",
+                    false,
+                ));
+            }
+            Ok(SynthesizedAudio {
+                sample_rate_hz: voice.sample_rate_hz,
+                pcm: vec![1, 2, 3, 4],
+            })
+        }
+
+        fn release(&self) {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let tmp = TestTempDir::new("voice-cancel-own-handle");
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let release_calls = Arc::new(AtomicUsize::new(0));
+    let engine = Arc::new(HandleAwareEngine {
+        first_entered: Mutex::new(Some(entered_tx)),
+        release_calls: Arc::clone(&release_calls),
+    });
+    let service = build_fast_local_voice_service(tmp.path(), engine);
+
+    let svc = Arc::clone(&service);
+    let first = tokio::spawn(async move {
+        svc.speak_text("owner-a", "first sentence", false, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("first synthesis should enter engine")
+        .expect("entered channel");
+
+    service.cancel_speak("owner-a", None);
+    let err = first
+        .await
+        .expect("join first")
+        .expect_err("first utterance should cancel");
+    assert!(matches!(
+        err,
+        DaemonError::RelayTransport { code, .. } if code == "voice_cancelled"
+    ));
+    assert_eq!(
+        release_calls.load(Ordering::SeqCst),
+        0,
+        "cancel_speak must cancel the per-utterance handle directly without calling engine.release()"
+    );
+
+    let next = service
+        .speak_text("owner-a", "second sentence", false, None)
+        .await
+        .expect("second utterance should proceed immediately after stop");
+    assert_eq!(next.total_bytes, 4);
+}
+
+#[tokio::test]
+async fn row_2203_stop_isolation_cross_owner_pre_spawn_and_future_drop() {
+    use std::sync::Condvar;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct GateEngine {
+        calls: Mutex<Vec<String>>,
+        entered_b: Mutex<Option<oneshot::Sender<()>>>,
+        unblock_b: Arc<(Mutex<bool>, Condvar)>,
+        entered_drop: Mutex<Option<oneshot::Sender<()>>>,
+        drop_cancelled: Mutex<Option<oneshot::Sender<bool>>>,
+    }
+
+    impl TtsEngine for GateEngine {
+        fn synthesize(
+            &self,
+            _dir: &Path,
+            voice: &VoiceSpec,
+            text: &str,
+        ) -> Result<SynthesizedAudio, DaemonError> {
+            self.calls.lock().unwrap().push(text.to_string());
+            let cancel = crate::calls::piper_worker::current_synthesis_cancel();
+            if text.contains("owner-b-active") {
+                if let Some(tx) = self.entered_b.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let mut guard = self.unblock_b.0.lock().unwrap();
+                while !*guard {
+                    guard = self.unblock_b.1.wait(guard).unwrap();
+                }
+                assert!(
+                    !cancel.is_cancelled(),
+                    "late stop for owner A must never cancel owner B's handle"
+                );
+            } else if text.contains("drop-me") {
+                if let Some(tx) = self.entered_drop.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let got_cancel = cancel.wait_timeout(Duration::from_secs(5));
+                if let Some(tx) = self.drop_cancelled.lock().unwrap().take() {
+                    let _ = tx.send(got_cancel);
+                }
+                return Err(super::refuse(
+                    "voice_cancelled",
+                    "Speech synthesis was cancelled.",
+                    false,
+                ));
+            }
+            Ok(SynthesizedAudio {
+                sample_rate_hz: voice.sample_rate_hz,
+                pcm: vec![9, 8, 7, 6],
+            })
+        }
+
+        fn release(&self) {}
+    }
+
+    let tmp = TestTempDir::new("voice-stop-isolation");
+    let (entered_b_tx, entered_b_rx) = oneshot::channel();
+    let unblock_b = Arc::new((Mutex::new(false), Condvar::new()));
+    let (entered_drop_tx, entered_drop_rx) = oneshot::channel();
+    let (drop_cancelled_tx, drop_cancelled_rx) = oneshot::channel();
+
+    let engine = Arc::new(GateEngine {
+        calls: Mutex::new(Vec::new()),
+        entered_b: Mutex::new(Some(entered_b_tx)),
+        unblock_b: Arc::clone(&unblock_b),
+        entered_drop: Mutex::new(Some(entered_drop_tx)),
+        drop_cancelled: Mutex::new(Some(drop_cancelled_tx)),
+    });
+    let service =
+        build_fast_local_voice_service(tmp.path(), Arc::clone(&engine) as Arc<dyn TtsEngine>);
+
+    // (1) Owner A finishes, Owner B starts, then A's late stop arrives: B must continue undisturbed.
+    service
+        .speak_text("owner-a", "owner-a-done", false, None)
+        .await
+        .expect("owner A completes");
+
+    let svc_b = Arc::clone(&service);
+    let task_b = tokio::spawn(async move {
+        svc_b
+            .speak_text("owner-b", "owner-b-active", false, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_b_rx)
+        .await
+        .expect("owner B should enter engine")
+        .expect("entered_b channel");
+
+    // (2) While B holds the synthesis permit, queue a new request for A, then stop A before it starts.
+    let svc_a2 = Arc::clone(&service);
+    let task_a2 = tokio::spawn(async move {
+        svc_a2
+            .speak_text("owner-a", "owner-a-never-runs", false, None)
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    // A's stop arrives while B is actively synthesizing and A2 is queued before starting.
+    service.cancel_speak("owner-a", None);
+
+    // Unblock B: B must finish cleanly; A2 must cancel without ever entering engine.synthesize.
+    {
+        *unblock_b.0.lock().unwrap() = true;
+        unblock_b.1.notify_all();
+    }
+    let ready_b = task_b
+        .await
+        .expect("join B")
+        .expect("owner B must complete cleanly despite A's late stop");
+    assert_eq!(ready_b.total_bytes, 4);
+
+    let err_a2 = task_a2
+        .await
+        .expect("join A2")
+        .expect_err("A2 cancelled before start must fail with voice_cancelled");
+    assert!(matches!(
+        err_a2,
+        DaemonError::RelayTransport { code, .. } if code == "voice_cancelled"
+    ));
+    assert!(
+        !engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("owner-a-never-runs")),
+        "stop between accept and start must never start the engine"
+    );
+
+    // (3) Dropping speak_text future before cancel_speak (conversation pause path) cancels the
+    // running blocking worker immediately.
+    let svc_drop = Arc::clone(&service);
+    let mut drop_fut =
+        Box::pin(async move { svc_drop.speak_text("owner-c", "drop-me", false, None).await });
+    tokio::select! {
+        _ = &mut drop_fut => panic!("drop-me should block until cancelled"),
+        res = tokio::time::timeout(Duration::from_secs(2), entered_drop_rx) => {
+            res.expect("drop-me should enter engine").expect("entered_drop channel");
+        }
+    }
+    drop(drop_fut);
+    let cancelled_on_drop = tokio::time::timeout(Duration::from_secs(2), drop_cancelled_rx)
+        .await
+        .expect("blocking worker must observe cancellation immediately when future drops")
+        .expect("drop_cancelled channel");
+    assert!(cancelled_on_drop);
 }

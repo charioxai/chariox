@@ -25,6 +25,7 @@ const shippedPackages = ['@chariox/cli', '@chariox/ui']
 const maxBuffer = 1 << 30
 
 const storedText = name => readFileSync(join(root, 'scripts/licensing/native', name), 'utf8').replace(/^<!-- SPDX-.* -->\n/gm, '').trim()
+const standardLicenceText = name => readFileSync(join(root, 'LICENSES', `${name}.txt`), 'utf8').trim()
 // Published without their text in the crate; upstream's text is stored here.
 const upstreamTexts = { ittapi: 'ittapi.txt', 'ittapi-sys': 'ittapi.txt' }
 // The Linux desktop image installs these; its lock file pins them.
@@ -68,7 +69,34 @@ const native = [
   { name: 'libwebp', version: 'of the build system', licence: 'BSD-3-Clause', source: 'https://github.com/webmproject/libwebp', file: 'libwebp.txt' },
   { name: 'libyuv', version: `${libyuv.version}, commit ${libyuv.revision}`, licence: libyuv.license, source: 'https://chromium.googlesource.com/libyuv/libyuv', file: 'libyuv.txt' },
   { name: 'python-xlib, for the Linux Browser keyboard helper', version: '0.33 (Debian 0.33-5, pure Python 3)', licence: 'LGPL-2.1-or-later', source: 'https://github.com/python-xlib/python-xlib', file: 'python-xlib.txt' },
-].map(({ file, ...entry }) => ({ ...entry, authors: [], texts: [storedText(file)] }))
+  { name: 'Piper, out-of-process TTS downloaded on first use (Linux and phone)', version: '2023.11.14-2', licence: 'MIT', source: 'https://github.com/rhasspy/piper/tree/2023.11.14-2', files: ['piper-espeak-ng.md'], standardTexts: ['MIT'] },
+  { name: 'espeak-ng and espeak-ng-data, out-of-process TTS phonemizer (Linux, phone, and macOS)', version: 'Piper 2023.11.14-2 / sherpa-onnx v1.13.8 commit ed530aa113046142eb5115cf2fc9157854d0ffe1', licence: 'GPL-3.0-or-later', source: 'https://github.com/espeak-ng/espeak-ng', files: ['piper-espeak-ng.md'], standardTexts: ['GPL-3.0-or-later'] },
+  { name: 'sherpa-onnx, out-of-process macOS TTS runtime downloaded on first use', version: 'v1.13.8', licence: 'Apache-2.0 (bundles GPL-3.0-or-later espeak-ng and MIT onnxruntime)', source: 'https://github.com/k2-fsa/sherpa-onnx/tree/v1.13.8', files: ['piper-espeak-ng.md'], standardTexts: ['Apache-2.0', 'GPL-3.0-or-later', 'MIT'] },
+  { name: 'sherpa-onnx, out-of-process phone speech library downloaded on first use', version: '2.0.4', licence: 'Apache-2.0 (bundles MIT onnxruntime and LGPL-2.1-or-later alsa-lib)', source: 'https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.4', files: ['sherpa-onnx-phone.md'], standardTexts: ['Apache-2.0', 'MIT', 'LGPL-2.1-or-later'] },
+  { name: 'alsa-lib (libasound), bundled in the phone sherpa-onnx wheel', version: '2.0.0', licence: 'LGPL-2.1-or-later', source: 'https://github.com/alsa-project/alsa-lib', files: ['sherpa-onnx-phone.md'], standardTexts: ['LGPL-2.1-or-later'] },
+  { name: 'NumPy, phone speech library dependency downloaded on first use', version: '2.5.5', licence: 'BSD-3-Clause', source: 'https://github.com/numpy/numpy/tree/v2.5.5', files: ['sherpa-onnx-phone.md'] },
+].map(({ file, files, standardTexts = [], ...entry }) => ({
+  ...entry,
+  authors: [],
+  texts: [...(file ? [storedText(file)] : (files ?? []).map(storedText)), ...standardTexts.map(standardLicenceText)],
+}))
+
+// Keep out-of-process speech runtime pins in sync with the shipped notice list (row 3278).
+const voiceCatalogSource = readFileSync(join(root, 'apps/kernel/device/src/voice/catalog.rs'), 'utf8')
+const dictationCatalogSource = readFileSync(join(root, 'apps/kernel/base/src/dictation/catalog.rs'), 'utf8')
+const nativeSummary = native.map(entry => `${entry.name} ${entry.version} ${entry.source}`).join('\n')
+for (const [, version] of voiceCatalogSource.matchAll(/rhasspy\/piper\/releases\/download\/([^/]+)\//g)) {
+  if (!nativeSummary.includes(version)) throw new Error(`scripts/licensing/third-party.mjs is missing Piper ${version}`)
+}
+for (const [, version] of voiceCatalogSource.matchAll(/k2-fsa\/sherpa-onnx\/releases\/download\/(v[^/]+)\//g)) {
+  if (!nativeSummary.includes(version)) throw new Error(`scripts/licensing/third-party.mjs is missing sherpa-onnx ${version}`)
+}
+for (const [, version] of dictationCatalogSource.matchAll(/sherpa_onnx-([0-9]+\.[0-9]+\.[0-9]+)-/g)) {
+  if (!nativeSummary.includes(version)) throw new Error(`scripts/licensing/third-party.mjs is missing phone sherpa-onnx ${version}`)
+}
+for (const [, version] of dictationCatalogSource.matchAll(/numpy-([0-9]+\.[0-9]+\.[0-9]+)-/g)) {
+  if (!nativeSummary.includes(version)) throw new Error(`scripts/licensing/third-party.mjs is missing phone NumPy ${version}`)
+}
 
 function rustPackages() {
   const found = new Map()

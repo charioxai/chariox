@@ -22,7 +22,7 @@ use crate::local::{
     VoiceConversationState, VoiceConversationTarget,
 };
 use crate::test_temp_dir::TestTempDir;
-use crate::voice::catalog::{FileSpec, RuntimeSpec, VoiceCatalog, VoiceSpec};
+use crate::voice::catalog::{FileSpec, RuntimeKind, RuntimeSpec, VoiceCatalog, VoiceSpec};
 use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 use crate::voice::remote::CloudVoiceServices;
 use crate::voice::VoiceService;
@@ -218,14 +218,17 @@ fn test_voice_service(delay: Duration) -> (TestTempDir, Arc<VoiceService>, Arc<R
     let catalog = VoiceCatalog {
         runtime: Some(RuntimeSpec {
             id: "piper-test".to_owned(),
+            kind: RuntimeKind::Piper,
             archive: FileSpec {
                 file_name: "piper.tar.gz".to_owned(),
                 url: "http://127.0.0.1/piper.tar.gz".to_owned(),
                 sha256: "test-sha".to_owned(),
                 size_bytes: 3,
             },
+            extra_archive: None,
             executable_relpath: "piper".to_owned(),
             library_relpath: ".".to_owned(),
+            data_dir_relpath: None,
         }),
         voices: vec![VoiceSpec {
             id: "en-test".to_owned(),
