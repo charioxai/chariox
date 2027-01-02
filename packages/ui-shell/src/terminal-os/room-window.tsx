@@ -3,9 +3,8 @@
 import { useDownloadAnnouncements } from "./download-announcement.js"
 import { retireOsRoomPreview } from "../platform/os-view-cache-page.js"
 // A Room window: the Room panel (its agents) beside the canvas of agent panes,
-// and the footer with the Room's kernel and agent states. The panes show the
+// and the footer with the Room's agent states and controls. The panes show the
 // kernel's own transcripts; the window never talks to a provider.
-import { KernelStatusOf } from "./kernel-status.js"
 import { useRoomKernelState } from "./data/use-room-kernels.js"
 import { reportUiError } from "./ui-error.js"
 import { useStillLoading } from "./loading-patience.js"
@@ -220,7 +219,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const creating = creatingRoomOf(tab)
   // A Room still being created shows the Project the popup named, or a blank for one the kernel has yet to name.
   const listedRoom = listedRooms.rooms.find(room => room.id === roomId)
-  const projectName = creating ? creating.project : listedRoom ? listedRooms.projects.find(project => project.id === listedRoom.projectId)?.name ?? "None" : null
   const listed = useMemo(() => new Map(roomAgentList.map(agent => [agent.id, agent])), [roomAgentList])
   const remoteKernelIds = useMemo(() => {
     const ids: KernelId[] = []
@@ -230,7 +228,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
     return ids
   }, [listed, kernelId])
   // Subscribe only to this Room's kernel and any remote kernels hosting its agents so unrelated kernel heartbeats do not re-render the Room.
-  const { roomKernelsStore, kernel, connected, speaksBrowserDownloads, remoteKernel } = useRoomKernelState(navigator, kernelId, remoteKernelIds)
+  const { kernel, connected, speaksBrowserDownloads, remoteKernel } = useRoomKernelState(navigator, kernelId, remoteKernelIds)
   // While the person's own machine has not answered, the "Open a view" menu keeps the places of the owner's views and says they are loading. On a machine someone shared with them it says nothing of these views.
   const ownerViewsPending = !viewerOwnsRoom && kernel !== undefined && !kernel.shared && state.phase !== "ready" && state.phase !== "archived"
   const ownerViewsLoading = useStillLoading(ownerViewsPending, `${kernelId}:${roomId}`)
@@ -933,16 +931,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
         const remoteJobs = viewerOwnsRoom && !creating && tab.kind === "room" ? { navigator, kernelId, sessionId: roomId } : undefined
         return (
           <footer className="app-kernel-footer room-window-footer" data-room-footer-view={footerView} data-sub-agents-footer={inSubAgentsView ? "" : undefined} aria-label={footerLabel}>
-            {inSubAgentsView ? null : (
-              <div className="room-footer-context">
-                <span className="room-footer-field" data-room-project><Icon name="folder" />{projectName === null ? <span className="room-footer-value agent-inline-pending" aria-hidden="true">Project name</span> : <span className="room-footer-value">{projectName}</span>}</span>
-                <span className="room-footer-field" data-room-name><Icon name="room" /><span className="room-footer-value">{state.title}</span></span>
-                <span className="room-footer-field" data-room-kernel={kernelId}>
-                  <KernelStatusOf kernels={roomKernelsStore} id={kernelId} name={creating?.machine ? (creating.machine.name || "New machine") : (kernel?.name ?? kernelId)} />
-                  <span className="room-footer-value">{creating?.machine ? (creating.machine.name || "New machine") : (kernel?.name ?? kernelId)}</span>
-                </span>
-              </div>
-            )}
             {showAgentStrip ? <div className="room-footer-panes" role="group" aria-label="Pane view"><PaneMinimap strip={activeStrip} platform={platform} /></div> : null}
             {showAgentStrip ? (
               <div className="room-agent-summary" role="group" aria-label={`${inSubAgentsView ? "Sub-agent" : "Agent"} states: ${summaryItems.map(name => `${summaryCounts[name as keyof typeof summaryCounts]} ${name === "unreachable" ? "not reachable" : name}`).join(", ") || (inSubAgentsView ? "No sub-agents" : "No agents")}`}>

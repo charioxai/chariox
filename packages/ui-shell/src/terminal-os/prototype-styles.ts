@@ -257,6 +257,8 @@ export const prototypeStyles = `
 .terminal-os .app-kernel-footer .kernel-status-dot { flex-shrink: 0; }
 /* As high as with its pane overview, which comes and goes with the agents shown: the Room above it keeps its size. */
 .terminal-os .room-window-footer { container: room-footer / inline-size; min-height: calc(var(--density-row-compact) + var(--px)); gap: var(--density-gap); flex-wrap: nowrap; overflow: hidden; }
+.terminal-os .room-window-footer:not([data-sub-agents-footer]):not([data-assistants-footer]) { justify-content: flex-end; }
+.terminal-os .room-window-footer:not([data-sub-agents-footer]):not([data-assistants-footer]) .room-footer-settings { margin-left: 0; }
 .terminal-os .room-footer-context { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: var(--density-gap); overflow: hidden; }
 .terminal-os .room-footer-field { display: flex; flex: 0 1 auto; min-width: 0; align-items: center; gap: var(--density-pad-block); padding: var(--size-2) 0; overflow: hidden; border: 0; background: transparent; color: var(--muted); font: inherit; white-space: nowrap; text-overflow: ellipsis; cursor: var(--cursor-default); }
 .terminal-os .room-footer-field > .icon, .terminal-os .room-agent-summary > .icon { width: var(--size-12); height: var(--size-12); flex: 0 0 auto; }

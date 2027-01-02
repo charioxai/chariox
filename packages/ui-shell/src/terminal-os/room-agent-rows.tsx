@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room panel's agent rows: each has a dots button that replaces its time on hover and opens the row's menu.
 import { memo, useCallback, useEffect, useRef, useState } from "react"
-import { formatElapsed, roomAgentWaitText, type AgentSummary, type KernelId, type Navigator, type RoomAgent, type RoomTranscript } from "@chariox/terminal-domain"
+import { formatElapsed, type AgentSummary, type KernelId, type Navigator, type RoomAgent, type RoomTranscript } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { AgentDot } from "./agent-pane.js"
 import { RoomAgentMenu } from "./lazy-surfaces.js"
 import { Icon } from "./icon.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { RoomRoute } from "./room-machine.js"
-import { useHalfMinuteNow } from "./minute-tick.js"
 
 type Menu = { readonly agentId: string; readonly anchor: HTMLElement }
 
@@ -23,13 +22,12 @@ function lastSettledAt(transcript: RoomTranscript | undefined): number | null {
 export type RemoteKernel = { readonly name: string; readonly reachable: boolean }
 
 const RoomAgentRow = memo(function RoomAgentRow({
-  id, name, provider, status, waitText, locationKind, locationLabel, slice, elsewhereName, elsewhereReachable, settled, elapsed, selected, collapsed, menuOpen, onReveal, onToggleMenu,
+  id, name, provider, status, locationKind, locationLabel, slice, elsewhereName, elsewhereReachable, settled, elapsed, selected, collapsed, menuOpen, onReveal, onToggleMenu,
 }: {
   readonly id: string
   readonly name: string
   readonly provider: string
   readonly status: RoomAgent["status"]
-  readonly waitText: string | null
   readonly locationKind: NonNullable<AgentSummary["location"]>["kind"] | null
   readonly locationLabel: string | null
   readonly slice: string | null
@@ -49,7 +47,6 @@ const RoomAgentRow = memo(function RoomAgentRow({
         <span className="compact-item-initial" aria-hidden="true">{(name[0] ?? "?").toUpperCase()}</span>
         <span className="room-agent-content">
           <span className="room-agent-primary" data-active-dot={status !== "idle" ? "true" : undefined}>{name === "" ? <strong className="agent-inline-pending" aria-hidden="true">{provider || "agent"} 00000000</strong> : <strong>{name}</strong>}<span className="room-agent-state" data-has-time={elapsed !== null && settled !== null ? "true" : undefined}>{elapsed === null || settled === null ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={status} /></span></span>
-          {waitText ? <small className="agents-wait-line" data-agent-wait={id} data-tooltip={waitText} data-tooltip-overflow>{waitText}</small> : null}
           <span className="room-agent-secondary">
             {locationKind && locationLabel ? <span className="room-agent-worktree"><Icon name={locationKind === "branch" ? "branch" : "folder"} /><span>{locationLabel}</span></span> : <span />}
             {provider ? <span className="room-agent-provider" aria-label={provider}><ProviderIcon provider={provider} /></span> : null}
@@ -81,9 +78,6 @@ export const RoomAgentRows = memo(function RoomAgentRows({ navigator, kernelId, 
   readonly hide?: (agent: RoomAgent) => void
 }) {
   const [menu, setMenu] = useState<Menu | null>(null)
-  const hasWaiting = deskActive && !collapsed && agents.some(row => row.status === "waiting" && ((row.liveness?.events.length ?? 0) > 0 || (row.liveness?.waitingOn ?? listed.get(row.id)?.waitingOn ?? null) !== null))
-  const waitNow = useHalfMinuteNow(hasWaiting)
-  const waitClock = hasWaiting ? waitNow : Date.now()
   const close = useCallback(() => setMenu(null), [])
   const revealRef = useRef(reveal)
   revealRef.current = reveal
@@ -103,7 +97,6 @@ export const RoomAgentRows = memo(function RoomAgentRows({ navigator, kernelId, 
       // Its age once it is a minute old and no dot or mark shows (a dot takes the age's place; under a minute "0m" read as an internal token).
       const settled = lastSettledAt(transcripts[row.id]) ?? place?.createdAtMs ?? null
       const showElapsed = row.status === "idle" && settled !== null && now - settled >= 60_000
-      const waitText = !collapsed && row.status === "waiting" ? roomAgentWaitText(row.liveness, place?.waitingOn ?? null, waitClock) : null
       return (
         <RoomAgentRow
           key={row.id}
@@ -111,7 +104,6 @@ export const RoomAgentRows = memo(function RoomAgentRows({ navigator, kernelId, 
           name={row.name}
           provider={row.provider}
           status={row.status}
-          waitText={waitText}
           locationKind={place?.location?.kind ?? null}
           locationLabel={place?.location?.label ?? null}
           slice={place?.slice ?? null}

@@ -319,60 +319,6 @@ test("row 2725 (ONE wording everywhere): 'Waiting for <name>', open list shows o
   }
 })
 
-test("row 2725 (Room sidebar wait text): ONE wording 'Waiting for ...', never leaks internal 'spawn-prompt-...' or registration IDs", async () => {
-  const domain = await import("@chariox/terminal-domain") as Record<string, unknown>
-  const roomAgentWaitText = domain.roomAgentWaitText as ((liveness: RoomLiveness | null | undefined, fallback: RoomLiveness["waitingOn"] | null | undefined, nowMs: number) => string) | undefined
-  const waitingForText = domain.waitingForText as (waitingOn: RoomLiveness["waitingOn"] | null | undefined, nowMs: number) => string
-  assert.equal(typeof roomAgentWaitText, "function", "roomAgentWaitText must be exported from @chariox/terminal-domain")
-
-  const t0 = Date.now()
-  // Old 1103 kernel: waitingOn.detail leaked raw internal id 'spawn-prompt-agent-...' while events held resolved labels
-  const oldKernelLiveness: RoomLiveness = {
-    stalled: false,
-    waitingOn: { kind: "source", detail: "spawn-prompt-agent-9f8e7d6c5b4a", sinceMs: t0 - 12_000 },
-    events: [{ kind: "source", label: "sub-agent sub-12", sinceMs: t0 - 12_000 }],
-  }
-  const oldText = roomAgentWaitText!(oldKernelLiveness, oldKernelLiveness.waitingOn, t0)
-  assert.doesNotMatch(oldText, /spawn-prompt/, "must never show raw spawn-prompt id in Room list")
-  assert.equal(oldText, "Waiting for sub-agent sub-12 · 12 s")
-
-  // 1121 kernel: 60 sub-agents only -> Mac decision: BOTH Room list AND outer Agents panel say only "Waiting"
-  const sixtySubs: RoomLiveness = {
-    stalled: false,
-    waitingOn: { kind: "sub_agent", detail: "sub-agent sub-01", sinceMs: t0 - 45_000 },
-    events: Array.from({ length: 60 }, (_, i) => ({ kind: "sub_agent" as const, label: `sub-agent sub-${i + 1}`, sinceMs: t0 - 45_000 })),
-  }
-  assert.equal(roomAgentWaitText!(sixtySubs, sixtySubs.waitingOn, t0), "Waiting")
-  assert.equal(waitingForText(sixtySubs.waitingOn, t0), "Waiting")
-
-  // 1121 kernel: 60 sub-agents + 1 task -> BOTH Room list AND outer Agents panel name the task ("Waiting for check CI build · 20 s")
-  const mixed: RoomLiveness = {
-    stalled: false,
-    waitingOn: { kind: "sub_agent", detail: "sub-agent sub-01", sinceMs: t0 - 45_000 },
-    events: [
-      ...sixtySubs.events,
-      { kind: "timer", label: "timer check CI build", sinceMs: t0 - 20_000 },
-    ],
-  }
-  assert.equal(roomAgentWaitText!(mixed, mixed.waitingOn, t0), "Waiting for check CI build · 20 s")
-  assert.equal(waitingForText({ kind: "timer", detail: "timer check CI build", sinceMs: t0 - 20_000 }, t0), "Waiting for check CI build · 20 s")
-
-  // Watches & jobs use their human name; raw registration/spawn-prompt IDs fall back to plain words
-  const watchLiveness: RoomLiveness = {
-    stalled: false,
-    events: [{ kind: "source", label: "watcher ci-status", sinceMs: t0 - 15_000 }],
-  }
-  assert.equal(roomAgentWaitText!(watchLiveness, null, t0), "Waiting for ci-status · 15 s")
-
-  const rawLeak = waitingForText({ kind: "source", detail: "spawn-prompt-agent-9f8e7d6c5b4a", sinceMs: t0 - 12_000 }, t0)
-  assert.doesNotMatch(rawLeak, /spawn-prompt/, "waitingForText must never leak internal spawn-prompt IDs")
-  assert.equal(rawLeak, "Waiting")
-
-  const rawRegLeak = waitingForText({ kind: "source", detail: "reg-8f3c91a0b2c4", sinceMs: t0 - 12_000 }, t0)
-  assert.doesNotMatch(rawRegLeak, /reg-8f3c/, "waitingForText must never leak registration IDs")
-  assert.equal(rawRegLeak, "Waiting")
-})
-
 test("row 2725 audit (Leak 1 — TurnClock & liveActivityStep): sub-agent waits never appear in running turn clock", () => {
   const t0 = Date.now()
   const subOnly: RoomLiveness = {
