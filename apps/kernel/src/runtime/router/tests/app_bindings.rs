@@ -1515,7 +1515,22 @@ export default handlers;
     assert!(list.ok, "{list:?}");
     assert_eq!(list.payload, add.payload);
 
-    // Changing the same App to request additional access needs the usual Inbox decision.
+    // The owner asks the building agent for an update that needs new access.
+    let wish = "Let my Nutrition App read my clipboard.";
+    {
+        let mut app = app.lock().await;
+        app.prompt_owner_complete_active_prompt_only(room.id(), agent.id())
+            .unwrap();
+        app.submit_prompt(
+            room.id(),
+            attachment.id(),
+            Some(agent.id()),
+            wish,
+            Vec::new(),
+        )
+        .unwrap();
+    }
+    let request = serde_json::json!({"request":wish,"app_id":manifest.app_id});
     let mut extra = serde_json::to_value(&manifest).unwrap();
     extra["capabilities"] = serde_json::json!({"clipboard":["read"]});
     std::fs::write(&file, serde_json::to_vec(&extra).unwrap()).unwrap();
@@ -1523,19 +1538,35 @@ export default handlers;
     let update_id = review.payload["AppInstallOperationStatus"]["operation"]["request_id"]
         .as_str()
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            state.app_control().installs().pump(state).await;
-            let op = store.first_app_install_status(owner, update_id).unwrap();
-            assert!(!op.approved, "extra rights must not inherit owner-turn consent");
-            if op.interaction_id.is_some() {
-                assert_eq!(op.phase, crate::durable_state::app_installation_operations::InstallPhase::AwaitingApproval);
-                break;
-            }
-            assert!(op.failure.is_none(), "{:?}", op.failure);
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }).await.expect("missing permission request");
+    wait(update_id.into()).await;
+    let updated = store.get_app_installation(owner, &installation).unwrap();
+    let release = updated.active.unwrap();
+    assert_ne!(
+        release.release.capabilities_digest,
+        installed.active.unwrap().release.capabilities_digest
+    );
+    assert_eq!(release.approval.decision_id, update_id);
+    assert!(release
+        .approval
+        .authority_ref
+        .starts_with("owner_agent_turn:"));
+
+    // A failed compiler never used the Vault. The next attempt can use the same unlock.
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .unwrap();
+    extra["runtime"]["entry"] = serde_json::json!("outside.mjs");
+    std::fs::write(&file, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let failed = build(request.clone()).await.unwrap();
+    assert_eq!(failed.payload["AppDevPushFailed"]["code"], "build_failed");
+    assert!(
+        crate::secret::chariox_vault_single_use_unlocked(&vault).unwrap(),
+        "a build failure must preserve the unused unlock"
+    );
     assert!(!state.app_dev_push_available(&agent).unwrap());
     app.lock()
         .await

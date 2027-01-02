@@ -3682,6 +3682,10 @@ mod tests {
             .set_secret("chariox-test", "token", "vault-secret-canary")
             .expect("source secret should store");
 
+        source_store
+            .set_secret(crate::secret::PERSONAL_APP_SERVICE, "fixture", "local-only")
+            .expect("local identity fixture");
+
         let source_private = relay_crypto::generate_private_key_base64();
         let target_private = relay_crypto::generate_private_key_base64();
         let target_public = relay_crypto::public_key_from_private_key_base64(&target_private)
@@ -3722,6 +3726,13 @@ mod tests {
         )
         .expect("target vault should install");
         let target_store = test_store(target_path.clone());
+        assert!(
+            target_store
+                .find_secret(crate::secret::PERSONAL_APP_SERVICE, "fixture")
+                .unwrap()
+                .is_none(),
+            "personal App identities must stay on the source machine"
+        );
         assert_eq!(
             target_store
                 .get_secret("chariox-test", "token")
