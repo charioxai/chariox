@@ -3659,6 +3659,17 @@ async fn workflow_output_follow_up_settlement_closes_original_prompt_in_outline(
         };
         assert_eq!(agents[0].turns.len(), 1);
         assert_eq!(agents[0].turns[0].turn_id, source_prompt_id);
+        assert!(
+            agents[0].turns[0]
+                .summary
+                .as_ref()
+                .is_some_and(|entry| entry
+                    .entry
+                    .text
+                    .contains("Follow-up reply without structured output")),
+            "workflow follow-up reply must remain attached to the original outline turn, got {:?}",
+            agents[0].turns[0].summary
+        );
         assert_eq!(
             agents[0].turns[0].lifecycle,
             SessionHistoryOutlineTurnLifecycle::Open,

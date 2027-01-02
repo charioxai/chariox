@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -1510,5 +1512,59 @@ fn agent_outline_does_not_stitch_next_turn_after_single_missing_user_prompt() {
     drop(store);
     for suffix in ["db", "db-wal", "db-shm"] {
         let _ = std::fs::remove_file(path.with_extension(suffix));
+    }
+}
+
+#[test]
+fn event_belongs_to_different_prompt_preserves_own_follow_ups_and_cuts_foreign_continuations() {
+    let make_event = |prompt_id: &str| {
+        HistoryEvent::transcript(
+            10,
+            &SessionHistoryEntry::provider_output(
+                "session-1",
+                "run-1",
+                Some("agent-1"),
+                TerminalOutputKind::ProviderOutput,
+                Some("ev-1".to_string()),
+                "reply",
+            ),
+            HistoryEventTurnContext {
+                session_id: Some("session-1".to_string()),
+                agent_id: Some("agent-1".to_string()),
+                prompt_id: Some(prompt_id.to_string()),
+                ..HistoryEventTurnContext::default()
+            },
+        )
+    };
+
+    // Own prompt, follow-ups, workflow follow-ups, and chained catalog continuations stay.
+    for own in [
+        "prompt-1",
+        "goal-continue-prompt-1-3",
+        "task-resume-prompt-1-2",
+        "task-correction-prompt-1",
+        "workflow-output-follow-up-prompt-1",
+        "task-catalog:prompt-1",
+        "task-catalog:goal-continue-prompt-1-3",
+        "task-catalog:workflow-output-follow-up-prompt-1",
+    ] {
+        assert!(
+            !event_belongs_to_different_prompt("prompt-1", &make_event(own)),
+            "own follow-up {own} must stay in prompt-1's turn"
+        );
+    }
+
+    // Foreign prompts, foreign catalog continuations, and foreign workflow/correction follow-ups are cut.
+    for foreign in [
+        "prompt-2",
+        "task-catalog:prompt-2",
+        "task-catalog:workflow-output-follow-up-prompt-2",
+        "task-correction-prompt-2",
+        "workflow-output-follow-up-prompt-2",
+    ] {
+        assert!(
+            event_belongs_to_different_prompt("prompt-1", &make_event(foreign)),
+            "foreign prompt {foreign} must cut prompt-1's turn"
+        );
     }
 }

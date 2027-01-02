@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Hierarchical transcript history outline loading.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -452,25 +454,26 @@ fn load_scoped_agent_outline(
 }
 
 fn event_belongs_to_different_prompt(prompt_id: &str, event: &HistoryEvent) -> bool {
-    let Some(event_prompt_id) = event.prompt_id.as_deref() else {
+    let Some(mut candidate) = event.prompt_id.as_deref() else {
         return false;
     };
-    if event_prompt_id == prompt_id {
+    while let Some(rest) = candidate.strip_prefix("task-catalog:") {
+        candidate = rest;
+    }
+    if candidate == prompt_id {
         return false;
     }
-    if crate::durable_state::agent_lifecycle::goals::is_catalog_continuation_prompt_id(
-        event_prompt_id,
-    ) {
-        return false;
-    }
-    if crate::durable_state::agent_lifecycle::goals::task_id_from_follow_up_prompt(event_prompt_id)
+    if crate::durable_state::agent_lifecycle::goals::task_id_from_follow_up_prompt(candidate)
         == Some(prompt_id)
     {
         return false;
     }
-    if let Some(rest) = event_prompt_id
+    if let Some(rest) = candidate
         .strip_prefix(crate::durable_state::agent_lifecycle::goals::CORRECTION_PROMPT_PREFIX)
     {
+        // Accept both `task-correction-<prompt_id>` and numbered `task-correction-<prompt_id>-<n>`
+        // continuations (covered by `outline_pages_past_internal_prompt_windows`), while cutting
+        // foreign `task-correction-<other>` prompts.
         if rest == prompt_id
             || rest.strip_prefix(prompt_id).is_some_and(|tail| {
                 tail.strip_prefix('-').is_some_and(|digits| {
@@ -480,6 +483,9 @@ fn event_belongs_to_different_prompt(prompt_id: &str, event: &HistoryEvent) -> b
         {
             return false;
         }
+    }
+    if candidate.strip_prefix(crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX) == Some(prompt_id) {
+        return false;
     }
     true
 }
