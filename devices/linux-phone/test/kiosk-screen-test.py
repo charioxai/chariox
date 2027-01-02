@@ -2689,6 +2689,42 @@ class PageHangRecoveryTest(unittest.TestCase):
         guard._show_neutral(False)
         self.assertEqual(len(shown), before_len, "kernel-first Hang up must keep call picture until D-Bus ends call, never flash locked")
 
+    def test_cal1_two_calls_stale_page_call_still_covers_second_ringing_call(self):
+        # (a) Call 1 active on page (page_call=True), page hangs, Call 2 rings -> OwnPicture appears.
+        ctrl, neutral = self._make()
+        ctrl.set_initial_lock(False, True, 0.0)
+        ctrl.on_page_shows((False, True), 1.0)
+        ctrl.on_call_state(False, True, 1.0)
+        ctrl.on_call_waits(True, 2.0)
+        ctrl.on_call_state(True, True, 2.0)
+        self.assertIsNotNone(ctrl._cover_release_deadline, "Call 2 ringing while Call 1 page_call=True must arm wait timer")
+        self.assertEqual(ctrl.on_cover_release_timeout(2.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertTrue(ctrl.cover_neutral)
+        self.assertEqual(neutral[-1], True)
+
+        # (b) Call 1 ends and Call 2 rings while page_call=True is still debounced, then clears -> still arms timer.
+        ctrl2, neutral2 = self._make()
+        ctrl2.set_initial_lock(False, True, 0.0)
+        ctrl2.on_page_shows((False, True), 1.0)
+        ctrl2.on_call_waits(True, 2.0)
+        ctrl2.on_call_state(True, False, 2.0)
+        ctrl2.on_page_shows((False, False), 2.1)
+        self.assertIsNotNone(ctrl2._cover_release_deadline)
+        self.assertEqual(ctrl2.on_cover_release_timeout(2.1 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertEqual(neutral2[-1], True)
+
+        # (c) Overlapping ringing calls: Call 1 had ring_drawn="1" and leaves -> on_ring_screen_drawn(None) arms timer for Call 2.
+        ctrl3, neutral3 = self._make()
+        ctrl3.set_initial_lock(False, True, 0.0)
+        ctrl3.on_page_shows((False, True), 1.0)
+        ctrl3.on_call_waits(True, 1.0)
+        ctrl3.on_call_state(True, False, 1.0)
+        ctrl3.on_ring_screen_drawn("1", 1.1)
+        ctrl3.on_ring_screen_drawn(None, 2.0)
+        self.assertEqual(ctrl3._cover_release_deadline, 2.0 + ks.NEUTRAL_AFTER_SECS, "clearing Call 1 ring_drawn while Call 2 still rings must arm wait timer")
+        self.assertEqual(ctrl3.on_cover_release_timeout(2.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertEqual(neutral3[-1], True)
+
 
 if __name__ == "__main__":
     unittest.main()

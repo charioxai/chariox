@@ -61,6 +61,7 @@ class OwnPicture:
         self._status_height, self._scale = status_height, page_scale
         self._look = json.loads(LOOK_PATH.read_text(encoding="utf-8"))
         self._box = None
+        self._header = None
         self._shown = None
         self._layout = None
         self._labels = {}
@@ -94,8 +95,6 @@ class OwnPicture:
         layout = (
             screen,
             call["id"] if call else None,
-            (call["name"] or "").strip() if call else None,
-            call["number"] if call else None,
             dark,
             size,
         )
@@ -104,10 +103,16 @@ class OwnPicture:
             self._layout = layout
             self._draw(screen, call, "dark" if dark else "light", size)
         elif (screen, call, dark, size) != self._shown or self._pressed_last:
-            # Same screen, call, theme, and size: update labels and button sensitivity in place
-            # without destroying or rebuilding widgets so an in-flight tap is never lost.
+            # Same screen, call, theme, and size (including async contact name/number resolution):
+            # keep live Gtk.Button widgets untouched so an in-flight tap is never lost, and update
+            # only the caller header and button sensitivity in place.
+            prev_call = self._shown[1]
             self._shown = (screen, call, dark, size)
             self._cancel_retry_timer()
+            if (call and (call["name"] or "").strip()) != (prev_call and (prev_call["name"] or "").strip()) or (
+                call and call["number"]
+            ) != (prev_call and prev_call["number"]):
+                self._fill_header(screen, call, "dark" if dark else "light", size)
             for action, button in self._buttons.items():
                 button.set_sensitive(self._ready(action, call))
             if call and "status" in self._labels:
@@ -128,8 +133,6 @@ class OwnPicture:
             self._layout = (
                 screen,
                 call["id"] if call else None,
-                (call["name"] or "").strip() if call else None,
-                call["number"] if call else None,
                 dark,
                 size,
             )
@@ -150,6 +153,7 @@ class OwnPicture:
             self._window.remove(self._box)
             self._box.destroy()
             self._box = None
+        self._header = None
         self._shown = None
         self._layout = None
         self._labels = {}
@@ -168,15 +172,39 @@ class OwnPicture:
         Gtk = self._Gtk
         self._cancel_retry_timer()
         before, self._box = self._box, Gtk.Fixed()
+        self._header = Gtk.Fixed()
         self._labels = {}
         self._buttons = {}
         name = call and (call["name"] or "").strip()
         parts = self._look["ringing_unknown" if screen == "ringing" and not name else screen]
         for surface, height in (("ground", size[1]), ("bar", round(self._status_height * self._scale))):
             paper = Gtk.Box()
-            paper.set_size_request(size[0], height)
+            paper.set_size_request(max(0, size[0]), max(0, height))
             self._style(paper, f"* {{ background: {parts[surface][base]['background']}; }}")
             self._box.put(paper, 0, 0)
+        self._box.put(self._header, 0, 0)
+        self._fill_header(screen, call, base, size)
+        buttons = {"answer": "Answer", "decline": "Decline", "hang_up": ""}
+        for part, look in parts.items():
+            if "box" not in look or part not in buttons:
+                continue
+            place = self._place(look["box"], size)
+            self._buttons[part] = self._button(part, buttons[part], call, look, base, place)
+            self._box.put(self._buttons[part], place["x"], place["y"])
+        if before is not None:
+            self._window.remove(before)
+            before.destroy()
+        self._window.add(self._box)
+        self._box.show_all()
+
+    def _fill_header(self, screen, call, base, size):
+        """Render or refresh non-button header elements (avatar/badge, name, number, status, clock) without disturbing live buttons."""
+        for child in list(self._header.get_children()):
+            self._header.remove(child)
+            child.destroy()
+        self._labels = {}
+        name = call and (call["name"] or "").strip()
+        parts = self._look["ringing_unknown" if screen == "ringing" and not name else screen]
         number = call and call["number"] and dial_number(call["number"], self._look["twoDigitCountryCodes"])
         texts = {
             "time": time.strftime("%H:%M"),
@@ -187,26 +215,19 @@ class OwnPicture:
             "avatar": initials(name),
         }
         two_lines = "name" in parts and self._two_lines(texts["name"], parts["name"], size)
-        buttons = {"answer": "Answer", "decline": "Decline", "hang_up": ""}
+        buttons = {"answer", "decline", "hang_up"}
         for part, look in parts.items():
-            if "box" not in look or (part == "time" and not self._status_height):
+            if "box" not in look or part in buttons or (part == "time" and not self._status_height):
                 continue
             place = self._place(look["box"], size, two_lines)
             if "svg" in look:
-                self._box.put(self._icon(part, base, place), place["x"], place["y"])
-            elif part in buttons:
-                self._buttons[part] = self._button(part, buttons[part], call, look, base, place)
-                self._box.put(self._buttons[part], place["x"], place["y"])
+                self._header.put(self._icon(part, base, place), place["x"], place["y"])
             else:
-                self._box.put(self._panel(look, base, place), place["x"], place["y"])
+                self._header.put(self._panel(look, base, place), place["x"], place["y"])
                 if part in texts:
-                    self._labels[part] = self._put_text(texts[part], look, base, place)
+                    self._labels[part] = self._put_text(texts[part], look, base, place, container=self._header)
         self._write_time()
-        if before is not None:
-            self._window.remove(before)
-            before.destroy()
-        self._window.add(self._box)
-        self._box.show_all()
+        self._header.show_all()
 
     def _two_lines(self, name, look, size):
         """As on the page, a name that does not fit takes a second line, and what does not fit there ends in "…"."""
@@ -239,7 +260,7 @@ class OwnPicture:
 
     def _panel(self, look, base, place):
         panel = self._Gtk.Box()
-        panel.set_size_request(place["width"], place["height"])
+        panel.set_size_request(max(0, place["width"]), max(0, place["height"]))
         self._style(panel, self._box_css(look, base))
         return panel
 
@@ -255,7 +276,7 @@ class OwnPicture:
         label.get_pango_context().set_round_glyph_positions(False)
         return label
 
-    def _put_text(self, text, look, base, place):
+    def _put_text(self, text, look, base, place, container=None):
         """On the line where the page has it, in the middle of its place."""
         label = self._label(text, look, place["letters"])
         self._style(label, f"* {{ color: {look[base]['text']}; }}")
@@ -274,14 +295,14 @@ class OwnPicture:
             label.set_justify(self._Gtk.Justification.CENTER)
             label.set_max_width_chars(1)
             wide = 0
-        label.set_size_request(place["width"], -1)
+        label.set_size_request(max(0, place["width"]), -1)
         above = label.get_layout().get_baseline() // self._Pango.SCALE
-        self._box.put(label, place["x"] - max(0, wide - place["width"]) // 2, line - above)
+        (container or self._box).put(label, place["x"] - max(0, wide - place["width"]) // 2, line - above)
         return label
 
     def _icon(self, part, base, place):
         icon = self._Gtk.Box()
-        icon.set_size_request(place["width"], place["height"])
+        icon.set_size_request(max(0, place["width"]), max(0, place["height"]))
         picture = LOOK_PATH.with_name(f"call-{part.replace('_', '-')}-{base}.png")
         self._style(icon, f'* {{ background: url("{picture.as_uri()}") center / contain no-repeat; }}')
         return icon
@@ -292,7 +313,7 @@ class OwnPicture:
         self._style(button, "*:disabled { opacity: 0.5; }")
         if text:
             self._style(button.get_child(), f"* {{ color: {look[base]['text']}; font: {self._font(look, place['letters'])}; }}")
-        button.set_size_request(place["width"], place["height"])
+        button.set_size_request(max(0, place["width"]), max(0, place["height"]))
         button.set_can_focus(False)
         button.get_accessible().set_name(text or "Hang up")
         button.set_sensitive(self._ready(action, call))

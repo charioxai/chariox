@@ -552,6 +552,8 @@ class ScreenController:
 
     @property
     def _call_drawn(self):
+        if self.ringing_in and self.call_waits:
+            return bool(self.ring_drawn)
         return bool(self.page_call or self.ring_drawn)
 
     def _waits_for_page(self):
@@ -567,7 +569,7 @@ class ScreenController:
         if self._neutral_call_after is not None:
             # Answered on the neutral picture: that one can end it, the page has not even noticed the call.
             return True
-        if self.page_call:
+        if self.page_call and not (self.ringing_in and self.call_waits):
             return not self.in_call
         # Only a ringing call needs its own screen. A running one may be on the lock screen or behind it.
         if self.ringing_in or not self._lock_paint_confirmed:
@@ -706,6 +708,7 @@ class ScreenController:
             self.cover_visible = False
             self.cover_committed = False
             self.cover_neutral = False
+            self._neutral_ring = None
             self._hide_cover()
             self._note_ring_screen()
 
@@ -731,6 +734,7 @@ class ScreenController:
         self._uncovered_for_call = False
         if self.cover_neutral:
             self.cover_neutral = False
+            self._neutral_ring = None
             self.cover_committed = False
             self._pending_power_off = True
             self._show_cover()
@@ -850,6 +854,7 @@ class ScreenController:
             if self.cover_neutral and not self._waits_for_page():
                 self._release_when_drawn(now)
                 return "drawn"
+            self._expect_call_screen(now)
             return None
         if self.page_lock and not self._page_lock_is_old:
             self._lock_paint_confirmed = True
@@ -864,6 +869,7 @@ class ScreenController:
                 self._show_cover()
                 self._hold_for_page(now)
                 return "cover_again"
+            self._expect_call_screen(now)
             return None
         if not self.page_reports:
             if reported:
@@ -910,6 +916,10 @@ class ScreenController:
         if call:
             self.page_hung_since = None
         self._note_ring_screen()
+        if not self.cover_visible and not self.screen_off:
+            if not call:
+                self._expect_call_screen(now)
+            return None
         if not (self.locked or self.cover_neutral) or not self.cover_visible or self.screen_off:
             return None
         if call:
@@ -1920,6 +1930,12 @@ class ScreenGuard:
             self._update_ring_screen()
         else:
             self._told_calls = word["calls"]
+            if self._drawn_call is not None and not any(
+                call.get("modem_call") == self._drawn_call and call.get("answered_at_ms") is None
+                for call in self._told_calls
+            ):
+                self._drawn_call = None
+                self._update_ring_screen()
             self.controller.on_call_waits(any(call["card"] for call in self._told_calls), time.monotonic())
             if self.controller.cover_neutral:
                 self._show_neutral(self.controller.ringing_in)
