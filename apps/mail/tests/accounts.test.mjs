@@ -338,6 +338,14 @@ test('row 3134 points 2 & 4: form blocks legacy acc-* vaultAccountLabel takeover
       return { bindingId: 'vb-icloud-cal-2' };
     };
   });
+  // Refresh Mail's loaded view_state so the form sees legacyAcc before opening Add account.
+  const viewStateCount = await page.evaluate(() => window.calls.filter(([m]) => m === 'view_state').length);
+  await mail.locator('#btn-sync').click();
+  await page.waitForFunction(
+    (prev) => window.calls.filter(([m]) => m === 'view_state').length > prev,
+    viewStateCount,
+    { timeout: 3000 },
+  );
   await mail.getByRole('button', { name: 'Add account' }).first().click();
   const form = mail.locator('#settings-panel-setup');
   const field = (label) => form.locator('label.field', { hasText: label }).locator('input, select').first();
@@ -398,9 +406,8 @@ test('row 3134: calendar disconnected notice stays visible in global banner afte
       entries: [
         {
           id: 'owner-99999999999999999999999999999999',
-          description: 'Other Mail Entry',
-          kind: 'Password',
-          allowedHosts: ['imap.mail.me.com', 'smtp.mail.me.com'],
+          name: 'Other Mail Entry',
+          hosts: ['https://imap.mail.me.com', 'https://smtp.mail.me.com'],
         },
       ],
     });
@@ -423,7 +430,10 @@ test('row 3134: calendar disconnected notice stays visible in global banner afte
   await form.locator('summary.setup-manual-summary').click();
   await field('Sign-in method').selectOption('app_password');
   await field('Name in Vault').fill('icloud-switch');
-  await field('Or use a Vault entry').selectOption('owner-99999999999999999999999999999999');
+  await mail
+    .locator('#settings-panel-setup option[value="owner-99999999999999999999999999999999"]')
+    .waitFor({ state: 'attached', timeout: 3000 });
+  await field('Or use a saved password in Vault').selectOption('owner-99999999999999999999999999999999');
   await field('Incoming server (IMAP)').fill('imap.mail.me.com');
   await field('Outgoing server (SMTP)').fill('smtp.mail.me.com');
   await form.getByRole('button', { name: 'Save account' }).click();
