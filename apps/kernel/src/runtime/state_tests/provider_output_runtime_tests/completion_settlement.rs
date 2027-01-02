@@ -3950,7 +3950,19 @@ async fn row2628_restart_full_waits_beyond_window_for_an_incomplete_answer() {
     check_refused_turn_settlement(Refusal::RestartFullIncomplete).await;
 }
 
+#[tokio::test]
+async fn row2628_stopped_writer_requires_a_restart() {
+    check_refused_turn_settlement(Refusal::Fenced).await;
+}
+
+#[tokio::test]
+async fn row2628_late_poll_is_not_saved_for_a_replacement_prompt() {
+    check_refused_turn_settlement(Refusal::LatePoll).await;
+}
+
 enum Refusal {
+    Fenced,
+    LatePoll,
     RestartFull,
     RestartFullIncomplete,
     Outline,
@@ -4090,6 +4102,10 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                 ..crate::provider::ProviderPromptSignalBatch::default()
             })),
         );
+    if matches!(refusal, Refusal::LatePoll) {
+        runtime.check_late_poll_for_test(session.id(), agent.id(), run.id(), &prompt);
+        return;
+    }
     let history = &runtime.owned.operational_history_store;
     let db = rusqlite::Connection::open(history.path()).unwrap();
     let copies = || {
@@ -4150,6 +4166,18 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                 .and_then(|wait| wait.resource.as_ref()),
             Some(crate::runtime::process_resources::WaitReason::Disk)
         ));
+        if matches!(refusal, Refusal::Fenced) {
+            runtime.owned.durable_state_store.fence_writer().unwrap();
+            let activity = runtime.agent_activity_for_session(&visible);
+            let detail = &activity[agent.id()]
+                .liveness
+                .waiting_on
+                .as_ref()
+                .unwrap()
+                .detail;
+            assert!(detail.contains("restart Chariox"), "{detail}");
+            return;
+        }
         if matches!(refusal, Refusal::Outline) {
             for _ in 0..2 {
                 crate::runtime::history_executor::execute_history_request(
@@ -4254,6 +4282,13 @@ async fn check_refused_turn_settlement(refusal: Refusal) {
                 usize::from(!stopped && !incomplete),
                 "{recovery:?}"
             );
+            if stopped {
+                assert_eq!(
+                    recovery.cancelled_local_prompts_finalized, 1,
+                    "{recovery:?}"
+                );
+                assert_eq!(recovery.unrecoverable_local_prompts_cancelled, 0);
+            }
             if incomplete {
                 assert_eq!(
                     recovery.unrecoverable_local_prompts_cancelled, 1,

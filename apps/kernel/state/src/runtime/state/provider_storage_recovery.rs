@@ -424,6 +424,38 @@ impl Recovery {
 
 #[cfg(any(test, feature = "test-support"))]
 impl KernelRuntimeState {
+    pub fn check_late_poll_for_test(
+        &self,
+        room: &str,
+        agent: &str,
+        run: &str,
+        prompt: &crate::session::PromptQueueItem,
+    ) {
+        let late = FinishedProviderOutputPollJob {
+            provider_run_id: run.to_owned(),
+            prompt_identity: crate::provider::ProviderOutputPromptIdentity::Captured(
+                "old-prompt".into(),
+            ),
+            result: Ok(Some(crate::provider::ProviderPromptSignalBatch {
+                prompt_completed: true,
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: None,
+                    bytes: b"old reply".to_vec(),
+                }],
+                ..Default::default()
+            })),
+            publication: None,
+            settlement_retry_attempt: 0,
+        };
+        let provider = self.owned.provider_store.get_run(run).unwrap();
+        let recovered = self.pending_answer(room, agent, &provider, Some(prompt), &[late], false);
+        assert!(
+            recovered.entries.is_empty() && !recovered.settled(),
+            "saved a previous prompt's reply"
+        );
+    }
+
     pub fn fill_stale_answer_slots_for_test(&self) {
         for i in 1..SLOTS {
             assert!(self
