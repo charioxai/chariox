@@ -106,7 +106,7 @@ export function formatSummary({ step, kind, filter, exitCode, items, maxItems = 
   if (items.length === 0) {
     lines.push(`- ${inlineCode(`${kind} exited with status ${exitCode}`)}`);
   } else {
-    for (const item of items.slice(0, maxItems - 1)) {
+    for (const item of items.slice(0, maxItems)) {
       lines.push(`- ${inlineCode(item)}`);
     }
     if (items.length > maxItems) {
@@ -116,7 +116,18 @@ export function formatSummary({ step, kind, filter, exitCode, items, maxItems = 
   return `${lines.join('\n')}\n\n`;
 }
 
-function parseArgs(argv) {
+function parseMaxItems(raw) {
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) {
+    throw new Error(`--max-items must be a positive integer, got: ${raw ?? ''}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`--max-items must be a positive integer, got: ${raw}`);
+  }
+  return value;
+}
+
+export function parseArgs(argv) {
   const sep = argv.indexOf('--');
   if (sep < 0 || sep === argv.length - 1) {
     throw new Error('Usage: ci-app-summary.mjs --step <name> --kind <cargo|node-test|tsc|command> [--filter <filter>] [--max-items <n>] -- <cmd...>');
@@ -130,8 +141,10 @@ function parseArgs(argv) {
     if (arg === '--step') step = argv[++i] ?? '';
     else if (arg === '--kind') kind = argv[++i] ?? '';
     else if (arg === '--filter') filter = argv[++i] ?? '';
-    else if (arg === '--max-items') maxItems = Number(argv[++i]);
-    else throw new Error(`Unknown option: ${arg}`);
+    else if (arg === '--max-items') {
+      if (i + 1 >= sep) throw new Error('--max-items requires a positive integer');
+      maxItems = parseMaxItems(argv[++i]);
+    } else throw new Error(`Unknown option: ${arg}`);
   }
   if (!step) throw new Error('--step is required');
   if (!['cargo', 'node-test', 'tsc', 'command'].includes(kind)) {

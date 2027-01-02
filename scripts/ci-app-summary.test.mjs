@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { extractFailures, formatSummary } from './ci-app-summary.mjs';
+import { extractFailures, formatSummary, parseArgs } from './ci-app-summary.mjs';
 
 const runner = fileURLToPath(new URL('./ci-app-summary.mjs', import.meta.url));
 
@@ -208,9 +208,97 @@ test('filtered cargo test runs fail loudly when 0 tests match the filter', t => 
   assert.equal(nonzero.status, 0, 'non-zero matched filtered cargo test must pass');
 });
 
-test('formatSummary supports custom maxItems cap', () => {
+test('formatSummary emits exactly maxItems entries and reports overflow accurately', () => {
   const items = Array.from({ length: 10 }, (_, i) => `failing case ${i + 1}`);
   const md = formatSummary({ step: 'Unit tests', kind: 'node-test', filter: '', exitCode: 1, items, maxItems: 5 });
-  assert.match(md, /^### Failed: Unit tests — exit 1/m);
-  assert.match(md, /\.\.\. and 5 more/);
+  assert.deepEqual(md.trimEnd().split('\n'), [
+    '### Failed: Unit tests — exit 1',
+    '- `failing case 1`',
+    '- `failing case 2`',
+    '- `failing case 3`',
+    '- `failing case 4`',
+    '- `failing case 5`',
+    '- ... and 5 more',
+  ]);
+
+  const exact = formatSummary({ step: 'Unit tests', kind: 'node-test', filter: '', exitCode: 1, items: items.slice(0, 5), maxItems: 5 });
+  assert.deepEqual(exact.trimEnd().split('\n'), [
+    '### Failed: Unit tests — exit 1',
+    '- `failing case 1`',
+    '- `failing case 2`',
+    '- `failing case 3`',
+    '- `failing case 4`',
+    '- `failing case 5`',
+  ]);
+
+  const one = formatSummary({ step: 'Unit tests', kind: 'node-test', filter: '', exitCode: 1, items: ['only failure'], maxItems: 1 });
+  assert.deepEqual(one.trimEnd().split('\n'), [
+    '### Failed: Unit tests — exit 1',
+    '- `only failure`',
+  ]);
+
+  const oneOverflow = formatSummary({ step: 'Unit tests', kind: 'node-test', filter: '', exitCode: 1, items: ['first', 'second'], maxItems: 1 });
+  assert.deepEqual(oneOverflow.trimEnd().split('\n'), [
+    '### Failed: Unit tests — exit 1',
+    '- `first`',
+    '- ... and 1 more',
+  ]);
+});
+
+test('parseArgs validates --max-items as a positive integer', () => {
+  const parsed = parseArgs(['--step', 'Unit tests', '--kind', 'node-test', '--max-items', '7', '--', 'node', '--test']);
+  assert.equal(parsed.maxItems, 7);
+
+  for (const bad of ['0', '-2', '2.5', 'abc', '', ' 5', '1e2', '01']) {
+    assert.throws(
+      () => parseArgs(['--step', 'Unit tests', '--kind', 'node-test', '--max-items', bad, '--', 'node']),
+      /--max-items must be a positive integer/,
+      `expected --max-items ${JSON.stringify(bad)} to be rejected`,
+    );
+  }
+  assert.throws(
+    () => parseArgs(['--step', 'Unit tests', '--kind', 'node-test', '--max-items', '--', 'node']),
+    /--max-items requires a positive integer/,
+  );
+});
+
+test('CLI wrapper honors valid --max-items and rejects invalid values before running the command', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ci-app-summary-max-items-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const summary = join(dir, 'summary.md');
+  const marker = join(dir, 'command-ran');
+  const failingScript = "console.log('✖ one (1ms)'); console.log('✖ two (1ms)'); console.log('✖ three (1ms)'); process.exit(4)";
+
+  const valid = spawnSync(
+    process.execPath,
+    [runner, '--step', 'Custom cap', '--kind', 'node-test', '--max-items', '2', '--', process.execPath, '-e', failingScript],
+    { env: { ...process.env, GITHUB_STEP_SUMMARY: summary }, encoding: 'utf8' },
+  );
+  assert.equal(valid.status, 4);
+  assert.deepEqual(readFileSync(summary, 'utf8').trimEnd().split('\n'), [
+    '### Failed: Custom cap — exit 4',
+    '- `one`',
+    '- `two`',
+    '- ... and 1 more',
+  ]);
+
+  for (const badArgs of [
+    ['--max-items', 'abc'],
+    ['--max-items', '0'],
+    ['--max-items', '-2'],
+    ['--max-items', '2.5'],
+    ['--max-items'],
+  ]) {
+    rmSync(summary, { force: true });
+    rmSync(marker, { force: true });
+    const result = spawnSync(
+      process.execPath,
+      [runner, '--step', 'Invalid cap', '--kind', 'node-test', ...badArgs, '--', process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`],
+      { env: { ...process.env, GITHUB_STEP_SUMMARY: summary }, encoding: 'utf8' },
+    );
+    assert.notEqual(result.status, 0, `invalid args ${badArgs.join(' ')} must fail`);
+    assert.match(result.stderr, /--max-items (?:must be a positive integer|requires a positive integer)/);
+    assert.equal(existsSync(marker), false, `invalid args ${badArgs.join(' ')} must not run the child command`);
+    assert.equal(existsSync(summary), false, `invalid args ${badArgs.join(' ')} must not write a summary`);
+  }
 });
