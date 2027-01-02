@@ -2680,10 +2680,11 @@ class PageHangRecoveryTest(unittest.TestCase):
         self.assertFalse(ctrl.needs_page_restart(10.0))
         ctrl.on_call_state(False, True, 11.0)
         self.assertFalse(ctrl.needs_page_restart(20.0))
-        # Once the call ends on an unlocked phone, cover hides, and hung page triggers restart.
+        # Once the call ends on an unlocked phone, cover hides, and hung page waits PAGE_HANG_RESTART_SECS after call end.
         ctrl.on_call_waits(False, 21.0)
         ctrl.on_call_state(False, False, 21.0)
         self.assertFalse(ctrl.cover_visible)
+        self.assertFalse(ctrl.needs_page_restart(21.0 + ks.PAGE_HANG_RESTART_SECS - 0.1))
         self.assertTrue(ctrl.needs_page_restart(21.0 + ks.PAGE_HANG_RESTART_SECS))
 
     def test_healthy_page_shows_only_one_call_screen_and_never_restarts(self):

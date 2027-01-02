@@ -520,6 +520,7 @@ class ScreenController:
         self.cover_neutral = False
         # Monotonic timestamp when the page failed to draw within NEUTRAL_AFTER_SECS; None while healthy.
         self.page_hung_since = None
+        self._last_call_ended_at = 0.0
         # The page's lock screen is lit. While the display is off the page draws it black, and a page that hangs leaves it so.
         self.page_lit = False
         # The cover has waited for the page: only a lit page takes its place now.
@@ -601,12 +602,10 @@ class ScreenController:
         self._arm_idle(now)
 
     def needs_page_restart(self, now, after_secs=PAGE_HANG_RESTART_SECS):
-        """True once the page has hung past NEUTRAL_AFTER_SECS, no call is active, and after_secs have passed."""
-        return (
-            self.page_hung_since is not None
-            and not self.in_call
-            and (now - self.page_hung_since) >= after_secs
-        )
+        """True once the page has hung past NEUTRAL_AFTER_SECS, no call is active, and after_secs have passed since both the hang and the last call ending."""
+        if self.page_hung_since is None or self.in_call:
+            return False
+        return (now - max(self.page_hung_since, self._last_call_ended_at)) >= after_secs
 
     def _release_when_drawn(self, now):
         """The page has drawn what belongs on the glass. It is read again with every window event: that postpones nothing."""
@@ -1164,9 +1163,12 @@ class ScreenController:
         call_active = bool(call_active)
         if ringing_in == self.ringing_in and call_active == self.call_active:
             return None
+        was_in_call = self.in_call
         self.ringing_in = ringing_in
         self.call_active = call_active
         if not self.in_call:
+            if was_in_call:
+                self._last_call_ended_at = now
             self._neutral_call_after = None
         self._note_ring_screen()
         if ringing_in:
