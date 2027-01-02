@@ -1359,6 +1359,17 @@ export default handlers;
         build(request).await.is_err(),
         "the old request is no longer consent"
     );
+    assert!(
+        state
+            .dispatch_authenticated_runtime_tool_call(
+                auth,
+                "app_create",
+                serde_json::json!({"request":release,"app_id":manifest.app_id,"name":"Nutrition"}),
+            )
+            .await
+            .is_err(),
+        "only app_build can resume the previous turn's uninstalled project"
+    );
     let other = format!("local.private.a{}", "1".repeat(64));
     assert!(build(serde_json::json!({"request":release,"app_id":other}))
         .await
