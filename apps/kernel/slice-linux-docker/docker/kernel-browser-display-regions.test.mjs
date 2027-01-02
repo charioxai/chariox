@@ -1541,3 +1541,54 @@ test('fullElementDirect resolveInput maps element-relative coordinates against c
   await lease.close();
  }
 });
+
+test('tryDirectVideoRegion caches tainted_or_unreadable per (document_id, region_id, attrSeq) to skip redundant resolve/evaluate on re-subscribe', async () => {
+ const { tryDirectVideoRegion } = await import('./kernel-browser-screencast-region.mjs');
+ let resolveCalls = 0, evalCalls = 0;
+ const attrSequence = new Map([['n1', 1]]);
+ const conn = {
+  subscribe: () => () => {},
+  send: async (method) => {
+   if (method === 'Runtime.evaluate') { evalCalls++; return { result: { value: { ok: false, reason: 'tainted_or_unreadable' } } }; }
+   return {};
+  },
+ };
+ const host = {
+  generation: 1,
+  protection: { unknown: false, targets: new Map() },
+  displays: new Map(),
+  displayTarget: async () => ({ tab_id: 't1', document_id: 'D1', target_id: 'tg1' }),
+  mirror: {
+   v2: {
+    regions: {
+     mirror: { service: { require: () => ({ attrSequence }) } },
+     resolve: async () => {
+      resolveCalls++;
+      return {
+       tab_id: 't1', document_id: 'D1', sequence: 1, binding_id: `b-${resolveCalls}`,
+       device_scale_factor: 1, rect: { x: 0, y: 0, width: 640, height: 360 },
+       element_offset: { x: 0, y: 0 },
+       isCurrent: async () => true, close: async () => {},
+       directElement: () => ({ connection: conn, sessionId: 's1', executionContextId: 9, uniqueContextId: 'u9', worldRef: '__w', regionId: 'n1', clipped: false, elementWidth: 640, elementHeight: 360 }),
+      };
+     },
+    },
+   },
+  },
+ };
+ const cmd = { tab_id: 't1', codecs: ['avc1.420033'], bitrate: 2_000_000, target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'D1', sequence: 1, region_id: 'n1' } };
+ // First attempt resolves and probes; declines with tainted_or_unreadable and caches.
+ assert.equal(await tryDirectVideoRegion(host, cmd, 'owner'), null);
+ assert.equal(resolveCalls, 1);
+ const evalAfterFirst = evalCalls;
+ assert.ok(evalAfterFirst >= 1);
+ // Second attempt with same attrSeq skips resolve + evaluate immediately.
+ assert.equal(await tryDirectVideoRegion(host, cmd, 'owner'), null);
+ assert.equal(resolveCalls, 1, 'cached tainted video must skip resolve on re-subscribe');
+ assert.equal(evalCalls, evalAfterFirst, 'cached tainted video must skip Runtime.evaluate on re-subscribe');
+ // Attribute mutation (e.g. src swap) invalidates cache and retries.
+ attrSequence.set('n1', 2);
+ assert.equal(await tryDirectVideoRegion(host, cmd, 'owner'), null);
+ assert.equal(resolveCalls, 2, 'attrSequence bump must invalidate tainted cache');
+ assert.ok(evalCalls > evalAfterFirst, 'attrSequence bump must re-probe Runtime.evaluate');
+});

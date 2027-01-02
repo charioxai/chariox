@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { Mirror2Regions } from './kernel-browser-mirror2-regions.mjs';
 import { MirrorFrames } from './kernel-browser-mirror2-frames.mjs';
 import { mirror2ObserverExpression } from './kernel-browser-mirror2-observer.mjs';
-import { subscribeScreencastRegion } from './kernel-browser-screencast-region.mjs';
+import { subscribeScreencastRegion, tryDirectVideoRegion } from './kernel-browser-screencast-region.mjs';
 import { displayCredit, displayPushCredit } from './kernel-browser-display-credit.mjs';
 import { encodePng, decodePng } from './kernel-browser-pixels.mjs';
 
@@ -1812,4 +1812,89 @@ test('Row 1301 P2: deep composed slot+wrapper tree exceeding 512 flat-tree steps
   } finally {
     for (const s of [...h.host.displays.values()]) await s.close();
   }
+});
+
+test('fullElementDirect startup treats <16px clipped sliver as clipped so exactCapture returns busy:true', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 800, height: 600 },
+    box: [0, 40, 640, 400],
+  });
+  let shifted = false;
+  const origBox = h.regions.mirror.regionBox;
+  h.regions.mirror.regionBox = async (...args) => {
+    if (!shifted) {
+      shifted = true;
+      // Mid-startup scroll shifts the <video> into a 10px top-clipped sliver (<16px)
+      // where lease.directElement() returns null while fullElementStartup absorbs the shift.
+      h.setGeometry({ box: [0, -390, 640, 400], clip: [0, 0, 640, 10] });
+    }
+    return origBox(...args);
+  };
+  let screenshotCalls = 0;
+  h.host.screenshot = async () => {
+    screenshotCalls++;
+    return { document_id: 'doc-1', device_scale_factor: 2, data_base64: '' };
+  };
+  const result = await tryDirectVideoRegion(
+    h.host,
+    {
+      op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+      codecs: ['avc1.420033', 'chariox-relay-binary-v96'],
+      target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+    },
+    'scope-1',
+    new AbortController().signal,
+  );
+  assert.ok(result, 'fullElementStartup must absorb <16px clipped sliver shift during startup');
+  try {
+    const display = h.host.displays.get(result.subscription_id);
+    assert.ok(display);
+    await assert.rejects(
+      () => display.regionSource.exactCapture(display.regionSource.latest, new AbortController().signal),
+      err => err && err.busy === true,
+      'exactCapture must reject with busy:true when post-startup directElement() is null (<16px sliver)',
+    );
+    assert.equal(screenshotCalls, 0, 'must not capture viewport pixels over a <16px clipped sliver');
+  } finally {
+    for (const s of [...h.host.displays.values()]) await s.close();
+  }
+});
+
+test('directVideoTainted scopes by mirror subscription, resetAt, and videoReadyGen and clears on retry success', async () => {
+  const h = makeRegionHarness({
+    viewport: { width: 800, height: 600 },
+    box: [0, 40, 640, 400],
+  });
+  h.stream.resetAt = 1;
+  h.stream.videoReadyGen = 0;
+  const cmd = {
+    op: 'display_subscribe', tab_id: 'tab-1', generation: 1, bitrate: 4_000_000,
+    codecs: ['avc1.420033', 'chariox-relay-binary-v96'],
+    target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'doc-1', sequence: 1, region_id: 'n1' },
+  };
+  // Seed taint entry for (m1, resetAt=1, doc-1, n1) at (attrSeq=0, videoReadyGen=0).
+  h.host.directVideoTainted = new Map([['m1:1:doc-1:n1', '0:0']]);
+  const skipped = await tryDirectVideoRegion(h.host, cmd, 'scope-1', new AbortController().signal);
+  assert.equal(skipped, null, 'matching (sub, resetAt, doc, region) + (attrSeq, videoReadyGen) must short-circuit');
+
+  // 1. <source>/srcObject swap bumps videoReadyGen -> retries and succeeds, clearing the stale taint entry.
+  h.stream.videoReadyGen = 1;
+  const afterVideoGen = await tryDirectVideoRegion(h.host, cmd, 'scope-1', new AbortController().signal);
+  assert.ok(afterVideoGen, 'videoReadyGen bump must bypass stale taint cache');
+  assert.equal(h.host.directVideoTainted.has('m1:1:doc-1:n1'), false, 'retry success must delete taint cache entry');
+  for (const s of [...h.host.displays.values()]) await s.close();
+
+  // 2. Mirror reset bumps resetAt -> same region_id at attrSeq=0, videoReadyGen=0 must not hit old reset epoch.
+  h.stream.videoReadyGen = 0;
+  h.host.directVideoTainted.set('m1:1:doc-1:n1', '0:0');
+  h.stream.resetAt = 2;
+  h.stream.issued = 2;
+  const afterReset = await tryDirectVideoRegion(
+    h.host,
+    { ...cmd, target: { ...cmd.target, sequence: 2 } },
+    'scope-1',
+    new AbortController().signal,
+  );
+  assert.ok(afterReset, 'mirror resetAt bump must not inherit prior reset epoch taint');
+  for (const s of [...h.host.displays.values()]) await s.close();
 });

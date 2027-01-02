@@ -274,18 +274,24 @@ export async function tryDirectVideoRegion(host,command,scope,signal){
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions)return null;
  const {kind,...reference}=target,codec=regionCodecs.find(value=>command.codecs.includes(value));
  if(!codec)return null;
+ const mstream=host.mirror.v2.regions.mirror?.service?.require?.(reference.mirror_subscription_id,scope,generation);
+ const taintKey=`${reference.mirror_subscription_id}:${mstream?.resetAt??0}:${reference.document_id}:${reference.region_id}`;
+ const attrSeq=mstream?.attrSequence?.get?.(reference.region_id)??0;
+ const taintStamp=`${attrSeq}:${mstream?.videoReadyGen??0}`;
+ if(host.directVideoTainted?.get(taintKey)===taintStamp)return null;
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
  let source,stream,encoder=null;
  try{
   const allowed=p=>host.protection===p&&!screencastProtected(host,tab,p)&&host.generation===generation;
   const directTarget=typeof lease.directElement==='function'?lease.directElement():null;
+  const elemW=directTarget?2*Math.floor((directTarget.elementWidth??0)/2):0,elemH=directTarget?2*Math.floor((directTarget.elementHeight??0)/2):0;
+  const fullElementDirect=Boolean(directTarget)&&elemW>=2&&elemH>=2&&elemW<=2560&&elemH<=1600&&elemW*elemH<=2560*1600;
+  if(fullElementDirect)lease.setFullElementStartup?.(true);
   if(lease.tab_id!==tab.tab_id||lease.document_id!==tab.document_id||!directTarget||!allowed(policy)||!await lease.isCurrent()){
    await lease.close();
    return null;
   }
   const scale=lease.device_scale_factor,motion=1,r=lease.rect;
-  const elemW=2*Math.floor((directTarget.elementWidth??0)/2),elemH=2*Math.floor((directTarget.elementHeight??0)/2);
-  const fullElementDirect=elemW>=2&&elemH>=2&&elemW<=2560&&elemH<=1600&&elemW*elemH<=2560*1600;
   const clipLeft=Math.ceil(r.x*motion),clipTop=Math.ceil(r.y*motion);
   const clipWidth=2*Math.floor((Math.floor((r.x+r.width)*motion)-clipLeft)/2),clipHeight=2*Math.floor((Math.floor((r.y+r.height)*motion)-clipTop)/2);
   const capWidth=fullElementDirect?elemW:clipWidth,capHeight=fullElementDirect?elemH:clipHeight;
@@ -324,14 +330,28 @@ export async function tryDirectVideoRegion(host,command,scope,signal){
    onUnregister:s=>host.directVideoRegions.delete(s),
   });
   if(!await candidate.start()){
+   if(candidate.declineReason==='tainted_or_unreadable'){
+    host.directVideoTainted??=new Map();
+    if(host.directVideoTainted.size>=64&&!host.directVideoTainted.has(taintKey))host.directVideoTainted.delete(host.directVideoTainted.keys().next().value);
+    host.directVideoTainted.set(taintKey,taintStamp);
+   } else {
+    host.directVideoTainted?.delete(taintKey);
+   }
    await candidate.close().catch(()=>{});
    await lease.close();
    return null;
   }
+  host.directVideoTainted?.delete(taintKey);
   source=candidate;
   assertNotCancelled(signal);
   encoder=new DirectVideoEncoder(candidate,{bitrate:command.bitrate});
   if(host.protection!==policy||!await lease.isCurrent())refuse();
+  if(fullElementDirect){
+   const curR=lease.currentRect?.()??lease.rect;
+   const curDirect=typeof lease.directElement==='function'?lease.directElement():null;
+   directCurrentlyClipped=curDirect?Boolean(curDirect.clipped):true;
+   if(!directCurrentlyClipped)updateCropOrigin(curR.x*motion,curR.y*motion);
+  }
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
    subscription_id:`host-display-${randomUUID()}`,codec,bitrate:command.bitrate,device_scale_factor:scale,
    css_width:source.region.css_width,css_height:source.region.css_height,region_offset:placement};
