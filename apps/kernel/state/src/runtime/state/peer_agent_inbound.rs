@@ -419,6 +419,21 @@ impl KernelRuntimeState {
             unreachable!()
         };
         if !duplicate {
+            let answer_key = format!("inbox:{}", event.sequence);
+            if let Err(error) = self
+                .settle_answered_questions_for_message(
+                    room,
+                    target.id(),
+                    super::agent_question_settlement::QuestionAnswerSource::AgentMessage {
+                        sender_agent_id: &sender.agent_id,
+                        text: &message,
+                        source_key: Some(&answer_key),
+                    },
+                )
+                .await
+            {
+                tracing::warn!(%error, room_id=room, agent_id=%target.id(), "answered question settlement failed after peer agent message");
+            }
             self.owned.record_internal_notice_for_agent(
                 room,
                 None,

@@ -837,6 +837,15 @@ pub enum Operation {
         task: String,
         blocked_revision: u64,
     },
+    /// An open blocked-task Question card was answered by a message from the person or the asked
+    /// agent. Settles the blocked question task to `Done` without removing history.
+    SettleAnsweredQuestion {
+        room: String,
+        task: String,
+        blocked_revision: u64,
+        reason: String,
+        source_key: Option<String>,
+    },
     /// An agent's own question to the owner: the card carries a reply box, not Resume.
     BlockForQuestion {
         task: String,

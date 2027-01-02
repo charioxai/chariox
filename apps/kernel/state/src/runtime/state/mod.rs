@@ -2442,6 +2442,7 @@ pub mod agent_leased_process_worker;
 pub mod agent_lifecycle_runtime;
 pub use agent_lifecycle_runtime::earlier_turn_id_refusal;
 pub mod agent_parent_runtime;
+pub mod agent_question_settlement;
 pub mod agent_queued_messages;
 pub mod agent_run;
 #[cfg(any(test, feature = "test-support"))]

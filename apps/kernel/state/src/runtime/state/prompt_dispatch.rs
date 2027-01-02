@@ -792,6 +792,36 @@ impl KernelRuntimeState {
                     remote_dispatch: None,
                 });
             }
+        }
+
+        if prepared.prompt.comes_from_person() {
+            let source_key = format!("prompt:{}", prepared.prompt.id());
+            if let Ok(super::agent_question_settlement::QuestionSettlementOutcome::Ambiguous(
+                open,
+            )) = self
+                .settle_answered_questions_for_message(
+                    &prepared.session_id,
+                    prepared.prompt.target_agent_id(),
+                    super::agent_question_settlement::QuestionAnswerSource::Person {
+                        text: prepared.prompt.prompt(),
+                        source_key: Some(&source_key),
+                    },
+                )
+                .await
+            {
+                let note =
+                    super::agent_question_settlement::format_ambiguous_open_questions_line(&open);
+                let merged = crate::agent::join_steered_context(
+                    prepared.prompt.hidden_system_context(),
+                    &note,
+                );
+                prepared.prompt = prepared.prompt.with_hidden_system_context(merged);
+            }
+        }
+
+        {
+            let owned = &self.owned;
+            let session = owned.session_store.get_session(&prepared.session_id)?;
             owned.ensure_agent_before_deadline(
                 &prepared.session_id,
                 prepared.prompt.target_agent_id(),

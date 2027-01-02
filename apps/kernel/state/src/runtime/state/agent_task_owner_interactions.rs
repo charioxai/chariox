@@ -337,7 +337,8 @@ impl KernelRuntimeOwnedState {
             }
         }
         for id in stale {
-            self.timeout_runtime_interaction(room, &id)?;
+            self.withdraw_runtime_interaction(room, &id)?;
+            self.withdraw_stale_child_decision_events(&id, None);
             tracing::debug!(interaction_id=%id, room_id=room, "resolved task owner decision withdrawn");
         }
         Ok(())

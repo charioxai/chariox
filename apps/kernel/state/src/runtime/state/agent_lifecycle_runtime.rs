@@ -1406,6 +1406,21 @@ impl KernelRuntimeState {
         else {
             unreachable!()
         };
+        let answer_key = format!("inbox:{}", event.sequence);
+        if let Err(error) = self
+            .settle_answered_questions_for_message(
+                target_room,
+                target.id(),
+                super::agent_question_settlement::QuestionAnswerSource::AgentMessage {
+                    sender_agent_id: sender.id(),
+                    text: message,
+                    source_key: Some(&answer_key),
+                },
+            )
+            .await
+        {
+            tracing::warn!(%error, room_id=target_room, agent_id=%target.id(), "answered question settlement failed after send_agent_message");
+        }
         if let Err(error) = self
             .owned
             .record_session_activity(session.id(), crate::session::unix_epoch_ms())
@@ -2790,6 +2805,9 @@ impl KernelRuntimeState {
         };
         self.record_task_transition_notices(blocked.into_iter().chain(changed));
         self.move_unanswerable_decisions_up().await;
+        if let Err(error) = self.settle_leftover_answered_questions().await {
+            tracing::warn!(%error, "left-over answered question settlement failed during lifecycle sweep");
+        }
         let tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
         self.owned
             .human_control_task_waits
