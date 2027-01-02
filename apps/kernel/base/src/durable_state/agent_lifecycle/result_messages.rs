@@ -36,7 +36,7 @@ impl DurableKernelStateStore {
         run: &str,
         continued: impl FnOnce(u64) -> Result<bool, DaemonError>,
     ) -> Result<(), DaemonError> {
-        let recent: Option<(u64, u64)> = self
+        let recent: Option<(i64, i64)> = self
             .lock_connection("agent.result_messages")?
             .query_row(
                 "SELECT sequence,arrived FROM agent_result_messages
@@ -49,7 +49,9 @@ impl DurableKernelStateStore {
             )
             .optional()
             .map_err(sql)?;
-        if let Some((through, arrived)) = recent {
+        if let Some((through, arrived)) = recent.and_then(|(through, arrived)| {
+            Some((u64::try_from(through).ok()?, u64::try_from(arrived).ok()?))
+        }) {
             if continued(arrived)? {
                 self.agent_lifecycle(Operation::ContinuedAfterMessage {
                     run: run.into(),
