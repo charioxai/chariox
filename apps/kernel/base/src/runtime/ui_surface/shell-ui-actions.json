@@ -3126,16 +3126,14 @@
   },
   {
     "name": "machine.view",
-    "description": "Control the Machines window view: switch between the Machines and Images tabs, expand/collapse/toggle a machine, tree node or Offline group, or set disk-usage sorting.",
+    "description": "Control the Machines window view: switch between the tabs in the Machines window (such as machines, images, or a host-contributed tab id), expand/collapse/toggle a machine, tree node or Offline group, or set disk-usage sorting.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "tab": {
           "type": "string",
-          "enum": [
-            "machines",
-            "images"
-          ]
+          "minLength": 1,
+          "maxLength": 200
         },
         "expand": {
           "type": "string",

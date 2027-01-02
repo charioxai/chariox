@@ -30,11 +30,23 @@ function LateTable() {
   useEffect(() => { const timer = setTimeout(() => setThere(true), 120); return () => clearTimeout(timer) }, [])
   return there ? <Table/> : null
 }
-/** A window with two tabs, whose table is there only on the Machines tab; `asks` keeps the tab as Rent's question does. */
-function Window({ asks = false, phone = false, late = false }: { readonly asks?: boolean; readonly phone?: boolean; readonly late?: boolean }) {
+/** A window with configurable tabs, whose table is there only on the Machines tab; `asks` keeps the tab as a confirmation dialog does. */
+function Window({ asks = false, phone = false, late = false, tabs = ["machines", "images"], tabLabels, initialTab = "images" }: {
+  readonly asks?: boolean
+  readonly phone?: boolean
+  readonly late?: boolean
+  readonly tabs?: readonly MachinesTab[]
+  readonly tabLabels?: Readonly<Record<string, string>>
+  readonly initialTab?: MachinesTab
+}) {
   const root = useRef<HTMLDivElement>(null)
-  const [tab, setTab] = useState<MachinesTab>("images")
-  useMachineCommands(root, envelope => runMachinesTabCommand(envelope, root.current!.ownerDocument, { tabs: ["machines", "images"], shown: () => root.current!.dataset.tab as MachinesTab, select: next => { if (!asks) setTab(next) } }))
+  const [tab, setTab] = useState<MachinesTab>(initialTab)
+  useMachineCommands(root, envelope => runMachinesTabCommand(envelope, root.current!.ownerDocument, {
+    tabs,
+    ...(tabLabels ? { tabLabels } : {}),
+    shown: () => root.current!.dataset.tab as MachinesTab,
+    select: next => { if (!asks) setTab(next) },
+  }))
   return <div ref={root} data-tab={tab}>{late ? tab === "machines" && <LateTable/> : (phone || tab === "machines") && <Table hidden={tab !== "machines"}/>}</div>
 }
 
@@ -179,11 +191,11 @@ test("a table that comes later than its tab still gets the command, and only onc
   assert.ok(machines.shown().includes("k-studio"), "a second toggle would have closed the row again")
 })
 
-test("on a phone a row opens as its own page, and the Images tab closes it", async t => {
+test("on a phone a row opens as its own page, and switching to Images or a host tab closes it", async t => {
   const media = window.matchMedia
   Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
   t.after(() => { Object.assign(window, { matchMedia: media }) })
-  const phone = await show(t, <Window phone/>)
+  const phone = await show(t, <Window phone tabs={["machines", "images", "rent"]}/>)
   const pages = () => [...document.querySelectorAll(".phone-machine-detail")].map(page => page.querySelector("strong")?.textContent)
   assert.deepEqual(await phone.view({ tab: "machines", expand: "Deploy" }, () => pages().length === 3, "Deploy detail pages opened"), { ok: true, detail: { tab: "machines", expand: "Deploy" } })
   assert.deepEqual(pages(), ["Studio", "Studio", "Deploy"])
@@ -191,6 +203,25 @@ test("on a phone a row opens as its own page, and the Images tab closes it", asy
   assert.deepEqual(pages(), ["Studio", "Studio"])
   await phone.view({ tab: "images" }, () => pages().length === 0, "Images tab closed detail pages")
   assert.deepEqual(pages(), [])
+  await phone.view({ tab: "machines", expand: "Deploy" }, () => pages().length === 3, "Deploy detail pages reopened")
+  await phone.view({ tab: "rent" }, () => pages().length === 0, "host tab closed detail pages")
+  assert.deepEqual(pages(), [])
+})
+
+for (const refusal of [
+  { name: "a tab the window does not have", command: { tab: "rent" }, tabs: ["machines", "images"], code: "tab_unavailable" },
+  { name: "a row on another tab", command: { tab: "rent", expand: "Studio" }, tabs: ["machines", "images", "rent"], code: "invalid_input" },
+]) test(`on a phone a refused switch (${refusal.name}) leaves the open machine page where it is`, async t => {
+  const media = window.matchMedia
+  Object.assign(window, { matchMedia: () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }) })
+  t.after(() => { Object.assign(window, { matchMedia: media }) })
+  const phone = await show(t, <Window phone tabs={refusal.tabs} initialTab="machines"/>)
+  const pages = () => [...document.querySelectorAll(".phone-machine-detail")].map(page => page.querySelector("strong")?.textContent)
+  await phone.view({ expand: "Deploy" }, () => pages().length === 3, "Deploy detail pages opened")
+  assert.equal(code(await phone.view(refusal.command)), refusal.code)
+  assert.deepEqual(pages(), ["Studio", "Studio", "Deploy"])
+  // The same open page still closes for a switch the window takes.
+  await phone.view({ tab: "images" }, () => pages().length === 0, "Images tab closed detail pages")
 })
 
 test("a tab that waits for a question says so, and no window at all is not applicable", async t => {
@@ -327,4 +358,27 @@ test("row 2346: single-kernel machine row in Machines uses its disambiguated dis
   assert.equal(boat?.label, "Cloud 10 (1111)")
   assert.equal(workbox?.label, "workbox")
   assert.deepEqual(workbox?.children.map(child => child.label), ["workbox", "Cloud 10 (3333)"])
+})
+
+test("a host-contributed tab (such as rent) opens, refuses table-only actions, and switches back", async t => {
+  const machines = await show(t, <Window tabs={["machines", "images", "rent"]} tabLabels={{ rent: "Rent a machine" }} initialTab="machines"/>)
+  assert.deepEqual(
+    await machines.view({ tab: "rent" }, () => machines.host.querySelector("[data-tab='rent']") !== null, "Rent tab shown"),
+    { ok: true, detail: { tab: "rent" } },
+  )
+  const bad = await machines.view({ tab: "rent", expand: "Studio" })
+  assert.ok(!bad.ok && bad.code === "invalid_input" && /Rent a machine/.test(bad.message), "table-only actions refuse non-Machines tabs with their label")
+  assert.deepEqual(
+    await machines.view({ tab: "images" }, () => machines.host.querySelector("[data-tab='images']") !== null, "Images tab shown"),
+    { ok: true, detail: { tab: "images" } },
+  )
+})
+
+test("a plain Machines window without host-contributed tabs refuses rent in clear words", async t => {
+  const machines = await show(t, <Window tabs={["machines"]} initialTab="machines"/>)
+  const refused = await machines.view({ tab: "rent" })
+  assert.ok(!refused.ok && refused.code === "tab_unavailable", "plain OSS window refuses rent as tab_unavailable")
+  assert.match(refused.message, /no rent tab/i)
+  assert.match(refused.message, /available: machines/i)
+  assert.equal(machines.host.querySelector("[data-tab]")?.getAttribute("data-tab"), "machines")
 })
