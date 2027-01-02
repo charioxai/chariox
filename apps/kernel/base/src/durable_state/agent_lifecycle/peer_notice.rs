@@ -15,6 +15,10 @@ pub struct PeerNotice {
     pub started_by_creator: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub requesters: BTreeMap<String, Notify>,
+    // Only the creator hears direct task choices. A brief for another task
+    // in the same handover cannot cancel them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub creator_overrides: BTreeMap<String, Notify>,
     pub notify: Option<Notify>,
 }
 
@@ -56,30 +60,44 @@ pub(super) fn facts(
         )
         .map_err(sql)?;
     let mut requesters = BTreeMap::<String, Notify>::new();
-    let mut notify = task.notify;
     let spawn = format!("spawn-prompt-{agent}");
-    let mut started_by_creator = task.task_id == spawn;
     let earlier = if intermediate {
         Vec::new()
     } else {
         wait_takeovers::tasks_ended_in(tx, &task)?
     };
+    let started_by_creator = task.task_id == spawn || earlier.contains(&spawn);
+    let mut notify = task.notify;
+    let mut direct_tasks = Vec::new();
     for id in std::iter::once(&task.task_id).chain(&earlier) {
-        if id != &task.task_id {
-            let prior = load(tx, id)?;
-            started_by_creator |= *id == spawn;
-            if let Some(choice) = prior
-                .notify
-                .or_else(|| (*id == spawn).then_some(Notify::Results))
-            {
-                notify = Some(notify.map_or(choice, |mode| mode.combine(choice)));
-            }
-        }
-        for ((_, sender), choice) in finish_notice::requesters(tx, room, agent, id, kernel)? {
+        let direct = if id == &task.task_id {
+            task.notify
+        } else {
+            load(tx, id)?.notify
+        };
+        let briefs = finish_notice::requesters(tx, room, agent, id, kernel)?;
+        for ((_, sender), &choice) in &briefs {
             requesters
-                .entry(sender)
+                .entry(sender.clone())
                 .and_modify(|mode| *mode = mode.combine(choice))
                 .or_insert(choice);
+        }
+        if !earlier.is_empty() {
+            if let Some(choice) = direct.or_else(|| (*id == spawn).then_some(Notify::Results)) {
+                notify = Some(notify.map_or(choice, |mode| mode.combine(choice)));
+                direct_tasks.push((choice, briefs));
+            }
+        }
+    }
+    // A sender's brief supersedes the direct choice on that task alone.
+    // Send only differences so an ordinary follow keeps its own preference.
+    let mut creator_overrides = BTreeMap::new();
+    for (choice, briefs) in direct_tasks {
+        for (sender, &mode) in &requesters {
+            if !briefs.keys().any(|(_, id)| id == sender) && mode.combine(choice) != mode {
+                let value = creator_overrides.entry(sender.clone()).or_insert(mode);
+                *value = value.combine(choice);
+            }
         }
     }
     let continuing = intermediate
@@ -93,8 +111,22 @@ pub(super) fn facts(
         replaced,
         started_by_creator,
         requesters,
+        creator_overrides,
         notify,
     }))
+}
+
+impl PeerNotice {
+    fn choice_for(&self, agent: &str, creator: bool) -> Option<Notify> {
+        let brief = self.requesters.get(agent).copied();
+        if !creator {
+            return brief;
+        }
+        self.creator_overrides.get(agent).copied()
+            .or(brief)
+            .or(self.notify)
+            .or_else(|| self.started_by_creator.then_some(Notify::Results))
+    }
 }
 
 pub(super) fn attach(
@@ -108,10 +140,7 @@ pub(super) fn attach(
         heard_by,
         EndHeardBy::Creator | EndHeardBy::CreatorAndFollower
     );
-    if let Some(mode) = notice.requesters.get(agent).copied().or_else(|| {
-        (creator && (notice.started_by_creator || notice.notify.is_some()))
-            .then(|| notice.notify.unwrap_or_default())
-    }) {
+    if let Some(mode) = notice.choice_for(agent, creator) {
         payload["notify"] = serde_json::json!(mode);
     } else if heard_by == EndHeardBy::Creator {
         payload["unrelated_turn"] = true.into();
@@ -133,14 +162,9 @@ pub(super) fn waiting_child(
     id: &str,
     facts: &PeerNotice,
 ) -> Result<(), DaemonError> {
-    let mode = facts
-        .requesters
-        .get(&parent.agent)
-        .copied()
-        .or(facts.notify);
-    if mode.is_none() && !facts.started_by_creator {
+    let Some(mode) = facts.choice_for(&parent.agent, true) else {
         return Ok(());
-    }
+    };
     let followed: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2
@@ -156,7 +180,7 @@ pub(super) fn waiting_child(
         "child_task_id": parent.task, "child_alias": parent.alias,
         "success": true, "event": "turn_ended", "waiting": true,
         "turn": {"agent_id": source, "turn_ref": facts.prompt},
-        "notify": mode.unwrap_or_default(),
+        "notify": mode,
     });
     if facts.replaced {
         payload["replaced"] = true.into();
