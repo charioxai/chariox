@@ -584,3 +584,24 @@ test("row 3409: revealing a pane after its newest long answer arrives snaps scro
   assert.equal(pane.classList.contains("filling"), false, "pane reveals once full opening reply arrives")
   assert.equal(pane.scrollTop, 95525, "pane must snap to the expanded tail synchronously on the reveal commit before rAF/paint")
 })
+
+test("a 20-turn inline tail-windowed pane keeps data-pane-anchor and mounts turn 1 for print and Select All", async t => {
+  const { pane, turn } = await openConversation(t, undefined, undefined, undefined, undefined, true, 20, "initial")
+  const win = pane.ownerDocument.defaultView!
+  assert.equal(turn(1), null, "tail window unmounts distant turns on 20-turn inline pane")
+  assert.equal(pane.hasAttribute("data-pane-anchor"), true, "pane keeps data-pane-anchor when tail-windowed")
+  await act(async () => {
+    win.dispatchEvent(new win.Event("beforeprint"))
+    assert.ok(turn(1), "beforeprint mounts turn 1")
+    win.dispatchEvent(new win.Event("afterprint"))
+  })
+  const view2 = await openConversation(t, undefined, undefined, undefined, undefined, true, 20, "initial")
+  assert.equal(view2.turn(1), null)
+  const selection = view2.pane.ownerDocument.getSelection()!
+  await act(async () => {
+    selection.selectAllChildren(view2.pane)
+    view2.pane.ownerDocument.dispatchEvent(new view2.pane.ownerDocument.defaultView!.Event("selectionchange"))
+  })
+  assert.ok(view2.turn(1), "browser-menu Select All mounts turn 1 on 20-turn inline pane")
+  assert.ok(selection.toString().includes("Answer 1 ends"))
+})

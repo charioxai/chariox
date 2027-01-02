@@ -5,7 +5,7 @@ import { flushSync } from "react-dom"
 import { PANE_COMPLETE } from "./use-pane-scroll.js"
 
 export const TURN_BUFFER = 60
-const TAIL_BUFFER = 4
+export const TAIL_BUFFER = 4
 const MOVE = 24
 const TAIL_MOVE = 2
 // Same unmeasured box as .ap-turn (intrinsic size, padding and gap).

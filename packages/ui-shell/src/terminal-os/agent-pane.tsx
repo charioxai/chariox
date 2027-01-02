@@ -28,7 +28,7 @@ import { ContinuingClock } from "./pane-turn-info.js"
 
 import { PendingPrompts, placePendingPrompts, type PendingSeen } from "./pending-prompts.js"
 import type { AgentTree } from "./sub-agent-tree.js"
-import { TURN_BUFFER } from "./use-turn-window.js"
+import { TAIL_BUFFER } from "./use-turn-window.js"
 import { usePaneSelection } from "./use-pane-selection.js"
 import { usePaneScroll } from "./use-pane-scroll.js"
 import { RoomSetupRows } from "./room-setup.js"
@@ -210,7 +210,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const [offerNotices, setOfferNotices] = useState<readonly OfferNotice[]>([])
   const findFrom = useRef<HTMLElement | null>(null)
   const hasLongAnswers = useMemo(() => transcript?.turns.some(hasStoredAnswer) ?? false, [transcript?.turns])
-  const needsFullPane = hasLongAnswers || (transcript?.turns.length ?? 0) > TURN_BUFFER
+  const needsFullPane = hasLongAnswers || (transcript?.turns.length ?? 0) > TAIL_BUFFER + 1
   const selection = usePaneSelection(scroll, agent.id, session, needsFullPane)
   const find = (event: { target: EventTarget; key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
