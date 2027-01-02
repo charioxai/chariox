@@ -1350,3 +1350,738 @@ async fn row2965_sequential_peer_resumes_preserve_previously_restored_participan
     t.b.shutdown();
     t.c.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2965_concurrent_reconciles_on_same_folder_do_not_race_staging() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard);
+    // Keep the link offline until both peers are registered so a multi-threaded worker on A
+    // cannot probe B before B enrolls and receive FileRefused -> Paused.
+    let online = Arc::new(AtomicBool::new(false));
+
+    let svc_a = Arc::new(FolderSyncService::default());
+    let svc_b = Arc::new(FolderSyncService::default());
+
+    let active_reads = Arc::new(AtomicUsize::new(0));
+    let pulls_seen = Arc::new(AtomicUsize::new(0));
+    let saw_overlap = Arc::new(AtomicBool::new(false));
+    let read_hook: ReadChunkHook = {
+        let active_reads = Arc::clone(&active_reads);
+        let pulls_seen = Arc::clone(&pulls_seen);
+        let saw_overlap = Arc::clone(&saw_overlap);
+        Arc::new(move |offset| {
+            if offset == 0 {
+                pulls_seen.fetch_add(1, Ordering::SeqCst);
+                let prev = active_reads.fetch_add(1, Ordering::SeqCst);
+                if prev > 0 {
+                    saw_overlap.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                active_reads.fetch_sub(1, Ordering::SeqCst);
+            }
+        })
+    };
+
+    let bridge_a = Arc::new(InMemoryPeerBridge {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        peer_service: Arc::clone(&svc_b),
+        peer_machine: machine_b.clone(),
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(Some(read_hook)),
+    });
+    let bridge_b = Arc::new(InMemoryPeerBridge {
+        machine_name: "workstation".into(),
+        machine: machine_b,
+        peer_service: Arc::clone(&svc_a),
+        peer_machine: machine_a,
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+
+    svc_a.attach(state_a, bridge_a);
+    svc_b.attach(state_b, bridge_b);
+
+    let sync_id = "sync-row2965-concurrent".to_owned();
+    let rec_a = FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: "Notes".into(),
+        local_path: dir_a.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-b".into(),
+            machine: "workstation".into(),
+            remote_path: dir_b.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    let rec_b = FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: "Notes".into(),
+        local_path: dir_b.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-a".into(),
+            machine: "laptop".into(),
+            remote_path: dir_a.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    svc_a.register_sync(rec_a, true).unwrap();
+    svc_b.register_sync(rec_b, true).unwrap();
+    online.store(true, Ordering::SeqCst);
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    // Write a new file on B and trigger two concurrent reconciles on A. With the hook already
+    // installed from construction, every pull pass (including A's background worker if woken)
+    // is observed and must never overlap another pull on the same folder.
+    let payload = vec![b'x'; 16 * 1024];
+    fs::write(dir_b.join("shared.txt"), &payload).unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    let a1 = Arc::clone(&svc_a);
+    let a2 = Arc::clone(&svc_a);
+    let id1 = sync_id.clone();
+    let id2 = sync_id.clone();
+    let t1 = tokio::spawn(async move { a1.reconcile_once_for_test(&id1).await });
+    let t2 = tokio::spawn(async move { a2.reconcile_once_for_test(&id2).await });
+    let (r1, r2) = tokio::join!(t1, t2);
+    r1.unwrap().unwrap();
+    r2.unwrap().unwrap();
+
+    assert!(
+        pulls_seen.load(Ordering::SeqCst) >= 1,
+        "expected at least one pull of shared.txt to execute"
+    );
+
+    assert!(
+        !saw_overlap.load(Ordering::SeqCst),
+        "concurrent reconciles on the same folder must be serialized and never overlap pulls"
+    );
+    assert_eq!(fs::read(dir_a.join("shared.txt")).unwrap(), payload);
+    assert_eq!(
+        svc_a.get_sync_status(&sync_id).unwrap().state,
+        FolderSyncState::Synced,
+        "concurrent reconciles must not fail staging rename and mark the peer Offline"
+    );
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row2965_slot_replacement_mid_write_waits_for_inflight_blocking_io() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            crate::agent_file_copy::set_land_blocking_hook_for_test(None);
+        }
+    }
+    let _clear = ClearHook;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard);
+    let online = Arc::new(AtomicBool::new(false));
+
+    let svc_a = Arc::new(FolderSyncService::default());
+    let svc_b = Arc::new(FolderSyncService::default());
+
+    let bridge_a = Arc::new(InMemoryPeerBridge {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        peer_service: Arc::clone(&svc_b),
+        peer_machine: machine_b.clone(),
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    let bridge_b = Arc::new(InMemoryPeerBridge {
+        machine_name: "workstation".into(),
+        machine: machine_b,
+        peer_service: Arc::clone(&svc_a),
+        peer_machine: machine_a,
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+
+    svc_a.attach(state_a.clone(), bridge_a);
+    svc_b.attach(state_b, bridge_b);
+
+    let sync_id = "sync-row2965-abort-write".to_owned();
+    let mk_rec_a = || FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: "Notes".into(),
+        local_path: dir_a.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-b".into(),
+            machine: "workstation".into(),
+            remote_path: dir_b.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    let rec_b = FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: "Notes".into(),
+        local_path: dir_b.to_string_lossy().into_owned(),
+        paused: false,
+        ignore_patterns: vec![],
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-a".into(),
+            machine: "laptop".into(),
+            remote_path: dir_a.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        entries: BTreeMap::new(),
+        next_clock: 0,
+        pending_files: 0,
+        last_synced_ms: None,
+    };
+    svc_a.register_sync(mk_rec_a(), true).unwrap();
+    svc_b.register_sync(rec_b, true).unwrap();
+    online.store(true, Ordering::SeqCst);
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    let payload = vec![b'z'; 32 * 1024];
+    fs::write(dir_b.join("midwrite.bin"), &payload).unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    // Pause the first worker's spawn_blocking destination write right inside `land()`.
+    let in_blocking = Arc::new(AtomicUsize::new(0));
+    let saw_overlap = Arc::new(AtomicBool::new(false));
+    let first_entered = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let hook_fired = Arc::new(AtomicBool::new(false));
+
+    {
+        let in_blocking = Arc::clone(&in_blocking);
+        let saw_overlap = Arc::clone(&saw_overlap);
+        let first_entered = Arc::clone(&first_entered);
+        let release_first = Arc::clone(&release_first);
+        let hook_fired = Arc::clone(&hook_fired);
+        let dir_a_str = dir_a.to_string_lossy().into_owned();
+        crate::agent_file_copy::set_land_blocking_hook_for_test(Some(Arc::new(move |dest| {
+            if !dest.starts_with(&dir_a_str) {
+                return;
+            }
+            let concurrent = in_blocking.fetch_add(1, Ordering::SeqCst);
+            if concurrent > 0 {
+                saw_overlap.store(true, Ordering::SeqCst);
+            }
+            if !hook_fired.swap(true, Ordering::SeqCst) {
+                first_entered.notify_one();
+                let (lock, cvar) = &*release_first;
+                let mut released = lock.lock().expect("release lock");
+                while !*released {
+                    released = cvar.wait(released).expect("release wait");
+                }
+            }
+            in_blocking.fetch_sub(1, Ordering::SeqCst);
+        })));
+    }
+
+    // Wake A's worker to start pulling `midwrite.bin` and wait until its spawn_blocking write begins.
+    svc_a.notify_from_peer(&sync_id).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), first_entered.notified())
+        .await
+        .expect("worker 1 must enter spawn_blocking destination write");
+
+    // While worker 1 is mid-write in spawn_blocking, replace its slot via register_sync AND
+    // also drive an immediate reconcile on the replacement slot. Neither may enter spawn_blocking
+    // while worker 1's write is still running.
+    svc_a.register_sync(mk_rec_a(), true).unwrap();
+    let replacement_probe = {
+        let svc_a = Arc::clone(&svc_a);
+        let id = sync_id.clone();
+        tokio::spawn(async move { svc_a.reconcile_once_for_test(&id).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !saw_overlap.load(Ordering::SeqCst),
+        "replacement worker must not enter destination write while old worker's spawn_blocking write is still running"
+    );
+
+    // Release worker 1's blocked write and let replacement worker finish cleanly.
+    {
+        let (lock, cvar) = &*release_first;
+        *lock.lock().expect("release lock") = true;
+        cvar.notify_all();
+    }
+    replacement_probe.await.unwrap().unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert!(
+        !saw_overlap.load(Ordering::SeqCst),
+        "no overlapping blocking writes must occur across slot replacement"
+    );
+    assert_eq!(fs::read(dir_a.join("midwrite.bin")).unwrap(), payload);
+    assert_eq!(
+        svc_a.get_sync_status(&sync_id).unwrap().state,
+        FolderSyncState::Synced
+    );
+
+    // Also verify remove_sync while mid-write does not resurrect the deleted state file on disk.
+    let payload2 = vec![b'y'; 32 * 1024];
+    fs::write(dir_b.join("after-remove.bin"), &payload2).unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let release2 = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let fired2 = Arc::new(AtomicBool::new(false));
+    {
+        let entered2 = Arc::clone(&entered2);
+        let release2 = Arc::clone(&release2);
+        let fired2 = Arc::clone(&fired2);
+        let dir_a_str = dir_a.to_string_lossy().into_owned();
+        crate::agent_file_copy::set_land_blocking_hook_for_test(Some(Arc::new(move |dest| {
+            if !dest.starts_with(&dir_a_str) {
+                return;
+            }
+            if !fired2.swap(true, Ordering::SeqCst) {
+                entered2.notify_one();
+                let (lock, cvar) = &*release2;
+                let mut released = lock.lock().expect("release2 lock");
+                while !*released {
+                    released = cvar.wait(released).expect("release2 wait");
+                }
+            }
+        })));
+    }
+    svc_a.notify_from_peer(&sync_id).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered2.notified())
+        .await
+        .expect("worker must enter second blocking write");
+    svc_a.remove_sync(&sync_id).unwrap();
+    {
+        let (lock, cvar) = &*release2;
+        *lock.lock().expect("release2 lock") = true;
+        cvar.notify_all();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        super::state::load_records(&state_a).is_empty(),
+        "cooperatively stopped worker after remove_sync must not resurrect deleted sync record"
+    );
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
+
+#[tokio::test]
+async fn row2965_pause_mid_reconcile_does_not_mark_peer_synced_or_clear_pending() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard);
+    let online = Arc::new(AtomicBool::new(false));
+    let svc_a = Arc::new(FolderSyncService::default());
+    let svc_b = Arc::new(FolderSyncService::default());
+
+    let bridge_a = Arc::new(InMemoryPeerBridge {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        peer_service: Arc::clone(&svc_b),
+        peer_machine: machine_b.clone(),
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    let bridge_b = Arc::new(InMemoryPeerBridge {
+        machine_name: "workstation".into(),
+        machine: machine_b,
+        peer_service: Arc::clone(&svc_a),
+        peer_machine: machine_a,
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    svc_a.attach(
+        state_a.clone(),
+        Arc::clone(&bridge_a) as Arc<dyn FolderSyncPeerBridge>,
+    );
+    svc_b.attach(state_b, bridge_b);
+
+    let sync_id = "sync-row2965-pause-mid".to_owned();
+    let mk_rec =
+        |local: &std::path::Path, peer_id: &str, peer_name: &str, remote: &std::path::Path| {
+            FolderSyncRecord {
+                sync_id: sync_id.clone(),
+                name: "Docs".into(),
+                local_path: local.to_string_lossy().into_owned(),
+                paused: false,
+                ignore_patterns: vec![],
+                peers: vec![FolderSyncPeerRecord {
+                    kernel_id: peer_id.into(),
+                    machine: peer_name.into(),
+                    remote_path: remote.to_string_lossy().into_owned(),
+                    state: FolderSyncState::Syncing,
+                    last_synced_ms: None,
+                    error: None,
+                    baseline: BTreeMap::new(),
+                }],
+                entries: BTreeMap::new(),
+                next_clock: 0,
+                pending_files: 0,
+                last_synced_ms: None,
+            }
+        };
+    svc_a
+        .register_sync(mk_rec(&dir_a, "kernel-b", "workstation", &dir_b), true)
+        .unwrap();
+    svc_b
+        .register_sync(mk_rec(&dir_b, "kernel-a", "laptop", &dir_a), true)
+        .unwrap();
+    online.store(true, Ordering::SeqCst);
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    // Write two files on B; pause A as soon as A begins reading the first file.
+    fs::write(dir_b.join("a.txt"), b"first file").unwrap();
+    fs::write(dir_b.join("b.txt"), b"second file").unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    let paused_once = Arc::new(AtomicBool::new(false));
+    {
+        let svc_a_hook = Arc::clone(&svc_a);
+        let id_hook = sync_id.clone();
+        let paused_once = Arc::clone(&paused_once);
+        *bridge_a.on_read_chunk.lock().expect("hook") = Some(Arc::new(move |_| {
+            if !paused_once.swap(true, Ordering::SeqCst) {
+                let _ = svc_a_hook.set_paused(&id_hook, true);
+            }
+        }));
+    }
+
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    *bridge_a.on_read_chunk.lock().expect("hook") = None;
+    assert!(
+        !dir_a.join("b.txt").exists(),
+        "second file must not be pulled after pausing mid-reconcile"
+    );
+
+    let persisted = super::state::load_records(&state_a);
+    assert_eq!(persisted.len(), 1);
+    assert!(
+        persisted[0].pending_files > 0,
+        "pausing mid-reconcile must preserve remaining pending_files, got {}",
+        persisted[0].pending_files
+    );
+    assert_ne!(
+        persisted[0].peers[0].state,
+        FolderSyncState::Synced,
+        "pausing mid-reconcile must never persist peer state as Synced"
+    );
+
+    // Resuming while the peer has not finished reconciling must show Syncing, never Synced!
+    online.store(false, Ordering::SeqCst);
+    let resumed = svc_a.set_paused(&sync_id, false).unwrap();
+    assert_eq!(
+        resumed.state,
+        FolderSyncState::Syncing,
+        "resuming after mid-reconcile pause must not claim Synced while remaining files are unpulled"
+    );
+    assert_eq!(resumed.peers[0].state, FolderSyncState::Syncing);
+
+    // Once back online and reconciled, b.txt arrives and state truthfully becomes Synced.
+    online.store(true, Ordering::SeqCst);
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dir_a.join("b.txt")).unwrap(),
+        "second file"
+    );
+    let done = svc_a.get_sync_status(&sync_id).unwrap();
+    assert_eq!(done.state, FolderSyncState::Synced);
+    assert_eq!(done.pending_files, 0);
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
+
+#[tokio::test]
+async fn row2965_local_change_during_pull_does_not_mark_synced_before_rescan() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard);
+    let online = Arc::new(AtomicBool::new(false));
+    let svc_a = Arc::new(FolderSyncService::default());
+    let svc_b = Arc::new(FolderSyncService::default());
+
+    let bridge_a = Arc::new(InMemoryPeerBridge {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        peer_service: Arc::clone(&svc_b),
+        peer_machine: machine_b.clone(),
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    let bridge_b = Arc::new(InMemoryPeerBridge {
+        machine_name: "workstation".into(),
+        machine: machine_b,
+        peer_service: Arc::clone(&svc_a),
+        peer_machine: machine_a,
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    svc_a.attach(
+        state_a.clone(),
+        Arc::clone(&bridge_a) as Arc<dyn FolderSyncPeerBridge>,
+    );
+    svc_b.attach(state_b, bridge_b);
+
+    let sync_id = "sync-row2965-rescan-pending".to_owned();
+    let mk_rec =
+        |local: &std::path::Path, peer_id: &str, peer_name: &str, remote: &std::path::Path| {
+            FolderSyncRecord {
+                sync_id: sync_id.clone(),
+                name: "Docs".into(),
+                local_path: local.to_string_lossy().into_owned(),
+                paused: false,
+                ignore_patterns: vec![],
+                peers: vec![FolderSyncPeerRecord {
+                    kernel_id: peer_id.into(),
+                    machine: peer_name.into(),
+                    remote_path: remote.to_string_lossy().into_owned(),
+                    state: FolderSyncState::Syncing,
+                    last_synced_ms: None,
+                    error: None,
+                    baseline: BTreeMap::new(),
+                }],
+                entries: BTreeMap::new(),
+                next_clock: 0,
+                pending_files: 0,
+                last_synced_ms: None,
+            }
+        };
+    svc_a
+        .register_sync(mk_rec(&dir_a, "kernel-b", "workstation", &dir_b), true)
+        .unwrap();
+    svc_b
+        .register_sync(mk_rec(&dir_b, "kernel-a", "laptop", &dir_a), true)
+        .unwrap();
+    online.store(true, Ordering::SeqCst);
+    fs::write(dir_a.join("doc.txt"), b"v1").unwrap();
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+    assert_eq!(fs::read_to_string(dir_b.join("doc.txt")).unwrap(), "v1");
+
+    // B updates doc.txt; while A is pulling it, A edits doc.txt locally so pull sees DestinationChangedInFlight.
+    fs::write(dir_b.join("doc.txt"), b"v2-remote").unwrap();
+    svc_b.reconcile_once_for_test(&sync_id).await.unwrap();
+
+    let edited_once = Arc::new(AtomicBool::new(false));
+    {
+        let dir_a_hook = dir_a.clone();
+        let edited_once = Arc::clone(&edited_once);
+        *bridge_a.on_read_chunk.lock().expect("hook") = Some(Arc::new(move |_| {
+            if !edited_once.swap(true, Ordering::SeqCst) {
+                fs::write(dir_a_hook.join("doc.txt"), b"v2-local-concurrent").unwrap();
+            }
+        }));
+    }
+
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    *bridge_a.on_read_chunk.lock().expect("hook") = None;
+
+    // Before any follow-up rescan completes, neither live status nor persisted state may say Synced.
+    let status = svc_a.get_sync_status(&sync_id).unwrap();
+    assert_eq!(
+        status.state,
+        FolderSyncState::Syncing,
+        "skipped pull due to concurrent local edit must stay Syncing until rescan completes"
+    );
+    assert!(
+        status.pending_files > 0,
+        "pending_files must remain > 0 until rescan completes"
+    );
+    let persisted = super::state::load_records(&state_a);
+    assert_eq!(persisted[0].peers[0].state, FolderSyncState::Syncing);
+    assert!(persisted[0].pending_files > 0);
+
+    // Follow-up rescan resolves the concurrent edit cleanly (keeping both copies via conflict resolution).
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    let after_rescan = svc_a.get_sync_status(&sync_id).unwrap();
+    assert_ne!(after_rescan.state, FolderSyncState::Offline);
+    assert_eq!(after_rescan.pending_files, 0);
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}
+
+#[tokio::test]
+async fn row2965_remove_and_replace_during_refresh_local_slot_never_resurrect_or_clobber() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_a = tmp.path().join("machine-a");
+    let dir_b = tmp.path().join("machine-b");
+    let state_a = tmp.path().join("state-a");
+    let state_b = tmp.path().join("state-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("note.txt"), b"v1").unwrap();
+
+    let guard = StateGuard::default();
+    let machine_a = Machine::new(guard.clone());
+    let machine_b = Machine::new(guard);
+    let online = Arc::new(AtomicBool::new(false));
+    let svc_a = Arc::new(FolderSyncService::default());
+    let svc_b = Arc::new(FolderSyncService::default());
+
+    let bridge_a = Arc::new(InMemoryPeerBridge {
+        machine_name: "laptop".into(),
+        machine: machine_a.clone(),
+        peer_service: Arc::clone(&svc_b),
+        peer_machine: machine_b.clone(),
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    let bridge_b = Arc::new(InMemoryPeerBridge {
+        machine_name: "workstation".into(),
+        machine: machine_b,
+        peer_service: Arc::clone(&svc_a),
+        peer_machine: machine_a,
+        online: Arc::clone(&online),
+        on_read_chunk: std::sync::Mutex::new(None),
+    });
+    svc_a.attach(
+        state_a.clone(),
+        Arc::clone(&bridge_a) as Arc<dyn FolderSyncPeerBridge>,
+    );
+    svc_b.attach(state_b, bridge_b);
+
+    let sync_id = "sync-row2965-persist-race".to_owned();
+    let mk_rec = |name: &str| FolderSyncRecord {
+        sync_id: sync_id.clone(),
+        name: name.into(),
+        local_path: dir_a.to_string_lossy().into_owned(),
+        peers: vec![FolderSyncPeerRecord {
+            kernel_id: "kernel-b".into(),
+            machine: "workstation".into(),
+            remote_path: dir_b.to_string_lossy().into_owned(),
+            state: FolderSyncState::Syncing,
+            last_synced_ms: None,
+            error: None,
+            baseline: BTreeMap::new(),
+        }],
+        ignore_patterns: Vec::new(),
+        paused: true,
+        last_synced_ms: None,
+        pending_files: 0,
+        entries: BTreeMap::new(),
+        next_clock: 0,
+    };
+
+    // Part 1: remove_sync runs after scan_disk and before persist inside refresh_local_slot;
+    // the exiting slot must never resurrect `<sync_id>.json` on disk.
+    svc_a.register_sync(mk_rec("v1"), false).unwrap();
+    assert_eq!(super::state::load_records(&state_a).len(), 1);
+    fs::write(dir_a.join("note.txt"), b"v2-triggers-persist").unwrap();
+
+    let fired_remove = Arc::new(AtomicBool::new(false));
+    {
+        let svc_hook = Arc::clone(&svc_a);
+        let target_id = sync_id.clone();
+        let fired = Arc::clone(&fired_remove);
+        super::worker::set_refresh_scan_hook_for_test(Some(Arc::new(move |id| {
+            if id == target_id && !fired.swap(true, Ordering::SeqCst) {
+                svc_hook.remove_sync(&target_id).unwrap();
+            }
+        })));
+    }
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    super::worker::set_refresh_scan_hook_for_test(None);
+    assert!(fired_remove.load(Ordering::SeqCst));
+    assert!(
+        super::state::load_records(&state_a).is_empty(),
+        "refresh_local_slot on a removed slot must not resurrect deleted <sync_id>.json"
+    );
+
+    // Part 2: register_sync replaces the slot with `v2` after scan_disk and before persist
+    // inside the old slot's refresh_local_slot; the old slot must not clobber `v2` with `v1`.
+    svc_a.register_sync(mk_rec("v1"), false).unwrap();
+    fs::write(dir_a.join("note.txt"), b"v3-triggers-persist").unwrap();
+
+    let fired_replace = Arc::new(AtomicBool::new(false));
+    {
+        let svc_hook = Arc::clone(&svc_a);
+        let target_id = sync_id.clone();
+        let fired = Arc::clone(&fired_replace);
+        let replacement = mk_rec("v2-replacement");
+        super::worker::set_refresh_scan_hook_for_test(Some(Arc::new(move |id| {
+            if id == target_id && !fired.swap(true, Ordering::SeqCst) {
+                svc_hook.register_sync(replacement.clone(), false).unwrap();
+            }
+        })));
+    }
+    svc_a.reconcile_once_for_test(&sync_id).await.unwrap();
+    super::worker::set_refresh_scan_hook_for_test(None);
+    assert!(fired_replace.load(Ordering::SeqCst));
+    let records = super::state::load_records(&state_a);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].name, "v2-replacement",
+        "stopped old slot must not overwrite replacement slot's persisted record"
+    );
+
+    svc_a.shutdown();
+    svc_b.shutdown();
+}

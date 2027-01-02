@@ -155,7 +155,7 @@ pub async fn pull<R: RemoteSource, P: Place>(
     options: &CopyOptions,
 ) -> Result<Copied, String> {
     match pull_once(remote, source, local, destination, options).await {
-        (Err(_), true) => {
+        (Err(_), true) if !options.control.cancel.is_raised() => {
             let fresh = CopyOptions {
                 control: Control {
                     resume: false,
@@ -230,9 +230,17 @@ async fn pull_once<R: RemoteSource, P: Place>(
         })
         .buffered(SLICES_IN_FLIGHT);
     while matches!(written, Ok(StagedWrite { sha256: None, .. })) {
+        if control.cancel.is_raised() {
+            written = Err(CANCELED.to_owned());
+            break;
+        }
         let Some((offset, slice)) = slices.next().await else {
             break;
         };
+        if control.cancel.is_raised() {
+            written = Err(CANCELED.to_owned());
+            break;
+        }
         written = match slice {
             Ok(slice)
                 if slice.size_bytes == size
@@ -391,6 +399,17 @@ async fn read_local<P: Place>(place: &P, path: &str, offset: u64) -> Result<Sour
     .map_err(|_| "The copy stopped unexpectedly; nothing was written".to_owned())?
 }
 
+#[cfg(test)]
+pub(crate) type LandBlockingHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+static LAND_BLOCKING_HOOK: std::sync::Mutex<Option<LandBlockingHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_land_blocking_hook_for_test(hook: Option<LandBlockingHook>) {
+    *LAND_BLOCKING_HOOK.lock().expect("land hook") = hook;
+}
+
 /// Writes one pulled slice into the caller's place under the same rules a worker applies;
 /// the last one publishes the file.
 async fn land<P: Place>(
@@ -409,6 +428,10 @@ async fn land<P: Place>(
     );
     let (total_size, overwrite) = (slice.size_bytes, options.overwrite);
     crate::shutdown::spawn_blocking("Files destination I/O", move || {
+        #[cfg(test)]
+        if let Some(hook) = LAND_BLOCKING_HOOK.lock().expect("land hook").clone() {
+            hook(&destination);
+        }
         write_slice(
             &local,
             &destination,

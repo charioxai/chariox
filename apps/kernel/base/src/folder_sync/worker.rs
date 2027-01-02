@@ -7,7 +7,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -21,10 +21,23 @@ use super::state::{
     FolderSyncEntryRecord, FolderSyncRecord,
 };
 use super::FOLDER_SYNC_PEER_TIMEOUT;
-use crate::agent_file_copy::{pull, Control, CopyOptions};
+use crate::agent_file_copy::{pull, CancelToken, Control, CopyOptions, CANCELED};
 use crate::local::{FolderSyncState, FolderSyncSummary};
 use crate::machine_files::{FileSource, Machine, PeerFiles};
 use crate::transport::relay_peer::{FolderSyncManifestEntry, RelayPeerRequest, RelayPeerResponse};
+
+#[cfg(test)]
+type RefreshScanHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+static REFRESH_SCAN_HOOK: std::sync::OnceLock<Mutex<Option<RefreshScanHook>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(super) fn set_refresh_scan_hook_for_test(hook: Option<RefreshScanHook>) {
+    let cell = REFRESH_SCAN_HOOK.get_or_init(|| Mutex::new(None));
+    *cell.lock().expect("refresh scan hook") = hook;
+}
 
 fn watch_debounce() -> Duration {
     #[cfg(any(test, feature = "test-support"))]
@@ -63,9 +76,11 @@ pub trait FolderSyncPeerBridge: Send + Sync {
 struct SyncSlot {
     record: Mutex<FolderSyncRecord>,
     cached_hashes: Mutex<HashCache>,
+    reconcile_lock: Arc<tokio::sync::Mutex<()>>,
     notify: Notify,
     creator_ready: Notify,
     stop: watch::Sender<bool>,
+    cancel: CancelToken,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -74,6 +89,13 @@ pub struct FolderSyncService {
     state_dir: OnceLock<PathBuf>,
     bridge: Mutex<Option<Arc<dyn FolderSyncPeerBridge>>>,
     slots: Mutex<BTreeMap<String, Arc<SyncSlot>>>,
+    /// Per-folder reconciliation locks keyed by canonical local root path so an in-flight
+    /// blocking disk write finishes before a replacement or re-created sync on the same folder
+    /// can begin reconciling.
+    folder_locks: Mutex<BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>,
+    /// Serializes `<sync_id>.json` writes and deletes so a cooperatively stopping worker can never
+    /// resurrect a removed sync record or overwrite a replacement slot's record.
+    persist_lock: Mutex<()>,
 }
 
 impl FolderSyncService {
@@ -92,7 +114,7 @@ impl FolderSyncService {
         }
         let restored = load_records(&state_dir);
         for record in restored {
-            self.spawn_worker(self.insert_slot(record), false);
+            self.spawn_worker(self.insert_slot(record, None), false);
         }
     }
 
@@ -101,24 +123,54 @@ impl FolderSyncService {
             .ok_or_else(|| "folder sync service is not initialized yet".to_owned())
     }
 
-    fn persist(&self, record: &FolderSyncRecord) -> Result<(), String> {
-        if let Some(dir) = self.state_dir.get() {
-            save_record(dir, record)?;
-        }
-        if let Some(bridge) = self.current_bridge() {
-            bridge.notify_change();
+    fn persist_slot(&self, slot: &Arc<SyncSlot>, record: &FolderSyncRecord) -> Result<(), String> {
+        let persisted = {
+            let _guard = self.persist_lock.lock().expect("folder sync persist lock");
+            if *slot.stop.borrow() {
+                false
+            } else {
+                if let Some(dir) = self.state_dir.get() {
+                    save_record(dir, record)?;
+                }
+                true
+            }
+        };
+        if persisted {
+            if let Some(bridge) = self.current_bridge() {
+                bridge.notify_change();
+            }
         }
         Ok(())
     }
 
-    fn insert_slot(&self, record: FolderSyncRecord) -> Arc<SyncSlot> {
-        let (stop, _) = watch::channel(false);
+    fn folder_lock(&self, local_path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let key = fs::canonicalize(local_path).unwrap_or_else(|_| local_path.to_path_buf());
+        let mut locks = self.folder_locks.lock().expect("folder locks");
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
+    fn insert_slot(
+        &self,
+        record: FolderSyncRecord,
+        reconcile_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    ) -> Arc<SyncSlot> {
+        let (stop, cancel) = CancelToken::new();
+        let reconcile_lock =
+            reconcile_lock.unwrap_or_else(|| self.folder_lock(Path::new(&record.local_path)));
         let slot = Arc::new(SyncSlot {
             record: Mutex::new(record),
             cached_hashes: Mutex::new(HashCache::new()),
+            reconcile_lock,
             notify: Notify::new(),
             creator_ready: Notify::new(),
             stop,
+            cancel,
             task: Mutex::new(None),
         });
         let sync_id = slot.record.lock().expect("sync record").sync_id.clone();
@@ -201,7 +253,7 @@ impl FolderSyncService {
                             .iter()
                             .any(|incoming| incoming.kernel_id == existing_peer.kernel_id)
                     });
-                if preserves_other_peer {
+                if !*slot.stop.borrow() && preserves_other_peer {
                     for incoming in std::mem::take(&mut record.peers) {
                         if let Some(peer) = rec
                             .peers
@@ -218,7 +270,7 @@ impl FolderSyncService {
                         }
                     }
                     rec.paused = false;
-                    self.persist(&rec)?;
+                    self.persist_slot(&slot, &rec)?;
                     Some(rec.summary())
                 } else {
                     None
@@ -256,20 +308,37 @@ impl FolderSyncService {
             &mut cached,
         )?;
         apply_local_scan(&mut record, &disk, &bridge.local_machine_name());
-        self.persist(&record)?;
 
         let summary = record.summary();
         let sync_id = record.sync_id.clone();
 
-        // Replace existing slot if re-joining the same sync_id cleanly.
-        if let Some(prev) = self.slots.lock().expect("sync slots").remove(&sync_id) {
+        // Stop any replaced slot cooperatively BEFORE persisting the replacement record under
+        // `persist_lock` so an exiting worker cannot overwrite `<sync_id>.json` with stale state
+        // and any in-flight blocking disk write finishes before the replacement reconciles.
+        let prev_lock = if let Some(prev) = self.slots.lock().expect("sync slots").remove(&sync_id)
+        {
             let _ = prev.stop.send(true);
-            if let Some(handle) = prev.task.lock().expect("sync task").take() {
-                handle.abort();
+            let _ = prev.task.lock().expect("sync task").take();
+            if Path::new(&prev.record.lock().expect("sync record").local_path) == canonical {
+                Some(Arc::clone(&prev.reconcile_lock))
+            } else {
+                Some(self.folder_lock(&canonical))
+            }
+        } else {
+            Some(self.folder_lock(&canonical))
+        };
+
+        {
+            let _guard = self.persist_lock.lock().expect("folder sync persist lock");
+            if let Some(dir) = self.state_dir.get() {
+                save_record(dir, &record)?;
             }
         }
+        if let Some(bridge) = self.current_bridge() {
+            bridge.notify_change();
+        }
 
-        let slot = self.insert_slot(record);
+        let slot = self.insert_slot(record, prev_lock);
         *slot.cached_hashes.lock().expect("cached hashes") = cached;
         self.spawn_worker(slot, wait_for_creator);
         Ok(summary)
@@ -304,16 +373,19 @@ impl FolderSyncService {
         let slot = self.get_slot(sync_id)?;
         let summary = {
             let mut rec = slot.record.lock().expect("sync record");
+            let was_paused = rec.paused;
             rec.paused = paused;
             if !paused {
                 for peer in &mut rec.peers {
-                    if peer.state == FolderSyncState::Paused {
+                    if peer.state == FolderSyncState::Paused
+                        || (was_paused && peer.state == FolderSyncState::Synced)
+                    {
                         peer.state = FolderSyncState::Syncing;
                         peer.error = None;
                     }
                 }
             }
-            self.persist(&rec)?;
+            self.persist_slot(&slot, &rec)?;
             rec.summary()
         };
         if !paused {
@@ -438,7 +510,7 @@ impl FolderSyncService {
                 // worker reconciles restored peers while failed peers remain Paused with errors.
                 rec.paused = false;
             }
-            let _ = self.persist(&rec);
+            let _ = self.persist_slot(&slot, &rec);
             drop(rec);
             if any_active {
                 slot.notify.notify_one();
@@ -461,14 +533,17 @@ impl FolderSyncService {
                     peer.baseline.clear();
                 }
             }
+            let was_paused = rec.paused;
             rec.paused = false;
             for peer in &mut rec.peers {
-                if peer.state == FolderSyncState::Paused {
+                if peer.state == FolderSyncState::Paused
+                    || (was_paused && peer.state == FolderSyncState::Synced)
+                {
                     peer.state = FolderSyncState::Syncing;
                     peer.error = None;
                 }
             }
-            self.persist(&rec)?;
+            self.persist_slot(&slot, &rec)?;
             rec.summary()
         };
         slot.notify.notify_one();
@@ -492,12 +567,16 @@ impl FolderSyncService {
                 .map(|peer| (peer.kernel_id.clone(), peer.machine.clone()))
                 .collect()
         };
+        // Stop cooperatively so any in-flight blocking disk write finishes before the per-folder
+        // reconcile lock releases; serialize delete with `persist_lock` so an exiting worker can
+        // never resurrect `<sync_id>.json`.
         let _ = slot.stop.send(true);
-        if let Some(handle) = slot.task.lock().expect("sync task").take() {
-            handle.abort();
-        }
-        if let Some(dir) = self.state_dir.get() {
-            delete_record(dir, sync_id);
+        let _ = slot.task.lock().expect("sync task").take();
+        {
+            let _guard = self.persist_lock.lock().expect("folder sync persist lock");
+            if let Some(dir) = self.state_dir.get() {
+                delete_record(dir, sync_id);
+            }
         }
         if let Some(bridge) = self.current_bridge() {
             bridge.notify_change();
@@ -617,10 +696,20 @@ impl FolderSyncService {
             return false;
         };
         drop(cached);
+        #[cfg(test)]
+        {
+            let hook = REFRESH_SCAN_HOOK
+                .get()
+                .and_then(|cell| cell.lock().expect("refresh scan hook").clone());
+            if let Some(hook) = hook {
+                let sync_id = slot.record.lock().expect("sync record").sync_id.clone();
+                hook(&sync_id);
+            }
+        }
         let mut rec = slot.record.lock().expect("sync record");
         let changed = apply_local_scan(&mut rec, &disk, &bridge.local_machine_name());
         if changed {
-            let _ = self.persist(&rec);
+            let _ = self.persist_slot(slot, &rec);
         }
         changed
     }
@@ -716,7 +805,16 @@ impl FolderSyncService {
     }
 
     async fn reconcile_slot(&self, slot: &Arc<SyncSlot>, bridge: &Arc<dyn FolderSyncPeerBridge>) {
+        // Serialize reconciliation per folder so concurrent passes never stage and rename the
+        // same deterministic `.chariox-sync-stage-<digest>` path at once.
+        let _reconcile_guard = slot.reconcile_lock.lock().await;
+        if *slot.stop.borrow() {
+            return;
+        }
         let local_changed = self.refresh_local_slot(slot);
+        if *slot.stop.borrow() {
+            return;
+        }
         let (sync_id, local_root, peers_snapshot, paused) = {
             let rec = slot.record.lock().expect("sync record");
             (
@@ -736,23 +834,32 @@ impl FolderSyncService {
                 rec.paused,
             )
         };
-        if paused {
+        if paused || *slot.stop.borrow() {
             return;
         }
 
         let local_machine = bridge.local_machine_name();
         let machine = bridge.machine();
+        let mut stop_rx = slot.stop.subscribe();
 
         for (peer_kernel_id, peer_machine, remote_root) in peers_snapshot {
-            let manifest_res = bridge
-                .send_peer_request(
+            if *slot.stop.borrow() {
+                return;
+            }
+            let manifest_res = tokio::select! {
+                biased;
+                _ = stop_rx.wait_for(|&stopped| stopped) => return,
+                res = bridge.send_peer_request(
                     &peer_kernel_id,
                     &peer_machine,
                     RelayPeerRequest::GetFolderSyncManifest {
                         sync_id: sync_id.clone(),
                     },
-                )
-                .await;
+                ) => res,
+            };
+            if *slot.stop.borrow() {
+                return;
+            }
 
             let (remote_machine_name, remote_entries) = match manifest_res {
                 Ok(RelayPeerResponse::FolderSyncManifest {
@@ -831,10 +938,16 @@ impl FolderSyncService {
             let mut peer_failed: Option<String> = None;
             let mut should_notify = local_changed || plan.notify_peer;
             let mut should_rescan = false;
+            let mut rescan_pending: u64 = 0;
+            let mut paused_mid_pass = false;
             let mut remaining = disk_actions;
 
             for action in plan.actions {
+                if *slot.stop.borrow() {
+                    return;
+                }
                 if slot.record.lock().expect("sync record").paused {
+                    paused_mid_pass = true;
                     break;
                 }
                 match action {
@@ -870,6 +983,7 @@ impl FolderSyncService {
                         );
                         if !from_matches || !to_absent {
                             should_rescan = true;
+                            rescan_pending = rescan_pending.saturating_add(1);
                             remaining = remaining.saturating_sub(1);
                             continue;
                         }
@@ -913,6 +1027,7 @@ impl FolderSyncService {
                                 expect_sha256: remote.sha256.as_deref(),
                             },
                             expected_local_sha256.as_deref(),
+                            &slot.cancel,
                         )
                         .await
                         {
@@ -921,8 +1036,10 @@ impl FolderSyncService {
                             }
                             Ok(PullOutcome::DestinationChangedInFlight) => {
                                 should_rescan = true;
+                                rescan_pending = rescan_pending.saturating_add(1);
                                 should_notify = true;
                             }
+                            Err(_) if *slot.stop.borrow() => return,
                             Err(err) => {
                                 peer_failed = Some(err);
                                 break;
@@ -959,6 +1076,7 @@ impl FolderSyncService {
                         } else {
                             // Local file changed concurrently during reconcile -> re-scan next pass.
                             should_rescan = true;
+                            rescan_pending = rescan_pending.saturating_add(1);
                             should_notify = true;
                         }
                         remaining = remaining.saturating_sub(1);
@@ -982,10 +1100,15 @@ impl FolderSyncService {
                                 local_rel: &rel_path,
                                 expect_sha256: remote.sha256.as_deref(),
                             },
+                            &slot.cancel,
                         )
                         .await
                         {
                             Ok(staged) => {
+                                if *slot.stop.borrow() {
+                                    let _ = fs::remove_file(&staged);
+                                    return;
+                                }
                                 let target = local_root.join(&rel_path);
                                 if destination_matches_planned(
                                     &target,
@@ -1023,9 +1146,11 @@ impl FolderSyncService {
                                 } else {
                                     let _ = fs::remove_file(&staged);
                                     should_rescan = true;
+                                    rescan_pending = rescan_pending.saturating_add(1);
                                     should_notify = true;
                                 }
                             }
+                            Err(_) if *slot.stop.borrow() => return,
                             Err(err) => {
                                 peer_failed = Some(err);
                                 break;
@@ -1060,16 +1185,19 @@ impl FolderSyncService {
                                     expect_sha256: remote.sha256.as_deref(),
                                 },
                                 None,
+                                &slot.cancel,
                             )
                             .await
                             {
                                 Ok(PullOutcome::Published) => {}
                                 Ok(PullOutcome::DestinationChangedInFlight) => {
                                     should_rescan = true;
+                                    rescan_pending = rescan_pending.saturating_add(1);
                                     should_notify = true;
                                     remaining = remaining.saturating_sub(1);
                                     continue;
                                 }
+                                Err(_) if *slot.stop.borrow() => return,
                                 Err(err) => {
                                     peer_failed = Some(err);
                                     break;
@@ -1084,40 +1212,83 @@ impl FolderSyncService {
                 slot.record.lock().expect("sync record").pending_files = remaining;
             }
 
+            if *slot.stop.borrow() {
+                return;
+            }
             if let Some(reason) = peer_failed {
                 self.mark_peer_offline(slot, &peer_kernel_id, reason);
                 continue;
             }
 
+            let mut skip_notify_because_paused = false;
+            let mut wake_for_unfinished = should_rescan;
             {
                 let mut rec = slot.record.lock().expect("sync record");
-                let ts = now_ms();
-                rec.pending_files = 0;
-                rec.last_synced_ms = Some(ts);
-                if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id) {
-                    peer.machine = remote_machine_name.clone();
-                    peer.state = FolderSyncState::Synced;
-                    peer.last_synced_ms = Some(ts);
-                    peer.error = None;
+                if paused_mid_pass || rec.paused {
+                    // Never claim Synced or zero pending work when a pass was interrupted by pause.
+                    let is_paused = rec.paused;
+                    let pending = remaining.saturating_add(rescan_pending);
+                    rec.pending_files = if pending > 0 { pending } else { 1 };
+                    if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id)
+                    {
+                        peer.machine = remote_machine_name.clone();
+                        peer.state = if is_paused {
+                            FolderSyncState::Paused
+                        } else {
+                            FolderSyncState::Syncing
+                        };
+                        peer.error = None;
+                    }
+                    skip_notify_because_paused = is_paused;
+                    if !is_paused {
+                        wake_for_unfinished = true;
+                    }
+                    let _ = self.persist_slot(slot, &rec);
+                } else if should_rescan {
+                    // A local edit happened mid-pass; stay Syncing until the follow-up rescan completes.
+                    rec.pending_files = rescan_pending.max(1);
+                    if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id)
+                    {
+                        peer.machine = remote_machine_name.clone();
+                        peer.state = FolderSyncState::Syncing;
+                        peer.error = None;
+                    }
+                    let _ = self.persist_slot(slot, &rec);
+                } else {
+                    let ts = now_ms();
+                    rec.pending_files = 0;
+                    rec.last_synced_ms = Some(ts);
+                    if let Some(peer) = rec.peers.iter_mut().find(|p| p.kernel_id == peer_kernel_id)
+                    {
+                        peer.machine = remote_machine_name.clone();
+                        peer.state = FolderSyncState::Synced;
+                        peer.last_synced_ms = Some(ts);
+                        peer.error = None;
+                    }
+                    let _ = self.persist_slot(slot, &rec);
                 }
-                let _ = self.persist(&rec);
             }
 
-            if should_notify {
-                if let Ok(RelayPeerResponse::FileRefused { reason }) = bridge
-                    .send_peer_request(
+            if should_notify && !skip_notify_because_paused {
+                let notify_res = tokio::select! {
+                    biased;
+                    _ = stop_rx.wait_for(|&stopped| stopped) => return,
+                    res = bridge.send_peer_request(
                         &peer_kernel_id,
                         &remote_machine_name,
                         RelayPeerRequest::FolderSyncNotify {
                             sync_id: sync_id.clone(),
                         },
-                    )
-                    .await
-                {
+                    ) => res,
+                };
+                if *slot.stop.borrow() {
+                    return;
+                }
+                if let Ok(RelayPeerResponse::FileRefused { reason }) = notify_res {
                     self.peer_refused(slot, &peer_kernel_id, reason);
                 }
             }
-            if should_rescan {
+            if wake_for_unfinished {
                 slot.notify.notify_one();
             }
         }
@@ -1151,7 +1322,7 @@ impl FolderSyncService {
             rec.paused = true;
             rec.pending_files = 0;
         }
-        let _ = self.persist(&rec);
+        let _ = self.persist_slot(slot, &rec);
     }
 
     fn mark_peer_offline(&self, slot: &Arc<SyncSlot>, peer_kernel_id: &str, reason: String) {
@@ -1161,7 +1332,7 @@ impl FolderSyncService {
             peer.state = FolderSyncState::Offline;
             peer.error = Some(reason);
         }
-        let _ = self.persist(&rec);
+        let _ = self.persist_slot(slot, &rec);
     }
 
     fn record_pulled_entry(
@@ -1362,6 +1533,7 @@ async fn pull_remote_file_stage(
     peer_files: &PeerFiles,
     machine: &Machine,
     spec: &PullSpec<'_>,
+    cancel: &CancelToken,
 ) -> Result<PathBuf, String> {
     validate_rel_path(spec.remote_rel)?;
     validate_rel_path(spec.local_rel)?;
@@ -1386,6 +1558,7 @@ async fn pull_remote_file_stage(
         overwrite: true,
         expect_sha256: spec.expect_sha256.map(str::to_owned),
         control: Control {
+            cancel: cancel.clone(),
             link_window: Some(pull_link_window()),
             resume: true,
             ..Control::default()
@@ -1393,6 +1566,10 @@ async fn pull_remote_file_stage(
     };
     let source = FileSource::Peer(peer_files.clone());
     pull(&source, &remote_abs, machine, &staged_str, &options).await?;
+    if cancel.is_raised() {
+        let _ = fs::remove_file(&staged_abs);
+        return Err(CANCELED.to_owned());
+    }
     Ok(staged_abs)
 }
 
@@ -1401,8 +1578,13 @@ async fn pull_remote_file_checked(
     machine: &Machine,
     spec: &PullSpec<'_>,
     expected_local_sha256: Option<&str>,
+    cancel: &CancelToken,
 ) -> Result<PullOutcome, String> {
-    let staged_abs = pull_remote_file_stage(peer_files, machine, spec).await?;
+    let staged_abs = pull_remote_file_stage(peer_files, machine, spec, cancel).await?;
+    if cancel.is_raised() {
+        let _ = fs::remove_file(&staged_abs);
+        return Err(CANCELED.to_owned());
+    }
     let local_abs = spec.local_root.join(spec.local_rel);
     if !destination_matches_planned(&local_abs, expected_local_sha256, spec.expect_sha256) {
         let _ = fs::remove_file(&staged_abs);

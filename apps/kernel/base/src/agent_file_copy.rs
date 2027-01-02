@@ -6,6 +6,8 @@
 //! when the assembled file has the source's digest.
 mod place;
 mod transfer;
+#[cfg(test)]
+pub(crate) use transfer::set_land_blocking_hook_for_test;
 mod workspace_path;
 mod workspace_slices;
 
