@@ -207,3 +207,10 @@ test('filtered cargo test runs fail loudly when 0 tests match the filter', t => 
   );
   assert.equal(nonzero.status, 0, 'non-zero matched filtered cargo test must pass');
 });
+
+test('formatSummary supports custom maxItems cap', () => {
+  const items = Array.from({ length: 10 }, (_, i) => `failing case ${i + 1}`);
+  const md = formatSummary({ step: 'Unit tests', kind: 'node-test', filter: '', exitCode: 1, items, maxItems: 5 });
+  assert.match(md, /^### Failed: Unit tests — exit 1/m);
+  assert.match(md, /\.\.\. and 5 more/);
+});

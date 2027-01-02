@@ -100,17 +100,17 @@ export function countCargoTestsRun(rawOutput) {
   return total;
 }
 
-export function formatSummary({ step, kind, filter, exitCode, items }) {
+export function formatSummary({ step, kind, filter, exitCode, items, maxItems = MAX_SUMMARY_ITEMS }) {
   const heading = filter ? `### Failed: ${step} (${inlineCode(filter)}) — exit ${exitCode}` : `### Failed: ${step} — exit ${exitCode}`;
   const lines = [heading];
   if (items.length === 0) {
     lines.push(`- ${inlineCode(`${kind} exited with status ${exitCode}`)}`);
   } else {
-    for (const item of items.slice(0, MAX_SUMMARY_ITEMS)) {
+    for (const item of items.slice(0, maxItems - 1)) {
       lines.push(`- ${inlineCode(item)}`);
     }
-    if (items.length > MAX_SUMMARY_ITEMS) {
-      lines.push(`- ... and ${items.length - MAX_SUMMARY_ITEMS} more`);
+    if (items.length > maxItems) {
+      lines.push(`- ... and ${items.length - maxItems} more`);
     }
   }
   return `${lines.join('\n')}\n\n`;
@@ -119,27 +119,29 @@ export function formatSummary({ step, kind, filter, exitCode, items }) {
 function parseArgs(argv) {
   const sep = argv.indexOf('--');
   if (sep < 0 || sep === argv.length - 1) {
-    throw new Error('Usage: ci-app-summary.mjs --step <name> --kind <cargo|node-test|tsc|command> [--filter <filter>] -- <cmd...>');
+    throw new Error('Usage: ci-app-summary.mjs --step <name> --kind <cargo|node-test|tsc|command> [--filter <filter>] [--max-items <n>] -- <cmd...>');
   }
   let step = '';
   let kind = 'command';
   let filter = '';
+  let maxItems = MAX_SUMMARY_ITEMS;
   for (let i = 0; i < sep; i += 1) {
     const arg = argv[i];
     if (arg === '--step') step = argv[++i] ?? '';
     else if (arg === '--kind') kind = argv[++i] ?? '';
     else if (arg === '--filter') filter = argv[++i] ?? '';
+    else if (arg === '--max-items') maxItems = Number(argv[++i]);
     else throw new Error(`Unknown option: ${arg}`);
   }
   if (!step) throw new Error('--step is required');
   if (!['cargo', 'node-test', 'tsc', 'command'].includes(kind)) {
     throw new Error(`Unsupported --kind: ${kind}`);
   }
-  return { step, kind, filter, command: argv[sep + 1], commandArgs: argv.slice(sep + 2) };
+  return { step, kind, filter, maxItems, command: argv[sep + 1], commandArgs: argv.slice(sep + 2) };
 }
 
 async function main() {
-  const { step, kind, filter, command, commandArgs } = parseArgs(process.argv.slice(2));
+  const { step, kind, filter, maxItems, command, commandArgs } = parseArgs(process.argv.slice(2));
   // Each stream is parsed on its own: interleaved chunks would split a line such as `test name ... FAILED`.
   const stdoutChunks = [];
   const stderrChunks = [];
@@ -172,7 +174,7 @@ async function main() {
   if (exitCode !== 0 && process.env.GITHUB_STEP_SUMMARY) {
     const output = `${stdoutText}\n${stderrText}`;
     const items = zeroMatchMessage ? [zeroMatchMessage] : extractFailures(kind, output);
-    appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatSummary({ step, kind, filter, exitCode, items }), 'utf8');
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatSummary({ step, kind, filter, exitCode, items, maxItems }), 'utf8');
   }
   // Not process.exit(): it would drop log output still queued on a pipe, right where the failure details are.
   process.exitCode = exitCode;
