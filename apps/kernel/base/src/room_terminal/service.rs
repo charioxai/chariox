@@ -256,6 +256,7 @@ impl RoomTerminalService {
             let report = store.recover_resilient(
                 &handovers.keys().cloned().collect(),
                 &Default::default(),
+                &Default::default(),
                 &mut logged_unreadable,
             );
             let mut degraded = report.is_degraded();
@@ -281,6 +282,7 @@ impl RoomTerminalService {
         #[cfg(not(unix))]
         let (terminals, recovery_pending, skipped_keys) = {
             let report = store.recover_resilient(
+                &Default::default(),
                 &Default::default(),
                 &Default::default(),
                 &mut logged_unreadable,
@@ -387,7 +389,8 @@ impl RoomTerminalService {
         {
             return;
         }
-        let (skip_ids, ended_scopes): (
+        let (live_ids, closed_ids, ended_scopes): (
+            std::collections::BTreeSet<String>,
             std::collections::BTreeSet<String>,
             std::collections::BTreeSet<TerminalScope>,
         ) = {
@@ -396,17 +399,14 @@ impl RoomTerminalService {
                 return;
             }
             (
-                state
-                    .terminals
-                    .keys()
-                    .chain(state.closed_during_recovery.iter())
-                    .cloned()
-                    .collect(),
+                state.terminals.keys().cloned().collect(),
+                state.closed_during_recovery.clone(),
                 state.ended_scopes_during_recovery.clone(),
             )
         };
         let report = self.inner.store.recover_resilient(
-            &skip_ids,
+            &live_ids,
+            &closed_ids,
             &ended_scopes,
             &mut retry.logged_unreadable,
         );

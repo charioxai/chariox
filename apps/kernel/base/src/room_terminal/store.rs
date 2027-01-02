@@ -113,6 +113,7 @@ impl TerminalStore {
     pub fn recover_resilient(
         &self,
         handed_over: &std::collections::BTreeSet<String>,
+        closed_ids: &std::collections::BTreeSet<String>,
         ended_scopes: &std::collections::BTreeSet<TerminalScope>,
         logged: &mut std::collections::BTreeSet<String>,
     ) -> RecoveryReport {
@@ -204,7 +205,8 @@ impl TerminalStore {
                     continue;
                 }
             };
-            if ended_scopes.contains(&record.scope) {
+            let is_live = handed_over.contains(&record.terminal_id);
+            if !is_live && ended_scopes.contains(&record.scope) {
                 if let Err(error) = self.remove(&record.terminal_id) {
                     skipped_files += 1;
                     skipped_keys.insert(file_key.clone());
@@ -218,8 +220,10 @@ impl TerminalStore {
                 }
                 continue;
             }
-            let ended_by_restart =
-                record.ended.is_none() && !handed_over.contains(&record.terminal_id);
+            if !is_live && closed_ids.contains(&record.terminal_id) {
+                continue;
+            }
+            let ended_by_restart = record.ended.is_none() && !is_live;
             if ended_by_restart {
                 record.ended = Some(RoomTerminalOutcome::KernelRestarted);
                 record.ended_at_ms = Some(crate::session::unix_epoch_ms());
@@ -343,6 +347,7 @@ mod tests {
             .recover_resilient(
                 &Default::default(),
                 &Default::default(),
+                &Default::default(),
                 &mut Default::default(),
             )
             .records;
@@ -363,6 +368,7 @@ mod tests {
                 .recover_resilient(
                     &Default::default(),
                     &Default::default(),
+                    &Default::default(),
                     &mut Default::default(),
                 )
                 .records
@@ -380,6 +386,7 @@ mod tests {
 
         let store = TerminalStore::new(root.path().to_path_buf()).unwrap();
         let report = store.recover_resilient(
+            &Default::default(),
             &Default::default(),
             &Default::default(),
             &mut Default::default(),

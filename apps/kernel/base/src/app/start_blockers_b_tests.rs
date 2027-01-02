@@ -497,6 +497,81 @@ fn row2904_ended_room_terminals_stay_gone_across_recovery_retries() {
     assert_eq!(terminals.recovery_notice(), None);
 }
 
+#[tokio::test]
+async fn row2904_reopened_room_new_terminal_survives_recovery_retries_and_restart() {
+    crate::test_support::isolated_env_test!();
+    let (root, config, room_id, terminals_root, _) =
+        prepare_kernel_with_room("r2904-reopened-room-recovery");
+    std::fs::create_dir_all(&terminals_root).unwrap();
+    let old_bad_path = terminals_root.join("term-old-bad.json");
+    let keep_bad_path = terminals_root.join("term-keep-bad.json");
+    std::fs::write(&old_bad_path, b"{\"terminal_id\": \"term-old-bad\", brok").unwrap();
+    std::fs::write(&keep_bad_path, b"{\"terminal_id\": \"term-keep-bad\", brok").unwrap();
+
+    let reopened_id = {
+        let app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let terminals = app.room_terminals();
+        assert!(terminals.recovery_notice().is_some());
+
+        // End the Room while recovery is pending, then reopen the same scope with a new terminal.
+        terminals.end_scope(TerminalScope::Room(room_id.clone()));
+        let opened = terminals
+            .open(OpenRoomTerminal {
+                scope: TerminalScope::Room(room_id.clone()),
+                working_directory: root.path().to_path_buf(),
+                cols: 80,
+                rows: 24,
+                title: Some("after-reopen".into()),
+                opened_by: TerminalActor::User,
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+                stdin: None,
+                project_environment: Default::default(),
+            })
+            .unwrap();
+        let new_file = terminals_root.join(format!("{}.json", opened.terminal_id));
+        assert!(new_file.exists(), "new terminal file must be saved on disk");
+
+        // Retry 1: old unreadable file of the ended Room becomes readable; it must be removed,
+        // while `keep_bad_path` keeps recovery pending and the new terminal's file stays intact.
+        std::fs::write(&old_bad_path, valid_terminal_json("term-old-bad", &room_id)).unwrap();
+        let after_first = terminals.list(TerminalScope::Room(room_id.clone()));
+        assert_eq!(after_first.len(), 1);
+        assert_eq!(after_first[0].terminal_id, opened.terminal_id);
+        assert!(
+            !old_bad_path.exists(),
+            "old ended-Room file must be removed"
+        );
+        assert!(
+            new_file.exists(),
+            "new terminal file in reopened Room must stay on disk after first retry"
+        );
+
+        // Retry 2: remove the remaining damaged file to trigger a second recovery scan.
+        std::fs::remove_file(&keep_bad_path).unwrap();
+        let after_second = terminals.list(TerminalScope::Room(room_id.clone()));
+        assert_eq!(after_second.len(), 1);
+        assert_eq!(after_second[0].terminal_id, opened.terminal_id);
+        assert!(
+            new_file.exists(),
+            "new terminal file in reopened Room must stay on disk after second retry"
+        );
+        assert_eq!(terminals.recovery_notice(), None);
+        opened.terminal_id
+    };
+
+    // After a restart, the new terminal survives and the old one stays gone.
+    let app_restarted = DaemonApp::bootstrap(config).unwrap();
+    let listed = app_restarted
+        .room_terminals()
+        .list(TerminalScope::Room(room_id));
+    assert_eq!(
+        listed.len(),
+        1,
+        "reopened Room's new terminal must survive restart"
+    );
+    assert_eq!(listed[0].terminal_id, reopened_id);
+}
+
 #[test]
 fn row2906_deferred_recovery_catches_up_removals_and_defaults() {
     crate::test_support::isolated_env_test!();
