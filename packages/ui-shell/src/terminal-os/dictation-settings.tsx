@@ -3,7 +3,8 @@
 // Voice is a single Settings section holding both Dictation and Speech output.
 // Its controls reuse the window's existing ChoiceRow and the Work editor's key field.
 import { memo, useCallback, useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react"
-import { OwnerVoiceSettings, VoiceCallsSettings } from "./lazy-surfaces.js"
+import { OwnerVoiceSettings } from "./lazy-surfaces.js"
+import { VoiceCallsSettings } from "./voice-calls-settings.js"
 import {
   type ClientStorage,
   type DictationProvider,
