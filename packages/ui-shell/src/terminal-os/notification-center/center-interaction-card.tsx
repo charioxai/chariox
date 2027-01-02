@@ -1,5 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { CardButton } from "../../design-system/CardButton.js"
+import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { memo, type ReactNode } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { isStoppedWork, sudoCardContent, type RoomInteraction } from "@chariox/terminal-domain"
@@ -103,8 +107,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       id: "show-page",
       label: "Show page",
       primary: false,
-      renderRow: () => <ActionControl key="show-page" action="browser.tab_show"><button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={disabled} onClick={runShowPage}>Show page</button></ActionControl>,
-      renderMenu: close => <ActionControl key="show-page" action="browser.tab_show"><button type="button" role="menuitem" className="agent-option-choice" data-action="show-page" disabled={disabled} onClick={() => { close(); runShowPage() }}>Show page</button></ActionControl>,
+      renderRow: () => <ActionControl key="show-page" action="browser.tab_show"><CardButton data-action="show-page" disabled={disabled} onClick={runShowPage}>Show page</CardButton></ActionControl>,
+      renderMenu: close => <ActionControl key="show-page" action="browser.tab_show"><MenuChoice role="menuitem" data-action="show-page" disabled={disabled} onClick={() => { close(); runShowPage() }}>Show page</MenuChoice></ActionControl>,
     })
   }
   for (const choice of visibleChoices) {
@@ -119,22 +123,34 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       primary: isPrimary,
       refusal: choice.style === "danger" || choice.id === "cancel",
       renderRow: () => (
-        <ActionControl key={choice.id} action="interaction.answer"><button
-         
-          type="button"
-          className={isDanger ? "button-danger" : isSuccess ? "button-success" : `work-icon-action work-choice${isPrimary ? " primary" : ""}`}
-          data-solid={isDanger || isSuccess ? "true" : undefined}
-          data-choice-id={choice.id}
-          title={choice.description && choice.description !== displayLabel ? choice.description : displayLabel !== choice.label ? choice.label : undefined}
-          aria-label={displayLabel !== choice.label ? choice.label : undefined}
-          aria-description={choice.description}
-          disabled={disabled}
-          onClick={() => ctx.onSend(choice)}
-        >
-          {displayLabel}
-        </button></ActionControl>
+        <ActionControl key={choice.id} action="interaction.answer">{isDanger || isSuccess ? (
+          <ActionButton
+            kind={isDanger ? "danger" : "success"}
+            data-solid="true"
+            data-choice-id={choice.id}
+            title={choice.description && choice.description !== displayLabel ? choice.description : displayLabel !== choice.label ? choice.label : undefined}
+            aria-label={displayLabel !== choice.label ? choice.label : undefined}
+            aria-description={choice.description}
+            disabled={disabled}
+            onClick={() => ctx.onSend(choice)}
+          >
+            {displayLabel}
+          </ActionButton>
+        ) : (
+          <CardButton
+            className={isPrimary ? "primary" : undefined}
+            data-choice-id={choice.id}
+            title={choice.description && choice.description !== displayLabel ? choice.description : displayLabel !== choice.label ? choice.label : undefined}
+            aria-label={displayLabel !== choice.label ? choice.label : undefined}
+            aria-description={choice.description}
+            disabled={disabled}
+            onClick={() => ctx.onSend(choice)}
+          >
+            {displayLabel}
+          </CardButton>
+        )}</ActionControl>
       ),
-      renderMenu: close => <ActionControl key={`choice:${choice.id}`} action="interaction.answer"><button type="button" role="menuitem" className="agent-option-choice" data-choice-id={choice.id} disabled={disabled} onClick={() => { close(); ctx.onSend(choice) }}>{choice.label}</button></ActionControl>,
+      renderMenu: close => <ActionControl key={`choice:${choice.id}`} action="interaction.answer"><MenuChoice role="menuitem" data-choice-id={choice.id} disabled={disabled} onClick={() => { close(); ctx.onSend(choice) }}>{choice.label}</MenuChoice></ActionControl>,
     })
   }
   if (!unlock && !confirming && visibleChoices.length === 0) {
@@ -144,8 +160,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       id: "cancel",
       label: dismissLabel,
       primary: false,
-      renderRow: () => <button key="cancel" type="button" className="work-icon-action work-choice" data-choice-id="cancel" disabled={disabled} onClick={() => ctx.onSend({ id: "cancel" })}>{dismissLabel}</button>,
-      renderMenu: close => <button key="choice:cancel" type="button" role="menuitem" className="agent-option-choice" data-choice-id="cancel" disabled={disabled} onClick={() => { close(); ctx.onSend({ id: "cancel" }) }}>{dismissLabel}</button>,
+      renderRow: () => <CardButton key="cancel" data-choice-id="cancel" disabled={disabled} onClick={() => ctx.onSend({ id: "cancel" })}>{dismissLabel}</CardButton>,
+      renderMenu: close => <MenuChoice key="choice:cancel" role="menuitem" data-choice-id="cancel" disabled={disabled} onClick={() => { close(); ctx.onSend({ id: "cancel" }) }}>{dismissLabel}</MenuChoice>,
     })
   }
   if (interaction.customChoice && (unlock || interaction.customChoice.secret)) {
@@ -156,8 +172,8 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       id: "reply-interaction",
       label: text,
       primary: isPrimary,
-      renderRow: () => <ActionControl key="reply-interaction" action="interaction.answer"><button type="button" className={`work-icon-action work-choice${isPrimary ? " primary" : ""}`} data-action="reply-interaction" title={interaction.customChoice!.description && interaction.customChoice!.description !== text ? interaction.customChoice!.description : undefined} aria-description={interaction.customChoice!.description} disabled={disabled} onClick={ctx.onRead}>{text}</button></ActionControl>,
-      renderMenu: close => <ActionControl key="reply-interaction" action="interaction.answer"><button type="button" role="menuitem" className="agent-option-choice" data-action="reply-interaction" disabled={disabled} onClick={() => { close(); ctx.onRead() }}>{text}</button></ActionControl>,
+      renderRow: () => <ActionControl key="reply-interaction" action="interaction.answer"><CardButton className={isPrimary ? "primary" : undefined} data-action="reply-interaction" title={interaction.customChoice!.description && interaction.customChoice!.description !== text ? interaction.customChoice!.description : undefined} aria-description={interaction.customChoice!.description} disabled={disabled} onClick={ctx.onRead}>{text}</CardButton></ActionControl>,
+      renderMenu: close => <ActionControl key="reply-interaction" action="interaction.answer"><MenuChoice role="menuitem" data-action="reply-interaction" disabled={disabled} onClick={() => { close(); ctx.onRead() }}>{text}</MenuChoice></ActionControl>,
     })
   }
   const split = splitCardActions(buttons)
@@ -182,9 +198,9 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
           {sudo && sudoLabels.length > 0 ? <div className="center-card-labels" data-sudo-labels>{sudoLabels.map(value => <small key={value} className="center-card-label">{value}</small>)}</div> : null}
         </div>
         {sudo ? <>
-          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title center-card-sudo-body" data-action="read-interaction" aria-label={`${sudo.title}${sudo.request ? `. ${sudo.request}` : ""}. Read it`} onClick={ctx.onRead}>
+          <ActionControl action="interaction.answer"><OpenArea className="center-card-body center-card-title center-card-sudo-body" data-action="read-interaction" aria-label={`${sudo.title}${sudo.request ? `. ${sudo.request}` : ""}. Read it`} onClick={ctx.onRead}>
             <strong className="center-card-sudo-title" data-sudo-title>{sudo.title}</strong>
-          </button></ActionControl>
+          </OpenArea></ActionControl>
           <ScrollableMessage contentKey={`${failed ?? ""}|${sudo.request ?? ""}|${sudo.policy ?? ""}|${sudo.fullTask ?? ""}`}>
             {failed ? <span role="alert" className="center-card-note">{failed}</span>
               : sudo.request ? <span className="center-card-sudo-request" data-sudo-request>{sudo.request}</span> : null}
@@ -197,9 +213,9 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
             ) : null}
           </ScrollableMessage>
         </> : <>
-          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : commandApproval ? joined(cardHeading, commandApproval.command) : cardHeading}. Read it`} onClick={ctx.onRead}>
+          <ActionControl action="interaction.answer"><OpenArea className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : commandApproval ? joined(cardHeading, commandApproval.command) : cardHeading}. Read it`} onClick={ctx.onRead}>
             <span>{cardHeading}</span>
-          </button></ActionControl>
+          </OpenArea></ActionControl>
           <ScrollableMessage contentKey={failed ?? (confirming ? interaction.id : commandApproval ? `${commandApproval.command}|${commandApproval.folder ?? ""}|${commandApproval.reason ?? ""}|${commandApproval.extra ?? ""}` : cardMessage)}>
             {failed ? <span role="alert" className="center-card-note">{failed}</span>
               : confirming ? <AppConfirmationSummary confirmation={confirming} className="center-card-preview" />
@@ -282,19 +298,29 @@ export const CenterCallBanner = memo(function CenterCallBanner({
           {actions.map(action => {
             const isDanger = action.tone === "danger"
             const isPrimary = action.tone === "primary"
-            return (
-              <button
+            return isDanger ? (
+              <ActionButton
                 key={action.id}
-                type="button"
-                className={isDanger ? "button-danger" : `work-icon-action work-choice${isPrimary ? " primary" : ""}`}
-                data-solid={isDanger ? "true" : undefined}
+                kind="danger"
+                data-solid="true"
                 data-choice-id={action.id}
                 aria-busy={action.busy || undefined}
                 disabled={pending || action.disabled}
                 onClick={action.onClick}
               >
                 {action.label}
-              </button>
+              </ActionButton>
+            ) : (
+              <CardButton
+                key={action.id}
+                className={isPrimary ? "primary" : undefined}
+                data-choice-id={action.id}
+                aria-busy={action.busy || undefined}
+                disabled={pending || action.disabled}
+                onClick={action.onClick}
+              >
+                {action.label}
+              </CardButton>
             )
           })}
         </div> : null}
