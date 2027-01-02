@@ -131,11 +131,23 @@ impl KernelRuntimeState {
                     self.owned
                         .project_prompt_provider_requires_resolution(&session, &run)
                 });
+            let run_not_running = provider_run_id
+                .map(|id| {
+                    self.owned.provider_store.get_run(id).map_or(true, |run| {
+                        run.state() != crate::provider::ProviderRunState::Running
+                    })
+                })
+                .unwrap_or_else(|| {
+                    self.owned
+                        .provider_store
+                        .get_run_for_agent(session_id, agent_id)
+                        .is_none_or(|run| run.state() != crate::provider::ProviderRunState::Running)
+                });
             if run_stale {
                 self.retire_stale_local_run_after_turn_end(session_id, agent_id)
                     .await;
             }
-            if run_stale || needs_resolution {
+            if run_stale || needs_resolution || run_not_running {
                 completion.completion.started_next = self
                     .advance_project_queued_prompt_after_settlement(session_id, agent_id)
                     .await;
@@ -169,6 +181,8 @@ impl KernelRuntimeState {
             let mut vault_refused_head = None;
             let mut stopped_head = None;
             let result: Result<Option<crate::session::PromptQueueItem>, DaemonError> = async {
+                const MAX_RUN_STATE_RETRIES: usize = 3;
+                let mut run_state_retries = 0usize;
                 loop {
                     let mut queue_cancels =
                         super::vault_unlock_requests::subscribe_queued_prompt_cancellations(
@@ -268,28 +282,65 @@ impl KernelRuntimeState {
                         waiting_for_launch = true;
                         return Ok(None);
                     }
-                    let Some(dispatch) = self.owned.advance_queued_prompt_dispatch_for_head(
+                    if run.state() == crate::provider::ProviderRunState::Parked {
+                        match self
+                            .owned
+                            .resume_provider_run_for_session(session_id, &provider_run_id)
+                        {
+                            Ok(_)
+                            | Err(DaemonError::InvalidProviderRunState {
+                                state: crate::provider::ProviderRunState::Running,
+                                ..
+                            }) => {}
+                            Err(DaemonError::InvalidProviderRunState {
+                                state: crate::provider::ProviderRunState::Ended,
+                                ..
+                            }) if run_state_retries < MAX_RUN_STATE_RETRIES => {
+                                run_state_retries += 1;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else if run.state() == crate::provider::ProviderRunState::Ended
+                        && run_state_retries < MAX_RUN_STATE_RETRIES
+                    {
+                        run_state_retries += 1;
+                        continue;
+                    }
+                    let dispatch = match self.owned.advance_queued_prompt_dispatch_for_head(
                         session_id,
                         agent_id,
                         &provider_run_id,
                         Some(queued.id()),
-                    )?
-                    else {
-                        let current = self.owned.session_store.get_session(session_id)?;
-                        let changed = self
-                            .owned
-                            .prompt_state_owner
-                            .peek_next_queued_prompt(&current, agent_id)
-                            .is_some_and(|head| head.id() != queued.id());
-                        let idle = self
-                            .owned
-                            .prompt_state_owner
-                            .active_prompt_for_agent(&current, agent_id)
-                            .is_none();
-                        if changed && idle {
+                    ) {
+                        Ok(Some(dispatch)) => dispatch,
+                        Ok(None) => {
+                            let current = self.owned.session_store.get_session(session_id)?;
+                            let changed = self
+                                .owned
+                                .prompt_state_owner
+                                .peek_next_queued_prompt(&current, agent_id)
+                                .is_some_and(|head| head.id() != queued.id());
+                            let idle = self
+                                .owned
+                                .prompt_state_owner
+                                .active_prompt_for_agent(&current, agent_id)
+                                .is_none();
+                            if changed && idle {
+                                continue;
+                            }
+                            return Ok(None);
+                        }
+                        Err(DaemonError::InvalidProviderRunState {
+                            state:
+                                crate::provider::ProviderRunState::Ended
+                                | crate::provider::ProviderRunState::Parked,
+                            ..
+                        }) if run_state_retries < MAX_RUN_STATE_RETRIES => {
+                            run_state_retries += 1;
                             continue;
                         }
-                        return Ok(None);
+                        Err(error) => return Err(error),
                     };
                     activated_head = true;
                     // Worker workflow context is indexed by the original queued id,
