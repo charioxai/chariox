@@ -591,6 +591,17 @@ test("session state apply merges compacted mutation receipt without agents into 
   assert.equal(appliedAgent.active_interactions?.length, 1)
   assert.equal(appliedAgent.workflows?.length, 1)
 
+  // Fork/import receipt appends a brand-new payload.agent and keeps focused_agent_id pointing to it.
+  const forkedAgent = agent("agent-3", { alias: "forked" })
+  const forkReceipt = withCompactedReceiptAgent(
+    normalizeRuntimeSession({ ...receipt, focused_agent_id: "agent-3" }),
+    forkedAgent,
+  )
+  const appliedFork = harness.controller.apply(forkReceipt)
+  assert.deepEqual(appliedFork.agents.map((entry) => entry.id), ["agent-1", "agent-2", "agent-3"])
+  assert.equal(appliedFork.focused_agent_id, "agent-3")
+  assert.equal(appliedFork.queued_prompts.length, 1)
+
   // Serialized skip_serializing_if fields (workspace_links, agent_triggers, metaagent_tasks) clear to [] when omitted.
   const withSerialized = createHarness({
     session: session({

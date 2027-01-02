@@ -156,7 +156,7 @@ export async function forkAgent(
   const payload = expectVariant<AgentForkPayload>(response, "AgentForked")
   return {
     ...payload,
-    session: normalizeRuntimeSession(payload.session),
+    session: withCompactedReceiptAgent(normalizeRuntimeSession(payload.session), payload.agent),
   }
 }
 

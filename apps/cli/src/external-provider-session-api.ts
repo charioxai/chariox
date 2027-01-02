@@ -1,3 +1,4 @@
+import { withCompactedReceiptAgent } from "@chariox/kernel-client/runtime-session-normalization"
 import { externalProviderSessionPage } from "@chariox/kernel-client/external-provider-sessions"
 import {
   normalizeRuntimeSession,
@@ -52,7 +53,7 @@ export async function importExternalProviderSession(
     provider_run?: RuntimeProviderRun | null
   }>(response, "ExternalProviderSessionImported")
   return {
-    session: normalizeRuntimeSession(payload.session),
+    session: withCompactedReceiptAgent(normalizeRuntimeSession(payload.session), payload.agent),
     agent: payload.agent,
     providerRun: payload.provider_run ?? null,
   }
@@ -72,7 +73,7 @@ export async function importExternalProviderAgent(
     provider_run?: RuntimeProviderRun | null
   }>(response, "ExternalProviderAgentImported")
   return {
-    session: normalizeRuntimeSession(payload.session),
+    session: withCompactedReceiptAgent(normalizeRuntimeSession(payload.session), payload.agent),
     agent: payload.agent,
     providerRun: payload.provider_run ?? null,
   }

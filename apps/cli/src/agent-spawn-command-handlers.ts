@@ -1,3 +1,4 @@
+import { withCompactedReceiptAgent } from "@chariox/kernel-client/runtime-session-normalization"
 import type {
   AgentInstance,
   RuntimeProviderRun,
@@ -128,8 +129,9 @@ export async function handleAgentSpawnCommand(
         return
       }
       const payload = await deps.importExternalProviderAgent(parsed.externalSessionId)
-      deps.applySessionState(payload.session)
-      await deps.refreshAgentPanes(payload.session)
+      const nextSession = withCompactedReceiptAgent(payload.session, payload.agent)
+      deps.applySessionState(nextSession)
+      await deps.refreshAgentPanes(deps.sessionState?.() ?? nextSession)
       deps.setProviderRunState(payload.providerRun ?? null)
       deps.rebuildTranscript()
       deps.refreshSplitPaneFocusRepaint()
