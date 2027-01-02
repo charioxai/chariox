@@ -372,6 +372,10 @@ impl KernelRuntimeState {
                 urgent,
                 reply_requested,
                 caller_authority: caller.authority,
+                owners_consent: Some(
+                    self.owner_consent_of_agent(sender.id())
+                        .carries_owners_consent(),
+                ),
             },
             PeerAgentCall::Cancel => RelayPeerRequest::PeerAgentCancel {
                 protocol_version: PEER_AGENT_PROTOCOL_VERSION,

@@ -217,7 +217,13 @@ pub(super) fn follower_answer(answer: &serde_json::Value) -> Option<serde_json::
         return None;
     }
     let mut result = serde_json::json!({"excerpt": excerpt});
-    for key in ["agent_id", "prompt_id", "task_id", "missing_chars"] {
+    for key in [
+        "agent_id",
+        "prompt_id",
+        "task_id",
+        "missing_chars",
+        "for_a_guest",
+    ] {
         if let Some(value) = answer.get(key) {
             result[key] = value.clone();
         }

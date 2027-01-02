@@ -201,6 +201,10 @@ impl KernelRuntimeOwnedState {
                         })
                 }
                 kernel => {
+                    if payload["peer_owners_consent"] == true || payload["same_owner_peer"] == true
+                    {
+                        return false;
+                    }
                     let alone = payload["attachments"].as_array().is_none_or(Vec::is_empty);
                     let (kernel, message) = (kernel.as_str(), payload["message"].as_str());
                     !alone
@@ -473,9 +477,21 @@ impl KernelRuntimeState {
             if self.is_from_a_guests_agent(event) {
                 return Some(crate::session::PromptWriter::Guest);
             }
-            // From another kernel only a phone's own sentence that a call has ended is not a guest's agent's.
-            if event.kind == "message" && event.payload["sender_kernel_id"].is_null() {
-                writer = Some(crate::session::PromptWriter::Agent);
+            // A local or same-owner peer message withholds call texts unless it is only
+            // a phone's own sentence that a call ended.
+            if event.kind == "message" {
+                let call_ended_only = event.payload["sender_kernel_id"]
+                    .as_str()
+                    .zip(event.payload["message"].as_str())
+                    .is_some_and(|(kernel, message)| {
+                        event.payload["attachments"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty)
+                            && super::call_tools::only_says_that_a_call_ended(message, kernel)
+                    });
+                if !call_ended_only {
+                    writer = Some(crate::session::PromptWriter::Agent);
+                }
             }
         }
         writer
@@ -521,15 +537,38 @@ impl KernelRuntimeState {
     }
 
     /// Reading a guest's agent's event by sequence marks the turn as having taken a guest's words.
+    /// Reading a same-owner peer message still withholds call texts without removing owner rights.
     pub fn note_events_read<'a>(
         &self,
         session_id: &str,
         agent_id: &str,
-        mut events: impl Iterator<Item = &'a crate::durable_state::agent_lifecycle::InboxEvent>,
+        events: impl Iterator<Item = &'a crate::durable_state::agent_lifecycle::InboxEvent>,
     ) {
-        if events.any(|event| self.is_from_a_guests_agent(event)) {
-            let guest = crate::session::PromptWriter::Guest;
-            let _ = self.note_someone_writes(session_id, agent_id, Ok((guest, None)));
+        let mut peer_message = false;
+        for event in events {
+            if self.is_from_a_guests_agent(event) {
+                let guest = crate::session::PromptWriter::Guest;
+                let _ = self.note_someone_writes(session_id, agent_id, Ok((guest, None)));
+                return;
+            }
+            if event.kind == "message" && !event.payload["sender_kernel_id"].is_null() {
+                let call_ended_only = event.payload["sender_kernel_id"]
+                    .as_str()
+                    .zip(event.payload["message"].as_str())
+                    .is_some_and(|(kernel, message)| {
+                        event.payload["attachments"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty)
+                            && super::call_tools::only_says_that_a_call_ended(message, kernel)
+                    });
+                if !call_ended_only {
+                    peer_message = true;
+                }
+            }
+        }
+        if peer_message {
+            let agent = crate::session::PromptWriter::Agent;
+            let _ = self.note_someone_writes(session_id, agent_id, Ok((agent, None)));
         }
     }
 

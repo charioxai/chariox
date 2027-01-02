@@ -825,6 +825,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             urgent: false,
             reply_requested: true,
             caller_authority: authority,
+            owners_consent: None,
         },
         RelayPeerRequest::PeerAgentMessage {
             protocol_version: v,
@@ -835,6 +836,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
             urgent: true,
             reply_requested: false,
             caller_authority: authority,
+            owners_consent: None,
         },
         RelayPeerRequest::PeerAppMessage {
             protocol_version: v,
@@ -904,6 +906,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
                 occurrence_id: "perm-fence".into(),
                 event: PeerEventKind::TurnEnded,
                 public_answer: None,
+                owners_consent: None,
             },
         },
         RelayPeerRequest::DeliverPeerAgentOutcome {
@@ -915,6 +918,7 @@ pub(super) fn every_peer_request(a: &Kernel, b: &Kernel) -> Vec<RelayPeerRequest
                 occurrence_id: "perm-fence".into(),
                 success: true,
                 public_answer: Some(serde_json::json!({"choice_id": "allow", "reply": "allow"})),
+                owners_consent: None,
             },
         },
         // Last: a cancel may end the turn the card belongs to, but never answers it.

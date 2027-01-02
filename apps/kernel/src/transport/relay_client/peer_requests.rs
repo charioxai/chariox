@@ -7450,6 +7450,7 @@ mod peer_agent_stamp_tests {
                 mode: crate::provider::AgentExecutionMode::Build,
                 permission_level: crate::provider::AgentPermissionLevel::Required,
             },
+            owners_consent: None,
         }
     }
 

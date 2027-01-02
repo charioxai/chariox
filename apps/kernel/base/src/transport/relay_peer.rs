@@ -1129,6 +1129,8 @@ pub enum RelayPeerRequest {
         urgent: bool,
         reply_requested: bool,
         caller_authority: PeerCallerAuthority,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owners_consent: Option<bool>,
     },
     /// An App on the sending kernel prompts an ordinary agent of a room here. The person allowed
     /// that App and agent on the sending kernel; one `request_id` is one prompt.

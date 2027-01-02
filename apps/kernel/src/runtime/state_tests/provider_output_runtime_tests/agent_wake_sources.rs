@@ -8179,3 +8179,279 @@ async fn opening_guest_message_by_sequence_restricts_rest_of_turn_and_next_owner
         .authorize_guest_turn_command(&cmd, &list_req)
         .expect("owner-only request must pass again in the owner's next turn");
 }
+
+#[tokio::test]
+async fn cross_kernel_peer_message_and_outcome_preserve_owner_and_guest_consent_across_eight_actions(
+) {
+    use crate::runtime::state::owner_consent::OwnerConsent;
+    use crate::transport::relay_peer_agents::{
+        PeerAgentOutcome, PeerAgentStamp, PeerEventKind, PEER_AGENT_PROTOCOL_VERSION,
+    };
+
+    let f = fixture("peer-consent-eight-actions", true).await;
+    let owned = f.runtime.owned.clone();
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+    let active = || {
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session(), &f.agent)
+    };
+    let target_agent = owned.agent_store.get_agent(&f.agent).unwrap();
+    let other_room = "other-room-peer-consent";
+
+    // Eight representative requests covering:
+    // 1. write to another Room, 2. read Rooms, 3. use Apps, 4. Vault,
+    // 5. accounts, 6. answer cards, 7. start agents in another Room,
+    // 8. ask back on another machine (forwarded card / peer consent).
+    let eight_requests: Vec<(&str, crate::local::LocalDaemonRequest)> = vec![
+        (
+            "write_other_room",
+            serde_json::from_value(serde_json::json!({
+                "SubmitPrompt": {
+                    "session_id": other_room,
+                    "attachment_id": "att-1",
+                    "target_agent_id": "agent-other",
+                    "prompt": "hello"
+                }
+            }))
+            .unwrap(),
+        ),
+        (
+            "read_rooms",
+            crate::local::LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest),
+        ),
+        (
+            "use_apps",
+            serde_json::from_value(serde_json::json!({
+                "ListAppInstallations": {}
+            }))
+            .unwrap(),
+        ),
+        (
+            "vault_declared_use",
+            serde_json::from_value(serde_json::json!({
+                "SetCredentialSecret": {
+                    "session_id": null,
+                    "agent_id": null,
+                    "key": "PEER_CONSENT_VAULT_KEY",
+                    "value": "val"
+                }
+            }))
+            .unwrap(),
+        ),
+        (
+            "accounts",
+            serde_json::from_value(serde_json::json!({
+                "RemoveProviderAccountProfile": {
+                    "provider": "codex",
+                    "account_profile": "prof-1"
+                }
+            }))
+            .unwrap(),
+        ),
+        (
+            "answer_card",
+            serde_json::from_value(serde_json::json!({
+                "RespondToInteraction": {
+                    "session_id": f.room,
+                    "interaction_id": "card-1",
+                    "choice_id": "allow"
+                }
+            }))
+            .unwrap(),
+        ),
+        (
+            "start_agent_other_room",
+            serde_json::from_value(serde_json::json!({
+                "SpawnAgent": {
+                    "session_id": other_room,
+                    "provider": "dev-stub"
+                }
+            }))
+            .unwrap(),
+        ),
+        (
+            "ask_back_on_a",
+            serde_json::from_value(serde_json::json!({
+                "DeleteCredentialSecret": {
+                    "session_id": null,
+                    "agent_id": null,
+                    "key": "PEER_CONSENT_ASK_BACK"
+                }
+            }))
+            .unwrap(),
+        ),
+    ];
+
+    let sender_stamp = |kernel: &str| PeerAgentStamp {
+        kernel_id: kernel.into(),
+        room_id: "room-a".into(),
+        agent_id: "agent-a".into(),
+    };
+
+    // Case matrix: (label, kernel, same_owner, owners_consent, expect_guest_refusal)
+    let cases = [
+        ("owner_word_on_a", "kernel-a", true, Some(true), false),
+        ("guest_word_on_a", "kernel-a", true, Some(false), true),
+        ("older_a_no_field", "kernel-a-old", true, None, false),
+        (
+            "foreign_machine_claims_owner",
+            "kernel-foreign",
+            false,
+            Some(true),
+            true,
+        ),
+    ];
+
+    for (idx, (label, kernel, same_owner, owners_consent, expect_guest)) in cases.iter().enumerate()
+    {
+        let _ = owned.complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run));
+        f.runtime
+            .admit_peer_agent_message_with_origin(
+                kernel,
+                &format!("peer-consent-req-{idx}"),
+                &sender_stamp(kernel),
+                &target_agent,
+                format!("Message for case {label}"),
+                true,
+                true,
+                *same_owner,
+                *owners_consent,
+            )
+            .await
+            .unwrap();
+        f.runtime
+            .deliver_agent_inbox(&f.room, &f.agent)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while active().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("peer message must start a turn");
+
+        let consent = f.runtime.owner_consent_of_agent(&f.agent);
+        if *expect_guest {
+            assert_eq!(consent, OwnerConsent::Guest, "case {label}");
+        } else {
+            assert_eq!(consent, OwnerConsent::OwnerAgentAutonomous, "case {label}");
+            // Call texts remain withheld on all cross-kernel messages.
+            assert!(
+                f.runtime.person_asked_at(&session(), &f.agent).is_none(),
+                "case {label}: call texts must remain withheld"
+            );
+        }
+
+        // Check all 8 actions + asking back on A (carries_owners_consent for reply).
+        assert_eq!(
+            consent.carries_owners_consent(),
+            !*expect_guest,
+            "case {label}: reply consent back to A"
+        );
+        for (action_name, req) in &eight_requests {
+            let mut cmd = crate::runtime::command::KernelCommand::from_local_request(
+                format!("cmd-{label}-{action_name}"),
+                None,
+                None,
+                req,
+            );
+            cmd.caller.connection_class = Some(crate::local::KernelConnectionClass::KernelAgent);
+            cmd.caller.metaagent_id = Some(f.agent.clone());
+            let gate = f.runtime.authorize_guest_turn_command(&cmd, req);
+            if *expect_guest {
+                let err = gate.expect_err(&format!(
+                    "case {label}, action {action_name} must be refused"
+                ));
+                assert!(
+                    err.to_string()
+                        .contains("A guest asked for this. Only the owner can have it done."),
+                    "case {label}, action {action_name}: {err}"
+                );
+            } else {
+                gate.expect(&format!(
+                    "case {label}, action {action_name} must pass guest gate"
+                ));
+            }
+        }
+    }
+
+    // Peer outcome (helper finished / peer event): same-owner owner consent stays owner,
+    // while guest consent or a foreign machine marks the delivered event for_a_guest.
+    let _ = owned.complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run));
+    let owner_login = owned
+        .config_projection
+        .snapshot()
+        .cloud_relay
+        .as_ref()
+        .map(|p| p.user_id.clone())
+        .unwrap_or_else(|| crate::session::DEFAULT_LOCAL_USER_ID.to_string());
+    let outcome_cases = [
+        (
+            "owner_outcome",
+            "kernel-a",
+            owner_login.as_str(),
+            Some(true),
+            false,
+        ),
+        (
+            "guest_outcome",
+            "kernel-a",
+            owner_login.as_str(),
+            Some(false),
+            true,
+        ),
+        (
+            "foreign_outcome",
+            "kernel-foreign",
+            "other-user-id",
+            Some(true),
+            true,
+        ),
+    ];
+    for (idx, (label, kernel, owner, owners_consent, expect_guest)) in
+        outcome_cases.iter().enumerate()
+    {
+        let sub_id = format!("sub-peer-outcome-{idx}");
+        let src = PeerAgentStamp {
+            kernel_id: (*kernel).into(),
+            room_id: "room-a".into(),
+            agent_id: format!("helper-{idx}"),
+        };
+        let task_prompt = format!("owner-wait-peer-outcome-{idx}");
+        let started = f.begin(&task_prompt);
+        f.runtime
+            .register_peer_follow(&started.task_id, &task_prompt, sub_id.clone(), &src, 0)
+            .unwrap();
+        let _ = owned.complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run));
+        let req = crate::transport::relay_peer::RelayPeerRequest::DeliverPeerAgentOutcome {
+            protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+            delivery_id: format!("del-peer-outcome-{idx}"),
+            outcome: PeerAgentOutcome::Event {
+                subscription_id: sub_id,
+                source: src,
+                occurrence_id: format!("task-terminal-peer-outcome-{idx}"),
+                event: PeerEventKind::TurnEnded,
+                public_answer: Some(serde_json::json!({"excerpt": format!("done {label}")})),
+                owners_consent: *owners_consent,
+            },
+        };
+        let _ = f
+            .runtime
+            .receive_peer_agent_outcome(kernel, owner, req)
+            .await;
+        if *owner == owner_login {
+            let recent = f.store().agent_inbox_recent(&f.room, &f.agent, 10).unwrap();
+            let ev = recent
+                .iter()
+                .find(|e| e.occurrence_id == format!("task-terminal-peer-outcome-{idx}"))
+                .expect("same-owner peer outcome recorded");
+            assert_eq!(
+                f.runtime.is_from_a_guests_agent(ev),
+                *expect_guest,
+                "case {label}: {ev:?}"
+            );
+        }
+    }
+}

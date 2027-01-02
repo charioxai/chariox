@@ -541,6 +541,7 @@ fn the_same_peer_outcome_delivered_twice_is_one_inbox_row() {
                 occurrence_id: owed[0].occurrence_id.clone(),
                 event: PeerEventKind::TurnEnded,
                 public_answer: None,
+                owners_consent: None,
             },
         };
         let first = a.peer_request(&b.id, deliver.clone()).await;

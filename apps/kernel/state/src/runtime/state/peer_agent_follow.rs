@@ -173,7 +173,8 @@ impl KernelRuntimeState {
                     source,
                     occurrence_id,
                     event,
-                    public_answer,
+                    mut public_answer,
+                    owners_consent,
                 },
         } = request
         else {
@@ -212,6 +213,20 @@ impl KernelRuntimeState {
         let lost = event == crate::transport::relay_peer_agents::PeerEventKind::SourceLost;
         if lost != occurrence_id.starts_with(ledger::peer_follows::SOURCE_LOST_OCCURRENCE) {
             return Err(ledger::error("peer outcome names another occurrence kind"));
+        }
+        let same_owner = self
+            .owned
+            .config_projection
+            .is_the_kernel_owners_login(owner);
+        if !same_owner || owners_consent == Some(false) {
+            match &mut public_answer {
+                Some(serde_json::Value::Object(map)) => {
+                    map.insert("for_a_guest".into(), true.into());
+                }
+                _ => {
+                    public_answer = Some(serde_json::json!({ "for_a_guest": true }));
+                }
+            }
         }
         store.agent_lifecycle(Operation::SourceOutcome {
             public_answer,
@@ -502,7 +517,14 @@ impl KernelRuntimeState {
                 self.peer_agent_link(
                     &row.owner,
                     &row.subscriber_kernel_id.clone(),
-                    outcome_request(&kernel_id, row.clone()),
+                    outcome_request(
+                        &kernel_id,
+                        row.clone(),
+                        self.owned
+                            .agent_store
+                            .get_agent(&row.target_agent)
+                            .is_ok_and(|agent| agent.works_for_a_guest()),
+                    ),
                 ),
             )
             .await;
@@ -789,7 +811,16 @@ impl KernelRuntimeState {
     }
 }
 
-fn outcome_request(kernel_id: &str, row: PeerOutboxRow) -> RelayPeerRequest {
+fn outcome_request(
+    kernel_id: &str,
+    row: PeerOutboxRow,
+    agent_works_for_a_guest: bool,
+) -> RelayPeerRequest {
+    let for_a_guest = agent_works_for_a_guest
+        || row
+            .public_answer
+            .as_ref()
+            .is_some_and(|answer| answer["for_a_guest"] == true);
     RelayPeerRequest::DeliverPeerAgentOutcome {
         protocol_version: VERSION,
         delivery_id: row.delivery_id,
@@ -803,6 +834,7 @@ fn outcome_request(kernel_id: &str, row: PeerOutboxRow) -> RelayPeerRequest {
             occurrence_id: row.occurrence_id,
             event: row.event,
             public_answer: row.public_answer,
+            owners_consent: Some(!for_a_guest),
         },
     }
 }

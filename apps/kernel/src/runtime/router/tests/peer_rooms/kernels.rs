@@ -50,6 +50,7 @@ fn message_as(
         urgent,
         reply_requested: false,
         caller_authority: authority(AgentExecutionMode::Build, level),
+        owners_consent: None,
     }
 }
 
