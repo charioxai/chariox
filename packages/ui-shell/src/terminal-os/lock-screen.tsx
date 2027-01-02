@@ -7,7 +7,7 @@ import { OpenArea } from "../design-system/OpenArea.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type TouchEvent } from "react"
-import { useOnGlass } from "./glass-mark.js"
+import { OnGlass } from "./glass-mark.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   IconBell,
@@ -257,10 +257,7 @@ const isTalkNotice = (talk: LockTalk | undefined): boolean =>
   Boolean(talk && talk.state === "failed" && talk.answer?.trim())
 
 /** Tells the phone, once this is on the glass, that the screen says what it does: it stays lit meanwhile. */
-function ListensMark() {
-  useOnGlass("listens")
-  return null
-}
+const ListensMark = () => <OnGlass surface="listens" />
 
 const talkBars = 36
 const restingLevels: readonly number[] = Array.from({ length: talkBars }, () => 0)
@@ -350,7 +347,6 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 }) {
   useHeadStyle("lock-screen", lockScreenStyles)
   useHeadStyle("pin-keypad", pinPadStyles)
-  useOnGlass("lock")
   const lock = useDeviceLock(navigator, kernelId, false)
   const state = lock.state ?? initialState
   const [stage, setStage] = useState<LockStage>("cover")
@@ -1051,6 +1047,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       onPointerDown={onCoverPointerDown}
       onPointerUp={onCoverPointerUp}
     >
+      <OnGlass surface="lock" />
+      {blanked ? null : <OnGlass surface="lit" />}
       {talk?.state === "listening" && !blanked && (stage !== "cover" || shellOnlyLock) ? (
         <div className="device-lock-talk-strip" role="status" data-lock-talk-strip>
           <ListensMark />

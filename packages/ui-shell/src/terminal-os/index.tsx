@@ -161,7 +161,7 @@ import { installedAppDockId, useMachineApps, type MachineAppEntry } from "./mach
 import { SelectedMachineContext, useSelectedMachine, useSelectedMachineState } from "./selected-machine.js"
 import type { UninstallAppTarget, WatchReinstall } from "./uninstall-app-confirm.js"
 import { askedOnThisDevice, isSavingStopped, useInboxCardState, usePersonInboxWithLoaded, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
-import { useNotificationBanners } from "./use-notification-banners.js"
+import { useBannerCall, useNotificationBanners } from "./use-notification-banners.js"
 import { useComponentUpdates } from "./data/use-component-updates.js"
 import { StoreAvailable, useReachableStores } from "./data/use-store-availability.js"
 import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-messages-unread.js"
@@ -1378,7 +1378,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     windowClose.confirmation !== null ? "1" : "0",
   ].join("\0"), [shown, navFrame?.id, navTab, overlay, agentsPanel.open, phoneAssistant, uninstallTarget, inviteUnavailable, windowClose.confirmation])
   const bannerInbox = useMemo(() => bannerEntries(inbox, navTab), [inbox, navTab])
-  const banners = useNotificationBanners(bannerInbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
+  const bannerCall = useBannerCall(incomingCalls.length > 0, activeAgentCalls.open)
+  const bannersHidden = Boolean(enforcedLock || popouts.child)
+  const banners = useNotificationBanners(bannerInbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, { call: bannerCall, hidden: bannersHidden, lockedBy: enforcedLock?.kernel.id ?? null }, storage, noticePrincipal)
   // Row 1135: any pointer, key or input the person uses in the shell. A New assistant that answers after the person did
   // anything else (typed, reselected the same Room) is listed, not opened: it never moves the composer.
   // For the composer (`shellPerson`): outside the Prompt bar's text field, `acting` is set until the event's own updates have
@@ -1970,7 +1972,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           doNotDisturb={banners.doNotDisturb}
           quietKernels={banners.quietKernels}
           preferences={banners.preferences}
-          hidden={Boolean(enforcedLock || popouts.child)}
+          call={bannerCall}
+          unlocked={banners.unlocked}
+          hidden={bannersHidden}
           compact={compact}
           targets={bannerTargets}
           storage={storage}

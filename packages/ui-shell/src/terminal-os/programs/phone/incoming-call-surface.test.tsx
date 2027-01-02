@@ -18,6 +18,7 @@ import { useRequestedIncomingAgentCalls } from "../../data/use-inbox-answer.js"
 import { ActionNoticeProvider, DataProvider } from "../../data/data-context.js"
 import { FakeKernel, id, mount } from "../../shell-test-support.js"
 import { appears } from "../../appears-test-support.js"
+import { fakeElementTiming } from "../../fake-element-timing.js"
 import {
   IncomingCallSurface,
   incomingCallEntries,
@@ -239,6 +240,7 @@ for (const locked of [false, true]) {
       assert.ok(agoMs >= 0 && agoMs < 1000, String(agoMs))
       reports.push(card)
     } })
+    const { paint } = fakeElementTiming(t, shell.doc.defaultView!)
     await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1041 }) })
     if (locked) {
       const lock = { pin_configured: true, pin_length: 4, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true }
@@ -253,14 +255,16 @@ for (const locked of [false, true]) {
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
     }
     await show(incomingCallInteraction("c1"))
-    await appears(() => reports.length > 0 ? reports : null, "the phone tells that the ringing screen is drawn")
+    assert.deepEqual(reports, [], "drawn by the page, but not shown yet")
+    paint()
     assert.equal(shell.doc.querySelector("[data-incoming-call-fullscreen]")?.getAttribute("data-over-lock") ?? null, locked ? "true" : null)
     assert.deepEqual(reports, ["call-ring-c1"])
     await show(incomingCallInteraction("c1", "+491705550101", "Anna"))
+    paint()
     assert.deepEqual(reports, ["call-ring-c1"], "the name is no new screen")
     await show()
     await show(incomingCallInteraction("c2"))
-    await appears(() => reports.length > 1 ? reports : null, "the phone tells that the next ringing screen is drawn")
+    paint()
     assert.deepEqual(reports, ["call-ring-c1", "call-ring-c2"])
   })
 }
@@ -273,8 +277,10 @@ test("row 1546 a page that only shows the banner of another machine's call tells
   phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c1")]
   const reports: string[] = []
   const shell = await mount(t, { kernels: [phoneKernel], entries, compact: false, callScreenDrawn: card => { reports.push(card) } })
+  const { paint } = fakeElementTiming(t, shell.doc.defaultView!)
   await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1041 }) })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
+  paint()
   assert.ok(shell.doc.querySelector("[data-incoming-call-banner='call-ring-c1']"))
   assert.deepEqual(reports, [])
 })
@@ -4273,6 +4279,30 @@ test("Row 1811: active call over locked phone screen hides the DTMF keypad and c
   } finally {
     await browser.close()
   }
+})
+
+test("row 2370: a known caller shows their initials while it rings, and a caller without a name the phone sign", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-anna", "+491705550101", "Anna Example")]
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+  const badge = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen] .incoming-call-screen-badge")!
+  assert.equal(badge().textContent, "AE")
+  assert.equal(badge().querySelector(".icon-phone"), null)
+  assert.equal(badge().getAttribute("aria-hidden"), "true", "the name beside it is what is read out")
+
+  const unknown = new FakeKernel(id("phone-1"))
+  unknown.kernelAccessInteractions = [incomingCallInteraction("c-number", "+491705550102")]
+  const other = await mount(t, { kernels: [unknown], entries, compact: true })
+  await act(async () => { unknown.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+  const sign = other.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen] .incoming-call-screen-badge")!
+  assert.ok(sign.querySelector(".icon-phone"))
+  assert.equal(sign.textContent, "")
 })
 
 test("row 1553 failed Answer or Decline shows a plain-language alert on the phone call screen and clears on retry", async t => {

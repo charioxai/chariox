@@ -402,7 +402,11 @@ def start(command):
     command = list(command)
     window, box = splash()
     proximity = Proximity()
-    screen = ScreenGuard()
+    inset = parse_qs(urlsplit(command[1]).query).get("top_inset", ["0"])[0]
+    screen = ScreenGuard(
+        status_height=int(inset) if inset.isdecimal() and len(inset) <= 3 else 0,
+        page_scale=float(os.getenv("CHARIOX_KIOSK_PAGE_SCALE") or 1),
+    )
     covers = (proximity.window, screen.window)
     offline_at = time.monotonic() + 30
     use_atspi = os.environ.get("CHARIOX_KIOSK_AT_SPI") == "1" or "--force-renderer-accessibility" in command
@@ -526,8 +530,7 @@ def start(command):
                     if use_atspi:
                         listener = sign_in_control(browser.pid, url, covers)
                     GLib.child_watch_add(browser.pid, lambda pid, status: Gtk.main_quit())
-                    if endpoint:
-                        GLib.timeout_add_seconds(_KERNEL_WATCH_SECS, watch_kernel)
+                    GLib.timeout_add_seconds(_KERNEL_WATCH_SECS, watch_kernel)
                     return False
             else:
                 ready_since = 0
@@ -593,11 +596,12 @@ def start(command):
         return True
 
     def watch_kernel():
-        # A loaded page never reconnects to a restarted kernel: it holds the old port and session. kiosk-session
-        # relaunches us at once with a fresh launch and port, so the screen is live again within seconds.
+        # A loaded page never reconnects to a restarted kernel: it holds the old port and session.
+        # A hung renderer that forced ScreenGuard onto its neutral picture also needs a clean relaunch
+        # once no call is active. kiosk-session relaunches us at once, so the screen is live again within seconds.
         if browser is None or browser.poll() is not None:
             return False
-        if _kernel_replaced(launched_kernel, _endpoint_identity(endpoint)):
+        if (endpoint and _kernel_replaced(launched_kernel, _endpoint_identity(endpoint))) or screen.controller.needs_page_restart(time.monotonic()):
             stop(browser)
             Gtk.main_quit()
             return False
