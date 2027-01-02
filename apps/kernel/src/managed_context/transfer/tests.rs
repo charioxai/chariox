@@ -2273,15 +2273,26 @@ fn commit_owner_copy(
     with_project: bool,
     register: impl FnOnce(&crate::local::ManagedContextLaunchTarget),
 ) -> crate::local::ManagedContextLaunchTarget {
-    commit_owner_copy_with_history_padding(store, root, context_id, now, with_project, 0, register)
+    commit_owner_copy_with_history_padding(
+        store,
+        root,
+        context_id,
+        now,
+        with_project,
+        1,
+        0,
+        register,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_owner_copy_with_history_padding(
     store: &ManagedContextTransferStore,
     root: &std::path::Path,
     context_id: &str,
     now: u64,
     with_project: bool,
+    project_count: usize,
     padding: usize,
     register: impl FnOnce(&crate::local::ManagedContextLaunchTarget),
 ) -> crate::local::ManagedContextLaunchTarget {
@@ -2296,6 +2307,22 @@ fn commit_owner_copy_with_history_padding(
     if !with_project {
         request.plan.development =
             crate::managed_context::package::ManagedContextDevelopmentSelection::Empty;
+    } else if project_count > 1 {
+        request.plan.development =
+            crate::managed_context::package::ManagedContextDevelopmentSelection::SourceProjects {
+                projects: (0..project_count)
+                    .map(|p| crate::managed_context::package::ManagedContextSourceProject {
+                        project_id: format!("project-{}", p + 1),
+                        repositories: vec![
+                            crate::managed_context::development::DevelopmentSourceRepositoryBinding {
+                                role: crate::managed_context::development::DevelopmentRepositoryRole::Primary,
+                                workspace_id: format!("workspace-{}", p + 1),
+                                worktree_id: None,
+                            },
+                        ],
+                    })
+                    .collect(),
+            };
     }
     request.plan.destination = destination.clone();
     request.target_environment_id = String::new();
@@ -2334,27 +2361,40 @@ fn commit_owner_copy_with_history_padding(
     if !with_project {
         receipt.development =
             crate::managed_context::package::ManagedContextImportedDevelopment::Empty;
-    }
-    if padding > 0 {
+    } else if project_count > 1 || padding > 0 {
         let crate::managed_context::package::ManagedContextImportedDevelopment::FromSource {
             projects,
         } = &mut receipt.development
         else {
             panic!("Project receipt required")
         };
-        let development = &mut projects[0].receipt;
-        let repository = development.repositories[0].clone();
-        for index in 1..32 {
-            let mut extra = repository.clone();
-            extra.repository_id = format!("repository-extra-{index}");
-            extra.role = crate::managed_context::development::DevelopmentRepositoryRole::Supporting;
-            extra.target_directory = format!("linked-{index}-{}", "x".repeat(padding));
-            extra.destination_path = repository
-                .destination_path
-                .parent()
-                .unwrap()
-                .join(&extra.target_directory);
-            development.repositories.push(extra);
+        let template = projects.remove(0);
+        for p in 0..project_count.max(1) {
+            let mut project = template.clone();
+            let project_id = format!("project-{}", p + 1);
+            let project_root = if project_count > 1 {
+                ready.destination_root.join(&project_id)
+            } else {
+                ready.destination_root.clone()
+            };
+            project.project_id = project_id.clone();
+            project.receipt.project_id = project_id;
+            project.receipt.destination_root = project_root.clone();
+            project.receipt.repositories[0].destination_path =
+                project_root.join(&project.receipt.repositories[0].target_directory);
+            if padding > 0 {
+                let repository = project.receipt.repositories[0].clone();
+                for index in 1..32 {
+                    let mut extra = repository.clone();
+                    extra.repository_id = format!("repository-extra-{index}");
+                    extra.role =
+                        crate::managed_context::development::DevelopmentRepositoryRole::Supporting;
+                    extra.target_directory = format!("linked-{index}-{}", "x".repeat(padding));
+                    extra.destination_path = project_root.join(&extra.target_directory);
+                    project.receipt.repositories.push(extra);
+                }
+            }
+            projects.push(project);
         }
     }
     let target = store
@@ -2558,30 +2598,33 @@ fn r4_owner_kernel_accepts_more_copies_than_the_disposable_record_limit() {
 
 #[test]
 fn r9_owner_history_exceeds_live_state_byte_capacity_and_survives_retention() {
-    // MP-08 / MP-11: complete 300 real store lifecycles with large typed receipts.
-    // Their retained launch bindings alone cross the actual 16 MiB state limit.
+    // MP-08 / MP-11: complete real multi-project store lifecycles whose retained launch bindings
+    // cross the actual 16 MiB live state limit while completed transfer entries expire between runs.
     let root = test_root("owner-history-byte-capacity");
     let now = current_time_ms();
     let hour = 60 * 60 * 1_000;
+    let step = COMPLETED_TRANSFER_RETENTION_MS + hour;
+    let lifecycles = 20u64;
     let mut store = ManagedContextTransferStore::open(root.clone()).unwrap();
     let mut historical_bytes = 0;
     let mut oldest = None;
-    for index in 0..300 {
-        let at = now + index * hour;
+    for index in 0..lifecycles {
+        let at = now + index * step;
         let target = commit_owner_copy_with_history_padding(
             &store,
             &root,
             &format!("context-large-{index:04}"),
             at,
             true,
-            1800,
+            crate::managed_context::package::MAX_MANAGED_CONTEXT_PROJECTS,
+            800,
             |_| {},
         );
         historical_bytes += serde_json::to_vec(&target).unwrap().len();
         if index == 0 {
             oldest = Some(target);
         }
-        if index % 100 == 99 {
+        if index == lifecycles / 2 - 1 {
             drop(store);
             store = ManagedContextTransferStore::open(root.clone()).unwrap();
         }
@@ -2590,7 +2633,7 @@ fn r9_owner_history_exceeds_live_state_byte_capacity_and_survives_retention() {
         historical_bytes > MAX_STATE_FILE_BYTES as usize,
         "exercise the byte limit, not just the 256-record quota"
     );
-    let at = now + 330 * hour;
+    let at = now + (lifecycles + 1) * step;
     store.prune_expired_transfers(at).unwrap();
     drop(store);
     let store = ManagedContextTransferStore::open(root.clone()).unwrap();

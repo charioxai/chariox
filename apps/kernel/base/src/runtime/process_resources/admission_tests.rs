@@ -4,7 +4,9 @@
 //! Admission (OF-01, OF-04, OF-05): a known heavy command waits in line
 //! before it grows and starts by itself when room frees; Start now admits it
 //! at once; a command filling a nearly full disk is stopped with its reason.
-use super::pressure_tests::{domain, pool, settle, writer_command, Workload, DIE_WITH_PARENT};
+use super::pressure_tests::{
+    domain, pool, settle, until, writer_command, Workload, DIE_WITH_PARENT,
+};
 use super::*;
 
 /// Sleeps `delay` seconds (a build's start), takes `mib`, holds it `seconds`.
@@ -114,11 +116,11 @@ fn a_known_heavy_command_waits_in_line_then_starts_by_itself() {
     assert_eq!(began[0].change, WaitChange::Began);
     // A's job ends: B starts by itself and finishes normally.
     unsafe { libc::kill(a.pid("big"), libc::SIGKILL) };
-    settle(3);
-    assert!(
-        !b.waiting("job"),
-        "the held command did not start with room"
-    );
+    until("the held command did not start with room", || {
+        !b.waiting("job")
+            && state(&b, "job") == SessionProcessState::Running
+            && b.told("job").contains("continues after waiting")
+    });
     b.assert_told("job", "continues after waiting");
     let resumed = take_wait_events()
         .into_iter()
@@ -130,11 +132,9 @@ fn a_known_heavy_command_waits_in_line_then_starts_by_itself() {
         "the room was not told it runs again: {resumed:?}"
     );
     assert_eq!(state(&b, "job"), SessionProcessState::Running);
-    settle(3);
-    assert!(
-        !b.alive("job"),
-        "the started command did not run to its end"
-    );
+    until("the started command did not run to its end", || {
+        !b.alive("job")
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -153,8 +153,7 @@ fn start_now_admits_a_held_command_whatever_the_room() {
         start_now_for_key(&key, process_id.clone()),
         Ok(vec![process_id.clone()])
     );
-    settle(1);
-    assert!(!b.waiting("job"), "Start now did not start it");
+    until("Start now did not start it", || !b.waiting("job"));
     assert!(
         start_now_for_key(&key, process_id).is_err(),
         "a running command reads as waiting"
@@ -215,11 +214,9 @@ fn a_command_filling_the_disk_is_stopped_with_its_reason_never_paused() {
         domain(&pool, "writer", false),
         &[("write", writer_command())],
     );
-    settle(4);
-    assert!(
-        !writer.alive("write"),
-        "a writer filling the disk kept writing"
-    );
+    until("a writer filling the disk kept writing", || {
+        !writer.alive("write")
+    });
     let events = take_wait_events();
     assert!(
         events.iter().any(|event| matches!(
@@ -446,10 +443,9 @@ fn a_writer_of_short_lived_files_is_stopped_on_the_volume_it_was_last_seen_on() 
         "python3 -c '{DIE_WITH_PARENT}import os,sys,time\nd=sys.argv[1]\nf=open(os.path.join(d,\"first\"),\"wb\")\nfor _ in range(8):\n f.write(bytes(1048576)); f.flush(); time.sleep(0.1)\nf.close(); time.sleep(3)\nend=time.time()+10\ni=0\nwhile time.time()<end and os.path.isdir(d):\n p=os.path.join(d,\"part-%d\" % i); i+=1\n with open(p,\"wb\") as g: g.write(bytes(8388608))\n os.unlink(p); time.sleep(0.5)' \"$0\""
     );
     let mut writer = Workload::run(domain(&pool, "parts", false), &[("parts", command)]);
-    settle(9);
-    assert!(
-        !writer.alive("parts"),
-        "a writer filling a nearly full volume through short-lived files kept writing"
+    until(
+        "a writer filling a nearly full volume through short-lived files kept writing",
+        || !writer.alive("parts"),
     );
     writer.assert_told("parts", "was filling it");
 }
@@ -507,11 +503,9 @@ fn a_held_command_is_handed_over_and_still_startable_after_a_hot_reload() {
         serde_json::from_slice(&serde_json::to_vec(&pool.held_commands()).unwrap()).unwrap();
     assert_eq!(handed_over.len(), 1);
     reload(&b, handed_over);
-    settle(2);
-    assert!(
-        matches!(state(&b, "job"), SessionProcessState::Held(_)),
-        "the reload forgot the command was held"
-    );
+    until("the reload forgot the command was held", || {
+        matches!(state(&b, "job"), SessionProcessState::Held(_))
+    });
     let key = format!("admission-{:016x}", rand::random::<u64>());
     b.domain.bind_key(&key);
     let process_id = samples_for_key(&key)
@@ -523,8 +517,7 @@ fn a_held_command_is_handed_over_and_still_startable_after_a_hot_reload() {
         start_now_for_key(&key, process_id.clone()),
         Ok(vec![process_id])
     );
-    settle(1);
-    assert!(!b.waiting("job"), "Start now did not start it");
+    until("Start now did not start it", || !b.waiting("job"));
 }
 
 /// How the terminal's shell found the line that started the writer.
@@ -734,11 +727,9 @@ fn a_launcher_chain_is_the_harness_and_only_its_later_commands_wait() {
         "the harness itself was stopped: {server_state}"
     );
     unsafe { libc::kill(a.pid("big"), libc::SIGKILL) };
-    settle(3);
-    assert!(
-        !b.waiting("job"),
-        "the held command did not start with room"
-    );
+    until("the held command did not start with room", || {
+        !b.waiting("job")
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -792,55 +783,51 @@ fn a_known_heavy_job_keeps_its_admission_when_its_shell_runs_a_second_job() {
     std::fs::write(
         shell.dir.join("jobs.sh"),
         format!(
-            "{} 2>\"$1/first.err\" &\necho $! > \"$1/first.pid\"\nwhile [ ! -e \"$1/second\" ]; do :; done\nsleep 1 2>\"$1/second.err\" &\necho $! > \"$1/second.pid\"\nwait\n",
+            "{} 2>\"$1/first.err\" &\necho $! > \"$1/first.pid.tmp\" && mv \"$1/first.pid.tmp\" \"$1/first.pid\"\nwhile [ ! -e \"$1/second\" ]; do :; done\nsleep 1 2>\"$1/second.err\" &\necho $! > \"$1/second.pid.tmp\" && mv \"$1/second.pid.tmp\" \"$1/second.pid\"\nwait\n",
             heavy(600, 0, 8)
         ),
     )
     .unwrap();
     shell.go(&["jobs"]);
-    while !shell.dir.join("first.pid").exists() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    settle(3);
-    {
+    until("first.pid was not written", || {
+        shell.dir.join("first.pid").exists()
+    });
+    until("the shell did not start as the heavy job's command", || {
         let observation = shell.domain.state.lock().unwrap();
-        let entry = &observation.admission[&(shell.pid("jobs") as u32)];
-        assert_eq!(
-            entry.admitted_with_prediction(),
-            (true, true),
-            "the shell did not start as the heavy job's command"
-        );
-    }
+        observation
+            .admission
+            .get(&(shell.pid("jobs") as u32))
+            .is_some_and(|entry| entry.admitted_with_prediction() == (true, true))
+    });
 
     // The sampling barrier is behind: the shell starts its second job.
     std::fs::write(shell.dir.join("second"), "").unwrap();
-    while !shell.dir.join("second.pid").exists() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    settle(3);
+    until("second.pid was not written", || {
+        shell.dir.join("second.pid").exists()
+    });
+    until(
+        "the shell did not hand the first job to its own command",
+        || {
+            let observation = shell.domain.state.lock().unwrap();
+            let shell_handed = observation
+                .admission
+                .get(&(shell.pid("jobs") as u32))
+                .is_some_and(|entry| !entry.admitted_with_prediction().1);
+            let job_admitted = observation
+                .admission
+                .get(&(shell.pid("first") as u32))
+                .is_some_and(|job| job.admitted_with_prediction().0 && job.wait.is_none());
+            shell_handed && job_admitted
+        },
+    );
     assert!(
         !shell.waiting("first"),
         "the first job was held for room its own shell still reserved"
     );
-    {
-        let observation = shell.domain.state.lock().unwrap();
-        let shell_entry = &observation.admission[&(shell.pid("jobs") as u32)];
-        assert!(
-            !shell_entry.admitted_with_prediction().1,
-            "the shell still counts as the job it handed to its own command"
-        );
-        let job = &observation.admission[&(shell.pid("first") as u32)];
-        assert!(
-            job.admitted_with_prediction().0 && job.wait.is_none(),
-            "the job lost its admission"
-        );
-    }
-    settle(5);
-    assert!(
-        !shell.alive("first"),
-        "the first job did not run to its end without Start now"
+    until(
+        "the first job did not run to its end without Start now",
+        || !shell.alive("first") && !shell.alive("second"),
     );
-    assert!(!shell.alive("second"), "the short second job did not exit");
 }
 
 /// A command held before it started has no outcome either while the room
@@ -860,11 +847,9 @@ fn a_held_command_whose_room_does_not_come_ends_with_the_room_and_need() {
             entry.since_ms = crate::session::unix_epoch_ms() - 61_000;
         }
     }
-    settle(3);
-    assert!(
-        !b.alive("job"),
-        "the held command stayed held with no outcome"
-    );
+    until("the held command stayed held with no outcome", || {
+        !b.alive("job")
+    });
     let notice = b.told("job");
     assert!(
         notice.contains("it still needs ") && notice.contains("are left"),

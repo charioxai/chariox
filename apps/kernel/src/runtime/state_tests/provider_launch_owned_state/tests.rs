@@ -53,7 +53,6 @@ async fn a_provider_launch_after_the_stop_began_starts_no_process_before_cleanup
 #[tokio::test]
 async fn mp08_mp11_refused_delegated_grant_preserves_kernel_enrollment() {
     crate::test_support::isolated_env_test!();
-    use std::io::{Read, Write};
     let root = crate::test_support::TestWorktree::new("delegated-refusal");
     std::env::set_var("CHARIOX_HOME", root.path().join("home"));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -63,10 +62,19 @@ async fn mp08_mp11_refused_delegated_grant_preserves_kernel_enrollment() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        let mut bytes = [0; 8192];
-        let _ = stream.read(&mut bytes).unwrap();
+        let _ = chariox_kernel_base::test_support::http_fixture::read_http_request(&mut stream)
+            .unwrap();
         let body = r#"{"error":{"code":"session_invalid","message":"receiving terminal revoked"}}"#;
-        write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        let response = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        chariox_kernel_base::test_support::http_fixture::write_http_response(
+            &mut stream,
+            response.as_bytes(),
+        )
+        .unwrap();
     });
     let mut config = crate::config::DaemonConfig::for_tests();
     let original = crate::config::PersistedCloudRelayProfile {
@@ -99,7 +107,9 @@ async fn mp08_mp11_refused_delegated_grant_preserves_kernel_enrollment() {
 #[tokio::test]
 async fn mp08_mp11_refused_legacy_terminal_pairing_grant_preserves_machine_enrollment() {
     crate::test_support::isolated_env_test!();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use chariox_kernel_base::test_support::http_fixture::{
+        read_http_request_async, write_http_response_async,
+    };
     let root = crate::test_support::TestWorktree::new("legacy-pairing-refusal");
     std::env::set_var("CHARIOX_HOME", root.path().join("home"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -110,18 +120,22 @@ async fn mp08_mp11_refused_legacy_terminal_pairing_grant_preserves_machine_enrol
                 .await
                 .expect("mock cloud server timed out waiting for pairing request")
                 .unwrap();
-        let mut bytes = [0; 8192];
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut bytes))
-            .await
-            .expect("mock cloud server timed out reading pairing request")
-            .unwrap();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_http_request_async(&mut stream),
+        )
+        .await
+        .expect("mock cloud server timed out reading pairing request")
+        .unwrap();
         let body = r#"{"error":{"code":"session_invalid","message":"receiving terminal revoked"}}"#;
         let response = format!(
             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
-        stream.write_all(response.as_bytes()).await.unwrap();
+        write_http_response_async(&mut stream, response.as_bytes())
+            .await
+            .unwrap();
     });
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some("wss://relay.example.test".into());
@@ -2369,7 +2383,7 @@ async fn finish_provider_launch_success_respects_intervening_explicit_focus_chan
 
 #[tokio::test]
 async fn row2281_opencode2_launch_with_own_tools_emits_no_preparation_notice() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -2408,11 +2422,15 @@ export default tool({ description: "greet", args: {}, async execute() { return "
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            let mut buf = [0u8; 4096];
-            let Ok(n) = stream.read(&mut buf) else {
+            let Ok(request) =
+                chariox_kernel_base::test_support::http_fixture::read_http_request(&mut stream)
+            else {
                 continue;
             };
-            let req = String::from_utf8_lossy(&buf[..n]);
+            if request.is_empty() {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&request);
             let line = req.lines().next().unwrap_or("");
             if line.starts_with("GET /api/event ") {
                 let _ = write!(
@@ -2440,11 +2458,14 @@ export default tool({ description: "greet", args: {}, async execute() { return "
             } else {
                 "{}"
             };
-            let _ = write!(
-                stream,
+            let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
+            );
+            let _ = chariox_kernel_base::test_support::http_fixture::write_http_response(
+                &mut stream,
+                response.as_bytes(),
             );
         }
         drop(event_streams);

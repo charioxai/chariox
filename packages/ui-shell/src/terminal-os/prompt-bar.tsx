@@ -2815,7 +2815,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const desktopHiddenPending = !compact && !desktopHidden && desktopPromptHidePending && !promptFocused && displayedText.length === 0 && !hasAttachments && skills.chips.length === 0 && !forceDesktopFloat && panel === null
   desktopHiddenPendingRef.current = desktopHiddenPending
   const promptBoxHidden = desktopHidden && !desktopFloating
-  const prevPromptBoxHiddenRef = useRef(promptBoxHidden)
+  const promptBoxConcealed = promptBoxHidden || desktopHiddenPending
+  const prevPromptBoxHiddenRef = useRef(promptBoxConcealed)
   const showHiddenStop = desktopHidden && !desktopFloating && stoppable && !stopTurn.accepted
   const handleFloatingOpenChange = useCallback((open: boolean) => {
     setFloatingOpen(open)
@@ -2824,8 +2825,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // Single transition point: whenever the prompt enters "hidden and no floating box" (from shown bar or from open floating box, even before the floating chunk loads), clear non-dialog panels and notify every menu anchored to this bar once. Never fires on initial mount with a hidden bar.
   useLayoutEffect(() => {
     const wasHidden = prevPromptBoxHiddenRef.current
-    prevPromptBoxHiddenRef.current = promptBoxHidden
-    if (!wasHidden && promptBoxHidden) {
+    prevPromptBoxHiddenRef.current = promptBoxConcealed
+    if (!wasHidden && promptBoxConcealed) {
       setPanel(current => current === "newRoom" ? current : null)
       const barEl = phone.bar.current
       if (barEl && barEl.closest<HTMLElement>("[data-terminal-os]")?.style.visibility !== "hidden") {
@@ -2833,7 +2834,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         barEl.dispatchEvent(new EventCtor("chariox:floating-prompt-closed"))
       }
     }
-  }, [promptBoxHidden])
+  }, [promptBoxConcealed])
   // Run after floating origin layout writes --fp-max-height so manual heights and growing drafts clamp to the anchor's remaining space.
   useComposerSize(input, displayedText, hasAttachments, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight, revision, floatingBudgetKey)
   return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); if (panel) { setPanel(null); if (!desktopHidden || desktopFloating) input.current?.focus() } else if (desktopFloating) { closeDesktopFloating(true) } else if (!desktopHidden) { setPanel(null); input.current?.focus() } } }} data-prompt-bar data-desktop-hidden={desktopHidden ? "true" : undefined} data-desktop-hidden-pending={desktopHiddenPending ? "true" : undefined} data-desktop-floating={desktopHidden ? String(desktopFloating) : undefined} inert={desktopHiddenPending ? true : undefined} aria-hidden={desktopHiddenPending ? "true" : undefined} data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictationLive ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}

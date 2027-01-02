@@ -2,7 +2,6 @@
 //! retry hours away, then stays silent (no error of the conversation, no end). The turn must end as a
 //! usage limit, with a plain reason, and the OpenCode session must stop retrying.
 
-use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -30,14 +29,10 @@ fn serve_status(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                 .unwrap();
-            let mut request = Vec::new();
-            let mut bytes = [0; 4096];
-            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                match stream.read(&mut bytes) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&bytes[..count]),
-                }
-            }
+            let Ok(request) = crate::test_support::http_fixture::read_http_request(&mut stream)
+            else {
+                continue;
+            };
             let line = String::from_utf8_lossy(&request)
                 .lines()
                 .next()
@@ -46,11 +41,14 @@ fn serve_status(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
             let reply = wire_fixture::answer(&line, &statuses, &serde_json::json!([]))
                 .unwrap_or_else(|| "{}".to_string());
             seen.lock().unwrap().push(line);
-            let _ = write!(
-                stream,
+            let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 reply.len(),
                 reply
+            );
+            let _ = crate::test_support::http_fixture::write_http_response(
+                &mut stream,
+                response.as_bytes(),
             );
         }
     });

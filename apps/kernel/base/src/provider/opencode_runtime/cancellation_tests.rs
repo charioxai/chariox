@@ -144,13 +144,11 @@ fn check_error_without_assistant(user_id: &str, status: &str, expect_failure: bo
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            let mut request = String::new();
-            while !request.contains("\r\n\r\n") {
-                let mut buf = [0; 1024];
-                let size = stream.read(&mut buf).unwrap();
-                assert!(size > 0);
-                request.push_str(std::str::from_utf8(&buf[..size]).unwrap());
-            }
+            let request = String::from_utf8(
+                crate::test_support::http_fixture::read_http_request(&mut stream).unwrap(),
+            )
+            .unwrap();
+            assert!(!request.is_empty());
             // The list still holds the model; OpenCode refuses it only after it has taken the
             // prompt, which is the later error under test.
             let response = wire_fixture::models(&request, &[("missing", &["model"])])
@@ -165,7 +163,12 @@ fn check_error_without_assistant(user_id: &str, status: &str, expect_failure: bo
                 })
                 .unwrap_or_default();
             let code = if response.is_empty() { 204 } else { 200 };
-            write!(stream, "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            let reply = format!(
+                "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            );
+            crate::test_support::http_fixture::write_http_response(&mut stream, reply.as_bytes())
+                .unwrap();
         }
     });
     let (tx, rx) = mpsc::channel();

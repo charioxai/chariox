@@ -154,9 +154,19 @@ mod stall_tests {
         for ignore_term in [false, true] {
             let descendants = crate::test_support::TestWorktree::new("account-child");
             let child_pid_file = descendants.path().join("child.pid");
-            let grandchild = format!("import os,signal,time,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); pathlib.Path({:?}).write_text(str(os.getpid())); time.sleep(600)", child_pid_file.to_string_lossy());
-            let script = format!("import signal,time,subprocess,sys,pathlib; {}; subprocess.Popen([sys.executable,'-c',{:?}]); p=pathlib.Path({:?});\nwhile not p.exists(): time.sleep(0.01)\nprint('ready',flush=True); time.sleep(600)",
-                if ignore_term { "signal.signal(signal.SIGTERM,signal.SIG_IGN)" } else { "pass" }, grandchild, child_pid_file.to_string_lossy());
+            let child_pid_tmp = descendants.path().join("child.pid.tmp");
+            let grandchild = format!(
+                "import os,signal,time,pathlib; signal.signal(signal.SIGTERM,signal.SIG_IGN); pathlib.Path({:?}).write_text(str(os.getpid())); os.replace({:?}, {:?}); time.sleep(600)",
+                child_pid_tmp.to_string_lossy(),
+                child_pid_tmp.to_string_lossy(),
+                child_pid_file.to_string_lossy(),
+            );
+            let script = format!(
+                "import signal,time,subprocess,sys,pathlib; {}; subprocess.Popen([sys.executable,'-c',{:?}]); p=pathlib.Path({:?});\nwhile not (p.exists() and p.read_text().strip().isdigit()): time.sleep(0.01)\nprint('ready',flush=True); time.sleep(600)",
+                if ignore_term { "signal.signal(signal.SIGTERM,signal.SIG_IGN)" } else { "pass" },
+                grandchild,
+                child_pid_file.to_string_lossy(),
+            );
             let mut command = crate::process_spawn::command("python3");
             command.args(["-c", &script]).stdout(Stdio::piped());
             let mut endpoint = ManagedAccountEndpoint::spawn("unused".into(), command, |error| {
@@ -175,6 +185,7 @@ mod stall_tests {
             let pid = child.id();
             let descendant_pid: u32 = std::fs::read_to_string(&child_pid_file)
                 .unwrap()
+                .trim()
                 .parse()
                 .unwrap();
             let key = "stall-owner\0stall-profile".to_string();

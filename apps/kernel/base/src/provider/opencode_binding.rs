@@ -921,11 +921,14 @@ export default tool({ description: "greet", args: {}, async execute() { return "
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                let mut buf = [0u8; 4096];
-                let Ok(n) = stream.read(&mut buf) else {
+                let Ok(request) = crate::test_support::http_fixture::read_http_request(&mut stream)
+                else {
                     continue;
                 };
-                let req = String::from_utf8_lossy(&buf[..n]);
+                if request.is_empty() {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&request);
                 let line = req.lines().next().unwrap_or("").to_string();
                 server_requests.lock().unwrap().push(line.clone());
                 if line.starts_with("GET /api/event ") {
@@ -952,11 +955,14 @@ export default tool({ description: "greet", args: {}, async execute() { return "
                 } else {
                     "{}".to_string()
                 };
-                let _ = write!(
-                    stream,
+                let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
+                );
+                let _ = crate::test_support::http_fixture::write_http_response(
+                    &mut stream,
+                    response.as_bytes(),
                 );
             }
             drop(event_streams);

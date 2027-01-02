@@ -707,10 +707,38 @@ mod tests {
         };
         let mut waits = start("read -r line");
         let mut polls = start("while :; do sleep 0.02; done");
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Wait until `waits` has entered blocking `read` (no further scheduler runs)
+        // before sampling the baseline counters.
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut last_waits = ran(waits.id());
+        let mut quiet_ticks = 0u8;
+        while quiet_ticks < 4 {
+            if std::time::Instant::now() >= ready_deadline {
+                let _ = waits.kill();
+                let _ = polls.kill();
+                panic!("waiting process never settled into read");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let cur = ran(waits.id());
+            if cur.is_some() && cur == last_waits {
+                quiet_ticks += 1;
+            } else {
+                quiet_ticks = 0;
+                last_waits = cur;
+            }
+        }
         let before = (ran(waits.id()).unwrap(), ran(polls.id()).unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let after = (ran(waits.id()).unwrap(), ran(polls.id()).unwrap());
+        let poll_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut after = (ran(waits.id()).unwrap(), ran(polls.id()).unwrap());
+        while after.1 == before.1 {
+            if std::time::Instant::now() >= poll_deadline {
+                let _ = waits.kill();
+                let _ = polls.kill();
+                panic!("polling process never ran again");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            after = (ran(waits.id()).unwrap(), ran(polls.id()).unwrap());
+        }
         for child in [&mut waits, &mut polls] {
             child.kill().unwrap();
             child.wait().unwrap();

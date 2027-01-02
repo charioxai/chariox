@@ -7,7 +7,7 @@ use super::support::*;
 use crate::transport::relay_client::connection_state::{
     publish_cloud_presence, CloudPresencePublishOutcome,
 };
-use std::io::{Read, Write};
+use chariox_kernel_base::test_support::http_fixture::{read_http_request, write_http_response};
 
 const CLOUD_ANSWER_DELAY: Duration = Duration::from_millis(1500);
 
@@ -16,21 +16,11 @@ fn slow_presence_cloud() -> (String, std::thread::JoinHandle<String>) {
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let cloud = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut buffer).unwrap();
-            request.extend_from_slice(&buffer[..read]);
-        }
+        let request = read_http_request(&mut stream).unwrap();
         std::thread::sleep(CLOUD_ANSWER_DELAY);
-        let body = b"{}";
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-            body.len()
-        )
-        .unwrap();
-        stream.write_all(body).unwrap();
+        let response =
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        write_http_response(&mut stream, response).unwrap();
         String::from_utf8_lossy(&request)
             .lines()
             .next()

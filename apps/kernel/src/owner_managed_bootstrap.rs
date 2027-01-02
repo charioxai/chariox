@@ -477,14 +477,18 @@ mod enrollment_transport_tests {
     #[tokio::test]
     async fn byom_mp11_enrollment_never_follows_redirects() {
         for (path, expected) in [("/auth/device/start", 201), ("/auth/device/poll", 200)] {
-            use std::io::{Read, Write};
+            use chariox_kernel_base::test_support::http_fixture::{
+                read_http_request, write_http_response,
+            };
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let fixture = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 8192];
-                let _ = stream.read(&mut request).unwrap();
-                write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{address}/must-not-receive-ticket\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                let _ = read_http_request(&mut stream).unwrap();
+                let response = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{address}/must-not-receive-ticket\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                write_http_response(&mut stream, response.as_bytes()).unwrap();
                 drop(stream);
                 listener.set_nonblocking(true).unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);

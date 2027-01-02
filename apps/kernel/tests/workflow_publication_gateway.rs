@@ -776,6 +776,68 @@ async fn get_publication_state(
         .expect("publication present in session state")
 }
 
+const LAUNCH_IN_PROGRESS_ERROR: &str = "local transport `start workflow publication runtime` failed: publication runtime launch is already in progress";
+
+fn is_retryable_launch_in_progress(error: &serde_json::Value) -> bool {
+    error["code"].as_str() == Some("local_transport_error")
+        && error["message"].as_str() == Some(LAUNCH_IN_PROGRESS_ERROR)
+        && error["retryable"].as_bool() == Some(true)
+}
+
+async fn repeat_start_after_recovery(
+    socket: &mut real_kernel::Socket,
+    session_id: &str,
+    publication_ref: &str,
+    deadline: std::time::Instant,
+) -> Result<serde_json::Value, serde_json::Value> {
+    loop {
+        match request(
+            socket,
+            json!({"ControlWorkflowPublicationRuntime": {
+                "session_id": session_id,
+                "publication_ref": publication_ref,
+                "action": "start",
+                "host": "127.0.0.1"
+            }}),
+        )
+        .await
+        {
+            Ok(response) => return Ok(response),
+            Err(error)
+                if is_retryable_launch_in_progress(&error)
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[test]
+fn repeat_start_retry_predicate_only_matches_retryable_launch_in_progress() {
+    assert!(is_retryable_launch_in_progress(&json!({
+        "code": "local_transport_error",
+        "message": LAUNCH_IN_PROGRESS_ERROR,
+        "retryable": true,
+    })));
+    assert!(!is_retryable_launch_in_progress(&json!({
+        "code": "local_transport_error",
+        "message": LAUNCH_IN_PROGRESS_ERROR,
+        "retryable": false,
+    })));
+    assert!(!is_retryable_launch_in_progress(&json!({
+        "code": "local_transport_error",
+        "message": "local transport `start workflow publication runtime` failed: port in use",
+        "retryable": true,
+    })));
+    assert!(!is_retryable_launch_in_progress(&json!({
+        "code": "kernel_request_failed",
+        "message": LAUNCH_IN_PROGRESS_ERROR,
+        "retryable": true,
+    })));
+}
+
 #[test]
 fn published_workflows_recover_across_real_kernel_restart() {
     let scratch = std::env::temp_dir().join(format!("wpg-restart-{}", std::process::id()));
@@ -1094,17 +1156,9 @@ fn published_workflows_recover_across_real_kernel_restart() {
         )
         .await
         .expect("inspect surviving pub_on");
-        request(
-            &mut socket4,
-            json!({"ControlWorkflowPublicationRuntime": {
-                "session_id": session_id,
-                "publication_ref": pub_on,
-                "action": "start",
-                "host": "127.0.0.1"
-            }}),
-        )
-        .await
-        .expect("repeat start surviving pub_on");
+        repeat_start_after_recovery(&mut socket4, &session_id, &pub_on, survive_deadline)
+            .await
+            .expect("repeat start surviving pub_on");
         let reg4 = request(
             &mut socket4,
             json!({"RegisterWorkflowPublicationEndpoint": {

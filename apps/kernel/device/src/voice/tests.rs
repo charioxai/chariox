@@ -1106,13 +1106,17 @@ fn slow_cloud_server(first: Duration, rest: Duration) -> String {
     let url = format!("http://{}/speech", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let _ = stream.read(&mut [0; 4096]).unwrap();
+        let _ = chariox_kernel_base::test_support::http_fixture::read_http_request(&mut stream)
+            .unwrap();
         std::thread::sleep(first);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x01\x00")
             .unwrap();
+        let _ = stream.flush();
         std::thread::sleep(rest);
         let _ = stream.write_all(&[2, 0]);
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
     });
     url
 }

@@ -116,14 +116,11 @@ fn answering_cloud(
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(size) => request.extend_from_slice(&chunk[..size]),
-                }
-            }
+            let Ok(request) =
+                chariox_kernel_base::test_support::http_fixture::read_http_request(&mut stream)
+            else {
+                continue;
+            };
             lines.lock().unwrap().push(
                 String::from_utf8_lossy(&request)
                     .lines()
@@ -135,7 +132,14 @@ fn answering_cloud(
                 counted.fetch_add(1, Ordering::SeqCst);
             }
             let body = body(counted.load(Ordering::SeqCst));
-            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = chariox_kernel_base::test_support::http_fixture::write_http_response(
+                &mut stream,
+                response.as_bytes(),
+            );
         }
     });
     (api_url, token_requests, seen)

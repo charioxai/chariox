@@ -188,7 +188,7 @@ impl Workload {
         }
         for (name, command) in commands {
             script.push_str(&format!(
-                "{command} 2>\"$0/{name}.err\" & echo $! > \"$0/{name}.pid\"; "
+                "{command} 2>\"$0/{name}.err\" & echo $! > \"$0/{name}.pid.tmp\" && mv \"$0/{name}.pid.tmp\" \"$0/{name}.pid\"; "
             ));
         }
         script.push_str("wait");
@@ -410,12 +410,64 @@ pub fn settle(seconds: u64) {
 
 /// Waits for what the watch does by itself. How soon depends on how much processor time the
 /// commands and the watch get, so a busy machine only makes it later.
-pub fn until(what: &str, mut seen: impl FnMut() -> bool) {
+pub fn until(what: &str, seen: impl FnMut() -> bool) {
+    until_or(seen, || what.to_string());
+}
+
+/// Like [`until`], but formats the timeout reason at the deadline (for example,
+/// reporting the pool's memory in use when a pause never happened).
+pub fn until_or(mut seen: impl FnMut() -> bool, mut reason: impl FnMut() -> String) {
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     while !seen() {
-        assert!(std::time::Instant::now() < deadline, "{what}");
+        if std::time::Instant::now() >= deadline {
+            panic!("{}", reason());
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Formats the pool's memory usage and ceiling when a pause wait hits its upper end.
+#[cfg(target_os = "linux")]
+pub fn pool_memory_summary(pool: &pool::Pool) -> String {
+    let members = pool.members();
+    let room = pool.room(&members).memory;
+    let in_use = pool.ceiling.saturating_sub(room);
+    format!(
+        "{} MiB in use of {} MiB ceiling ({} MiB room left)",
+        in_use / MIB,
+        pool.ceiling / MIB,
+        room / MIB
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn until_paused_on_full_pool(what: &str, pool: &pool::Pool, workload: &Workload, name: &str) {
+    // Require a continuous 3-second paused window on the full pool so:
+    // (1) a product that pauses the grower and then stops the holder still fails alive checks, and
+    // (2) a transient pause followed by a brief resume on a busy machine does not return early.
+    let mut paused_since: Option<std::time::Instant> = None;
+    until_or(
+        || {
+            let paused = workload.waiting(name)
+                && pool.room(&pool.members()).memory < admission::growth_room(pool.ceiling);
+            if paused {
+                let since = *paused_since.get_or_insert_with(std::time::Instant::now);
+                since.elapsed() >= Duration::from_secs(3)
+            } else {
+                paused_since = None;
+                false
+            }
+        },
+        || format!("{what} ({})", pool_memory_summary(pool)),
+    );
+}
+
+/// Waits for a paused command to continue and stay unpaused across a short settle window
+/// so callers' subsequent `alive` checks catch a command that was being ended instead.
+pub fn until_continued(what: &str, mut still_waiting: impl FnMut() -> bool) {
+    until(what, || !still_waiting());
+    settle(1);
+    assert!(!still_waiting(), "{what}");
 }
 
 fn lone_owner(cgroup: bool) {
@@ -536,7 +588,17 @@ fn pressure_in(
 }
 
 fn slow_growth_is_paused_before_anything_is_stopped(cgroup: bool) {
+    #[cfg(target_os = "linux")]
+    let (mut a, mut b, mut c, pool) = pressure(cgroup, 300, 48, 0);
+    #[cfg(not(target_os = "linux"))]
     let (mut a, mut b, mut c, _pool) = pressure(cgroup, 300, 48, 9);
+    #[cfg(target_os = "linux")]
+    until_paused_on_full_pool(
+        "the newest growing command was not paused",
+        &pool,
+        &b,
+        "grow",
+    );
     assert!(
         a.alive("big") && a.alive("idle") && a.root_alive(),
         "a command was stopped where the growing one could wait"
@@ -551,9 +613,10 @@ fn slow_growth_is_paused_before_anything_is_stopped(cgroup: bool) {
     assert_eq!(a.domain.memory_limit_bytes(), None);
     // Room frees: the paused command continues by itself.
     unsafe { libc::kill(a.pid("big"), libc::SIGKILL) };
-    settle(3);
     #[cfg(target_os = "linux")]
-    assert!(!b.waiting("grow"), "the paused command did not continue");
+    until_continued("the paused command did not continue", || b.waiting("grow"));
+    #[cfg(not(target_os = "linux"))]
+    settle(3);
     assert!(b.alive("grow"));
 }
 
@@ -578,7 +641,7 @@ fn pressure_pauses_the_newest_growing_command_before_stopping_any_in_cgroups() {
 #[test]
 fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
     let pool = pool(4096);
-    let wrapper = "sh -c 'sed 2d \"$1/alloc.py\" > \"$1/grow.py\"; python3 \"$1/grow.py\" 300 100 3000 & echo $! > \"$1/grow.pid\"; exec sleep 2' sh \"$0\"";
+    let wrapper = "sh -c 'sed 2d \"$1/alloc.py\" > \"$1/grow.py\"; python3 \"$1/grow.py\" 300 100 3000 & echo $! > \"$1/grow.pid.tmp\" && mv \"$1/grow.pid.tmp\" \"$1/grow.pid\"; exec sleep 2' sh \"$0\"";
     let workload = Workload::run(
         domain(&pool, "agent", false),
         &[("wrapper", wrapper.into())],
@@ -591,7 +654,6 @@ fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(50));
     let grower = std::fs::read_to_string(workload.dir.join("grow.pid"))
         .unwrap()
         .trim()
@@ -690,10 +752,12 @@ fn size_after(notice: &str, before: &str) -> f64 {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_pause_held_by_a_launch_reservation_ends_with_the_room_and_need_that_decided() {
-    let (a, mut b, _c, pool) = pressure(false, 300, 48, 9);
-    assert!(
-        b.waiting("grow"),
-        "the newest growing command was not paused"
+    let (a, mut b, _c, pool) = pressure(false, 300, 48, 0);
+    until_paused_on_full_pool(
+        "the newest growing command was not paused",
+        &pool,
+        &b,
+        "grow",
     );
     pool.launches.lock().unwrap().insert(
         "binary".into(),
@@ -720,11 +784,9 @@ fn a_pause_held_by_a_launch_reservation_ends_with_the_room_and_need_that_decided
             entry.since_ms = crate::session::unix_epoch_ms() - 61_000;
         }
     }
-    settle(3);
-    assert!(
-        !b.alive("grow"),
-        "the paused command stayed stopped with no outcome"
-    );
+    until("the paused command stayed stopped with no outcome", || {
+        !b.alive("grow")
+    });
     let notice = b.told("grow");
     let need = size_after(&notice, "it still needs ");
     let left = size_after(&notice, "only ");
@@ -740,6 +802,54 @@ fn a_pause_held_by_a_launch_reservation_ends_with_the_room_and_need_that_decided
     assert!(b.root_alive());
 }
 
+/// Starts a single shell with both sibling jobs (`big` and `grow`) running from the
+/// start so `ProcessTree::effective` keeps them as separate commands, while holding
+/// `grow`'s allocation until `big` has finished its 800 MiB startup allocation and
+/// stands still (`resident >= 800 MiB && measured_growth == 0`), matching `pressure_in()`.
+#[cfg(target_os = "linux")]
+fn start_sibling_holder_and_grower(pool: &Arc<pool::Pool>) -> Workload {
+    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid.tmp\" && mv \"$1/big.pid.tmp\" \"$1/big.pid\"; python3 \"$1/grow.py\" 300 48 1000 \"$1/grow_go\" & echo $! > \"$1/grow.pid.tmp\" && mv \"$1/grow.pid.tmp\" \"$1/grow.pid\"; wait' sh \"$0\"";
+    let workload = Workload::gated(domain(pool, "agent", false), &[("jobs", jobs.into())]);
+    std::fs::write(
+        workload.dir.join("grow.py"),
+        format!(
+            "{DIE_WITH_PARENT}import os,sys,time\nwhile not os.path.exists(sys.argv[4]): time.sleep(0.02)\n{ALLOC}"
+        ),
+    )
+    .unwrap();
+    workload.go(&["jobs"]);
+    until("the sibling jobs did not start", || {
+        std::fs::read_to_string(workload.dir.join("big.pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some()
+            && std::fs::read_to_string(workload.dir.join("grow.pid"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .is_some()
+    });
+    let big_pid = u32::try_from(workload.pid("big")).expect("the holder PID should be positive");
+    until(
+        "the holder never finished its 800 MiB startup allocation and stood still",
+        || {
+            workload
+                .domain
+                .state
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|command| {
+                    command.pid == big_pid
+                        && command.resident >= 800 * MIB
+                        && command.measured_growth == 0
+                })
+        },
+    );
+    std::fs::write(workload.dir.join("grow_go"), "").unwrap();
+    workload
+}
+
 /// The same shell, after one of its two jobs ended while the other was
 /// paused: the shell runs one job now, but that job stays a command of its
 /// own, with its wait. Were it folded back into the shell, its entry would
@@ -749,17 +859,8 @@ fn a_pause_held_by_a_launch_reservation_ends_with_the_room_and_need_that_decided
 #[test]
 fn a_paused_job_resumes_when_its_sibling_job_ends() {
     let pool = pool(1536);
-    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid\"; python3 \"$1/alloc.py\" 300 48 1000 & echo $! > \"$1/grow.pid\"; wait' sh \"$0\"";
-    let mut workload = Workload::run(domain(&pool, "agent", false), &[("jobs", jobs.into())]);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !workload.dir.join("grow.pid").exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the jobs did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    settle(11);
+    let mut workload = start_sibling_holder_and_grower(&pool);
+    until_paused_on_full_pool("the growing job was not paused", &pool, &workload, "grow");
     // The shell's two jobs are two commands: the grower (the newest) is paused
     // where the pool is full, and the holder and the shell go on.
     assert!(
@@ -769,14 +870,13 @@ fn a_paused_job_resumes_when_its_sibling_job_ends() {
     assert!(workload.waiting("grow"), "the growing job was not paused");
     assert!(!workload.waiting("big"), "the idle holder was paused");
     unsafe { libc::kill(workload.pid("big"), libc::SIGKILL) };
-    settle(4);
+    until_continued(
+        "the paused job stayed stopped after its sibling ended, so its shell waits for ever",
+        || workload.waiting("grow"),
+    );
     assert!(
         workload.alive("grow") && workload.alive("jobs"),
         "the job or its shell was ended where room had freed"
-    );
-    assert!(
-        !workload.waiting("grow"),
-        "the paused job stayed stopped after its sibling ended, so its shell waits for ever"
     );
 }
 
@@ -788,18 +888,8 @@ fn a_paused_job_resumes_when_its_sibling_job_ends() {
 #[test]
 fn a_paused_job_resumes_in_the_watch_a_hot_reload_starts_after_its_sibling_ended() {
     let pool = pool(1536);
-    let jobs = "sh -c 'python3 \"$1/alloc.py\" 800 0 0 & echo $! > \"$1/big.pid\"; python3 \"$1/alloc.py\" 300 48 1000 & echo $! > \"$1/grow.pid\"; wait' sh \"$0\"";
-    let mut workload = Workload::run(domain(&pool, "agent", false), &[("jobs", jobs.into())]);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !workload.dir.join("grow.pid").exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the jobs did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    settle(11);
-    assert!(workload.waiting("grow"), "the growing job was not paused");
+    let mut workload = start_sibling_holder_and_grower(&pool);
+    until_paused_on_full_pool("the growing job was not paused", &pool, &workload, "grow");
     // The previous program's end: what it hands over crosses as JSON, and its
     // watch does nothing from here, so nothing continues the job when its
     // sibling ends.
@@ -815,14 +905,13 @@ fn a_paused_job_resumes_in_the_watch_a_hot_reload_starts_after_its_sibling_ended
     // one job left.
     adopt_admission(held);
     let _next_program = workload.watched_again(domain(&self::pool(1536), "agent", false));
-    settle(5);
+    until_continued(
+        "the paused job stayed stopped in the watch started after its sibling ended",
+        || workload.waiting("grow"),
+    );
     assert!(
         workload.alive("grow") && workload.alive("jobs"),
         "the job or its shell was ended where room had freed"
-    );
-    assert!(
-        !workload.waiting("grow"),
-        "the paused job stayed stopped in the watch started after its sibling ended"
     );
 }
 
@@ -907,14 +996,12 @@ fn overdue_pauses_continue_when_room_returned_for_all_of_them() {
             entry.since_ms = crate::session::unix_epoch_ms() - 61_000;
         }
     }
-    settle(6);
+    until_continued("a paused command did not continue", || {
+        growers.waiting("one") || growers.waiting("two")
+    });
     assert!(
         growers.alive("one") && growers.alive("two"),
         "a paused command was ended where the room had returned for all of them"
-    );
-    assert!(
-        !growers.waiting("one") && !growers.waiting("two"),
-        "a paused command did not continue"
     );
     assert!(growers.root_alive());
 }
@@ -1069,7 +1156,31 @@ fn a_paused_job_of_a_released_workload_survives_concurrent_end_owner() {
 
 fn runaway_is_paused_before_the_line(cgroup: bool) {
     // 512 MiB/s: the PC-06 runaway.
+    #[cfg(target_os = "linux")]
+    let (mut a, mut b, mut c, pool) = pressure(cgroup, 0, 512, 0);
+    #[cfg(not(target_os = "linux"))]
     let (mut a, mut b, mut c, pool) = pressure(cgroup, 0, 512, 4);
+    #[cfg(target_os = "linux")]
+    {
+        let mut paused_since: Option<std::time::Instant> = None;
+        until_or(
+            || {
+                if b.waiting("grow") {
+                    let since = *paused_since.get_or_insert_with(std::time::Instant::now);
+                    since.elapsed() >= Duration::from_secs(3)
+                } else {
+                    paused_since = None;
+                    false
+                }
+            },
+            || {
+                format!(
+                    "the fast runaway kept running ({})",
+                    pool_memory_summary(&pool)
+                )
+            },
+        );
+    }
     assert!(
         b.alive("grow"),
         "the runaway was stopped where it could wait"
@@ -1115,11 +1226,9 @@ fn owner_cap(cgroup: bool) {
         PreparedDomain::watchdog("capped", Some(128 * MIB), pool)
     };
     let mut capped = Workload::start(prepared, &[("idle", 0, 0, 0), ("grow", 0, 64, 400)]);
-    settle(6);
-    assert!(
-        !capped.alive("grow"),
-        "the command over the owner's cap kept running"
-    );
+    until("the command over the owner's cap kept running", || {
+        !capped.alive("grow")
+    });
     capped.assert_told(
         "grow",
         "stopped this command at its owner-set memory cap of 128 MiB",
@@ -1181,14 +1290,13 @@ fn a_startup_spike_does_not_keep_a_slow_grower_paused() {
     }
     // Enough room for slow growth, but not for another burst every sample.
     std::fs::write(holder.dir.join("room"), "").unwrap();
-    settle(3);
+    until_continued(
+        "the pause kept the burst's rate and never continued",
+        || grower.waiting("grow"),
+    );
     assert!(
         holder.alive("hold") && grower.alive("grow"),
         "a command was ended"
-    );
-    assert!(
-        !grower.waiting("grow"),
-        "the pause kept the burst's rate and never continued"
     );
 }
 
@@ -1297,11 +1405,9 @@ fn a_steady_fast_grower_stays_paused_once_and_ends_with_the_reason() {
             entry.since_ms = crate::session::unix_epoch_ms() - 61_000;
         }
     }
-    settle(3);
-    assert!(
-        !b.alive("grow"),
-        "the paused grower stayed stopped for ever"
-    );
+    until("the paused grower stayed stopped for ever", || {
+        !b.alive("grow")
+    });
     b.assert_told("grow", "it still needs ");
 }
 
@@ -1395,17 +1501,20 @@ fn resset_accounting_cgroup_does_not_limit_a_healthy_host() {
 #[test]
 fn resset_memory_off_never_pauses_and_releases_a_live_paused_command() {
     let pool = pool(1536);
-    let (mut a, mut b, mut c, pool) = pressure_in(pool, false, 300, 48, 10);
-    assert!(
-        b.waiting("grow"),
-        "fixture must reach real admission SIGSTOP"
+    let (mut a, mut b, mut c, pool) = pressure_in(pool, false, 300, 48, 0);
+    until_paused_on_full_pool(
+        "fixture must reach real admission SIGSTOP",
+        &pool,
+        &b,
+        "grow",
     );
     pool.configure(crate::config::ResourceProtection {
         memory: false,
         ..Default::default()
     });
-    settle(3);
-    assert!(!b.waiting("grow"), "memory off left a live command stopped");
+    until("memory off left a live command stopped", || {
+        !b.waiting("grow")
+    });
     settle(4);
     assert!(!b.waiting("grow"), "memory off allowed a fresh SIGSTOP");
     assert!(a.alive("big") && b.alive("grow") && c.alive("small"));
