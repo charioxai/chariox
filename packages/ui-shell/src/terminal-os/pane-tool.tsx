@@ -13,7 +13,7 @@ import { ActivityRow, CallRow, useWorkspaceRelative } from "./pane-activity.js"
 import { PaneMentionContext } from "./pane-references.js"
 import { OpenPhoneContext } from "./pane-turn-info.js"
 import { toolMember, type ActivityMember, type ActivityStatus } from "./activity-run.js"
-import { toolCallHint, toolCallSummary, toolCallTitle, toolCallWords } from "./tool-call-title.js"
+import { toolCallHint, toolCallSummary, toolCallTitle, toolCallWords, waitEnding } from "./tool-call-title.js"
 
 const RUNNING = new Set(["running", "pending", "in_progress", "inprogress", "started", "queued"])
 const FAILED = new Set(["error", "failed", "declined", "denied", "rejected"])
@@ -61,8 +61,9 @@ function isHousekeepingTool(raw: Record<string, unknown>): boolean {
 /** `summary`: the call in words alone, the title without a command line. */
 /** `background`: the call the agent left running after its turn moved on, and when it started and finished, when the call says so. */
 /** `words`: what the call does in the agent's own words, its description, when it has one. */
+/** `waitBroken`: an agent's wait that was stopped or lost what it waited on: it never folds into a group. */
 /** `job`: the kernel's row of a command it runs as a job (on this machine or another): it runs until the job ends, whatever the turn did. */
-export type ToolRow = { readonly title: string; readonly summary: string; readonly hint: string | undefined; readonly member: ActivityMember; readonly display: ToolDisplay | null; readonly pictured: boolean; readonly screenshot?: true; readonly housekeeping?: true; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly words?: string; readonly job?: true; /** The phone call this row leads to; `kernelId`: the machine that has it, when it is not the Room's own. */ readonly phoneCall?: PhoneCallRef }
+export type ToolRow = { readonly title: string; readonly summary: string; readonly hint: string | undefined; readonly member: ActivityMember; readonly display: ToolDisplay | null; readonly pictured: boolean; readonly screenshot?: true; readonly housekeeping?: true; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly waitBroken?: true; readonly words?: string; readonly job?: true; /** The phone call this row leads to; `kernelId`: the machine that has it, when it is not the Room's own. */ readonly phoneCall?: PhoneCallRef }
 export type PhoneCallRef = { readonly callId: string; readonly kernelId?: string }
 /** `wait`: the kernel's row for an agent's wait, which has its own words. */
 export type ToolTiming = { readonly startedAt: number | undefined; readonly finishedAt: number | undefined }
@@ -121,14 +122,14 @@ function parseToolSnapshotUncached(text: string): ParsedToolSnapshot {
   const raw = JSON.parse(text) as Record<string, unknown>
   const background = backgroundCall(raw)
   const rawStatus = activityStatus(display.status)
-  // A finished kernel wait (woken, timed out, cancelled, source lost, connection lost, machine removed)
-  // folds into "Called N tools" like event-bus housekeeping and never marks its group failed.
-  const waitFinished = background?.wait === true && (background.finishedAt !== undefined || raw.woken_by !== undefined || rawStatus !== "running")
+  // A wait that ended normally (woken, timed out) folds into "Called N tools" like event-bus housekeeping and never marks its group
+  // failed. One that was stopped or lost what it waited on is a row of its own, with the status it has.
+  const wait = background?.wait ? waitEnding(raw, rawStatus) : null
   // A background call runs from its own start to its own end, whatever its launch call returned.
-  const status: ActivityStatus = waitFinished
+  const status: ActivityStatus = wait === "normal"
     ? "done"
-    : background?.startedAt !== undefined && background.finishedAt === undefined ? "running" : rawStatus
-  const title = toolCallTitle(display, raw)
+    : wait === null && background?.startedAt !== undefined && background.finishedAt === undefined ? "running" : rawStatus
+  const title = toolCallTitle(display, raw, wait)
   let images: ToolDisplayBlock[] | null = null
   let details: ToolDisplayBlock[] | null = null
   for (const block of display.blocks) {
@@ -138,14 +139,14 @@ function parseToolSnapshotUncached(text: string): ParsedToolSnapshot {
   const imageBlocks = images ?? EMPTY_BLOCKS
   const detailBlocks = details ?? EMPTY_BLOCKS
   const screenshot = isToolScreenshot(raw)
-  const housekeeping = waitFinished || isHousekeepingTool(raw)
+  const housekeeping = wait === "normal" || isHousekeepingTool(raw)
   const pictured = !screenshot && (returnsPicture(raw) || imageBlocks.length > 0)
   const words = toolCallWords(raw)
   const startedAt = instant(raw.started_at_ms), finishedAt = instant(raw.finished_at_ms)
   const timing = background ?? (startedAt !== undefined && (status === "running" || finishedAt !== undefined) ? { startedAt, finishedAt } : undefined)
   const job = raw.tool === "chariox.jobs.run" && typeof raw.id === "string" && raw.id.startsWith("job:")
   const phoneCall = phoneCallOf(raw)
-  const row: ToolRow = { title, summary: toolCallSummary(display, raw), hint: toolCallHint(display), member: toolMember(display.title, status), display, pictured, ...screenshot ? { screenshot: true as const } : {}, ...housekeeping ? { housekeeping: true as const } : {}, ...timing ? { timing } : {}, ...background ? { background } : {}, ...words ? { words } : {}, ...job ? { job: true as const } : {}, ...phoneCall ? { phoneCall } : {} }
+  const row: ToolRow = { title, summary: toolCallSummary(display, raw), hint: toolCallHint(display), member: toolMember(display.title, status), display, pictured, ...screenshot ? { screenshot: true as const } : {}, ...housekeeping ? { housekeeping: true as const } : {}, ...timing ? { timing } : {}, ...background ? { background } : {}, ...wait === "broken" ? { waitBroken: true as const } : {}, ...words ? { words } : {}, ...job ? { job: true as const } : {}, ...phoneCall ? { phoneCall } : {} }
   // One picture or one note: a result the kernel left its picture out of says so, and the file is not drawn next to that.
   const omitted = typeof raw.images_omitted === "number" && raw.images_omitted > 0
   const inlinePictureFile = omitted || imageBlocks.length > 0 ? undefined : pictureFile(raw)
