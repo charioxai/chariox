@@ -10,7 +10,12 @@
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 #[path = "account_profile_removal.rs"]
 mod removal;
-pub use removal::LocalAccountRemoval;
+pub use removal::{
+    CompletedLocalAccountRemoval, LocalAccountRemoval, PendingProviderAccountRemoval,
+    PendingRemovalAgentFallback, UndoneLocalAccountRemoval,
+    PROVIDER_ACCOUNT_REMOVE_UNDO_DISPLAY_MS, PROVIDER_ACCOUNT_REMOVE_UNDO_GRACE_MS,
+    PROVIDER_ACCOUNT_REMOVE_UNDO_KERNEL_MS,
+};
 #[path = "account_profile_copy.rs"]
 pub mod account_copy;
 #[path = "account_profile_copy_serial.rs"]
@@ -1459,6 +1464,7 @@ pub struct ProviderAccountProfileRegistry {
     probe_backoff: Arc<discovery::ProbeBackoff>,
     /// Invoked in registration order after `update_usage` persists new provider meter observations.
     usage_sample_observers: Arc<Mutex<Vec<UsageSampleObserver>>>,
+    removal_state: Arc<removal::RemovalUndoState>,
 }
 
 type ProviderAccountUsageRefreshKey = (String, String, String);
@@ -1553,6 +1559,7 @@ impl ProviderAccountProfileRegistry {
             auth_changes,
             probe_backoff: Arc::default(),
             usage_sample_observers: Arc::new(Mutex::new(Vec::new())),
+            removal_state: Arc::new(removal::RemovalUndoState::default()),
         };
         if changed {
             let document = registry.read_document()?;
@@ -1758,8 +1765,10 @@ impl ProviderAccountProfileRegistry {
         provider: &str,
         profile_id: &str,
     ) -> Result<ProviderAccountProfile, DaemonError> {
-        self.find(owner_user_id, provider, profile_id)?
-            .ok_or_else(|| missing_account_profile(provider, profile_id))
+        let provider = normalize_provider(provider)?;
+        let document = self.read_document()?;
+        resolve_stored_profile(&document, owner_user_id, provider, profile_id)
+            .map(|profile| project_usage_freshness(profile.public.clone()))
     }
 
     pub fn find(
@@ -5262,7 +5271,8 @@ fn ensure_unique_label_except(
             && profile.public.provider == provider
             && profile.public.profile_id != excluded_profile_id
             && profile.public.label.eq_ignore_ascii_case(label)
-    }) {
+    }) || document.reserves_label(owner_user_id, provider, label, excluded_profile_id)
+    {
         return Err(DaemonError::ProviderAccountNameTaken {
             label: label.to_string(),
         });
@@ -5451,8 +5461,16 @@ fn resolve_stored_profile<'a>(
     provider: &str,
     profile_id: &str,
 ) -> Result<&'a StoredProviderAccountProfile, DaemonError> {
-    find_stored_profile(document, owner_user_id, provider, profile_id)
-        .ok_or_else(|| missing_account_profile(provider, profile_id))
+    if let Some(found) = find_stored_profile(document, owner_user_id, provider, profile_id) {
+        return Ok(found);
+    }
+    if document.removing_reference(owner_user_id, provider, profile_id) {
+        return Err(registry_error(
+            "resolve account profile",
+            "This account is being removed. Undo the removal or choose another account.",
+        ));
+    }
+    Err(missing_account_profile(provider, profile_id))
 }
 
 // MP-08 / MP-10 / MP-11: a profile ID is scoped to this kernel and owner.
@@ -5541,13 +5559,14 @@ fn ensure_no_credential_dependents(
     Ok(())
 }
 
-fn take_registration(
+fn take_registration_with_promotion(
     document: &mut RegistryDocument,
     owner_user_id: &str,
     provider: &str,
     index: usize,
-) -> StoredProviderAccountProfile {
+) -> (StoredProviderAccountProfile, Option<String>) {
     let removed = document.profiles.remove(index);
+    let mut promoted_default_profile_id = None;
     if removed.public.is_default {
         let next_index = document
             .profiles
@@ -5565,9 +5584,20 @@ fn take_registration(
             });
         if let Some(next_index) = next_index {
             document.profiles[next_index].public.is_default = true;
+            promoted_default_profile_id =
+                Some(document.profiles[next_index].public.profile_id.clone());
         }
     }
-    removed
+    (removed, promoted_default_profile_id)
+}
+
+fn take_registration(
+    document: &mut RegistryDocument,
+    owner_user_id: &str,
+    provider: &str,
+    index: usize,
+) -> StoredProviderAccountProfile {
+    take_registration_with_promotion(document, owner_user_id, provider, index).0
 }
 
 fn resolved_profile_index(
@@ -11941,6 +11971,164 @@ echo "$3" >> "$HOME/calls"
         assert_eq!(remaining[0].profile_id, signed.profile_id);
         assert!(remaining[0].is_default);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row2952_removal_cleans_stale_credential_copy_notices() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("row2952-copy-notices-clean");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let profile = registry.create_managed("local", "codex", "Copied").unwrap();
+        let mat = ProviderAccountMaterialization {
+            profile: ProviderAccountReplicaMetadata {
+                provider_account_id: None,
+                owner_user_id: "local".into(),
+                provider: "codex".into(),
+                profile_id: profile.profile_id.clone(),
+                label: "Copied".into(),
+                origin: profile.origin,
+                is_default: false,
+            },
+            files: vec![ProviderAccountMaterializationFile {
+                relative_path: "auth.json".to_string(),
+                contents_base64: base64::engine::general_purpose::STANDARD
+                    .encode(br#"{"tokens":{"refresh_token":"r1"}}"#),
+            }],
+            generated_at_ms: 1,
+        };
+        registry
+            .record_credential_copy("local", &mat, "other-machine")
+            .unwrap();
+        assert!(!registry
+            .read_document()
+            .unwrap()
+            .credential_copy_notices
+            .is_empty());
+        let removal = registry
+            .prepare_local_removal(&config, "local", "codex", &profile.profile_id)
+            .unwrap();
+        let (_, pending) = registry
+            .begin_undoable_local_removal(&config, &removal, 1_000, || Ok((Vec::new(), Vec::new())))
+            .unwrap();
+        assert_eq!(pending.undo_remaining_ms, pending.undo_display_ms);
+        let (completed, err) = registry
+            .finish_due_account_removals_at(&config, pending.finalize_at_ms)
+            .unwrap();
+        assert!(err.is_none());
+        assert_eq!(completed.len(), 1);
+        assert!(
+            registry
+                .read_document()
+                .unwrap()
+                .credential_copy_notices
+                .is_empty(),
+            "Row 2952: finalizing removal must prune stale credential_copy_notices"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row2952_two_removals_and_one_undo_keeps_a_default() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("row2952-two-removals-undo-default");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let first = registry.create_managed("local", "codex", "First").unwrap();
+        let first = registry
+            .set_default("local", "codex", &first.profile_id)
+            .unwrap();
+        let second = registry.create_managed("local", "codex", "Second").unwrap();
+        assert!(first.is_default && !second.is_default);
+
+        // Remove non-default Second, then remove default First, then Undo Second.
+        let rem_second = registry
+            .prepare_local_removal(&config, "local", "codex", &second.profile_id)
+            .unwrap();
+        let (_, pending_second) = registry
+            .begin_undoable_local_removal(&config, &rem_second, 1_000, || {
+                Ok((Vec::new(), Vec::new()))
+            })
+            .unwrap();
+        let rem_first = registry
+            .prepare_local_removal(&config, "local", "codex", &first.profile_id)
+            .unwrap();
+        let (_, _pending_first) = registry
+            .begin_undoable_local_removal(&config, &rem_first, 1_500, || {
+                Ok((Vec::new(), Vec::new()))
+            })
+            .unwrap();
+        let undone = registry
+            .undo_local_removal("local", &pending_second.removal_id, 2_000)
+            .unwrap();
+        assert!(
+            undone.profile.is_default,
+            "Row 2952: undoing a non-default account when no other default remains must make it default"
+        );
+        let listed = registry.list("local", Some("codex")).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_default);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row2952_bootstrap_preserves_pending_fallback_agents_until_runtime_finalizer() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("row2952-bootstrap-fallback");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let trial = registry.create_managed("local", "codex", "Trial").unwrap();
+        let removal = registry
+            .prepare_local_removal(&config, "local", "codex", &trial.profile_id)
+            .unwrap();
+        let (_, pending) = registry
+            .begin_undoable_local_removal(&config, &removal, 1, || {
+                Ok((
+                    vec![PendingRemovalAgentFallback {
+                        session_id: "sess-1".into(),
+                        agent_id: "worker-a".into(),
+                        agent_label: "Worker".into(),
+                    }],
+                    vec![trial.profile_id.clone()],
+                ))
+            })
+            .unwrap();
+        drop(registry);
+
+        let reopened = ProviderAccountProfileRegistry::open(&path).unwrap();
+        // Bootstrap finish_pending_account_removals must not discard fallback_agents.
+        reopened.finish_pending_account_removals(&config).unwrap();
+        assert!(
+            reopened
+                .read_document()
+                .unwrap()
+                .removing("local", "codex", &trial.profile_id),
+            "pending removal with fallback_agents must wait for runtime finalizer"
+        );
+        // Runtime finalizer receives the CompletedLocalAccountRemoval with fallback_agents intact.
+        let (completed, err) = reopened
+            .finish_due_account_removals_at(&config, pending.finalize_at_ms.saturating_add(1))
+            .unwrap();
+        assert!(err.is_none());
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].fallback_agents.len(), 1);
+        assert_eq!(completed[0].fallback_agents[0].agent_id, "worker-a");
     }
 }
 

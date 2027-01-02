@@ -318,7 +318,11 @@ fn summarize_meta_command_response(
             "type": "UsageAlertUpdated",
             "rule": rule,
         }),
-        LocalDaemonResponse::ProviderAccountProfilesListed { profiles, .. } => serde_json::json!({
+        LocalDaemonResponse::ProviderAccountProfilesListed {
+            profiles,
+            pending_removals,
+            ..
+        } => serde_json::json!({
             "type": "ProviderAccountProfilesListed",
             "profiles": profiles.iter().map(|profile| serde_json::json!({
                 "provider": profile.provider,
@@ -329,8 +333,12 @@ fn summarize_meta_command_response(
                 "identity_summary": profile.identity_summary,
                 "plan": profile.plan,
             })).collect::<Vec<_>>(),
+            "pending_removals": pending_removals,
         }),
-        LocalDaemonResponse::ProviderAccountProfileRemoved { profile } => serde_json::json!({
+        LocalDaemonResponse::ProviderAccountProfileRemoved {
+            profile,
+            pending_removal,
+        } => serde_json::json!({
             "type": "ProviderAccountProfileRemoved",
             "profile": {
                 "provider": profile.provider,
@@ -338,6 +346,21 @@ fn summarize_meta_command_response(
                 "label": profile.label,
                 "auth_state": profile.auth_state,
             },
+            "pending_removal": pending_removal,
+        }),
+        LocalDaemonResponse::ProviderAccountProfileRemovalUndone {
+            profile,
+            already_undone,
+        } => serde_json::json!({
+            "type": "ProviderAccountProfileRemovalUndone",
+            "profile": {
+                "provider": profile.provider,
+                "profile_id": profile.profile_id,
+                "label": profile.label,
+                "is_default": profile.is_default,
+                "auth_state": profile.auth_state,
+            },
+            "already_undone": already_undone,
         }),
         LocalDaemonResponse::WorkflowCreated { workflow, .. } => serde_json::json!({
             "type": "WorkflowCreated",

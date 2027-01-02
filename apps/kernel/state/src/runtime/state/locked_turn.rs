@@ -343,6 +343,7 @@ pub fn request_waits(request: &LocalDaemonRequest) -> bool {
         | R::LinkProviderAccountProfile(_)
         | R::ImportNativeProviderAccountProfile(_)
         | R::RemoveProviderAccountProfile(_)
+        | R::UndoRemoveProviderAccountProfile(_)
         | R::DeleteProviderAccountProfileData(_)
         | R::ImportSliceProviderAuth(_)
         | R::RemoveSliceProviderAuth(_)

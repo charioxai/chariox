@@ -16,6 +16,12 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
         description: "Remove a provider account registration from this machine when idle or unsigned in.",
     },
     MetaCommandDoc {
+        name: "provider accounts undo-remove", aliases: &[], usage: "provider accounts undo-remove <removal-id>", examples: &["provider accounts undo-remove acct-rm-1798600000000-abc1234567"],
+        tags: &["provider", "account", "remove", "undo"], intents: &["undo provider account removal"], scope: "kernel",
+        mutates: true, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,
+        description: "Undo a pending local provider account removal before its Undo window expires.",
+    },
+    MetaCommandDoc {
         name: "provider accounts copy-targets", aliases: &[], usage: "provider accounts copy-targets", examples: &[],
         tags: &["provider", "account", "copy"], intents: &["find account copy target key"], scope: "kernel",
         mutates: false, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,

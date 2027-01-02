@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::provider::{AgentExecutionMode, AgentPermissionLevel};
 
@@ -430,6 +432,11 @@ pub struct RefreshProviderAccountProfileRequest {
 pub struct RemoveProviderAccountProfileRequest {
     pub provider: String,
     pub account_profile: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoRemoveProviderAccountProfileRequest {
+    pub removal_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

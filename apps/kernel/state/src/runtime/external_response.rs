@@ -501,6 +501,7 @@ response_policies! {
         ProviderAccountProfilesListed,
         ProviderAccountProfile,
         ProviderAccountProfileRemoved,
+        ProviderAccountProfileRemovalUndone,
         ProviderAccountProfileDataDeleted,
         ProviderAccountCredentialStored,
         ProviderAccountCopied,

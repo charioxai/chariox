@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Linked credentials remain usable across transfer and profile lifecycle operations.
 use super::*;
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
@@ -492,10 +494,43 @@ async fn row_1809_broken_unauthenticated_trial_bound_agent_falls_back_to_default
     )
     .await
     .expect("removing never-signed-in broken trial must succeed and fall back bound agent");
-    assert!(matches!(
-        removed,
-        LocalDaemonResponse::ProviderAccountProfileRemoved { .. }
-    ));
+    let LocalDaemonResponse::ProviderAccountProfileRemoved {
+        pending_removal, ..
+    } = removed
+    else {
+        panic!("expected ProviderAccountProfileRemoved, got {removed:?}");
+    };
+    let pending = pending_removal.expect("removal must open an Undo window");
+    // During the Undo window the bound agent is not moved for good yet.
+    let during_undo = request(
+        &router,
+        serde_json::json!({ "GetSessionState": { "session_id": session.id() } }),
+    )
+    .await
+    .expect("session state during Undo should load");
+    let LocalDaemonResponse::SessionState {
+        session: during_session,
+        ..
+    } = during_undo
+    else {
+        panic!("expected SessionState");
+    };
+    let during_agent = during_session
+        .agents()
+        .iter()
+        .find(|entry| entry.id() == agent_id)
+        .expect("agent should still exist");
+    assert_eq!(
+        during_agent.provider_account_profile(),
+        profile.profile_id,
+        "bound agent must keep its account until the Undo window expires"
+    );
+    crate::runtime::provider_account_control::finalize_due_provider_account_removals_at(
+        &router.runtime_state(),
+        pending.finalize_at_ms,
+    )
+    .await
+    .unwrap();
 
     let state = request(
         &router,
@@ -921,8 +956,23 @@ async fn local_account_removal_erases_only_its_own_vault_login_and_managed_folde
         } else {
             serde_json::json!({"RemoveProviderAccountProfile":{"provider":"claude", "account_profile":profile}})
         };
-        request(&router, remove).await.unwrap();
+        let response = request(&router, remove).await.unwrap();
         assert!(profiles.get("local", "claude", &profile).is_err());
+        if let LocalDaemonResponse::ProviderAccountProfileRemoved {
+            pending_removal: Some(pending),
+            ..
+        } = response
+        {
+            // During the Undo window local files and Vault secret stay intact until expiry.
+            assert!(secrets.vault_slot_holds_value(&slot).unwrap());
+            assert!(folder.is_dir() && descriptor.is_file());
+            crate::runtime::provider_account_control::finalize_due_provider_account_removals_at(
+                &router.runtime_state(),
+                pending.finalize_at_ms,
+            )
+            .await
+            .unwrap();
+        }
         assert!(!secrets.vault_slot_holds_value(&slot).unwrap());
         assert!(!folder.exists() && !descriptor.exists());
         assert!(profiles.get("local", "claude", &other).is_ok());
@@ -939,5 +989,810 @@ async fn local_account_removal_erases_only_its_own_vault_login_and_managed_folde
     )
     .await
     .expect("an unrelated locked Vault does not block a file-only account");
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn undo_remove_restores_account_default_files_vault_and_bound_agent_while_blocking_use() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("undo-account-remove-full");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+    let mut config =
+        DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let vault = config.private_runtime_state_root().join("fixture-vault");
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "fixture-pass",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap())),
+        4,
+    );
+    let profiles = router.provider_account_profiles.clone();
+    let primary = profiles
+        .create_managed("local", "claude", "Primary")
+        .unwrap();
+    let backup = profiles
+        .create_managed("local", "claude", "Backup")
+        .unwrap();
+    profiles
+        .set_default("local", "claude", &primary.profile_id)
+        .unwrap();
+    let credential = crate::provider::store_provider_account_credential(
+        &config,
+        "local",
+        "claude",
+        &primary.profile_id,
+        "sk-ant-oat01-SYNTHETIC-undo-test",
+        false,
+    )
+    .unwrap();
+    let folder = config
+        .account_profile_registry_path()
+        .parent()
+        .unwrap()
+        .join("provider-accounts/local/claude")
+        .join(&primary.profile_id);
+    let secrets = crate::secret::RuntimeSecretService::with_vault_config(
+        Vec::new(),
+        &config.user_config.credential_vault,
+    )
+    .unwrap();
+
+    // Remove default account -> enters Undo window (5s displayed, 7s kernel hold).
+    let removed = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "claude",
+                "account_profile": primary.profile_id,
+            }
+        }),
+    )
+    .await
+    .expect("remove should stage Undo window");
+    let LocalDaemonResponse::ProviderAccountProfileRemoved {
+        pending_removal: Some(pending),
+        ..
+    } = removed
+    else {
+        panic!("expected ProviderAccountProfileRemoved with pending_removal");
+    };
+    assert_eq!(
+        pending.undo_display_ms,
+        crate::account_profile::PROVIDER_ACCOUNT_REMOVE_UNDO_DISPLAY_MS
+    );
+    assert_eq!(
+        pending.finalize_at_ms,
+        pending.removed_at_ms + crate::account_profile::PROVIDER_ACCOUNT_REMOVE_UNDO_KERNEL_MS
+    );
+
+    // During Undo: hidden from list, visible in pending_removals, unusable by get(), files+Vault intact.
+    let listed = request(
+        &router,
+        serde_json::json!({ "ListProviderAccountProfiles": { "provider": "claude" } }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::ProviderAccountProfilesListed {
+        profiles: listed_profiles,
+        pending_removals,
+        ..
+    } = listed
+    else {
+        panic!("expected ProviderAccountProfilesListed");
+    };
+    assert!(listed_profiles
+        .iter()
+        .all(|p| p.profile_id != primary.profile_id));
+    assert_eq!(pending_removals.len(), 1);
+    assert_eq!(pending_removals[0].removal_id, pending.removal_id);
+    let get_err = profiles
+        .get("local", "claude", &primary.profile_id)
+        .expect_err("account must not be usable while Undo is open");
+    assert!(
+        get_err.to_string().contains("being removed"),
+        "expected plain removal refusal, got: {get_err}"
+    );
+    assert!(folder.is_dir());
+    assert!(secrets
+        .vault_slot_holds_value(&credential.credential_id)
+        .unwrap());
+
+    // Undo restores the account, restores its Default flag, and keeps files + Vault intact.
+    let undone = request(
+        &router,
+        serde_json::json!({
+            "UndoRemoveProviderAccountProfile": {
+                "removal_id": pending.removal_id,
+            }
+        }),
+    )
+    .await
+    .expect("Undo inside window must succeed");
+    let LocalDaemonResponse::ProviderAccountProfileRemovalUndone {
+        profile: restored,
+        already_undone,
+    } = undone
+    else {
+        panic!("expected ProviderAccountProfileRemovalUndone");
+    };
+    assert!(!already_undone);
+    assert_eq!(restored.profile_id, primary.profile_id);
+    assert!(restored.is_default, "Undo must restore default selection");
+    assert!(
+        !profiles
+            .get("local", "claude", &backup.profile_id)
+            .unwrap()
+            .is_default,
+        "temporarily promoted backup default must be demoted on Undo"
+    );
+    assert!(folder.is_dir());
+    assert!(secrets
+        .vault_slot_holds_value(&credential.credential_id)
+        .unwrap());
+
+    // Bound idle failed-trial agent: not moved during Undo, message attempt refuses cleanly,
+    // and Undo keeps the agent on its original account with no fallback notice.
+    let trial = profiles
+        .create_managed("local", "codex", "TrialUndo")
+        .unwrap();
+    let created = request(
+        &router,
+        serde_json::json!({
+            "CreateSession": root.session_request()
+                .with_alias("UndoRoom")
+                .with_agent_defaults(
+                    crate::session::SessionAgentDefaults::new("codex")
+                        .with_account_profile(&trial.profile_id)
+                )
+        }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::SessionCreated { session, .. } = created else {
+        panic!("expected SessionCreated");
+    };
+    let agent_id = session.agents()[0].id().to_string();
+    let trial_removed = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": trial.profile_id,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::ProviderAccountProfileRemoved {
+        pending_removal: Some(trial_pending),
+        ..
+    } = trial_removed
+    else {
+        panic!("expected pending_removal for trial account");
+    };
+    assert_eq!(
+        router
+            .runtime_state()
+            .agent(&agent_id)
+            .unwrap()
+            .provider_account_profile(),
+        trial.profile_id,
+        "agent must not move to default before Undo expires"
+    );
+    let resolve_during_undo = profiles.resolve_environment("local", "codex", &trial.profile_id);
+    assert!(resolve_during_undo
+        .expect_err("launch resolution during Undo must fail cleanly")
+        .to_string()
+        .contains("being removed"));
+    request(
+        &router,
+        serde_json::json!({
+            "UndoRemoveProviderAccountProfile": {
+                "removal_id": trial_pending.removal_id,
+            }
+        }),
+    )
+    .await
+    .expect("Undo must restore trial account and keep agent binding");
+    assert_eq!(
+        router
+            .runtime_state()
+            .agent(&agent_id)
+            .unwrap()
+            .provider_account_profile(),
+        trial.profile_id
+    );
+    assert!(
+        router
+            .runtime_state()
+            .agent_notices_for_test(session.id(), &agent_id)
+            .is_empty(),
+        "Undo must not post a removal fallback notice"
+    );
+    assert!(profiles.get("local", "codex", &trial.profile_id).is_ok());
+
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn undo_remove_double_press_and_concurrent_page_plus_agent_undo_are_idempotent() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("undo-account-remove-race");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let profile = router
+        .provider_account_profiles
+        .create_managed("local", "codex", "RaceAccount")
+        .unwrap();
+    let removed = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::ProviderAccountProfileRemoved {
+        pending_removal: Some(pending),
+        ..
+    } = removed
+    else {
+        panic!("expected pending removal");
+    };
+
+    // Concurrent Undo from a second open page and from an agent command at the exact same time.
+    let agent_tokens = crate::runtime::metaagent_command_registry::tokenize_command(&format!(
+        "provider accounts undo-remove {}",
+        pending.removal_id
+    ))
+    .expect("agent undo-remove command must tokenize");
+    let agent_req =
+        crate::runtime::router::meta_runtime_command::account_copy_request(&agent_tokens)
+            .expect("agent undo-remove command must parse");
+    let mut agent_cmd = KernelCommand::from_local_request(
+        format!("agent-undo-{}", rand::random::<u64>()),
+        None,
+        None,
+        &agent_req,
+    );
+    agent_cmd.caller = router
+        .local_terminal_caller(
+            crate::runtime::command::KernelCommandSource::LocalIpc,
+            "agent-undo",
+        )
+        .await;
+    let (page_res, agent_res) = tokio::join!(
+        request(
+            &router,
+            serde_json::json!({
+                "UndoRemoveProviderAccountProfile": {
+                    "removal_id": pending.removal_id,
+                }
+            }),
+        ),
+        router.dispatch(agent_cmd, agent_req)
+    );
+    let LocalDaemonResponse::ProviderAccountProfileRemovalUndone {
+        profile: p1,
+        already_undone: a1,
+    } = page_res.expect("page Undo must succeed")
+    else {
+        panic!("expected ProviderAccountProfileRemovalUndone from page");
+    };
+    let LocalDaemonResponse::ProviderAccountProfileRemovalUndone {
+        profile: p2,
+        already_undone: a2,
+    } = agent_res.expect("agent Undo must succeed")
+    else {
+        panic!("expected ProviderAccountProfileRemovalUndone from agent");
+    };
+    assert_eq!(p1.profile_id, profile.profile_id);
+    assert_eq!(p2.profile_id, profile.profile_id);
+    assert_ne!(
+        a1, a2,
+        "exactly one concurrent Undo must win and the other be idempotent"
+    );
+
+    // Pressing Undo a second/third time on the same removal_id stays idempotent.
+    let repeat = request(
+        &router,
+        serde_json::json!({
+            "UndoRemoveProviderAccountProfile": {
+                "removal_id": pending.removal_id,
+            }
+        }),
+    )
+    .await
+    .expect("repeated Undo press must be idempotent");
+    assert!(matches!(
+        repeat,
+        LocalDaemonResponse::ProviderAccountProfileRemovalUndone {
+            already_undone: true,
+            ..
+        }
+    ));
+    let listed = router
+        .provider_account_profiles
+        .list("local", Some("codex"))
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|entry| entry.profile_id == profile.profile_id)
+            .count(),
+        1,
+        "concurrent and repeated Undos must never duplicate the profile"
+    );
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_undo_remove_again_uses_new_marks_and_rejects_stale_undo_id() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("undo-account-remove-again");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap())),
+        4,
+    );
+    let profile = router
+        .provider_account_profiles
+        .create_managed("local", "codex", "AgainAccount")
+        .unwrap();
+    let folder = config
+        .account_profile_registry_path()
+        .parent()
+        .unwrap()
+        .join("provider-accounts/local/codex")
+        .join(&profile.profile_id);
+
+    let first = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::ProviderAccountProfileRemoved {
+        pending_removal: Some(first_pending),
+        ..
+    } = first
+    else {
+        panic!("expected first pending removal");
+    };
+    request(
+        &router,
+        serde_json::json!({
+            "UndoRemoveProviderAccountProfile": {
+                "removal_id": first_pending.removal_id,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Removing again gets a brand-new removal_id and fresh marks.
+    let second = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::ProviderAccountProfileRemoved {
+        pending_removal: Some(second_pending),
+        ..
+    } = second
+    else {
+        panic!("expected second pending removal");
+    };
+    assert_ne!(
+        first_pending.removal_id, second_pending.removal_id,
+        "re-removing after Undo must generate a new removal id"
+    );
+
+    // Stale first removal_id must NOT undo the second removal or pretend already_undone.
+    request(
+        &router,
+        serde_json::json!({
+            "UndoRemoveProviderAccountProfile": {
+                "removal_id": first_pending.removal_id,
+            }
+        }),
+    )
+    .await
+    .expect_err("stale removal_id from before Undo must not cancel the second removal");
+
+    // Restart before finalize_at_ms preserves the Undo window; finalizing at deadline deletes.
+    let reopened = crate::account_profile::ProviderAccountProfileRegistry::open(
+        config.account_profile_registry_path(),
+    )
+    .unwrap();
+    let (early_done, early_err) = reopened
+        .finish_due_account_removals_at(&config, second_pending.removed_at_ms + 1_000)
+        .unwrap();
+    assert!(early_done.is_empty() && early_err.is_none());
+    assert!(
+        folder.is_dir(),
+        "restart before Undo expiry must not delete files"
+    );
+
+    crate::runtime::provider_account_control::finalize_due_provider_account_removals_at(
+        &router.runtime_state(),
+        second_pending.finalize_at_ms,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !folder.exists(),
+        "folder must be deleted once Undo window expires"
+    );
+    let late_undo = request(
+        &router,
+        serde_json::json!({
+            "UndoRemoveProviderAccountProfile": {
+                "removal_id": second_pending.removal_id,
+            }
+        }),
+    )
+    .await
+    .expect_err("Undo after finalization must be refused");
+    assert!(
+        late_undo.to_string().contains("already finished"),
+        "expected finished refusal, got: {late_undo}"
+    );
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn undo_remove_restart_after_expiry_falls_back_bound_idle_trial_agent_to_default() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("undo-remove-restart-after-expiry");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+
+    let (session_id, agent_id, profile_id, folder) = {
+        let router = CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(
+                crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
+            )),
+            4,
+        );
+        let profile = router
+            .provider_account_profiles
+            .create_managed("local", "codex", "broken-trial-restart")
+            .unwrap();
+        let folder = config
+            .account_profile_registry_path()
+            .parent()
+            .unwrap()
+            .join("provider-accounts/local/codex")
+            .join(&profile.profile_id);
+        assert!(folder.is_dir());
+
+        let created = request(
+            &router,
+            serde_json::json!({
+                "CreateSession": root.session_request()
+                    .with_alias("RestartFallback")
+                    .with_agent_defaults(
+                        crate::session::SessionAgentDefaults::new("codex")
+                            .with_account_profile(&profile.profile_id)
+                    )
+            }),
+        )
+        .await
+        .expect("session bound to broken trial should be created");
+        let LocalDaemonResponse::SessionCreated { session, .. } = created else {
+            panic!("expected SessionCreated");
+        };
+        let session_id = session.id().to_string();
+        let agent_id = session.agents()[0].id().to_string();
+
+        let removed = request(
+            &router,
+            serde_json::json!({
+                "RemoveProviderAccountProfile": {
+                    "provider": "codex",
+                    "account_profile": profile.profile_id,
+                }
+            }),
+        )
+        .await
+        .expect("removing never-signed-in trial must open an Undo window");
+        assert!(matches!(
+            removed,
+            LocalDaemonResponse::ProviderAccountProfileRemoved {
+                pending_removal: Some(_),
+                ..
+            }
+        ));
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+        (session_id, agent_id, profile.profile_id, folder)
+    };
+
+    // Simulate kernel downtime past the Undo deadline before rebooting.
+    let registry_path = config.account_profile_registry_path();
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&registry_path).unwrap()).unwrap();
+    for entry in raw["pending_account_removals"].as_array_mut().unwrap() {
+        if let Some(undo) = entry
+            .get_mut("undo")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            undo.insert("finalize_at_ms".to_string(), serde_json::json!(1_u64));
+        }
+    }
+    std::fs::write(&registry_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    // Real DaemonApp::bootstrap + router composition after expiry must finish local deletion
+    // AND reconcile the bound idle agent onto default.
+    let expected_notice = {
+        let router = CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(
+                crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
+            )),
+            4,
+        );
+        assert!(
+            !folder.exists(),
+            "local managed folder must be deleted on bootstrap after Undo expiry"
+        );
+        let state = request(
+            &router,
+            serde_json::json!({ "GetSessionState": { "session_id": session_id } }),
+        )
+        .await
+        .expect("session state after restart should load");
+        let LocalDaemonResponse::SessionState { session, .. } = state else {
+            panic!("expected SessionState");
+        };
+        let agent = session
+            .agents()
+            .iter()
+            .find(|entry| entry.id() == agent_id)
+            .expect("restored agent should exist");
+        assert_eq!(
+            agent.provider_account_profile(),
+            "default",
+            "restarting after Undo expiry must move the bound idle agent off {profile_id} onto default"
+        );
+        let expected_notice = format!(
+            "Account \"broken-trial-restart\" could not sign in and was removed. {} now uses the default Codex account.",
+            agent.alias().unwrap_or(agent.id())
+        );
+        let notices = router
+            .runtime_state()
+            .agent_notices_for_test(&session_id, &agent_id);
+        assert!(
+            notices.contains(&expected_notice),
+            "expected fallback notice {expected_notice:?}, got {notices:?}"
+        );
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+        expected_notice
+    };
+
+    // A subsequent restart must not duplicate the fallback notice.
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let notices = router
+        .runtime_state()
+        .agent_notices_for_test(&session_id, &agent_id);
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|entry| entry.as_str() == expected_notice.as_str())
+            .count(),
+        1,
+        "acknowledged fallback cleanup must not duplicate notices across restarts: {notices:?}"
+    );
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn undo_remove_keeps_account_names_unique_across_rename_and_create() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("undo-remove-unique-names");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let work = router
+        .provider_account_profiles
+        .create_managed("local", "codex", "Work")
+        .unwrap();
+    let personal = router
+        .provider_account_profiles
+        .create_managed("local", "codex", "Personal")
+        .unwrap();
+
+    let removed = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": work.profile_id,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::ProviderAccountProfileRemoved {
+        pending_removal: Some(pending),
+        ..
+    } = removed
+    else {
+        panic!("expected pending removal");
+    };
+
+    // During the Undo window, another account cannot take the removed account's name.
+    let rename_err = request(
+        &router,
+        serde_json::json!({
+            "RenameProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": personal.profile_id,
+                "label": "Work",
+            }
+        }),
+    )
+    .await
+    .expect_err("renaming another account to a pending-removal label must be refused");
+    assert_eq!(
+        crate::transport::kernel_protocol::map_kernel_error(&rename_err).code,
+        "provider_account_name_taken",
+        "unexpected rename error: {rename_err}"
+    );
+    let rename_ci_err = request(
+        &router,
+        serde_json::json!({
+            "RenameProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": personal.profile_id,
+                "label": "work",
+            }
+        }),
+    )
+    .await
+    .expect_err("case-insensitive rename to a pending-removal label must be refused");
+    assert_eq!(
+        crate::transport::kernel_protocol::map_kernel_error(&rename_ci_err).code,
+        "provider_account_name_taken",
+        "unexpected case-insensitive rename error: {rename_ci_err}"
+    );
+    let create_err = request(
+        &router,
+        serde_json::json!({
+            "CreateProviderAccountProfile": {
+                "provider": "codex",
+                "label": "Work",
+            }
+        }),
+    )
+    .await
+    .expect_err("creating a new account with a pending-removal label must be refused");
+    assert_eq!(
+        crate::transport::kernel_protocol::map_kernel_error(&create_err).code,
+        "provider_account_name_taken",
+        "unexpected create error: {create_err}"
+    );
+
+    // Undo restores Work cleanly with unique name resolution.
+    let undone = request(
+        &router,
+        serde_json::json!({
+            "UndoRemoveProviderAccountProfile": {
+                "removal_id": pending.removal_id,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        undone,
+        LocalDaemonResponse::ProviderAccountProfileRemovalUndone {
+            already_undone: false,
+            ..
+        }
+    ));
+    let resolved = request(
+        &router,
+        serde_json::json!({
+            "GetProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": "Work",
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::ProviderAccountProfile { profile } = resolved else {
+        panic!("expected ProviderAccountProfile");
+    };
+    assert_eq!(profile.profile_id, work.profile_id);
+    assert_eq!(profile.label, "Work");
+
+    // Once a removal expires and finalizes, the name is free to reuse.
+    let removed_again = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": work.profile_id,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::ProviderAccountProfileRemoved {
+        pending_removal: Some(second_pending),
+        ..
+    } = removed_again
+    else {
+        panic!("expected second pending removal");
+    };
+    crate::runtime::provider_account_control::finalize_due_provider_account_removals_at(
+        &router.runtime_state(),
+        second_pending.finalize_at_ms,
+    )
+    .await
+    .unwrap();
+    let renamed = request(
+        &router,
+        serde_json::json!({
+            "RenameProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": personal.profile_id,
+                "label": "Work",
+            }
+        }),
+    )
+    .await
+    .expect("after removal finalizes, another account may take the freed name");
+    let LocalDaemonResponse::ProviderAccountProfile { profile: renamed } = renamed else {
+        panic!("expected ProviderAccountProfile");
+    };
+    assert_eq!(renamed.profile_id, personal.profile_id);
+    assert_eq!(renamed.label, "Work");
     router.runtime_state().shutdown_cleanup().await.unwrap();
 }

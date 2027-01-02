@@ -6,7 +6,7 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { createStore, setProviderRegistry, type OutlineKernel } from "@chariox/terminal-domain"
-import { providerAccountsResource, ProviderAccountsRegistry } from "@chariox/terminal-domain/provider-accounts"
+import { providerAccountRemovalsResource, providerAccountsResource, ProviderAccountsRegistry } from "@chariox/terminal-domain/provider-accounts"
 import { Accounts } from "./settings-accounts.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
@@ -193,7 +193,7 @@ test("row 2512: entry without a sign-in (unknown auth_state) shows inline Sign i
   await act(async () => { removeOption.click() })
   await settle()
   assert.equal(document.querySelector("[data-remove-account] .settings-account-hint")?.textContent,
-    "Chariox deletes the sign-in and account folder it manages here. Linked folders and copies on other machines stay.")
+    "Chariox removes this account from this machine and deletes its local sign-in and managed folder after a short Undo window. Linked folders and copies on other machines stay.")
   await act(async () => { document.querySelector<HTMLButtonElement>('[data-remove-account] .settings-account-remove')!.click() })
   await settle()
   assert.equal(
@@ -293,5 +293,112 @@ test("row 2585: expired and error rows keep inline Sign in while authenticated o
       true,
       `${authState} row must render an inline Sign in button`,
     )
+  }
+})
+
+test("removing an account shows an inline Undo row in its provider section and Undo restores it on both open pages", async t => {
+  setProviderRegistry([{ id: "codex", display_name: "Codex", backends: [], hosts_third_party_models: false }])
+  let profiles: Record<string, unknown>[] = [
+    { owner_user_id: "owner", provider: "codex", profile_id: "primary", label: "Primary", origin: "chariox_created", is_default: true, auth_state: "authenticated" },
+    { owner_user_id: "owner", provider: "codex", profile_id: "spare", label: "Spare", origin: "chariox_created", is_default: false, auth_state: "authenticated" },
+  ]
+  let pendingRemovals: Record<string, unknown>[] = []
+  let removedProfile: Record<string, unknown> | null = null
+  const listeners: Array<{ readonly name: string; readonly push: (v: unknown) => void }> = []
+  const sent: Record<string, unknown>[] = []
+  const pushAll = () => {
+    for (const listener of listeners) {
+      if (listener.name === providerAccountsResource.name) listener.push(providerAccountsResource.sanitize({ profiles }))
+      if (listener.name === providerAccountRemovalsResource.name) listener.push(providerAccountRemovalsResource.sanitize({ pending_removals: pendingRemovals }))
+    }
+  }
+  const makeRegistry = () => new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1145 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      const entry = { name: resource.name, push: onValue }
+      listeners.push(entry)
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles }))
+      if (resource.name === providerAccountRemovalsResource.name) onValue(resource.sanitize({ pending_removals: pendingRemovals }))
+      return () => { const i = listeners.indexOf(entry); if (i >= 0) listeners.splice(i, 1) }
+    }) as never,
+    requestKernel: (async (_kernel: unknown, request: Record<string, unknown>) => {
+      sent.push(request)
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles, pending_removals: pendingRemovals } }
+      if ("RemoveProviderAccountProfile" in request) {
+        const req = request.RemoveProviderAccountProfile as { provider: string; account_profile: string }
+        const idx = profiles.findIndex(p => p.provider === req.provider && p.profile_id === req.account_profile)
+        removedProfile = profiles.splice(idx, 1)[0]!
+        const now = Date.now()
+        const pending = {
+          removal_id: "acct-rm-ui-1",
+          provider: req.provider,
+          profile_id: req.account_profile,
+          label: String(removedProfile.label),
+          removed_at_ms: now,
+          undo_display_ms: 5_000,
+          undo_display_until_ms: now + 5_000,
+          finalize_at_ms: now + 7_000,
+        }
+        pendingRemovals = [pending]
+        queueMicrotask(pushAll)
+        return { ProviderAccountProfileRemoved: { profile: removedProfile, pending_removal: pending } }
+      }
+      if ("UndoRemoveProviderAccountProfile" in request) {
+        const req = request.UndoRemoveProviderAccountProfile as { removal_id: string }
+        assert.equal(req.removal_id, "acct-rm-ui-1")
+        const alreadyUndone = pendingRemovals.length === 0
+        pendingRemovals = []
+        if (removedProfile && !profiles.some(p => p.profile_id === removedProfile!.profile_id)) {
+          profiles = [...profiles, removedProfile]
+        }
+        queueMicrotask(pushAll)
+        return { ProviderAccountProfileRemovalUndone: { profile: removedProfile, already_undone: alreadyUndone } }
+      }
+      return {}
+    }) as never,
+  })
+
+  const reg1 = makeRegistry()
+  const reg2 = makeRegistry()
+  const host1 = document.body.appendChild(document.createElement("div"))
+  const host2 = document.body.appendChild(document.createElement("div"))
+  const root1 = createRoot(host1)
+  const root2 = createRoot(host2)
+  t.after(async () => {
+    await act(async () => { root1.unmount(); root2.unmount() })
+    reg1.close(); reg2.close()
+    host1.remove(); host2.remove()
+  })
+  await act(async () => {
+    root1.render(<Accounts services={{ registry: reg1, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />)
+    root2.render(<Accounts services={{ registry: reg2, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />)
+  })
+  await settle()
+
+  // Remove Spare from page 1.
+  await act(async () => { host1.querySelector<HTMLButtonElement>('[data-settings-account="spare"] [data-action="account-options"]')!.click() })
+  await settle()
+  await act(async () => { document.querySelector<HTMLButtonElement>('[data-account-action="remove"]')!.click() })
+  await settle()
+  await act(async () => { document.querySelector<HTMLButtonElement>('[data-remove-account] .settings-account-remove')!.click() })
+  await settle()
+
+  // Both open pages show the inline Undo row inside the Codex section (no new box).
+  for (const [label, host] of [["page 1", host1], ["page 2", host2]] as const) {
+    const codexGroup = host.querySelector('[data-account-provider="codex"]')!
+    const pendingRow = codexGroup.querySelector('[data-pending-account-removal="acct-rm-ui-1"]')
+    assert.ok(pendingRow, `${label} must show inline Undo row inside its provider section`)
+    assert.match(pendingRow.textContent ?? "", /Removed Spare/)
+    assert.equal(codexGroup.querySelector('[data-settings-account="spare"]'), null)
+  }
+
+  // Undo from page 2 restores the account on both open pages.
+  await act(async () => { host2.querySelector<HTMLButtonElement>('[data-pending-account-removal="acct-rm-ui-1"] [data-action="undo-remove-account"]')!.click() })
+  await settle()
+  assert.equal(sent.some(req => "UndoRemoveProviderAccountProfile" in req), true)
+  for (const [label, host] of [["page 1", host1], ["page 2", host2]] as const) {
+    assert.equal(host.querySelector('[data-pending-account-removal="acct-rm-ui-1"]'), null, `${label} Undo row vanishes after Undo`)
+    assert.ok(host.querySelector('[data-settings-account="spare"]'), `${label} restores Spare row`)
   }
 })

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: coordinator-allocated 534/142 catalog contract.
 use super::*;
 #[test]
@@ -18,7 +20,7 @@ fn client_catalog_revisions_534_142_are_versioned_and_hashed() {
                     .as_bytes()
             )
         ),
-        "0cd6edad2df98529108c7c2091368bd8ebc2b0755d63d3d8676c91019c86a8ff"
+        "608278dc6ab4f9341b14a929889da2ee512f93945fdb5a255371bb7295046c86"
     );
     let request =
         LocalDaemonRequest::GetClientCatalogRevisions(crate::local::GetProviderCatalogRequest {

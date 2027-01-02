@@ -1006,6 +1006,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::SetDefaultProviderAccountProfile(_) => "provider_account.default.set",
         LocalDaemonRequest::RefreshProviderAccountProfile(_) => "provider_account.refresh",
         LocalDaemonRequest::RemoveProviderAccountProfile(_) => "provider_account.remove",
+        LocalDaemonRequest::UndoRemoveProviderAccountProfile(_) => "provider_account.remove.undo",
         LocalDaemonRequest::DeleteProviderAccountProfileData(_) => "provider_account.data.delete",
         LocalDaemonRequest::InstallMcpServer(_) => "mcp.install",
         LocalDaemonRequest::UpdateMcpServer(_) => "mcp.update",

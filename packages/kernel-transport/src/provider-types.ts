@@ -35,6 +35,19 @@ export interface ProviderAccountIdentity {
   readonly label: string
 }
 
+/** Public, value-free description of a local account removal currently in its Undo window. */
+export interface PendingProviderAccountRemoval {
+  readonly removal_id: string
+  readonly provider: string
+  readonly profile_id: string
+  readonly label: string
+  readonly removed_at_ms: number
+  readonly undo_display_ms: number
+  readonly undo_display_until_ms: number
+  readonly undo_remaining_ms?: number
+  readonly finalize_at_ms: number
+}
+
 export type ProviderAccountProfile = ProviderAccountIdentity & {
   readonly owner_user_id: string
   readonly origin: "default" | "chariox_created" | "linked"

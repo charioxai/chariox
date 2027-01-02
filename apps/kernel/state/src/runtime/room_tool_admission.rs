@@ -128,6 +128,7 @@ pub fn command(tokens: &[String]) -> Result<(), DaemonError> {
                         v.as_str(),
                         "list"
                             | "remove"
+                            | "undo-remove"
                             | "copy-offers"
                             | "copy-targets"
                             | "copy-from"

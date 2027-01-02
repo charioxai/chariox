@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: local metadata only; provider CLIs own the credential state.
 use super::*;
 
@@ -9,6 +11,12 @@ pub struct CredentialCopyNotice {
     source_machine: String,
     #[serde(default)]
     notified_machines: Vec<String>,
+}
+
+impl CredentialCopyNotice {
+    pub(super) fn matches_profile(&self, owner: &str, provider: &str, profile_id: &str) -> bool {
+        self.owner_user_id == owner && self.provider == provider && self.profile_id == profile_id
+    }
 }
 
 /// Source side of a copy: this profile's login was handed to another machine.

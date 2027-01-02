@@ -360,6 +360,11 @@ fn account_copy_commands_keep_pinned_identity_and_operation() {
         LocalDaemonRequest::RemoveProviderAccountProfile(req)
             if req.provider == "antigravity" && req.account_profile == "empty-entry"
     ));
+    assert!(matches!(
+        parse("provider accounts undo-remove acct-rm-1").unwrap(),
+        LocalDaemonRequest::UndoRemoveProviderAccountProfile(req)
+            if req.removal_id == "acct-rm-1"
+    ));
 }
 
 #[test]
@@ -371,6 +376,7 @@ fn account_copy_commands_are_discovered_and_admitted() {
         "provider accounts list",
         "provider accounts list antigravity",
         "provider accounts remove antigravity empty-entry",
+        "provider accounts undo-remove acct-rm-1",
         "provider accounts copy-offers",
         "provider accounts copy-targets",
         "provider accounts copy-from opencode work source key operation",

@@ -366,7 +366,7 @@ export class FakeKernel implements KernelLink {
     if (("SyncPersonDoc" in request || "ReadPersonAsset" in request || "WritePersonAsset" in request) && this.personDoc) { this.requests.push(request); return this.personDoc.handle(request) as T }
     const answered = await this.respond<T>(request)
     // The kernel signals its resource feed after a request that changes a watched resource.
-    if (/^(OwnerVault|CreateCredentialVault|UnlockCredentialVault|LockCredentialVault|UpsertCredential|RemoveCredential|SetDefaultProviderAccountProfile|RenameProviderAccountProfile|RemoveProviderAccountProfile|CopyProviderAccountFromKernel|UninstallApp|RestoreSession)$/.test(Object.keys(request)[0] ?? "")) queueMicrotask(() => { void this.pushResources() })
+    if (/^(OwnerVault|CreateCredentialVault|UnlockCredentialVault|LockCredentialVault|UpsertCredential|RemoveCredential|SetDefaultProviderAccountProfile|RenameProviderAccountProfile|RemoveProviderAccountProfile|UndoRemoveProviderAccountProfile|CopyProviderAccountFromKernel|UninstallApp|RestoreSession)$/.test(Object.keys(request)[0] ?? "")) queueMicrotask(() => { void this.pushResources() })
     return answered
   }
   private async respond<T>(request: KernelRequest): Promise<T> {

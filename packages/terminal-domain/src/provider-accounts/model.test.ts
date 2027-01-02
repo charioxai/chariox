@@ -251,3 +251,100 @@ test("MP-08 / MP-09 / MP-10 / MP-11 sign-in input classifies every account refus
     await assert.rejects(h.model.loginInput("login-1", btoa("abc123#def456\r")), { message: expected })
   }
 })
+
+test("removing an account starts the Undo window from the kernel answer and undoRemove restores it", async () => {
+  const h = harness()
+  let profiles = [profile("one", "codex", true), profile("two", "codex", false)]
+  let pendingRemovals: Record<string, unknown>[] = []
+  let removedProfile: typeof profiles[number] | null = null
+  const requests: Record<string, unknown>[] = []
+  h.port.send = async request => {
+    const r = request as Record<string, Record<string, string>>
+    requests.push(r)
+    if ("ListProviderAccountProfiles" in r) return { ProviderAccountProfilesListed: { profiles, pending_removals: pendingRemovals } }
+    if ("RemoveProviderAccountProfile" in r) {
+      const target = profiles.find(p => p.profile_id === r.RemoveProviderAccountProfile!.account_profile)!
+      removedProfile = target
+      profiles = profiles.filter(p => p !== target)
+      const now = Date.now()
+      const pending = {
+        removal_id: "acct-rm-test-1",
+        provider: target.provider,
+        profile_id: target.profile_id,
+        label: target.label,
+        removed_at_ms: now,
+        undo_display_ms: 5_000,
+        undo_display_until_ms: now + 5_000,
+        finalize_at_ms: now + 7_000,
+      }
+      pendingRemovals = [pending]
+      return { ProviderAccountProfileRemoved: { profile: target, pending_removal: pending } }
+    }
+    if ("UndoRemoveProviderAccountProfile" in r) {
+      assert.equal(r.UndoRemoveProviderAccountProfile!.removal_id, "acct-rm-test-1")
+      pendingRemovals = []
+      if (removedProfile && !profiles.some(p => p.profile_id === removedProfile!.profile_id)) {
+        profiles = [...profiles, removedProfile]
+      }
+      return { ProviderAccountProfileRemovalUndone: { profile: removedProfile!, already_undone: false } }
+    }
+    throw Error(`unexpected request ${JSON.stringify(r)}`)
+  }
+  await h.model.refresh()
+  const before = Date.now()
+  const pending = await h.model.remove(profile("two"))
+  assert.ok(pending)
+  assert.equal(pending.removalId, "acct-rm-test-1")
+  assert.equal(pending.displayMs, 5_000)
+  assert.ok(pending.displayUntilMs >= before + 4_900 && pending.displayUntilMs <= Date.now() + 5_100)
+  assert.equal(h.model.state.get().pendingRemovals.length, 1)
+  assert.deepEqual(idsOf(h, "codex").map(a => a.identity.profile_id), ["one"])
+
+  await h.model.undoRemove("acct-rm-test-1")
+  assert.equal(h.model.state.get().pendingRemovals.length, 0)
+  assert.deepEqual(idsOf(h, "codex").map(a => a.identity.profile_id), ["one", "two"])
+  assert.ok(requests.some(r => "UndoRemoveProviderAccountProfile" in r))
+})
+
+test("showPendingRemovals syncs Undo rows from the kernel resource feed for a second open page", () => {
+  const h = harness()
+  const now = Date.now()
+  h.model.showPendingRemovals([{
+    removal_id: "acct-rm-feed-1",
+    provider: "claude",
+    profile_id: "work",
+    label: "Work",
+    removed_at_ms: now - 1_000,
+    undo_display_ms: 5_000,
+    undo_display_until_ms: now + 4_000,
+    finalize_at_ms: now + 6_000,
+  }])
+  const entries = h.model.state.get().pendingRemovals
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0]!.removalId, "acct-rm-feed-1")
+  assert.ok(entries[0]!.displayUntilMs <= Date.now() + 5_000)
+
+  h.model.showPendingRemovals([])
+  assert.equal(h.model.state.get().pendingRemovals.length, 0)
+})
+
+test("row 2952: showPendingRemovals uses undo_remaining_ms so a skewed server clock never hides Undo", () => {
+  const h = harness()
+  const now = Date.now()
+  // Server clock is 1 hour behind client Date.now(), so undo_display_until_ms < now,
+  // while server-computed undo_remaining_ms reports 4000ms remaining.
+  h.model.showPendingRemovals([{
+    removal_id: "acct-rm-skew-1",
+    provider: "claude",
+    profile_id: "work",
+    label: "Work",
+    removed_at_ms: now - 3_601_000,
+    undo_display_ms: 5_000,
+    undo_display_until_ms: now - 3_596_000,
+    undo_remaining_ms: 4_000,
+    finalize_at_ms: now - 3_594_000,
+  }])
+  const entries = h.model.state.get().pendingRemovals
+  assert.equal(entries.length, 1)
+  assert.ok(entries[0]!.displayUntilMs >= now + 3_500 && entries[0]!.displayUntilMs <= Date.now() + 4_500)
+})

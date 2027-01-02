@@ -548,9 +548,20 @@ pub enum LocalDaemonResponse {
         profiles: Vec<crate::account_profile::ProviderAccountProfile>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         copies: Vec<crate::provider_account_copy::ProviderAccountCopyProgress>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_removals: Vec<crate::account_profile::PendingProviderAccountRemoval>,
     },
     ProviderAccountProfile { profile: crate::account_profile::ProviderAccountProfile, },
-    ProviderAccountProfileRemoved { profile: crate::account_profile::ProviderAccountProfile, },
+    ProviderAccountProfileRemoved {
+        profile: crate::account_profile::ProviderAccountProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_removal: Option<crate::account_profile::PendingProviderAccountRemoval>,
+    },
+    ProviderAccountProfileRemovalUndone {
+        profile: crate::account_profile::ProviderAccountProfile,
+        #[serde(default)]
+        already_undone: bool,
+    },
     ProviderAccountProfileDataDeleted { profile: crate::account_profile::ProviderAccountProfile, },
     ProviderAccountCopyOffers {
         offers: Vec<crate::provider_account_copy::ProviderAccountCopyOffer>,

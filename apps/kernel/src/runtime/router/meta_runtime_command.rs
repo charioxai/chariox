@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::agent::GitWorktreePlacement;
 use crate::attachment::ClientCapabilityLevel;
 use crate::error::DaemonError;
@@ -32,6 +34,8 @@ mod goal;
 mod kernel_identity;
 mod own_schedule;
 mod provider_accounts;
+#[cfg(test)]
+pub(in crate::runtime::router) use provider_accounts::account_copy_request;
 mod reach_lists;
 mod request;
 mod result;

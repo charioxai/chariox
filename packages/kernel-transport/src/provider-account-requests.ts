@@ -60,6 +60,10 @@ export function removeProviderAccountProfileRequest(provider: string, accountPro
   return { RemoveProviderAccountProfile: { provider, account_profile: accountProfile } }
 }
 
+export function undoRemoveProviderAccountProfileRequest(removalId: string) {
+  return { UndoRemoveProviderAccountProfile: { removal_id: removalId } }
+}
+
 export function deleteProviderAccountProfileDataRequest(provider: string, accountProfile: string) {
   return {
     DeleteProviderAccountProfileData: {

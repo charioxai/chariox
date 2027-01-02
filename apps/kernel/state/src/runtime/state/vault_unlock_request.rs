@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The owner's session-less Vault unlock, and the one counted check every way
 //! of presenting the Vault passphrase goes through.
 use super::runtime_vault_unlock_state::{expand_vault_path, vault_unlock_request_lock};
@@ -303,14 +305,14 @@ impl KernelRuntimeState {
             crate::secret::clear_vault_secret_process_cache()?;
             return Err(error);
         }
-        let registry = self.provider_account_profile_registry().clone();
-        let config = self.config_snapshot().await;
-        match tokio::task::spawn_blocking(move || registry.finish_pending_account_removals(&config))
+        if let Err(error) =
+            crate::runtime::provider_account_control::finalize_due_provider_account_removals_at(
+                self,
+                crate::session::unix_epoch_ms(),
+            )
             .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "A removed account still needs local cleanup"),
-            Err(error) => tracing::warn!(%error, "Account cleanup stopped after Vault unlock"),
+            tracing::warn!(%error, "A removed account still needs local cleanup after Vault unlock");
         }
         log_outcome(owner, path, "unlocked");
         Ok(status)

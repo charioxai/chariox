@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::app::DaemonAppUpperExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -328,6 +330,9 @@ pub(super) fn compose_command_router(
         .app_control()
         .lifecycle()
         .attach_routing_host(&routing_host);
+    crate::runtime::provider_account_control::finalize_due_provider_account_removals_on_bootstrap(
+        &runtime_state,
+    );
     if session_projection.list_shared().is_none() {
         session_projection.update_list(runtime_state.list_session_snapshots());
     }

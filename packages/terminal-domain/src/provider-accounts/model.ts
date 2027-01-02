@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createStore, type Store } from "../store.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import type { ProviderAccountIdentity, ProviderAccountPort, ProviderAccountProfile, ProviderAccountsState, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
-import { chooseProviderAccount, listProviderAccounts, providerAccountGroups, removeProviderAccount, renameProviderAccount, signInProviderAccount, readProviderAccountLogin, sendProviderAccountLoginInput, sendProviderAccountLoginVaultEntry, cancelProviderAccountLogin } from "./accounts.js"
+import { deleteUndoMs } from "../prompt/prompt-service.js"
+import type { PendingProviderAccountRemoval, PendingProviderAccountRemovalView, ProviderAccountIdentity, ProviderAccountPort, ProviderAccountProfile, ProviderAccountsState, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
+import { chooseProviderAccount, listProviderAccountSnapshot, providerAccountGroups, removeProviderAccount, renameProviderAccount, signInProviderAccount, readProviderAccountLogin, sendProviderAccountLoginInput, sendProviderAccountLoginVaultEntry, cancelProviderAccountLogin, undoRemoveProviderAccount } from "./accounts.js"
 import { enrollProviderAccount, type EnrollmentRequest } from "./enrollment.js"
 import { providerAccountFailure, ProviderAccountActionError } from "./failure.js"
 import { kernelSupportsProviderAccounts } from "@chariox/kernel-transport/provider-account-requests"
@@ -13,9 +14,10 @@ export class ProviderAccountsModel {
   readonly state: Store<ProviderAccountsState>
   private generation = 0
   private closed = false
+  private readonly undoDeadlines = new Map<string, number>()
 
   constructor(readonly kernelId: KernelId, private readonly port: ProviderAccountPort) {
-    this.state = createStore<ProviderAccountsState>({ kernelId, phase: "idle", providers: [], pending: null, error: null })
+    this.state = createStore<ProviderAccountsState>({ kernelId, phase: "idle", providers: [], pendingRemovals: [], pending: null, error: null })
   }
 
   async refresh(): Promise<void> {
@@ -23,10 +25,11 @@ export class ProviderAccountsModel {
     const generation = ++this.generation
     this.state.update(state => ({ ...state, phase: "loading", error: null }))
     try {
-      const profiles = await listProviderAccounts(this.port)
+      const { profiles, pendingRemovals } = await listProviderAccountSnapshot(this.port)
       this.requireScope()
       if (generation !== this.generation) return
-      this.state.update(state => ({ ...state, phase: "ready", providers: providerAccountGroups(this.kernelId, profiles), error: null }))
+      const mappedRemovals = this.mapPendingRemovals(pendingRemovals)
+      this.state.update(state => ({ ...state, phase: "ready", providers: providerAccountGroups(this.kernelId, profiles), pendingRemovals: mappedRemovals, error: null }))
     } catch (error) {
       if (!this.closed && generation === this.generation) this.state.update(state => ({ ...state, phase: "failed", error: providerAccountFailure(error, "Could not read the accounts. Try again.") }))
       throw new ProviderAccountActionError(providerAccountFailure(error, "Could not read the accounts. Try again."))
@@ -37,6 +40,13 @@ export class ProviderAccountsModel {
   show(profiles: readonly ProviderAccountProfile[]): void {
     if (this.closed) return
     this.state.update(state => ({ ...state, phase: "ready", providers: providerAccountGroups(this.kernelId, profiles), error: null }))
+  }
+
+  /** Local account removals currently inside their Undo window, pushed live by the kernel resource feed. */
+  showPendingRemovals(removals: readonly PendingProviderAccountRemoval[]): void {
+    if (this.closed) return
+    const mapped = this.mapPendingRemovals(removals)
+    this.state.update(state => ({ ...state, pendingRemovals: mapped }))
   }
 
   /** A failed list refresh after add is reported in state.error; the started login stays usable. */
@@ -63,8 +73,49 @@ export class ProviderAccountsModel {
     return this.change("rename", "Account renamed", providers => renameLocally(providers, account, name), () => renameProviderAccount(this.port, account, name))
   }
 
-  remove(account: ProviderAccountIdentity): Promise<void> {
-    return this.change("remove", "Account removed", null, () => removeProviderAccount(this.port, account))
+  async remove(account: ProviderAccountIdentity): Promise<PendingProviderAccountRemovalView | null> {
+    const pending = await this.run("remove", async () => {
+      const result = await removeProviderAccount(this.port, account)
+      if (!result) return null
+      // Count the displayed Undo window from the moment the kernel answered this removal.
+      const displayMs = result.undo_display_ms > 0 ? result.undo_display_ms : deleteUndoMs
+      const displayUntilMs = Date.now() + displayMs
+      this.undoDeadlines.set(result.removal_id, displayUntilMs)
+      const view: PendingProviderAccountRemovalView = {
+        removalId: result.removal_id,
+        provider: result.provider,
+        profileId: result.profile_id,
+        label: result.label,
+        displayMs,
+        displayUntilMs,
+        finalizeAtMs: result.finalize_at_ms,
+      }
+      if (!this.closed) {
+        this.state.update(state => ({
+          ...state,
+          pendingRemovals: [...state.pendingRemovals.filter(entry => entry.removalId !== view.removalId), view],
+        }))
+      }
+      return view
+    })
+    try { await this.refresh() }
+    catch { throw new ProviderAccountActionError("Account removed. Reopen Accounts to see the updated list.") }
+    return pending
+  }
+
+  async undoRemove(removalId: string): Promise<void> {
+    await this.run("undo-remove", async () => {
+      await undoRemoveProviderAccount(this.port, removalId)
+      this.undoDeadlines.delete(removalId)
+      if (!this.closed) {
+        this.state.update(state => ({
+          ...state,
+          pendingRemovals: state.pendingRemovals.filter(entry => entry.removalId !== removalId),
+        }))
+      }
+    })
+    try { await this.refresh() }
+    catch { throw new ProviderAccountActionError("Account restored. Reopen Accounts to see the updated list.") }
   }
 
   async loginStatus(loginId: string): Promise<ProviderLoginStatus> {
@@ -116,6 +167,34 @@ export class ProviderAccountsModel {
     })
     try { await this.refresh() }
     catch { throw new ProviderAccountActionError(`${completed}. Reopen Accounts to see the updated list.`) }
+  }
+
+  private mapPendingRemovals(removals: readonly PendingProviderAccountRemoval[]): readonly PendingProviderAccountRemovalView[] {
+    const now = Date.now()
+    const liveIds = new Set(removals.map(entry => entry.removal_id))
+    for (const id of [...this.undoDeadlines.keys()]) {
+      if (!liveIds.has(id)) this.undoDeadlines.delete(id)
+    }
+    return removals.map(entry => {
+      const displayMs = entry.undo_display_ms > 0 ? entry.undo_display_ms : deleteUndoMs
+      let displayUntilMs = this.undoDeadlines.get(entry.removal_id)
+      if (displayUntilMs === undefined) {
+        const remaining = typeof entry.undo_remaining_ms === "number" && Number.isFinite(entry.undo_remaining_ms)
+          ? Math.max(0, Math.min(displayMs, entry.undo_remaining_ms))
+          : displayMs
+        displayUntilMs = now + remaining
+        this.undoDeadlines.set(entry.removal_id, displayUntilMs)
+      }
+      return {
+        removalId: entry.removal_id,
+        provider: entry.provider,
+        profileId: entry.profile_id,
+        label: entry.label,
+        displayMs,
+        displayUntilMs,
+        finalizeAtMs: entry.finalize_at_ms,
+      }
+    })
   }
 
   private sameScope(): boolean { return !this.closed && this.port.currentKernelRef() === this.port.kernelRef }

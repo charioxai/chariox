@@ -3,8 +3,10 @@
 use super::result::meta_command_error;
 use super::*;
 
-pub(super) fn account_copy_request(tokens: &[String]) -> Result<LocalDaemonRequest, DaemonError> {
-    let usage = "provider accounts list [provider] | provider accounts remove <provider> <profile> | provider accounts copy-offers | provider accounts <copy-from|copy-to> <provider> <profile> <kernel-id> <key-thumbprint> <operation-id> [--replace]";
+pub(in crate::runtime::router) fn account_copy_request(
+    tokens: &[String],
+) -> Result<LocalDaemonRequest, DaemonError> {
+    let usage = "provider accounts list [provider] | provider accounts remove <provider> <profile> | provider accounts undo-remove <removal-id> | provider accounts copy-offers | provider accounts <copy-from|copy-to> <provider> <profile> <kernel-id> <key-thumbprint> <operation-id> [--replace]";
     match tokens {
         [_, accounts, verb] if accounts == "accounts" && verb == "list" => {
             Ok(LocalDaemonRequest::ListProviderAccountProfiles(
@@ -23,6 +25,13 @@ pub(super) fn account_copy_request(tokens: &[String]) -> Result<LocalDaemonReque
                 crate::local::api::RemoveProviderAccountProfileRequest {
                     provider: provider.clone(),
                     account_profile: profile.clone(),
+                },
+            ))
+        }
+        [_, accounts, verb, removal_id] if accounts == "accounts" && verb == "undo-remove" => {
+            Ok(LocalDaemonRequest::UndoRemoveProviderAccountProfile(
+                crate::local::api::UndoRemoveProviderAccountProfileRequest {
+                    removal_id: removal_id.clone(),
                 },
             ))
         }
