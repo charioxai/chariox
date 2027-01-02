@@ -856,6 +856,7 @@ impl DeviceServices {
                 self.environment.runtime_dir.as_deref(),
                 listening,
                 active,
+                self.lock.current_talk_press_ms(),
             );
             self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));
         }

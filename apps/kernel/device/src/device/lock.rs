@@ -313,15 +313,18 @@ impl LockController {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn talk_in_progress(&self) -> bool {
+    pub fn current_talk_press_ms(&self) -> Option<u64> {
+        *self.0.talk_press.borrow()
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn talk_is_listening(&self) -> bool {
         self.talk().is_some_and(|talk| {
             matches!(
                 talk.state,
                 crate::local::LockTalkState::Listening
                     | crate::local::LockTalkState::Understanding
                     | crate::local::LockTalkState::Heard
-                    | crate::local::LockTalkState::Thinking
-                    | crate::local::LockTalkState::Answering
             )
         })
     }
@@ -342,7 +345,9 @@ impl LockController {
             *known = pressed_ms;
             changed
         });
-        if !ended && went_dark && pressed_ms.is_none() && self.talk_in_progress() {
+        // Cell 5 (tracker #2164): blanking the screen while the agent speaks/works only toggles the
+        // screen and must NOT emit DarkScreen to kill the spoken reply. Only active listening ends on dark.
+        if !ended && went_dark && pressed_ms.is_none() && self.talk_is_listening() {
             ended = true;
         }
         if ended {
@@ -2270,8 +2275,14 @@ mod row_1409_talk_stop_tests {
             TalkStopSource::PowerCancel
         );
 
-        // 3. Screen goes dark during Hey phone / Answering -> DarkScreen
+        // 3. Cell 5: screen goes dark during Answering -> must NOT emit DarkScreen (keeps speaking).
         lock.set_talk(Some(LockTalk::new(LockTalkState::Answering)));
+        let seq_before = stop_event.borrow().0;
+        lock.update_talk_press(None, true);
+        assert_eq!(stop_event.borrow().0, seq_before);
+
+        // 3b. Screen goes dark during Listening -> DarkScreen
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
         lock.update_talk_press(None, true);
         assert_eq!(stop_event.borrow_and_update().1, TalkStopSource::DarkScreen);
 
@@ -2291,6 +2302,7 @@ mod row_1409_talk_stop_tests {
             Some(runtime.path()),
             true,
             true,
+            Some(4242),
         ));
         let talk_state_text = std::fs::read_to_string(
             runtime
@@ -2300,6 +2312,7 @@ mod row_1409_talk_stop_tests {
         .unwrap();
         assert!(talk_state_text.contains(r#""listening":true"#));
         assert!(talk_state_text.contains(r#""active":true"#));
+        assert!(talk_state_text.contains(r#""talk_pressed_ms":4242"#));
         let pid = std::process::id();
         std::fs::write(
             runtime

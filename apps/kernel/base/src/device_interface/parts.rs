@@ -278,9 +278,15 @@ impl KioskScreenFile {
     }
 
     /// Atomically publishes whether the phone is actively listening vs agent speaking/working
-    /// so `kiosk_screen.py` separates the "listens" rows from the "agent speaks or works" rows.
+    /// (correlated with `talk_pressed_ms`) so `kiosk_screen.py` separates the "listens" rows
+    /// from the "agent speaks or works" rows without stale updates clobbering a new double press.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub fn write_talk_state(runtime_dir: Option<&Path>, listening: bool, active: bool) -> bool {
+    pub fn write_talk_state(
+        runtime_dir: Option<&Path>,
+        listening: bool,
+        active: bool,
+        talk_pressed_ms: Option<u64>,
+    ) -> bool {
         let Some(dir) = runtime_dir.filter(|path| path.is_dir()) else {
             return false;
         };
@@ -290,8 +296,12 @@ impl KioskScreenFile {
         let target = dir.join(KIOSK_TALK_STATE_FILE);
         let pid = std::process::id();
         let tmp = dir.join(format!(".{KIOSK_TALK_STATE_FILE}.tmp.{pid}"));
+        let pressed_field = match talk_pressed_ms {
+            Some(ms) => format!(",\"talk_pressed_ms\":{ms}"),
+            None => String::new(),
+        };
         let payload = format!(
-            "{{\"listening\":{listening},\"active\":{active},\"pid\":{pid},\"updated_ms\":{now_ms}}}\n"
+            "{{\"listening\":{listening},\"active\":{active},\"pid\":{pid},\"updated_ms\":{now_ms}{pressed_field}}}\n"
         );
         if std::fs::write(&tmp, payload.as_bytes()).is_err() {
             return false;

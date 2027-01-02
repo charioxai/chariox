@@ -523,6 +523,7 @@ class ScreenController:
         self._kernel_talk_known = False
         self.kernel_listening = False
         self.kernel_talk_active = False
+        self._awaiting_kernel_listening = False
         self._talk_started_during_turn = False
         self._talk_started_unlocked = False
         self._saw_page_listens = False
@@ -620,11 +621,17 @@ class ScreenController:
             self._unlocked_blank_deadline = None
             self._cancel_unlocked_blank()
 
-    def _end_talk(self):
+    def _clear_talk_local(self):
         self._talk_started_unlocked = False
         self._saw_page_listens = False
-        if self.talking:
-            self.talking = False
+        self._talk_started_during_turn = False
+        self._awaiting_kernel_listening = False
+        self.talking = False
+
+    def _end_talk(self):
+        was_talking = self.talking
+        self._clear_talk_local()
+        if was_talking:
             self._talk(False)
 
     def _request_blank(self, now):
@@ -856,8 +863,12 @@ class ScreenController:
         self._kernel_talk_known = True
         self.kernel_listening = bool(listening)
         self.kernel_talk_active = bool(active)
-        if not self.kernel_listening and self.talking:
-            self._end_talk()
+        if self.kernel_listening:
+            self._awaiting_kernel_listening = False
+        elif self.talking and not self._awaiting_kernel_listening:
+            # Clear local listening state without writing talk_pressed_ms=None, so silence-ended
+            # Listening -> Thinking/Answering never synthesizes a spurious Power stop in lock.rs.
+            self._clear_talk_local()
         if self.locked and not self.screen_off:
             self._arm_idle(now)
 
@@ -889,7 +900,7 @@ class ScreenController:
                 self._short_press_ended_at = None
                 self._power_down_at = None
                 self._power_down_screen_off = None
-                self._end_talk()
+                self._clear_talk_local()
                 self._cancel_talk()
                 return "cancel_talk"
             first_ended_at, self._short_press_ended_at = self._short_press_ended_at, None
@@ -902,7 +913,7 @@ class ScreenController:
                 self._power_down_at = None
                 self._power_down_screen_off = None
                 if action in ("cancel", "cancel_keep_turn"):
-                    self._end_talk()
+                    self._clear_talk_local()
                     self._cancel_talk()
                     return "cancel_talk"
                 if self._may_talk():
@@ -1006,6 +1017,7 @@ class ScreenController:
             self._lock_pending = False
             self._locked_at = None
         self.talking = True
+        self._awaiting_kernel_listening = True
         self._talk_started_unlocked = not self.locked
         self._saw_page_listens = False
         if self.screen_off:
@@ -1305,6 +1317,8 @@ class ScreenGuard:
             self._talk_pressed_ms = max(now_ms, self._last_talk_pressed_ms + 1)
             self._last_talk_pressed_ms = self._talk_pressed_ms
         else:
+            if self._talk_pressed_ms is None:
+                return
             self._talk_pressed_ms = None
         self._write_state()
 
@@ -1312,6 +1326,7 @@ class ScreenGuard:
         now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
         if self._talk_stop_ms is not None and now_ms <= self._talk_stop_ms:
             now_ms = self._talk_stop_ms + 1
+        self._talk_pressed_ms = None
         self._talk_stop_ms = now_ms
         self._write_state()
 
@@ -1320,6 +1335,7 @@ class ScreenGuard:
         floor_ms = max(self._talk_stop_ms or 0, self._talk_cancel_ms or 0)
         if now_ms <= floor_ms:
             now_ms = floor_ms + 1
+        self._talk_pressed_ms = None
         self._talk_cancel_ms = now_ms
         self._write_state()
 
@@ -1335,11 +1351,22 @@ class ScreenGuard:
             return
         pid = data.get("pid")
         if isinstance(pid, int) and pid > 0 and not Path(f"/proc/{pid}").exists():
+            self._last_talk_state_key = ("dead", pid)
+            self.controller.on_kernel_talk_state(False, False, time.monotonic())
             return
         listening = bool(data.get("listening", data.get("active", False)))
         active = bool(data.get("active", listening))
+        file_press_ms = data.get("talk_pressed_ms")
+        # Drop stale non-listening snapshots belonging to an older turn while a newer double press is pending.
+        if (
+            not listening
+            and self._talk_pressed_ms is not None
+            and isinstance(file_press_ms, int)
+            and file_press_ms < self._talk_pressed_ms
+        ):
+            return
         updated_ms = data.get("updated_ms")
-        key = (pid, updated_ms, listening, active)
+        key = (pid, updated_ms, listening, active, file_press_ms)
         if key == self._last_talk_state_key:
             return
         self._last_talk_state_key = key

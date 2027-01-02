@@ -2343,6 +2343,54 @@ class TestOnePowerPressTable(unittest.TestCase):
                 self.assertNotIn(True, talks)
                 self.assertFalse(ctrl.screen_off)
 
+    def test_cell6_barge_in_ignores_stale_non_listening_and_cancel_is_atomic(self):
+        # P2 #2a: stale listening=False from an interrupted turn right after Cell 6 _start_talk
+        # must NOT clobber talking or emit talk(False).
+        ctrl, _ev, talks, stops, cancels = self._make(locked=True, dark=False)
+        ctrl.on_kernel_talk_state(False, True, 5.0)
+        ctrl.on_power_key(1, 10.0, event_at=10.0)
+        ctrl.on_power_key(0, 10.06, event_at=10.06)
+        self.assertEqual(ctrl.on_power_key(1, 10.20, event_at=10.20), "talk")
+        ctrl.on_power_key(0, 10.26, event_at=10.26)
+        self.assertEqual(talks, [True])
+        # Interrupted turn emits listening=False before new listening starts:
+        ctrl.on_kernel_talk_state(False, False, 10.28)
+        self.assertTrue(ctrl.talking, "stale listening=False must not clobber new barge-in talk")
+        self.assertEqual(talks, [True], "must not emit talk(False) before new listening starts")
+        # Once kernel reports listening=True, later listening=False clears talking locally
+        # WITHOUT emitting talk(False) (so silence-ended Listening -> Answering never triggers a Power stop).
+        ctrl.on_kernel_talk_state(True, True, 10.35)
+        ctrl.on_kernel_talk_state(False, True, 12.0)
+        self.assertFalse(ctrl.talking)
+        self.assertEqual(talks, [True])
+
+        # P2 #2b: ScreenGuard._cancel_talk clears talk_pressed_ms and sets talk_cancel_ms in ONE atomic write.
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+            guard.screen_state_path = pathlib.Path(tmp) / "chariox-kiosk-screen.json"
+            guard.use = None
+            guard._blanked = False
+            guard._talk_pressed_ms = 5000
+            guard._last_talk_pressed_ms = 5000
+            guard._talk_stop_ms = 5100
+            guard._talk_cancel_ms = None
+            writes = []
+            orig_write = ks.write_screen_state_file
+
+            def spy_write(*args, **kwargs):
+                writes.append(dict(kwargs))
+                return orig_write(*args, **kwargs)
+
+            ks.write_screen_state_file = spy_write
+            try:
+                guard._cancel_talk()
+            finally:
+                ks.write_screen_state_file = orig_write
+            self.assertEqual(len(writes), 1, "cancel must be a single atomic JSON write")
+            self.assertIsNone(writes[0]["talk_pressed_ms"])
+            self.assertIsNotNone(writes[0]["talk_cancel_ms"])
+            self.assertGreater(writes[0]["talk_cancel_ms"], 5100)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -685,27 +685,37 @@ impl KernelRuntimeState {
                 let reading_started = Instant::now();
                 let speak = self.answer_spoken(&owner, &agent, heard.words.clone(), true);
                 tokio::pin!(speak);
-                tokio::select! {
-                    biased;
-                    changed = talk_stops.changed() => {
-                        if changed.is_ok() {
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = talk_stops.changed() => {
+                            if changed.is_err() {
+                                device.show_talk(None);
+                                break;
+                            }
                             let source = talk_stops.borrow_and_update().1;
+                            // Cell 5: blanking the screen while agent speaks/works only toggles the screen.
+                            if source == TalkStopSource::DarkScreen {
+                                continue;
+                            }
                             log_talk_end(
                                 "reading",
                                 "double_press",
                                 source.as_str(),
                                 reading_started.elapsed(),
                             );
+                            device.show_talk(None);
+                            break;
                         }
-                        device.show_talk(None);
-                    }
-                    () = &mut speak => {
-                        log_talk_end(
-                            "reading",
-                            "double_press",
-                            "finished",
-                            reading_started.elapsed(),
-                        );
+                        () = &mut speak => {
+                            log_talk_end(
+                                "reading",
+                                "double_press",
+                                "finished",
+                                reading_started.elapsed(),
+                            );
+                            break;
+                        }
                     }
                 }
             } else {
@@ -852,20 +862,32 @@ impl KernelRuntimeState {
                 device.show_talk(Some(heard));
             }
         };
+        tokio::pin!(answered);
         let mut stopped_during_answer = false;
-        tokio::select! {
-            biased;
-            () = &mut locked_in_between => {
-                device.show_talk(None);
-                return;
-            }
-            changed = talk_stops.changed() => {
-                if changed.is_ok() {
-                    let _ = *talk_stops.borrow_and_update();
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut locked_in_between => {
+                    device.show_talk(None);
+                    return;
                 }
-                stopped_during_answer = true;
+                changed = talk_stops.changed() => {
+                    if changed.is_err() {
+                        stopped_during_answer = true;
+                        break;
+                    }
+                    let source = talk_stops.borrow_and_update().1;
+                    // Cell 5: blanking the screen while agent speaks/works only toggles the screen.
+                    if source == TalkStopSource::DarkScreen {
+                        continue;
+                    }
+                    stopped_during_answer = true;
+                    break;
+                }
+                () = &mut answered => {
+                    break;
+                }
             }
-            () = answered => {}
         }
         drop(read_aloud_pause);
         if stopped_during_answer {
@@ -1361,8 +1383,9 @@ impl KernelRuntimeState {
         }
         // Row 3423 (Cells 6 & 7): if a turn was already running, steer these words INTO the
         // running turn via the product's existing steer path instead of leaving them queued behind it.
+        // Return the active running turn's prompt_id so `follow_reply` streams the steered reply.
         if was_queued {
-            if let Err(error) = self
+            match self
                 .steer_queued_prompt_with_external_authority(
                     &session_id,
                     agent_id,
@@ -1372,16 +1395,27 @@ impl KernelRuntimeState {
                 )
                 .await
             {
-                crate::logging::warn_with_fields(
-                    "voice.press_to_talk",
-                    "spoken steer fell back to queued prompt",
-                    serde_json::json!({
-                        "session_id": session_id,
-                        "agent_id": agent_id,
-                        "prompt_id": submitted_id,
-                        "error": error.to_string(),
-                    }),
-                );
+                Ok(steered) => {
+                    if let Some(active_id) = steered
+                        .session
+                        .active_prompt_for_agent(agent_id)
+                        .map(|prompt| prompt.id().to_owned())
+                    {
+                        return Ok(active_id);
+                    }
+                }
+                Err(error) => {
+                    crate::logging::warn_with_fields(
+                        "voice.press_to_talk",
+                        "spoken steer fell back to queued prompt",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                            "prompt_id": submitted_id,
+                            "error": error.to_string(),
+                        }),
+                    );
+                }
             }
         }
         Ok(submitted_id)
@@ -1655,7 +1689,7 @@ impl KernelRuntimeState {
 const DOUBLE_PRESS_CANCEL_WINDOW: std::time::Duration = std::time::Duration::from_millis(380);
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-async fn await_power_cancel_callback(
+pub(super) async fn await_power_cancel_callback(
     power_stop_at: Instant,
     talk_stops: &mut tokio::sync::watch::Receiver<(u64, TalkStopSource)>,
 ) -> bool {
