@@ -6117,6 +6117,154 @@ async fn row2886_direct_local_submission_active_to_idle_without_run_returns_none
     }
 }
 
+/// Row 2886: an event for an assistant whose turn ends, and whose stopped run is retired, while the
+/// event is being admitted is kept in the queue and delivered once on a fresh run.
+#[tokio::test]
+async fn row2886_event_for_an_assistant_at_turn_end_is_delivered_once() {
+    let root = crate::test_support::TestTempDir::new("row2886-event-at-turn-end");
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
+    ));
+    let (session_id, agent_id, attachment_id) = {
+        let mut app = app.lock().await;
+        let (session, _default_agent) = KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                root.path().display().to_string(),
+                root.path().display().to_string(),
+            ))
+            .unwrap();
+        let agent = KernelSessionService::new(&mut app)
+            .spawn_agent(CreateAgentRequest::new(session.id(), "dev-stub"))
+            .unwrap();
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                session.id(),
+                "row2886-event-client",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        (
+            session.id().to_string(),
+            agent.id().to_string(),
+            attachment.id().to_string(),
+        )
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(matches!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .submit_prepared_prompt(
+                &session,
+                PromptQueueItem::new(
+                    "turn-that-ends",
+                    &attachment_id,
+                    &agent_id,
+                    "previous request",
+                    PromptStatus::Queued,
+                ),
+                false,
+            )
+            .unwrap(),
+        PromptSubmissionOutcome::Started { .. }
+    ));
+    let (owned, sid, aid) = (runtime.owned.clone(), session_id.clone(), agent_id.clone());
+    super::super::local_prompt_submission_owned_state::AFTER_ACTIVE_TURN_READ.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let session = owned.session_store.get_session(&sid).unwrap();
+            owned
+                .prompt_state_owner
+                .complete_active_prompt_only(&session, &aid)
+                .expect("the turn ends inside the race window");
+        }));
+    });
+
+    let agent = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    let dispatches = runtime.owned.metaagent_event_prompt_for_metaagent(
+        &session_id,
+        &agent,
+        "agent.turn.completed",
+        None,
+        &attachment_id,
+        "worker completed",
+        "worker completed at the end of the turn",
+        serde_json::json!({}),
+        "test".into(),
+    );
+    let events =
+        runtime
+            .owned
+            .metaagent_events
+            .list(&agent_id, Some("agent.turn.completed"), None, 10);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].prompt_delivery_status,
+        crate::runtime::metaagent_event::MetaagentEventPromptDeliveryStatus::Queued,
+        "the event must wait for a fresh run: {:?}",
+        events[0]
+    );
+    assert!(dispatches.local.is_empty());
+    assert_eq!(
+        dispatches.project_queue_promotions,
+        vec![(session_id.clone(), agent_id.clone())]
+    );
+
+    let started = runtime
+        .advance_project_queued_prompt_after_settlement(&session_id, &agent_id)
+        .await
+        .expect("the queue starts the event on a fresh run");
+    assert_eq!(
+        started.prompt(),
+        crate::scheduler::prompt_injection::METAAGENT_EVENT_VISIBLE_PROMPT,
+        "the started turn is the event itself"
+    );
+    assert!(
+        runtime
+            .advance_project_queued_prompt_after_settlement(&session_id, &agent_id)
+            .await
+            .is_none(),
+        "the event must not start a second time"
+    );
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .queued_prompt_count_for_agent(&session, &agent_id),
+        0
+    );
+    let shown = runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(&session_id, Some(&agent_id))
+        .unwrap()
+        .into_iter()
+        .filter(|entry| {
+            entry.kind == crate::history::SessionHistoryEntryKind::UserPrompt
+                && entry.text.trim_end()
+                    == crate::scheduler::prompt_injection::METAAGENT_EVENT_VISIBLE_PROMPT
+        })
+        .count();
+    assert_eq!(shown, 1, "the event stands once in the conversation");
+    let runs: Vec<String> = runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .map(|run| run.id().to_string())
+        .collect();
+    runtime.remove_terminated_provider_processes(runs).await;
+}
+
 /// Row 2886: while the old turn remains active without a run, `allow_queue = false` refuses as
 /// busy, `allow_queue = true` queues cleanly, and durable replay stays idempotent with no dispatch.
 #[tokio::test]
