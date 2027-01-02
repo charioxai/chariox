@@ -14,6 +14,26 @@ test("CI exposes exactly one manual dispatch trigger", () => {
   assert.equal(declarations.length, 1)
 })
 
+test("CI pushes to main and next/** trigger automatically without PR concurrency cancellation", () => {
+  const onBlock = workflow.slice(workflow.indexOf("\non:\n"), workflow.indexOf("\njobs:\n"))
+  const pushMatch = onBlock.match(/^  push:\n    branches:\n((?:      - .+\n)+)/m)
+  assert.ok(pushMatch, "on.push.branches must be declared in ci.yml")
+  const branches = pushMatch[1]
+    .trim()
+    .split("\n")
+    .map(line => line.replace(/^\s*-\s*/, "").replace(/^['"]|['"]$/g, ""))
+  assert.deepEqual(branches, ["main", "next/**"])
+
+  // A pull request from the same next/** branch uses its PR number as concurrency group, while
+  // push runs use github.run_id and never enable cancel-in-progress.
+  assert.match(workflow, /^concurrency:\n  group: ci-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m)
+
+  // Top-level job names stay unchanged for branch protection required checks.
+  const jobsSection = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length)
+  const jobIds = [...jobsSection.matchAll(/^  ([a-z0-9-]+):\s*$/gm)].map(m => m[1])
+  assert.deepEqual(jobIds, ["node", "python", "rust-kernel-build", "rust-kernel", "rust"])
+})
+
 test("MP-01/MP-03 Rust CI installs Bubblewrap before isolation tests", () => {
   const rustJob = workflow.slice(workflow.indexOf("  rust:"))
   const install = rustJob.indexOf("sudo apt-get install -y bubblewrap")
