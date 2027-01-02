@@ -54,6 +54,7 @@ export type SessionHistoryPromptAttachment = {
 export type SessionHistoryOutline = {
   agents: SessionHistoryOutlineAgent[]
   notices?: SessionHistoryPageEntry[]
+  remaining_agent_ids?: string[]
 }
 
 export type SessionHistoryOutlineAgent = {

@@ -50,6 +50,7 @@ export type AgentSpawnCommandHandlerDeps = {
   }) => Promise<SliceRecord>
   getSlice?: (sliceRef: string) => Promise<SliceRecord>
   startSlice?: (sliceRef: string) => Promise<SliceRecord>
+  sessionState?: () => RuntimeSession
   applySessionState: (session: RuntimeSession) => void
   refreshAgentPanes: (session: RuntimeSession) => Promise<void>
   rebuildTranscript: () => void
