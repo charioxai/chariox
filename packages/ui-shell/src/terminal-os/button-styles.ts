@@ -66,9 +66,9 @@ dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.b
 .terminal-os :is(.ui-input.ui-input.ui-input, .ui-select.ui-select, .ui-textarea.ui-textarea):focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
 .terminal-os :is(.ui-input.ui-input.ui-input, .ui-select.ui-select, .ui-textarea.ui-textarea):disabled { opacity: .5; cursor: var(--cursor-default); }
 .terminal-os .view-tabs { display: flex; flex: none; align-items: center; gap: var(--density-pad-block); padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-gap) + var(--density-pad-block)); border-bottom: var(--rule); }
-.terminal-os .view-tab { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--px) solid transparent; border-radius: var(--density-radius); background: transparent; color: var(--muted); font: inherit; cursor: var(--cursor-pointer); }
+.terminal-os .view-tab { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); height: calc(var(--px) * 26); padding: 0 calc(var(--px) * 10); border: var(--px) solid transparent; border-radius: var(--density-radius); background: transparent; color: var(--muted); font: inherit; font-weight: 500; cursor: var(--cursor-pointer); }
 .terminal-os .view-tab:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
-.terminal-os .view-tab[aria-selected="true"] { background: var(--surface-selected); border-color: color-mix(in srgb, var(--line) 68%, transparent); color: var(--ink); font-weight: 500; }
+.terminal-os .view-tab[aria-selected="true"] { background: var(--surface-selected); border-color: color-mix(in srgb, var(--line) 68%, transparent); color: var(--ink); }
 .terminal-os .view-tab:focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
 .terminal-os .status-row { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--density-row-compact); padding: var(--density-pad-block) var(--density-pad-inline); border-radius: var(--density-radius); color: var(--ink); }
 .terminal-os .status-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: none; color: var(--muted); }
