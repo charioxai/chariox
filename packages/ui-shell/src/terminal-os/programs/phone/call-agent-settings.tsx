@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useRef, useState, type ReactNode } from "react"
+import { ActionButton } from "../../../design-system/ActionButton.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   validateCallAgentPromptAdditions,
@@ -325,15 +326,14 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
             ) : null}
             {canResetActiveAdditions ? (
               <div className="call-agent-prompt-actions">
-                <button
-                  type="button"
-                  className="button-secondary"
+                <ActionButton
+                  kind="secondary"
                   disabled={model.busy}
                   data-action="reset-call-agent-prompt"
                   onClick={() => editAdditions("")}
                 >
                   Reset to default
-                </button>
+                </ActionButton>
               </div>
             ) : null}
           </div>
@@ -342,16 +342,15 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
 
       {hasUnsavedChanges ? (
         <div className="status-row">
-          <button type="button" className="button-secondary" disabled={model.busy} data-action="cancel-call-agent" onClick={cancelAll}>Cancel</button>
-          <button
-            type="button"
-            className="button-inverted"
+          <ActionButton kind="secondary" disabled={model.busy} data-action="cancel-call-agent" onClick={cancelAll}>Cancel</ActionButton>
+          <ActionButton
+            kind="inverted"
             disabled={model.busy || Boolean(promptValidationError) || (selection !== null && !selection.model.trim())}
             data-action="save-call-agent"
             onClick={() => void save()}
           >
             Save
-          </button>
+          </ActionButton>
         </div>
       ) : null}
       {availability ? (
@@ -361,10 +360,10 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
         </div>
       ) : null}
       {needsVault && openVault ? (
-        <button type="button" className="button-secondary" data-action="unlock-call-agent-vault" onClick={openVault}>{runtimeCardCopy.vault_unlock.phone_unlock}</button>
+        <ActionButton kind="secondary" data-action="unlock-call-agent-vault" onClick={openVault}>{runtimeCardCopy.vault_unlock.phone_unlock}</ActionButton>
       ) : null}
       {failed && !needsVault && model.callAgent ? (
-        <button type="button" className="button-secondary" disabled={model.busy} data-action="setup-call-agent" onClick={() => void model.save(model.callAgent)}>Set up again</button>
+        <ActionButton kind="secondary" disabled={model.busy} data-action="setup-call-agent" onClick={() => void model.save(model.callAgent)}>Set up again</ActionButton>
       ) : null}
       {model.error ? (
         <p className="call-agent-settings-status" role="alert" data-call-agent-error>{model.error}</p>

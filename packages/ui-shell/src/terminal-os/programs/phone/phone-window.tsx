@@ -5,6 +5,7 @@
 // dialing, call log with missed badge, and live in-call screen (mute, speaker, DTMF, hang up, take over).
 import { ToolbarButton } from "../../../design-system/ToolbarButton.js"
 import { ActionButton } from "../../../design-system/ActionButton.js"
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
@@ -516,8 +517,7 @@ export const PhoneWindow = memo(function PhoneWindow({
       {sourceMicMuted && personCallOpen ? (
         <div className="phone-error" role="alert" data-phone-mic-muted>
           <span className="phone-error-text">Microphone is muted</span>
-          <button
-            type="button"
+          <OpenArea
             className="phone-error-action"
             data-action="unmute-microphone"
             disabled={unmutingMic}
@@ -525,7 +525,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             onClick={() => { void unmuteSystemMic() }}
           >
             {unmutingMic ? "Unmuting…" : "Unmute"}
-          </button>
+          </OpenArea>
         </div>
       ) : null}
 

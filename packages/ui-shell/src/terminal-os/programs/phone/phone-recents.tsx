@@ -130,12 +130,11 @@ export const PhoneRecents = memo(function PhoneRecents({
                 const timestamp = formatRecentCallTimestamp(call.started_at_ms, referenceNowMs)
                 return (
                   <div key={call.call_id} className="phone-row" role="listitem" data-call-log-entry={call.call_id} data-missed={call.missed ? "true" : "false"}>
-                    <button
-                      type="button"
+                    <ToolbarButton
                       className="phone-redial"
                       data-action="phone-call-back"
                       disabled={busy || !call.number}
-                      aria-label={`Call ${title}, ${callLabel(call)}, ${timestamp}`}
+                      label={`Call ${title}, ${callLabel(call)}, ${timestamp}`}
                       onClick={() => onCall(call.number)}
                     >
                       <span className="phone-row-main">
@@ -143,7 +142,7 @@ export const PhoneRecents = memo(function PhoneRecents({
                         <small className="phone-row-sub">{callLabel(call)}{name && number ? ` · ${number}` : ""}</small>
                       </span>
                       <small className="phone-row-meta" data-call-log-time>{timestamp}</small>
-                    </button>
+                    </ToolbarButton>
                     <ToolbarButton
                       className="phone-recent-info"
                       data-action="phone-recent-info"
@@ -209,8 +208,8 @@ const DeleteCallConfirm = memo(function DeleteCallConfirm({ onCancel, onDelete }
       <p className="phone-detail-text">Deletes this call and its text. What an agent has already read stays in its conversation and with its service.</p>
       {error ? <p className="phone-detail-text phone-delete-error" role="alert">{error}</p> : null}
       <div className="phone-delete-actions">
-        <button type="button" className="button-secondary" data-action="phone-delete-cancel" autoFocus disabled={busy} onClick={onCancel}>Cancel</button>
-        <button type="button" className="button-danger" data-solid="true" data-action="phone-delete-confirm" disabled={busy} onClick={() => void confirm()}>{busy ? "Deleting…" : "Delete"}</button>
+        <ActionButton kind="secondary" data-action="phone-delete-cancel" autoFocus disabled={busy} onClick={onCancel}>Cancel</ActionButton>
+        <ActionButton kind="danger" data-solid="true" data-action="phone-delete-confirm" disabled={busy} onClick={() => void confirm()}>{busy ? "Deleting…" : "Delete"}</ActionButton>
       </div>
     </div>
   )
@@ -253,16 +252,16 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
         {onViewContact ? (
           <ActionButton kind="secondary" data-action="phone-recent-view-contact" onClick={onViewContact}>View contact</ActionButton>
         ) : null}
-        <button
-          type="button"
-          className="button-secondary phone-recent-delete"
+        <ActionButton
+          kind="secondary"
+          className="phone-recent-delete"
           data-action="phone-delete-call"
           aria-label="Delete call"
           aria-expanded={asking}
           onClick={() => setAsking(value => !value)}
         >
           <Icon name="trash" />
-        </button>
+        </ActionButton>
       </div>
       {asking ? <DeleteCallConfirm onCancel={() => setAsking(false)} onDelete={onDelete} /> : null}
       <div className="phone-incall-head">
@@ -308,7 +307,7 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
             ? "Unlock the Vault to read what was said."
             : "This text was locked with a Vault that is no longer here. It cannot be read."}</p>
           {entry.text_locked === "vault" && onOpenVault ? (
-            <button type="button" className="button-secondary" data-action="phone-open-vault" onClick={onOpenVault}>Open Vault</button>
+            <ActionButton kind="secondary" data-action="phone-open-vault" onClick={onOpenVault}>Open Vault</ActionButton>
           ) : null}
         </div>
       ) : loaded && lines.length === 0 ? (
