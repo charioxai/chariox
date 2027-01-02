@@ -190,7 +190,7 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   min-width: 9ch;
   justify-content: center;
 }
-.terminal-os .workflow-live-card .workflow-trigger-row > span:last-child > button.button-secondary {
+.terminal-os .workflow-live-card .workflow-trigger-row:not([data-publication-controls]) > span:last-child > button.button-secondary {
   min-width: 10ch;
   justify-content: center;
 }

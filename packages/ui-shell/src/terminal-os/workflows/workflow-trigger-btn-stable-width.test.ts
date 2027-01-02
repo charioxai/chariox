@@ -25,13 +25,13 @@ test("Workflow trigger Start/Stop, Pause/Resume, and Enable/Disable buttons keep
     const page = await browser.newPage({ viewport: { width, height: 800 }, reducedMotion: "reduce" })
     const html = (active: boolean) => `<!doctype html><html data-theme="light"><head><style>${tokenStyles}${terminalOsStyles}${workflowWorkbenchStyles}</style></head><body>
       <div class="terminal-os"><div class="shell"><div style="display:flex;flex-direction:column;gap:12px;width:360px">
-        <div class="workflow-trigger-row" data-publication-controls="pub-1">
+        <article class="workflow-live-card" data-publication="pub-1"><div class="workflow-trigger-row" data-publication-controls="pub-1">
           <span><strong>HTTP</strong><small>/hook</small></span>
           <span>
             <button type="button" class="${active ? "button-secondary" : "button-inverted"} button-compact" data-pub-toggle>${active ? "Stop" : "Start"}</button>
             <button type="button" class="button-secondary button-compact" data-pub-disable>Disable</button>
           </span>
-        </div>
+        </div></article>
         <article class="workflow-live-card"><div class="workflow-trigger-row">
           <span><strong>Every 60s</strong><small>Active</small></span>
           <span>
