@@ -272,20 +272,33 @@ test('MP-11 Chrome launch waits for complete DevToolsActivePort state, fails fas
   const pidDir=await mkdtemp(path.join(process.env.TMPDIR??tmpdir(),'layout-observer-pid-'));
   const pidFile=path.join(pidDir,'child.pid');
   const controller=new AbortController();
-  const abortTimer=setTimeout(()=>controller.abort('startup-cancelled'),150);
+  const waitAndAbort=async()=>{
+    const deadline=Date.now()+10_000;
+    while(Date.now()<deadline){
+      try{
+        const n=Number((await readFile(pidFile,'utf8')).trim());
+        if(Number.isInteger(n)&&n>0){
+          controller.abort('startup-cancelled');
+          return n;
+        }
+      }catch{}
+      await new Promise(r=>setTimeout(r,25));
+    }
+    controller.abort('pid-wait-timeout');
+    throw new Error('fake chrome never wrote child.pid');
+  };
   try{
-    await assert.rejects(
-      ()=>launch(controller.signal,{
-        chromePath:process.execPath,
-        args:['-e',`require('node:fs').writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000);`,pidFile],
-      }),
-      /chrome start aborted/,
-    );
-    const pid=Number((await readFile(pidFile,'utf8')).trim());
+    const launchPromise=launch(controller.signal,{
+      chromePath:process.execPath,
+      args:['-e',`const fs=require('node:fs');fs.writeFileSync(process.argv[1]+'.tmp',String(process.pid));fs.renameSync(process.argv[1]+'.tmp',process.argv[1]);setInterval(()=>{},1000);`,pidFile],
+    });
+    const [pid]=await Promise.all([
+      waitAndAbort(),
+      assert.rejects(()=>launchPromise,/chrome start aborted/),
+    ]);
     assert.ok(Number.isInteger(pid)&&pid>0,'fake chrome recorded its pid');
     assert.throws(()=>process.kill(pid,0),{code:'ESRCH'},'aborted launch must terminate the started Chrome process');
   }finally{
-    clearTimeout(abortTimer);
     await rm(pidDir,{recursive:true,force:true});
   }
 });
