@@ -3312,7 +3312,7 @@ fn damaged_room_environment_preserves_healthy_publication_pair_across_workflow_w
     drop(conn);
 
     // Start (degraded): extra access closes in memory, then a sibling workflow write runs.
-    let mut app = DaemonApp::bootstrap(config.clone())
+    let app = DaemonApp::bootstrap(config.clone())
         .expect("startup succeeds with damaged room_environment and healthy publication pair");
     let room = app.sessions().get_session(&room_id).unwrap();
     assert!(room.workflow_publications().is_empty());
@@ -3372,4 +3372,525 @@ fn damaged_room_environment_preserves_healthy_publication_pair_across_workflow_w
             "publication_snapshot row must stay untouched on disk after sibling workflow write",
         );
     assert_eq!(snap_row, orig_snap_json);
+}
+
+#[test]
+fn damaging_any_workflow_store_record_kind_preserves_every_other_row_across_writes_and_recovers_on_repair(
+) {
+    let all_kinds = [
+        "workflow",
+        "queue",
+        "queued_prompt",
+        "runtime_instance",
+        "schedule",
+        "console",
+        "publication",
+        "publication_snapshot",
+        "workflow_run",
+        "delivery_receipt",
+    ];
+    let mut failures = Vec::new();
+
+    for target_kind in all_kinds {
+        let config = DaemonConfig::for_tests();
+        let (room_id, wf_id, pub_id) = {
+            let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+            let store = app.durable_state_store();
+            let mut svc = KernelSessionService::new(&mut app);
+            let (room, agent) = svc
+                .create_session(CreateSessionRequest::new(
+                    format!("wf-matrix-{target_kind}"),
+                    format!("wf-matrix-{target_kind}"),
+                ))
+                .unwrap();
+            let room_id = room.id().to_string();
+            let agent_id = agent.id().to_string();
+
+            let wf = app
+                .sessions_mut()
+                .create_workflow(&room_id, Some("matrix-wf".into()))
+                .unwrap();
+            let node = app
+                .sessions_mut()
+                .add_workflow_node(&room_id, wf.id(), &agent_id)
+                .unwrap();
+            let mut session = app.sessions().get_session(&room_id).unwrap();
+            session
+                .workflow_mut(wf.id())
+                .unwrap()
+                .node_mut(node.id())
+                .unwrap()
+                .set_can_complete_workflow_run(true);
+            app.sessions().restore_session(session);
+            let endpoint = app
+                .sessions_mut()
+                .create_workflow_endpoint(&room_id, wf.id(), node.id(), Some("main".into()))
+                .unwrap();
+            let publication = app
+                .sessions_mut()
+                .create_workflow_publication_idempotent(
+                    &room_id,
+                    wf.id(),
+                    endpoint.id(),
+                    None,
+                    None,
+                    Some("default".into()),
+                    Some("matrix-pub".into()),
+                    Some("event_based".into()),
+                    None,
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    vec![agent.clone()],
+                    "local".into(),
+                )
+                .unwrap();
+
+            let mut session = app.sessions().get_session(&room_id).unwrap();
+            let wf_rev = session.workflow(wf.id()).unwrap().revision();
+            session.add_workflow_prompt_queue(crate::session::WorkflowPromptQueueDefinition::new(
+                "queue-matrix-1",
+                wf.id(),
+                "custom-matrix",
+                0,
+            ));
+            session.enqueue_workflow_prompt(crate::session::WorkflowQueuedPrompt::new(
+                crate::session::WorkflowQueuedPromptInput {
+                    id: "qp-matrix-1".to_string(),
+                    queue_id: "queue-matrix-1".to_string(),
+                    workflow_id: wf.id().to_string(),
+                    endpoint_id: endpoint.id().to_string(),
+                    prompt: Some("waiting prompt for matrix".to_string()),
+                    publication_invocation: None,
+                    source: crate::session::WorkflowQueuedPromptSource::Event,
+                    schedule_id: None,
+                },
+            ));
+            session.add_workflow_runtime_instance(
+                crate::session::WorkflowEndpointRuntimeInstance::new(
+                    "inst-matrix-1",
+                    wf.id(),
+                    endpoint.id(),
+                    wf_rev,
+                    1,
+                    true,
+                    std::collections::BTreeMap::from([(node.id().to_string(), agent_id.clone())]),
+                    "/workspace",
+                ),
+            );
+            session.add_workflow_schedule(crate::session::WorkflowScheduleDefinition::new(
+                "sched-matrix-1",
+                wf.id(),
+                endpoint.id(),
+                60,
+                "tick",
+                crate::session::WorkflowScheduleOverlapPolicy::Skip,
+                None,
+            ));
+            let _ = session.ensure_workflow_console(wf.id());
+            let mut run = crate::session::WorkflowRun::new(
+                "run-matrix-1",
+                wf.id(),
+                endpoint.id(),
+                node.id(),
+                Some("completed matrix run".into()),
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            run.set_status(crate::session::WorkflowRunStatus::Completed);
+            session.create_workflow_run(run);
+            let now_ms = crate::session::unix_epoch_ms();
+            session.record_workflow_event_delivery_receipt(
+                crate::session::WorkflowEventDeliveryReceipt {
+                    delivery_id: "delivery-matrix-1".to_string(),
+                    binding_id: publication.id().to_string(),
+                    occurrence_id: "occ-matrix-1".to_string(),
+                    queued_prompt_id: "qp-matrix-1".to_string(),
+                    accepted_at_ms: now_ms,
+                    expires_at_ms: now_ms.saturating_add(3_600_000),
+                },
+            );
+            app.sessions().restore_session(session.clone());
+            store
+                .persist_workflow_runtime_transition(&session, "seed_all_workflow_store_kinds")
+                .unwrap();
+            (room_id, wf.id().to_string(), publication.id().to_string())
+        };
+
+        let snapshot_store_rows = |db_path: &std::path::Path| {
+            let conn = Connection::open(db_path).unwrap();
+            let mut rows = std::collections::BTreeMap::<(String, String, String), String>::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT entity_kind, entity_id, payload_json
+                         FROM durable_workflow_hot_entities
+                         WHERE owner_id = ?1 AND session_id = ?2
+                           AND entity_kind <> 'state_marker'",
+                    )
+                    .unwrap();
+                let mut iter = stmt
+                    .query(rusqlite::params![&config.daemon_id, &room_id])
+                    .unwrap();
+                while let Some(r) = iter.next().unwrap() {
+                    rows.insert(
+                        (
+                            "hot".to_string(),
+                            r.get::<_, String>(0).unwrap(),
+                            r.get::<_, String>(1).unwrap(),
+                        ),
+                        r.get::<_, String>(2).unwrap(),
+                    );
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT run_id, payload_json FROM durable_workflow_runs
+                         WHERE owner_id = ?1 AND session_id = ?2",
+                    )
+                    .unwrap();
+                let mut iter = stmt
+                    .query(rusqlite::params![&config.daemon_id, &room_id])
+                    .unwrap();
+                while let Some(r) = iter.next().unwrap() {
+                    rows.insert(
+                        (
+                            "run".to_string(),
+                            "workflow_run".to_string(),
+                            r.get::<_, String>(0).unwrap(),
+                        ),
+                        r.get::<_, String>(1).unwrap(),
+                    );
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT delivery_id, payload_json FROM durable_event_delivery_receipts
+                         WHERE owner_id = ?1 AND session_id = ?2",
+                    )
+                    .unwrap();
+                let mut iter = stmt
+                    .query(rusqlite::params![&config.daemon_id, &room_id])
+                    .unwrap();
+                while let Some(r) = iter.next().unwrap() {
+                    rows.insert(
+                        (
+                            "receipt".to_string(),
+                            "delivery_receipt".to_string(),
+                            r.get::<_, String>(0).unwrap(),
+                        ),
+                        r.get::<_, String>(1).unwrap(),
+                    );
+                }
+            }
+            rows
+        };
+
+        let before = snapshot_store_rows(&config.durable_state_path());
+        assert_eq!(
+            before.len(),
+            11,
+            "{target_kind}: expected all 11 workflow store rows seeded, got {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        let target_key = match target_kind {
+            "workflow" => ("hot".to_string(), "workflow".to_string(), wf_id.clone()),
+            "queue" => (
+                "hot".to_string(),
+                "queue".to_string(),
+                "queue-matrix-1".to_string(),
+            ),
+            "queued_prompt" => (
+                "hot".to_string(),
+                "queued_prompt".to_string(),
+                "qp-matrix-1".to_string(),
+            ),
+            "runtime_instance" => (
+                "hot".to_string(),
+                "runtime_instance".to_string(),
+                "inst-matrix-1".to_string(),
+            ),
+            "schedule" => (
+                "hot".to_string(),
+                "schedule".to_string(),
+                "sched-matrix-1".to_string(),
+            ),
+            "console" => ("hot".to_string(), "console".to_string(), wf_id.clone()),
+            "publication" => ("hot".to_string(), "publication".to_string(), pub_id.clone()),
+            "publication_snapshot" => (
+                "hot".to_string(),
+                "publication_snapshot".to_string(),
+                pub_id.clone(),
+            ),
+            "workflow_run" => (
+                "run".to_string(),
+                "workflow_run".to_string(),
+                "run-matrix-1".to_string(),
+            ),
+            "delivery_receipt" => (
+                "receipt".to_string(),
+                "delivery_receipt".to_string(),
+                "delivery-matrix-1".to_string(),
+            ),
+            _ => unreachable!(),
+        };
+        let orig_target_payload = before.get(&target_key).unwrap().clone();
+        let corrupt_payload = format!("{{\"corrupt_{target_kind}\":true}}");
+
+        // Corrupt ONLY the target row on disk.
+        {
+            let conn = Connection::open(config.durable_state_path()).unwrap();
+            let changed = match target_key.0.as_str() {
+                "hot" => conn
+                    .execute(
+                        "UPDATE durable_workflow_hot_entities
+                         SET payload_json = ?1
+                         WHERE owner_id = ?2 AND session_id = ?3
+                           AND entity_kind = ?4 AND entity_id = ?5",
+                        rusqlite::params![
+                            &corrupt_payload,
+                            &config.daemon_id,
+                            &room_id,
+                            &target_key.1,
+                            &target_key.2
+                        ],
+                    )
+                    .unwrap(),
+                "run" => conn
+                    .execute(
+                        "UPDATE durable_workflow_runs
+                         SET payload_json = ?1
+                         WHERE owner_id = ?2 AND session_id = ?3 AND run_id = ?4",
+                        rusqlite::params![
+                            &corrupt_payload,
+                            &config.daemon_id,
+                            &room_id,
+                            &target_key.2
+                        ],
+                    )
+                    .unwrap(),
+                "receipt" => conn
+                    .execute(
+                        "UPDATE durable_event_delivery_receipts
+                         SET payload_json = ?1
+                         WHERE owner_id = ?2 AND session_id = ?3 AND delivery_id = ?4",
+                        rusqlite::params![
+                            &corrupt_payload,
+                            &config.daemon_id,
+                            &room_id,
+                            &target_key.2
+                        ],
+                    )
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(changed, 1, "{target_kind}: must corrupt exactly 1 row");
+        }
+
+        // Start #1 + ordinary write in that Room + Start #2.
+        let sibling_wf_id = {
+            let app = match DaemonApp::bootstrap(config.clone()) {
+                Ok(app) => app,
+                Err(e) => {
+                    failures.push(format!("{target_kind}: start #1 failed: {e}"));
+                    continue;
+                }
+            };
+            let sibling = app
+                .sessions_mut()
+                .create_workflow(&room_id, Some("ordinary-sibling".into()))
+                .unwrap();
+            let updated = app.sessions().get_session(&room_id).unwrap();
+            if let Err(e) = app
+                .durable_state_store()
+                .persist_workflow_runtime_transition(&updated, "ordinary_sibling_write")
+            {
+                failures.push(format!("{target_kind}: ordinary write failed: {e}"));
+                continue;
+            }
+            sibling.id().to_string()
+        };
+
+        if let Err(e) = DaemonApp::bootstrap(config.clone()) {
+            failures.push(format!("{target_kind}: start #2 failed: {e}"));
+            continue;
+        }
+
+        let after_second_start = snapshot_store_rows(&config.durable_state_path());
+        for (key, orig_json) in &before {
+            let expected = if key == &target_key {
+                &corrupt_payload
+            } else {
+                orig_json
+            };
+            match after_second_start.get(key) {
+                None => failures.push(format!(
+                    "{target_kind}: row {key:?} was DELETED after ordinary write + second start"
+                )),
+                Some(actual) if actual != expected => failures.push(format!(
+                    "{target_kind}: row {key:?} was MUTATED on disk (expected len {}, got len {})",
+                    expected.len(),
+                    actual.len()
+                )),
+                Some(_) => {}
+            }
+        }
+        assert!(
+            after_second_start.contains_key(&(
+                "hot".to_string(),
+                "workflow".to_string(),
+                sibling_wf_id.clone()
+            )),
+            "{target_kind}: ordinary sibling workflow write must persist"
+        );
+
+        // Repair the target row back to its original bytes, Start #3, and verify everything is back.
+        {
+            let conn = Connection::open(config.durable_state_path()).unwrap();
+            match target_key.0.as_str() {
+                "hot" => conn
+                    .execute(
+                        "UPDATE durable_workflow_hot_entities
+                         SET payload_json = ?1
+                         WHERE owner_id = ?2 AND session_id = ?3
+                           AND entity_kind = ?4 AND entity_id = ?5",
+                        rusqlite::params![
+                            &orig_target_payload,
+                            &config.daemon_id,
+                            &room_id,
+                            &target_key.1,
+                            &target_key.2
+                        ],
+                    )
+                    .unwrap(),
+                "run" => conn
+                    .execute(
+                        "UPDATE durable_workflow_runs
+                         SET payload_json = ?1
+                         WHERE owner_id = ?2 AND session_id = ?3 AND run_id = ?4",
+                        rusqlite::params![
+                            &orig_target_payload,
+                            &config.daemon_id,
+                            &room_id,
+                            &target_key.2
+                        ],
+                    )
+                    .unwrap(),
+                "receipt" => conn
+                    .execute(
+                        "UPDATE durable_event_delivery_receipts
+                         SET payload_json = ?1
+                         WHERE owner_id = ?2 AND session_id = ?3 AND delivery_id = ?4",
+                        rusqlite::params![
+                            &orig_target_payload,
+                            &config.daemon_id,
+                            &room_id,
+                            &target_key.2
+                        ],
+                    )
+                    .unwrap(),
+                _ => unreachable!(),
+            };
+        }
+
+        let repaired_app = DaemonApp::bootstrap(config.clone())
+            .unwrap_or_else(|e| panic!("{target_kind}: start #3 after repair failed: {e}"));
+        assert!(
+            !repaired_app
+                .durable_state_store()
+                .has_startup_set_aside_records(),
+            "{target_kind}: repaired start must have no set-aside records"
+        );
+        let room = repaired_app.sessions().get_session(&room_id).unwrap();
+        let hot = room.durable_workflow_hot_state();
+        if hot.workflows.iter().all(|w| w.id() != wf_id) {
+            failures.push(format!("{target_kind}: workflow missing after repair"));
+        }
+        if hot.workflows.iter().all(|w| w.id() != sibling_wf_id) {
+            failures.push(format!(
+                "{target_kind}: sibling workflow missing after repair"
+            ));
+        }
+        if hot
+            .workflow_prompt_queues
+            .iter()
+            .all(|q| q.id() != "queue-matrix-1")
+        {
+            failures.push(format!("{target_kind}: queue missing after repair"));
+        }
+        if hot
+            .workflow_queued_prompts
+            .iter()
+            .all(|p| p.id() != "qp-matrix-1")
+        {
+            failures.push(format!("{target_kind}: queued_prompt missing after repair"));
+        }
+        if hot.workflow_runtime_instances.iter().all(|i| {
+            i.id() != "inst-matrix-1"
+                || i.status() == crate::session::WorkflowEndpointRuntimeInstanceStatus::Stale
+        }) {
+            failures.push(format!(
+                "{target_kind}: runtime_instance missing or marked stale after repair"
+            ));
+        }
+        if hot
+            .workflow_schedules
+            .iter()
+            .all(|s| s.id() != "sched-matrix-1")
+        {
+            failures.push(format!("{target_kind}: schedule missing after repair"));
+        }
+        if hot
+            .workflow_consoles
+            .iter()
+            .all(|c| c.workflow_id() != wf_id)
+        {
+            failures.push(format!("{target_kind}: console missing after repair"));
+        }
+        if hot.workflow_publications.iter().all(|p| p.id() != pub_id) {
+            failures.push(format!("{target_kind}: publication missing after repair"));
+        }
+        if !hot.workflow_publication_snapshots.contains_key(&pub_id) {
+            failures.push(format!(
+                "{target_kind}: publication_snapshot missing after repair"
+            ));
+        }
+        let repaired_rows = snapshot_store_rows(&config.durable_state_path());
+        if repaired_rows.get(&(
+            "run".to_string(),
+            "workflow_run".to_string(),
+            "run-matrix-1".to_string(),
+        )) != before.get(&(
+            "run".to_string(),
+            "workflow_run".to_string(),
+            "run-matrix-1".to_string(),
+        )) {
+            failures.push(format!(
+                "{target_kind}: workflow_run missing or changed after repair"
+            ));
+        }
+        if !room
+            .workflow_event_delivery_receipts()
+            .contains_key("delivery-matrix-1")
+        {
+            failures.push(format!(
+                "{target_kind}: delivery_receipt missing after repair"
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "workflow store preservation matrix failed:\n{}",
+        failures.join("\n")
+    );
 }

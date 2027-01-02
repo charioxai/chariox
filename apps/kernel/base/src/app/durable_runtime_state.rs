@@ -471,72 +471,6 @@ impl DaemonApp {
             .load_workflow_hot_states_resilient(&self.config.daemon_id)?
             .into_iter()
             .collect::<BTreeMap<_, _>>();
-
-        if self.durable_state.has_startup_set_aside_records() {
-            let set_aside = self.durable_state.startup_set_aside();
-            let snapshot = set_aside.snapshot();
-            let mut rooms_to_close: BTreeSet<String> =
-                set_aside.closed_access_rooms().into_iter().collect();
-            for (room_id, info) in &snapshot.affected_rooms {
-                if info.missed_access_change || info.missed_closure {
-                    rooms_to_close.insert(room_id.clone());
-                }
-            }
-            for (session_id, hot_state) in &hot_state_by_session {
-                if rooms_to_close.contains(session_id) {
-                    for publication in &hot_state.workflow_publications {
-                        set_aside.record_workflow_hot_entity(
-                            session_id,
-                            "publication",
-                            publication.id(),
-                        );
-                    }
-                    for publication_id in hot_state.workflow_publication_snapshots.keys() {
-                        set_aside.record_workflow_hot_entity(
-                            session_id,
-                            "publication_snapshot",
-                            publication_id,
-                        );
-                    }
-                } else {
-                    let preserved = set_aside.preserved_workflow_hot_entities(session_id);
-                    if !preserved.is_empty() {
-                        for publication in &hot_state.workflow_publications {
-                            if !hot_state
-                                .workflow_publication_snapshots
-                                .contains_key(publication.id())
-                                && preserved.iter().any(|(kind, id)| {
-                                    kind == "publication_snapshot" && id == publication.id()
-                                })
-                            {
-                                set_aside.record_workflow_hot_entity(
-                                    session_id,
-                                    "publication",
-                                    publication.id(),
-                                );
-                            }
-                        }
-                        for publication_id in hot_state.workflow_publication_snapshots.keys() {
-                            if !hot_state
-                                .workflow_publications
-                                .iter()
-                                .any(|p| p.id() == publication_id)
-                                && preserved
-                                    .iter()
-                                    .any(|(kind, id)| kind == "publication" && id == publication_id)
-                            {
-                                set_aside.record_workflow_hot_entity(
-                                    session_id,
-                                    "publication_snapshot",
-                                    publication_id,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         let mut active_runs_by_session = BTreeMap::<String, Vec<_>>::new();
         for (session_id, workflow_run) in self
             .durable_state
@@ -556,6 +490,242 @@ impl DaemonApp {
                 .entry(session_id)
                 .or_default()
                 .push(receipt);
+        }
+
+        if self.durable_state.has_startup_set_aside_records() {
+            let set_aside = self.durable_state.startup_set_aside();
+            let snapshot = set_aside.snapshot();
+            let mut rooms_to_close: BTreeSet<String> =
+                set_aside.closed_access_rooms().into_iter().collect();
+            for (room_id, info) in &snapshot.affected_rooms {
+                if info.missed_access_change || info.missed_closure {
+                    rooms_to_close.insert(room_id.clone());
+                }
+            }
+            for (session_id, hot_state) in &mut hot_state_by_session {
+                let close_room = rooms_to_close.contains(session_id);
+                if close_room {
+                    for publication in &hot_state.workflow_publications {
+                        set_aside.record_workflow_hot_entity(
+                            session_id,
+                            "publication",
+                            publication.id(),
+                        );
+                    }
+                    for publication_id in hot_state.workflow_publication_snapshots.keys() {
+                        set_aside.record_workflow_hot_entity(
+                            session_id,
+                            "publication_snapshot",
+                            publication_id,
+                        );
+                    }
+                }
+
+                // Preserve any healthy child/dependent record hanging on a set-aside parent
+                // (workflow, queue, workflow_run, or paired publication/snapshot) so startup
+                // cleanup cannot drop or mutate healthy rows whose parent is missing.
+                let initial_hot = set_aside.preserved_workflow_hot_entities(session_id);
+                let initial_runs = set_aside.preserved_workflow_runs(session_id);
+                if !initial_hot.is_empty() || !initial_runs.is_empty() {
+                    let missing_workflow_ids: BTreeSet<String> = initial_hot
+                        .iter()
+                        .filter(|(kind, _)| kind == "workflow")
+                        .map(|(_, id)| id.clone())
+                        .collect();
+                    let mut missing_queue_ids: BTreeSet<String> = initial_hot
+                        .iter()
+                        .filter(|(kind, _)| kind == "queue")
+                        .map(|(_, id)| id.clone())
+                        .collect();
+                    let mut missing_run_ids: BTreeSet<String> =
+                        initial_runs.iter().cloned().collect();
+
+                    if !missing_workflow_ids.is_empty() {
+                        for queue in &hot_state.workflow_prompt_queues {
+                            if missing_workflow_ids.contains(queue.workflow_id()) {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "queue",
+                                    queue.id(),
+                                );
+                                missing_queue_ids.insert(queue.id().to_string());
+                            }
+                        }
+                        for prompt in &hot_state.workflow_queued_prompts {
+                            if missing_workflow_ids.contains(prompt.workflow_id()) {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "queued_prompt",
+                                    prompt.id(),
+                                );
+                            }
+                        }
+                        for instance in &hot_state.workflow_runtime_instances {
+                            if missing_workflow_ids.contains(instance.workflow_id()) {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "runtime_instance",
+                                    instance.id(),
+                                );
+                            }
+                        }
+                        for schedule in &hot_state.workflow_schedules {
+                            if missing_workflow_ids.contains(schedule.workflow_id()) {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "schedule",
+                                    schedule.id(),
+                                );
+                            }
+                        }
+                        for console in &hot_state.workflow_consoles {
+                            if missing_workflow_ids.contains(console.workflow_id()) {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "console",
+                                    console.workflow_id(),
+                                );
+                            }
+                        }
+                        for publication in &hot_state.workflow_publications {
+                            if missing_workflow_ids.contains(publication.workflow_id()) {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "publication",
+                                    publication.id(),
+                                );
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "publication_snapshot",
+                                    publication.id(),
+                                );
+                            }
+                        }
+                        if let Some(runs) = active_runs_by_session.get(session_id) {
+                            for run in runs {
+                                if missing_workflow_ids.contains(run.workflow_id()) {
+                                    set_aside.record_workflow_run(session_id, run.id());
+                                    missing_run_ids.insert(run.id().to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    if !missing_queue_ids.is_empty() {
+                        // A damaged queue row cannot be parsed to learn its alias, so any
+                        // queued_prompt whose (workflow_id, queue_id) does not match a loaded
+                        // non-preserved queue may hang on the damaged queue and must be preserved.
+                        let loaded_queue_refs: BTreeSet<(&str, &str)> = hot_state
+                            .workflow_prompt_queues
+                            .iter()
+                            .filter(|q| !missing_queue_ids.contains(q.id()))
+                            .flat_map(|q| [(q.workflow_id(), q.id()), (q.workflow_id(), q.alias())])
+                            .collect();
+                        for prompt in &hot_state.workflow_queued_prompts {
+                            if !loaded_queue_refs
+                                .contains(&(prompt.workflow_id(), prompt.queue_id()))
+                            {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "queued_prompt",
+                                    prompt.id(),
+                                );
+                            }
+                        }
+                    }
+
+                    if !missing_run_ids.is_empty() {
+                        for instance in &hot_state.workflow_runtime_instances {
+                            if instance
+                                .active_run_id()
+                                .is_some_and(|run_id| missing_run_ids.contains(run_id))
+                            {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "runtime_instance",
+                                    instance.id(),
+                                );
+                            }
+                        }
+                    }
+
+                    if !close_room {
+                        let preserved_now = set_aside.preserved_workflow_hot_entities(session_id);
+                        for publication in &hot_state.workflow_publications {
+                            if !hot_state
+                                .workflow_publication_snapshots
+                                .contains_key(publication.id())
+                                && preserved_now.iter().any(|(kind, id)| {
+                                    kind == "publication_snapshot" && id == publication.id()
+                                })
+                            {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "publication",
+                                    publication.id(),
+                                );
+                            }
+                        }
+                        for publication_id in hot_state.workflow_publication_snapshots.keys() {
+                            if !hot_state
+                                .workflow_publications
+                                .iter()
+                                .any(|p| p.id() == publication_id)
+                                && preserved_now
+                                    .iter()
+                                    .any(|(kind, id)| kind == "publication" && id == publication_id)
+                            {
+                                set_aside.record_workflow_hot_entity(
+                                    session_id,
+                                    "publication_snapshot",
+                                    publication_id,
+                                );
+                            }
+                        }
+                    }
+
+                    // Keep preserved workflow entities and runs out of live memory BEFORE
+                    // restore_active_workflow_runs() runs reconcile_workflow_runtime_instances().
+                    // For access-closed Rooms, publications/snapshots stay until
+                    // close_startup_set_aside_room_access() so PreservedRoomAccess captures them.
+                    let preserved_hot = set_aside.preserved_workflow_hot_entities(session_id);
+                    let is_preserved_hot = |kind: &str, id: &str| {
+                        preserved_hot.iter().any(|(k, v)| k == kind && v == id)
+                    };
+                    hot_state
+                        .workflows
+                        .retain(|item| !is_preserved_hot("workflow", item.id()));
+                    hot_state
+                        .workflow_prompt_queues
+                        .retain(|item| !is_preserved_hot("queue", item.id()));
+                    hot_state
+                        .workflow_queued_prompts
+                        .retain(|item| !is_preserved_hot("queued_prompt", item.id()));
+                    hot_state
+                        .workflow_runtime_instances
+                        .retain(|item| !is_preserved_hot("runtime_instance", item.id()));
+                    hot_state
+                        .workflow_schedules
+                        .retain(|item| !is_preserved_hot("schedule", item.id()));
+                    hot_state
+                        .workflow_consoles
+                        .retain(|item| !is_preserved_hot("console", item.workflow_id()));
+                    if !close_room {
+                        hot_state
+                            .workflow_publications
+                            .retain(|item| !is_preserved_hot("publication", item.id()));
+                        hot_state
+                            .workflow_publication_snapshots
+                            .retain(|id, _| !is_preserved_hot("publication_snapshot", id));
+                    }
+                    let preserved_runs = set_aside.preserved_workflow_runs(session_id);
+                    if !preserved_runs.is_empty() {
+                        if let Some(runs) = active_runs_by_session.get_mut(session_id) {
+                            runs.retain(|run| !preserved_runs.iter().any(|id| id == run.id()));
+                        }
+                    }
+                }
+            }
         }
 
         {
