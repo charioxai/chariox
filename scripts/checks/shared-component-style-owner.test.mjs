@@ -45,3 +45,37 @@ test('refuses adding agent-row restyling blocks outside its own style files, all
     r.dispose()
   }
 })
+
+test('catches nested /styles/<subdir>/*.ts modules, ignores multi-line block comments, hyphenated non-matches, and phone style owners', () => {
+  const nested = 'packages/ui-shell/src/styles/workflows/part-001.ts'
+  const phoneShell = 'packages/ui-shell/src/terminal-os/phone-shell-styles.ts'
+  const phoneAssistant = 'packages/ui-shell/src/terminal-os/phone-assistant-styles.ts'
+  const other = 'packages/ui-shell/src/terminal-os/pane-strip-styles.ts'
+  const r = makeRepo({
+    [nested]: 'export const w = `.wf-box { display: block; }`\n',
+    [phoneShell]: 'export const ps = ``\n',
+    [phoneAssistant]: 'export const pa = ``\n',
+    [other]: 'export const p = ``\n',
+  })
+  try {
+    // Phone style owners are allowed
+    r.write(phoneShell, 'export const ps = `.agents-panel[data-phone-start-panel] .room-agent-item { min-height: 44px; }`\n')
+    r.write(phoneAssistant, 'export const pa = `.phone-assistant-menu .room-agent-state { font-size: var(--ui-text-small); }`\n')
+    // Multi-line block comment and hyphenated non-matching class are ignored
+    r.write(other, [
+      '/*',
+      ' * Do not restyle .room-agent-row or .agents-item here.',
+      ' */',
+      'export const p = `.terminal-os .agents-row-match { color: inherit; }`',
+    ].join('\n'))
+    assert.equal(r.run(check.name).status, 0, 'phone owners, multi-line comments, and hyphenated non-matches pass')
+
+    // Nested /styles/<subdir>/*.ts restyling agent row must fail
+    r.write(nested, 'export const w = `.wf-box .room-agent-row { display: flex; }`\n')
+    const res = r.run(check.name)
+    assert.equal(res.status, 1, 'nested /styles/<subdir>/*.ts must be checked')
+    assert.match(res.text, /styles\/workflows\/part-001\.ts:1: restyles shared agent row \(\.room-agent-row\) outside its own style file/)
+  } finally {
+    r.dispose()
+  }
+})

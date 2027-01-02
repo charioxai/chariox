@@ -68,7 +68,7 @@ Each core rule of `AGENTS.md` has one check that fails the build with the file, 
 
 The rule runner prints the commit it uses. It uses `CHARIOX_BOUNDARY_BASE` when set, or the merge base of `HEAD` and `origin/main`. If the remote-tracking reference is missing, it fetches `main` from `origin`.
 
-A check with an empty list holds the rule everywhere. `protocol-shape-needs-version`, `perf-budget-tighten-only`, `agent-tools-on-demand` and `commit-message-rules` have no list: their ratchet is the diff against the merge base.
+A check with an empty list holds the rule everywhere. `protocol-shape-needs-version`, `perf-budget-tighten-only`, `agent-tools-on-demand`, `commit-message-rules` and `shared-component-style-owner` have no list: their ratchet is the diff against the merge base.
 
 ## Adding a check
 
