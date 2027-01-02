@@ -20,9 +20,9 @@ export const filesStyles = `
 .terminal-os .files-transfers-percent { font-variant-numeric: tabular-nums; }
 .terminal-os .files-switch { display: flex; align-items: center; gap: calc(var(--density-pad-block) / 2); padding: calc(var(--density-pad-block) / 2); border: var(--rule); border-radius: var(--density-radius); background: var(--paper); }
 .terminal-os .files-switch + .files-switch { margin-left: var(--density-pad-block); }
-.terminal-os .files-switch .window-tab { flex: 0 0 auto; box-sizing: border-box; height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0 calc(var(--density-pad-block) * 1.5); border: var(--rule); border-color: transparent; border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: transparent; font: inherit; cursor: var(--cursor-pointer); }
+.terminal-os .files-switch .window-tab { flex: 0 0 auto; box-sizing: border-box; height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0 calc(var(--density-pad-block) * 1.5); border: var(--rule); border-color: transparent; border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: transparent; font: inherit; font-weight: 500; cursor: var(--cursor-pointer); }
 .terminal-os .files-switch .window-tab::before, .terminal-os .files-switch .window-tab::after { display: none; }
-.terminal-os .files-switch .window-tab.active { border-color: color-mix(in srgb, var(--line) 82%, var(--ink)); background: var(--panel); color: var(--ink); font-weight: 500; }
+.terminal-os .files-switch .window-tab.active { border-color: color-mix(in srgb, var(--line) 82%, var(--ink)); background: var(--panel); color: var(--ink); }
 :root[data-theme="dark"] .terminal-os .files-switch .window-tab.active { border-color: color-mix(in srgb, var(--line) 72%, var(--ink)); background: var(--surface-selected); }
 .terminal-os .files-path { display: flex; flex: 0 0 auto; align-items: center; padding: var(--density-pad-block) calc(var(--density-gap) * 1.5); border-bottom: var(--rule); overflow-x: auto; white-space: nowrap; color: var(--muted); scrollbar-width: none; }
 .terminal-os .files-path > * { flex: 0 0 auto; display: inline-flex; align-items: center; }

@@ -21,11 +21,11 @@ export const fileViewerStyles = `
 .terminal-os [data-files-viewer] .files-viewer-goto-line:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os [data-files-viewer] .files-viewer-markdown { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
 .terminal-os [data-files-viewer] .files-viewer-tabs { display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-pad-block); padding: 0 calc(var(--density-gap) * 2); border-bottom: var(--rule); }
-.terminal-os [data-files-viewer] .files-viewer-tabs .window-tab { flex: 0 0 auto; height: calc(var(--density-row) + var(--density-pad-block) / 2); margin-bottom: calc(var(--px) * -1); padding: 0 var(--density-pad-inline); border: 0; border-bottom: calc(var(--density-pad-block) / 2) solid transparent; border-radius: var(--density-radius) var(--density-radius) 0 0; font: inherit; background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
+.terminal-os [data-files-viewer] .files-viewer-tabs .window-tab { flex: 0 0 auto; height: calc(var(--density-row) + var(--density-pad-block) / 2); margin-bottom: calc(var(--px) * -1); padding: 0 var(--density-pad-inline); border: 0; border-bottom: calc(var(--density-pad-block) / 2) solid transparent; border-radius: var(--density-radius) var(--density-radius) 0 0; font: inherit; font-weight: 500; background: transparent; color: var(--muted); cursor: var(--cursor-pointer); }
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab:first-child { margin-left: calc(var(--density-pad-inline) * -1); }
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab::before, .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab::after { display: none; }
 .terminal-os [data-files-viewer] .files-viewer-tabs .window-tab:hover { background: var(--surface-hover); color: var(--ink); }
-.terminal-os [data-files-viewer] .files-viewer-tabs .window-tab.active { border-bottom-color: var(--ink); background: transparent; color: var(--ink); font-weight: 600; }
+.terminal-os [data-files-viewer] .files-viewer-tabs .window-tab.active { border-bottom-color: var(--ink); background: transparent; color: var(--ink); }
 .terminal-os [data-files-viewer] .files-viewer-rendered { flex: 1; min-height: 0; overflow: auto; padding: calc(var(--density-gap) * 1.5) calc(var(--density-gap) * 2); line-height: 1.6; color: var(--ink); overflow-wrap: anywhere; }
 .terminal-os [data-files-viewer] .files-media-preview:not([hidden]) { display: contents; }
 .terminal-os [data-files-viewer] .files-viewer-image { display: grid; flex: 1; min-height: 0; place-items: center; overflow: auto; padding: calc(var(--density-gap) * 1.5); }
