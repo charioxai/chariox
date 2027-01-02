@@ -103,6 +103,12 @@ SPDX-FileCopyrightText = "Purism, SPC and Chariox contributors"
 SPDX-License-Identifier = "GPL-3.0-or-later"
 
 [[annotations]]
+path = ["devices/linux-phone/callaudiod/patches/*.patch"]
+precedence = "closest"
+SPDX-FileCopyrightText = "Purism SPC, Arnaud Ferraris, and Chariox contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
 path = ["packages/ui-shell/src/assets/fonts/bitstream-vera-*.ttf", "packages/ui-shell/src/assets/fonts/Bitstream-Vera-LICENSE.txt"]
 precedence = "closest"
 SPDX-FileCopyrightText = "2003 Bitstream, Inc."

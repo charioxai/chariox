@@ -1,0 +1,10 @@
+{
+  "name": "callaudiod",
+  "version": "0.1.10",
+  "license": "GPL-3.0-or-later",
+  "url": "https://gitlab.com/mobian1/callaudiod/-/archive/0.1.10/callaudiod-0.1.10.tar.gz",
+  "sha256": "7e70c0eb26f05c9b9967fc3814306d28e996c3757b7c303410e97b96bb4a704a",
+  "patches": [
+    "patches/0001-cad-pulse-handle-card-removal-and-always-complete-ops.patch"
+  ]
+}

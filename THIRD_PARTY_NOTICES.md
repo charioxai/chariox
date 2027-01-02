@@ -29,6 +29,7 @@ inside the App package.
 | Look-alike letters in Mail's link check | [Unicode License 3.0](LICENSES/Unicode-3.0.txt); made from Unicode's `confusables.txt` (`apps/mail/ui/components/look-alikes.mjs`) |
 | Vendored WASI definitions | [Sources](packages/app-wit/wit/deps/SOURCES.md) and [Apache 2.0 with LLVM exception](packages/app-wit/wit/deps/LICENSE) |
 | Squeekboard keyboard layouts | [GPL-3.0-or-later](LICENSES/GPL-3.0-or-later.txt); derived from Purism `squeekboard` (`devices/linux-phone/bundle/lockdown/squeekboard/`). Keep in public OSS/BSP distributions only. |
+| Patched `callaudiod` 0.1.10 | [GPL-3.0-or-later](LICENSES/GPL-3.0-or-later.txt); upstream `mobian1/callaudiod` 0.1.10 patched in `devices/linux-phone/callaudiod/` (`callaudiod.lock.json`, `patches/`). Built kits carry `COPYING` and `MANIFEST`. |
 | Phone display codecs and out-of-process TTS | `apps/kernel/slice-linux-docker/display-codecs/build-ffmpeg.sh` builds LGPL-2.1 FFmpeg (`CONFIG_GPL=0`) and MIT libva/libdrm and ships `COPYING.LGPLv2.1`, `COPYING.VAAPI-MIT`, and `FFMPEG-NOTICE.txt`. Piper (MIT) and espeak-ng (GPL-3.0-or-later) run out of process; any image that bundles them must carry their notices and source offer. |
 
 Dependency checks cover the Cargo and pnpm workspaces. For packages with
