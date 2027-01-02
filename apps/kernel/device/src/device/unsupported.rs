@@ -231,6 +231,18 @@ impl DeviceServices {
         .rest()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn speech_rest_when_kept(&self, on_call: bool) -> crate::speech_rest::Rest {
+        crate::speech_rest::Machine {
+            talks_while_locked: true,
+            in_use: on_call,
+            memory_short: crate::speech_rest::memory_is_short(),
+            battery_low: false,
+            hottest_celsius: None,
+        }
+        .rest()
+    }
+
     pub fn talk(&self) -> Option<crate::local::LockTalk> {
         None
     }

@@ -9,11 +9,30 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::audio::{MAX_UPLOADS, UPLOAD_TTL};
+use super::engine::TimedWord;
 use crate::local::DICTATION_SAMPLE_RATE_HZ;
+
+/// Maximum duration of a pause-bounded piece kept whole as left acoustic context for the
+/// next piece (`3.5 s` at 16 kHz mono s16le = `112,000` bytes). Clauses up to this length always
+/// re-decode from a clean silence pause boundary with zero mid-clause splicing.
+pub const MAX_WHOLE_PIECE_CONTEXT_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 35 / 10;
+
+/// Trailing audio overlap retained as acoustic context when a single continuous clause exceeds
+/// [`MAX_WHOLE_PIECE_CONTEXT_BYTES`] (`2.0 s` = `64,000` bytes), keeping per-upload context
+/// memory strictly O(1) (`<= 112 KB`) even on multi-minute recordings.
+pub const OVERLAP_CONTEXT_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 2;
 
 /// 0.5 s of 16 kHz mono signed 16-bit PCM (16,000 bytes) required before running
 /// another local partial Whisper pass.
 pub const MIN_PARTIAL_DELTA_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 / 2;
+
+/// Minimum uncommitted speech duration (`0.5 s` = `16,000` bytes) before running a
+/// non-committing open-clause live preview when no `>= 450 ms` pause has occurred yet.
+pub const OPEN_PREVIEW_MIN_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 / 2;
+
+/// Maximum uncommitted audio window (`15 s` = `480,000` bytes) decoded for a non-committing
+/// open-clause live preview so continuous speech stays fast on long clauses.
+pub const OPEN_PREVIEW_MAX_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 15;
 
 /// 1.0 s of 16 kHz mono signed 16-bit PCM (32,000 bytes) required before running
 /// another remote partial transcription pass.
@@ -165,11 +184,287 @@ pub struct PartialHypothesis {
     pub processed_bytes: u64,
 }
 
+/// Confirmed and provisional state carried across local pause-bounded pieces for one upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommittedLocalState {
+    pub committed_bytes: u64,
+    pub confirmed_raw_text: String,
+    pub provisional_pcm: Vec<u8>,
+    pub provisional_pcm_sliced: bool,
+    pub provisional_raw_text: String,
+    pub committed_text: String,
+    pub language: String,
+}
+
+/// Snapshot of the current unconfirmed provisional audio context held before `committed_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProvisionalContext {
+    pub committed_bytes: u64,
+    pub pcm: Vec<u8>,
+    pub sliced: bool,
+}
+
+/// Joins two non-empty transcript spans with a single ASCII space.
+pub(crate) fn join_transcript_parts(left: &str, right: &str) -> String {
+    match (left.trim(), right.trim()) {
+        ("", right) => right.to_owned(),
+        (left, "") => left.to_owned(),
+        (left, right) => format!("{left} {right}"),
+    }
+}
+
+/// Withholds a tentative sentence-final `.` at the end of an unconfirmed provisional piece while
+/// the person is still speaking (preserving `...`, `?`, `!`). Finalization on Stop restores it.
+pub(crate) fn strip_tentative_end_period(text: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.ends_with('.') && !trimmed.ends_with("...") {
+        trimmed[..trimmed.len() - 1].trim_end().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Bounds retained provisional context PCM to O(1) memory: keeps the full piece when
+/// `<= MAX_WHOLE_PIECE_CONTEXT_BYTES` (3.5 s, clean pause boundary), otherwise retains only
+/// the trailing `OVERLAP_CONTEXT_BYTES` (2.0 s) and marks `sliced = true`.
+fn retain_provisional_pcm(pcm: &[u8]) -> (Vec<u8>, bool) {
+    if pcm.len() <= MAX_WHOLE_PIECE_CONTEXT_BYTES {
+        (pcm.to_vec(), false)
+    } else {
+        let start = (pcm.len() - OVERLAP_CONTEXT_BYTES) & !1;
+        (pcm[start..].to_vec(), true)
+    }
+}
+
+/// Merges a right-context re-decode (`overlap_text`) onto the previous provisional clause
+/// (`prev_raw`) when the previous clause exceeded `3.5 s` and only its trailing `2.0 s` was
+/// re-decoded, preserving early words intact while letting updated right-context wording/punctuation
+/// win cleanly with zero doubled words at the seam.
+///
+/// Searches `overlap_text` forward from index 0 bounded to the leading overlap prefix (`ws <= 4`)
+/// so a repeated phrase later in a new clause or Stop tail can never delete intervening words.
+/// When `overlap_only` is true (the caller already split off post-cut tail words), failing to find
+/// an anchor keeps `prev_raw` intact instead of duplicating the 2 s overlap.
+pub(crate) fn stitch_context_tail(
+    prev_raw: &str,
+    overlap_text: &str,
+    overlap_only: bool,
+) -> String {
+    let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
+    let win_words: Vec<&str> = overlap_text.split_whitespace().collect();
+    if prev_words.is_empty() {
+        return win_words.join(" ");
+    }
+    if win_words.is_empty() {
+        return prev_words.join(" ");
+    }
+    let pn: Vec<String> = prev_words
+        .iter()
+        .map(|w| normalize_match_token(w))
+        .collect();
+    let wn: Vec<String> = win_words.iter().map(|w| normalize_match_token(w)).collect();
+    let max_ov = pn.len().min(wn.len());
+    let mut best: Option<(usize, usize)> = None;
+    if max_ov >= 2 {
+        'search: for ov in (2..=max_ov).rev() {
+            let max_disc = if ov >= 3 {
+                (pn.len() - ov).min(12)
+            } else {
+                (pn.len() - ov).min(6)
+            };
+            let max_ws = (wn.len() - ov).min(4);
+            for disc in 0..=max_disc {
+                let anc = pn.len() - ov - disc;
+                for ws in 0..=max_ws {
+                    if pn[anc..anc + ov] == wn[ws..ws + ov] {
+                        best = Some((anc, ws));
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    if best.is_none() && wn[0] == pn[pn.len() - 1] {
+        best = Some((pn.len() - 1, 0));
+    }
+    if let Some((anc, ws)) = best {
+        let mut out = Vec::with_capacity(anc + win_words.len() - ws);
+        out.extend_from_slice(&prev_words[..anc]);
+        out.extend_from_slice(&win_words[ws..]);
+        out.join(" ")
+    } else if overlap_only {
+        prev_words.join(" ")
+    } else {
+        join_transcript_parts(prev_raw, overlap_text)
+    }
+}
+
+pub(crate) struct ContextSplit {
+    pub(crate) left: String,
+    pub(crate) right: String,
+    /// When the first word kept provisional in `right` started inside `ctx_pcm` (a word whose
+    /// content tokens span the acoustic cut, e.g. `"1.5."` with `"1"` before `cut_s` and `"5"`
+    /// after), the even byte offset inside `ctx_pcm` from which provisional audio must be
+    /// retained so the next pause or Stop hears the full cross-cut word without duplicating or
+    /// dropping either half. `None` when all `right` words started at or after `cut_s`.
+    pub(crate) right_ctx_start_byte: Option<usize>,
+}
+
+/// Splits a combined `[context + new_piece]` decode into confirmed left text and provisional
+/// right text. Uses word content spans (`end_secs < cut_s`) when timestamps are available so
+/// trailing punctuation emitted inside the silence gap never strands a completed word while a
+/// word whose content tokens span `cut_s` stays provisional, falling back to suffix/prefix
+/// alignment for engines without word timestamps.
+pub(crate) fn split_context_decode(
+    ctx_bytes: usize,
+    prev_raw: &str,
+    heard_raw: &str,
+    heard_words: &[TimedWord],
+) -> ContextSplit {
+    if !heard_words.is_empty() {
+        let cut_s = ctx_bytes as f32 / (DICTATION_SAMPLE_RATE_HZ as f32 * 2.0);
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut last_left_end_secs: Option<f32> = None;
+        let mut first_right_start_secs: Option<f32> = None;
+        for w in heard_words {
+            let word_end = w.end_secs.max(w.start_secs);
+            if right.is_empty() && word_end < cut_s {
+                left.push(w.text.as_str());
+                last_left_end_secs = Some(word_end);
+            } else {
+                if first_right_start_secs.is_none() {
+                    first_right_start_secs = Some(w.start_secs);
+                }
+                right.push(w.text.as_str());
+            }
+        }
+        let right_ctx_start_byte = first_right_start_secs
+            .filter(|&start_s| start_s < cut_s)
+            .map(|start_s| {
+                let lead_s = match last_left_end_secs {
+                    Some(prev_end) if prev_end < start_s => {
+                        ((prev_end + start_s) * 0.5).max(start_s - 0.16)
+                    }
+                    _ => (start_s - 0.16).max(0.0),
+                };
+                let byte = ((lead_s.max(0.0) * DICTATION_SAMPLE_RATE_HZ as f32 * 2.0).floor()
+                    as usize)
+                    & !1;
+                byte.min(ctx_bytes & !1)
+            });
+        return ContextSplit {
+            left: left.join(" "),
+            right: right.join(" "),
+            right_ctx_start_byte,
+        };
+    }
+    let prev_words: Vec<&str> = prev_raw.split_whitespace().collect();
+    let win_words: Vec<&str> = heard_raw.split_whitespace().collect();
+    if prev_words.is_empty() || win_words.is_empty() {
+        return ContextSplit {
+            left: String::new(),
+            right: win_words.join(" "),
+            right_ctx_start_byte: None,
+        };
+    }
+    let pn: Vec<String> = prev_words
+        .iter()
+        .map(|w| normalize_match_token(w))
+        .collect();
+    let wn: Vec<String> = win_words.iter().map(|w| normalize_match_token(w)).collect();
+    if wn.len() > pn.len() && wn.starts_with(&pn) {
+        return ContextSplit {
+            left: win_words[..pn.len()].join(" "),
+            right: win_words[pn.len()..].join(" "),
+            right_ctx_start_byte: None,
+        };
+    }
+    // Align the suffix of `prev_raw` near the expected boundary (`pn.len() +/- 2`) so a
+    // contraction/expansion inside `prev_raw` (e.g. "I will" -> "I'll", "don't" -> "do not")
+    // places the split right after the actual final word of `prev_raw` rather than at `ws + pn.len()`.
+    let min_end = pn.len().saturating_sub(2).max(1);
+    let max_end = (pn.len() + 2).min(wn.len().saturating_sub(1));
+    if min_end <= max_end {
+        let max_suf = pn.len().min(max_end);
+        for suf in (2..=max_suf).rev() {
+            let p_suf = &pn[pn.len() - suf..];
+            let mut best_end: Option<usize> = None;
+            for end in min_end..=max_end {
+                if end >= suf && wn[end - suf..end] == *p_suf {
+                    let dist = end.abs_diff(pn.len());
+                    if best_end.is_none_or(|b| dist < b.abs_diff(pn.len())) {
+                        best_end = Some(end);
+                    }
+                }
+            }
+            if let Some(end) = best_end {
+                return ContextSplit {
+                    left: win_words[..end].join(" "),
+                    right: win_words[end..].join(" "),
+                    right_ctx_start_byte: None,
+                };
+            }
+        }
+        // Single-word suffix match if prefix also anchors `prev_raw` (including contractions/expansions
+        // like "I will" -> "I'll" or "we are" -> "we're" where the first token shares a prefix).
+        let p_last = &pn[pn.len() - 1];
+        let prefix_compatible = !pn[0].is_empty()
+            && !wn[0].is_empty()
+            && (wn[0] == pn[0] || wn[0].starts_with(&pn[0]) || pn[0].starts_with(&wn[0]));
+        if !p_last.is_empty() && pn.len() >= 2 && prefix_compatible {
+            let mut best_end: Option<usize> = None;
+            for end in min_end..=max_end {
+                if wn[end - 1] == *p_last {
+                    let dist = end.abs_diff(pn.len());
+                    if best_end.is_none_or(|b| dist < b.abs_diff(pn.len())) {
+                        best_end = Some(end);
+                    }
+                }
+            }
+            if let Some(end) = best_end {
+                return ContextSplit {
+                    left: win_words[..end].join(" "),
+                    right: win_words[end..].join(" "),
+                    right_ctx_start_byte: None,
+                };
+            }
+        }
+    }
+    // Fallback: tolerate a 1-word revision at the very end of `prev_raw` when prefix matches at index 0.
+    if pn.len() >= 2 && wn.len() > pn.len() {
+        let ov = pn.len() - 1;
+        if pn[..ov] == wn[..ov] {
+            return ContextSplit {
+                left: win_words[..pn.len()].join(" "),
+                right: win_words[pn.len()..].join(" "),
+                right_ctx_start_byte: None,
+            };
+        }
+    }
+    ContextSplit {
+        left: String::new(),
+        right: win_words.join(" "),
+        right_ctx_start_byte: None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PartialState {
     generation: u64,
     last_processed_bytes: u64,
     window_start_bytes: u64,
+    committed_bytes: u64,
+    confirmed_raw_text: String,
+    provisional_pcm: Vec<u8>,
+    provisional_pcm_sliced: bool,
+    provisional_raw_text: String,
+    committed_text: String,
+    open_preview_prev: String,
+    open_preview_stable: String,
+    open_preview_window_start: u64,
+    owner_matched: bool,
+    finalizing: bool,
     previous_text: String,
     stable_prefix: String,
     language: String,
@@ -279,7 +574,11 @@ impl StreamingPartialTracker {
                     text: entry.previous_text.clone(),
                     stable_prefix: entry.stable_prefix.clone(),
                     language: entry.language.clone(),
-                    processed_bytes: entry.last_processed_bytes,
+                    processed_bytes: if entry.committed_bytes > 0 {
+                        entry.committed_bytes
+                    } else {
+                        entry.last_processed_bytes
+                    },
                 });
             }
             return None;
@@ -317,7 +616,11 @@ impl StreamingPartialTracker {
                     text: entry.previous_text.clone(),
                     stable_prefix: entry.stable_prefix.clone(),
                     language: entry.language.clone(),
-                    processed_bytes: entry.last_processed_bytes,
+                    processed_bytes: if entry.committed_bytes > 0 {
+                        entry.committed_bytes
+                    } else {
+                        entry.last_processed_bytes
+                    },
                 };
             }
             if entry.generation < generation {
@@ -433,6 +736,17 @@ impl StreamingPartialTracker {
                 generation,
                 last_processed_bytes: total_bytes,
                 window_start_bytes,
+                committed_bytes: 0,
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
+                committed_text: String::new(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
+                open_preview_window_start: 0,
+                owner_matched: false,
+                finalizing: false,
                 previous_text: normalized.clone(),
                 stable_prefix: stable_prefix.clone(),
                 language: language.to_string(),
@@ -445,6 +759,680 @@ impl StreamingPartialTracker {
             stable_prefix,
             language: language.to_string(),
             processed_bytes: total_bytes,
+        }
+    }
+
+    /// Returns the committed byte watermark for `(owner, upload_id, generation)` (0 if none).
+    pub fn committed_bytes(&mut self, owner: &str, upload_id: &str, generation: u64) -> u64 {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .filter(|entry| entry.generation == generation)
+            .map_or(0, |entry| entry.committed_bytes)
+    }
+
+    /// Returns the current unconfirmed provisional audio context held before `committed_bytes`.
+    pub(crate) fn provisional_context(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+    ) -> ProvisionalContext {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .filter(|entry| entry.generation == generation)
+            .map_or(
+                ProvisionalContext {
+                    committed_bytes: 0,
+                    pcm: Vec::new(),
+                    sliced: false,
+                },
+                |entry| ProvisionalContext {
+                    committed_bytes: entry.committed_bytes,
+                    pcm: entry.provisional_pcm.clone(),
+                    sliced: entry.provisional_pcm_sliced,
+                },
+            )
+    }
+
+    /// Returns true when an earlier piece in `(owner, upload_id, generation)` matched the owner voice.
+    pub fn owner_matched(&mut self, owner: &str, upload_id: &str, generation: u64) -> bool {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .is_some_and(|entry| entry.generation == generation && entry.owner_matched)
+    }
+
+    /// Records that `(owner, upload_id, generation)` matched the enrolled owner voice so later
+    /// pieces and the final uncommitted tail continue dropping `AnotherVoice` segments.
+    pub fn mark_owner_matched(&mut self, owner: &str, upload_id: &str, generation: u64) {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.generation == generation {
+                entry.owner_matched = true;
+                entry.touched = now;
+                return;
+            }
+            if generation < entry.generation {
+                return;
+            }
+            self.entries.remove(&key);
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: 0,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
+                committed_text: String::new(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
+                open_preview_window_start: 0,
+                owner_matched: true,
+                finalizing: false,
+                previous_text: String::new(),
+                stable_prefix: String::new(),
+                language: String::new(),
+                slow: false,
+                touched: now,
+            },
+        );
+    }
+
+    /// Returns true once `begin_finalizing` has frozen `(owner, upload_id, generation)` for Stop.
+    pub fn is_finalizing(&mut self, owner: &str, upload_id: &str, generation: u64) -> bool {
+        self.evict_expired(Instant::now());
+        self.entries
+            .get(&(owner.to_string(), upload_id.to_string()))
+            .is_some_and(|entry| entry.generation == generation && entry.finalizing)
+    }
+
+    /// Freezes `committed_bytes` for `(owner, upload_id, generation)` when Stop begins
+    /// final owner-voice filtering, so in-flight partials can never advance `committed_bytes`
+    /// while async filtering awaits. Returns the frozen `committed_bytes`.
+    pub fn begin_finalizing(&mut self, owner: &str, upload_id: &str, generation: u64) -> u64 {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.generation == generation {
+                entry.finalizing = true;
+                entry.open_preview_prev.clear();
+                entry.open_preview_stable.clear();
+                entry.open_preview_window_start = 0;
+                entry.touched = now;
+                return entry.committed_bytes;
+            }
+            if generation < entry.generation {
+                return entry.committed_bytes;
+            }
+            self.entries.remove(&key);
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: 0,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
+                committed_text: String::new(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
+                open_preview_window_start: 0,
+                owner_matched: false,
+                finalizing: true,
+                previous_text: String::new(),
+                stable_prefix: String::new(),
+                language: String::new(),
+                slow: false,
+                touched: now,
+            },
+        );
+        0
+    }
+
+    /// Advances the scan watermark when uncommitted audio has no `>= 450 ms` pause yet,
+    /// returning the already-committed text without running a redundant decode.
+    pub fn mark_scanned(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        scanned_bytes: u64,
+        fallback_language: &str,
+    ) -> PartialHypothesis {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.generation == generation {
+                if !entry.finalizing {
+                    entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
+                }
+                entry.touched = now;
+                let lang = if entry.language.is_empty() {
+                    fallback_language.to_string()
+                } else {
+                    entry.language.clone()
+                };
+                let (text, stable_prefix) = if entry.committed_text.is_empty()
+                    && entry.open_preview_stable.is_empty()
+                {
+                    (entry.open_preview_prev.clone(), String::new())
+                } else {
+                    let display =
+                        join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
+                    (display.clone(), display)
+                };
+                return PartialHypothesis {
+                    text,
+                    stable_prefix,
+                    language: lang,
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            if generation < entry.generation {
+                return PartialHypothesis {
+                    text: entry.committed_text.clone(),
+                    stable_prefix: entry.committed_text.clone(),
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            self.entries.remove(&key);
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: scanned_bytes,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
+                committed_text: String::new(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
+                open_preview_window_start: 0,
+                owner_matched: false,
+                finalizing: false,
+                previous_text: String::new(),
+                stable_prefix: String::new(),
+                language: fallback_language.to_string(),
+                slow: false,
+                touched: now,
+            },
+        );
+        PartialHypothesis {
+            text: String::new(),
+            stable_prefix: String::new(),
+            language: fallback_language.to_string(),
+            processed_bytes: 0,
+        }
+    }
+
+    /// Records one pause-ended local piece decoded together with the previous provisional
+    /// audio context (`ctx_bytes`). Words whose content end timestamp precedes `ctx_bytes` now have
+    /// context on both sides and become final (`confirmed_raw_text`); the newly ended piece stays
+    /// provisional (`provisional_pcm`/`provisional_raw_text`) with any tentative trailing `.`
+    /// withheld while still listening.
+    ///
+    /// Requires `entry.committed_bytes == expected_committed_start` and `!entry.finalizing` so a
+    /// concurrent partial snapshotted before an earlier partial committed (or after Stop began
+    /// finalizing) can never double words or shift the finalization offset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_context_piece<F>(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        expected_committed_start: u64,
+        new_committed_bytes: u64,
+        scanned_bytes: u64,
+        ctx_bytes: usize,
+        ctx_was_sliced: bool,
+        new_piece_pcm: &[u8],
+        raw_window_text: &str,
+        heard_words: &[TimedWord],
+        piece_dropped: bool,
+        language: &str,
+        format_raw: F,
+    ) -> PartialHypothesis
+    where
+        F: FnOnce(&str) -> String,
+    {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        let raw = raw_window_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if generation < entry.generation {
+                return PartialHypothesis {
+                    text: entry.committed_text.clone(),
+                    stable_prefix: entry.stable_prefix.clone(),
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            if entry.generation == generation {
+                if entry.finalizing || entry.committed_bytes != expected_committed_start {
+                    entry.touched = now;
+                    return PartialHypothesis {
+                        text: entry.committed_text.clone(),
+                        stable_prefix: entry.stable_prefix.clone(),
+                        language: entry.language.clone(),
+                        processed_bytes: entry.committed_bytes,
+                    };
+                }
+                if new_committed_bytes > entry.committed_bytes {
+                    if !piece_dropped && !raw.is_empty() {
+                        if ctx_bytes > 0 {
+                            let split = split_context_decode(
+                                ctx_bytes,
+                                &entry.provisional_raw_text,
+                                &raw,
+                                heard_words,
+                            );
+                            if !split.left.is_empty() {
+                                let confirmed_chunk =
+                                    if ctx_was_sliced && !entry.provisional_raw_text.is_empty() {
+                                        stitch_context_tail(
+                                            &entry.provisional_raw_text,
+                                            &split.left,
+                                            true,
+                                        )
+                                    } else {
+                                        split.left
+                                    };
+                                entry.confirmed_raw_text = join_transcript_parts(
+                                    &entry.confirmed_raw_text,
+                                    &confirmed_chunk,
+                                );
+                                let (kept_pcm, kept_sliced) = match split.right_ctx_start_byte {
+                                    Some(start_byte)
+                                        if start_byte < entry.provisional_pcm.len() =>
+                                    {
+                                        let ctx_tail = &entry.provisional_pcm[start_byte..];
+                                        let mut combined = Vec::with_capacity(
+                                            ctx_tail.len() + new_piece_pcm.len(),
+                                        );
+                                        combined.extend_from_slice(ctx_tail);
+                                        combined.extend_from_slice(new_piece_pcm);
+                                        retain_provisional_pcm(&combined)
+                                    }
+                                    _ => retain_provisional_pcm(new_piece_pcm),
+                                };
+                                entry.provisional_pcm = kept_pcm;
+                                entry.provisional_pcm_sliced = kept_sliced;
+                                entry.provisional_raw_text = split.right;
+                            } else {
+                                // Phrase fused across the pause (e.g. "425" spanning pause):
+                                // keep the combined phrase provisional until the next pause or Stop.
+                                entry.provisional_raw_text = if ctx_was_sliced
+                                    && !entry.provisional_raw_text.is_empty()
+                                {
+                                    stitch_context_tail(&entry.provisional_raw_text, &raw, false)
+                                } else {
+                                    raw
+                                };
+                                let mut combined_pcm = Vec::with_capacity(
+                                    entry.provisional_pcm.len() + new_piece_pcm.len(),
+                                );
+                                combined_pcm.extend_from_slice(&entry.provisional_pcm);
+                                combined_pcm.extend_from_slice(new_piece_pcm);
+                                let (kept_pcm, kept_sliced) = retain_provisional_pcm(&combined_pcm);
+                                entry.provisional_pcm = kept_pcm;
+                                entry.provisional_pcm_sliced = kept_sliced;
+                            }
+                        } else {
+                            let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
+                            entry.provisional_pcm = kept_pcm;
+                            entry.provisional_pcm_sliced = kept_sliced;
+                            entry.provisional_raw_text = raw;
+                        }
+                        let combined_raw = join_transcript_parts(
+                            &entry.confirmed_raw_text,
+                            &entry.provisional_raw_text,
+                        );
+                        let display_raw = strip_tentative_end_period(&combined_raw);
+                        entry.committed_text = if display_raw.is_empty() {
+                            String::new()
+                        } else {
+                            format_raw(&display_raw)
+                        };
+                    }
+                    entry.committed_bytes = new_committed_bytes;
+                }
+                entry.last_processed_bytes = entry
+                    .last_processed_bytes
+                    .max(scanned_bytes)
+                    .max(new_committed_bytes);
+                entry.previous_text = entry.committed_text.clone();
+                entry.stable_prefix = entry.committed_text.clone();
+                if !language.is_empty() {
+                    entry.language = language.to_string();
+                }
+                entry.open_preview_prev.clear();
+                entry.open_preview_stable.clear();
+                entry.open_preview_window_start = 0;
+                entry.touched = now;
+                return PartialHypothesis {
+                    text: entry.committed_text.clone(),
+                    stable_prefix: entry.stable_prefix.clone(),
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            self.entries.remove(&key);
+        }
+
+        if expected_committed_start != 0 {
+            return PartialHypothesis {
+                text: String::new(),
+                stable_prefix: String::new(),
+                language: language.to_string(),
+                processed_bytes: 0,
+            };
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let processed_bytes = scanned_bytes.max(new_committed_bytes);
+        let (provisional_pcm, provisional_pcm_sliced, provisional_raw_text, formatted) =
+            if piece_dropped || raw.is_empty() {
+                (Vec::new(), false, String::new(), String::new())
+            } else {
+                let (kept_pcm, kept_sliced) = retain_provisional_pcm(new_piece_pcm);
+                let display_raw = strip_tentative_end_period(&raw);
+                let formatted = if display_raw.is_empty() {
+                    String::new()
+                } else {
+                    format_raw(&display_raw)
+                };
+                (kept_pcm, kept_sliced, raw, formatted)
+            };
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: processed_bytes,
+                window_start_bytes: 0,
+                committed_bytes: new_committed_bytes,
+                confirmed_raw_text: String::new(),
+                provisional_pcm,
+                provisional_pcm_sliced,
+                provisional_raw_text,
+                committed_text: formatted.clone(),
+                open_preview_prev: String::new(),
+                open_preview_stable: String::new(),
+                open_preview_window_start: 0,
+                owner_matched: false,
+                finalizing: false,
+                previous_text: formatted.clone(),
+                stable_prefix: formatted.clone(),
+                language: language.to_string(),
+                slow: false,
+                touched: now,
+            },
+        );
+        PartialHypothesis {
+            text: formatted.clone(),
+            stable_prefix: formatted,
+            language: language.to_string(),
+            processed_bytes: new_committed_bytes,
+        }
+    }
+
+    /// Records a non-committing open-clause live preview while the user is still speaking without
+    /// a `>= 450 ms` pause. Stabilizes words via LocalAgreement-2 with a 1-word right-edge
+    /// holdback so single-pass fragments never flicker, and appends the stable preview onto
+    /// `committed_text` without advancing `committed_bytes` or touching `provisional_pcm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_open_preview<F>(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+        expected_committed_start: u64,
+        scanned_bytes: u64,
+        raw_preview_text: &str,
+        language: &str,
+        format_raw: F,
+    ) -> PartialHypothesis
+    where
+        F: FnOnce(&str) -> String,
+    {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let key = (owner.to_string(), upload_id.to_string());
+        let normalized = raw_preview_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let display_raw = strip_tentative_end_period(&normalized);
+        let formatted = if display_raw.is_empty() {
+            String::new()
+        } else {
+            format_raw(&display_raw)
+        };
+
+        let uncommitted_bytes = scanned_bytes.saturating_sub(expected_committed_start);
+        let open_window_start =
+            uncommitted_bytes.saturating_sub(OPEN_PREVIEW_MAX_BYTES as u64) & !1;
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if generation < entry.generation {
+                let display =
+                    join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
+                return PartialHypothesis {
+                    text: display.clone(),
+                    stable_prefix: display,
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            if entry.generation == generation {
+                if entry.finalizing || entry.committed_bytes != expected_committed_start {
+                    entry.touched = now;
+                    return PartialHypothesis {
+                        text: entry.committed_text.clone(),
+                        stable_prefix: entry.stable_prefix.clone(),
+                        language: entry.language.clone(),
+                        processed_bytes: entry.committed_bytes,
+                    };
+                }
+                if !formatted.is_empty() {
+                    let raw_aligned =
+                        if open_window_start == 0 && entry.open_preview_window_start == 0 {
+                            formatted
+                        } else {
+                            stitch_window_transcript(
+                                &entry.open_preview_prev,
+                                &entry.open_preview_stable,
+                                &formatted,
+                            )
+                        };
+                    let aligned =
+                        ensure_starts_with_stable(&raw_aligned, &entry.open_preview_stable);
+                    let prev_words: Vec<&str> =
+                        entry.open_preview_prev.split_whitespace().collect();
+                    let next_words: Vec<&str> = aligned.split_whitespace().collect();
+                    let common_len = prev_words
+                        .iter()
+                        .zip(next_words.iter())
+                        .take_while(|(p, n)| normalize_match_token(p) == normalize_match_token(n))
+                        .count();
+                    let safe_len = common_len.saturating_sub(1);
+                    let existing_words: Vec<&str> =
+                        entry.open_preview_stable.split_whitespace().collect();
+                    if safe_len > existing_words.len()
+                        && existing_words
+                            .iter()
+                            .zip(next_words.iter())
+                            .all(|(s, n)| normalize_match_token(s) == normalize_match_token(n))
+                    {
+                        let mut combined = Vec::with_capacity(safe_len);
+                        combined.extend_from_slice(&existing_words);
+                        combined.extend_from_slice(&next_words[existing_words.len()..safe_len]);
+                        entry.open_preview_stable = combined.join(" ");
+                    }
+                    entry.open_preview_prev = aligned;
+                    entry.open_preview_window_start = open_window_start;
+                }
+                entry.last_processed_bytes = entry.last_processed_bytes.max(scanned_bytes);
+                if !language.is_empty() {
+                    entry.language = language.to_string();
+                }
+                let (text, stable_prefix) = if entry.committed_text.is_empty()
+                    && entry.open_preview_stable.is_empty()
+                {
+                    (entry.open_preview_prev.clone(), String::new())
+                } else {
+                    let display =
+                        join_transcript_parts(&entry.committed_text, &entry.open_preview_stable);
+                    (display.clone(), display)
+                };
+                entry.previous_text = text.clone();
+                entry.stable_prefix = stable_prefix.clone();
+                entry.touched = now;
+                return PartialHypothesis {
+                    text,
+                    stable_prefix,
+                    language: entry.language.clone(),
+                    processed_bytes: entry.committed_bytes,
+                };
+            }
+            self.entries.remove(&key);
+        }
+
+        if expected_committed_start != 0 {
+            return PartialHypothesis {
+                text: String::new(),
+                stable_prefix: String::new(),
+                language: language.to_string(),
+                processed_bytes: 0,
+            };
+        }
+        if self.entries.len() >= MAX_UPLOADS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.touched)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            PartialState {
+                generation,
+                last_processed_bytes: scanned_bytes,
+                window_start_bytes: 0,
+                committed_bytes: 0,
+                confirmed_raw_text: String::new(),
+                provisional_pcm: Vec::new(),
+                provisional_pcm_sliced: false,
+                provisional_raw_text: String::new(),
+                committed_text: String::new(),
+                open_preview_prev: formatted.clone(),
+                open_preview_stable: String::new(),
+                open_preview_window_start: open_window_start,
+                owner_matched: false,
+                finalizing: false,
+                previous_text: formatted.clone(),
+                stable_prefix: String::new(),
+                language: language.to_string(),
+                slow: false,
+                touched: now,
+            },
+        );
+        PartialHypothesis {
+            text: formatted,
+            stable_prefix: String::new(),
+            language: language.to_string(),
+            processed_bytes: 0,
+        }
+    }
+
+    /// Consumes and returns the committed & provisional local state for `generation` when final
+    /// `Transcribe` runs on Stop.
+    pub(crate) fn take_committed(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        generation: u64,
+    ) -> Option<CommittedLocalState> {
+        let entry = self
+            .entries
+            .remove(&(owner.to_string(), upload_id.to_string()))?;
+        if entry.generation == generation && entry.committed_bytes > 0 {
+            Some(CommittedLocalState {
+                committed_bytes: entry.committed_bytes,
+                confirmed_raw_text: entry.confirmed_raw_text,
+                provisional_pcm: entry.provisional_pcm,
+                provisional_pcm_sliced: entry.provisional_pcm_sliced,
+                provisional_raw_text: entry.provisional_raw_text,
+                committed_text: entry.committed_text,
+                language: entry.language,
+            })
+        } else {
+            None
         }
     }
 

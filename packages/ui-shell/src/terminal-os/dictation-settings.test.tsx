@@ -81,3 +81,30 @@ test("Row 2567: Interrupt while speaking switch defaults OFF even with stale v1 
   assert.equal(toggle()!.checked, false, "toggling again turns Interrupt while speaking OFF")
   assert.equal(readVoiceBargeInEnabled(shell.storage, "person-1"), false)
 })
+
+test("Row 3142: choosing a Talk (Speech output) service in Settings never changes Dictation service", async t => {
+  const shell = await openDictationSettings(t)
+  const voiceRow = () => shell.doc.querySelector<HTMLButtonElement>("[data-voice-service]")
+  assert.ok(voiceRow(), "Speech output row renders in Settings -> Voice")
+
+  const beforeDictation = shell.kernel.requests
+    .flatMap(request => "Dictation" in request ? [(request.Dictation as { command: Record<string, unknown> }).command] : [])
+    .filter(command => command.op === "set_service" || command.op === "clear_service")
+  assert.equal(beforeDictation.length, 0)
+
+  await shell.click("[data-voice-service]")
+  await settle()
+  await shell.click("[data-choice='openai']")
+  await settle()
+
+  const voiceCommands = shell.kernel.requests
+    .flatMap(request => "Voice" in request ? [(request.Voice as { command: Record<string, unknown> }).command] : [])
+    .filter(command => command.op === "set_service")
+  assert.equal(voiceCommands.length, 1, "Speech output picker sends Voice set_service")
+  assert.equal(voiceCommands[0]?.service, "openai")
+
+  const afterDictation = shell.kernel.requests
+    .flatMap(request => "Dictation" in request ? [(request.Dictation as { command: Record<string, unknown> }).command] : [])
+    .filter(command => command.op === "set_service" || command.op === "clear_service")
+  assert.equal(afterDictation.length, 0, "Speech output picker must never send any Dictation service command")
+})

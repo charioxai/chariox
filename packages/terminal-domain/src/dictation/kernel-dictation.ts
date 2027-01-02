@@ -15,6 +15,11 @@ export type DictationModelState =
   | { readonly state: "failed"; readonly reason: string }
 
 export type DictationProvider = "local" | "openai" | "elevenlabs"
+export type DictationServiceOriginKind = "settings" | "agent" | "cli" | "transfer"
+export interface DictationServiceOrigin {
+  readonly by: DictationServiceOriginKind
+  readonly atMs: number
+}
 export const dictationMinimumProtocolVersion = 603
 export const dictationProviders: readonly { readonly id: DictationProvider; readonly label: string }[] = [{ id: "local", label: "On this machine" }, { id: "openai", label: "OpenAI" }, { id: "elevenlabs", label: "ElevenLabs" }]
 
@@ -48,6 +53,15 @@ export interface DictationStatus {
   readonly autoDetect: boolean
   /** The person chose; otherwise `languages` is the phone's language. */
   readonly languagesChosen: boolean
+  /** Who explicitly chose the dictation service and when; null/undefined if unattributed. */
+  readonly serviceOrigin?: DictationServiceOrigin | null
+}
+
+/** Single UI/domain check for whether dictation requires an API key (Row 3424):
+ * true ONLY when a remote service was explicitly chosen for dictation (with an origin) and its
+ * key is missing. Local dictation and unattributed old marks never ask for a key. */
+export function dictationRequiresApiKey(status: DictationStatus): boolean {
+  return status.service !== "local" && status.serviceOrigin != null && status.keyState === "missing"
 }
 
 /** The dictation calls of one kernel. */
@@ -60,7 +74,7 @@ export interface DictationCalls {
   /** Fetches the better model. Off Wi-Fi it fails with `mobileData` until the person agrees to that as well. */
   downloadBetterModel(mobileData: boolean): Promise<DictationStatus>
   useBetterModel(on: boolean): Promise<DictationStatus>
-  setService(service: DictationProvider | null): Promise<DictationStatus>
+  setService(service: DictationProvider | null, origin?: DictationServiceOrigin): Promise<DictationStatus>
   saveKey(vaultKey: string, value: string): Promise<DictationStatus>
   /** One language is always used, several are detected among themselves; `autoDetect` recognizes any language. */
   setLanguages(languages: readonly string[], autoDetect: boolean): Promise<DictationStatus>

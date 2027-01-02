@@ -287,10 +287,41 @@ impl AudioUploads {
         Ok(upload.pcm.clone())
     }
 
+    /// Evicts expired uploads, refreshes this upload's timestamp, and clones the uncommitted PCM
+    /// slice starting at `start_bytes` (aligned to 2 bytes) without consuming the upload.
+    pub fn snapshot_from_offset(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+        start_bytes: usize,
+    ) -> Option<(u64, usize, Vec<u8>)> {
+        let now = Instant::now();
+        self.uploads
+            .retain(|_, upload| now.duration_since(upload.touched) < UPLOAD_TTL);
+        let upload = self
+            .uploads
+            .get_mut(&(owner.to_string(), upload_id.to_string()))?;
+        upload.touched = now;
+        let total_bytes = upload.pcm.len();
+        let start = (start_bytes.min(total_bytes)) & !1;
+        Some((upload.generation, total_bytes, upload.pcm[start..].to_vec()))
+    }
+
     pub fn take(&mut self, owner: &str, upload_id: &str) -> Result<Vec<u8>, AudioError> {
+        self.take_with_generation(owner, upload_id)
+            .map(|(_, pcm)| pcm)
+    }
+
+    /// Consumes an upload and returns its `(generation, pcm)` pair so callers can match
+    /// previously committed pause pieces against the exact recording generation.
+    pub fn take_with_generation(
+        &mut self,
+        owner: &str,
+        upload_id: &str,
+    ) -> Result<(u64, Vec<u8>), AudioError> {
         self.uploads
             .remove(&(owner.to_string(), upload_id.to_string()))
-            .map(|upload| upload.pcm)
+            .map(|upload| (upload.generation, upload.pcm))
             .ok_or(AudioError::Unknown)
     }
 
@@ -456,6 +487,112 @@ pub fn split_pause_segments(samples: &[f32]) -> Vec<(usize, usize)> {
             (start, end)
         })
         .collect()
+}
+
+/// Minimum silence duration (ms) required before committing a finished local dictation piece
+/// while the person is still speaking. Never cuts blindly by a clock or inside a word.
+pub const PAUSE_COMMIT_MIN_SILENCE_MS: usize = 450;
+/// Adaptive shorter clause-pause duration (ms) allowed only once uncommitted speech exceeds
+/// [`PAUSE_COMMIT_ADAPTIVE_AFTER_MS`] so long continuous paragraphs stay bounded in RAM and
+/// Stop tail without ever cutting mid-word or on `< 300 ms` micro-breaths.
+pub const PAUSE_COMMIT_ADAPTIVE_SILENCE_MS: usize = 300;
+/// Uncommitted duration (ms) above which a `>= 300 ms` clause pause may cut a piece.
+pub const PAUSE_COMMIT_ADAPTIVE_AFTER_MS: usize = 3_500;
+/// Minimum active speech duration (ms) before a trailing pause can commit a piece.
+const PAUSE_COMMIT_MIN_SPEECH_MS: usize = 600;
+/// 20 ms analysis frame at 16 kHz mono s16le PCM (320 samples = 640 bytes).
+const PAUSE_COMMIT_FRAME_BYTES: usize =
+    crate::local::DICTATION_SAMPLE_RATE_HZ as usize * 2 * 20 / 1000;
+/// Number of consecutive quiet 20 ms frames required (`23 * 20 ms = 460 ms >= 450 ms`).
+const PAUSE_COMMIT_MIN_SILENCE_FRAMES: usize = PAUSE_COMMIT_MIN_SILENCE_MS.div_ceil(20);
+/// Adaptive quiet-frame requirement (`15 * 20 ms = 300 ms`) when uncommitted audio > 3.5 s.
+const PAUSE_COMMIT_ADAPTIVE_SILENCE_FRAMES: usize = PAUSE_COMMIT_ADAPTIVE_SILENCE_MS.div_ceil(20);
+const PAUSE_COMMIT_ADAPTIVE_AFTER_BYTES: usize =
+    crate::local::DICTATION_SAMPLE_RATE_HZ as usize * 2 * PAUSE_COMMIT_ADAPTIVE_AFTER_MS / 1000;
+const PAUSE_COMMIT_MIN_SPEECH_FRAMES: usize = PAUSE_COMMIT_MIN_SPEECH_MS / 20;
+
+fn find_pause_commit_cut_with_min_silence(pcm: &[u8], min_silence_frames: usize) -> Option<usize> {
+    let n_frames = pcm.len() / PAUSE_COMMIT_FRAME_BYTES;
+    if n_frames < PAUSE_COMMIT_MIN_SPEECH_FRAMES + min_silence_frames {
+        return None;
+    }
+
+    let mut frame_db = Vec::with_capacity(n_frames);
+    for idx in 0..n_frames {
+        let start = idx * PAUSE_COMMIT_FRAME_BYTES;
+        let frame = &pcm[start..start + PAUSE_COMMIT_FRAME_BYTES];
+        frame_db.push(super::pcm16_rms_dbfs(frame));
+    }
+
+    let mut sorted = frame_db.clone();
+    sorted.sort_by(f32::total_cmp);
+    // Use the median frame of a minimum pause capped at p10 so a pause after 10+ s of
+    // continuous speech still sees the quiet noise floor.
+    let floor_idx = (min_silence_frames / 2).min(sorted.len() / 10);
+    let floor_db = sorted[floor_idx];
+    // Continuous speech or a loud constant noise bed with no quiet valleys is never cut.
+    if floor_db > -32.0 {
+        return None;
+    }
+    let thresh = (floor_db + 10.0).clamp(-48.0, -28.0);
+
+    let mut speech_frames = 0usize;
+    let mut sil_run = 0usize;
+    let mut best_cut_frame: Option<usize> = None;
+
+    for (f, &db) in frame_db.iter().enumerate() {
+        if db >= thresh {
+            speech_frames += 1;
+            sil_run = 0;
+        } else {
+            sil_run += 1;
+            if speech_frames >= PAUSE_COMMIT_MIN_SPEECH_FRAMES && sil_run >= min_silence_frames {
+                let cut_frame = f + 1 - (sil_run / 2);
+                best_cut_frame = Some(cut_frame);
+            }
+        }
+    }
+
+    best_cut_frame.map(|frame| (frame * PAUSE_COMMIT_FRAME_BYTES).min(pcm.len()) & !1)
+}
+
+/// Finds a safe pause-only byte cut offset inside uncommitted 16 kHz mono s16le PCM.
+/// Returns `Some(cut_byte)` at the midpoint of the latest `>= 450 ms` silence pause following
+/// at least `600 ms` of speech (or `>= 300 ms` once uncommitted audio exceeds `3.5 s`), or
+/// `None` if no such pause has occurred yet.
+/// Never cuts by a clock limit and never cuts inside continuous speech.
+pub fn find_pause_commit_cut(pcm: &[u8]) -> Option<usize> {
+    if let Some(cut) = find_pause_commit_cut_with_min_silence(pcm, PAUSE_COMMIT_MIN_SILENCE_FRAMES)
+    {
+        return Some(cut);
+    }
+    if pcm.len() > PAUSE_COMMIT_ADAPTIVE_AFTER_BYTES {
+        return find_pause_commit_cut_with_min_silence(pcm, PAUSE_COMMIT_ADAPTIVE_SILENCE_FRAMES);
+    }
+    None
+}
+
+/// Trims arbitrary leading silence before the first speech frame (`> -52 dBFS`) down to at most
+/// `keep_ms` of clean lead-in margin, aligned to 2-byte PCM16 boundaries.
+pub fn trim_leading_silence_pcm(pcm: &[u8], keep_ms: usize) -> &[u8] {
+    const LEAD_SPEECH_THRESHOLD_DBFS: f32 = -52.0;
+    let n_frames = pcm.len() / PAUSE_COMMIT_FRAME_BYTES;
+    let mut first_speech_byte = None;
+    for idx in 0..n_frames {
+        let start = idx * PAUSE_COMMIT_FRAME_BYTES;
+        if super::pcm16_rms_dbfs(&pcm[start..start + PAUSE_COMMIT_FRAME_BYTES])
+            > LEAD_SPEECH_THRESHOLD_DBFS
+        {
+            first_speech_byte = Some(start);
+            break;
+        }
+    }
+    let Some(first_speech) = first_speech_byte else {
+        return pcm;
+    };
+    let keep_bytes = (crate::local::DICTATION_SAMPLE_RATE_HZ as usize * 2 * keep_ms / 1000) & !1;
+    let start = first_speech.saturating_sub(keep_bytes) & !1;
+    &pcm[start..]
 }
 
 /// Wraps a split segment in `pad_samples` of leading and trailing silence.

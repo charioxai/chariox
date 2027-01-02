@@ -585,3 +585,44 @@ async fn row_2435_interrupted_parakeet_download_leaves_nothing_half_installed_an
         .collect();
     assert!(left.is_empty(), "unexpected leftover files: {left:?}");
 }
+
+#[tokio::test]
+async fn row_3142_auto_better_download_resumes_after_break_and_respects_explicit_small_choice() {
+    // 1. Fresh phone with an interrupted download (`small_model=true` without
+    //    `small_model_explicit=true`, plus partial file): automatic arrival resumes from `.part`,
+    //    keeps small model working until done, and switches over once complete.
+    let resume_phone = phone("better-auto-resume", WORKS);
+    let half = BETTER.len() / 2;
+    std::fs::write(resume_phone.dir.join("better.bin.part"), &BETTER[..half]).unwrap();
+    resume_phone.service.keep_choice(true).unwrap();
+    assert_eq!(resume_phone.hears().await, "heard by the small one");
+
+    assert!(
+        resume_phone.service.try_start_auto_better_download(),
+        "interrupted download (small_model=true without small_model_explicit) must auto-resume"
+    );
+    let status = resume_phone.settled().await;
+    assert_eq!(better(&status).model, DictationModelState::Ready);
+    assert!(better(&status).in_use);
+    assert_eq!(
+        *resume_phone.ranges.lock().unwrap(),
+        [Some(half.to_string())]
+    );
+    assert_eq!(resume_phone.hears().await, "heard by the better one");
+
+    // 2. Explicit `UseBetterModel { on: false }` marks `small_model_explicit=true`: even if
+    //    better files are absent later, automatic arrival does NOT start.
+    let explicit_phone = phone("better-auto-explicit-small", WORKS);
+    std::fs::write(explicit_phone.dir.join("better.bin"), BETTER).unwrap();
+    std::fs::create_dir_all(library_in(&explicit_phone.dir)).unwrap();
+    explicit_phone
+        .ask(DictationCommand::UseBetterModel { on: false })
+        .await
+        .unwrap();
+    std::fs::remove_file(explicit_phone.dir.join("better.bin")).unwrap();
+    assert!(
+        !explicit_phone.service.try_start_auto_better_download(),
+        "explicit small_model choice must never be overridden by automatic arrival"
+    );
+    assert!(!explicit_phone.service.better_model_is_downloading());
+}

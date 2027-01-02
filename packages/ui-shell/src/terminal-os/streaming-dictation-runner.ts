@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded streaming dictation runner (P2 Listen + conversation barge-in).
 // Kept out of the initial bundle and imported dynamically only when live PCM streaming starts.
-import { createKernelDictationPort, dictationMessage, DictationServiceError } from "@chariox/terminal-domain/dictation"
+import { createKernelDictationPort, dictationMessage, dictationRequiresApiKey, DictationServiceError } from "@chariox/terminal-domain/dictation"
 import {
   deviceLockRefusal,
   DICTATION_MAX_AUDIO_BYTES,
@@ -12,7 +12,6 @@ import {
   type DictationFailure,
   type DictationNotice,
   type DictationPort,
-  type DictationRecording,
   type LiveDictationRecording,
 } from "@chariox/terminal-domain"
 import {
@@ -23,13 +22,7 @@ import {
 } from "@chariox/terminal-domain/dictation/streaming-dictation"
 import { readKernelDefaultInputMuted, unmuteKernelDefaultInput } from "./data/device-input-mute.js"
 
-import { compactScreen } from "./use-compact.js"
 import type { BargeInHandoff, StreamingDictationOptions } from "./use-dictation.js"
-
-function isCompactPhoneViewport(): boolean {
-  const view = globalThis.document?.defaultView ?? (typeof window !== "undefined" ? window : undefined)
-  return Boolean(view?.matchMedia?.(compactScreen)?.matches)
-}
 
 /** Shorter recordings (under 0.3 s) hold no speech; the kernel would answer with nothing. */
 const minimumStreamingPcmBytes = 16_000 * 2 * 0.3
@@ -176,9 +169,6 @@ export function createStreamingDictationCapture(params: {
   let reachedLimit = false
   let limitTimer: ReturnType<typeof setTimeout> | null = null
   let sawDirectLevel = false
-  let batchRecording: DictationRecording | null = null
-  let batchTailPromise: Promise<Uint8Array> | null = null
-  let usedBatchRecording = false
   let liveRecording: LiveDictationRecording | null = null
   let liveStopPromise: Promise<void> | null = null
   let streamSession: StreamingDictationSession | null = null
@@ -214,12 +204,6 @@ export function createStreamingDictationCapture(params: {
     }
   }
 
-  const abortBatchRecording = () => {
-    const current = batchRecording
-    batchRecording = null
-    current?.abort()
-  }
-
   const abortLiveRecording = () => {
     const current = liveRecording
     liveRecording = null
@@ -227,15 +211,6 @@ export function createStreamingDictationCapture(params: {
   }
 
   const stopActiveRecorderNow = () => {
-    if (batchRecording && !batchTailPromise) {
-      const current = batchRecording
-      batchRecording = null
-      let stopped: Promise<Uint8Array>
-      try { stopped = Promise.resolve(current.stop()) } catch (error) { stopped = Promise.reject(error) }
-      batchTailPromise = stopped
-      // Attach a noop rejection handler so failing ready/abort before stop() awaits this never leaks unhandledRejection.
-      void stopped.catch(() => undefined)
-    }
     if (liveRecording && !liveStopPromise) {
       const current = liveRecording
       liveRecording = null
@@ -243,18 +218,6 @@ export function createStreamingDictationCapture(params: {
       try { stopped = Promise.resolve(current.stop()) } catch (error) { stopped = Promise.reject(error) }
       liveStopPromise = stopped
       void stopped.catch(() => undefined)
-    }
-  }
-
-  const readBatchTail = async (promise: Promise<Uint8Array>): Promise<Uint8Array> => {
-    try {
-      return await promise
-    } catch (error) {
-      // Stopping MediaRecorder before its first decodable timeslice (e.g. a quick tap-stop) yields an
-      // empty or header-only Blob whose decodeAudioData rejects with EncodingError. Preserve genuine
-      // recorder/service errors while treating an undecodable empty tail as zero tail bytes.
-      if (error instanceof DictationRecorderError || error instanceof DictationServiceError) throw error
-      return new Uint8Array(0)
     }
   }
 
@@ -287,10 +250,8 @@ export function createStreamingDictationCapture(params: {
     clearFirstPieceTimer()
     clearLimitTimer()
     clearPending()
-    batchTailPromise = null
     liveStopPromise = null
     streamSession?.abort()
-    abortBatchRecording()
     abortLiveRecording()
     settleCaptureReady()
     params.onError(failureFrom(error))
@@ -308,8 +269,8 @@ export function createStreamingDictationCapture(params: {
     if (!live || stopRequested) return
     sawAudioPiece = true
     clearFirstPieceTimer()
-    // PCM may be the first piece after begin resolves, without a separate recorder event.
-    if (batchRecording || liveRecording) settleCaptureReady()
+    // PCM may be the first piece after beginLive resolves, without a separate recorder event.
+    if (liveRecording) settleCaptureReady()
     markListening()
   }
 
@@ -355,7 +316,9 @@ export function createStreamingDictationCapture(params: {
         if (liveRecording) {
           noteAudioPiece()
         } else {
-          const startBatch = isCompactPhoneViewport() && !handoff
+          // Part 3A: stream O(1) live PCM on phones too instead of batch MediaRecorder (which
+          // stopped pre-uploading at 2.5 s to avoid O(N^2) Opus re-decoding), so pause-committed
+          // pieces run while speaking on every device.
           const isRetryableStartFailure = (error: unknown): boolean => {
             const kind = failureFrom(error)
             return kind === "noAudio" || kind === "microphoneUnavailable" || kind === "stopped"
@@ -373,7 +336,6 @@ export function createStreamingDictationCapture(params: {
               firstPieceTimer = setTimeout(() => {
                 firstPieceTimer = null
                 if (!live || stopRequested || sawAudioPiece || awaitingPermission || token !== attemptToken) return
-                abortBatchRecording()
                 abortLiveRecording()
                 if (attempt === 0) {
                   startAttempt(1)
@@ -387,7 +349,6 @@ export function createStreamingDictationCapture(params: {
             const handleNoAudioStart = (error: unknown) => {
               if (!live || stopRequested || sawAudioPiece || token !== attemptToken) return
               clearFirstPieceTimer()
-              abortBatchRecording()
               abortLiveRecording()
               if (attempt === 0 && isRetryableStartFailure(error)) {
                 startAttempt(1)
@@ -418,21 +379,7 @@ export function createStreamingDictationCapture(params: {
                 capture.stop()
               },
             }
-            const attemptPromise = startBatch
-              ? recorder.begin(
-                  pcm => { if (token === attemptToken) pushChunk(pcm) },
-                  level => { if (token === attemptToken) handleLevel(level) },
-                  events,
-                ).then(begun => {
-                  if (!live || token !== attemptToken || (stopRequested && !listeningReported)) {
-                    begun.abort()
-                    return
-                  }
-                  usedBatchRecording = true
-                  batchRecording = begun
-                  if (sawAudioPiece) settleCaptureReady()
-                })
-              : recorder.beginLive!(
+            const attemptPromise = recorder.beginLive!(
                   pcm => { if (token === attemptToken) pushChunk(pcm) },
                   level => { if (token === attemptToken) handleLevel(level) },
                   events,
@@ -463,7 +410,7 @@ export function createStreamingDictationCapture(params: {
           throw new DictationServiceError("modelNeeded", "Set up dictation in Settings.")
         }
         if (status.keyState === "locked" && !options.context) throw new DictationRecorderError("roomNeeded")
-        if (status.keyState === "missing") throw new DictationServiceError("noKey", "Add the API key in Settings → Dictation.")
+        if (dictationRequiresApiKey(status)) throw new DictationServiceError("noKey", "Add the API key in Settings → Dictation.")
         if (await micMutedCheck) throw new DictationRecorderError("micMuted")
         if (!live) {
           await captureReady
@@ -481,12 +428,7 @@ export function createStreamingDictationCapture(params: {
           if (!stopRequested) return false
           stopActiveRecorderNow()
           let keptBytes = totalPcmBytes
-          if (usedBatchRecording && batchTailPromise) {
-            const tail = await readBatchTail(batchTailPromise)
-            if (!live) return true
-            batchTailPromise = Promise.resolve(tail)
-            keptBytes += tail.byteLength
-          } else if (liveStopPromise) {
+          if (liveStopPromise) {
             await liveStopPromise
             if (!live) return true
             liveStopPromise = null
@@ -495,9 +437,7 @@ export function createStreamingDictationCapture(params: {
           if (!reachedLimit && (!listeningReported || keptBytes < minimumStreamingPcmBytes)) {
             live = false
             clearPending()
-            batchTailPromise = null
             liveStopPromise = null
-            abortBatchRecording()
             abortLiveRecording()
             params.onEnd()
             return true
@@ -506,10 +446,9 @@ export function createStreamingDictationCapture(params: {
         }
         if (await endQuietlyIfStoppedShort()) return
 
-        // Keep the already-running desktop live capture active through status() for both local and remote
-        // services so cloud turns never stop and re-open the microphone mid-utterance. Phone viewports
-        // already start in batch capture on tap (startBatch above) and stay on that path.
-        const bridgeRef = !usedBatchRecording && (status.service === "local" || Boolean(handoff))
+        // Keep the already-running live capture active through status() for both local and remote
+        // services so turns never stop and re-open the microphone mid-utterance.
+        const bridgeRef = (status.service === "local" || Boolean(handoff))
           ? options.speakerBridgeRef
           : undefined
         if (bridgeRef) {
@@ -565,43 +504,18 @@ export function createStreamingDictationCapture(params: {
         if (!live) return
         streamSession?.stopPartials()
         stopActiveRecorderNow()
-        if (usedBatchRecording) {
-          const tailPromise = batchTailPromise
-          batchTailPromise = null
-          let tail = tailPromise ? await readBatchTail(tailPromise) : new Uint8Array(0)
-          if (!live) return
-          const remaining = Math.max(0, maxAudioBytes - totalPcmBytes) & ~1
-          if (tail.byteLength > remaining) {
-            reachedLimit = true
-            tail = tail.subarray(0, remaining)
+        const stopPromise = liveStopPromise
+        liveStopPromise = null
+        await stopPromise
+        if (!live) return
+        if (!streamSession || totalPcmBytes < minimumStreamingPcmBytes) {
+          if (reachedLimit || streamSession?.limitReached) {
+            live = false
+            params.onNotice?.("limitReachedNoSpeech")
+            params.onEnd()
+            return
           }
-          if (!streamSession || totalPcmBytes + tail.byteLength < minimumStreamingPcmBytes) {
-            if (reachedLimit || streamSession?.limitReached) {
-              live = false
-              params.onNotice?.("limitReachedNoSpeech")
-              params.onEnd()
-              return
-            }
-            throw new DictationRecorderError("noSpeech")
-          }
-          if (tail.byteLength > 0) {
-            totalPcmBytes += tail.byteLength
-            await streamSession.pushPcm(tail)
-          }
-        } else {
-          const stopPromise = liveStopPromise
-          liveStopPromise = null
-          await stopPromise
-          if (!live) return
-          if (!streamSession || totalPcmBytes < minimumStreamingPcmBytes) {
-            if (reachedLimit || streamSession?.limitReached) {
-              live = false
-              params.onNotice?.("limitReachedNoSpeech")
-              params.onEnd()
-              return
-            }
-            throw new DictationRecorderError("noSpeech")
-          }
+          throw new DictationRecorderError("noSpeech")
         }
         if (!live) return
         const words = (await streamSession.finish()).trim()
@@ -631,10 +545,8 @@ export function createStreamingDictationCapture(params: {
       clearFirstPieceTimer()
       clearLimitTimer()
       clearPending()
-      batchTailPromise = null
       liveStopPromise = null
       streamSession?.abort()
-      abortBatchRecording()
       abortLiveRecording()
       settleCaptureReady()
     },

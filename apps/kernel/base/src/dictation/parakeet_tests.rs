@@ -335,3 +335,225 @@ class OfflineRecognizer:
     let heard = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
     assert_eq!(heard.map(|heard| heard.text), Ok("2 samples".into()));
 }
+
+#[test]
+fn part3a_parakeet_context_window_skips_split_pause_segments_and_returns_word_timestamps() {
+    let runtime = TestTempDir::new("parakeet-context-window");
+    std::fs::write(
+        runtime.path().join("numpy.py"),
+        "def frombuffer(audio, dtype): return audio\n",
+    )
+    .unwrap();
+    let library = r#"
+import os, types
+def note(line):
+    with open(os.path.dirname(__file__) + "/calls", "a") as f:
+        f.write(line + "\n")
+class Stream:
+    def accept_waveform(self, rate, audio):
+        n = len(audio) // 4
+        note(f"decode:{n}")
+        self.result = types.SimpleNamespace(
+            text="Set it to 1.5.",
+            tokens=[" Set", " it", " to", " 1", ".", "5", "."],
+            timestamps=[0.24, 0.48, 0.72, 1.12, 1.60, 2.56, 2.88],
+        )
+class OfflineRecognizer:
+    @staticmethod
+    def from_transducer(**given): return OfflineRecognizer()
+    def create_stream(self): return Stream()
+    def decode_stream(self, stream): pass
+"#;
+    std::fs::write(runtime.path().join("sherpa_onnx.py"), library).unwrap();
+
+    let (engine, _) = on_a_phone(&runtime);
+    // 3.6 s audio with a 0.7 s pause at 1.9..2.6 s (mid=2.25 s >= 1.8 s, tail=1.0 s):
+    // `decode_spans_for_languages` under `Auto` splits this into 2 isolated segments, whereas
+    // `transcribe_context_window` must keep it as ONE span and emit parsed word start timestamps.
+    let mut samples = vec![0.0_f32; 16_000 * 36 / 10];
+    for s in &mut samples[16_000 * 2 / 10..16_000 * 19 / 10] {
+        *s = 0.25;
+    }
+    for s in &mut samples[16_000 * 26 / 10..16_000 * 35 / 10] {
+        *s = 0.25;
+    }
+    let auto = RecognitionLanguages::Auto;
+    assert_eq!(
+        decode_spans_for_languages(&samples, &auto).len(),
+        2,
+        "whole multilingual decode splits this 3.6 s recording across the 0.7 s pause"
+    );
+
+    let heard = engine
+        .transcribe_context_window(Path::new("model"), &samples, &auto, &[])
+        .unwrap();
+    assert_eq!(heard.text, "Set it to 1.5.");
+    assert_eq!(
+        heard
+            .words
+            .iter()
+            .map(|w| (
+                w.text.as_str(),
+                (w.start_secs * 100.0).round() as i32,
+                (w.end_secs * 100.0).round() as i32,
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("Set", 24, 24),
+            ("it", 48, 48),
+            ("to", 72, 72),
+            ("1.5.", 112, 256)
+        ],
+        "subword tokens must group into whitespace words carrying each word's start and last-content-token timestamp"
+    );
+    let calls = std::fs::read_to_string(runtime.path().join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        1,
+        "transcribe_context_window must run ONE single decode without re-splitting internal pauses"
+    );
+
+    // Feed that exact cross-cut decode ("1.5." starts at 1.12 s, "5" emits at 2.56 s across the
+    // 2.25 s pause cut) into StreamingPartialTracker and continue through a subsequent piece/Stop:
+    // "1.5." must stay provisional (never confirmed while its "5" audio is still replayed), its
+    // retained provisional audio must include the pre-cut "1." span, and the next piece/Stop must
+    // yield "Set it to 1.5. Then save." without duplicating "5".
+    let mut tracker = super::super::streaming::StreamingPartialTracker::new();
+    let p1_bytes = 16_000 * 2 * 225 / 100; // 2.25 s
+    let p2_bytes = 16_000 * 2 * 135 / 100; // 1.35 s
+    let p3_bytes = 16_000 * 2 * 120 / 100; // 1.20 s
+    let mut p1_pcm = vec![0u8; p1_bytes];
+    for (idx, chunk) in p1_pcm.chunks_exact_mut(2).enumerate() {
+        // Tag every sample in p1 with a low marker (1) before 1.12 s and (2) from 1.12 s onward.
+        let sample: i16 = if idx < 16_000 * 112 / 100 { 1 } else { 2 };
+        chunk.copy_from_slice(&sample.to_le_bytes());
+    }
+    let p2_pcm = vec![3u8; p2_bytes];
+    let p3_pcm = vec![4u8; p3_bytes];
+
+    let _h1 = tracker.record_context_piece(
+        "owner-1",
+        "cross-cut-decimal",
+        1,
+        0,
+        p1_pcm.len() as u64,
+        p1_pcm.len() as u64,
+        0,
+        false,
+        &p1_pcm,
+        "Set it to 1.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    let _h2 = tracker.record_context_piece(
+        "owner-1",
+        "cross-cut-decimal",
+        1,
+        p1_pcm.len() as u64,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        p1_pcm.len(),
+        false,
+        &p2_pcm,
+        &heard.text,
+        &heard.words,
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+
+    let ctx_after_p2 = tracker.provisional_context("owner-1", "cross-cut-decimal", 1);
+    assert!(
+        ctx_after_p2.pcm.len() > p2_pcm.len(),
+        "provisional audio after cross-cut word 1.5. must retain the pre-cut '1.' span, got {} <= {}",
+        ctx_after_p2.pcm.len(),
+        p2_pcm.len()
+    );
+    // Simulate a Stop with active tail speech ("Then save.") right after Pause 1, reusing the
+    // retained provisional_pcm: Stop joins confirmed_raw_text + decoded([provisional_pcm + p3]).
+    let taken = tracker
+        .take_committed("owner-1", "cross-cut-decimal", 1)
+        .expect("committed state after cross-cut pause");
+    assert_eq!(
+        taken.confirmed_raw_text, "Set it to",
+        "cross-cut word 1.5. must stay provisional instead of confirming before its remainder replays"
+    );
+    assert_eq!(taken.provisional_raw_text, "1.5.");
+    let stop_combined = super::super::streaming::join_transcript_parts(
+        &taken.confirmed_raw_text,
+        "1.5. Then save.",
+    );
+    assert_eq!(stop_combined, "Set it to 1.5. Then save.");
+
+    // Also verify continuing through another pause piece (p3) instead of Stop confirms "1.5." once.
+    let mut tracker2 = super::super::streaming::StreamingPartialTracker::new();
+    let _ = tracker2.record_context_piece(
+        "owner-1",
+        "cross-cut-decimal-2",
+        1,
+        0,
+        p1_pcm.len() as u64,
+        p1_pcm.len() as u64,
+        0,
+        false,
+        &p1_pcm,
+        "Set it to 1.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    let _ = tracker2.record_context_piece(
+        "owner-1",
+        "cross-cut-decimal-2",
+        1,
+        p1_pcm.len() as u64,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        p1_pcm.len(),
+        false,
+        &p2_pcm,
+        &heard.text,
+        &heard.words,
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    let ctx2 = tracker2.provisional_context("owner-1", "cross-cut-decimal-2", 1);
+    let p3_words = super::group_token_timestamps(
+        &[
+            " 1".into(),
+            ".".into(),
+            "5".into(),
+            ".".into(),
+            " Then".into(),
+            " save".into(),
+            ".".into(),
+        ],
+        &[0.16, 0.64, 1.60, 1.92, 2.80, 3.12, 3.36],
+    );
+    let h3 = tracker2.record_context_piece(
+        "owner-1",
+        "cross-cut-decimal-2",
+        1,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        (p1_pcm.len() + p2_pcm.len() + p3_pcm.len()) as u64,
+        (p1_pcm.len() + p2_pcm.len() + p3_pcm.len()) as u64,
+        ctx2.pcm.len(),
+        ctx2.sliced,
+        &p3_pcm,
+        "1.5. Then save.",
+        &p3_words,
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h3.text, "Set it to 1.5. Then save");
+    let taken2 = tracker2
+        .take_committed("owner-1", "cross-cut-decimal-2", 1)
+        .unwrap();
+    assert_eq!(taken2.confirmed_raw_text, "Set it to 1.5.");
+    assert_eq!(taken2.provisional_raw_text, "Then save.");
+}

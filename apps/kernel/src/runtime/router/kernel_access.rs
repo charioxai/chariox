@@ -954,6 +954,7 @@ mod voice_settings_admission_tests {
             dictation(DictationCommand::UseBetterModel { on: true }),
             dictation(DictationCommand::SetService {
                 service: crate::local::DictationProvider::Openai,
+                origin: None,
             }),
             dictation(DictationCommand::ClearService),
             dictation(DictationCommand::SetLanguages {

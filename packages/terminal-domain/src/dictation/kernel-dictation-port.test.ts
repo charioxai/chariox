@@ -103,12 +103,12 @@ test("the selected service and Vault failures are independent of the local model
   }
 })
 
-test("a missing speech key opens recovery before requesting the microphone", async () => {
+test("a missing speech key opens recovery before requesting the microphone only when explicitly chosen with an origin", async () => {
   for (const keyState of ["missing"] as const) {
     let begins = 0
     const errors: string[] = []
     const port = createKernelDictationPort({ kernelId, recorder: { async begin() { begins++; return { async stop() { return speech }, abort() {} } } }, dictation: {
-      async status() { return { configured: true, keyState, service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, model: { state: "notDownloaded" } } },
+      async status() { return { configured: true, keyState, service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, serviceOrigin: { by: "settings", atMs: 1700000000000 }, model: { state: "notDownloaded" } } },
       async transcribe() { throw new Error("must not send audio") },
     } })
     const prepared = port.createCapture({ onWords() {}, onError: error => errors.push(error), onEnd() {} })
@@ -118,6 +118,21 @@ test("a missing speech key opens recovery before requesting the microphone", asy
     assert.equal(begins, 0)
     assert.deepEqual(errors, ["noKey"])
   }
+})
+
+test("row 3424: an unattributed remote mark without serviceOrigin never asks for an API key", async () => {
+  let begins = 0
+  const errors: string[] = []
+  const port = createKernelDictationPort({ kernelId, recorder: { async begin() { begins++; return { async stop() { return speech }, abort() {} } } }, dictation: {
+    async status() { return { configured: true, keyState: "missing", service: "openai", vaultKey: "owner-handle", modelId: "m", modelSizeBytes: 10, better: null, languages: ["en"], autoDetect: false, languagesChosen: false, serviceOrigin: null, model: { state: "ready" } } },
+    async transcribe() { return "local words" },
+  } })
+  const prepared = port.createCapture({ onWords() {}, onError: error => errors.push(error), onEnd() {} })
+  assert.equal(prepared.kind, "ready")
+  if (prepared.kind !== "ready") throw new Error("unsupported")
+  prepared.capture.start(); await settle(); prepared.capture.abort()
+  assert.equal(begins, 1)
+  assert.deepEqual(errors, [])
 })
 
 

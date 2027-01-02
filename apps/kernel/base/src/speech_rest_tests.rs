@@ -98,6 +98,37 @@ fn row_1409_memory_is_short_below_an_eighth() {
     assert!(!is_short("nothing"));
 }
 
+#[test]
+fn row_3142_preload_and_unload_memory_floors_agree_at_16_gb() {
+    let total_16_gb = 16_u64 * 1024 * 1024 * 1024;
+    let expected_floor = total_16_gb / 8; // 2 GiB > 1.5 GB
+    assert_eq!(keep_free_bytes(Some(total_16_gb)), expected_floor);
+
+    // Just below (2 GiB + 1.14 GB): preload must refuse so loading cannot trigger immediate unload.
+    let just_below = expected_floor + PARAKEET_MEMORY_BYTES - 1;
+    assert!(!can_preload_better_with_total(
+        Some(total_16_gb),
+        Some(just_below)
+    ));
+
+    // At (2 GiB + 1.14 GB): preload allows loading, and after Parakeet takes PARAKEET_MEMORY_BYTES,
+    // remaining RAM equals expected_floor so memory_is_short stays false (no load/unload loop).
+    let at_threshold = expected_floor + PARAKEET_MEMORY_BYTES;
+    assert!(can_preload_better_with_total(
+        Some(total_16_gb),
+        Some(at_threshold)
+    ));
+    let remaining_kib = (at_threshold - PARAKEET_MEMORY_BYTES) / 1024;
+    let total_kib = total_16_gb / 1024;
+    let after_load = format!("MemTotal: {total_kib} kB\nMemAvailable: {remaining_kib} kB\n");
+    assert!(!is_short_with_unified_floor(&after_load));
+    let below_after_load = format!(
+        "MemTotal: {total_kib} kB\nMemAvailable: {} kB\n",
+        remaining_kib - 1
+    );
+    assert!(is_short_with_unified_floor(&below_after_load));
+}
+
 /// What a phone does that is locked and unlocked at these seconds, a load taking 17 s: "load" and "stop", with the second.
 async fn done(turns: &[(u64, bool)], rest: impl Fn(u64) -> Rest) -> Vec<(&'static str, u64)> {
     let (lock, locked) = tokio::sync::watch::channel(false);

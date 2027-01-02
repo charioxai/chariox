@@ -36,11 +36,11 @@ const LOOK_AGAIN: Duration = Duration::from_secs(30);
 ))]
 const HOT_CELSIUS: f64 = 75.0;
 /// The models are only a convenience: they go long before anything else has to.
-#[cfg(any(
-    any(test, feature = "test-support"),
-    all(target_os = "linux", not(chariox_device_unsupported))
-))]
 const MEMORY_SHARE: u64 = 8;
+/// At least 1.5 GB must stay available after the better speech model is loaded.
+pub const PHONE_KEEP_FREE_BYTES: u64 = 1_500_000_000;
+/// Worst-case RAM held by the better speech model (Parakeet).
+pub const PARAKEET_MEMORY_BYTES: u64 = 1_140_000_000;
 
 /// How long models stay after their last use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,33 +129,93 @@ impl Machine {
     }
 }
 
-/// Whether less than an eighth of this machine's memory is left. `false` where it does not say.
+/// Minimum RAM kept free after loading speech models: the larger of 1/8 of total RAM and 1.5 GB.
+/// Shared by both pre-load gating and idle unload (`memory_is_short`) so loading never triggers
+/// an immediate unload/reload cycle on machines with > 12 GB RAM.
+pub fn keep_free_bytes(total_bytes: Option<u64>) -> u64 {
+    total_bytes.map_or(PHONE_KEEP_FREE_BYTES, |total| {
+        (total / MEMORY_SHARE).max(PHONE_KEEP_FREE_BYTES)
+    })
+}
+
+/// Returns `(MemTotal, MemAvailable)` in bytes from `/proc/meminfo`, or `(None, None)` if absent.
+fn proc_memory_bytes() -> (Option<u64>, Option<u64>) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (None, None);
+    };
+    (
+        meminfo_kib(&text, "MemTotal:").map(|kib| kib.saturating_mul(1024)),
+        meminfo_kib(&text, "MemAvailable:").map(|kib| kib.saturating_mul(1024)),
+    )
+}
+
+/// Returns available system memory in bytes from `/proc/meminfo`, or `None` if unavailable.
+pub fn available_memory_bytes() -> Option<u64> {
+    proc_memory_bytes().1
+}
+
+/// Whether loading the better speech model will still leave at least [`keep_free_bytes`] available.
+/// `true` where `/proc/meminfo` is absent.
+pub fn can_preload_better() -> bool {
+    let (total, available) = proc_memory_bytes();
+    can_preload_better_with_total(total, available)
+}
+
+pub fn can_preload_better_with(available_bytes: Option<u64>) -> bool {
+    can_preload_better_with_total(None, available_bytes)
+}
+
+pub fn can_preload_better_with_total(
+    total_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+) -> bool {
+    let floor = keep_free_bytes(total_bytes);
+    available_bytes.is_none_or(|avail| avail >= floor.saturating_add(PARAKEET_MEMORY_BYTES))
+}
+
+fn meminfo_kib(meminfo: &str, key: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        line.strip_prefix(key)?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+/// Whether less than [`keep_free_bytes`] (the larger of 1/8 of total RAM and 1.5 GB) is left.
+/// `false` where it does not say.
 #[cfg(any(
     any(test, feature = "test-support"),
     all(target_os = "linux", not(chariox_device_unsupported))
 ))]
 pub fn memory_is_short() -> bool {
-    std::fs::read_to_string("/proc/meminfo").is_ok_and(|text| is_short(&text))
+    std::fs::read_to_string("/proc/meminfo").is_ok_and(|text| is_short_with_unified_floor(&text))
+}
+
+#[cfg(test)]
+fn is_short(meminfo: &str) -> bool {
+    let (total, available) = (
+        meminfo_kib(meminfo, "MemTotal:"),
+        meminfo_kib(meminfo, "MemAvailable:"),
+    );
+    total
+        .zip(available)
+        .is_some_and(|(total, available)| available < total / MEMORY_SHARE)
 }
 
 #[cfg(any(
     any(test, feature = "test-support"),
     all(target_os = "linux", not(chariox_device_unsupported))
 ))]
-fn is_short(meminfo: &str) -> bool {
-    let kib = |key: &str| {
-        meminfo.lines().find_map(|line| {
-            line.strip_prefix(key)?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
-    };
-    let (total, available): (Option<u64>, Option<u64>) = (kib("MemTotal:"), kib("MemAvailable:"));
+fn is_short_with_unified_floor(meminfo: &str) -> bool {
+    let (total, available) = (
+        meminfo_kib(meminfo, "MemTotal:").map(|kib| kib.saturating_mul(1024)),
+        meminfo_kib(meminfo, "MemAvailable:").map(|kib| kib.saturating_mul(1024)),
+    );
     total
         .zip(available)
-        .is_some_and(|(total, available)| available < total / MEMORY_SHARE)
+        .is_some_and(|(total, available)| available < keep_free_bytes(Some(total)))
 }
 
 /// One model's rest. Until it is told a rule, the model goes after five minutes.

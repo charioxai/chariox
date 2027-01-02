@@ -38,7 +38,7 @@ pub fn collect_names(sources: DictationNameSources) -> Vec<String> {
         .chain(sources.agents.iter().map(String::as_str))
         .chain(sources.rooms.iter().map(String::as_str))
         .chain(sources.contacts.iter().map(String::as_str));
-    bound_names(candidates, MAX_OPENAI_HINT_CHARS)
+    bound_names_with_cap(candidates, MAX_HINT_NAMES, MAX_OPENAI_HINT_CHARS)
 }
 
 /// Formats the OpenAI `prompt` field.
@@ -105,11 +105,19 @@ pub(crate) fn strip_prompt_echo(text: &str, names: &[String]) -> String {
 }
 
 fn bound_names<'a>(candidates: impl IntoIterator<Item = &'a str>, max_chars: usize) -> Vec<String> {
+    bound_names_with_cap(candidates, MAX_HINT_NAMES, max_chars)
+}
+
+fn bound_names_with_cap<'a>(
+    candidates: impl IntoIterator<Item = &'a str>,
+    max_names: usize,
+    max_chars: usize,
+) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut used_chars = 0usize;
     for raw in candidates {
-        if out.len() >= MAX_HINT_NAMES {
+        if out.len() >= max_names {
             break;
         }
         let Some(clean) = sanitize_name(raw) else {
@@ -121,11 +129,11 @@ fn bound_names<'a>(candidates: impl IntoIterator<Item = &'a str>, max_chars: usi
         }
         let sep = if out.is_empty() { 0 } else { 2 };
         let needed = sep + clean.chars().count();
-        if used_chars + needed > max_chars {
+        if used_chars.saturating_add(needed) > max_chars {
             continue;
         }
         seen.insert(key);
-        used_chars += needed;
+        used_chars = used_chars.saturating_add(needed);
         out.push(clean);
     }
     out

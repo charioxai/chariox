@@ -227,6 +227,7 @@ fn dictation_partial_work_through_router() {
             LocalDaemonRequest::Dictation(DictationRequest {
                 command: DictationCommand::SetService {
                     service: DictationProvider::Openai,
+                    origin: None,
                 },
             }),
         )

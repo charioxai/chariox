@@ -13,7 +13,7 @@ import {
   type DictationRecorder,
   type DictationRecording,
 } from "../platform/dictation.js"
-import { DictationServiceError, type KernelDictation } from "./kernel-dictation.js"
+import { DictationServiceError, dictationRequiresApiKey, type KernelDictation } from "./kernel-dictation.js"
 
 /** Shorter recordings (under 0.3 s) hold no speech; the kernel would answer with nothing. */
 const minimumPcmBytes = 16_000 * 2 * 0.3
@@ -71,7 +71,7 @@ export function createKernelDictationPort(options: {
             if (!live) return
             if (!status.configured || (status.service === "local" && status.model.state !== "ready")) throw new DictationServiceError("modelNeeded", "Set up dictation in Settings.")
             if (status.keyState === "locked" && !options.context) throw new DictationRecorderError("roomNeeded")
-            if (status.keyState === "missing") throw new DictationServiceError("noKey", "Add the API key in Settings → Dictation.")
+            if (dictationRequiresApiKey(status)) throw new DictationServiceError("noKey", "Add the API key in Settings → Dictation.")
             // Remote transcription opens the kernel-owned Vault interaction if unlocking is needed.
             const begun = await recorder.begin()
             if (!live) { begun.abort(); return }

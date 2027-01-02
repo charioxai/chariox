@@ -9,7 +9,7 @@ fn agent_instructions_1090_snapshot_and_hash() {
     let bytes = include_bytes!("agent-instructions-1090.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "3fcfbf60efba3143f76c261b0506bd0768fc33f6bae4bb82131c4efd7fc7be73"
+        "67d94b78889866bec6a947dbb63fdaf713e5389d6d8c1691ef4208e88b99c724"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

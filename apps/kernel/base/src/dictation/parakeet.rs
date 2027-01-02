@@ -5,7 +5,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use super::engine::{SpeechEngine, Transcription};
+use super::engine::{SpeechEngine, TimedTranscription, TimedWord, Transcription};
 use super::languages::RecognitionLanguages;
 use crate::phone_cores::SpeechCores;
 use crate::runtime::bounded_process::{BoundedChildExt as _, BoundedCommandExt as _};
@@ -182,12 +182,91 @@ impl Worker {
     }
 
     fn decode(&mut self, samples: &[f32]) -> std::io::Result<String> {
+        self.decode_timed(samples).map(|(text, _)| text)
+    }
+
+    fn decode_timed(&mut self, samples: &[f32]) -> std::io::Result<(String, Vec<TimedWord>)> {
         let input = self.child.stdin.as_mut().expect("piped input");
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         input.write_all(&(bytes.len() as u32).to_le_bytes())?;
         input.write_all(&bytes)?;
-        Ok(serde_json::from_str(&self.line()?)?)
+        let line = self.line()?;
+        parse_worker_reply(&line)
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum WorkerReply {
+    Structured {
+        text: String,
+        #[serde(default)]
+        tokens: Vec<String>,
+        #[serde(default)]
+        timestamps: Vec<f32>,
+    },
+    Plain(String),
+}
+
+fn parse_worker_reply(line: &str) -> std::io::Result<(String, Vec<TimedWord>)> {
+    let reply: WorkerReply = serde_json::from_str(line)?;
+    match reply {
+        WorkerReply::Plain(text) => Ok((text, Vec::new())),
+        WorkerReply::Structured {
+            text,
+            tokens,
+            timestamps,
+        } => {
+            let words = group_token_timestamps(&tokens, &timestamps);
+            Ok((text, words))
+        }
+    }
+}
+
+/// Groups Parakeet subword tokens and per-token emission timestamps into whitespace-delimited
+/// words, keeping each word's start timestamp and last content (alphanumeric) token timestamp so
+/// trailing punctuation emitted during a silence gap never strands a completed word while a
+/// multi-token word spanning the pause cut stays provisional.
+pub(crate) fn group_token_timestamps(tokens: &[String], timestamps: &[f32]) -> Vec<TimedWord> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut start_secs = 0.0_f32;
+    let mut end_secs = 0.0_f32;
+    for (tok, &ts) in tokens.iter().zip(timestamps.iter()) {
+        let starts_new = tok.starts_with(' ') || tok.starts_with('\u{2581}');
+        let piece = tok.trim_start_matches([' ', '\u{2581}']);
+        let has_content = piece.chars().any(char::is_alphanumeric);
+        if starts_new {
+            if !current.is_empty() {
+                words.push(TimedWord {
+                    text: std::mem::take(&mut current),
+                    start_secs,
+                    end_secs,
+                });
+            }
+            if !piece.is_empty() {
+                current.push_str(piece);
+                start_secs = ts;
+                end_secs = ts;
+            }
+        } else if !piece.is_empty() {
+            if current.is_empty() {
+                start_secs = ts;
+                end_secs = ts;
+            } else if has_content {
+                end_secs = end_secs.max(ts);
+            }
+            current.push_str(piece);
+        }
+    }
+    if !current.is_empty() {
+        words.push(TimedWord {
+            text: current,
+            start_secs,
+            end_secs,
+        });
+    }
+    words
 }
 
 /// Selects Parakeet decode spans: single-language dictation runs whole-utterance, while
@@ -274,6 +353,37 @@ impl SpeechEngine for Parakeet {
         Ok(Transcription {
             text,
             language: String::new(),
+        })
+    }
+
+    fn transcribe_context_window(
+        &self,
+        model: &Path,
+        samples: &[f32],
+        languages: &RecognitionLanguages,
+        _hints: &[String],
+    ) -> Result<TimedTranscription, String> {
+        if let RecognitionLanguages::Only(codes) = languages {
+            validate(codes)?;
+        }
+        let stops = self.loading().stops;
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut worker = match slot.take() {
+            Some(worker) => worker,
+            None => self.start(model, stops)?,
+        };
+        // Local dictation pieces-with-context deliberately keep adjacent clauses in one span so
+        // numbers, decimals, names, and punctuation are decided with full left/right context
+        // instead of being cut back apart by `split_pause_segments`.
+        let (text, words) = worker.decode_timed(samples).map_err(|_| {
+            "Phone speech recognition stopped. Retry or reinstall the phone speech runtime."
+                .to_string()
+        })?;
+        *slot = Some(worker);
+        Ok(TimedTranscription {
+            text,
+            language: String::new(),
+            words,
         })
     }
 

@@ -119,6 +119,12 @@ fn sine_pcm_bytes(samples: usize, amplitude: f32, freq_hz: f32) -> Vec<u8> {
     out
 }
 
+fn clause_with_pause_bytes(speech_ms: usize, pause_ms: usize) -> Vec<u8> {
+    let mut pcm = sine_pcm_bytes(16 * speech_ms, 8_000.0, 440.0);
+    pcm.resize(pcm.len() + 16 * pause_ms * 2, 0);
+    pcm
+}
+
 fn error_parts(error: DaemonError) -> (String, String, bool) {
     match error {
         DaemonError::RelayTransport {
@@ -399,15 +405,14 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
     let (_dir, service, engine) = ready_streaming_service(
         "dictation-streaming-e2e",
         &[
-            "Hello wor",
-            "Hello world how",
+            "Hello world",
             "Hello world [BLANK_AUDIO] how are you",
-            "Hello world how are you.",
+            "how are you today.",
         ],
     );
 
-    // 0.25 s (8,000 bytes < MIN_PARTIAL_DELTA_BYTES): returns empty cached partial, no Whisper call.
-    let quarter_sec = constant_pcm_bytes(4_000, 1_000);
+    // 0.25 s (8,000 bytes < MIN_PARTIAL_DELTA_BYTES): returns empty cached partial, no engine call.
+    let quarter_sec = sine_pcm_bytes(4_000, 8_000.0, 440.0);
     service
         .handle(
             OWNER,
@@ -431,80 +436,79 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
     );
     assert!(engine.calls().is_empty());
 
-    // Reach 0.5 s (16,000 bytes): runs Whisper pass #1.
+    // Finish clause 1 (0.75 s more speech + 500 ms pause): commits clause 1 once.
+    let mut rest_clause1 = sine_pcm_bytes(12_000, 8_000.0, 440.0);
+    rest_clause1.resize(rest_clause1.len() + 16_000, 0); // 500 ms silence
     service
         .handle(
             OWNER,
             DictationCommand::AppendAudio {
                 upload_id: "stream-1".into(),
-                offset: 8_000,
-                pcm_base64: encode_pcm(&quarter_sec),
+                offset: quarter_sec.len() as u64,
+                pcm_base64: encode_pcm(&rest_clause1),
             },
         )
         .await
         .unwrap();
     let p1 = service.transcribe_partial(OWNER, "stream-1").await.unwrap();
-    assert_eq!(p1.text, "Hello wor");
-    assert_eq!(p1.stable_prefix, "");
+    assert_eq!(p1.text, "Hello world");
+    assert_eq!(p1.stable_prefix, "Hello world");
     assert_eq!(p1.language, "en");
-    assert_eq!(p1.processed_bytes, 16_000);
     assert_eq!(engine.calls().len(), 1);
+    let mut offset = quarter_sec.len() + rest_clause1.len();
 
-    // Add 0.25 s (delta 8,000 < 16,000): returns cached p1 without invoking Whisper again.
+    // Add 0.25 s (delta 8,000 < 16,000): returns cached p1 without invoking engine again.
     service
         .handle(
             OWNER,
             DictationCommand::AppendAudio {
                 upload_id: "stream-1".into(),
-                offset: 16_000,
+                offset: offset as u64,
                 pcm_base64: encode_pcm(&quarter_sec),
             },
         )
         .await
         .unwrap();
+    offset += quarter_sec.len();
     let p1_cached = service.transcribe_partial(OWNER, "stream-1").await.unwrap();
-    assert_eq!(p1_cached, p1);
+    assert_eq!(p1_cached.text, p1.text);
     assert_eq!(engine.calls().len(), 1);
 
-    // Add another 0.25 s (total 32,000 bytes, delta 16,000): runs Whisper pass #2 and stabilizes "Hello".
+    // Finish clause 2 (0.75 s speech + 500 ms pause): commits clause 2, strips [BLANK_AUDIO].
     service
         .handle(
             OWNER,
             DictationCommand::AppendAudio {
                 upload_id: "stream-1".into(),
-                offset: 24_000,
-                pcm_base64: encode_pcm(&quarter_sec),
+                offset: offset as u64,
+                pcm_base64: encode_pcm(&rest_clause1),
             },
         )
         .await
         .unwrap();
+    offset += rest_clause1.len();
     let p2 = service.transcribe_partial(OWNER, "stream-1").await.unwrap();
-    assert_eq!(p2.text, "Hello world how");
-    assert_eq!(p2.stable_prefix, "Hello");
-    assert_eq!(p2.processed_bytes, 32_000);
+    assert_eq!(p2.text, "Hello world how are you");
+    assert_eq!(p2.stable_prefix, "Hello world how are you");
     assert_eq!(engine.calls().len(), 2);
-
-    // Add 0.5 s (total 48,000 bytes): runs Whisper pass #3, strips annotations, stabilizes "Hello world how".
-    let half_sec = constant_pcm_bytes(8_000, 1_000);
-    service
-        .handle(
-            OWNER,
-            DictationCommand::AppendAudio {
-                upload_id: "stream-1".into(),
-                offset: 32_000,
-                pcm_base64: encode_pcm(&half_sec),
-            },
-        )
-        .await
-        .unwrap();
-    let p3 = service.transcribe_partial(OWNER, "stream-1").await.unwrap();
-    assert_eq!(p3.text, "Hello world how are you");
-    assert_eq!(p3.stable_prefix, "Hello world how");
-    assert_eq!(p3.processed_bytes, 48_000);
-    assert_eq!(engine.calls().len(), 3);
     assert_eq!(service.lock().partials.len(), 1);
 
-    // Final Transcribe consumes the upload, clears StreamingPartialTracker, and produces final text.
+    // Append final tail without a trailing pause, then Stop: hears [clause 2 context + tail] together.
+    let tail_speech = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "stream-1".into(),
+                offset: offset as u64,
+                pcm_base64: encode_pcm(&tail_speech),
+            },
+        )
+        .await
+        .unwrap();
+    let total_bytes = offset + tail_speech.len();
+    let clause1_committed = p1.processed_bytes as usize;
+
     let DictationResult::Transcript { text, language } = service
         .handle(
             OWNER,
@@ -518,16 +522,14 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
     else {
         panic!("expected Transcript");
     };
-    assert_eq!(text, "Hello world how are you.");
+    assert_eq!(text, "Hello world how are you today.");
     assert_eq!(language, "en");
+    let calls = engine.calls();
+    assert_eq!(calls.len(), 3);
     assert_eq!(
-        engine.calls(),
-        vec![
-            (8_000, None),
-            (16_000, None),
-            (24_000, None),
-            (24_000 + 2 * super::WHISPER_PAD_SAMPLES, None)
-        ]
+        calls[2].0,
+        (total_bytes - clause1_committed) / 2 + 2 * super::WHISPER_PAD_SAMPLES,
+        "final Transcribe must hear [provisional clause 2 + uncommitted tail] together"
     );
     assert!(
         service.lock().partials.is_empty(),
@@ -543,26 +545,34 @@ async fn streaming_partial_then_append_then_final_transcribe_works_end_to_end() 
 }
 
 #[tokio::test]
-async fn transcribe_partial_uses_30s_sliding_window_while_final_transcribe_uses_full_audio() {
+async fn transcribe_partial_commits_pause_pieces_across_long_recording_and_stop_uses_bounded_overlap(
+) {
     let (_dir, service, engine) = ready_streaming_service(
         "dictation-streaming-window",
-        &["tail partial", "full final transcript"],
+        &[
+            "first twenty five seconds",
+            "five seconds final ten second tail",
+        ],
     );
 
-    // Upload 35 seconds of PCM (1,120,000 bytes) in 160 KiB chunks.
-    let total_bytes = 35 * 16_000 * 2;
+    // Upload 25 s of speech followed by a 500 ms pause, then 10 s of speech without a trailing pause.
+    let first_clause = clause_with_pause_bytes(25_000, 500);
+    let tail_clause = sine_pcm_bytes(16_000 * 10, 8_000.0, 440.0);
+    let mut full = Vec::with_capacity(first_clause.len() + tail_clause.len());
+    full.extend_from_slice(&first_clause);
+    full.extend_from_slice(&tail_clause);
+
     let chunk_size = 160_000;
     let mut offset = 0;
-    while offset < total_bytes {
-        let len = (total_bytes - offset).min(chunk_size);
-        let chunk = vec![0x01_u8; len];
+    while offset < full.len() {
+        let len = (full.len() - offset).min(chunk_size);
         service
             .handle(
                 OWNER,
                 DictationCommand::AppendAudio {
                     upload_id: "long-1".into(),
                     offset: offset as u64,
-                    pcm_base64: encode_pcm(&chunk),
+                    pcm_base64: encode_pcm(&full[offset..offset + len]),
                 },
             )
             .await
@@ -571,8 +581,9 @@ async fn transcribe_partial_uses_30s_sliding_window_while_final_transcribe_uses_
     }
 
     let partial = service.transcribe_partial(OWNER, "long-1").await.unwrap();
-    assert_eq!(partial.text, "tail partial");
-    assert_eq!(partial.processed_bytes, total_bytes as u64);
+    assert_eq!(partial.text, "first twenty five seconds");
+    let committed_bytes = partial.processed_bytes as usize;
+    assert!(committed_bytes >= 25 * 16_000 * 2 && committed_bytes <= first_clause.len());
 
     let DictationResult::Transcript { text, .. } = service
         .handle(
@@ -587,19 +598,20 @@ async fn transcribe_partial_uses_30s_sliding_window_while_final_transcribe_uses_
     else {
         panic!("expected Transcript");
     };
-    assert_eq!(text, "full final transcript");
+    assert_eq!(text, "first twenty five seconds final ten second tail");
 
     let calls = engine.calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(
         calls[0].0,
-        PARTIAL_WINDOW_BYTES / 2,
-        "partial pass must cap audio to 30 s window"
+        committed_bytes / 2 + 2 * super::WHISPER_PAD_SAMPLES,
+        "partial pass commits only up to the pause midpoint"
     );
     assert_eq!(
         calls[1].0,
-        total_bytes / 2 + 2 * super::WHISPER_PAD_SAMPLES,
-        "final transcribe must still receive the full 35 s recording plus Whisper silence pad"
+        (super::streaming::OVERLAP_CONTEXT_BYTES + full.len() - committed_bytes) / 2
+            + 2 * super::WHISPER_PAD_SAMPLES,
+        "final transcribe decodes ONLY bounded 2.0 s overlap + 10 s tail instead of re-decoding all 35 s"
     );
 }
 
@@ -612,6 +624,7 @@ async fn transcribe_partial_refuses_remote_service_without_consuming_upload() {
             OWNER,
             DictationCommand::SetService {
                 service: DictationProvider::Openai,
+                origin: None,
             },
         )
         .await
@@ -911,51 +924,50 @@ async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
         "dictation-streaming-stitch-e2e",
         &[
             "alpha beta gamma delta epsilon",
-            "alpha beta gamma delta epsilon zeta eta",
-            "Gamma delta epsilon zeta eta theta iota",
-            "Epsilon zeta eta theta iota kappa lambda",
+            "zeta eta",
+            "theta iota",
+            "kappa lambda",
         ],
     );
 
-    let append_seconds = |service: Arc<DictationService>, start_byte: usize, seconds: usize| async move {
-        let target_bytes = seconds * 16_000 * 2;
+    let append_clause = |service: Arc<DictationService>, start_byte: usize, speech_ms: usize| async move {
+        let clause = clause_with_pause_bytes(speech_ms, 500);
         let chunk_size = 160_000;
-        let mut offset = start_byte;
-        let end = start_byte + target_bytes;
-        while offset < end {
-            let len = (end - offset).min(chunk_size);
-            let chunk = vec![0x01_u8; len];
+        let mut off = 0;
+        while off < clause.len() {
+            let len = (clause.len() - off).min(chunk_size);
             service
                 .handle(
                     OWNER,
                     DictationCommand::AppendAudio {
                         upload_id: "stitch-e2e".into(),
-                        offset: offset as u64,
-                        pcm_base64: encode_pcm(&chunk),
+                        offset: (start_byte + off) as u64,
+                        pcm_base64: encode_pcm(&clause[off..off + len]),
                     },
                 )
                 .await
                 .unwrap();
-            offset += len;
+            off += len;
         }
-        offset
+        start_byte + clause.len()
     };
 
-    let mut offset = append_seconds(service.clone(), 0, 25).await;
+    let mut offset = append_clause(service.clone(), 0, 24_500).await;
     let p25 = service
         .transcribe_partial(OWNER, "stitch-e2e")
         .await
         .unwrap();
     assert_eq!(p25.text, "alpha beta gamma delta epsilon");
 
-    offset = append_seconds(service.clone(), offset, 5).await;
+    offset = append_clause(service.clone(), offset, 4_500).await;
     let p30 = service
         .transcribe_partial(OWNER, "stitch-e2e")
         .await
         .unwrap();
-    assert_eq!(p30.stable_prefix, "alpha beta gamma delta epsilon");
+    assert_eq!(p30.text, "alpha beta gamma delta epsilon zeta eta");
+    assert_eq!(p30.stable_prefix, "alpha beta gamma delta epsilon zeta eta");
 
-    offset = append_seconds(service.clone(), offset, 5).await;
+    offset = append_clause(service.clone(), offset, 4_500).await;
     let p35 = service
         .transcribe_partial(OWNER, "stitch-e2e")
         .await
@@ -964,10 +976,8 @@ async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
         p35.text,
         "alpha beta gamma delta epsilon zeta eta theta iota"
     );
-    assert_eq!(p35.stable_prefix, "alpha beta gamma delta epsilon zeta eta");
-    assert_starts_with_ci(&p35.text, &p35.stable_prefix);
 
-    let _offset = append_seconds(service.clone(), offset, 5).await;
+    let _offset = append_clause(service.clone(), offset, 4_500).await;
     let p40 = service
         .transcribe_partial(OWNER, "stitch-e2e")
         .await
@@ -976,16 +986,24 @@ async fn transcribe_partial_stitches_long_recording_past_30s_end_to_end() {
         p40.text,
         "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda"
     );
-    assert_eq!(
-        p40.stable_prefix,
-        "alpha beta gamma delta epsilon zeta eta theta iota"
-    );
-    assert_starts_with_ci(&p40.text, &p40.stable_prefix);
 
     let calls = engine.calls();
     assert_eq!(calls.len(), 4);
-    assert_eq!(calls[2].0, PARTIAL_WINDOW_BYTES / 2);
-    assert_eq!(calls[3].0, PARTIAL_WINDOW_BYTES / 2);
+    assert!(
+        calls[1].0 < 10 * 16_000,
+        "piece 2 must decode only ~5 s, got {} samples",
+        calls[1].0
+    );
+    assert!(
+        calls[2].0 < 10 * 16_000,
+        "piece 3 must decode only ~5 s, got {} samples",
+        calls[2].0
+    );
+    assert!(
+        calls[3].0 < 10 * 16_000,
+        "piece 4 must decode only ~5 s, got {} samples",
+        calls[3].0
+    );
 }
 
 #[test]
@@ -1308,17 +1326,17 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
         size_bytes: MODEL_BYTES.len() as u64,
     };
     std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
-    let engine = BlockingEngine::new(2, &["first partial", "second partial"]);
+    let engine = BlockingEngine::new(2, &["first partial", "first partial second partial"]);
     let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
 
-    let half_sec = constant_pcm_bytes(8_000, 1_000);
+    let clause = clause_with_pause_bytes(1_000, 500);
     service
         .handle(
             OWNER,
             DictationCommand::AppendAudio {
                 upload_id: "conc-1".into(),
                 offset: 0,
-                pcm_base64: encode_pcm(&half_sec),
+                pcm_base64: encode_pcm(&clause),
             },
         )
         .await
@@ -1327,16 +1345,16 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
     // Pass #1 completes normally and populates cache.
     let p1 = service.transcribe_partial(OWNER, "conc-1").await.unwrap();
     assert_eq!(p1.text, "first partial");
-    assert_eq!(p1.processed_bytes, 16_000);
+    assert!(p1.processed_bytes >= 32_000);
 
-    // Append another 0.5 s and also create a second upload with no cached partial yet.
+    // Append another pause-terminated clause and also create a second upload with no cached partial yet.
     service
         .handle(
             OWNER,
             DictationCommand::AppendAudio {
                 upload_id: "conc-1".into(),
-                offset: 16_000,
-                pcm_base64: encode_pcm(&half_sec),
+                offset: clause.len() as u64,
+                pcm_base64: encode_pcm(&clause),
             },
         )
         .await
@@ -1347,7 +1365,7 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
             DictationCommand::AppendAudio {
                 upload_id: "conc-2".into(),
                 offset: 0,
-                pcm_base64: encode_pcm(&half_sec),
+                pcm_base64: encode_pcm(&clause),
             },
         )
         .await
@@ -1394,8 +1412,8 @@ async fn concurrent_transcribe_partial_returns_cached_immediately_without_queuin
     // Release pass #2 and verify only 2 engine invocations occurred (nothing queued).
     drop(release);
     let p2 = inflight.await.unwrap().unwrap();
-    assert_eq!(p2.text, "second partial");
-    assert_eq!(p2.processed_bytes, 32_000);
+    assert_eq!(p2.text, "first partial second partial");
+    assert!(p2.processed_bytes > p1.processed_bytes);
     assert_eq!(engine.calls(), 2);
 }
 
@@ -1794,8 +1812,8 @@ async fn slow_partial_decode_pauses_further_partials_for_upload_and_short_audio(
     service.set_partial_slow_threshold(Duration::from_millis(10));
 
     // 1. A slow partial on a long (> 3 s) upload pauses partials for THAT upload only.
-    let four_sec = constant_pcm_bytes(64_000, 1_000);
-    let half_sec = constant_pcm_bytes(8_000, 1_000);
+    let four_sec = clause_with_pause_bytes(4_000, 500);
+    let half_sec = clause_with_pause_bytes(1_000, 500);
     service
         .handle(
             OWNER,
@@ -1828,28 +1846,34 @@ async fn slow_partial_decode_pauses_further_partials_for_upload_and_short_audio(
     assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // 2. A fresh short (1 s <= 3 s) upload STILL runs partials (long upload did not poison the host),
-    //    but when a short upload ALSO exceeds the slow threshold, subsequent short uploads pause too.
-    let one_sec = constant_pcm_bytes(16_000, 1_000);
-    service
-        .handle(
-            OWNER,
-            DictationCommand::AppendAudio {
-                upload_id: "short-u1".into(),
-                offset: 0,
-                pcm_base64: encode_pcm(&one_sec),
-            },
-        )
-        .await
-        .unwrap();
-    let short_first = service.transcribe_partial(OWNER, "short-u1").await.unwrap();
-    assert_eq!(short_first.text, "hola mundo");
-    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    //    and two consecutive slow warm short uploads trip the host-wide pause so subsequent uploads
+    //    pause without running another decode.
+    let one_sec = clause_with_pause_bytes(1_000, 500);
+    for (id, expected_calls) in [("short-u1", 2), ("short-u2", 3)] {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: id.into(),
+                    offset: 0,
+                    pcm_base64: encode_pcm(&one_sec),
+                },
+            )
+            .await
+            .unwrap();
+        let short_first = service.transcribe_partial(OWNER, id).await.unwrap();
+        assert_eq!(short_first.text, "hola mundo");
+        assert_eq!(
+            engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+            expected_calls
+        );
+    }
 
     service
         .handle(
             OWNER,
             DictationCommand::AppendAudio {
-                upload_id: "short-u2".into(),
+                upload_id: "short-u3".into(),
                 offset: 0,
                 pcm_base64: encode_pcm(&one_sec),
             },
@@ -1857,21 +1881,21 @@ async fn slow_partial_decode_pauses_further_partials_for_upload_and_short_audio(
         .await
         .unwrap();
     let host_slow_err = service
-        .transcribe_partial(OWNER, "short-u2")
+        .transcribe_partial(OWNER, "short-u3")
         .await
         .unwrap_err();
     assert_eq!(
         error_parts(host_slow_err).0,
         "dictation_partial_unsupported"
     );
-    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 
-    // Final Transcribe on short-u2 still succeeds without losing audio.
+    // Final Transcribe on short-u3 still succeeds without losing audio.
     let DictationResult::Transcript { text, .. } = service
         .handle(
             OWNER,
             DictationCommand::Transcribe {
-                upload_id: "short-u2".into(),
+                upload_id: "short-u3".into(),
                 context: None,
             },
         )
@@ -1881,7 +1905,7 @@ async fn slow_partial_decode_pauses_further_partials_for_upload_and_short_audio(
         panic!("expected Transcript");
     };
     assert_eq!(text, "hola mundo");
-    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(engine.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 struct ColdThenWarmEngine {
@@ -1937,8 +1961,8 @@ async fn cold_model_load_does_not_trip_host_wide_partial_breaker() {
     let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
     service.set_partial_slow_threshold(Duration::from_millis(10));
 
-    let one_sec = constant_pcm_bytes(16_000, 1_000);
-    let half_sec = constant_pcm_bytes(8_000, 1_000);
+    let one_sec = clause_with_pause_bytes(1_000, 500);
+    let half_sec = clause_with_pause_bytes(1_000, 500);
     service
         .handle(
             OWNER,
@@ -2463,5 +2487,1687 @@ fn hey_phone_seeded_detector_hears_quiet_54db_speech_while_calls_keep_48db_floor
     assert!(
         mic_onset,
         "seeded phone-mic detector must detect -54 dBFS speech starting at byte 0 without startup warmup loss"
+    );
+}
+
+#[test]
+fn part3a_pause_commit_cuts_only_at_450ms_pause_and_never_by_clock() {
+    let speech_1s = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    let silence_400ms = vec![0u8; 16_000 * 2 * 400 / 1000];
+    let silence_500ms = vec![0u8; 16_000 * 2 * 500 / 1000];
+
+    // 1. Continuous 15 s speech with ZERO pauses must NEVER be cut by a clock (no forced 10 s cut).
+    let continuous_15s = sine_pcm_bytes(16_000 * 15, 8_000.0, 440.0);
+    assert_eq!(
+        super::audio::find_pause_commit_cut(&continuous_15s),
+        None,
+        "continuous speech with no pause must never be cut by a clock"
+    );
+
+    // 2. A short 400 ms pause (< 450 ms) must NOT trigger a cut.
+    let mut short_pause = Vec::new();
+    short_pause.extend_from_slice(&speech_1s);
+    short_pause.extend_from_slice(&silence_400ms);
+    short_pause.extend_from_slice(&speech_1s);
+    assert_eq!(
+        super::audio::find_pause_commit_cut(&short_pause),
+        None,
+        "400 ms dip (< 450 ms) must not cut a sentence"
+    );
+
+    // 3. A real 500 ms pause (>= 450 ms) after speech cuts cleanly inside the silence pause.
+    let mut real_pause = Vec::new();
+    real_pause.extend_from_slice(&speech_1s);
+    real_pause.extend_from_slice(&silence_500ms);
+    let cut = super::audio::find_pause_commit_cut(&real_pause)
+        .expect("500 ms pause after 1 s speech must yield a pause cut");
+    assert_eq!(cut % 2, 0, "cut must stay 2-byte PCM16 aligned");
+    assert!(
+        cut >= speech_1s.len() && cut <= real_pause.len(),
+        "cut {cut} must lie strictly inside the trailing 500 ms silence [{}, {}]",
+        speech_1s.len(),
+        real_pause.len()
+    );
+}
+
+#[tokio::test]
+async fn part3a_local_streaming_rehears_provisional_tail_with_context_and_restores_period_on_stop()
+{
+    // Pause 1 decodes piece 1 provisionally with tentative trailing '.' withheld while listening;
+    // Stop decodes [piece 1 context + uncommitted tail] TOGETHER so cross-pause words, numbers,
+    // and punctuation have context on both sides, and restores the final period.
+    let (_dir, service, engine) = ready_streaming_service(
+        "dictation-part3a-context-stop",
+        &[
+            "first clause.",
+            "second clause preview",
+            "first clause. second clause.",
+        ],
+    );
+
+    let speech_1s = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    let silence_500ms = vec![0u8; 16_000 * 2 * 500 / 1000];
+    let mut piece1 = Vec::new();
+    piece1.extend_from_slice(&speech_1s);
+    piece1.extend_from_slice(&silence_500ms);
+
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "p3a-1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&piece1),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Pause >= 450 ms decodes piece 1 provisionally and withholds tentative trailing '.'.
+    let partial1 = service.transcribe_partial(OWNER, "p3a-1").await.unwrap();
+    assert_eq!(
+        partial1.text, "first clause",
+        "tentative piece-end period must be withheld while listening"
+    );
+    assert_eq!(partial1.stable_prefix, "first clause");
+    assert_eq!(engine.calls().len(), 1);
+    let piece1_committed_bytes = partial1.processed_bytes as usize;
+    assert!(piece1_committed_bytes >= speech_1s.len());
+
+    // Appending 1 s of continuous speech (no second pause yet) runs one non-committing open
+    // preview pass without flashing single-pass tokens or advancing committed_bytes.
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "p3a-1".into(),
+                offset: piece1.len() as u64,
+                pcm_base64: encode_pcm(&speech_1s),
+            },
+        )
+        .await
+        .unwrap();
+    let partial2 = service.transcribe_partial(OWNER, "p3a-1").await.unwrap();
+    assert_eq!(partial2.text, "first clause");
+    assert_eq!(partial2.processed_bytes as usize, piece1_committed_bytes);
+    assert_eq!(
+        engine.calls().len(),
+        2,
+        "continuous >= 1 s speech runs a single non-committing open-clause preview pass"
+    );
+
+    // Stop decodes [provisional piece 1 context + uncommitted tail] TOGETHER and restores final '.'.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "p3a-1".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "first clause. second clause.");
+    let calls = engine.calls();
+    assert_eq!(
+        calls.len(),
+        3,
+        "must decode piece 1 once, open preview once, and [context + tail] once on Stop"
+    );
+    let total_bytes = piece1.len() + speech_1s.len();
+    assert_eq!(
+        calls[2].0,
+        total_bytes / 2 + 2 * super::WHISPER_PAD_SAMPLES,
+        "Stop must hear provisional piece 1 together with the uncommitted tail"
+    );
+}
+
+#[tokio::test]
+async fn part3a_no_pause_decodes_full_recording_on_stop_without_losing_words() {
+    let (_dir, service, engine) = ready_streaming_service(
+        "dictation-part3a-no-pause",
+        &[
+            "continuous utterance with zero pauses",
+            "continuous utterance with zero pauses",
+        ],
+    );
+    let speech_5s = sine_pcm_bytes(16_000 * 5, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "p3a-nopause".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&speech_5s),
+            },
+        )
+        .await
+        .unwrap();
+
+    // First single-pass open preview without a pause shows tentative text while keeping
+    // stable_prefix empty and committed bytes at 0 (never commits tentative words).
+    let p = service
+        .transcribe_partial(OWNER, "p3a-nopause")
+        .await
+        .unwrap();
+    assert_eq!(p.text, "continuous utterance with zero pauses");
+    assert_eq!(p.stable_prefix, "");
+    assert_eq!(p.processed_bytes, 0);
+    assert_eq!(engine.calls().len(), 1);
+
+    // Stop decodes the entire 5 s recording intact with zero words lost.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "p3a-nopause".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(text, "continuous utterance with zero pauses");
+    assert_eq!(engine.calls().len(), 2);
+    assert_eq!(
+        engine.calls()[1].0,
+        speech_5s.len() / 2 + 2 * super::WHISPER_PAD_SAMPLES
+    );
+}
+
+#[tokio::test]
+async fn part3a_stop_after_committed_pause_on_trailing_silence_skips_extra_decode_and_restores_period(
+) {
+    let (_dir, service, engine) = ready_streaming_service(
+        "dictation-part3a-silent-tail",
+        &["already committed clause."],
+    );
+    let speech_1s = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    let silence_600ms = vec![0u8; 16_000 * 2 * 600 / 1000];
+    let mut pcm = Vec::new();
+    pcm.extend_from_slice(&speech_1s);
+    pcm.extend_from_slice(&silence_600ms);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "p3a-silent-tail".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&pcm),
+            },
+        )
+        .await
+        .unwrap();
+
+    // While listening, tentative trailing '.' is withheld.
+    let p = service
+        .transcribe_partial(OWNER, "p3a-silent-tail")
+        .await
+        .unwrap();
+    assert_eq!(p.text, "already committed clause");
+    assert_eq!(engine.calls().len(), 1);
+
+    // Stop immediately on trailing silence skips extra STT AND restores the withheld full stop.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "p3a-silent-tail".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Transcript");
+    };
+    assert_eq!(
+        text, "already committed clause.",
+        "withheld full stop must be restored after Stop without needing an extra decode"
+    );
+    assert_eq!(
+        engine.calls().len(),
+        1,
+        "trailing silence after committed pause needs no Stop decode"
+    );
+}
+
+#[test]
+fn part3a_finds_pause_after_long_continuous_clause_and_adapts_at_300ms_never_on_120ms_breaths() {
+    // 1. 8 s continuous speech + 500 ms pause: detected cleanly.
+    let speech_8s = sine_pcm_bytes(16_000 * 8, 8_000.0, 440.0);
+    let pause_500ms = vec![0u8; 16_000 * 2 * 500 / 1000];
+    let mut pcm = Vec::with_capacity(speech_8s.len() + pause_500ms.len());
+    pcm.extend_from_slice(&speech_8s);
+    pcm.extend_from_slice(&pause_500ms);
+    let cut = super::audio::find_pause_commit_cut(&pcm)
+        .expect("500 ms pause after 8 s continuous speech must be detected");
+    assert!(cut >= speech_8s.len() && cut <= pcm.len());
+
+    // 2. 120 ms micro-breaths across 6 s of continuous speech: NEVER cut (0 mid-breath splits).
+    let speech_1_5s = sine_pcm_bytes(16_000 * 3 / 2, 8_000.0, 440.0);
+    let breath_120ms = vec![0u8; 16_000 * 2 * 120 / 1000];
+    let mut nopause = Vec::new();
+    for _ in 0..4 {
+        nopause.extend_from_slice(&speech_1_5s);
+        nopause.extend_from_slice(&breath_120ms);
+    }
+    assert_eq!(
+        super::audio::find_pause_commit_cut(&nopause),
+        None,
+        "120 ms micro-breaths must never trigger a pause cut even past 3.5 s"
+    );
+
+    // 3. 350 ms clause pause after 4.0 s (> 3.5 s adaptive threshold): cuts cleanly inside pause.
+    let speech_4s = sine_pcm_bytes(16_000 * 4, 8_000.0, 440.0);
+    let pause_350ms = vec![0u8; 16_000 * 2 * 350 / 1000];
+    let mut long_adaptive = Vec::new();
+    long_adaptive.extend_from_slice(&speech_4s);
+    long_adaptive.extend_from_slice(&pause_350ms);
+    let adaptive_cut = super::audio::find_pause_commit_cut(&long_adaptive)
+        .expect("350 ms pause after > 3.5 s continuous speech must cut cleanly");
+    assert!(adaptive_cut >= speech_4s.len() && adaptive_cut <= long_adaptive.len());
+
+    // 4. Same 350 ms dip after short 1.5 s speech (<= 3.5 s): NOT cut (>= 450 ms still required).
+    let mut short_dip = Vec::new();
+    short_dip.extend_from_slice(&speech_1_5s);
+    short_dip.extend_from_slice(&pause_350ms);
+    assert_eq!(
+        super::audio::find_pause_commit_cut(&short_dip),
+        None,
+        "350 ms dip inside short <= 3.5 s speech must not cut prematurely"
+    );
+
+    // 5. Very quiet speech (-42 dBFS, amplitude ~368) with 700 ms pause: detected and passes speech gate.
+    let quiet_1s = sine_pcm_bytes(16_000, 368.0, 440.0);
+    let pause_700ms = vec![0u8; 16_000 * 2 * 700 / 1000];
+    let mut quiet = Vec::new();
+    quiet.extend_from_slice(&quiet_1s);
+    quiet.extend_from_slice(&pause_700ms);
+    assert!(
+        super::engine::has_local_speech_pcm(&quiet),
+        "-42 dBFS quiet speech must pass local speech detection"
+    );
+    let quiet_cut = super::audio::find_pause_commit_cut(&quiet)
+        .expect("700 ms pause after -42 dBFS quiet speech must be detected");
+    assert!(quiet_cut >= quiet_1s.len() && quiet_cut <= quiet.len());
+}
+
+fn count_doubled_words(text: &str) -> usize {
+    let toks: Vec<String> = text
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    toks.windows(2).filter(|pair| pair[0] == pair[1]).count()
+}
+
+#[test]
+fn part3a_confirmed_words_never_change_and_word_start_timestamp_keeps_trailing_period_across_pause()
+{
+    use super::engine::TimedWord;
+
+    let mut tracker = StreamingPartialTracker::new();
+    let p1_pcm = vec![1u8; 16_000 * 2 * 246 / 100]; // 2.46 s
+    let p2_pcm = vec![2u8; 16_000 * 2 * 258 / 100]; // 2.58 s
+    let p3_pcm = vec![3u8; 16_000 * 2 * 304 / 100]; // 3.04 s
+
+    // Pause 0: piece 1 provisional (tentative trailing '.' withheld).
+    let h1 = tracker.record_context_piece(
+        OWNER,
+        "timed-confirm",
+        1,
+        0,
+        p1_pcm.len() as u64,
+        p1_pcm.len() as u64,
+        0,
+        false,
+        &p1_pcm,
+        "First note about the schedule.",
+        &[
+            TimedWord {
+                text: "First".into(),
+                start_secs: 0.24,
+                end_secs: 0.24,
+            },
+            TimedWord {
+                text: "note".into(),
+                start_secs: 0.80,
+                end_secs: 0.80,
+            },
+            TimedWord {
+                text: "about".into(),
+                start_secs: 1.28,
+                end_secs: 1.28,
+            },
+            TimedWord {
+                text: "the".into(),
+                start_secs: 1.44,
+                end_secs: 1.44,
+            },
+            TimedWord {
+                text: "schedule.".into(),
+                start_secs: 1.68,
+                end_secs: 1.68,
+            },
+        ],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h1.text, "First note about the schedule");
+
+    // Pause 1: [p1 + p2] heard together. Notice "build." starts at 4.30 s (in p2), while
+    // "schedule." started at 1.68 s (< cut_s = 2.46 s) even if its '.' emitted during silence!
+    let h2 = tracker.record_context_piece(
+        OWNER,
+        "timed-confirm",
+        1,
+        p1_pcm.len() as u64,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        p1_pcm.len(),
+        false,
+        &p2_pcm,
+        "First note about the schedule. Second note about the build.",
+        &[
+            TimedWord {
+                text: "First".into(),
+                start_secs: 0.24,
+                end_secs: 0.24,
+            },
+            TimedWord {
+                text: "note".into(),
+                start_secs: 0.80,
+                end_secs: 0.80,
+            },
+            TimedWord {
+                text: "about".into(),
+                start_secs: 1.28,
+                end_secs: 1.28,
+            },
+            TimedWord {
+                text: "the".into(),
+                start_secs: 1.44,
+                end_secs: 1.44,
+            },
+            TimedWord {
+                text: "schedule.".into(),
+                start_secs: 1.68,
+                end_secs: 1.68,
+            },
+            TimedWord {
+                text: "Second".into(),
+                start_secs: 2.64,
+                end_secs: 2.64,
+            },
+            TimedWord {
+                text: "note".into(),
+                start_secs: 3.28,
+                end_secs: 3.28,
+            },
+            TimedWord {
+                text: "about".into(),
+                start_secs: 3.60,
+                end_secs: 3.60,
+            },
+            TimedWord {
+                text: "the".into(),
+                start_secs: 3.92,
+                end_secs: 3.92,
+            },
+            TimedWord {
+                text: "build.".into(),
+                start_secs: 4.30,
+                end_secs: 4.30,
+            },
+        ],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(
+        h2.text,
+        "First note about the schedule. Second note about the build"
+    );
+
+    // Pause 2: [p2 + p3] heard together (`cut_s = 2.58 s`). "build." starts at 1.84 s (< 2.58 s)
+    // and must be confirmed (never dropped!), while previously confirmed "First note about the schedule."
+    // is never altered again.
+    let h3 = tracker.record_context_piece(
+        OWNER,
+        "timed-confirm",
+        1,
+        (p1_pcm.len() + p2_pcm.len()) as u64,
+        (p1_pcm.len() + p2_pcm.len() + p3_pcm.len()) as u64,
+        (p1_pcm.len() + p2_pcm.len() + p3_pcm.len()) as u64,
+        p2_pcm.len(),
+        false,
+        &p3_pcm,
+        "Second note about the build. Third note before we wrap up.",
+        &[
+            TimedWord {
+                text: "Second".into(),
+                start_secs: 0.16,
+                end_secs: 0.16,
+            },
+            TimedWord {
+                text: "note".into(),
+                start_secs: 0.80,
+                end_secs: 0.80,
+            },
+            TimedWord {
+                text: "about".into(),
+                start_secs: 1.28,
+                end_secs: 1.28,
+            },
+            TimedWord {
+                text: "the".into(),
+                start_secs: 1.52,
+                end_secs: 1.52,
+            },
+            TimedWord {
+                text: "build.".into(),
+                start_secs: 1.84,
+                end_secs: 1.84,
+            },
+            TimedWord {
+                text: "Third".into(),
+                start_secs: 2.88,
+                end_secs: 2.88,
+            },
+            TimedWord {
+                text: "note".into(),
+                start_secs: 3.52,
+                end_secs: 3.52,
+            },
+            TimedWord {
+                text: "before".into(),
+                start_secs: 3.92,
+                end_secs: 3.92,
+            },
+            TimedWord {
+                text: "we".into(),
+                start_secs: 4.32,
+                end_secs: 4.32,
+            },
+            TimedWord {
+                text: "wrap".into(),
+                start_secs: 4.56,
+                end_secs: 4.56,
+            },
+            TimedWord {
+                text: "up.".into(),
+                start_secs: 5.04,
+                end_secs: 5.04,
+            },
+        ],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(
+        h3.text,
+        "First note about the schedule. Second note about the build. Third note before we wrap up"
+    );
+    assert_eq!(count_doubled_words(&h3.text), 0);
+
+    // Confirm internal state: pieces 1 and 2 are final, piece 3 is provisional.
+    let taken = tracker.take_committed(OWNER, "timed-confirm", 1).unwrap();
+    assert_eq!(
+        taken.confirmed_raw_text,
+        "First note about the schedule. Second note about the build."
+    );
+    assert_eq!(taken.provisional_raw_text, "Third note before we wrap up.");
+}
+
+#[test]
+fn part3a_long_clause_overlap_stitch_bounds_memory_and_never_doubles_words_at_seam() {
+    use super::engine::TimedWord;
+
+    let mut tracker = StreamingPartialTracker::new();
+    // Clause 1 is 5.0 s (> 3.5 s MAX_WHOLE_PIECE_CONTEXT_BYTES): tracker must retain only 2.0 s
+    // (64,000 bytes) in RAM with `sliced = true` so memory stays O(1) on long dictations.
+    let long_pcm = vec![1u8; 16_000 * 2 * 5];
+    let p2_pcm = vec![2u8; 16_000 * 2 * 2];
+
+    let h1 = tracker.record_context_piece(
+        OWNER,
+        "long-seam",
+        1,
+        0,
+        long_pcm.len() as u64,
+        long_pcm.len() as u64,
+        0,
+        false,
+        &long_pcm,
+        "Before we finalize the checklist we need four hundred.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(
+        h1.text,
+        "Before we finalize the checklist we need four hundred"
+    );
+
+    let ctx = tracker.provisional_context(OWNER, "long-seam", 1);
+    assert_eq!(
+        ctx.pcm.len(),
+        super::streaming::OVERLAP_CONTEXT_BYTES,
+        "provisional context PCM must stay bounded at 2.0 s after a > 3.5 s clause"
+    );
+    assert!(ctx.sliced, "long clause context must be marked sliced");
+
+    // Pause 2: [2.0 s overlap tail + p2] decodes the overlap ("we need 425") + new clause ("items delivered.").
+    let h2 = tracker.record_context_piece(
+        OWNER,
+        "long-seam",
+        1,
+        long_pcm.len() as u64,
+        (long_pcm.len() + p2_pcm.len()) as u64,
+        (long_pcm.len() + p2_pcm.len()) as u64,
+        ctx.pcm.len(),
+        ctx.sliced,
+        &p2_pcm,
+        "we need 425 items delivered.",
+        &[
+            TimedWord {
+                text: "we".into(),
+                start_secs: 0.40,
+                end_secs: 0.40,
+            },
+            TimedWord {
+                text: "need".into(),
+                start_secs: 0.80,
+                end_secs: 0.80,
+            },
+            TimedWord {
+                text: "425".into(),
+                start_secs: 1.20,
+                end_secs: 1.20,
+            },
+            TimedWord {
+                text: "items".into(),
+                start_secs: 2.30,
+                end_secs: 2.30,
+            },
+            TimedWord {
+                text: "delivered.".into(),
+                start_secs: 2.70,
+                end_secs: 2.70,
+            },
+        ],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(
+        h2.text, "Before we finalize the checklist we need 425 items delivered",
+        "word-overlap stitch must keep early words intact and merge right-context update cleanly"
+    );
+    assert_eq!(
+        count_doubled_words(&h2.text),
+        0,
+        "seam must never double words"
+    );
+}
+
+#[test]
+fn part3a_dropped_stranger_piece_preserves_owner_provisional_context_and_text() {
+    let mut tracker = StreamingPartialTracker::new();
+    let owner1_pcm = vec![1u8; 16_000 * 2 * 2];
+    let owner2_pcm = vec![2u8; 16_000 * 2 * 2];
+
+    let h1 = tracker.record_context_piece(
+        OWNER,
+        "owner-drop-ctx",
+        1,
+        0,
+        owner1_pcm.len() as u64,
+        owner1_pcm.len() as u64,
+        0,
+        false,
+        &owner1_pcm,
+        "First owner part.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h1.text, "First owner part");
+
+    // Stranger piece dropped: watermark advances, owner provisional PCM & text stay intact.
+    let h_drop = tracker.record_context_piece(
+        OWNER,
+        "owner-drop-ctx",
+        1,
+        owner1_pcm.len() as u64,
+        (owner1_pcm.len() * 2) as u64,
+        (owner1_pcm.len() * 2) as u64,
+        0,
+        false,
+        &[],
+        "",
+        &[],
+        true,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h_drop.text, "First owner part");
+    let ctx = tracker.provisional_context(OWNER, "owner-drop-ctx", 1);
+    assert_eq!(
+        ctx.pcm, owner1_pcm,
+        "owner provisional PCM must stay intact across a dropped stranger piece so the next owner piece hears it as context"
+    );
+
+    // Owner piece 2 decoded together with preserved owner1_pcm context.
+    let h2 = tracker.record_context_piece(
+        OWNER,
+        "owner-drop-ctx",
+        1,
+        (owner1_pcm.len() * 2) as u64,
+        (owner1_pcm.len() * 2 + owner2_pcm.len()) as u64,
+        (owner1_pcm.len() * 2 + owner2_pcm.len()) as u64,
+        ctx.pcm.len(),
+        ctx.sliced,
+        &owner2_pcm,
+        "First owner part. Second owner part.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h2.text, "First owner part. Second owner part");
+    assert_eq!(count_doubled_words(&h2.text), 0);
+}
+
+#[test]
+fn part3a_format_local_transcript_is_idempotent_and_preserves_everyday_sentences() {
+    let samples = [
+        "  Hello   [BLANK_AUDIO]  world.  ",
+        "Check (music) two, three, four.",
+        "At one point two people arrived.",
+        "Eso es un punto un poco raro.",
+        "Puse una coma una vez.",
+        "Look at 2025 and tell me what changed.",
+        "From twenty twenty to twenty twenty five.",
+        "By twenty thirty we want net zero.",
+        "The price dropped from 19.50 to 14.25.",
+        "Versions 1.00, 1.15, 2.30, and 3.45.",
+        "There were around two hundred guests.",
+        "Read all terms and contracts before signing.",
+        "A movie with chariots and horses.",
+        "Necesito ayuda de contacto directo.",
+        "En verano hace calor y terminan tarde.",
+        "Step in to do first aid.",
+        "I am open to do tomorrow.",
+        "Una tarde clara, bella y fresca.",
+    ];
+    for raw in samples {
+        let once = super::format_local_transcript(raw);
+        let twice = super::format_local_transcript(&once);
+        assert_eq!(
+            once, twice,
+            "format_local_transcript must be idempotent for {raw:?}"
+        );
+        if !raw.contains('[') && !raw.contains('(') {
+            assert_eq!(
+                once,
+                raw.trim(),
+                "everyday sentence must pass through unmodified: {raw:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agy3_stitch_context_tail_never_deletes_intervening_words_or_doubles_unanchored_overlap() {
+    // Repeated 2-word phrase ("we need") later in the new clause must NOT match the later
+    // occurrence and delete "the updated budget and".
+    let prev = "Before we finalize the checklist we need four hundred.";
+    let overlap_plus_tail =
+        "we need four hundred. Then review the updated budget and we need approval.";
+    let stitched = super::streaming::stitch_context_tail(prev, overlap_plus_tail, false);
+    assert_eq!(
+        stitched,
+        "Before we finalize the checklist we need four hundred. Then review the updated budget and we need approval."
+    );
+
+    // When overlap_only=true (e.g. split.left from timestamped split) and no 2-word match
+    // survives, keep prev_raw intact instead of doubling the 2 s overlap.
+    let unanchored = super::streaming::stitch_context_tail(
+        "Long opening clause ending with alpha beta.",
+        "completely revised gamma delta.",
+        true,
+    );
+    assert_eq!(unanchored, "Long opening clause ending with alpha beta.");
+}
+
+#[test]
+fn agy3_concurrent_partial_with_stale_committed_start_never_doubles_piece_one() {
+    let mut tracker = StreamingPartialTracker::new();
+    let p1 = vec![1u8; 16_000 * 2 * 2];
+    let p1_and_p2 = vec![2u8; 16_000 * 2 * 4];
+
+    // Partial A snapshotted at committed_start=0 commits 0..cut1.
+    let h1 = tracker.record_context_piece(
+        OWNER,
+        "race-upload",
+        1,
+        0,
+        p1.len() as u64,
+        p1.len() as u64,
+        0,
+        false,
+        &p1,
+        "First piece spoken.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h1.text, "First piece spoken");
+
+    // Partial B was ALSO snapshotted at committed_start=0 before A committed (0..cut2):
+    // it must be ignored rather than concatenating piece1 + piece1 + piece2.
+    let h_stale = tracker.record_context_piece(
+        OWNER,
+        "race-upload",
+        1,
+        0,
+        p1_and_p2.len() as u64,
+        p1_and_p2.len() as u64,
+        p1.len(),
+        false,
+        &p1_and_p2,
+        "First piece spoken. Second piece spoken.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h_stale.text, "First piece spoken");
+    assert_eq!(h_stale.processed_bytes, p1.len() as u64);
+}
+
+#[test]
+fn agy3_non_timestamped_split_context_decode_handles_contraction_and_expansion() {
+    // Contraction: "I will finish" (3 words) -> "I'll finish" (2 words) + "the report today."
+    let c = super::streaming::split_context_decode(
+        64_000,
+        "I will finish",
+        "I'll finish the report today.",
+        &[],
+    );
+    assert_eq!(c.left, "I'll finish");
+    assert_eq!(c.right, "the report today.");
+
+    // Expansion: "don't stop" (2 words) -> "do not stop" (3 words) + "until Friday."
+    let e = super::streaming::split_context_decode(
+        64_000,
+        "Please don't stop now.",
+        "Please do not stop now. Until Friday.",
+        &[],
+    );
+    assert_eq!(e.left, "Please do not stop now.");
+    assert_eq!(e.right, "Until Friday.");
+}
+
+#[test]
+fn agy3_begin_finalizing_blocks_inflight_partial_from_advancing_committed_bytes() {
+    let mut tracker = StreamingPartialTracker::new();
+    let p1 = vec![1u8; 16_000 * 2 * 2];
+    let p2 = vec![2u8; 16_000 * 2 * 2];
+
+    let _ = tracker.record_context_piece(
+        OWNER,
+        "stop-race",
+        1,
+        0,
+        p1.len() as u64,
+        p1.len() as u64,
+        0,
+        false,
+        &p1,
+        "First part.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+
+    // Stop freezes committed_bytes before awaiting owner-voice filter.
+    let frozen = tracker.begin_finalizing(OWNER, "stop-race", 1);
+    assert_eq!(frozen, p1.len() as u64);
+
+    // An in-flight partial arriving while Stop filters must NOT advance committed_bytes.
+    let h_late = tracker.record_context_piece(
+        OWNER,
+        "stop-race",
+        1,
+        frozen,
+        (p1.len() + p2.len()) as u64,
+        (p1.len() + p2.len()) as u64,
+        p1.len(),
+        false,
+        &p2,
+        "First part. Stranger interruption.",
+        &[],
+        false,
+        "en",
+        |raw| raw.to_owned(),
+    );
+    assert_eq!(h_late.processed_bytes, frozen);
+    assert_eq!(h_late.text, "First part");
+    let taken = tracker.take_committed(OWNER, "stop-race", 1).unwrap();
+    assert_eq!(taken.committed_bytes, frozen);
+}
+
+#[tokio::test]
+async fn row3142_continuous_speech_without_pause_shows_early_stable_partials_and_commits_once_at_pause(
+) {
+    // 8.0 s of continuous speech (no >= 450 ms pause until 8.0 s) polled every 0.5 s, followed by
+    // a 550 ms pause and 2.5 s of clause 2 speech without a second pause.
+    let (_dir, service, engine) = ready_streaming_service(
+        "dictation-r3142-early-live",
+        &[
+            // 0.5 s preview pass 1: shown tentatively in `text` while `stable_prefix` stays empty.
+            "Before we",
+            // 1.0 s preview pass 2 -> stabilizes "Before" via LocalAgreement-2; calm rule takes over.
+            "Before we finalize",
+            // 1.5 s preview pass 3 -> stabilizes "Before we"
+            "Before we finalize the quarterly",
+            // 2.0 s preview pass 4 -> grows monotonically
+            "Before we finalize the quarterly workshop checklist",
+            // 2.5 s preview pass 5 -> grows monotonically
+            "Before we finalize the quarterly workshop checklist for",
+            // 3.0 s preview pass 6 -> grows monotonically
+            "Before we finalize the quarterly workshop checklist for the shelves",
+            // 3.5 s pause-committed decode (we inject 550 ms pause right after 3.0 s here)
+            "Before we finalize the quarterly workshop checklist for the shelves we need 400.",
+            // Clause 2 continuous speech preview pass 1 (+0.5 s): committed_text is non-empty,
+            // so calm rule holds back single-pass clause 2 words until LocalAgreement-2 confirms.
+            "25 items",
+            // Clause 2 continuous speech preview pass 2 (+1.0 s) -> stabilizes "25"
+            "25 items delivered",
+            // Clause 2 continuous speech preview pass 3 (+1.5 s) -> stabilizes "25 items"
+            "25 items delivered before",
+            // Clause 2 continuous speech preview pass 4 (+2.0 s) -> stabilizes "25 items delivered"
+            "25 items delivered before Wednesday",
+            // Stop: hears [provisional clause 1 + clause 2 tail] together
+            "Before we finalize the quarterly workshop checklist for the shelves we need 400. 25 items delivered before Wednesday afternoon.",
+        ],
+    );
+
+    let chunk_500ms = sine_pcm_bytes(16_000 / 2, 8_000.0, 440.0);
+    let mut offset = 0u64;
+    let mut seen_texts: Vec<(u64, String, String)> = Vec::new();
+    for step in 1..=6 {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: "r3142-early".into(),
+                    offset,
+                    pcm_base64: encode_pcm(&chunk_500ms),
+                },
+            )
+            .await
+            .unwrap();
+        offset += chunk_500ms.len() as u64;
+        let p = service
+            .transcribe_partial(OWNER, "r3142-early")
+            .await
+            .unwrap();
+        seen_texts.push((offset, p.text.clone(), p.stable_prefix.clone()));
+        if step == 1 {
+            assert_eq!(
+                p.text, "Before we",
+                "0.5 s first pass must show tentative text while committed_text and open_preview_stable are empty"
+            );
+            assert_eq!(
+                p.stable_prefix, "",
+                "0.5 s first pass must keep stable_prefix empty"
+            );
+        }
+    }
+
+    // First non-empty live partial MUST appear at 0.5 s (16,000 B) without waiting for a pause.
+    assert!(
+        !seen_texts[0].1.is_empty() && seen_texts[0].0 == 16_000,
+        "expected first live partial at 0.5 s (16,000 B), got {seen_texts:?}"
+    );
+
+    // After the first pass stabilizes, calm LocalAgreement-2 grows monotonically with zero flicker.
+    let stabilized: Vec<&str> = seen_texts[1..]
+        .iter()
+        .map(|(_, t, _)| t.as_str())
+        .filter(|t| !t.is_empty())
+        .collect();
+    assert!(
+        stabilized.len() >= 4,
+        "expected >= 4 progressive stabilized partial steps after first pass, got {stabilized:?}"
+    );
+    for pair in stabilized.windows(2) {
+        assert_starts_with_ci(pair[1], pair[0]);
+    }
+
+    // Now append a 550 ms silence pause: pause-commit runs once cleanly and clears open preview.
+    let pause_550ms = vec![0u8; 16_000 * 2 * 550 / 1000];
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-early".into(),
+                offset,
+                pcm_base64: encode_pcm(&pause_550ms),
+            },
+        )
+        .await
+        .unwrap();
+    offset += pause_550ms.len() as u64;
+    let at_pause = service
+        .transcribe_partial(OWNER, "r3142-early")
+        .await
+        .unwrap();
+    assert_eq!(
+        at_pause.text,
+        "Before we finalize the quarterly workshop checklist for the shelves we need 400"
+    );
+
+    // Continue with 2.0 s of clause 2 speech (no second pause): live preview appends onto the
+    // committed clause cleanly without losing committed words.
+    let mut clause2_texts = Vec::new();
+    for _ in 0..4 {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: "r3142-early".into(),
+                    offset,
+                    pcm_base64: encode_pcm(&chunk_500ms),
+                },
+            )
+            .await
+            .unwrap();
+        offset += chunk_500ms.len() as u64;
+        let p = service
+            .transcribe_partial(OWNER, "r3142-early")
+            .await
+            .unwrap();
+        clause2_texts.push(p.text);
+    }
+    assert_eq!(
+        clause2_texts.last().unwrap(),
+        "Before we finalize the quarterly workshop checklist for the shelves we need 400 25 items delivered"
+    );
+
+    // Stop still decodes [provisional clause 1 + clause 2 tail] cleanly.
+    let DictationResult::Transcript { text, .. } = service
+        .handle(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "r3142-early".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(
+        text,
+        "Before we finalize the quarterly workshop checklist for the shelves we need 400. 25 items delivered before Wednesday afternoon."
+    );
+    assert!(engine.calls().len() >= 9);
+}
+
+#[tokio::test]
+async fn row3142_open_preview_keeps_growing_when_continuous_speech_exceeds_15s_window() {
+    // Continuous speech without a pause crossing OPEN_PREVIEW_MAX_BYTES (15 s): once the 15 s
+    // window slides past the opening words, the preview must align overlapping words and keep
+    // growing monotonically instead of stalling.
+    let (_dir, service, _engine) = ready_streaming_service(
+        "dictation-r3142-sliding-15s",
+        &[
+            "alpha beta gamma delta epsilon",
+            "alpha beta gamma delta epsilon zeta eta",
+            // Window has slid past "alpha beta": starts at "gamma delta" and adds new words.
+            "gamma delta epsilon zeta eta theta iota",
+            "gamma delta epsilon zeta eta theta iota kappa",
+        ],
+    );
+
+    let chunk_7s = sine_pcm_bytes(16_000 * 7, 8_000.0, 440.0);
+    let chunk_2s = sine_pcm_bytes(16_000 * 2, 8_000.0, 440.0);
+    let chunk_1s = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    let mut offset = 0u64;
+    let mut texts = Vec::new();
+    for chunk in [&chunk_7s, &chunk_7s, &chunk_2s, &chunk_1s] {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: "r3142-slide".into(),
+                    offset,
+                    pcm_base64: encode_pcm(chunk),
+                },
+            )
+            .await
+            .unwrap();
+        offset += chunk.len() as u64;
+        let p = service
+            .transcribe_partial(OWNER, "r3142-slide")
+            .await
+            .unwrap();
+        texts.push(p.text);
+    }
+
+    assert_eq!(texts[1], "alpha beta gamma delta");
+    assert_eq!(
+        texts[3], "alpha beta gamma delta epsilon zeta eta theta",
+        "sliding past 15 s must align overlap and keep growing live preview, got {texts:?}"
+    );
+}
+
+struct ScriptedDelayEngine {
+    loaded: std::sync::atomic::AtomicBool,
+    delays_ms: Vec<u64>,
+    replies: Vec<&'static str>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SpeechEngine for ScriptedDelayEngine {
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn transcribe(
+        &self,
+        model: &Path,
+        _samples: &[f32],
+        languages: &crate::dictation::languages::RecognitionLanguages,
+    ) -> Result<Transcription, String> {
+        assert!(model.exists());
+        let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+        let delay = self
+            .delays_ms
+            .get(idx)
+            .copied()
+            .or_else(|| self.delays_ms.last().copied())
+            .unwrap_or(0);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        let text = self
+            .replies
+            .get(idx)
+            .copied()
+            .or_else(|| self.replies.last().copied())
+            .unwrap_or("");
+        Ok(Transcription {
+            text: text.into(),
+            language: languages.forced().unwrap_or("en").into(),
+        })
+    }
+
+    fn release(&self) {
+        self.loaded
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn row3142_open_preview_cold_load_does_not_silence_first_words() {
+    let dir = TestTempDir::new("dictation-r3142-open-cold");
+    let spec = ModelSpec {
+        id: "test-r3142-open-cold".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let engine = Arc::new(ScriptedDelayEngine {
+        loaded: std::sync::atomic::AtomicBool::new(false),
+        delays_ms: vec![25, 0],
+        replies: vec!["before we finalize", "before we finalize the"],
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    service.set_partial_slow_threshold(Duration::from_millis(10));
+
+    // Continuous speech (no pause): pass #1 pays cold model load and returns "" while seeding
+    // open_preview_prev. Pass #2 is warm and fast and MUST confirm live words instead of
+    // returning dictation_partial_unsupported with 0 words shown.
+    let speech_1200ms = sine_pcm_bytes(19_200, 8_000.0, 440.0);
+    let speech_1000ms = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-cold-open".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&speech_1200ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p1 = service
+        .transcribe_partial(OWNER, "r3142-cold-open")
+        .await
+        .unwrap();
+    assert_eq!(p1.text, "before we finalize");
+    assert_eq!(p1.stable_prefix, "");
+
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-cold-open".into(),
+                offset: speech_1200ms.len() as u64,
+                pcm_base64: encode_pcm(&speech_1000ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = service
+        .transcribe_partial(OWNER, "r3142-cold-open")
+        .await
+        .expect("warm second open preview after cold load must not be refused");
+    assert_eq!(p2.text, "before we");
+}
+
+#[tokio::test]
+async fn row3142_single_warm_short_partial_jitter_spike_does_not_trip_host_pause() {
+    let dir = TestTempDir::new("dictation-r3142-jitter-spike");
+    let spec = ModelSpec {
+        id: "test-r3142-jitter".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    // Call 0: single warm jitter spike (25 ms >= 10 ms). Calls 1..2: fast (0 ms).
+    // Calls 3..4: two consecutive slow warm short-window decodes -> MUST trip host-wide pause.
+    let engine = Arc::new(ScriptedDelayEngine {
+        loaded: std::sync::atomic::AtomicBool::new(true),
+        delays_ms: vec![25, 0, 0, 25, 25],
+        replies: vec![
+            "before we finalize",
+            "before we finalize the",
+            "hola mundo",
+            "hola mundo",
+            "hola mundo",
+        ],
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    service.set_partial_slow_threshold(Duration::from_millis(10));
+
+    let speech_1200ms = sine_pcm_bytes(19_200, 8_000.0, 440.0);
+    let speech_1000ms = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-j1".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&speech_1200ms),
+            },
+        )
+        .await
+        .unwrap();
+    let _p1 = service.transcribe_partial(OWNER, "r3142-j1").await.unwrap();
+
+    // Pass #2 on the same upload is fast and MUST still succeed (single jitter spike must not
+    // poison this upload or the host for 300 s).
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-j1".into(),
+                offset: speech_1200ms.len() as u64,
+                pcm_base64: encode_pcm(&speech_1000ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = service
+        .transcribe_partial(OWNER, "r3142-j1")
+        .await
+        .expect("single warm jitter spike must not silence second preview");
+    assert_eq!(p2.text, "before we");
+    service
+        .handle(
+            OWNER,
+            DictationCommand::DiscardAudio {
+                upload_id: "r3142-j1".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Next fresh upload must also still get live partials.
+    let one_sec_clause = clause_with_pause_bytes(1_000, 500);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-j2".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec_clause),
+            },
+        )
+        .await
+        .unwrap();
+    let j2 = service
+        .transcribe_partial(OWNER, "r3142-j2")
+        .await
+        .expect("single jitter spike must not trip 300 s host pause");
+    assert_eq!(j2.text, "hola mundo");
+    service
+        .handle(
+            OWNER,
+            DictationCommand::DiscardAudio {
+                upload_id: "r3142-j2".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Now two CONSECUTIVE slow warm short-window decodes (calls 3 & 4) MUST trip host-wide pause.
+    for id in ["r3142-slow1", "r3142-slow2"] {
+        service
+            .handle(
+                OWNER,
+                DictationCommand::AppendAudio {
+                    upload_id: id.into(),
+                    offset: 0,
+                    pcm_base64: encode_pcm(&one_sec_clause),
+                },
+            )
+            .await
+            .unwrap();
+        let _ = service.transcribe_partial(OWNER, id).await.unwrap();
+        service
+            .handle(
+                OWNER,
+                DictationCommand::DiscardAudio {
+                    upload_id: id.into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-slow3".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&one_sec_clause),
+            },
+        )
+        .await
+        .unwrap();
+    let err = service
+        .transcribe_partial(OWNER, "r3142-slow3")
+        .await
+        .unwrap_err();
+    assert_eq!(error_parts(err).0, "dictation_partial_unsupported");
+}
+
+#[tokio::test]
+async fn row3142_long_open_preview_faster_than_realtime_does_not_pause_upload() {
+    let dir = TestTempDir::new("dictation-r3142-long-open");
+    let spec = ModelSpec {
+        id: "test-r3142-long-open".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    // 6 s continuous speech (> SHORT_PARTIAL_AUDIO_BYTES = 3 s) decoded in 25 ms (threshold 10 ms,
+    // still 240x faster than real time): must NOT mark_slow the upload.
+    let engine = Arc::new(ScriptedDelayEngine {
+        loaded: std::sync::atomic::AtomicBool::new(true),
+        delays_ms: vec![25, 25],
+        replies: vec![
+            "before we finalize the quarterly",
+            "before we finalize the quarterly workshop",
+        ],
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+    service.set_partial_slow_threshold(Duration::from_millis(10));
+
+    let speech_6s = sine_pcm_bytes(16_000 * 6, 8_000.0, 440.0);
+    let speech_1s = sine_pcm_bytes(16_000, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-long".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&speech_6s),
+            },
+        )
+        .await
+        .unwrap();
+    let _p1 = service
+        .transcribe_partial(OWNER, "r3142-long")
+        .await
+        .unwrap();
+
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-long".into(),
+                offset: speech_6s.len() as u64,
+                pcm_base64: encode_pcm(&speech_1s),
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = service
+        .transcribe_partial(OWNER, "r3142-long")
+        .await
+        .expect("6 s open preview faster than real time must not mark_slow the upload");
+    assert_eq!(p2.text, "before we finalize the");
+}
+
+#[tokio::test]
+async fn row3142_open_preview_shows_first_pass_at_half_second_with_empty_stable_prefix_and_never_finalizes_tentative(
+) {
+    // (i) OPEN_PREVIEW_MIN_BYTES is 0.5 s (16,000 B). While both committed_text and
+    // open_preview_stable are empty, the first pass is shown in `text` while `stable_prefix`
+    // stays empty; afterwards the calm LocalAgreement-2 rule applies. Tentative words are never
+    // sent as final.
+    assert_eq!(
+        crate::dictation::streaming::OPEN_PREVIEW_MIN_BYTES,
+        16_000,
+        "OPEN_PREVIEW_MIN_BYTES must be 0.5 s (16,000 bytes at 16 kHz s16le)"
+    );
+
+    let (_dir, service, _engine) = ready_streaming_service(
+        "dictation-r3142-first-pass",
+        &[
+            "Hello world",
+            "Hello world today",
+            "Hello world today we",
+            // Stop with silent/empty tail override must NEVER return tentative "Hello world".
+            "",
+        ],
+    );
+
+    let chunk_500ms = sine_pcm_bytes(16_000 / 2, 8_000.0, 440.0);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-half-s".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&chunk_500ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p1 = service
+        .transcribe_partial(OWNER, "r3142-half-s")
+        .await
+        .unwrap();
+    assert_eq!(
+        p1.text, "Hello world",
+        "first pass at 0.5 s must show tentative text while committed_text and open_preview_stable are empty"
+    );
+    assert_eq!(
+        p1.stable_prefix, "",
+        "first pass tentative preview must keep stable_prefix empty"
+    );
+
+    // Second pass (+0.5 s) stabilizes "Hello" via LocalAgreement-2 (common=2, safe=1 -> "Hello");
+    // calm rule now takes over so text == stable_prefix == "Hello".
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-half-s".into(),
+                offset: chunk_500ms.len() as u64,
+                pcm_base64: encode_pcm(&chunk_500ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p2 = service
+        .transcribe_partial(OWNER, "r3142-half-s")
+        .await
+        .unwrap();
+    assert_eq!(p2.text, "Hello");
+    assert_eq!(p2.stable_prefix, "Hello");
+
+    // Third pass (+0.5 s) grows monotonically under the calm rule.
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-half-s".into(),
+                offset: (chunk_500ms.len() * 2) as u64,
+                pcm_base64: encode_pcm(&chunk_500ms),
+            },
+        )
+        .await
+        .unwrap();
+    let p3 = service
+        .transcribe_partial(OWNER, "r3142-half-s")
+        .await
+        .unwrap();
+    assert_eq!(p3.text, "Hello world");
+    assert_eq!(p3.stable_prefix, "Hello world");
+
+    // Stop with an empty filtered tail (no committed pause piece): tentative words MUST NEVER be
+    // sent as final.
+    let DictationResult::Transcript { text, .. } = service
+        .handle_with_provider_hints_and_pcm(
+            OWNER,
+            DictationCommand::Transcribe {
+                upload_id: "r3142-half-s".into(),
+                context: None,
+            },
+            None,
+            DictationProvider::Local,
+            false,
+            Vec::new(),
+            Some(crate::dictation::DictationPcmOverride::FinalTail {
+                generation: 1,
+                committed_bytes: 0,
+                pcm: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(
+        text, "",
+        "tentative open-preview words must never be sent as final"
+    );
+}
+
+#[tokio::test]
+async fn row3142_stop_waits_for_running_partial_so_same_sound_is_not_decoded_twice() {
+    // (ii) When a pause-commit partial is already running inside `self.transcribing`, Stop must
+    // wait for it to finish and commit its piece before finalizing, so the same audio is decoded
+    // once instead of twice.
+    struct GateEngine {
+        entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl SpeechEngine for GateEngine {
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &crate::dictation::languages::RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            Ok(Transcription {
+                text: "First clause done.".to_string(),
+                language: languages.forced().unwrap_or("en").to_string(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("dictation-r3142-stop-waits");
+    let spec = ModelSpec {
+        id: "test-r3142-stop-waits".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let engine = Arc::new(GateEngine {
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service = DictationService::with_parts(dir.path().to_path_buf(), spec, engine.clone());
+
+    // Append 1.2 s speech + 550 ms pause (no speech after the pause).
+    let mut pcm = sine_pcm_bytes(19_200, 8_000.0, 440.0);
+    pcm.extend(vec![0u8; 16_000 * 2 * 550 / 1000]);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-wait".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&pcm),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Start the pause-commit partial and wait until it is inside the engine holding `transcribing`.
+    let svc_partial = service.clone();
+    let partial_task =
+        tokio::spawn(async move { svc_partial.transcribe_partial(OWNER, "r3142-wait").await });
+    entered_rx.await.unwrap();
+
+    // Launch Stop while the partial is still running.
+    let svc_stop = service.clone();
+    let stop_task = tokio::spawn(async move {
+        svc_stop
+            .handle(
+                OWNER,
+                DictationCommand::Transcribe {
+                    upload_id: "r3142-wait".into(),
+                    context: None,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Release the running partial.
+    let _ = release_tx.send(());
+    let partial_res = partial_task.await.unwrap().unwrap();
+    assert_eq!(partial_res.text, "First clause done");
+    let DictationResult::Transcript { text, .. } = stop_task.await.unwrap().unwrap() else {
+        panic!("expected final Transcript");
+    };
+    assert_eq!(text, "First clause done.");
+    assert_eq!(
+        engine.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Stop must wait for the running partial to commit so the same sound is decoded once, not twice"
+    );
+
+    // Also verify snapshot_local_uncommitted_tail (the device-screen Stop path) waits for a
+    // running partial before calling begin_finalizing, so tail excludes the committed clause.
+    let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel();
+    let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+    let dir2 = TestTempDir::new("dictation-r3142-snap-waits");
+    let spec2 = ModelSpec {
+        id: "test-r3142-snap-waits".to_string(),
+        file_name: "model.bin".to_string(),
+        url: "http://127.0.0.1:9/model.bin".to_string(),
+        sha256: sha256_hex(MODEL_BYTES),
+        size_bytes: MODEL_BYTES.len() as u64,
+    };
+    std::fs::write(spec2.path(dir2.path()), MODEL_BYTES).unwrap();
+    let engine2 = Arc::new(GateEngine {
+        entered_tx: std::sync::Mutex::new(Some(entered2_tx)),
+        release_rx: std::sync::Mutex::new(Some(release2_rx)),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let service2 = DictationService::with_parts(dir2.path().to_path_buf(), spec2, engine2.clone());
+    service2
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "r3142-snap".into(),
+                offset: 0,
+                pcm_base64: encode_pcm(&pcm),
+            },
+        )
+        .await
+        .unwrap();
+    let svc2_p = service2.clone();
+    let partial2 =
+        tokio::spawn(async move { svc2_p.transcribe_partial(OWNER, "r3142-snap").await });
+    entered2_rx.await.unwrap();
+
+    let svc2_s = service2.clone();
+    let snap_task = tokio::spawn(async move {
+        svc2_s
+            .snapshot_local_uncommitted_tail(OWNER, "r3142-snap")
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !snap_task.is_finished(),
+        "snapshot_local_uncommitted_tail must wait for the running partial before begin_finalizing"
+    );
+    let _ = release2_tx.send(());
+    partial2.await.unwrap().unwrap();
+    let (gen, committed_bytes, tail) = snap_task.await.unwrap().unwrap();
+    assert_eq!(gen, 1);
+    assert!(
+        committed_bytes > 0,
+        "snapshot_local_uncommitted_tail must see the committed watermark from the finished partial"
+    );
+    assert!(
+        tail.len() < pcm.len(),
+        "tail must exclude the already-committed clause"
     );
 }
