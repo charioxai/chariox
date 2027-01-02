@@ -243,7 +243,7 @@ test("row 2350: Store with no fitting version (same version, missing, or unconfi
       await settle(60)
       assert.match(container.textContent ?? "", /Documents needs an update/)
       assert.match(container.textContent ?? "", scenario.expectedText)
-      assert.equal(container.querySelector('button[data-action="update-app-contract"]'), null, "must not show a dead Update button")
+      assert.ok(container.querySelector('button[data-action="update-app-contract"]') === null, "must not show a dead Update button")
       assert.ok(container.querySelector('button[data-action="check-app-update"]'), "shows Check again action")
     })
   }
@@ -302,7 +302,7 @@ test("row 2350: Store install failing with incompatible contract switches to no-
   await settle(1_150)
   assert.equal(openAttempts, attemptsBefore, "incompatible package failure must not reopen")
   assert.match(container.textContent ?? "", /has no compatible version for this Chariox release yet/)
-  assert.equal(container.querySelector('button[data-action="update-app-contract"]'), null)
+  assert.ok(container.querySelector('button[data-action="update-app-contract"]') === null)
 })
 
 test("row 2350: developer channel App hides Store Update and asks for a rebuild", async t => {
@@ -320,7 +320,7 @@ test("row 2350: developer channel App hides Store Update and asks for a rebuild"
   await settle(60)
   assert.equal(storeCalled, false, "developer Apps must not query the Store")
   assert.match(container.textContent ?? "", /My Dev App needs a rebuild/)
-  assert.equal(container.querySelector('button[data-action="update-app-contract"]'), null)
+  assert.ok(container.querySelector('button[data-action="update-app-contract"]') === null)
   assert.ok(container.querySelector('button[data-action="retry-app-view"]'))
 })
 

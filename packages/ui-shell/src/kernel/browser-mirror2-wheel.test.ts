@@ -239,13 +239,13 @@ test('Mirror2Wheel.lastMoved() reports the scroller moved by take() and clears w
   const child = makeEl({}, { parentElement: scroller })
   const wheel = new Mirror2Wheel(() => 1, () => {})
 
-  assert.equal(wheel.lastMoved(), null)
+  assert.ok(wheel.lastMoved() === null)
   assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 100, doc as unknown as Document), 'scrolled')
-  assert.equal(wheel.lastMoved(), scroller as unknown as Element)
+  assert.ok(wheel.lastMoved() === (scroller as unknown as Element))
 
   // Ctrl+wheel delegates to native zoom without moving a scroller: lastMoved() resets to null.
   assert.equal(wheel.take({ ctrlKey: true, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, child as unknown as Element, 150, doc as unknown as Document), 'native')
-  assert.equal(wheel.lastMoved(), null)
+  assert.ok(wheel.lastMoved() === null)
   wheel.close()
 })
 
@@ -263,17 +263,17 @@ test('Mirror2Wheel.lastMoved() stays null when Shift+Wheel or native delegation 
   // Start an active glide on boxA, then Shift+Wheel on sibling boxB: settle() finishes boxA
   // without polluting lastMoved() so wheelOwner still selects boxB.
   assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, childA as unknown as Element, 100, doc as unknown as Document), 'scrolled')
-  assert.equal(wheel.lastMoved(), boxA as unknown as Element)
+  assert.ok(wheel.lastMoved() === (boxA as unknown as Element))
   assert.equal(wheel.take({ ctrlKey: false, shiftKey: true, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, childB as unknown as Element, 120, doc as unknown as Document), 'native')
   assert.equal(boxA.scrollTop, 120)
-  assert.equal(wheel.lastMoved(), null)
+  assert.ok(wheel.lastMoved() === null)
 
   // Start another active glide on boxA, then wheel over a native-delegated scroll-snap sibling:
   // settle() finishes boxA and lastMoved() stays null.
   assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, childA as unknown as Element, 300, doc as unknown as Document), 'scrolled')
-  assert.equal(wheel.lastMoved(), boxA as unknown as Element)
+  assert.ok(wheel.lastMoved() === (boxA as unknown as Element))
   assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, snapChild as unknown as Element, 320, doc as unknown as Document), 'native')
   assert.equal(boxA.scrollTop, 240)
-  assert.equal(wheel.lastMoved(), null)
+  assert.ok(wheel.lastMoved() === null)
   wheel.close()
 })

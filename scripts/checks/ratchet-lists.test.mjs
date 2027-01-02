@@ -149,3 +149,37 @@ test('copying an allowlisted file without deleting the old path is rejected as a
   assert.match(copied.text, /run\/a-copy\.log is not in the list at the merge base/)
   r.dispose()
 })
+
+test('unknown check name or empty --only fails instead of passing with zero checks', () => {
+  const r = repo()
+  try {
+    const unknown = r.run('no-such-check')
+    assert.equal(unknown.status, 1, unknown.text)
+    assert.match(unknown.text, /unknown check\(s\) in --only: no-such-check/)
+    assert.doesNotMatch(unknown.text, /lint:rules: ok/)
+
+    const partial = r.run('tracked-state,missing-rule')
+    assert.equal(partial.status, 1, partial.text)
+    assert.match(partial.text, /unknown check\(s\) in --only: missing-rule/)
+    assert.doesNotMatch(partial.text, /lint:rules: ok/)
+
+    for (const extraArgs of [['--only', ''], ['--only', ' , '], ['--only']]) {
+      let status = 0
+      let text = ''
+      try {
+        text = execFileSync(process.execPath, [new URL('./run.mjs', import.meta.url).pathname, '--root', r.root, ...extraArgs], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+        })
+      } catch (error) {
+        status = error.status ?? 1
+        text = String(error.stdout ?? '') + String(error.stderr ?? '')
+      }
+      assert.equal(status, 1, `expected failure for ${extraArgs.join(' ')}: ${text}`)
+      assert.match(text, /--only requires at least one check name/)
+      assert.doesNotMatch(text, /lint:rules: ok/)
+    }
+  } finally {
+    r.dispose()
+  }
+})

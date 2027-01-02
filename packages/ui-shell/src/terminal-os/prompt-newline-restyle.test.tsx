@@ -51,6 +51,6 @@ test("row 2991: a new line in the wide Prompt field does not restyle the whole p
   assert.ok(css.includes(`.terminal-os .agents-panel-host, .terminal-os .agents-panel { ${name}: inherit; }`))
   for (const panel of shell.doc.querySelectorAll("[data-agents-panel]")) {
     assert.equal(panel.parentElement?.className, "agents-panel-host")
-    assert.equal(panel.parentElement?.parentElement, root)
+    assert.ok(panel.parentElement?.parentElement === root)
   }
 })

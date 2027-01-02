@@ -90,22 +90,22 @@ test("Row 2388: opening Machines with 0, 1, or 7 previously removed machines ren
   for (const count of [0, 1, 7]) {
     const initial = Array.from({ length: count }, (_, index) => removal(index + 1))
     const { host, view, unmount } = await mountRemoved(initial, t)
-    assert.equal(view.querySelector(".machines-removed"), null, `${count} removed machines must render no bottom bar`)
-    assert.equal(host.querySelector("[data-removed-kernels]"), null)
-    assert.equal(host.querySelector("[data-removed-kernels-summary]"), null)
-    assert.equal(host.querySelector(".ds-toast[data-undo-delete]"), null, `${count} previously removed machines must not pop a toast on open`)
-    assert.equal(document.querySelector("[role='dialog'][aria-label='Removed machines']"), null)
+    assert.ok(view.querySelector(".machines-removed") === null, `${count} removed machines must render no bottom bar`)
+    assert.ok(host.querySelector("[data-removed-kernels]") === null)
+    assert.ok(host.querySelector("[data-removed-kernels-summary]") === null)
+    assert.ok(host.querySelector(".ds-toast[data-undo-delete]") === null, `${count} previously removed machines must not pop a toast on open`)
+    assert.ok(document.querySelector("[role='dialog'][aria-label='Removed machines']") === null)
     await unmount()
   }
 })
 
 test("Row 2388: removing a machine shows one floating Undo ds-toast, Undo restores it, and a second removal replaces the single toast", async t => {
   const { host, view, undone, addRemoval } = await mountRemoved([removal(1), removal(2)], t, { undoWindowMs: 5_000 })
-  assert.equal(host.querySelector(".ds-toast[data-undo-delete]"), null)
+  assert.ok(host.querySelector(".ds-toast[data-undo-delete]") === null)
 
   // Removing a machine while Machines is open shows a floating ds-toast without adding any bar inside .machines-view.
   await addRemoval(removal(3))
-  assert.equal(view.querySelector(".machines-removed"), null)
+  assert.ok(view.querySelector(".machines-removed") === null)
   const toast1 = host.querySelector<HTMLElement>(".ds-toast-region > .ds-toast[data-undo-delete='k-3']")
   assert.ok(toast1, "fresh removal renders in the shared floating .ds-toast-region")
   assert.match(toast1.textContent ?? "", /Removed u23/)
@@ -120,7 +120,7 @@ test("Row 2388: removing a machine shows one floating Undo ds-toast, Undo restor
   // Clicking Undo restores the machine and clears the floating toast.
   await act(async () => { toasts[0]!.querySelector<HTMLButtonElement>("[data-action='undo-remove-kernel']")!.click() })
   assert.deepEqual(undone, ["k-4"])
-  assert.equal(host.querySelector(".ds-toast[data-undo-delete]"), null)
+  assert.ok(host.querySelector(".ds-toast[data-undo-delete]") === null)
 })
 
 test("Row 2388: floating Undo toast disappears after its timeout or when Machines closes and does not return on reopen", async t => {
@@ -129,7 +129,7 @@ test("Row 2388: floating Undo toast disappears after its timeout or when Machine
   await first.addRemoval(removal(1))
   assert.ok(first.host.querySelector(".ds-toast[data-undo-delete='k-1']"))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 75)) })
-  assert.equal(first.host.querySelector(".ds-toast[data-undo-delete]"), null, "floating Undo toast disappears after its time")
+  assert.ok(first.host.querySelector(".ds-toast[data-undo-delete]") === null, "floating Undo toast disappears after its time")
   await first.unmount()
 
   // 2) Disappears immediately when Machines closes (unmounts) or becomes inactive.
@@ -137,12 +137,12 @@ test("Row 2388: floating Undo toast disappears after its timeout or when Machine
   await second.addRemoval(removal(2))
   assert.ok(second.host.querySelector(".ds-toast[data-undo-delete='k-2']"))
   await second.render(false)
-  assert.equal(second.host.querySelector(".ds-toast[data-undo-delete]"), null, "hiding/closing Machines clears the floating Undo toast")
+  assert.ok(second.host.querySelector(".ds-toast[data-undo-delete]") === null, "hiding/closing Machines clears the floating Undo toast")
   await second.unmount()
 
   // 3) Reopening Machines with k-2 still in the 24h server list does not show the toast again.
   const reopened = await mountRemoved([removal(2)], t, { undoWindowMs: 5_000, passContainerRef: false })
-  assert.equal(reopened.host.querySelector(".ds-toast[data-undo-delete]"), null, "reopening Machines must not re-show an earlier removal's toast")
+  assert.ok(reopened.host.querySelector(".ds-toast[data-undo-delete]") === null, "reopening Machines must not re-show an earlier removal's toast")
   await reopened.unmount()
 
   // 4) Cloud call signature without containerRef still portals the toast into .terminal-os and pauses dismissal on focus.
@@ -155,7 +155,7 @@ test("Row 2388: floating Undo toast disappears after its timeout or when Machine
   assert.ok(focused.host.querySelector(".ds-toast[data-undo-delete='k-3']"), "focus holds the floating Undo toast open")
   await act(async () => { undoBtn.blur() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 75)) })
-  assert.equal(focused.host.querySelector(".ds-toast[data-undo-delete]"), null, "blur lets the floating Undo toast dismiss")
+  assert.ok(focused.host.querySelector(".ds-toast[data-undo-delete]") === null, "blur lets the floating Undo toast dismiss")
 
   // 5) Reopening Machines when DataStore still holds a stale [] cache while the server returns 7 older removals
   // must NOT falsely pop a toast, yet a fresh removal afterward still shows one.
@@ -185,9 +185,9 @@ test("Row 2388: floating Undo toast disappears after its timeout or when Machine
       <RemovedKernels navigator={staleNav} notify={() => {}} active containerRef={{ current: staleView }} undoWindowMs={5_000} />
     </DataProvider>,
   ))
-  assert.equal(staleHost.querySelector(".ds-toast[data-undo-delete]"), null)
+  assert.ok(staleHost.querySelector(".ds-toast[data-undo-delete]") === null)
   await act(async () => { resolveFetch!(serverList) })
-  assert.equal(staleHost.querySelector(".ds-toast[data-undo-delete]"), null, "refreshing 7 older removals over stale [] cache must not pop a toast")
+  assert.ok(staleHost.querySelector(".ds-toast[data-undo-delete]") === null, "refreshing 7 older removals over stale [] cache must not pop a toast")
   serverList = [...serverList, removal(8)]
   await act(async () => { staleData.put(pendingKernelRemovalsResource, null, undefined, serverList) })
   assert.ok(staleHost.querySelector(".ds-toast[data-undo-delete='k-8']"), "a fresh removal after baseline refresh still pops the Undo toast")
@@ -295,7 +295,7 @@ test("Row 2325: Remove on an offline machine or reconnecting kernel removes at o
   const u22Remove = document.querySelector<HTMLButtonElement>("[data-machine-action='remove']")
   assert.ok(u22Remove, "Remove item renders for offline machine")
   await act(async () => { u22Remove.click() })
-  assert.equal(document.querySelector("[role='dialog'][aria-label='Confirm action']"), null, "offline Remove must not ask confirmation")
+  assert.ok(document.querySelector("[role='dialog'][aria-label='Confirm action']") === null, "offline Remove must not ask confirmation")
   assert.deepEqual(forgottenMachines, ["m-u22"])
 
   // 2) Reconnecting machine -> Remove flaky-box must also act immediately without confirmation.
@@ -305,6 +305,6 @@ test("Row 2325: Remove on an offline machine or reconnecting kernel removes at o
   const flakyRemove = document.querySelector<HTMLButtonElement>("[data-machine-action='remove']")
   assert.ok(flakyRemove, "Remove item renders for reconnecting machine")
   await act(async () => { flakyRemove.click() })
-  assert.equal(document.querySelector("[role='dialog'][aria-label='Confirm action']"), null, "reconnecting Remove must not ask confirmation")
+  assert.ok(document.querySelector("[role='dialog'][aria-label='Confirm action']") === null, "reconnecting Remove must not ask confirmation")
   assert.deepEqual(forgottenKernels, ["k-flaky"])
 })

@@ -334,14 +334,14 @@ test("row 1802: the person deletes a call from its page after a question, and a 
   const { host, click } = await mountPhone(t, client, 52_000, store)
   await click("[data-phone-tab=recents]")
   await click("[data-call-log-entry=h-1] [data-action=phone-recent-info]")
-  assert.equal(host.querySelector("[data-call-delete-confirm]"), null)
+  assert.ok(host.querySelector("[data-call-delete-confirm]") === null)
   await click("[data-action=phone-delete-call]")
   assert.match(
     host.querySelector("[data-call-delete-confirm]")!.textContent!,
     /Deletes this call and its text\. What an agent has already read stays in its conversation and with its service\./,
   )
   await click("[data-action=phone-delete-cancel]")
-  assert.equal(host.querySelector("[data-call-delete-confirm]"), null)
+  assert.ok(host.querySelector("[data-call-delete-confirm]") === null)
   assert.ok(!client.log.some(entry => entry.startsWith("delete:")), "Cancel deletes nothing")
 
   await click("[data-action=phone-delete-call]")
@@ -352,7 +352,7 @@ test("row 1802: the person deletes a call from its page after a question, and a 
 
   client.deleteCallError = null
   await click("[data-action=phone-delete-confirm]")
-  assert.equal(host.querySelector("[data-recent-number-info]"), null, "back in the list")
+  assert.ok(host.querySelector("[data-recent-number-info]") === null, "back in the list")
   assert.deepEqual([...host.querySelectorAll<HTMLElement>("[data-call-log-entry]")].map(row => row.dataset.callLogEntry), ["h-2"])
   assert.deepEqual(client.log.filter(entry => entry.startsWith("delete:")), ["delete:h-1", "delete:h-1"])
 })
@@ -371,7 +371,7 @@ test("row 1802: a call deleted on another machine leaves the open list and its o
     store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [], missed_count: 0, deleted_calls: 1 })
   })
   await settle()
-  assert.equal(host.querySelector("[data-recent-number-info]"), null, "its page closes")
+  assert.ok(host.querySelector("[data-recent-number-info]") === null, "its page closes")
   assert.deepEqual([...host.querySelectorAll<HTMLElement>("[data-call-log-entry]")].map(row => row.dataset.callLogEntry), ["h-2"])
 })
 
@@ -395,7 +395,7 @@ test("row 1802: a call's page says that its text is locked, and shows it once th
   })
   await settle()
   assert.match(page(), /She comes on Friday\./)
-  assert.equal(host.querySelector("[data-call-detail-locked]"), null)
+  assert.ok(host.querySelector("[data-call-detail-locked]") === null)
 
   client.historyCalls = [{ ...bare, text_locked: "other_vault" }, ...others]
   await act(async () => {
@@ -796,7 +796,7 @@ test("row 1038 answered from the card: the window follows the calls feed, waits 
   // A refusal that is not the call's state shows one short inline line inside the call screen, and clears on the next press or after 5 s.
   replies.set_audio_route = [callRefusal("call_audio_failed", "The speaker could not be switched on."), callRefusal("call_audio_failed", "The speaker could not be switched on.")]
   await click("[data-action='phone-speaker']")
-  assert.equal(host.querySelector(".phone-window > .phone-error"), null, "active call shows no top red error box")
+  assert.ok(host.querySelector(".phone-window > .phone-error") === null, "active call shows no top red error box")
   assert.equal(errorText()?.includes("The speaker could not be switched on."), true)
   assert.equal(host.querySelector("[data-action='phone-speaker']")?.getAttribute("aria-pressed"), "false")
   assert.doesNotMatch(errorText() ?? "", /kernel|code|call_|request failed/i)
@@ -843,7 +843,7 @@ test("a modem that stopped for good asks for a restart in place of the keypad", 
   store.put(deviceAreasResource, phoneKernel.id, undefined, [{ area: "modem", availability: { state: "absent", reason: "Calls and Wi-Fi stopped. Restart your phone." } }])
   store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: false, open_calls: [], missed_count: 0 })
   const { host } = await mountPhone(t, new FakePhoneClient(), 52_000, store, true)
-  assert.equal(host.querySelector("[data-phone-dialpad]"), null)
+  assert.ok(host.querySelector("[data-phone-dialpad]") === null)
   assert.equal(host.querySelector("[data-phone-unavailable] p")?.textContent, "Calls and Wi-Fi stopped. Restart your phone.")
 })
 
@@ -1384,7 +1384,7 @@ test("row 1845: the mute button names whom it silences and stays the same button
   assert.deepEqual(shown(), ["Mute", "false"])
   await click("[data-action='phone-mute']")
   assert.deepEqual(shown(), ["Muted", "true"])
-  assert.equal(host.querySelector("[data-action='phone-mute']"), button)
+  assert.ok(host.querySelector("[data-action='phone-mute']") === button)
 })
 
 test("row 1425: Let agent take over is hidden without a configured Call Agent and surfaces plain inline errors on refusal", async t => {
@@ -1434,7 +1434,7 @@ test("row 1801 & row 2241: a call the agent cannot take over stays quiet until p
     await click("[data-action='phone-place-call']")
     assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")?.disabled, false, `the button stays enabled: ${words}`)
     assert.ok(!host.querySelector("[data-hand-over-instruction]"), "nothing to tell an agent that cannot take over")
-    assert.equal(host.querySelector("[data-call-agent-why]"), null, `call screen stays quiet before press: ${words}`)
+    assert.ok(host.querySelector("[data-call-agent-why]") === null, `call screen stays quiet before press: ${words}`)
 
     await click("[data-action='phone-hand-to-agent']")
     const why = host.querySelector<HTMLElement>("[data-call-agent-why]")
@@ -1505,7 +1505,7 @@ test("row 1802 & row 2241: the locked phone stays quiet until pressed, shows the
   const reason = "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can."
   client.callAgent = { provider: "hidden", model: "hidden", account_id: null, availability: { state: "unavailable", reason, remedy: "wifi" } }
   const host = await lockedCall(t, client)
-  assert.equal(host.querySelector("[data-call-agent-why]"), null, "locked call screen starts quiet")
+  assert.ok(host.querySelector("[data-call-agent-why]") === null, "locked call screen starts quiet")
   const button = host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")
   assert.equal(button?.disabled, false, "Let agent take over stays pressable on locked phone")
   await act(async () => { button!.click() })
@@ -1542,7 +1542,7 @@ test("row 2241: when Wi-Fi returns mid-call the revealed reason clears and the s
     })
   })
   await settle()
-  assert.equal(host.querySelector("[data-call-agent-why]"), null, "reason disappears when Wi-Fi returns")
+  assert.ok(host.querySelector("[data-call-agent-why]") === null, "reason disappears when Wi-Fi returns")
   await click("[data-action='phone-hand-to-agent']")
   assert.deepEqual(client.log.filter(e => e.startsWith("hand_to_agent")), ["hand_to_agent:live-1"])
 })
@@ -1562,7 +1562,7 @@ test("row 2241: loudspeaker failure shows one short inline line, keeps true butt
     assert.equal(speaker().getAttribute("aria-pressed"), "false")
     await act(async () => { speaker().click() })
     await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve() })
-    assert.equal(host.querySelector(".phone-window > .phone-error"), null, "no top red error box during call")
+    assert.ok(host.querySelector(".phone-window > .phone-error") === null, "no top red error box during call")
     assert.equal(host.querySelector("[data-phone-incall] [data-phone-error] .phone-error-text")?.textContent, "Speaker didn’t switch. Still off.")
     assert.equal(speaker().getAttribute("aria-pressed"), "false", "button shows true off state after refusal")
 
@@ -1570,7 +1570,7 @@ test("row 2241: loudspeaker failure shows one short inline line, keeps true butt
     await act(async () => { t.mock.timers.tick(4_900) })
     assert.ok(host.querySelector("[data-phone-error]"), "error still shown just before 5 s")
     await act(async () => { t.mock.timers.tick(100) })
-    assert.equal(host.querySelector("[data-phone-error]"), null, "error gone after 5 s")
+    assert.ok(host.querySelector("[data-phone-error]") === null, "error gone after 5 s")
     assert.equal(speaker().getAttribute("aria-pressed"), "false", "button still shows true state after error clears")
   } finally {
     t.mock.timers.reset()
@@ -1606,7 +1606,7 @@ test("row 2241: PhoneInCall hides voice fallback banner and uses plain Call ende
       />,
     )
   })
-  assert.equal(host.querySelector("[data-call-voice-fallback]"), null, "no Using Standard box on running/ended PhoneInCall")
+  assert.ok(host.querySelector("[data-call-voice-fallback]") === null, "no Using Standard box on running/ended PhoneInCall")
   assert.equal(host.querySelector("[data-call-status-line]")?.textContent, "Call ended", "never shows raw end_reason")
 })
 
@@ -2059,7 +2059,7 @@ test("row 2542: outgoing agent call ended by operator before answer shows PhoneW
 
   await click("[data-action='dismiss-phone-error']")
   await settle()
-  assert.equal(host.querySelector("[data-phone-error]"), null, "Dismiss clears the banner")
+  assert.ok(host.querySelector("[data-phone-error]") === null, "Dismiss clears the banner")
 
   await click("[data-phone-tab='recents']")
   await settle()
@@ -2170,13 +2170,13 @@ test("row 2542: busy, declined, busy_or_refused, and network causes render their
 
     await click("[data-phone-tab='recents']")
     await settle()
-    assert.equal(host.querySelector("[data-phone-error]"), null, `${spec.cause} banner clears on Calls`)
+    assert.ok(host.querySelector("[data-phone-error]") === null, `${spec.cause} banner clears on Calls`)
     const rowSub = host.querySelector(`[data-call-log-entry='call-2542-${spec.cause}'] .phone-row-sub`)?.textContent ?? ""
     assert.ok(rowSub.includes(spec.listLabel), `${spec.cause} list label got: ${rowSub}`)
 
     await click(`[data-call-log-entry='call-2542-${spec.cause}'] [data-action='phone-recent-info']`)
     await settle()
-    assert.equal(host.querySelector("[data-phone-error]"), null, `${spec.cause} detail must not duplicate banner`)
+    assert.ok(host.querySelector("[data-phone-error]") === null, `${spec.cause} detail must not duplicate banner`)
     assert.equal(host.querySelector("[data-call-detail-end-reason]")?.textContent, spec.sentence)
   }
 })
@@ -2223,14 +2223,14 @@ test("row 2542: operator-ended banner stays only where dialled and clears when o
   // Opening Calls clears the top banner without needing Dismiss; list already shows the cause.
   await click("[data-phone-tab='recents']")
   await settle()
-  assert.equal(host.querySelector("[data-phone-error]"), null, "banner clears when opening Calls")
+  assert.ok(host.querySelector("[data-phone-error]") === null, "banner clears when opening Calls")
   const rowSub = host.querySelector("[data-call-log-entry='call-2542-clear-on-tab'] .phone-row-sub")?.textContent ?? ""
   assert.ok(rowSub.includes("Outgoing · Ended by operator"), `Calls list shows operator end, got: ${rowSub}`)
 
   // Opening Call detail keeps the top banner absent so the sentence appears only once in the detail box.
   await click("[data-call-log-entry='call-2542-clear-on-tab'] [data-action='phone-recent-info']")
   await settle()
-  assert.equal(host.querySelector("[data-phone-error]"), null, "detail view must not duplicate the banner on top")
+  assert.ok(host.querySelector("[data-phone-error]") === null, "detail view must not duplicate the banner on top")
   assert.equal(
     host.querySelector("[data-call-detail-end-reason]")?.textContent,
     "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
@@ -2239,7 +2239,7 @@ test("row 2542: operator-ended banner stays only where dialled and clears when o
   // Returning to Keypad keeps the banner cleared.
   await click("[data-phone-tab='keypad']")
   await settle()
-  assert.equal(host.querySelector("[data-phone-error]"), null, "banner stays cleared on return to Keypad")
+  assert.ok(host.querySelector("[data-phone-error]") === null, "banner stays cleared on return to Keypad")
 })
 test("Row 2259: waiting Mute/Speaker/Hang up buttons render visible waiting indicator styles across call surfaces", async () => {
   const { batteryModeStyles } = await import("../../battery-mode.js")
@@ -2345,13 +2345,13 @@ test("PhoneWindow Recents on rejected history() shows one plain retryable error 
   assert.ok(host.querySelector("[data-phone-recents-empty]") === null, "failed history() must never claim 'No recent calls.'")
   assert.ok(host.querySelector("[data-phone-recents-error]") !== null, "failed history() must explain that recent calls could not be loaded")
   assert.ok(host.querySelector("[data-action='phone-recents-retry']") !== null, "failed history() must offer Try again")
-  assert.equal(host.querySelector("[data-phone-error]"), null, "failed history() must not stack a duplicate top red banner above Recents")
+  assert.ok(host.querySelector("[data-phone-error]") === null, "failed history() must not stack a duplicate top red banner above Recents")
   assert.doesNotMatch(host.textContent ?? "", /CallHistory/, "internal CallHistory method name must not be shown to the person")
 
   // Switching to Keypad and back must not reveal a stale top red CallHistory banner either.
   await click("[data-phone-tab='keypad']")
   await settle()
-  assert.equal(host.querySelector("[data-phone-error]"), null, "Keypad must not show a CallHistory top banner")
+  assert.ok(host.querySelector("[data-phone-error]") === null, "Keypad must not show a CallHistory top banner")
   await click("[data-phone-tab='recents']")
   await settle()
 
@@ -2360,7 +2360,7 @@ test("PhoneWindow Recents on rejected history() shows one plain retryable error 
   await click("[data-action='phone-recents-retry']")
   await settle()
   assert.ok(host.querySelector("[data-phone-recents-error]") !== null, "retry failure keeps Recents error state")
-  assert.equal(host.querySelector("[data-phone-error]"), null, "Recents error state must not duplicate readError in the top banner")
+  assert.ok(host.querySelector("[data-phone-error]") === null, "Recents error state must not duplicate readError in the top banner")
 
   // Clicking Try again starts read #1 (slow); a newer resync starts read #2 which finishes first with a real call;
   // slow read #1 arriving afterwards with [] must NOT overwrite read #2's list.
@@ -2406,7 +2406,7 @@ test("PhoneWindow Recents keeps an older list when refresh() history fails and s
   await settle()
 
   assert.ok(host.querySelector("[data-call-log-entry='h-1']") !== null, "initial list renders Anna Becker")
-  assert.equal(host.querySelector("[data-phone-recents-error]"), null, "healthy initial list has no failure notice")
+  assert.ok(host.querySelector("[data-phone-recents-error]") === null, "healthy initial list has no failure notice")
 
   // Subsequent refresh fails to read call history while the older list is showing.
   mode = "fail"
@@ -2426,7 +2426,7 @@ test("PhoneWindow Recents keeps an older list when refresh() history fails and s
   assert.ok(retryBtn !== null && retryBtn.textContent?.trim() === "Try again", "inline failure offers Try again")
   const recentsChildren = [...(host.querySelector("[data-phone-recents]")?.children ?? [])]
   assert.ok(list !== null && recentsChildren.indexOf(errorBox) >= 0 && recentsChildren.indexOf(errorBox) < recentsChildren.indexOf(list), "failure notice renders above the kept call list")
-  assert.equal(host.querySelector("[data-phone-error]"), null, "must not stack a duplicate top red banner")
+  assert.ok(host.querySelector("[data-phone-error]") === null, "must not stack a duplicate top red banner")
   assert.doesNotMatch(host.textContent ?? "", /CallHistory/)
 
   // Clicking Try again really requests history again, keeps the list, and clears the notice on recovery.
@@ -2436,7 +2436,7 @@ test("PhoneWindow Recents keeps an older list when refresh() history fails and s
   await settle()
 
   assert.ok(historyCallsCount > callsBeforeRetry, "Try again invokes refresh/history()")
-  assert.equal(host.querySelector("[data-phone-recents-error]"), null, "successful Try again clears the inline failure notice")
+  assert.ok(host.querySelector("[data-phone-recents-error]") === null, "successful Try again clears the inline failure notice")
   assert.ok(host.querySelector("[data-call-log-entry='h-1']") !== null, "existing call stays present after recovery")
   assert.ok(host.querySelector("[data-call-log-entry='h-2']") !== null, "new call appears after recovery")
 })

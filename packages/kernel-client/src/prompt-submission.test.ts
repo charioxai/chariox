@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { recordedSessionStateReply } from "./recorded-kernel-wire.test-support.js"
 
 import {
   expectPromptSubmittedPayload,
@@ -181,8 +182,8 @@ test("submission helpers read a prompt receipt and verify its target", () => {
   const response = { PromptSubmitted: payload }
   assert.equal(promptSubmittedPayloadFromResponse(response), payload)
   assert.equal(expectPromptSubmittedPayload(response), payload)
-  assert.equal(promptSubmittedPayloadFromResponse({ SessionState: {} }), null)
-  assert.throws(() => expectPromptSubmittedPayload({ SessionState: {} }), /expected PromptSubmitted/)
+  assert.equal(promptSubmittedPayloadFromResponse(recordedSessionStateReply()), null)
+  assert.throws(() => expectPromptSubmittedPayload(recordedSessionStateReply()), /expected PromptSubmitted/)
   assert.equal(promptSubmittedPromptIdFromResponse(response, "agent-1"), "prompt-1")
   assert.equal(promptSubmittedPromptIdFromResponse(response, "agent-2"), null)
   assert.equal(promptSubmissionTargetAgentId(payload), "agent-1")

@@ -41,7 +41,7 @@ test('reaim resolves sibling shadow hosts by composed text and refuses ambiguous
 
   const aimed = reaim(doc, aim, true)
   assert.equal(typeof aimed, 'object')
-  assert.equal((aimed as { element: Element }).element, save2.button)
+  assert.ok((aimed as { element: Element }).element === save2.button)
 
   // Identical sibling hosts with the same composed text remain ambiguous and refuse.
   const saveDup = mockShadowButton(doc, 'Save')
@@ -111,7 +111,7 @@ test('reaim accounts for iframe padding and separate X/Y scale in scopeAndCoords
   const aimed = reaim(doc, aim, true)
   assert.deepEqual(innerPoint, [10, 100])
   assert.equal(typeof aimed, 'object')
-  assert.equal((aimed as { element: Element }).element, target)
+  assert.ok((aimed as { element: Element }).element === target)
   assert.equal((aimed as { x?: number }).x, 10)
   assert.equal((aimed as { y?: number }).y, 10)
 })
@@ -128,7 +128,7 @@ for (const [names, likeness] of [[['Alice', 'Bob'], 'only the text'], [['Card', 
   doc.body.append(first.host, second.host)
   const aim = aimOf(first.link, [10, 10], doc)
   doc.elementFromPoint = () => second.host
-  if (names[0] !== names[1]) assert.equal((reaim(doc, aim, false) as { element: Element }).element, first.link, 'both there: the text tells them apart')
+  if (names[0] !== names[1]) assert.ok((reaim(doc, aim, false) as { element: Element }).element === first.link, 'both there: the text tells them apart')
   first.link.remove()
   assert.equal(typeof reaim(doc, aim, true), 'string', 'the link is gone from its card')
   first.host.remove()
@@ -161,8 +161,8 @@ test('Row 1840: uniqueOnly requires uniqueness in both source and target docs an
   const storyAim = aimOf(story, [20, 20], domUnvisited.window.document)
   const domVisited = new JSDOM('<!doctype html><body><a href="">Read story</a><a href="#">Other</a></body>')
   const visitedStory = domVisited.window.document.querySelectorAll('a')[0]!
-  assert.equal((reaim(domVisited.window.document, storyAim, true, false) as { element: Element }).element, visitedStory)
-  assert.equal((reaim(domVisited.window.document, storyAim, true, true) as { element: Element }).element, visitedStory)
+  assert.ok((reaim(domVisited.window.document, storyAim, true, false) as { element: Element }).element === visitedStory)
+  assert.ok((reaim(domVisited.window.document, storyAim, true, true) as { element: Element }).element === visitedStory)
 
   // Unique in source but duplicated in new doc -> ambiguous under uniqueOnly.
   const domNowDup = new JSDOM('<!doctype html><body><a href="#">Read story</a><a href="#">Read story</a></body>')

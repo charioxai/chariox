@@ -28,11 +28,11 @@ test("Row 1894 a phone row says on a second line what a queued prompt waits for"
   const row = await rowsAt(t, true)
   assert.equal(row("queue:q1").lastElementChild?.className, "work-wait")
   assert.equal(row("queue:q1").querySelector(".work-wait")?.textContent, "Waiting for builder")
-  assert.equal(row("queue:q2").querySelector(".work-wait"), null)
+  assert.ok(row("queue:q2").querySelector(".work-wait") === null)
 })
 
 test("Row 1894 a wide row says it once, beside the text", async t => {
   const row = await rowsAt(t, false)
-  assert.equal(row("queue:q1").querySelector(".work-wait"), null)
+  assert.ok(row("queue:q1").querySelector(".work-wait") === null)
   assert.equal(row("queue:q1").textContent?.match(/Waiting for builder/g)?.length, 1)
 })

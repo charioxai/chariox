@@ -238,7 +238,7 @@ test("row 2427: right-click menu in the Apps launcher mounts on the viewport ove
   assert.equal(menuEl.style.top, "319px")
   // Esc still closes only the menu, leaving the Apps sheet open.
   await shell.press({ key: "Escape" }, ".dock-tile-menu button")
-  assert.equal(shell.doc.querySelector(".dock-tile-menu"), null)
+  assert.ok(shell.doc.querySelector(".dock-tile-menu") === null)
   assert.ok(shell.doc.querySelector("[aria-label='Apps'][role='dialog']"))
 
   // Even when a host establishes a fixed containing block at (217, 180), TileMenu compensates so the menu lands at the pointer.
@@ -288,7 +288,7 @@ test("row 2427: compact Apps sheet keeps tile context menu inside sheet focus ow
   const keepItem = menuEl.querySelector<HTMLButtonElement>("[data-action='tile-keep']")!
   assert.equal(shell.doc.activeElement === keepItem, true, "ArrowDown moves focus to Keep in dock")
   await shell.press({ key: "Enter" }, ".dock-tile-menu [data-action='tile-keep']")
-  assert.equal(shell.doc.querySelector(".dock-tile-menu"), null, "Enter activates Keep in dock and closes the menu")
+  assert.ok(shell.doc.querySelector(".dock-tile-menu") === null, "Enter activates Keep in dock and closes the menu")
   const { installedAppDockId } = await import("./machine-apps.js")
   const todoDockId = installedAppDockId(shell.kernel.kernelId, "inst-todo")
   assert.ok(shell.doc.querySelector(`[data-dock-kept] [data-dock-item='${todoDockId}'][data-kept='true']`), "Todo is kept in the dock via keyboard activation")
@@ -643,7 +643,7 @@ test("row 2350: opening an App with an old contract says it needs an update, off
   await settle()
   await settle()
   assert.deepEqual(storeInstalls, ["com.chariox.todo"], "Update button triggers Store install/update for the App")
-  assert.equal(shell.doc.querySelector("[data-app-view-failed][data-app-view-failure-kind='app-needs-update']"), null, "window retries opening after update commits")
+  assert.ok(shell.doc.querySelector("[data-app-view-failed][data-app-view-failure-kind='app-needs-update']") === null, "window retries opening after update commits")
   assert.ok(errors.scopes().every(scope => scope === "app-view.open"), "only the expected open failure is logged")
 })
 
@@ -730,7 +730,7 @@ test("row 2350: App window follows an in-flight auto-update without duplicate do
   const devFailed = shell.doc.querySelector("[data-app-view-window][data-installation-id='inst-dev'] [data-app-view-failed][data-app-view-failure-kind='app-needs-update']")
   assert.ok(devFailed, "dev App shows app-needs-update placeholder")
   assert.match(devFailed.textContent ?? "", /Dev Board needs a rebuild to open on this version of Chariox\./)
-  assert.equal(devFailed.querySelector("button[data-action='update-app-contract']"), null, "dev App must not offer Store Update button")
+  assert.ok(devFailed.querySelector("button[data-action='update-app-contract']") === null, "dev App must not offer Store Update button")
 
   // A background update starts being followed as soon as the App opens.
   await shell.click(".desktop-app-tile[data-desktop-app='inst-todo']")
@@ -744,6 +744,6 @@ test("row 2350: App window follows an in-flight auto-update without duplicate do
   await settle()
   await settle()
   assert.equal(duplicateInstalls, 0, "must not start a duplicate Store install while auto-update is in flight")
-  assert.equal(shell.doc.querySelector("[data-app-view-window][data-installation-id='inst-todo'] [data-app-view-failed][data-app-view-failure-kind='app-needs-update']"), null, "window retries opening after followed update finishes")
+  assert.ok(shell.doc.querySelector("[data-app-view-window][data-installation-id='inst-todo'] [data-app-view-failed][data-app-view-failure-kind='app-needs-update']") === null, "window retries opening after followed update finishes")
   assert.ok(errors.scopes().every(scope => scope === "app-view.open"), "only expected open failures are logged")
 })

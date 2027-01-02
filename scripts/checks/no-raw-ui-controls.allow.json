@@ -1,0 +1,21 @@
+[
+ {"path":"packages/ui-shell/src/kernel-browser","count":44,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/notes","count":2,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/react/terminal","count":1,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/screenshot","count":1,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/screenshot/editor","count":1,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os","count":461,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/agents-panel","count":25,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/appearance","count":15,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/assistants","count":1,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/device-settings","count":2,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/machines","count":20,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/notification-center","count":51,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/phone-keyboard","count":4,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/programs","count":74,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/programs/contacts","count":46,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/programs/files","count":24,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/programs/messages","count":23,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/programs/phone","count":50,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"},
+ {"path":"packages/ui-shell/src/terminal-os/workflows","count":104,"why":"existing raw controls outside design-system before this rule; replaced with shared design-system primitives in batches"}
+]

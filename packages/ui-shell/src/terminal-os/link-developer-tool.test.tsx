@@ -26,7 +26,7 @@ test("row 2117: F8 opens and closes Machine links from an empty desktop without 
   const carriers = fakeCarriers([{ kernelId: "k1", carrier: "direct", mode: "auto", detail: "LAN 10.0.0.2" }])
   const shell = await mount(t, { shell: arrangement([]), linkCarriers: carriers })
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
-  assert.equal(shell.doc.querySelector("[data-link-developer-tool]"), null)
+  assert.ok(shell.doc.querySelector("[data-link-developer-tool]") === null)
 
   await shell.press({ key: "F8" })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
@@ -38,7 +38,7 @@ test("row 2117: F8 opens and closes Machine links from an empty desktop without 
 
   await shell.press({ key: "F8" })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
-  assert.equal(shell.doc.querySelector("[data-link-developer-tool]"), null, "a second F8 closes Machine links")
+  assert.ok(shell.doc.querySelector("[data-link-developer-tool]") === null, "a second F8 closes Machine links")
 })
 
 test("row 2117: shellUiState includes each machine's link carrier so an agent reads the same view as F8", () => {

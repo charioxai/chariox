@@ -58,7 +58,7 @@ test("Row 1974: Settings says which model is used, and changes it both ways", as
 test("Row 1974: without the small model there is no way back to it", async t => {
   const alone = await openDictation(t, { state: "ready", inUse: true, smallReady: false, onWifi: true })
   assert.match(alone.text(), /Using the better model/)
-  assert.equal(alone.button("change-dictation-model"), null)
+  assert.ok(alone.button("change-dictation-model") === null)
 })
 
 test("Row 1974: a stopped download says why and can be started again", async t => {
@@ -70,5 +70,5 @@ test("Row 1974: a stopped download says why and can be started again", async t =
 test("Row 1974: a machine with one model offers nothing", async t => {
   const { text, button } = await openDictation(t, null)
   assert.doesNotMatch(text(), /better model/)
-  assert.equal(button("download-better-dictation-model"), null)
+  assert.ok(button("download-better-dictation-model") === null)
 })

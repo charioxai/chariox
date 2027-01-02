@@ -430,7 +430,7 @@ test("row 1968: a text locked with the Vault says so, and a text on the screen s
     await act(async () => {})
     assert.equal(read, true, "the open conversation is marked as read")
     assert.equal(words("old"), "Locked text")
-    assert.equal(rootEl.querySelector('[data-action="messages-retry"]'), null, "a locked text cannot be sent again")
+    assert.ok(rootEl.querySelector('[data-action="messages-retry"]') === null, "a locked text cannot be sent again")
     assert.equal(rootEl.querySelector("[data-messages-locked]")?.querySelector("span")?.textContent, "Unlock the Vault to read the locked texts.")
     await act(async () => { rootEl.querySelector<HTMLButtonElement>('[data-action="messages-open-vault"]')!.click() })
     assert.deepEqual(opened, ["phone-1"])
@@ -520,8 +520,8 @@ test("an uncertain outbound SMS shows one plain sentence without Retry and updat
     })
     const uncertainRow = rootEl.querySelector("[data-message-id='sms-uncertain-1'] [data-uncertain-message]")
     assert.equal(uncertainRow?.textContent, "Not confirmed yet. It may still arrive.")
-    assert.equal(rootEl.querySelector("[data-message-id='sms-uncertain-1'] [data-action='messages-retry']"), null)
-    assert.equal(rootEl.querySelector("[data-messages-error]"), null)
+    assert.ok(rootEl.querySelector("[data-message-id='sms-uncertain-1'] [data-action='messages-retry']") === null)
+    assert.ok(rootEl.querySelector("[data-messages-error]") === null)
 
     // Sending another text that becomes uncertain clears the composer and shows no error bar or Retry.
     const input = rootEl.querySelector<HTMLInputElement>("[data-messages-reply-input]")!
@@ -535,14 +535,14 @@ test("an uncertain outbound SMS shows one plain sentence without Retry and updat
     })
     assert.equal(input.value, "")
     assert.deepEqual(sendCalls, ["Second note"])
-    assert.equal(rootEl.querySelector("[data-messages-error]"), null)
-    assert.equal(rootEl.querySelector("[data-action='messages-retry']"), null)
+    assert.ok(rootEl.querySelector("[data-messages-error]") === null)
+    assert.ok(rootEl.querySelector("[data-action='messages-retry']") === null)
 
     // Modem later confirms delivery -> feed revision bump transitions bubble to sent.
     stored = stored.map(m => ({ ...m, state: "sent", error_code: undefined, error_message: undefined }))
     await act(async () => push({ sms_capable: true, unread_count: 0, threads_revision: 1, rules }))
     await act(async () => push({ sms_capable: true, unread_count: 0, threads_revision: 2, rules }))
-    assert.equal(rootEl.querySelector("[data-uncertain-message]"), null)
+    assert.ok(rootEl.querySelector("[data-uncertain-message]") === null)
     assert.equal(rootEl.querySelector("[data-message-id='sms-uncertain-1']")?.getAttribute("data-state"), "sent")
   } finally {
     cleanup()
@@ -660,7 +660,7 @@ test("Messages dictation keeps its Mic-press anchor through waiting until first 
     })
     await settle()
     assert.ok(emitPcm, "Messages dictation recorder started and waits for first sound")
-    assert.equal(rootEl.querySelector("[data-dictation-inline]"), null, "no listening banner before first sound")
+    assert.ok(rootEl.querySelector("[data-dictation-inline]") === null, "no listening banner before first sound")
 
     input.setSelectionRange(input.value.length, input.value.length)
     await act(async () => { emitPcm?.(speech) })
@@ -695,7 +695,7 @@ test("Messages dictation keeps its Mic-press anchor through waiting until first 
 
     await act(async () => { staleEmit(speech) })
     await settle(50)
-    assert.equal(rootEl.querySelector("[data-dictation-inline]"), null, "late sound after Send must not start listening")
+    assert.ok(rootEl.querySelector("[data-dictation-inline]") === null, "late sound after Send must not start listening")
     assert.equal(input.value, "", "late sound after Send must not write into cleared reply input")
   } finally {
     cleanup()
@@ -839,7 +839,7 @@ test("warm-cache slice 1 (Messages): warm reopen paints frame 1, isolates sign-o
     })
     await settle()
     assert.deepEqual([...rootEl.querySelectorAll("[data-thread-id]")].map(el => el.getAttribute("data-thread-id")), ["t-bob"], "deleted thread evicted on quiet refresh")
-    assert.equal(rootEl.querySelector("[data-messages-error]"), null, "no error banner when previously selected thread was deleted elsewhere")
+    assert.ok(rootEl.querySelector("[data-messages-error]") === null, "no error banner when previously selected thread was deleted elsewhere")
 
     // 4. Condition 4: offline keeps known list readable and marks it stale (nothing pretends to be fresh)
     offlineFail = true
@@ -854,7 +854,7 @@ test("warm-cache slice 1 (Messages): warm reopen paints frame 1, isolates sign-o
     await settle()
     assert.deepEqual([...rootEl.querySelectorAll("[data-thread-id]")].map(el => el.getAttribute("data-thread-id")), ["t-bob"], "offline keeps known list readable")
     assert.ok(rootEl.querySelector("[data-messages-stale='true']"), "offline shows explicit stale note instead of pretending to be fresh")
-    assert.equal(rootEl.querySelector("[data-messages-error]"), null, "offline refresh with cached data does not flash a blocking error")
+    assert.ok(rootEl.querySelector("[data-messages-error]") === null, "offline refresh with cached data does not flash a blocking error")
     offlineFail = false
 
     // 5. Condition 1a: switching to another machine NEVER flashes phone-1's threads for even one frame!

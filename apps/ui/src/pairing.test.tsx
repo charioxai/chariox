@@ -249,7 +249,7 @@ test("row 1807: local page without a Cloud address explains plainly that sign-in
   assert.ok(section, "Settings > Machines shows the unconfigured Account section when no Cloud address is set")
   assert.match(section.textContent ?? "", /Signing in is not set up on this machine/i)
   assert.doesNotMatch(section.textContent ?? "", /CHARIOX_CLOUD_API_URL|kernel\.env|staging/i)
-  assert.equal(section.querySelector("[data-action='open-cloud-account']"), null, "no unhelpful Cloud link when sign-in is not set up on this machine")
+  assert.ok(section.querySelector("[data-action='open-cloud-account']") === null, "no unhelpful Cloud link when sign-in is not set up on this machine")
 })
 
 test("row 1807: non-local Connect an account link routes through ShellLink in kiosk mode", async t => {

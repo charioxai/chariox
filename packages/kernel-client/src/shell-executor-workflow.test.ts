@@ -13,6 +13,7 @@ import type {
 } from "./kernel-types.js"
 import { applyShellCommandResult, createDefaultShellContext, parseShellCommand } from "./shell-core.js"
 import { executeShellCommand } from "./shell-executor.js"
+import { recordedSessionStateReply } from "./recorded-kernel-wire.test-support.js"
 import {
   fakeClient,
   makeAgent,
@@ -879,7 +880,7 @@ test("executeShellCommand manages advanced workflow settings, schedules, and que
       send: async (request: Record<string, unknown>) => {
         requests.push(request)
         if ("GetSessionState" in request) {
-          return { SessionState: { session } }
+          return recordedSessionStateReply({ replaceSession: session })
         }
         if ("SetWorkflowFlushContext" in request) {
           return { WorkflowFlushContextUpdated: { workflow, session } }

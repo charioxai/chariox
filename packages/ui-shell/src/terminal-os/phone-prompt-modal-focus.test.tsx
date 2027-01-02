@@ -150,7 +150,7 @@ test("row 2277: CallScreen opening and closing over the open phone keyboard keep
   assert.equal(kbd.hidden, true)
 
   await act(async () => { setCallOpen(false) })
-  assert.equal(document.activeElement, input, "CallScreen closing restores focus to the prompt input")
+  assert.ok(document.activeElement === input, "CallScreen closing restores focus to the prompt input")
   assert.equal(kbd.hidden, false, "in-app keyboard reopens for the restored prompt input")
   assert.equal(bar.dataset.inappKeyboard, "true", "prompt bar keeps in-app keyboard marker")
   assert.equal(bar.dataset.phoneTyping, "true", "prompt bar must lift above the open keyboard (data-phone-typing=true)")
@@ -233,7 +233,7 @@ test("row 2277: any screen closing a modal dialog during React commit keeps useP
   assert.equal(bar.style.getPropertyValue("--phone-keyboard-inset"), "")
 
   await act(async () => { setOverlayOpen(false) })
-  assert.equal(document.activeElement, input)
+  assert.ok(document.activeElement === input)
   assert.equal(bar.dataset.phoneTyping, "true", "usePhonePrompt must resync focused state via native focusin when an overlay closes mid-commit")
   assert.equal(bar.style.getPropertyValue("--phone-keyboard-inset"), "284px", "visualViewport keyboard inset must be restored immediately")
   assert.equal(floating.dataset.promptTyping, "native")
@@ -297,7 +297,7 @@ test("row 2277: QuickSettings opening and closing over the open phone keyboard k
   assert.equal(kbd.hidden, true)
 
   await act(async () => { setQuickOpen(false) })
-  assert.equal(document.activeElement, input)
+  assert.ok(document.activeElement === input)
   assert.equal(kbd.hidden, false)
   assert.equal(bar.dataset.inappKeyboard, "true")
   assert.equal(bar.dataset.phoneTyping, "true")

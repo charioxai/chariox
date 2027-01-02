@@ -334,15 +334,15 @@ test("row 1782: restarted local Chariox disables Escape-to-Stop in composer and 
     await new Promise(resolve => setTimeout(resolve, 10))
   })
   assert.equal(shell.kernel.requests.length, sentBeforeEscape, "Escape while restarted sends no Stop request")
-  assert.equal(shell.doc.querySelector("[role='alertdialog'], dialog[open]"), null, "Escape while restarted opens no Stop confirmation dialog")
+  assert.ok(shell.doc.querySelector("[role='alertdialog'], dialog[open]") === null, "Escape while restarted opens no Stop confirmation dialog")
 
   // Open Agents panel via Start: the Offline (unreachable) status group must not render a non-working collapse toggle button.
   await shell.click("[data-dock-start]")
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
   const offlineSection = shell.doc.querySelector<HTMLElement>("[data-section='unreachable']")
   assert.ok(offlineSection, "Offline (unreachable) section is rendered in Agents panel")
-  assert.equal(offlineSection.querySelector(".agents-section-header button[aria-expanded]"), null, "Offline section must not render a dead collapse toggle button")
-  assert.equal(offlineSection.querySelector(".agents-section-toggle"), null, "Offline section must not render an agents-section-toggle")
+  assert.ok(offlineSection.querySelector(".agents-section-header button[aria-expanded]") === null, "Offline section must not render a dead collapse toggle button")
+  assert.ok(offlineSection.querySelector(".agents-section-toggle") === null, "Offline section must not render an agents-section-toggle")
 
   await shell.dispose()
 })

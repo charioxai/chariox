@@ -67,7 +67,7 @@ test("BrowserSessionTools clears pending on dismiss, ignores stale vaultLogins r
   await act(async () => {
     innerDoc.dispatchEvent(new window.Event("pointerdown", { bubbles: true }))
   })
-  assert.equal(host.querySelector(".kernel-browser-menu"), null)
+  assert.ok(host.querySelector(".kernel-browser-menu") === null)
 })
 
 test("row 1741 vaultOnly trigger keeps an accessible icon-only narrow form and toolbar styles adapt by container width without overflowing", async (t) => {

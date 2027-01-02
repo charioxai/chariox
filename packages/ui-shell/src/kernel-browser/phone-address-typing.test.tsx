@@ -25,6 +25,6 @@ test("row 1698: on a phone, Enter in the address line gives the focus to the Bro
   const press = (on: Element, key: string) => act(async () => { on.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) })
   await act(async () => address.current!.focus())
   await press(address.current!, "Enter")
-  assert.deepEqual(submitted, ["bank.example"]); assert.equal(dom.window.document.activeElement, browser)
+  assert.deepEqual(submitted, ["bank.example"]); assert.ok(dom.window.document.activeElement === browser)
   await press(browser, "a"); assert.equal(addressTypingWaits(browser), true)
 })

@@ -94,8 +94,8 @@ test("ToolLoadingSettings keeps both Agent tools rows mounted with empty values 
   await act(async () => { readGate.resolve({ assistant: "on_demand", roomAgent: "upfront" }) })
   await wait(15)
 
-  assert.equal(host.querySelector("[data-assistant-tool-loading-choice]"), assistant, "same Assistant row populates in place")
-  assert.equal(host.querySelector("[data-room-agent-tool-loading-choice]"), roomAgent, "same Room agent row populates in place")
+  assert.ok(host.querySelector("[data-assistant-tool-loading-choice]") === assistant, "same Assistant row populates in place")
+  assert.ok(host.querySelector("[data-room-agent-tool-loading-choice]") === roomAgent, "same Room agent row populates in place")
   assert.equal(assistant.disabled, false)
   assert.equal(roomAgent.disabled, false)
   assert.equal(assistant.getAttribute("data-value"), "on_demand")

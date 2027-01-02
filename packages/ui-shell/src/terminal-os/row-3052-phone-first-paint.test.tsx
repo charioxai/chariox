@@ -137,9 +137,9 @@ test("Row 3052: desktop 768px reveals immediately without waiting on phone chunk
     isCompact = true
     for (const fn of [...listeners]) fn({ matches: true, media: "(max-width: 700px)" } as MediaQueryListEvent)
   })
-  assert.notEqual(shell.doc.querySelector(".phone-bar, .phone-controls, .phone-bar-host"), null, "PhoneBar renders immediately on resize/orientation change")
-  assert.notEqual(shell.doc.head.querySelector('style[data-chariox-sheet="phone-shell"]'), null, "phone-shell stylesheet is installed on resize/orientation change")
-  assert.notEqual(shell.doc.head.querySelector('style[data-chariox-sheet="phone-prompt"]'), null, "phone-prompt stylesheet is installed on resize/orientation change")
+  assert.ok(shell.doc.querySelector(".phone-bar, .phone-controls, .phone-bar-host") !== null, "PhoneBar renders immediately on resize/orientation change")
+  assert.ok(shell.doc.head.querySelector('style[data-chariox-sheet="phone-shell"]') !== null, "phone-shell stylesheet is installed on resize/orientation change")
+  assert.ok(shell.doc.head.querySelector('style[data-chariox-sheet="phone-prompt"]') !== null, "phone-prompt stylesheet is installed on resize/orientation change")
 })
 
 test("Row 3052 (A): fresh load, reload in a Room, landscape turn, and narrowed window all end with identical stylesheet cascade order (base shell < phone-shell < phone-prompt)", async t => {

@@ -138,7 +138,7 @@ test("Wave 2 Browser: mounting BrowserPageSurface checks size match, cross-kerne
       </ScreenLockedContext.Provider>,
     )
   })
-  assert.equal(container.querySelector("img.kernel-browser-page-picture"), null, "resized pane must not show stretched old-size picture")
+  assert.ok(container.querySelector("img.kernel-browser-page-picture") === null, "resized pane must not show stretched old-size picture")
 
   // 3. Switching to another tab/URL must never show Tab 1's picture or overwrite Tab 2's cache with Tab 1
   const viewTab2 = makeView({ tabId: "tab-2", url: "https://example.com/b", documentId: "doc-2", generation: 1 })
@@ -156,7 +156,7 @@ test("Wave 2 Browser: mounting BrowserPageSurface checks size match, cross-kerne
       </ScreenLockedContext.Provider>,
     )
   })
-  assert.equal(container.querySelector("img.kernel-browser-page-picture"), null, "unvisited tab 2 must not inherit tab 1 picture")
+  assert.ok(container.querySelector("img.kernel-browser-page-picture") === null, "unvisited tab 2 must not inherit tab 1 picture")
   assert.equal(bestBrowserPicture({ tab_id: "tab-2", generation: 1, document_id: "doc-2", url: "https://example.com/b" }, "kernel-1", { width: 1200, height: 800 }), null)
 
   // 4. Local tab close evicts picture AND blocks any late unmount save for that closed tab
@@ -501,11 +501,7 @@ test("Wave 2 Browser: newestBrowserPicture is scoped per (kernel, roomId) and mo
       />,
     )
   })
-  assert.equal(
-    container.querySelector("img.kernel-browser-page-picture"),
-    null,
-    "opening Room B's KernelBrowserModal must never flash Room A's kept picture",
-  )
+  assert.ok(container.querySelector("img.kernel-browser-page-picture") === null, "opening Room B's KernelBrowserModal must never flash Room A's kept picture")
 
   // Standalone Browser opening must also never flash Room A's kept picture
   await act(async () => {
@@ -519,11 +515,7 @@ test("Wave 2 Browser: newestBrowserPicture is scoped per (kernel, roomId) and mo
       />,
     )
   })
-  assert.equal(
-    container.querySelector("img.kernel-browser-page-picture"),
-    null,
-    "opening standalone KernelBrowserModal must never flash Room A's kept picture",
-  )
+  assert.ok(container.querySelector("img.kernel-browser-page-picture") === null, "opening standalone KernelBrowserModal must never flash Room A's kept picture")
 
   // Remotely closing the LAST tab while unmounted: when Room A mounts settled (!opening && tabs.length === 0),
   // modal must prune Room A's stale picture (without touching standalone's picture!)

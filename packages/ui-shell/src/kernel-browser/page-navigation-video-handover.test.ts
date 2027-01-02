@@ -187,7 +187,7 @@ test('Row 2780: BrowserNavigationTransition seeds visible <video> tiles from pre
   transition.packet(packet)
   await pause(40)
 
-  assert.equal(seededCanvas, canvas, 'handover must pass live preview canvas to seedVideoTilesFromPreview')
+  assert.ok(seededCanvas === canvas, 'handover must pass live preview canvas to seedVideoTilesFromPreview')
   assert.equal(seededSnapshot, snapshot, 'handover must pass display.snapshot so VideoSink frames are composited')
   assert.equal(hiddenBeforeSeed, false, 'preview canvas must still be visible (not yet hidden) when cropping video tiles')
   const seedIdx = events.indexOf('seedVideoTilesFromPreview')
@@ -266,7 +266,7 @@ test('Row 2780: seedVideoTilesFromPreview composites through display.snapshot wh
   assert.equal(seeded, 1)
   assert.equal(snapshotCalls, 1, 'display.snapshot must be invoked once to composite VideoSink pixels')
   assert.equal(cropSources.length, 1)
-  assert.notEqual(cropSources[0], transparentPreviewCanvas, 'crop must sample the composited VideoSink snapshot, not the bare transparent overlay canvas')
+  assert.ok(cropSources[0] !== transparentPreviewCanvas, 'crop must sample the composited VideoSink snapshot, not the bare transparent overlay canvas')
   assert.equal(internal.tileUrls.get('n20'), 'data:image/png;base64,VIDEO_SINK_FRAME_PIXELS')
 
   renderer.close()

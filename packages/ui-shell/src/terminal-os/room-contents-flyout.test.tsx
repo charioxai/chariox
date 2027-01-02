@@ -6,6 +6,7 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, type KernelId, type Navigator, type OutlineKernel, type OutlineRoom } from "@chariox/terminal-domain"
+import { recordedSessionStateReply } from "@chariox/terminal-domain/dist/kernel-wire/recorded-kernel-wire.fixture.js"
 import { DataProvider } from "./data/data-context.js"
 import { RoomContentsFlyout, stackedHoverSwitchMs } from "./room-contents-flyout.js"
 
@@ -58,7 +59,7 @@ function makeNavigator(): Navigator {
     warmLaunch: () => {},
     rememberAgentConfiguration: () => {},
     openViewLink: () => ({
-      send: async () => ({ SessionState: { session: { id: "room-1", collaborators: [] } } }),
+      send: async () => recordedSessionStateReply({ session: { id: "room-1", collaborators: [] } }),
       onEvent: emptySub,
       watchRoomList: async () => {},
       watchResources: async () => {},
