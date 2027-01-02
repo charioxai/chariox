@@ -6,6 +6,7 @@ use super::{RuntimeSession, SessionStatus};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStore {
     sessions: BTreeMap<String, RuntimeSession>,
+    pub(super) pending_aliases: BTreeMap<String, (String, String)>,
     next_session_number: u64,
 }
 
@@ -19,6 +20,7 @@ impl SessionStore {
     pub fn new() -> Self {
         Self {
             sessions: BTreeMap::new(),
+            pending_aliases: BTreeMap::new(),
             next_session_number: 0,
         }
     }

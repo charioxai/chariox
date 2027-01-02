@@ -59,23 +59,12 @@ impl KernelRuntimeState {
             &mut crate::session::SessionService,
         ) -> Result<(crate::session::RuntimeSession, T), DaemonError>,
     ) -> Result<(crate::session::RuntimeSession, T), DaemonError> {
-        let changed = {
-            let mut sessions = self.owned.session_store.write();
-            let before = sessions.get_session(session_id)?;
-            let (session, changed) = change(&mut sessions)?;
-            if let Err(error) = self.owned.durable_state_store.append_event(
-                "session.updated",
-                Some(session_id.to_owned()),
-                serde_json::json!({
-                    "session": session.durable_runtime_snapshot(),
-                    "reason": reason,
-                }),
-            ) {
-                sessions.restore_session(before);
-                return Err(error);
-            }
-            changed
-        };
+        let (_, changed) = self.owned.session_store.change_room(
+            &self.owned.durable_state_store,
+            session_id,
+            reason,
+            change,
+        )?;
         Ok((self.owned.session_snapshot(session_id)?, changed))
     }
 

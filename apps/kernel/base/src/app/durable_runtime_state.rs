@@ -492,14 +492,9 @@ impl DaemonApp {
             )?;
         }
         for (previous, session) in migrated_sessions {
-            self.durable_state.append_event(
-                "session.updated",
-                Some(session.id().to_string()),
-                serde_json::json!({
-                    "session": &session,
-                    "reason": "canonical_workspace_project_migration",
-                }),
-            )?;
+            let session = self
+                .sessions
+                .save_migrated_room(&self.durable_state, session.id())?;
             self.update_session_projection(session.clone());
             crate::logging::info_with_fields(
                 "durable_state.restore",
@@ -963,9 +958,10 @@ impl DaemonApp {
 
     #[allow(dead_code)]
     pub fn save_durable_state_snapshot(&self) -> Result<(), DaemonError> {
+        let sequence = self.durable_state.latest_event_sequence()?;
+        let safe_sequence = self.sessions.wait_for_room_publications_through(sequence);
         self.durable_state
             .with_workflow_runtime_transition_lock(|| {
-                let sequence = self.durable_state.latest_event_sequence()?;
                 let payload = DurableKernelSnapshotPayload::capture(
                     &self.sessions,
                     &self.agents,
@@ -974,7 +970,7 @@ impl DaemonApp {
                     &self.prompt_state_owner,
                 );
                 self.durable_state.save_snapshot(
-                    sequence,
+                    safe_sequence,
                     serde_json::to_value(payload).map_err(|error| DaemonError::LocalTransport {
                         operation: "durable_state.encode_snapshot_payload",
                         message: error.to_string(),

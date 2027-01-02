@@ -166,34 +166,39 @@ impl KernelRuntimeState {
                     options: picked,
                     once: *once,
                 })?;
-            let trigger = self.owned.session_store.write().update_agent_trigger(
+            let (trigger, session) = self.owned.change_trigger(
                 &request.session_id,
-                &trigger_id,
-                request.busy_policy,
-                request.prompt.filter(|p| !p.trim().is_empty()),
-                Some(true),
+                "agent_trigger_updated",
+                |sessions| {
+                    sessions.update_agent_trigger(
+                        &request.session_id,
+                        &trigger_id,
+                        request.busy_policy,
+                        request.prompt.filter(|p| !p.trim().is_empty()),
+                        Some(true),
+                    )
+                },
             )?;
-            let session = self
-                .owned
-                .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
             return Ok(LocalDaemonResponse::AgentTriggerCreated { trigger, session });
         }
         self.authorize_current_external_command()?;
         let subscription_id = format!("wf_subscription_{:032x}", rand::random::<u128>());
-        let trigger = self
-            .owned
-            .session_store
-            .write()
-            .create_agent_notification_trigger(
-                &request.session_id,
-                &request.agent_id,
-                caller,
-                source.clone(),
-                subscription_id.clone(),
-                resolved.display_name,
-                request.prompt,
-                request.busy_policy.unwrap_or(AgentTriggerBusyPolicy::Queue),
-            )?;
+        let (trigger, session) = self.owned.change_trigger(
+            &request.session_id,
+            "agent_trigger_created",
+            |sessions| {
+                sessions.create_agent_notification_trigger(
+                    &request.session_id,
+                    &request.agent_id,
+                    caller,
+                    source.clone(),
+                    subscription_id.clone(),
+                    resolved.display_name,
+                    request.prompt,
+                    request.busy_policy.unwrap_or(AgentTriggerBusyPolicy::Queue),
+                )
+            },
+        )?;
         let subscription = if let AgentTriggerNotificationSource::Workflow { source_id } = source {
             Some(WorkflowNotificationSubscription {
                 subscription_id,
@@ -240,27 +245,14 @@ impl KernelRuntimeState {
             }
         };
         if let Err(error) = subscribed.and_then(|_| self.authorize_current_external_command()) {
-            self.owned
-                .session_store
-                .write()
-                .delete_agent_trigger(&request.session_id, trigger.id())?;
+            self.owned.change_trigger(
+                &request.session_id,
+                "agent_trigger_deleted",
+                |sessions| sessions.delete_agent_trigger(&request.session_id, trigger.id()),
+            )?;
             self.detach_deleted_notification_trigger(&trigger).await;
             return Err(error);
         }
-        let session = match self
-            .owned
-            .persist_agent_trigger_session(&request.session_id, "agent_trigger_created")
-        {
-            Ok(session) => session,
-            Err(error) => {
-                self.owned
-                    .session_store
-                    .write()
-                    .delete_agent_trigger(&request.session_id, trigger.id())?;
-                self.detach_deleted_notification_trigger(&trigger).await;
-                return Err(error);
-            }
-        };
         Ok(LocalDaemonResponse::AgentTriggerCreated { trigger, session })
     }
 
@@ -833,11 +825,9 @@ impl KernelRuntimeState {
                 return Ok(Some(prompt_id));
             }
             self.owned
-                .session_store
-                .write()
-                .count_agent_trigger_joined_occurrence(session_id, trigger_id)?;
-            self.owned
-                .persist_agent_trigger_session(session_id, "agent_trigger_joined")?;
+                .change_trigger(session_id, "agent_trigger_joined", |sessions| {
+                    sessions.count_agent_trigger_joined_occurrence(session_id, trigger_id)
+                })?;
             return Ok(Some(prompt_id));
         }
         let Some(mut dispatch) = self.owned.session_store.write().claim_input_agent_trigger(
@@ -863,15 +853,29 @@ impl KernelRuntimeState {
                 outcome,
                 steer_refusal,
             }) => {
-                self.owned.session_store.write().mark_agent_trigger_fired(
-                    session_id,
-                    trigger_id,
-                    now,
-                    outcome,
-                    steer_refusal,
-                )?;
-                self.owned
-                    .persist_agent_trigger_session(session_id, "agent_trigger_invoked")?;
+                if let Err(error) =
+                    self.owned
+                        .change_trigger(session_id, "agent_trigger_invoked", |sessions| {
+                            sessions.mark_agent_trigger_fired(
+                                session_id,
+                                trigger_id,
+                                now,
+                                outcome,
+                                steer_refusal,
+                            )
+                        })
+                {
+                    self.owned
+                        .session_store
+                        .write()
+                        .release_agent_trigger_claim(
+                            session_id,
+                            trigger_id,
+                            dispatch.claim_generation,
+                            now,
+                        );
+                    return Err(error);
+                }
                 Ok(Some(prompt_id))
             }
             Ok(AgentTriggerFiring::Settled { prompt_id }) => Ok(Some(prompt_id)),
@@ -881,19 +885,48 @@ impl KernelRuntimeState {
                 | AgentTriggerFiring::Deferred
                 | AgentTriggerFiring::AgentGone,
             ) => {
-                self.owned
-                    .session_store
-                    .write()
-                    .defer_agent_trigger(session_id, trigger_id, now)?;
+                if let Err(error) =
+                    self.owned
+                        .change_trigger(session_id, "agent_trigger_deferred", |sessions| {
+                            sessions.defer_agent_trigger(session_id, trigger_id, now)
+                        })
+                {
+                    self.owned
+                        .session_store
+                        .write()
+                        .release_agent_trigger_claim(
+                            session_id,
+                            trigger_id,
+                            dispatch.claim_generation,
+                            now,
+                        );
+                    return Err(error);
+                }
                 Ok(None)
             }
             Err(error) => {
-                self.owned.session_store.write().mark_agent_trigger_failed(
-                    session_id,
-                    trigger_id,
-                    now,
-                    error.to_string(),
-                )?;
+                if self
+                    .owned
+                    .change_trigger(session_id, "agent_trigger_refused", |sessions| {
+                        sessions.mark_agent_trigger_failed(
+                            session_id,
+                            trigger_id,
+                            now,
+                            error.to_string(),
+                        )
+                    })
+                    .is_err()
+                {
+                    self.owned
+                        .session_store
+                        .write()
+                        .release_agent_trigger_claim(
+                            session_id,
+                            trigger_id,
+                            dispatch.claim_generation,
+                            now,
+                        );
+                }
                 Err(error)
             }
         }
@@ -962,13 +995,11 @@ impl KernelRuntimeState {
         session_id: &str,
         trigger_id: &str,
     ) -> Result<(), DaemonError> {
-        let trigger = self
-            .owned
-            .session_store
-            .write()
-            .delete_agent_trigger(session_id, trigger_id)?;
-        self.owned
-            .persist_agent_trigger_session(session_id, "agent_trigger_deleted")?;
+        let (trigger, _) =
+            self.owned
+                .change_trigger(session_id, "agent_trigger_deleted", |sessions| {
+                    sessions.delete_agent_trigger(session_id, trigger_id)
+                })?;
         self.detach_deleted_notification_trigger(&trigger).await;
         Ok(())
     }

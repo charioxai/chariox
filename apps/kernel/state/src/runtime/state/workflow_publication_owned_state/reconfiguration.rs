@@ -22,7 +22,7 @@ impl KernelRuntimeOwnedState {
                 "publication profile changes require a controlled restart before activation",
             ));
         }
-        self.durable_state_store.with_workflow_runtime_transition_lock(|| {
+        let reconfigure = || {
             let mut session = self.session_snapshot_without_projection_update(session_id)?;
             let previous = session
                 .workflow_publication_snapshot(publication.id())
@@ -58,12 +58,9 @@ impl KernelRuntimeOwnedState {
                 .ok_or_else(|| materialization_error("publication runtime binding is missing"))?;
             let mut profiles = BTreeMap::new();
             for source in &snapshot.agents {
-                let runtime_id = binding
-                    .agent_id_map
-                    .get(source.id())
-                    .ok_or_else(|| {
-                        materialization_error("publication agent mapping is incomplete")
-                    })?;
+                let runtime_id = binding.agent_id_map.get(source.id()).ok_or_else(|| {
+                    materialization_error("publication agent mapping is incomplete")
+                })?;
                 profiles.insert(runtime_id.clone(), source);
             }
             // Pool agents are independent identities, but inherit the effective
@@ -78,9 +75,7 @@ impl KernelRuntimeOwnedState {
                         .nodes()
                         .iter()
                         .find(|node| node.id() == node_id)
-                        .ok_or_else(|| {
-                            materialization_error("retained pool node is missing")
-                        })?;
+                        .ok_or_else(|| materialization_error("retained pool node is missing"))?;
                     let source = snapshot
                         .agents
                         .iter()
@@ -90,7 +85,8 @@ impl KernelRuntimeOwnedState {
                         })?;
                     if profiles
                         .insert(agent_id.clone(), source)
-                        .is_some_and(|existing| existing.id() != source.id()) {
+                        .is_some_and(|existing| existing.id() != source.id())
+                    {
                         return Err(materialization_error(
                             "retained pool agent has conflicting source nodes",
                         ));
@@ -152,6 +148,10 @@ impl KernelRuntimeOwnedState {
             self.session_projection.update(session);
             self.runtime_projection_changes.record_change();
             Ok(())
-        })
+        };
+        self.durable_state_store
+            .with_workflow_runtime_transition_lock(|| {
+                self.session_store.with_room_writer(session_id, reconfigure)
+            })
     }
 }

@@ -189,30 +189,32 @@ impl KernelRuntimeState {
             caller_user_id,
             "update agent trigger",
         )?;
-        let trigger = {
-            let mut sessions = self.owned.session_store.write();
-            // Whatever is refused changes nothing: neither the key nor what visitors may use.
-            if request.new_key {
-                sessions
-                    .ensure_agent_trigger_has_address(&request.session_id, &request.trigger_id)?;
-            }
-            let trigger = sessions.update_agent_trigger_and_visitor_access(
-                &request.session_id,
-                &request.trigger_id,
-                request.busy_policy,
-                request.prompt,
-                request.enabled,
-                request.visitor_access.as_ref(),
-            )?;
-            if request.new_key {
-                sessions.renew_agent_address_key(&request.session_id, &request.trigger_id)?
-            } else {
-                trigger
-            }
-        };
-        let session = self
-            .owned
-            .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
+        let (trigger, session) = self.owned.change_trigger(
+            &request.session_id,
+            "agent_trigger_updated",
+            |sessions| {
+                // Whatever is refused changes nothing: neither the key nor what visitors may use.
+                if request.new_key {
+                    sessions.ensure_agent_trigger_has_address(
+                        &request.session_id,
+                        &request.trigger_id,
+                    )?;
+                }
+                let trigger = sessions.update_agent_trigger_and_visitor_access(
+                    &request.session_id,
+                    &request.trigger_id,
+                    request.busy_policy,
+                    request.prompt,
+                    request.enabled,
+                    request.visitor_access.as_ref(),
+                )?;
+                if request.new_key {
+                    sessions.renew_agent_address_key(&request.session_id, &request.trigger_id)
+                } else {
+                    Ok(trigger)
+                }
+            },
+        )?;
         if request.new_key {
             // The new key is saved whatever happens here: a gateway that does not start is
             // started again, and reported at the trigger, by the regular check.
@@ -244,13 +246,11 @@ impl KernelRuntimeState {
             owner_user_id,
             "store agent trigger address",
         )?;
-        let trigger = self
-            .owned
-            .session_store
-            .write()
-            .renew_agent_address_key(session_id, trigger_id)?;
-        self.owned
-            .persist_agent_trigger_session(session_id, "agent_trigger_updated")?;
+        let (trigger, _) =
+            self.owned
+                .change_trigger(session_id, "agent_trigger_updated", |sessions| {
+                    sessions.renew_agent_address_key(session_id, trigger_id)
+                })?;
         Ok(trigger)
     }
 
@@ -401,21 +401,18 @@ impl KernelRuntimeState {
                 agent_id: agent_id.to_string(),
             });
         }
-        let trigger = self
-            .owned
-            .session_store
-            .write()
-            .create_agent_schedule_trigger(
-                session_id,
-                agent_id,
-                caller_user_id,
-                schedule,
-                busy_policy,
-                prompt,
-            )?;
-        let session = self
-            .owned
-            .persist_agent_trigger_session(session_id, "agent_trigger_created")?;
+        let (trigger, session) =
+            self.owned
+                .change_trigger(session_id, "agent_trigger_created", |sessions| {
+                    sessions.create_agent_schedule_trigger(
+                        session_id,
+                        agent_id,
+                        caller_user_id,
+                        schedule,
+                        busy_policy,
+                        prompt,
+                    )
+                })?;
         Ok((trigger, session))
     }
 
@@ -431,14 +428,11 @@ impl KernelRuntimeState {
             caller_user_id,
             "delete agent trigger",
         )?;
-        let trigger = self
-            .owned
-            .session_store
-            .write()
-            .delete_agent_trigger(session_id, trigger_id)?;
-        let session = self
-            .owned
-            .persist_agent_trigger_session(session_id, "agent_trigger_deleted")?;
+        let (trigger, session) =
+            self.owned
+                .change_trigger(session_id, "agent_trigger_deleted", |sessions| {
+                    sessions.delete_agent_trigger(session_id, trigger_id)
+                })?;
         // Its visitors' agents go with it.
         self.schedule_agent_lifecycle_sweep();
         Ok((trigger, session))
@@ -556,64 +550,89 @@ impl KernelRuntimeState {
         result: Result<AgentTriggerFiring, DaemonError>,
         now_ms: u64,
     ) {
-        let update = match result {
-            Ok(AgentTriggerFiring::Fired {
-                outcome,
-                steer_refusal,
-                ..
-            }) => self.owned.session_store.write().mark_agent_trigger_fired(
-                &dispatch.session_id,
-                &dispatch.trigger_id,
-                now_ms,
-                outcome,
-                steer_refusal,
-            ),
-            Ok(AgentTriggerFiring::Coalesced) => self
-                .owned
+        if matches!(result, Ok(AgentTriggerFiring::Skipped)) {
+            self.owned
                 .session_store
                 .write()
-                .mark_agent_trigger_coalesced(&dispatch.session_id, &dispatch.trigger_id, now_ms),
-            Ok(AgentTriggerFiring::Deferred) => self
-                .owned
-                .session_store
-                .write()
-                .defer_agent_trigger(&dispatch.session_id, &dispatch.trigger_id, now_ms),
-            Ok(AgentTriggerFiring::Skipped | AgentTriggerFiring::Settled { .. }) => return,
-            Ok(AgentTriggerFiring::AgentGone) => {
-                self.record_agent_trigger_internal_notice(
-                    dispatch,
-                    format!(
-                        "Trigger `{}` was removed: its agent `{}` no longer exists",
-                        dispatch.trigger_id, dispatch.agent_id
-                    ),
-                );
-                self.owned
-                    .session_store
-                    .write()
-                    .delete_agent_trigger(&dispatch.session_id, &dispatch.trigger_id)
-                    .map(Some)
-            }
-            Err(error) => {
-                self.record_agent_trigger_notice(
-                    dispatch,
-                    format!(
-                        "A scheduled trigger could not send its prompt: {}",
-                        crate::error::person_error_message(&error)
-                    ),
-                );
-                self.owned.session_store.write().mark_agent_trigger_failed(
+                .release_agent_trigger_claim(
                     &dispatch.session_id,
                     &dispatch.trigger_id,
+                    dispatch.claim_generation,
                     now_ms,
-                    error.to_string(),
-                )
-            }
-        };
-        if let Err(error) = update.and_then(|_| {
+                );
+            return;
+        }
+        if matches!(result, Ok(AgentTriggerFiring::Settled { .. })) {
+            return;
+        }
+        if matches!(result, Ok(AgentTriggerFiring::AgentGone)) {
+            self.record_agent_trigger_internal_notice(
+                dispatch,
+                format!(
+                    "Trigger `{}` was removed: its agent `{}` no longer exists",
+                    dispatch.trigger_id, dispatch.agent_id
+                ),
+            );
+        } else if let Err(error) = &result {
+            self.record_agent_trigger_notice(
+                dispatch,
+                format!(
+                    "A scheduled trigger could not send its prompt: {}",
+                    crate::error::person_error_message(error)
+                ),
+            );
+        }
+        let update =
             self.owned
-                .persist_agent_trigger_session(&dispatch.session_id, "agent_trigger_fired")
-                .map(|_| ())
-        }) {
+                .change_trigger(
+                    &dispatch.session_id,
+                    "agent_trigger_fired",
+                    |sessions| match result {
+                        Ok(AgentTriggerFiring::Fired {
+                            outcome,
+                            steer_refusal,
+                            ..
+                        }) => sessions.mark_agent_trigger_fired(
+                            &dispatch.session_id,
+                            &dispatch.trigger_id,
+                            now_ms,
+                            outcome,
+                            steer_refusal,
+                        ),
+                        Ok(AgentTriggerFiring::Coalesced) => sessions.mark_agent_trigger_coalesced(
+                            &dispatch.session_id,
+                            &dispatch.trigger_id,
+                            now_ms,
+                        ),
+                        Ok(AgentTriggerFiring::Deferred) => sessions.defer_agent_trigger(
+                            &dispatch.session_id,
+                            &dispatch.trigger_id,
+                            now_ms,
+                        ),
+                        Ok(AgentTriggerFiring::Skipped | AgentTriggerFiring::Settled { .. }) => {
+                            unreachable!()
+                        }
+                        Ok(AgentTriggerFiring::AgentGone) => sessions
+                            .delete_agent_trigger(&dispatch.session_id, &dispatch.trigger_id)
+                            .map(Some),
+                        Err(error) => sessions.mark_agent_trigger_failed(
+                            &dispatch.session_id,
+                            &dispatch.trigger_id,
+                            now_ms,
+                            error.to_string(),
+                        ),
+                    },
+                );
+        if let Err(error) = update {
+            self.owned
+                .session_store
+                .write()
+                .release_agent_trigger_claim(
+                    &dispatch.session_id,
+                    &dispatch.trigger_id,
+                    dispatch.claim_generation,
+                    now_ms,
+                );
             crate::logging::warn_with_fields(
                 "daemon.agent_trigger",
                 "agent trigger state update failed",
@@ -1111,21 +1130,26 @@ impl KernelRuntimeOwnedState {
         Ok(attachment.id().to_string())
     }
 
+    pub(super) fn change_trigger<T>(
+        &self,
+        room: &str,
+        reason: &str,
+        change: impl FnOnce(&mut crate::session::SessionService) -> Result<T, DaemonError>,
+    ) -> Result<(T, crate::session::RuntimeSession), DaemonError> {
+        let result =
+            self.session_store
+                .change_room(&self.durable_state_store, room, reason, change)?;
+        Ok((result, self.session_snapshot(room)?))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn persist_agent_trigger_session(
         &self,
-        session_id: &str,
+        room: &str,
         reason: &str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        let session = self.session_snapshot(session_id)?;
-        let durable_session = session.durable_runtime_snapshot();
-        self.durable_state_store.append_event(
-            "session.updated",
-            Some(session_id.to_string()),
-            serde_json::json!({
-                "session": &durable_session,
-                "reason": reason,
-            }),
-        )?;
-        Ok(session)
+        self.session_store
+            .change_room(&self.durable_state_store, room, reason, |_| Ok(()))?;
+        self.session_snapshot(room)
     }
 }

@@ -319,11 +319,10 @@ impl KernelRuntimeOwnedState {
         if let (Some(setup), Some(agent)) = (&setup, &agent) {
             self.room_setup.begin(session.id(), agent.id(), setup)?;
         }
-        session = self.update_session_projection(session);
-        self.runtime_projection_changes.record_change();
+        self.project_session_runtime_view(&mut session);
         crate::logging::info_with_fields(
             "daemon.kernel_session",
-            "create session completed",
+            "create session prepared",
             serde_json::json!({
                 "session_id": session.id(),
                 "agent_count": session.agents().len(),
@@ -408,20 +407,12 @@ impl KernelRuntimeOwnedState {
         alias: String,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
         self.durable_state_store.require_writer_healthy()?;
-        let previous = self.session_store.get_session(session_id)?;
-        let updated = SessionStateOwner::new(self.session_store.clone())
-            .assign_session_alias(session_id, alias)?;
-        if let Err(error) = self.durable_state_store.append_event(
-            "session.updated",
-            Some(updated.id().to_string()),
-            serde_json::json!({
-                "session": &updated,
-                "reason": "alias_session",
-            }),
-        ) {
-            self.session_store.restore_session(previous);
-            return Err(error);
-        }
+        self.session_store.change_room(
+            &self.durable_state_store,
+            session_id,
+            "alias_session",
+            |sessions| sessions.assign_session_alias(session_id, alias),
+        )?;
         self.session_snapshot(session_id)
     }
 
@@ -528,16 +519,60 @@ impl KernelRuntimeOwnedState {
         &self,
         session_id: &str,
     ) -> Result<(crate::session::RuntimeSession, Vec<String>), DaemonError> {
+        let (ended, terminated_run_ids, cleanup_error) =
+            self.end_session_completing_cleanup(session_id)?;
+        if let Some(error) = cleanup_error {
+            return Err(error);
+        }
+        Ok((ended, terminated_run_ids))
+    }
+
+    /// Ends a Room whose durable end/delete has already committed: non-fatal
+    /// pre-teardown errors (download cleanup, interaction withdrawal) are noted
+    /// and returned after all runs, agents and runtime state are torn down.
+    pub fn end_session_completing_cleanup(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            crate::session::RuntimeSession,
+            Vec<String>,
+            Option<DaemonError>,
+        ),
+        DaemonError,
+    > {
         let session = self.session_store.get_session(session_id)?;
+        let mut cleanup_error: Option<DaemonError> = None;
+        let mut note_error = |step: &'static str, error: DaemonError| {
+            if cleanup_error.is_none() {
+                cleanup_error = Some(error);
+            } else {
+                crate::logging::warn_with_fields(
+                    "daemon.session",
+                    "additional cleanup failure while ending Room",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "step": step,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        };
         for agent in self.agent_store.get_session_agents(session_id) {
             self.kernel_browser_host.revoke_agent(agent.id());
         }
-        self.kernel_browser_host
+        if let Err(message) = self
+            .kernel_browser_host
             .cleanup_session_downloads(session_id)
-            .map_err(|message| DaemonError::LocalTransport {
-                operation: "clean up browser downloads",
-                message,
-            })?;
+        {
+            note_error(
+                "clean up browser downloads",
+                DaemonError::LocalTransport {
+                    operation: "clean up browser downloads",
+                    message,
+                },
+            );
+        }
         self.cancel_owned_agent_wakes(session_id, None);
         for agent in self.agent_store.get_session_agents(session_id) {
             self.announce_agent_gone(
@@ -546,9 +581,31 @@ impl KernelRuntimeOwnedState {
                 super::agent_gone_announcement::AgentGone::RoomEnded,
             );
         }
-        self.withdraw_agent_interactions(session_id, None)?;
+        if let Err(error) = self.withdraw_agent_interactions(session_id, None) {
+            note_error("withdraw agent interactions", error);
+        }
 
         if session.status() == crate::session::SessionStatus::Ended {
+            let mut terminated_run_ids = Vec::new();
+            match self
+                .provider_store
+                .terminate_session_runs_provider_only(session_id, crate::provider::RunEnding::Ended)
+            {
+                Ok(terminated_runs) => {
+                    terminated_run_ids = terminated_runs
+                        .runs()
+                        .iter()
+                        .map(|outcome| outcome.run().id().to_string())
+                        .collect();
+                    for outcome in terminated_runs.into_runs() {
+                        self.provider_run_projection.update(outcome.into_run());
+                    }
+                }
+                Err(error) => note_error("terminate session runs", error),
+            }
+            for agent in self.agent_store.remove_session_agents(session_id) {
+                self.forget_leased_computer_grant(agent.id());
+            }
             self.remove_session_workflow_dispatch_claims(session_id);
             let activity_mutation = self.begin_managed_activity_mutation();
             self.prompt_state_owner.remove_session(session_id);
@@ -558,32 +615,41 @@ impl KernelRuntimeOwnedState {
             let ended = self.session_store.end_session(session_id)?;
             activity_mutation.record();
             crate::provider::shutdown_provider_mcp_proxy_session(session_id);
-            return Ok((ended, Vec::new()));
+            return Ok((ended, terminated_run_ids, cleanup_error));
         }
 
         self.end_turns_of_ending_session(&session);
 
         let removed_attachments = self.attachment_store.remove_session_attachments(session_id);
-        let terminated_runs = self
+        let terminated_run_ids = match self
             .provider_store
-            .terminate_session_runs_provider_only(session_id, crate::provider::RunEnding::Ended)?;
-        let terminated_run_ids = terminated_runs
-            .runs()
-            .iter()
-            .map(|outcome| outcome.run().id().to_string())
-            .collect::<Vec<_>>();
-        for outcome in terminated_runs.into_runs() {
-            if self
-                .session_store
-                .get_session(session_id)?
-                .active_provider_run_id()
-                == Some(outcome.run().id())
-            {
-                self.session_store
-                    .set_active_provider_run(session_id, None)?;
+            .terminate_session_runs_provider_only(session_id, crate::provider::RunEnding::Ended)
+        {
+            Ok(terminated_runs) => {
+                let ids = terminated_runs
+                    .runs()
+                    .iter()
+                    .map(|outcome| outcome.run().id().to_string())
+                    .collect::<Vec<_>>();
+                for outcome in terminated_runs.into_runs() {
+                    if self
+                        .session_store
+                        .get_session(session_id)?
+                        .active_provider_run_id()
+                        == Some(outcome.run().id())
+                    {
+                        self.session_store
+                            .set_active_provider_run(session_id, None)?;
+                    }
+                    self.provider_run_projection.update(outcome.into_run());
+                }
+                ids
             }
-            self.provider_run_projection.update(outcome.into_run());
-        }
+            Err(error) => {
+                note_error("terminate session runs", error);
+                Vec::new()
+            }
+        };
 
         let removed_agents = self.agent_store.remove_session_agents(session_id);
         for agent in &removed_agents {
@@ -617,7 +683,7 @@ impl KernelRuntimeOwnedState {
                 "removed_agents": removed_agent_ids,
             }),
         );
-        Ok((ended, terminated_run_ids))
+        Ok((ended, terminated_run_ids, cleanup_error))
     }
 
     /// A Room ends with its agents' turns: each open one ends cancelled in the history, so a
@@ -707,18 +773,80 @@ impl KernelRuntimeOwnedState {
         ),
         DaemonError,
     > {
+        let DeletedSessionCleanup {
+            session: deleted,
+            terminated_run_ids,
+            removed_project,
+            cleanup_error,
+        } = self.delete_session_completing_cleanup(session)?;
+        if let Some(error) = cleanup_error {
+            return Err(error);
+        }
+        Ok((deleted, terminated_run_ids, removed_project))
+    }
+
+    /// Deletes a Room whose durable `session.deleted` has already committed,
+    /// completing run, agent and store teardown before returning any cleanup error.
+    pub fn delete_session_completing_cleanup(
+        &self,
+        session: crate::session::RuntimeSession,
+    ) -> Result<DeletedSessionCleanup, DaemonError> {
         let session_id = session.id().to_string();
-        self.withdraw_agent_interactions(&session_id, None)?;
+        let mut cleanup_error: Option<DaemonError> = None;
+        let mut note_error = |step: &'static str, error: DaemonError| {
+            if cleanup_error.is_none() {
+                cleanup_error = Some(error);
+            } else {
+                crate::logging::warn_with_fields(
+                    "daemon.session",
+                    "additional cleanup failure while deleting Room",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "step": step,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        };
         let (ended, terminated_run_ids) =
             if session.status() == crate::session::SessionStatus::Ended {
+                if let Err(error) = self.withdraw_agent_interactions(&session_id, None) {
+                    note_error("withdraw agent interactions", error);
+                }
+                let mut terminated_run_ids = Vec::new();
+                match self.provider_store.terminate_session_runs_provider_only(
+                    &session_id,
+                    crate::provider::RunEnding::Ended,
+                ) {
+                    Ok(terminated_runs) => {
+                        terminated_run_ids = terminated_runs
+                            .runs()
+                            .iter()
+                            .map(|outcome| outcome.run().id().to_string())
+                            .collect();
+                        for outcome in terminated_runs.into_runs() {
+                            self.provider_run_projection.update(outcome.into_run());
+                        }
+                    }
+                    Err(error) => note_error("terminate session runs", error),
+                }
+                for agent in self.agent_store.remove_session_agents(&session_id) {
+                    self.forget_leased_computer_grant(agent.id());
+                }
                 self.external_provider_sessions.detach_session(&session_id);
                 self.attached_provider_transcript_cursors
                     .detach_session(&session_id);
-                (session, Vec::new())
+                (session, terminated_run_ids)
             } else {
-                self.end_session(&session_id)?
+                let (ended, run_ids, end_err) = self.end_session_completing_cleanup(&session_id)?;
+                if let Some(error) = end_err {
+                    note_error("end session cleanup", error);
+                }
+                (ended, run_ids)
             };
-        self.workflow_cleanup_deleted_session_runtime_artifacts(&ended)?;
+        if let Err(error) = self.workflow_cleanup_deleted_session_runtime_artifacts(&ended) {
+            note_error("workflow cleanup", error);
+        }
         if !self.session_store.has_session(ended.id()) {
             self.session_store.restore_session(ended.clone());
         }
@@ -735,8 +863,20 @@ impl KernelRuntimeOwnedState {
                 "session_alias": deleted.alias(),
             }),
         );
-        Ok((deleted, terminated_run_ids, removed_project))
+        Ok(DeletedSessionCleanup {
+            session: deleted,
+            terminated_run_ids,
+            removed_project,
+            cleanup_error,
+        })
     }
+}
+
+pub struct DeletedSessionCleanup {
+    pub session: crate::session::RuntimeSession,
+    pub terminated_run_ids: Vec<String>,
+    pub removed_project: Option<crate::session::RuntimeProject>,
+    pub cleanup_error: Option<DaemonError>,
 }
 
 pub fn agent_request_from_session_defaults(

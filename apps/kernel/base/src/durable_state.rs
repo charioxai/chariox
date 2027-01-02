@@ -96,6 +96,7 @@ pub mod retired_sessions;
 pub use retired_sessions::PROJECT_ARCHIVE_END_REASON;
 pub mod calls;
 pub mod room_environment;
+pub mod room_records;
 pub mod room_setup;
 pub mod skill_reset;
 pub mod skill_reset_startup;
@@ -416,6 +417,7 @@ pub enum DurableWriterRequest {
 
 #[derive(Debug)]
 pub enum DurableWriteOperation {
+    RoomRecords(Arc<[room_records::RoomRecord]>),
     AcquiredMachine(acquired_machines::AcquiredMachineWrite),
     AcquireChoice(acquire_choices::AcquireChoiceTransition),
     TriggerVisitor(trigger_visitors::TriggerVisitorWrite),
@@ -2607,6 +2609,9 @@ fn commit_durable_write_batch(
             break;
         }
         let result = match &request.operation {
+            DurableWriteOperation::RoomRecords(records) => records
+                .iter()
+                .try_fold(0, |_, row| row.insert(&transaction)),
             DurableWriteOperation::RetiredSessionBackfill {
                 owner_id,
                 records,
@@ -2817,7 +2822,8 @@ fn commit_durable_write_batch(
         .iter()
         .zip(&results)
         .filter_map(|(request, &sequence)| match request.operation {
-            DurableWriteOperation::Event { .. }
+            DurableWriteOperation::RoomRecords(_)
+            | DurableWriteOperation::Event { .. }
             | DurableWriteOperation::QuiescenceSnapshotEvent { .. }
             | DurableWriteOperation::WorkflowRuntimeTransition { .. }
             | DurableWriteOperation::SessionDelete { .. } => Some(sequence),

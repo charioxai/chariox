@@ -117,7 +117,12 @@ impl KernelRuntimeState {
                 .await?;
             (response, Some(guard))
         } else {
-            (self.owned.create_session_response(request)?, None)
+            let response = self.owned.create_session_response(request)?;
+            let LocalDaemonResponse::SessionCreated { session, .. } = &response else {
+                unreachable!("expected a new session")
+            };
+            let guard = UnpublishedSessionGuard::new(&self.owned.session_store, session.id());
+            (response, Some(guard))
         };
         let published = self
             .publish_created_session_response(
@@ -196,26 +201,26 @@ impl KernelRuntimeState {
                         serde_json::json!({ "slice": &slice }),
                     )?;
                 }
-                let mut payload = serde_json::json!({
-                    "session": session,
-                });
-                if let Some(agent) = agent {
-                    payload["default_agent"] = serde_json::json!(agent);
-                }
-                if let Some(project) = project {
-                    payload["project"] = serde_json::json!(project);
-                }
-                self.owned.durable_state_store.append_event(
-                    "session.created",
-                    Some(session.id().to_string()),
-                    payload,
+                let stored = self.owned.session_store.save_created_room(
+                    &self.owned.durable_state_store,
+                    session.id(),
+                    &self.owned.agent_store,
+                    agent.as_ref().map(|agent| agent.id()),
+                    project.as_ref(),
                 )?;
+                self.owned.update_session_projection(stored);
+                self.owned.runtime_projection_changes.record_change();
             }
             Ok::<(), DaemonError>(())
         }
         .await;
         if let Err(error) = publication {
             if let Some(guard) = unpublished_session.as_mut() {
+                if guard.spawned_agent.is_none() {
+                    self.owned
+                        .agent_store
+                        .remove_session_agents(guard.session_id());
+                }
                 self.rollback_unpublished_session(guard, publication_progress)
                     .await;
             }
@@ -261,7 +266,10 @@ impl KernelRuntimeState {
             .session_store
             .write()
             .set_focused_agent(session.id(), Some(agent.id().to_string()));
-        let initialized = focused.and_then(|_| self.owned.session_snapshot(session.id()));
+        let initialized = focused.and_then(|_| {
+            self.owned
+                .session_snapshot_without_projection_update(session.id())
+        });
         session = match initialized {
             Ok(session) => session,
             Err(error) => {
@@ -373,7 +381,10 @@ impl KernelRuntimeState {
             .session_store
             .write()
             .set_focused_agent(session.id(), Some(agent.id().to_string()));
-        let initialized = focused.and_then(|_| self.owned.session_snapshot(session.id()));
+        let initialized = focused.and_then(|_| {
+            self.owned
+                .session_snapshot_without_projection_update(session.id())
+        });
         session = match initialized {
             Ok(session) => session,
             Err(error) => {
@@ -541,48 +552,43 @@ impl KernelRuntimeState {
                 agent_id: agent_id.to_string(),
             });
         }
-        let (session, changed) = {
-            // Read, mutate, and replace while holding one write guard. The previous
-            // clone -> durable append -> restore sequence could overwrite a provider
-            // or workflow transition that landed while the large session snapshot
-            // was being serialized.
-            let mut sessions = self.owned.session_store.write();
-            let mut session = sessions.get_session(session_id)?;
-            let member_user_id = self
-                .owned
-                .room_member_user_id_in(session.owner_user_id(), caller_user_id);
-            if !self.owned.can_view_agent_trace_owned_by(
-                &session,
-                caller_user_id,
-                agent.owner_user_id(),
-            ) {
-                return Err(DaemonError::OwnershipAccessDenied {
-                    user_id: caller_user_id.to_string(),
-                    owner_user_id: agent.owner_user_id().to_string(),
-                    resource: agent_id.to_string(),
-                    operation: "acknowledge agent output",
-                });
-            }
-            let changed = session.acknowledge_agent_output_seen(&member_user_id, agent_id);
-            if changed {
-                session.touch();
-                sessions.restore_session(session.clone());
-            }
-            (session, changed)
+        let changed = self
+            .owned
+            .session_store
+            .write_room(
+                &self.owned.durable_state_store,
+                session_id,
+                crate::session::RoomUpdate::Change("agent_output_seen_acknowledged"),
+                |sessions| {
+                    let session = sessions
+                        .get_session_mut_for_operation(session_id, "acknowledge agent output")?;
+                    let member_user_id = self
+                        .owned
+                        .room_member_user_id_in(session.owner_user_id(), caller_user_id);
+                    if !self.owned.can_view_agent_trace_owned_by(
+                        session,
+                        caller_user_id,
+                        agent.owner_user_id(),
+                    ) {
+                        return Err(DaemonError::OwnershipAccessDenied {
+                            user_id: caller_user_id.to_string(),
+                            owner_user_id: agent.owner_user_id().to_string(),
+                            resource: agent_id.to_string(),
+                            operation: "acknowledge agent output",
+                        });
+                    }
+                    let changed = session.acknowledge_agent_output_seen(&member_user_id, agent_id);
+                    Ok(changed.then_some(()))
+                },
+                |_| Ok(()),
+            )?
+            .is_some();
+        let session = if changed {
+            self.owned.session_snapshot(session_id)?
+        } else {
+            self.owned.session_store.get_session(session_id)?
         };
-        if !changed {
-            return Ok(AgentOutputSeenAck { session, changed });
-        }
-        self.append_session_durable_event(
-            "session.updated",
-            &session,
-            "agent_output_seen_acknowledged",
-        )
-        .await?;
-        Ok(AgentOutputSeenAck {
-            session: self.owned.session_snapshot(session_id)?,
-            changed,
-        })
+        Ok(AgentOutputSeenAck { session, changed })
     }
 
     pub async fn cycle_agent_focus(
@@ -1235,8 +1241,17 @@ impl KernelRuntimeState {
         reason: &'static str,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
         let owned = &self.owned;
-        let durable_session = owned.session_end_snapshot(session_id)?;
-        self.owned.durable_state_store.outside_publish(
+        let (_closing, worker_agents) =
+            owned
+                .session_store
+                .save_ended_room(&owned.durable_state_store, session_id, |_| {
+                    Ok((
+                        owned.session_end_snapshot(session_id)?,
+                        serde_json::json!({"reason":reason}),
+                        self.agents_leased_to_workers(session_id),
+                    ))
+                })?;
+        let outside = owned.durable_state_store.outside_publish(
             session_id,
             None,
             crate::local::OutsideEventValue::Session {
@@ -1244,9 +1259,7 @@ impl KernelRuntimeState {
             },
             "session ended",
             crate::local::EventRefs::default(),
-        )?;
-        self.append_session_durable_event("session.ended", &durable_session, reason)
-            .await?;
+        );
         self.stop_managed_environment_for_session_lifecycle(session_id)
             .await;
         let ended_agent_ids: Vec<String> = owned
@@ -1258,8 +1271,8 @@ impl KernelRuntimeState {
                 agent.id().to_string()
             })
             .collect();
-        let worker_agents = self.agents_leased_to_workers(session_id);
-        let (session, terminated_run_ids) = owned.end_session(session_id)?;
+        let (session, terminated_run_ids, end_cleanup) =
+            owned.end_session_completing_cleanup(session_id)?;
         // Hand up any open cards held by agents of the closed/archived Room so agents still
         // running in other Rooms never wait on an inactive creator.
         for agent_id in &ended_agent_ids {
@@ -1283,12 +1296,17 @@ impl KernelRuntimeState {
             let _ = self.retire_provider_run_process(&provider_run_id).await;
         }
         self.spawn_workflow_prompt_dispatches(owned.workflow_retry_blocked_claims());
-        self.detach_session_slices(&session).await?;
+        let slice_detach = self.detach_session_slices(&session).await;
         owned.terminal_stream.remove_session(session_id);
         owned.session_store.retire_ended_session(session_id);
         // Row 3025: notify cross-kernel followers immediately through the same shared path as
         // `delete_session` instead of waiting for the 30-second periodic lifecycle sweep.
         self.notify_lost_peer_follows();
+        if let Some(error) = end_cleanup {
+            return Err(error);
+        }
+        slice_detach?;
+        outside?;
         notification_availability?;
         Ok(session)
     }
@@ -1331,19 +1349,6 @@ impl KernelRuntimeState {
         let session_before_delete = owned.session_store.get_session(&session_id)?;
         let room_was_active =
             session_before_delete.status() != crate::session::SessionStatus::Ended;
-        let mut agent_id_set: BTreeSet<String> = session_before_delete
-            .agents()
-            .iter()
-            .map(|agent| agent.id().to_string())
-            .collect();
-        for agent in owned.agent_store.get_session_agents(&session_id) {
-            agent_id_set.insert(agent.id().to_string());
-        }
-        let room_agent_id_set: std::collections::HashSet<String> =
-            agent_id_set.iter().cloned().collect();
-        let agent_ids: Vec<String> = agent_id_set.into_iter().collect();
-        let durable_session = owned.session_end_snapshot(&session_id)?;
-        let durable_project_delete = owned.project_removed_by_session_delete(&session_id)?;
         let _vault_observation_guard = self.vault_observation_mutation_guard().await;
         // Revoke the bound worker copy while its Room/slice binding still exists.
         if self
@@ -1364,21 +1369,36 @@ impl KernelRuntimeState {
             )
             .await?;
         }
-        if words_kept {
-            owned
-                .durable_state_store
-                .persist_session_deleted_keeping_words(
-                    &durable_session,
-                    "runtime_delete_session",
-                )?;
-        } else {
-            self.append_session_durable_event(
-                "session.deleted",
-                &durable_session,
-                "runtime_delete_session",
-            )
-            .await?;
-        }
+        let (
+            _closing,
+            (session_before_delete, durable_project_delete, worker_agents, agent_id_set),
+        ) = owned.session_store.save_deleted_room(
+            &owned.durable_state_store,
+            &session_id,
+            words_kept,
+            |current| {
+                if room_was_active != (current.status() != crate::session::SessionStatus::Ended) {
+                    return Err(DaemonError::SessionOperationNotAllowed {
+                        session_id: session_id.clone(),
+                        status: current.status(),
+                        operation: "delete a Room that changed while closing",
+                    });
+                }
+                let durable_session = owned.session_end_snapshot(&session_id)?;
+                let project = owned.project_removed_by_session_delete(&session_id)?;
+                let workers = self.agents_leased_to_workers(&session_id);
+                let agent_ids = current
+                    .agents()
+                    .iter()
+                    .chain(durable_session.agents())
+                    .map(|agent| agent.id().to_owned())
+                    .collect::<BTreeSet<_>>();
+                Ok((durable_session, (current, project, workers, agent_ids)))
+            },
+        )?;
+        let room_agent_id_set: std::collections::HashSet<String> =
+            agent_id_set.iter().cloned().collect();
+        let agent_ids: Vec<String> = agent_id_set.into_iter().collect();
         // Only AFTER `session.deleted` is durably stored do we collect and mark cross-room
         // agents taken by deleting an active Room, so a failed `session.deleted` write or a stop
         // beforehand never marks or ends any agent in another Room.
@@ -1408,17 +1428,20 @@ impl KernelRuntimeState {
         } else {
             (Vec::new(), None)
         };
-        if let Some(project) = durable_project_delete.as_ref() {
-            self.append_project_durable_event("project.deleted", project)?;
-        }
+        let project_delete = durable_project_delete.as_ref().map_or(Ok(()), |project| {
+            self.append_project_durable_event("project.deleted", project)
+        });
         self.stop_managed_environment_for_session_lifecycle(&session_id)
             .await;
         for agent in owned.agent_store.get_session_agents(&session_id) {
             self.forget_agent_grants(agent.id());
         }
-        let worker_agents = self.agents_leased_to_workers(&session_id);
-        let (session, terminated_run_ids, removed_project) =
-            owned.delete_session(session_before_delete)?;
+        let super::session::DeletedSessionCleanup {
+            session,
+            terminated_run_ids,
+            removed_project,
+            cleanup_error: delete_cleanup,
+        } = owned.delete_session_completing_cleanup(session_before_delete)?;
         // Swept only now: the Room is gone, so an open that raced the delete
         // fails its own Room check instead of outliving this sweep.
         self.end_room_terminals(&session_id);
@@ -1487,6 +1510,10 @@ impl KernelRuntimeState {
             Err(_) => tracing::warn!(
                 "MP-08/MP-10/MP-11: Room deleted; observation cleanup remains fenced"
             ),
+        }
+        project_delete?;
+        if let Some(error) = delete_cleanup {
+            return Err(error);
         }
         storage_purge?;
         notification_availability?;

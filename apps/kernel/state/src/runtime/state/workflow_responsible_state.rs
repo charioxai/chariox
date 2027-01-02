@@ -513,21 +513,21 @@ impl KernelRuntimeState {
             "{RESPONSIBLE_SUBSCRIPTION_PREFIX}{:032x}",
             rand::random::<u128>()
         );
-        let trigger = self
-            .owned
-            .session_store
-            .write()
-            .create_responsible_trigger(
-                agent_room.id(),
-                agent.id(),
-                owner,
-                source.source_id.clone(),
-                subscription_id.clone(),
-                source.display_name.clone(),
-                workflow,
-                RESPONSIBLE_PROMPT_TRAILER.into(),
-                own.first().map(AgentTrigger::listener),
-            )?;
+        let (trigger, _) =
+            self.owned
+                .change_trigger(agent_room.id(), "agent_trigger_created", |sessions| {
+                    sessions.create_responsible_trigger(
+                        agent_room.id(),
+                        agent.id(),
+                        owner,
+                        source.source_id.clone(),
+                        subscription_id.clone(),
+                        source.display_name.clone(),
+                        workflow,
+                        RESPONSIBLE_PROMPT_TRAILER.into(),
+                        own.first().map(AgentTrigger::listener),
+                    )
+                })?;
         let subscription = self.agent_listener_subscription(
             subscription_id,
             &source.source_id,
@@ -541,21 +541,14 @@ impl KernelRuntimeState {
             .await;
         // The agent hears each run once: the listener it had on this source gives way, so no
         // delivery is left for routing to skip for ever.
-        let attached = match attached {
-            Ok(()) => {
-                for own in &own {
-                    self.remove_listener_trigger(agent_room.id(), own).await;
-                }
-                self.owned
-                    .persist_agent_trigger_session(agent_room.id(), "agent_trigger_created")
-                    .map(|_| ())
-            }
-            error => error,
-        };
         if let Err(error) = attached {
             self.remove_listener_trigger(agent_room.id(), &trigger)
-                .await;
+                .await?;
             return Err(error);
+        }
+        for previous in &own {
+            self.remove_listener_trigger(agent_room.id(), previous)
+                .await?;
         }
         Ok(label)
     }
@@ -594,7 +587,8 @@ impl KernelRuntimeState {
                     .into_iter()
                     .find(|s| s.subscription_id == id)
             });
-            self.remove_listener_trigger(agent_room_id, &trigger).await;
+            self.remove_listener_trigger(agent_room_id, &trigger)
+                .await?;
             if let (true, Some(listener), Some(subscription)) =
                 (agent_is_live, trigger.replaced_listener(), subscription)
             {
@@ -602,8 +596,6 @@ impl KernelRuntimeState {
                     .await?;
             }
         }
-        self.owned
-            .persist_agent_trigger_session(agent_room_id, "agent_trigger_deleted")?;
         Ok(())
     }
 
@@ -625,26 +617,27 @@ impl KernelRuntimeState {
         };
         let owner = &responsible_subscription.owner_user_id;
         let subscription_id = format!("wf_subscription_{:032x}", rand::random::<u128>());
-        let trigger = {
-            let mut store = self.owned.session_store.write();
-            let trigger = store.create_agent_notification_trigger(
-                agent_room_id,
-                responsible.agent_id(),
-                owner,
-                source.clone(),
-                subscription_id.clone(),
-                display_name.clone(),
-                Some(listener.prompt().to_owned()),
-                listener.busy_policy(),
-            )?;
-            store.update_agent_trigger(
-                agent_room_id,
-                trigger.id(),
-                None,
-                None,
-                Some(listener.enabled()),
-            )?
-        };
+        let (trigger, _) =
+            self.owned
+                .change_trigger(agent_room_id, "agent_trigger_created", |store| {
+                    let trigger = store.create_agent_notification_trigger(
+                        agent_room_id,
+                        responsible.agent_id(),
+                        owner,
+                        source.clone(),
+                        subscription_id.clone(),
+                        display_name.clone(),
+                        Some(listener.prompt().to_owned()),
+                        listener.busy_policy(),
+                    )?;
+                    store.update_agent_trigger(
+                        agent_room_id,
+                        trigger.id(),
+                        None,
+                        None,
+                        Some(listener.enabled()),
+                    )
+                })?;
         let subscription = self.agent_listener_subscription(
             subscription_id,
             source_id,
@@ -657,7 +650,8 @@ impl KernelRuntimeState {
             .subscribe_agent_notification(&self.owned.home_kernel_id(), subscription)
             .await
         {
-            self.remove_listener_trigger(agent_room_id, &trigger).await;
+            self.remove_listener_trigger(agent_room_id, &trigger)
+                .await?;
             return Err(error);
         }
         Ok(())
@@ -693,13 +687,17 @@ impl KernelRuntimeState {
     }
 
     /// Deletes a notification trigger the kernel manages and ends its subscription.
-    async fn remove_listener_trigger(&self, agent_room_id: &str, trigger: &AgentTrigger) {
-        let _ = self
-            .owned
-            .session_store
-            .write()
-            .delete_agent_trigger(agent_room_id, trigger.id());
+    async fn remove_listener_trigger(
+        &self,
+        agent_room_id: &str,
+        trigger: &AgentTrigger,
+    ) -> Result<(), DaemonError> {
+        self.owned
+            .change_trigger(agent_room_id, "agent_trigger_deleted", |sessions| {
+                sessions.delete_agent_trigger(agent_room_id, trigger.id())
+            })?;
         self.detach_deleted_notification_trigger(trigger).await;
+        Ok(())
     }
 
     /// The responsible agent was deleted: the workflows it answered for are the person's again.

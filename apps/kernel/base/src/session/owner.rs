@@ -13,6 +13,7 @@ use super::{
 #[derive(Debug, Clone)]
 pub struct SessionStateStore {
     inner: Arc<RwLock<SessionService>>,
+    pub(super) room_writers: Arc<super::room_write::RoomWriters>,
     identity: Arc<()>,
 }
 
@@ -20,6 +21,7 @@ impl SessionStateStore {
     pub fn new(sessions: SessionService) -> Self {
         Self {
             inner: Arc::new(RwLock::new(sessions)),
+            room_writers: Arc::default(),
             identity: Arc::new(()),
         }
     }

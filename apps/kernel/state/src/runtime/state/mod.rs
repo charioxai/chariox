@@ -2293,27 +2293,30 @@ impl KernelRuntimeState {
         session: &crate::session::RuntimeSession,
         reason: &'static str,
     ) -> Result<(), DaemonError> {
-        if kind == "session.deleted" {
-            self.owned
-                .durable_state_store
-                .persist_session_deleted(session, reason)?;
-            return Ok(());
-        }
         if kind == "session.updated" && reason == "workflow" {
             self.owned
                 .persist_workflow_runtime_session(session.id(), reason)?;
             return Ok(());
         }
-        let session = session.durable_runtime_snapshot();
-        self.owned.durable_state_store.append_event(
-            kind,
-            Some(session.id().to_string()),
-            serde_json::json!({
-                "session": &session,
-                "reason": reason,
-            }),
-        )?;
-        Ok(())
+        #[cfg(any(test, feature = "test-support"))]
+        if kind == "session.ended" {
+            let id = session.id();
+            self.owned
+                .session_store
+                .save_ended_room(&self.owned.durable_state_store, id, |_| {
+                    Ok((
+                        self.owned.session_end_snapshot(id)?,
+                        serde_json::json!({"reason":reason}),
+                        (),
+                    ))
+                })
+                .map(drop)?;
+            return Ok(());
+        }
+        Err(DaemonError::InternalInvariant {
+            operation: "save workflow",
+            message: format!("unexpected event {kind} for {reason}"),
+        })
     }
 
     pub async fn capability_context(

@@ -15,16 +15,32 @@ impl KernelRuntimeState {
             if availability.is_empty() {
                 continue;
             }
-            let changed = self
-                .owned
-                .session_store
-                .write()
-                .set_notification_trigger_availability(session.id(), &availability)?;
-            if changed {
-                self.owned.persist_agent_trigger_session(
-                    session.id(),
-                    "agent_trigger_source_availability",
-                )?;
+            let changed = match self.owned.session_store.write_room(
+                &self.owned.durable_state_store,
+                session.id(),
+                crate::session::RoomUpdate::Change("agent_trigger_source_availability"),
+                |sessions| {
+                    Ok(sessions
+                        .set_notification_trigger_availability(session.id(), &availability)?
+                        .then_some(()))
+                },
+                |_| Ok(()),
+            ) {
+                Ok(changed) => changed,
+                Err(
+                    DaemonError::SessionNotFound { .. }
+                    | DaemonError::SessionOperationNotAllowed {
+                        status: crate::session::SessionStatus::Ended,
+                        ..
+                    },
+                ) => continue,
+                Err(error) => return Err(error),
+            };
+            if changed.is_some() {
+                match self.owned.session_snapshot(session.id()) {
+                    Ok(_) | Err(DaemonError::SessionNotFound { .. }) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         self.sync_agent_subscription_errors()

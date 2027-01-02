@@ -156,15 +156,13 @@ impl KernelRuntimeState {
             .map(|session| session.id().to_owned())
             .collect();
         for room in rooms {
-            let changed = self
-                .owned
-                .session_store
-                .write()
-                .key_guessable_agent_addresses(&room);
-            if changed.is_ok() {
-                let _ = self
-                    .owned
-                    .persist_agent_trigger_session(&room, "agent_trigger_address_keyed");
+            if let Err(error) =
+                self.owned
+                    .change_trigger(&room, "agent_trigger_address_keyed", |sessions| {
+                        sessions.key_guessable_agent_addresses(&room)
+                    })
+            {
+                tracing::warn!(%error, "could not save the new trigger address");
             }
         }
     }
@@ -232,30 +230,29 @@ impl KernelRuntimeState {
             {
                 Ok(()) => {
                     // Asked of the copy first: nearly always there is nothing to write.
-                    if trigger.clone().mark_gateway_started()
-                        && self
-                            .owned
-                            .session_store
-                            .write()
-                            .mark_agent_gateway_started(&session_id, trigger.id())
-                            .unwrap_or(false)
-                    {
-                        let _ = self.owned.persist_agent_trigger_session(
+                    if trigger.clone().mark_gateway_started() {
+                        let _ = self.owned.change_trigger(
                             &session_id,
                             "agent_trigger_gateway_started",
+                            |sessions| {
+                                sessions.mark_agent_gateway_started(&session_id, trigger.id())
+                            },
                         );
                     }
                 }
                 Err(error) => {
-                    let _ = self.owned.session_store.write().mark_agent_gateway_failed(
+                    let _ = self.owned.change_trigger(
                         &session_id,
-                        trigger.id(),
-                        crate::session::unix_epoch_ms(),
-                        error.to_string(),
+                        "agent_trigger_gateway_failed",
+                        |sessions| {
+                            sessions.mark_agent_gateway_failed(
+                                &session_id,
+                                trigger.id(),
+                                crate::session::unix_epoch_ms(),
+                                error.to_string(),
+                            )
+                        },
                     );
-                    let _ = self
-                        .owned
-                        .persist_agent_trigger_session(&session_id, "agent_trigger_gateway_failed");
                 }
             }
         }

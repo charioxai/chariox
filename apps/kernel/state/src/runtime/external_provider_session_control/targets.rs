@@ -622,22 +622,16 @@ pub fn persist_external_import_metadata(
     agent_id: &str,
     import: ExternalProviderImportMetadata,
 ) -> Result<AgentInstance, DaemonError> {
-    let session = app
-        .sessions_mut()
-        .upsert_external_provider_import(session_id, import.clone())?;
-    let agent = app
-        .agents()
-        .set_external_provider_import(agent_id, Some(import.clone()))?;
-    app.durable_state_store().append_event(
-        "session.updated",
-        Some(session.id().to_string()),
-        serde_json::json!({ "session": &session }),
+    app.session_state_store().write_room(
+        &app.durable_state_store(),
+        session_id,
+        crate::session::RoomUpdate::Import(app.agents(), agent_id, &import),
+        |sessions| {
+            sessions.upsert_external_provider_import(session_id, import.clone())?;
+            Ok(Some(()))
+        },
+        |_| Ok(()),
     )?;
-    app.durable_state_store().append_event(
-        "agent.updated",
-        Some(agent.id().to_string()),
-        serde_json::json!({ "agent": &agent }),
-    )?;
-    let _ = crate::app::KernelSessionReadService::new(app).session_snapshot(session.id())?;
-    Ok(agent)
+    crate::app::KernelSessionReadService::new(app).session_snapshot(session_id)?;
+    app.agents().get_agent(agent_id)
 }

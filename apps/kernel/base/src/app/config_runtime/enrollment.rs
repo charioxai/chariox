@@ -46,90 +46,117 @@ impl DaemonApp {
         owner: &str,
         order: Option<i64>,
     ) -> Result<Option<DaemonError>, DaemonError> {
-        let mut enrollments = Vec::with_capacity(accounts.len());
-        let mut owned_rooms = BTreeSet::new();
-        let mut room_cards = Vec::new();
-        let mut sessions = self.sessions.write();
-        for old in accounts {
-            let mut enrollment = OwnerEnrollment::new(old, owner);
-            for mut project in sessions.durable_projects() {
-                if project.owner_user_id() == old {
-                    project.change_owner(old, owner);
-                    enrollment.projects.push(project);
-                }
-            }
-            enrollments.push(enrollment);
-        }
-        for mut session in sessions.list_all_sessions() {
-            if session.host_daemon_id() != self.config.daemon_id {
-                continue;
-            }
-            let moving = accounts
-                .iter()
-                .position(|old| old == session.owner_user_id());
-            if let Some(index) = moving {
-                let old = &accounts[index];
-                let mut agents = self.agents.get_session_agents(session.id());
-                agents.retain(|agent| agent.owner_user_id() == old);
-                for agent in &mut agents {
-                    agent.set_owner_user_id(owner);
-                }
-                session.change_owner(old, owner);
-                enrollments[index].rooms.push(EnrolledRoom {
-                    session: session.clone(),
-                    agents,
-                });
-            }
-            if session.owner_user_id() == owner {
-                owned_rooms.insert(session.id().to_owned());
-                room_cards.extend(
-                    session
-                        .named_active_interactions()
+        let ids = self
+            .sessions
+            .list_all_sessions()
+            .into_iter()
+            .filter(|room| {
+                room.host_daemon_id() == self.config.daemon_id
+                    && accounts
                         .iter()
-                        .map(|question| question.id().to_owned()),
-                );
-            }
-        }
-        for enrollment in &mut enrollments {
-            enrollment.owned_rooms.clone_from(&owned_rooms);
-            enrollment.room_cards.clone_from(&room_cards);
-        }
-        let enrollments = self.durable_state.enroll_owners(enrollments, order)?;
-        // Memory follows only what is stored: after a refused write nothing has moved.
-        let mut first_error = None;
-        let mut updated = Vec::new();
-        for enrollment in enrollments {
-            sessions.restore_projects(enrollment.projects);
-            for EnrolledRoom { session, agents } in enrollment.rooms {
-                // An agent may have changed since it was read: only its owner is set.
-                for agent in agents {
-                    let followed = self.agents.enroll_agent_owner(
-                        &self.durable_state,
-                        &enrollment.old,
-                        &agent,
-                    );
-                    first_error = first_error.or(followed.err());
-                }
-                // Only the first sign-in happens while something runs; accounts are joined
-                // at a start, before the first run and the first client.
-                if enrollment.old == DEFAULT_LOCAL_USER_ID {
-                    let runs = self
-                        .providers
-                        .write()
-                        .enroll_local_run_owner(session.id(), owner);
-                    match runs {
-                        Ok(runs) => runs
-                            .into_iter()
-                            .for_each(|run| self.update_provider_run_projection(run)),
-                        Err(error) => first_error = first_error.or(Some(error)),
+                        .any(|account| account == room.owner_user_id())
+            })
+            .map(|room| room.id().to_owned())
+            .collect::<BTreeSet<_>>();
+        let (first_error, updated) = self.sessions.with_room_writers(&ids, || {
+            let mut enrollments = Vec::with_capacity(accounts.len());
+            let mut owned_rooms = BTreeSet::new();
+            let mut room_cards = Vec::new();
+            let sessions = self.sessions.read();
+            for old in accounts {
+                let mut enrollment = OwnerEnrollment::new(old, owner);
+                for mut project in sessions.durable_projects() {
+                    if project.owner_user_id() == old {
+                        project.change_owner(old, owner);
+                        enrollment.projects.push(project);
                     }
-                    self.attachments
-                        .write()
-                        .enroll_local_session_owner(session.id(), owner);
                 }
-                updated.push(sessions.restore_session(session));
+                enrollments.push(enrollment);
             }
-        }
+            for mut session in sessions.list_all_sessions() {
+                if session.host_daemon_id() != self.config.daemon_id {
+                    continue;
+                }
+                let moving = accounts
+                    .iter()
+                    .position(|old| old == session.owner_user_id());
+                if let Some(index) = moving {
+                    if !ids.contains(session.id()) {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "change owners",
+                            message: "A Room was created during sign-in. Please try again.".into(),
+                        });
+                    }
+                    let old = &accounts[index];
+                    let mut agents = self.agents.get_session_agents(session.id());
+                    agents.retain(|agent| agent.owner_user_id() == old);
+                    for agent in &mut agents {
+                        agent.set_owner_user_id(owner);
+                    }
+                    session.change_owner(old, owner);
+                    enrollments[index].rooms.push(EnrolledRoom {
+                        session: session.clone(),
+                        agents,
+                    });
+                }
+                if session.owner_user_id() == owner {
+                    owned_rooms.insert(session.id().to_owned());
+                    room_cards.extend(
+                        session
+                            .named_active_interactions()
+                            .iter()
+                            .map(|question| question.id().to_owned()),
+                    );
+                }
+            }
+            for enrollment in &mut enrollments {
+                enrollment.owned_rooms.clone_from(&owned_rooms);
+                enrollment.room_cards.clone_from(&room_cards);
+            }
+            drop(sessions);
+            let _publication = self.sessions.begin_room_publication(&self.durable_state);
+            let enrollments = self.durable_state.enroll_owners(enrollments, order)?;
+            // Memory follows only what is stored: after a refused write nothing has moved.
+            let mut first_error = None;
+            let mut updated = Vec::new();
+            for enrollment in enrollments {
+                self.sessions.restore_projects(enrollment.projects);
+                for EnrolledRoom { session, agents } in enrollment.rooms {
+                    // An agent may have changed since it was read: only its owner is set.
+                    for agent in agents {
+                        let followed = self.agents.enroll_agent_owner(
+                            &self.durable_state,
+                            &enrollment.old,
+                            &agent,
+                        );
+                        first_error = first_error.or(followed.err());
+                    }
+                    // Only the first sign-in happens while something runs; accounts are joined
+                    // at a start, before the first run and the first client.
+                    if enrollment.old == DEFAULT_LOCAL_USER_ID {
+                        let runs = self
+                            .providers
+                            .write()
+                            .enroll_local_run_owner(session.id(), owner);
+                        match runs {
+                            Ok(runs) => runs
+                                .into_iter()
+                                .for_each(|run| self.update_provider_run_projection(run)),
+                            Err(error) => first_error = first_error.or(Some(error)),
+                        }
+                        self.attachments
+                            .write()
+                            .enroll_local_session_owner(session.id(), owner);
+                    }
+                    let mut sessions = self.sessions.write();
+                    let mut live = sessions.get_session(session.id())?;
+                    live.change_owner(&enrollment.old, owner);
+                    updated.push(sessions.restore_session(live));
+                }
+            }
+            Ok((first_error, updated))
+        })?;
+        let sessions = self.sessions.read();
         // Every Room of the owner, not only those above: an earlier kernel left their tasks behind.
         let rooms = sessions
             .list_all_sessions()

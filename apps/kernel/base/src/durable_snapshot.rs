@@ -307,14 +307,30 @@ impl DurableSnapshotScheduler {
             });
         }
 
-        let mut checkpoint_sequence = tail.latest_sequence;
+        let mut checkpoint_sequence = self
+            .sessions
+            .wait_for_room_publications_through(tail.latest_sequence);
+        if checkpoint_sequence <= checkpoint_marker.sequence {
+            return Ok(DurableSnapshotTickOutcome {
+                latest_event_sequence: tail.latest_sequence,
+                previous_checkpoint_sequence: checkpoint_marker.sequence,
+                tail_event_count: tail.event_count,
+                tail_bytes: tail.encoded_bytes,
+                wrote_snapshot: false,
+            });
+        }
         self.write_checkpoint(checkpoint_sequence)?;
         let post_checkpoint_tail = self
             .durable_state
             .event_tail_statistics(checkpoint_sequence)?;
         if post_checkpoint_tail.encoded_bytes > self.policy.hard_tail_byte_limit {
-            checkpoint_sequence = post_checkpoint_tail.latest_sequence;
-            self.write_checkpoint(checkpoint_sequence)?;
+            let next_checkpoint_sequence = self
+                .sessions
+                .wait_for_room_publications_through(post_checkpoint_tail.latest_sequence);
+            if next_checkpoint_sequence > checkpoint_sequence {
+                checkpoint_sequence = next_checkpoint_sequence;
+                self.write_checkpoint(checkpoint_sequence)?;
+            }
             let remaining = self
                 .durable_state
                 .event_tail_statistics(checkpoint_sequence)?;

@@ -591,31 +591,31 @@ impl KernelRuntimeOwnedState {
             publication,
             Some(source_snapshot),
         )?;
-        let session = self.session_snapshot_without_projection_update(&session_id)?;
-        // Workflow hot-state writes do not create durable sessions or agents.
-        // Commit their creation together before accepting the materialization;
-        // a retry after a crash can then recover the same runtime identity.
-        if let Err(error) = self.durable_state_store.append_event(
-            "workflow.publication.materialized",
-            Some(session_id.clone()),
-            serde_json::json!({ "session": &session }),
+        // The materialization event creates the hidden Room and its agents together.
+        let session = match self.session_store.save_materialized_room(
+            &self.durable_state_store,
+            &session_id,
+            || self.session_snapshot_without_projection_update(&session_id),
         ) {
-            for agent in self
-                .agent_store
-                .list_agents()
-                .iter()
-                .filter(|a| a.session_id() == session_id)
-            {
-                self.forget_leased_computer_grant(agent.id());
+            Ok(session) => session,
+            Err(error) => {
+                for agent in self
+                    .agent_store
+                    .list_agents()
+                    .iter()
+                    .filter(|a| a.session_id() == session_id)
+                {
+                    self.forget_leased_computer_grant(agent.id());
+                }
+                self.agent_store.remove_session_agents(&session_id);
+                let _ = self
+                    .session_store
+                    .write()
+                    .delete_session_with_project_cleanup(&session_id);
+                self.session_projection.remove(&session_id);
+                return Err(error);
             }
-            self.agent_store.remove_session_agents(&session_id);
-            let _ = self
-                .session_store
-                .write()
-                .delete_session_with_project_cleanup(&session_id);
-            self.session_projection.remove(&session_id);
-            return Err(error);
-        }
+        };
         Ok(LocalDaemonResponse::WorkflowPublicationMaterialized {
             publication_id: request.publication_id,
             session,

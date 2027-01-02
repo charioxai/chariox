@@ -293,9 +293,12 @@ impl SessionService {
             + 1;
         loop {
             let alias = format!("{base}-{number}");
-            if self.store.visible_non_ended_sessions().all(|session| {
-                session.workspace_id() != workspace_id || session.alias() != Some(alias.as_str())
-            }) {
+            if self.check_pending_alias(workspace_id, &alias).is_ok()
+                && self.store.visible_non_ended_sessions().all(|session| {
+                    session.workspace_id() != workspace_id
+                        || session.alias() != Some(alias.as_str())
+                })
+            {
                 return alias;
             }
             number += 1;

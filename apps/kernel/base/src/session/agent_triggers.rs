@@ -647,6 +647,16 @@ impl AgentTrigger {
         self.schedule_next_run(now_ms, 1);
     }
 
+    /// Releases this firing's in-memory claim when durable settlement fails,
+    /// deferring a schedule past `now_ms` so the same occurrence is not re-fired at once.
+    pub fn release_dispatch_claim(&mut self, generation: u64, now_ms: u64) -> bool {
+        if !self.dispatch_in_flight || self.dispatch_generation != generation {
+            return false;
+        }
+        self.defer_dispatch(now_ms);
+        true
+    }
+
     pub fn mark_coalesced(&mut self, now_ms: u64) {
         self.dispatch_in_flight = false;
         self.coalesced = self.coalesced.saturating_add(1);
@@ -790,6 +800,46 @@ fn new_address_key() -> String {
 pub struct AgentTriggers(pub Vec<AgentTrigger>);
 
 impl AgentTriggers {
+    pub(super) fn install_update(&mut self, before: &Self, next: Self) {
+        self.0.retain(|live| {
+            !before.0.iter().any(|old| old.id == live.id)
+                || next.0.iter().any(|new| new.id == live.id)
+        });
+        for mut trigger in next.0 {
+            let old = before.0.iter().find(|old| old.id == trigger.id);
+            if old == Some(&trigger) {
+                continue;
+            }
+            if let Some(live) = self.0.iter_mut().find(|live| live.id == trigger.id) {
+                if !trigger.enabled {
+                    // A disabled trigger never holds an in-flight claim. Advance
+                    // past any claim taken during the save so that firing skips.
+                    trigger.dispatch_in_flight = false;
+                    if old.is_some_and(|old| old.enabled) || live.dispatch_in_flight {
+                        trigger.dispatch_generation = live.dispatch_generation.wrapping_add(1);
+                    } else {
+                        trigger.dispatch_generation = live.dispatch_generation;
+                    }
+                } else {
+                    let touched_claim = old.is_none_or(|old| {
+                        old.dispatch_in_flight != trigger.dispatch_in_flight
+                            || old.dispatch_generation != trigger.dispatch_generation
+                    });
+                    if !touched_claim
+                        || old
+                            .is_some_and(|old| old.dispatch_generation != live.dispatch_generation)
+                    {
+                        trigger.dispatch_generation = live.dispatch_generation;
+                        trigger.dispatch_in_flight = live.dispatch_in_flight;
+                    }
+                }
+                *live = trigger;
+            } else if old.is_none() {
+                self.0.push(trigger);
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
