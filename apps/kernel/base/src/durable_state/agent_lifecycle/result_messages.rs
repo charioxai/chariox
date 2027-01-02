@@ -64,43 +64,14 @@ impl DurableKernelStateStore {
 }
 
 pub(super) fn already_sent(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonError> {
-    // Only an urgent delivery at the end of this turn can stand in for
-    // its result. Compare arrival and finish on the receiving clock.
+    // Only an urgent delivery at the end of a local turn (where post-message tools/work are
+    // observable on this kernel) can stand in for its result. Cross-kernel peer events cannot
+    // observe sender-side work after the message, so they are never silenced here.
+    if e.kind == "peer_event" && e.source_id.contains('/') {
+        return Ok(false);
+    }
     let now = sql_integer(crate::session::unix_epoch_ms())?;
     let since = now.saturating_sub(MESSAGE_WINDOW_MS);
-    if e.kind == "peer_event" && e.source_id.contains('/') {
-        let mut parts = e.source_id.splitn(3, '/');
-        let (Some(kernel), Some(room), Some(agent), Some(prompt)) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            e.payload["turn"]["turn_ref"].as_str(),
-        ) else {
-            return Ok(false);
-        };
-        return tx
-            .query_row(
-                "SELECT EXISTS(
-            SELECT 1 FROM agent_inbox JOIN agent_result_messages USING(sequence)
-            WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND json_valid(payload) AND json_extract(payload,'$.kind')='message'
-            AND json_extract(payload,'$.payload.sender_room_id')=?4
-            AND json_extract(payload,'$.payload.sender_prompt_id')=?5
-            AND json_extract(payload,'$.urgent')=1
-            AND json_extract(payload,'$.arrived_at_ms') BETWEEN ?6 AND ?7
-            AND json_extract(payload,'$.state') NOT IN ('failed','expired'))",
-                params![
-                    e.room_id,
-                    e.agent_id,
-                    format!("peer:{kernel}:{agent}"),
-                    room,
-                    prompt,
-                    since,
-                    now
-                ],
-                |r| r.get(0),
-            )
-            .map_err(sql);
-    }
     let Some(task) = e.payload["child_task_id"].as_str() else {
         return Ok(false);
     };

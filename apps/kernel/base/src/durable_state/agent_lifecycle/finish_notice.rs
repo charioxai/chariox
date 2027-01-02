@@ -61,9 +61,9 @@ fn waits_for_peer(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonEr
     tx.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM agent_registrations r JOIN agent_tasks t ON t.task_id=r.task_id
-            JOIN json_each(t.payload,'$.wait.registration_ids') w ON w.value=r.id
+            JOIN json_each(CASE WHEN json_valid(t.payload) THEN t.payload END,'$.wait.registration_ids') w ON w.value=r.id
             WHERE r.source_id=?1 AND t.room_id=?2 AND t.agent_id=?3
-              AND t.state IN ('working','waiting') AND json_extract(r.payload,'$.peer')=1)",
+              AND t.state IN ('working','waiting') AND json_valid(r.payload) AND json_extract(r.payload,'$.peer')=1)",
         params![e.source_id, e.room_id, e.agent_id],
         |row| row.get(0),
     )

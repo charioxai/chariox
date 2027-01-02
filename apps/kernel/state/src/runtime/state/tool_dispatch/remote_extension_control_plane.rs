@@ -283,6 +283,20 @@ impl KernelRuntimeState {
         }
     }
 
+    pub(super) fn note_forwarded_tool_continued_after_message(
+        &self,
+        leased_agent_id: &str,
+        worker_provider_run_id: &str,
+    ) -> Result<(), DaemonError> {
+        let projected_run = crate::provider::projected_leased_provider_run_id(
+            leased_agent_id,
+            worker_provider_run_id,
+        );
+        self.owned
+            .durable_state_store
+            .continued_after_message(&projected_run, |_| Ok(true))
+    }
+
     pub async fn dispatch_forwarded_meta_runtime_tool_call(
         &self,
         context: crate::transport::relay_peer::RemoteWorkspaceLiveSyncContext,
@@ -295,6 +309,10 @@ impl KernelRuntimeState {
         self.pause_forwarded_meta_request_before_dispatch_for_test();
         self.with_app_side_effect(|_| self.authorize_forwarded_workspace_context(&context))
             .await?;
+        self.note_forwarded_tool_continued_after_message(
+            &context.leased_agent_id,
+            &context.worker_provider_run_id,
+        )?;
         if crate::transport::runtime_tools::canonical_credential_tool_name(&tool_name)
             == Some(crate::transport::runtime_tools::REQUEST_POPUP_TOOL)
         {
@@ -516,6 +534,14 @@ impl KernelRuntimeState {
     > {
         self.with_app_side_effect(|_| {
             self.authorize_forwarded_capability_tool_context(&context, &tool_name)?;
+            if crate::transport::runtime_tools::canonical_agent_messaging_tool_name(&tool_name)
+                != Some(crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL)
+            {
+                self.note_forwarded_tool_continued_after_message(
+                    &context.leased_agent_id,
+                    &context.worker_provider_run_id,
+                )?;
+            }
             // Agent messages retain the exact home-turn origin contract.
             if (crate::transport::runtime_tools::canonical_agent_messaging_tool_name(&tool_name)
                 == Some(crate::transport::runtime_tools::SEND_AGENT_MESSAGE_TOOL)

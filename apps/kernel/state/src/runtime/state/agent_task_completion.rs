@@ -228,6 +228,34 @@ impl KernelRuntimeState {
         store.agent_task_terminal_recorded(child)
     }
 
+    fn note_continued_after_message_on_success(
+        &self,
+        task: &AgentTaskExecution,
+        success: bool,
+    ) -> Result<(), DaemonError> {
+        if let Some(run) = task.provider_run_id.as_deref().filter(|_| success) {
+            self.owned
+                .durable_state_store
+                .continued_after_message(run, |arrived| {
+                    let entries = self
+                        .owned
+                        .operational_history_store
+                        .load_prompt_turn_history_entries(
+                            &task.room_id,
+                            &task.agent_id,
+                            &task.prompt_id,
+                        )?;
+                    Ok(super::agent_task_projection::worked_after_message(
+                        &entries,
+                        &task.prompt_id,
+                        run,
+                        arrived,
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
     /// Row 777: tells the parent that `task` is finished while work its turn left running goes
     /// on. The task's sources are recorded when that work ends (`publish_agent_task_completion`),
     /// and that receipt reaches the parent already handled.
@@ -244,6 +272,7 @@ impl KernelRuntimeState {
         };
         let failure = failure.or(recovered.as_ref());
         let (success, answer) = self.task_source_answer(task, failure, public_answer.as_ref());
+        self.note_continued_after_message_on_success(task, success)?;
         self.report_peer_end(task, success, answer, success)?;
         self.publish_to_parent_once(task, failure, public_answer.as_ref(), None)
             .await
@@ -277,6 +306,7 @@ impl KernelRuntimeState {
         success: bool,
         public_answer: Option<serde_json::Value>,
     ) -> Result<(), DaemonError> {
+        self.note_continued_after_message_on_success(task, success)?;
         self.report_peer_end(task, success, public_answer, false)
     }
 
@@ -382,26 +412,7 @@ impl KernelRuntimeState {
         let failure = failure.or(recovered.as_ref());
         let (success, source_answer) =
             self.task_source_answer(task, failure, public_answer.as_ref());
-        if let Some(run) = task.provider_run_id.as_deref().filter(|_| success) {
-            self.owned
-                .durable_state_store
-                .continued_after_message(run, |arrived| {
-                    let entries = self
-                        .owned
-                        .operational_history_store
-                        .load_prompt_turn_history_entries(
-                            &task.room_id,
-                            &task.agent_id,
-                            &task.prompt_id,
-                        )?;
-                    Ok(super::agent_task_projection::worked_after_message(
-                        &entries,
-                        &task.prompt_id,
-                        run,
-                        arrived,
-                    ))
-                })?;
-        }
+        self.note_continued_after_message_on_success(task, success)?;
         let other_unfinished = self
             .owned
             .durable_state_store

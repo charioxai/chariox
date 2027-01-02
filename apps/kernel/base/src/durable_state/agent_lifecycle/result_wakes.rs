@@ -376,7 +376,9 @@ fn first_assignment_keeps_its_choice_when_a_queued_turn_starts_after_restart() {
 }
 
 #[test]
-fn a_peer_result_sent_by_message_is_not_a_second_wake() {
+fn a_cross_kernel_peer_result_is_not_silenced_by_prior_urgent_message() {
+    // The receiving kernel cannot observe whether a remote peer ran further tools or work after
+    // sending an urgent message, so cross-kernel peer_event results must never be silenced here.
     let f = tests::Fixture::new();
     let mut message = occurrence(
         ROOM,
@@ -399,13 +401,56 @@ fn a_peer_result_sent_by_message_is_not_a_second_wake() {
             json!({"success":success,"turn":{"agent_id":"elm","turn_ref":prompt}}),
         )
     };
-    record(&f.store, finish("orchard", "pick", true));
-    assert!(front(&f.store).is_none());
+    let same = record(&f.store, finish("orchard", "pick", true));
+    assert_eq!(front(&f.store), Some(same.clone()));
+    handled(&f.store, &same);
     let other = record(&f.store, finish("market", "pick", true));
     assert_eq!(front(&f.store), Some(other.clone()));
     handled(&f.store, &other);
     let later = record(&f.store, finish("orchard", "send", true));
     assert_eq!(front(&f.store), Some(later));
+}
+
+#[test]
+fn waits_for_peer_ignores_corrupt_task_and_registration_json_rows() {
+    let f = tests::Fixture::new();
+    f.begin("p");
+    // Plant corrupt JSON in both agent_tasks and agent_registrations for the same agent,
+    // including a valid waiting task pointing at a corrupt registration so json_valid(r.payload)
+    // is also exercised.
+    let db = rusqlite::Connection::open(f.root.join("state.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO agent_tasks(task_id, room_id, agent_id, prompt_id, payload)
+         VALUES ('corrupt-task', ?1, ?2, 'corrupt-prompt', '{bad json')",
+        rusqlite::params![ROOM, LEAD],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO agent_tasks(task_id, room_id, agent_id, prompt_id, payload)
+         VALUES ('waiting-task', ?1, ?2, 'waiting-prompt',
+                 '{\"state\":\"waiting\",\"wait\":{\"registration_ids\":[\"corrupt-reg\"]}}')",
+        rusqlite::params![ROOM, LEAD],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO agent_registrations(id, task_id, payload)
+         VALUES ('corrupt-reg', 'waiting-task', '{bad json')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let finish = occurrence(
+        ROOM,
+        LEAD,
+        "south/orchard/elm",
+        "task-terminal-corrupt-check",
+        "peer_event",
+        json!({"success":true,"turn":{"agent_id":"elm","turn_ref":"pick"}}),
+    );
+    // Must not fail with SQLite malformed JSON; healthy peer_event admission still succeeds.
+    let row = record(&f.store, finish);
+    assert_eq!(front(&f.store), Some(row));
 }
 
 #[test]

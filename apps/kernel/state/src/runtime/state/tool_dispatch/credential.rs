@@ -689,6 +689,10 @@ impl KernelRuntimeState {
         arguments: serde_json::Value,
     ) -> Result<crate::transport::runtime_tools::RuntimeToolResult, DaemonError> {
         let agent = self.authorize_home_credential_context(&context)?;
+        self.note_forwarded_tool_continued_after_message(
+            &context.leased_agent_id,
+            &context.worker_provider_run_id,
+        )?;
         match tool_name.as_str() {
             crate::transport::runtime_tools::HTTP_REQUEST_TOOL => {
                 let args = serde_json::from_value::<crate::transport::runtime_tools::HttpRequestArgs>(arguments)
