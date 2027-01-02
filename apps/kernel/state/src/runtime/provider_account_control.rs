@@ -559,15 +559,19 @@ fn apply_completed_provider_account_removals(
                 tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not move agents off finalized removed account");
             }
         }
-        let _ = runtime_state.durable_state_store().clear_usage_alert_rule(
+        if let Err(error) = runtime_state.durable_state_store().clear_usage_alert_rule(
             &entry.owner,
             crate::local::UsageAlertTarget::Account {
                 provider: entry.provider.clone(),
                 profile_id: entry.profile_id.clone(),
             },
-        );
+        ) {
+            tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not clear usage alert rule for finalized removed account");
+        }
         if let Some(profile) = entry.profile.as_ref() {
-            let _ = runtime_state.clear_provider_account_sign_in_notice(profile);
+            if let Err(error) = runtime_state.clear_provider_account_sign_in_notice(profile) {
+                tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not clear sign-in notice for finalized removed account");
+            }
         }
     }
 }
@@ -596,11 +600,36 @@ pub fn finalize_due_provider_account_removals_on_bootstrap(runtime_state: &Kerne
     }
 }
 
-/// Finalizes all pending local provider account removals whose Undo window has expired at `now_ms`.
-pub async fn finalize_due_provider_account_removals_at(
+const FINALIZER_RETRY_BASE_MS: u64 = 1_000;
+const FINALIZER_RETRY_MAX_MS: u64 = 30_000;
+
+fn next_finalizer_retry_backoff_ms(prev_ms: u64) -> u64 {
+    if prev_ms == 0 {
+        FINALIZER_RETRY_BASE_MS
+    } else {
+        prev_ms.saturating_mul(2).min(FINALIZER_RETRY_MAX_MS)
+    }
+}
+
+fn finalizer_wait_ms(
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+    had_error: bool,
+    retry_backoff_ms: u64,
+) -> Option<u64> {
+    let deadline_ms = deadline_ms?;
+    let remaining = deadline_ms.saturating_sub(now_ms);
+    if had_error || remaining == 0 {
+        Some(retry_backoff_ms.max(FINALIZER_RETRY_BASE_MS))
+    } else {
+        Some(remaining)
+    }
+}
+
+async fn finalize_due_provider_account_removals_with_status(
     runtime_state: &KernelRuntimeState,
     now_ms: u64,
-) -> Result<usize, DaemonError> {
+) -> Result<(usize, bool), DaemonError> {
     let registry = runtime_state.provider_account_profile_registry().clone();
     let config = runtime_state.config_snapshot().await;
     let (completed, failure) = tokio::task::spawn_blocking(move || {
@@ -611,6 +640,7 @@ pub async fn finalize_due_provider_account_removals_at(
         operation: "finalize pending provider account removals",
         message: error.to_string(),
     })??;
+    let had_failure = failure.is_some();
     if let Some(error) = failure {
         tracing::warn!(%error, "A removed account still needs local cleanup");
     }
@@ -622,6 +652,16 @@ pub async fn finalize_due_provider_account_removals_at(
             .await;
         runtime_state.record_room_list_change();
     }
+    Ok((count, had_failure))
+}
+
+/// Finalizes all pending local provider account removals whose Undo window has expired at `now_ms`.
+pub async fn finalize_due_provider_account_removals_at(
+    runtime_state: &KernelRuntimeState,
+    now_ms: u64,
+) -> Result<usize, DaemonError> {
+    let (count, _) =
+        finalize_due_provider_account_removals_with_status(runtime_state, now_ms).await?;
     Ok(count)
 }
 
@@ -629,22 +669,39 @@ pub async fn finalize_due_provider_account_removals_at(
 /// staged), finalizing due removals without polling while idle.
 pub async fn run_provider_account_removal_finalizer(runtime_state: KernelRuntimeState) {
     let registry = runtime_state.provider_account_profile_registry().clone();
+    let mut retry_backoff_ms = 0_u64;
     loop {
         let now_ms = crate::session::unix_epoch_ms();
-        if let Err(error) = finalize_due_provider_account_removals_at(&runtime_state, now_ms).await
+        let had_error = match finalize_due_provider_account_removals_with_status(
+            &runtime_state,
+            now_ms,
+        )
+        .await
         {
-            tracing::warn!(%error, "Pending provider account removal finalizer failed");
-        }
-        let notified = registry.wait_for_pending_removal_change();
+            Ok((_, had_failure)) => had_failure,
+            Err(error) => {
+                tracing::warn!(%error, "Pending provider account removal finalizer failed");
+                true
+            }
+        };
+        let notified = registry.pending_removal_change_notified();
         tokio::pin!(notified);
-        let Some(deadline_ms) = registry.next_pending_removal_deadline_ms() else {
+        // Register the waiter before inspecting deadlines so a concurrent begin_undoable_local_removal
+        // notify_waiters() cannot be missed between reading the deadline and awaiting.
+        notified.as_mut().enable();
+        let deadline_ms = registry.next_pending_removal_deadline_ms();
+        let after_ms = crate::session::unix_epoch_ms();
+        let overdue_remaining = deadline_ms.is_some_and(|d| d <= after_ms);
+        if had_error || overdue_remaining {
+            retry_backoff_ms = next_finalizer_retry_backoff_ms(retry_backoff_ms);
+        } else {
+            retry_backoff_ms = 0;
+        }
+        let Some(wait_ms) = finalizer_wait_ms(deadline_ms, after_ms, had_error, retry_backoff_ms)
+        else {
             notified.await;
             continue;
         };
-        let wait_ms = deadline_ms.saturating_sub(crate::session::unix_epoch_ms());
-        if wait_ms == 0 {
-            continue;
-        }
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
             _ = &mut notified => {}
@@ -1077,5 +1134,31 @@ mod tests {
             &profile.profile_id,
         ));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row2952_finalizer_backoff_prevents_zero_ms_spin_on_error_or_overdue() {
+        use super::{
+            finalizer_wait_ms, next_finalizer_retry_backoff_ms, FINALIZER_RETRY_BASE_MS,
+            FINALIZER_RETRY_MAX_MS,
+        };
+        // Normal future deadline with no error waits exact remaining duration.
+        assert_eq!(finalizer_wait_ms(Some(10_500), 10_000, false, 0), Some(500));
+        assert_eq!(finalizer_wait_ms(None, 10_000, false, 0), None);
+        // Past deadline (wait_ms == 0) or error uses bounded non-zero retry backoff.
+        let b1 = next_finalizer_retry_backoff_ms(0);
+        assert_eq!(b1, FINALIZER_RETRY_BASE_MS);
+        assert_eq!(
+            finalizer_wait_ms(Some(9_000), 10_000, false, b1),
+            Some(FINALIZER_RETRY_BASE_MS)
+        );
+        let b2 = next_finalizer_retry_backoff_ms(b1);
+        assert_eq!(b2, FINALIZER_RETRY_BASE_MS * 2);
+        assert_eq!(finalizer_wait_ms(Some(10_500), 10_000, true, b2), Some(b2));
+        // Backoff caps cleanly at FINALIZER_RETRY_MAX_MS.
+        assert_eq!(
+            next_finalizer_retry_backoff_ms(FINALIZER_RETRY_MAX_MS),
+            FINALIZER_RETRY_MAX_MS
+        );
     }
 }

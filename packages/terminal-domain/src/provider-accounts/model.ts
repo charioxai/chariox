@@ -93,14 +93,21 @@ export class ProviderAccountsModel {
       if (!this.closed) {
         this.state.update(state => ({
           ...state,
+          providers: removeLocally(state.providers, account),
           pendingRemovals: [...state.pendingRemovals.filter(entry => entry.removalId !== view.removalId), view],
         }))
       }
       return view
     })
+    if (pending) {
+      // Do not block closing the dialog on ListProviderAccountProfiles (which can wait on stale usage);
+      // reconcile in the background while the Undo row is already visible.
+      void this.refresh().catch(() => {})
+      return pending
+    }
     try { await this.refresh() }
     catch { throw new ProviderAccountActionError("Account removed. Reopen Accounts to see the updated list.") }
-    return pending
+    return null
   }
 
   async undoRemove(removalId: string): Promise<void> {
@@ -227,4 +234,9 @@ function chooseLocally(providers: ProviderAccountsState["providers"], account: P
 }
 function renameLocally(providers: ProviderAccountsState["providers"], account: ProviderAccountIdentity, label: string): ProviderAccountsState["providers"] {
   return providers.map(group => group.provider !== account.provider ? group : { ...group, accounts: group.accounts.map(entry => entry.identity.profile_id === account.profile_id ? { ...entry, identity: { ...entry.identity, label } } : entry).sort((left, right) => Number(right.chosen) - Number(left.chosen) || left.identity.label.localeCompare(right.identity.label)) })
+}
+function removeLocally(providers: ProviderAccountsState["providers"], account: ProviderAccountIdentity): ProviderAccountsState["providers"] {
+  return providers
+    .map(group => group.provider !== account.provider ? group : { ...group, accounts: group.accounts.filter(entry => entry.identity.profile_id !== account.profile_id) })
+    .filter(group => group.accounts.length > 0)
 }

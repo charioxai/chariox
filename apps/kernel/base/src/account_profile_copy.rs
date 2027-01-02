@@ -212,13 +212,17 @@ fn unique_automatic_profile_label(
     desired: &str,
     exclude_index: Option<usize>,
 ) -> String {
+    let excluded_profile_id = exclude_index
+        .and_then(|idx| document.profiles.get(idx))
+        .map(|stored| stored.public.profile_id.as_str())
+        .unwrap_or("");
     let taken = |candidate: &str| {
         document.profiles.iter().enumerate().any(|(idx, stored)| {
             exclude_index != Some(idx)
                 && stored.public.owner_user_id == owner
                 && stored.public.provider == provider
                 && stored.public.label.eq_ignore_ascii_case(candidate)
-        })
+        }) || document.reserves_label(owner, provider, candidate, excluded_profile_id)
     };
     let mut candidate = desired.to_string();
     let mut suffix = 2_u64;

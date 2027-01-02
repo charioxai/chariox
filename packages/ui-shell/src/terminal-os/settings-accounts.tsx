@@ -121,7 +121,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
     const timer = setInterval(() => setUndoNow(Date.now()), 250)
     return () => clearInterval(timer)
   }, [state.pendingRemovals.length])
-  const visibleRemovals = state.pendingRemovals.filter(entry => entry.displayUntilMs > undoNow)
+  const visibleRemovals = state.pendingRemovals.filter(entry => entry.displayUntilMs > undoNow || undoingId === entry.removalId)
   const undoRemoval = (entry: PendingProviderAccountRemovalView) => {
     if (undoingId === entry.removalId) return
     setUndoingId(entry.removalId)
@@ -194,7 +194,11 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
   const loaded = receivedList.current || state.providers.length > 0 || state.phase === "ready"
   const waiting = (connected || connecting) && !loaded && state.phase !== "failed"
   const supportedProviders = providersFor(kernel)
-  const groups = [...supportedProviders.map(entry => entry.id as string), ...state.providers.map(group => group.provider).filter(provider => !supportedProviders.some(entry => entry.id === provider))]
+  const extraProviders = [
+    ...state.providers.map(group => group.provider),
+    ...visibleRemovals.map(entry => entry.provider),
+  ].filter((provider, index, list) => !supportedProviders.some(entry => entry.id === provider) && list.indexOf(provider) === index)
+  const groups = [...supportedProviders.map(entry => entry.id as string), ...extraProviders]
   const choose = (account: ProviderAccountView, choice: AccountMenuChoice) => {
     setMenu(null)
     if (choice === "default") void model.choose(account.identity).catch(error => reportUiError("accounts.default", error))
@@ -348,7 +352,9 @@ const AccountRow = memo(function AccountRow({ account, connected, summary, fresh
 })
 
 const PendingAccountRemovalRow = memo(function PendingAccountRemovalRow({ entry, now, busy, onUndo }: { readonly entry: PendingProviderAccountRemovalView; readonly now: number; readonly busy: boolean; readonly onUndo: () => void }) {
-  const secondsLeft = Math.max(1, Math.ceil((entry.displayUntilMs - now) / 1000))
+  const effectiveNow = Math.max(now, Date.now())
+  const remainingMs = Math.min(entry.displayMs, Math.max(0, entry.displayUntilMs - effectiveNow))
+  const secondsLeft = Math.max(1, Math.ceil(remainingMs / 1000))
   return (
     <div className="settings-account settings-account-removing" role="status" data-pending-account-removal={entry.removalId} data-removed-profile={entry.profileId}>
       <div className="inner-list-row status-row settings-account-body">

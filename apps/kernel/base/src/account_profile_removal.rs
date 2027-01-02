@@ -788,8 +788,8 @@ impl ProviderAccountProfileRegistry {
             .min()
     }
 
-    pub async fn wait_for_pending_removal_change(&self) {
-        self.removal_state.notify.notified().await;
+    pub fn pending_removal_change_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.removal_state.notify.notified()
     }
 
     fn finish_local_removal(
@@ -883,13 +883,28 @@ impl ProviderAccountProfileRegistry {
             {
                 continue;
             }
-            let vault_locked = pending.descriptor.is_some()
-                && !target_vault::target_vault_is_open(config)?
-                && crate::provider::provider_account_credential_registered(
-                    &pending.owner,
-                    &pending.provider,
-                    &pending.profile_id,
-                )?;
+            let vault_locked = if pending.descriptor.is_some() {
+                match target_vault::target_vault_is_open(config) {
+                    Ok(true) => false,
+                    Ok(false) => match crate::provider::provider_account_credential_registered(
+                        &pending.owner,
+                        &pending.provider,
+                        &pending.profile_id,
+                    ) {
+                        Ok(registered) => registered,
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                            continue;
+                        }
+                    },
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        continue;
+                    }
+                }
+            } else {
+                false
+            };
             if vault_locked {
                 if let Some(undo) = pending.undo.clone() {
                     let mut next = document.clone();
@@ -900,7 +915,10 @@ impl ProviderAccountProfileRegistry {
                     {
                         entry.undo = None;
                     }
-                    self.persist_locked(&next)?;
+                    if let Err(error) = self.persist_locked(&next) {
+                        failure.get_or_insert(error);
+                        continue;
+                    }
                     *document = next;
                     self.removal_state
                         .record_finalized(&pending.owner, &undo.removal_id);
@@ -946,9 +964,9 @@ impl ProviderAccountProfileRegistry {
                 }
                 Err(error) => {
                     // Once the Undo window has passed, keep the removal non-undoable even if
-                    // local cleanup hit an error; a changed identity on one account must not
+                    // local cleanup hit an error; preserve runtime cleanup metadata and never
                     // strand unrelated removals.
-                    if let Some(undo) = pending.undo.as_ref() {
+                    if let Some(undo) = pending.undo.clone() {
                         let mut next = document.clone();
                         if let Some(entry) = next
                             .pending_account_removals
@@ -962,6 +980,16 @@ impl ProviderAccountProfileRegistry {
                                 *document = next;
                                 self.removal_state
                                     .record_finalized(&pending.owner, &undo.removal_id);
+                                completed.push(CompletedLocalAccountRemoval {
+                                    owner: pending.owner,
+                                    provider: pending.provider,
+                                    profile_id: pending.profile_id,
+                                    profile: Some(project_usage_freshness(undo.stored.public)),
+                                    removal_id: Some(undo.removal_id),
+                                    fallback_agents: undo.fallback_agents,
+                                    fallback_aliases: undo.fallback_aliases,
+                                    local_cleanup_deferred_for_vault: false,
+                                });
                             }
                             Err(save_error) => {
                                 failure.get_or_insert(save_error);
@@ -980,17 +1008,18 @@ impl ProviderAccountProfileRegistry {
         config: &DaemonConfig,
     ) -> Result<(), DaemonError> {
         let now_ms = crate::session::unix_epoch_ms();
-        let has_fallbacks = {
+        let has_due_undo = {
             let document = self.read_document()?;
             document.pending_account_removals.iter().any(|entry| {
-                entry.undo.as_ref().is_some_and(|undo| {
-                    now_ms >= undo.finalize_at_ms && !undo.fallback_agents.is_empty()
-                })
+                entry
+                    .undo
+                    .as_ref()
+                    .is_some_and(|undo| now_ms >= undo.finalize_at_ms)
             })
         };
-        if has_fallbacks {
-            // Leave due removals with pending agent fallbacks for the runtime finalizer so
-            // bootstrap never drops fallback_agents before RuntimeState reconciles them.
+        if has_due_undo {
+            // Leave due Undo removals for the runtime bootstrap finalizer so RuntimeState
+            // reconciles fallback agents, usage alert rules, and sign-in notices.
             return Ok(());
         }
         let (_, failure) = self.finish_due_account_removals_at(config, now_ms)?;

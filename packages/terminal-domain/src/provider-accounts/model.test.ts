@@ -306,6 +306,47 @@ test("removing an account starts the Undo window from the kernel answer and undo
   assert.ok(requests.some(r => "UndoRemoveProviderAccountProfile" in r))
 })
 
+test("row 2952: undoable remove resolves immediately without waiting for slow or failing ListProviderAccountProfiles", async () => {
+  const h = harness()
+  let listCalls = 0
+  const release: { fn?: () => void } = {}
+  h.port.send = async request => {
+    const r = request as Record<string, Record<string, string>>
+    if ("ListProviderAccountProfiles" in r) {
+      listCalls += 1
+      if (listCalls === 1) return { ProviderAccountProfilesListed: { profiles: [profile("one", "codex", true), profile("two", "codex", false)] } }
+      await new Promise<void>(resolve => { release.fn = resolve })
+      throw Error("slow refresh failed")
+    }
+    if ("RemoveProviderAccountProfile" in r) {
+      const now = Date.now()
+      return {
+        ProviderAccountProfileRemoved: {
+          profile: profile("two", "codex", false),
+          pending_removal: {
+            removal_id: "acct-rm-fast-1",
+            provider: "codex",
+            profile_id: "two",
+            label: "two",
+            removed_at_ms: now,
+            undo_display_ms: 5_000,
+            undo_display_until_ms: now + 5_000,
+            finalize_at_ms: now + 7_000,
+          },
+        },
+      }
+    }
+    throw Error(`unexpected request ${JSON.stringify(r)}`)
+  }
+  await h.model.refresh()
+  const pending = await h.model.remove(profile("two"))
+  assert.ok(pending)
+  assert.equal(pending.removalId, "acct-rm-fast-1")
+  assert.deepEqual(idsOf(h, "codex").map(a => a.identity.profile_id), ["one"])
+  assert.equal(h.model.state.get().pendingRemovals.length, 1)
+  release.fn?.()
+})
+
 test("showPendingRemovals syncs Undo rows from the kernel resource feed for a second open page", () => {
   const h = harness()
   const now = Date.now()

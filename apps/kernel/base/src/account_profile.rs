@@ -5211,14 +5211,18 @@ fn refresh_automatic_label(
     } else {
         base.to_string()
     };
-    let (owner_user_id, provider) = (&profile.public.owner_user_id, &profile.public.provider);
+    let (owner_user_id, provider, profile_id) = (
+        &profile.public.owner_user_id,
+        &profile.public.provider,
+        &profile.public.profile_id,
+    );
     let label_taken = |candidate: &str| {
         document.profiles.iter().enumerate().any(|(other, stored)| {
             other != index
                 && stored.public.owner_user_id == *owner_user_id
                 && stored.public.provider == *provider
                 && stored.public.label.eq_ignore_ascii_case(candidate)
-        })
+        }) || document.reserves_label(owner_user_id, provider, candidate, profile_id)
     };
     let mut label = desired.clone();
     let mut suffix = 2_u64;
@@ -5243,7 +5247,8 @@ fn next_automatic_label(
             profile.public.owner_user_id == owner_user_id
                 && profile.public.provider == provider
                 && profile.public.label.eq_ignore_ascii_case(&candidate)
-        }) {
+        }) && !document.reserves_label(owner_user_id, provider, &candidate, "")
+        {
             return candidate;
         }
         index += 1;
@@ -12129,6 +12134,198 @@ echo "$3" >> "$HOME/calls"
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].fallback_agents.len(), 1);
         assert_eq!(completed[0].fallback_agents[0].agent_id, "worker-a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row2952_bootstrap_defers_expired_undo_removal_even_without_fallback_agents() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("row2952-defer-undo-no-fallbacks");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let profile = registry.create_managed("local", "codex", "Solo").unwrap();
+        let removal = registry
+            .prepare_local_removal(&config, "local", "codex", &profile.profile_id)
+            .unwrap();
+        let (_, pending) = registry
+            .begin_undoable_local_removal(&config, &removal, 1, || Ok((Vec::new(), Vec::new())))
+            .unwrap();
+        drop(registry);
+
+        let reopened = ProviderAccountProfileRegistry::open(&path).unwrap();
+        reopened.finish_pending_account_removals(&config).unwrap();
+        assert!(
+            reopened
+                .read_document()
+                .unwrap()
+                .removing("local", "codex", &profile.profile_id),
+            "expired Undo removal without fallback_agents must still wait for runtime bootstrap finalizer"
+        );
+        let (completed, err) = reopened
+            .finish_due_account_removals_at(&config, pending.finalize_at_ms.saturating_add(1))
+            .unwrap();
+        assert!(err.is_none());
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].profile_id, profile.profile_id);
+        assert!(completed[0].profile.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row2952_failed_local_cleanup_preserves_completed_fallback_and_continues_other_due_removals()
+    {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("row2952-failed-cleanup-preserves");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let first = registry.create_managed("local", "codex", "Broken").unwrap();
+        let second = registry.create_managed("local", "codex", "Clean").unwrap();
+        let first_folder = home
+            .join("provider-accounts/local/codex")
+            .join(&first.profile_id);
+        let removal_first = registry
+            .prepare_local_removal(&config, "local", "codex", &first.profile_id)
+            .unwrap();
+        let (_, pending_first) = registry
+            .begin_undoable_local_removal(&config, &removal_first, 1, || {
+                Ok((
+                    vec![PendingRemovalAgentFallback {
+                        session_id: "sess-1".into(),
+                        agent_id: "worker-b".into(),
+                        agent_label: "Worker".into(),
+                    }],
+                    vec![first.profile_id.clone()],
+                ))
+            })
+            .unwrap();
+        let removal_second = registry
+            .prepare_local_removal(&config, "local", "codex", &second.profile_id)
+            .unwrap();
+        let (_, pending_second) = registry
+            .begin_undoable_local_removal(&config, &removal_second, 1, || {
+                Ok((Vec::new(), Vec::new()))
+            })
+            .unwrap();
+
+        // Replace first's managed folder while keeping the original inode allocated so the
+        // new directory is guaranteed a different inode mark and finish_local_removal fails.
+        let kept_old_folder = home.join("kept-old-folder");
+        fs::rename(&first_folder, &kept_old_folder).unwrap();
+        fs::create_dir_all(&first_folder).unwrap();
+        fs::write(first_folder.join("replacement"), b"keep").unwrap();
+
+        let due_ms = pending_first
+            .finalize_at_ms
+            .max(pending_second.finalize_at_ms)
+            .saturating_add(1);
+        let (completed, err) = registry
+            .finish_due_account_removals_at(&config, due_ms)
+            .unwrap();
+        assert!(err.is_some(), "changed folder mark must report failure");
+        let first_done = completed
+            .iter()
+            .find(|entry| entry.profile_id == first.profile_id)
+            .expect(
+                "failed cleanup must still emit CompletedLocalAccountRemoval when clearing undo",
+            );
+        assert_eq!(first_done.fallback_agents.len(), 1);
+        assert_eq!(first_done.fallback_agents[0].agent_id, "worker-b");
+        assert!(
+            completed
+                .iter()
+                .any(|entry| entry.profile_id == second.profile_id),
+            "failure on first due removal must not abort unrelated second due removal"
+        );
+        assert!(!registry
+            .read_document()
+            .unwrap()
+            .removing("local", "codex", &second.profile_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row2952_automatic_labels_skip_pending_undo_reservations() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("row2952-auto-label-reserve");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let first = registry.create_managed("local", "codex", "").unwrap();
+        assert_eq!(first.label, "codex-1");
+        let removal = registry
+            .prepare_local_removal(&config, "local", "codex", &first.profile_id)
+            .unwrap();
+        let (_, pending) = registry
+            .begin_undoable_local_removal(&config, &removal, 1_000, || Ok((Vec::new(), Vec::new())))
+            .unwrap();
+
+        // Empty-label create_managed must skip reserved "codex-1" and pick "codex-2".
+        let second = registry
+            .create_managed("local", "codex", "")
+            .expect("empty-label create_managed must not collide with pending removal label");
+        assert_eq!(second.label, "codex-2");
+
+        // Undo restores "codex-1" without duplicate labels.
+        let undone = registry
+            .undo_local_removal("local", &pending.removal_id, 1_500)
+            .unwrap();
+        assert_eq!(undone.profile.label, "codex-1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row2952_pending_removal_notified_enabled_before_deadline_never_misses_wake() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestWorktree::new("row2952-notified-enable");
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        std::env::set_var("CHARIOX_HOME", home.join(".chariox"));
+        let config = crate::config::DaemonConfig::for_tests();
+        let path = home.join("accounts.json");
+        let registry = ProviderAccountProfileRegistry::open(&path).unwrap();
+        let profile = registry.create_managed("local", "codex", "Wake").unwrap();
+        let removal = registry
+            .prepare_local_removal(&config, "local", "codex", &profile.profile_id)
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let notified = registry.pending_removal_change_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            assert_eq!(registry.next_pending_removal_deadline_ms(), None);
+
+            // Stage a removal BEFORE awaiting notified — must not drop the wake.
+            registry
+                .begin_undoable_local_removal(&config, &removal, 1_000, || {
+                    Ok((Vec::new(), Vec::new()))
+                })
+                .unwrap();
+
+            tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+                .await
+                .expect(
+                    "enabled Notified must wake immediately when removal was staged before await",
+                );
+        });
     }
 }
 
