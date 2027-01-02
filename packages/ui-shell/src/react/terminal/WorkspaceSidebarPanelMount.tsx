@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Checkbox } from "../../design-system/Checkbox.js"
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { memo, type CSSProperties, type ReactElement, useLayoutEffect, useRef } from "react"
 import {
   IconChevronDown,
@@ -333,15 +334,14 @@ function WorkspaceRepoRow({ row }: { readonly row: WorkspaceRepoRowView }): Reac
   const directory = row.kind === "directory"
   return (
     <div className={`workspace-change-row ${directory ? "folder" : "file"}`} style={style} data-workspace-repo-file-open={directory ? undefined : row.path} title={row.path}>
-      <button
+      <OpenArea
         className="workspace-change-chevron"
-        type="button"
         data-workspace-repo-file-toggle={directory ? row.path : undefined}
         aria-label={directory ? `${row.expanded ? "Collapse" : "Expand"} ${row.name}` : ""}
         disabled={!directory}
       >
         {directory ? row.expanded ? "⌄" : "›" : ""}
-      </button>
+      </OpenArea>
       <span className="workspace-file-icon" aria-hidden="true">{row.icon}</span>
       <span className="workspace-change-name" title={row.path}>{row.name}</span>
       {row.changed && row.additions ? <span className="workspace-change-add">+{row.additions}</span> : null}

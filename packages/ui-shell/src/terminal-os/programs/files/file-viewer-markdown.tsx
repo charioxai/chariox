@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Markdown file up to 1 MiB: drawn by the transcript's own Markdown renderer (no HTML is let through), with its source one tab away.
+import { OpenArea } from "../../../design-system/OpenArea.js"
 import { memo, useEffect, useRef, useState } from "react"
 import type { FileInfo, KernelFiles, TextPage } from "@chariox/terminal-domain"
 
@@ -30,7 +31,7 @@ export const MarkdownView = memo(function MarkdownView({ files, path, info, firs
   })
   return <div ref={root} className="files-viewer-markdown" data-files-markdown-mode={mode}>
     <div className="files-viewer-tabs" role="tablist" aria-label="Markdown view">
-      {modes.map(([id, label]) => <ActionControl key={id} action="files.viewer"><button type="button" role="tab" className={`window-tab${mode === id ? " active" : ""}`} aria-selected={mode === id} data-files-markdown-tab={id} onClick={() => setMode(id)}>{label}</button></ActionControl>)}
+      {modes.map(([id, label]) => <ActionControl key={id} action="files.viewer"><OpenArea role="tab" className={`window-tab${mode === id ? " active" : ""}`} aria-selected={mode === id} data-files-markdown-tab={id} onClick={() => setMode(id)}>{label}</OpenArea></ActionControl>)}
     </div>
     {mode === "source" ? <TextPane paged={paged} info={info} name={name} language="markdown" line={line} /> : <>
       {paged.pages[0] ? <div className="files-viewer-rendered"><PaneMarkdown text={paged.pages[0].text} /></div> : paged.error === null ? <DelayedLoadingMark /> : null}

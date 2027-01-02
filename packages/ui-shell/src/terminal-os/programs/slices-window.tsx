@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Slices view for Settings -> Slices (machine-wide) and Room -> Slices (highlights slices bound to the Room).
+import { OpenArea } from "../../design-system/OpenArea.js"
 import type { KernelId, Navigator, SliceRecord } from "@chariox/terminal-domain"
 
 import { useSlices, type SliceStart } from "../data/use-slices.js"
@@ -114,15 +115,14 @@ export function SlicesWindow({
             ? loadError ? "Could not load slices" : loaded ? "No slices yet" : showSlicesLoading ? "Loading slices…" : "\u00a0"
             : `${ordered.length} ${ordered.length === 1 ? "slice" : "slices"}`}
         </span>
-        <button
-          type="button"
+        <OpenArea
           className="slices-button"
           data-slices-refresh
           disabled={refreshing}
           onClick={() => { void refresh() }}
         >
           {refreshing ? "Refreshing…" : "Refresh"}
-        </button>
+        </OpenArea>
       </div>
       {loadError ? <p className="slices-detail-error" role="alert" data-slices-error>{loadError}</p> : null}
 
@@ -153,8 +153,7 @@ export function SlicesWindow({
               data-slice-status={effectiveStatus}
               data-selected={isSelected ? "true" : "false"}
             >
-              <button
-                type="button"
+              <OpenArea
                 className="slices-row-main"
                 data-slice-inspect={slice.id}
                 aria-expanded={isSelected}
@@ -173,11 +172,10 @@ export function SlicesWindow({
                 <span className="slices-meta slices-sub">{sliceMetaLine(slice, roomId)}</span>
                 {effectiveStatus === "starting" ? <SliceStartLine start={starts[slice.id]} /> : null}
                 {startFailure ? <span className="slices-progress slices-sub" data-slice-start-failure>{startFailure}</span> : null}
-              </button>
+              </OpenArea>
               <div className="slices-row-actions">
                 {effectiveStatus === "unhealthy" ? (
-                  <button
-                    type="button"
+                  <OpenArea
                     className="slices-button"
                     data-slice-action="start"
                     data-slice-target={slice.id}
@@ -185,10 +183,9 @@ export function SlicesWindow({
                     onClick={() => { void start(slice.id) }}
                   >
                     Start
-                  </button>
+                  </OpenArea>
                 ) : null}
-                <button
-                  type="button"
+                <OpenArea
                   className="slices-button"
                   data-slice-action={stoppable ? "stop" : "start"}
                   data-slice-target={slice.id}
@@ -205,9 +202,8 @@ export function SlicesWindow({
                       : stoppable
                         ? "Stop"
                         : "Start"}
-                </button>
-                <button
-                  type="button"
+                </OpenArea>
+                <OpenArea
                   className="slices-button slices-button-danger"
                   data-slice-action="remove"
                   data-slice-target={slice.id}
@@ -215,7 +211,7 @@ export function SlicesWindow({
                   onClick={() => { void remove(slice.id) }}
                 >
                   {removing ? "Removing…" : "Remove"}
-                </button>
+                </OpenArea>
               </div>
             </div>
           )
@@ -234,22 +230,20 @@ export function SlicesWindow({
               </span>
             </span>
             <div className="slices-row-actions">
-              <button
-                type="button"
+              <OpenArea
                 className="slices-button"
                 data-slice-detail-refresh
                 onClick={() => { void inspect(selected.id) }}
               >
                 Reload logs
-              </button>
-              <button
-                type="button"
+              </OpenArea>
+              <OpenArea
                 className="slices-button"
                 data-slice-detail-close
                 onClick={closeInspection}
               >
                 Hide
-              </button>
+              </OpenArea>
             </div>
           </div>
 

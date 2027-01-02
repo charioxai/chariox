@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../design-system/OpenArea.js"
 import {runtimeCardCopy} from "@chariox/kernel-client/runtime-card-copy"
 import {memo,useEffect,useRef,useState} from "react"
 import {retryDelayAfter} from "@chariox/terminal-domain"
@@ -147,5 +148,5 @@ export const RoomBoundBrowserPage = memo(function RoomBoundBrowserPage({host,ker
       })()
     }
   },[host,kernelId,binding.session_id,binding.environment_id,tabId,region.generation,region.document_id,region.viewport_width,region.viewport_height,context])
-  return <section data-room-bound-page data-room-session={binding.session_id} data-room-environment={binding.environment_id} style={{position:"relative",width:region.viewport_width,height:region.viewport_height,overflow:"hidden"}}><canvas ref={canvas} tabIndex={0} aria-label="Room browser page" style={{position:"absolute",display:"block",objectFit:"fill",visibility:"hidden"}} /><button ref={showPage} type="button" data-room-show-page hidden={!needsActivation} style={{position:"absolute",left:region.rect.x,top:region.rect.y}}>{runtimeCardCopy.popup_browser_region.show_page}</button></section>
+  return <section data-room-bound-page data-room-session={binding.session_id} data-room-environment={binding.environment_id} style={{position:"relative",width:region.viewport_width,height:region.viewport_height,overflow:"hidden"}}><canvas ref={canvas} tabIndex={0} aria-label="Room browser page" style={{position:"absolute",display:"block",objectFit:"fill",visibility:"hidden"}} /><OpenArea ref={showPage} data-room-show-page hidden={!needsActivation} style={{position:"absolute",left:region.rect.x,top:region.rect.y}}>{runtimeCardCopy.popup_browser_region.show_page}</OpenArea></section>
 })
