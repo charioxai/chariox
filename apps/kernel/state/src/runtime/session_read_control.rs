@@ -53,8 +53,12 @@ pub fn projected_session_state_response(
             user_id: caller_user_id.to_string(),
         });
     }
-    let agent_activity =
-        runtime_state.agent_activity_for_session_with_unread(&session, Some(caller_user_id));
+    let room_processes = runtime_state.session_processes(session.id());
+    let agent_activity = runtime_state.agent_activity_for_session_with_processes(
+        &session,
+        Some(caller_user_id),
+        &room_processes,
+    );
     let room_workflows = crate::runtime::projection::RoomWorkflowInventory::project_with_history(
         &session,
         caller_user_id,
@@ -65,7 +69,10 @@ pub fn projected_session_state_response(
     // authoritative `redact_response_for_caller` pass so sub-agent processes and jobs
     // are filtered against the full agent roster before sub-agents are stripped. It also
     // says whether the caller owns the Room.
-    let processes = runtime_state.session_agent_processes(&session);
+    let processes = room_processes
+        .into_iter()
+        .filter(|process| process.belongs_to_session_agent(&session))
+        .collect();
     let jobs = runtime_state.session_jobs(session.id());
     Ok(LocalDaemonResponse::SessionState {
         room_workflows,

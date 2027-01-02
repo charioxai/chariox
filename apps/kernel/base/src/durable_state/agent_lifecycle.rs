@@ -616,6 +616,33 @@ impl DurableKernelStateStore {
             rusqlite::params_from_iter(values),
         )
     }
+    /// The latest task row per agent in one Room, using the `(room_id, agent_id)` index so
+    /// periodic tree reads do not decode historical finished tasks.
+    pub fn agent_latest_tasks_for_room(
+        &self,
+        room: &str,
+    ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
+        self.read_tasks(
+            "agent.lifecycle.latest_room_tasks",
+            "rowid IN (SELECT MAX(rowid) FROM agent_tasks WHERE room_id=?1 GROUP BY agent_id)",
+            params![room],
+        )
+    }
+    /// The latest task row of one agent in one Room.
+    pub fn agent_latest_task(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<Option<AgentTaskExecution>, DaemonError> {
+        Ok(self
+            .read_tasks(
+                "agent.lifecycle.latest_agent_task",
+                "rowid = (SELECT MAX(rowid) FROM agent_tasks WHERE room_id=?1 AND agent_id=?2)",
+                params![room, agent],
+            )?
+            .into_iter()
+            .next())
+    }
     /// The unfinished or unreadable tasks of a Room, or of one of its agents, through the partial
     /// index of unfinished tasks: the work on every turn does not read the finished ones.
     pub fn agent_unfinished_tasks(

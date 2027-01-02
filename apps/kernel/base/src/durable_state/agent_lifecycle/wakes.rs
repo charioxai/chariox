@@ -45,6 +45,10 @@ pub fn initialize(db: &Connection) -> Result<(), DaemonError> {
     CREATE INDEX IF NOT EXISTS agent_wakes_room ON agent_wakes(room_id);
     CREATE INDEX IF NOT EXISTS agent_wakes_room_armed ON agent_wakes(room_id)
         WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling');
+    CREATE INDEX IF NOT EXISTS agent_wakes_room_recency ON agent_wakes(
+        room_id,
+        coalesce(json_extract(payload,'$.last_fired_at_ms'),json_extract(payload,'$.created_at_ms'))
+    );
     CREATE INDEX IF NOT EXISTS agent_wakes_state ON agent_wakes(json_extract(payload,'$.state'));
     CREATE INDEX IF NOT EXISTS agent_wakes_live_task ON agent_wakes(task_id)
         WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running');
@@ -186,10 +190,13 @@ impl DurableKernelStateStore {
         limit: i64,
         armed_only: bool,
     ) -> Result<Vec<(i64, AgentWake)>, DaemonError> {
-        let filter = if agent.is_some() {
-            "room_id=?1 AND agent_id=?2"
+        let (filter, finished_order) = if agent.is_some() {
+            ("room_id=?1 AND agent_id=?2", "rowid DESC")
         } else {
-            "room_id=?1"
+            (
+                "room_id=?1",
+                "coalesce(json_extract(payload,'$.last_fired_at_ms'),json_extract(payload,'$.created_at_ms')) DESC, rowid DESC",
+            )
         };
         let now = sql_integer(now)?;
         let payloads = {
@@ -200,7 +207,7 @@ impl DurableKernelStateStore {
                     AND NOT ?6
                     AND json_extract(payload,'$.state') NOT IN ('scheduled','starting','running','cancelling')
                     AND coalesce(json_extract(payload,'$.last_fired_at_ms'),json_extract(payload,'$.created_at_ms')) > ?3-86400000
-                    ORDER BY rowid DESC LIMIT 64
+                    ORDER BY {finished_order} LIMIT 64
                 ), visible AS (
                     SELECT rowid FROM agent_wakes INDEXED BY agent_wakes_room_armed WHERE {filter}
                     AND json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling')
@@ -311,10 +318,87 @@ impl DurableKernelStateStore {
     }
 
     pub fn agent_armed_timers(&self) -> Result<Vec<AgentWake>, DaemonError> {
-        let db = self.lock_connection("agent.lifecycle.timers")?;
-        let mut q = db.prepare("SELECT payload FROM agent_wakes WHERE json_extract(payload,'$.state')='scheduled' AND json_extract(payload,'$.kind')='timer'").map_err(sql)?;
-        let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
-        rows.map(|row| decode(&row.map_err(sql)?)).collect()
+        let payloads = {
+            let db = self.lock_connection("agent.lifecycle.timers")?;
+            let mut q = db
+                .prepare_cached(
+                    "SELECT payload FROM agent_wakes INDEXED BY agent_wakes_state \
+                     WHERE json_extract(payload,'$.state')='scheduled' \
+                     AND json_extract(payload,'$.kind')='timer'",
+                )
+                .map_err(sql)?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        payloads
+            .into_iter()
+            .map(|payload| decode(&payload))
+            .collect()
+    }
+
+    /// All armed wakes (`scheduled`, `starting`, `running`, `cancelling`) via `agent_wakes_state`
+    /// so sweeps and recovery never scan finished wake history.
+    pub fn agent_armed_wakes(&self) -> Result<Vec<AgentWake>, DaemonError> {
+        let payloads = {
+            let db = self.lock_connection("agent.lifecycle.armed_wakes")?;
+            let mut q = db
+                .prepare_cached(
+                    "SELECT payload FROM agent_wakes INDEXED BY agent_wakes_state \
+                     WHERE json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling') \
+                     ORDER BY rowid",
+                )
+                .map_err(sql)?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        payloads
+            .into_iter()
+            .map(|payload| decode(&payload))
+            .collect()
+    }
+
+    /// Open question wakes (`starting`, `running`) via `agent_wakes_state`, so the 1 s scheduler
+    /// beat never reads finished wakes.
+    pub fn agent_open_interaction_wakes(&self) -> Result<Vec<AgentWake>, DaemonError> {
+        let payloads = {
+            let db = self.lock_connection("agent.lifecycle.open_interaction_wakes")?;
+            let mut q = db
+                .prepare_cached(
+                    "SELECT payload FROM agent_wakes INDEXED BY agent_wakes_state \
+                     WHERE json_extract(payload,'$.state') IN ('starting','running') \
+                     AND json_extract(payload,'$.kind')='interaction' \
+                     ORDER BY rowid",
+                )
+                .map_err(sql)?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        payloads
+            .into_iter()
+            .map(|payload| decode(&payload))
+            .collect()
+    }
+
+    /// Running non-process driver wakes via `agent_wakes_state`, so the 30 s liveness sweep never
+    /// reads finished wakes.
+    pub fn agent_running_driver_wakes(&self) -> Result<Vec<AgentWake>, DaemonError> {
+        let payloads = {
+            let db = self.lock_connection("agent.lifecycle.running_driver_wakes")?;
+            let mut q = db
+                .prepare_cached(
+                    "SELECT payload FROM agent_wakes INDEXED BY agent_wakes_state \
+                     WHERE json_extract(payload,'$.state')='running' \
+                     AND json_extract(payload,'$.kind')!='process' \
+                     ORDER BY rowid",
+                )
+                .map_err(sql)?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        payloads
+            .into_iter()
+            .map(|payload| decode(&payload))
+            .collect()
     }
 }
 

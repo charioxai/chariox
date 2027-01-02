@@ -769,11 +769,15 @@ impl KernelRuntimeState {
                     .ok()
                     .or_else(|| self.owned.provider_run_projection.get(provider_run_id))
             });
-        let agent_activity =
-            self.agent_activity_for_session_with_unread(&session, unread_for_user_id);
+        let processes = self.session_processes(session_id);
+        let agent_activity = self.agent_activity_for_session_with_processes(
+            &session,
+            unread_for_user_id,
+            &processes,
+        );
         Ok(crate::runtime::projection::SessionSnapshotProjection {
             jobs: self.session_jobs(session_id),
-            processes: self.session_processes(session_id),
+            processes,
             room_workflows: crate::runtime::projection::RoomWorkflowInventory::project(
                 &session,
                 unread_for_user_id.unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID),

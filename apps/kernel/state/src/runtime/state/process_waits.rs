@@ -132,7 +132,7 @@ impl KernelRuntimeState {
             return;
         };
         let store = &self.owned.durable_state_store;
-        let waiting = match store.agent_wakes(Some(&session_id), Some(&agent)) {
+        let waiting = match store.agent_live_wakes_for_agent(&session_id, &agent) {
             Ok(wakes) => wakes,
             Err(error) => {
                 tracing::warn!(%error, "scope kill could not read the agent's waits");

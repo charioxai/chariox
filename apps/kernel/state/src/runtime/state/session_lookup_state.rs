@@ -243,8 +243,14 @@ impl KernelRuntimeState {
         // The label is read before the session, so a state is never older than its revision.
         let agent_activity_revision = self.owned.session_projection.change_sequence();
         let mut session = self.session_for_state_read(&request.session_id)?;
-        let agent_activity = self.agent_activity_for_session(&session);
+        let room_processes = self.session_processes(session.id());
+        let agent_activity =
+            self.agent_activity_for_session_with_processes(&session, None, &room_processes);
         session.apply_projected_agent_activity(&agent_activity);
+        let processes = room_processes
+            .into_iter()
+            .filter(|process| process.belongs_to_session_agent(&session))
+            .collect();
         Ok(LocalDaemonResponse::SessionState {
             viewer_owns_room: false,
             room_workflows: crate::runtime::projection::RoomWorkflowInventory::project(
@@ -254,7 +260,7 @@ impl KernelRuntimeState {
             agent_activity,
             agent_activity_revision,
             jobs: self.session_jobs(session.id()),
-            processes: self.session_agent_processes(&session),
+            processes,
             session,
         })
     }

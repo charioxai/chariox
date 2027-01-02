@@ -30,7 +30,7 @@ impl KernelRuntimeState {
     /// (a wait that turn declares is its own), `None` when the provider started it itself.
     pub fn end_waits_at_turn_start(&self, room: &str, agent: &str, prompt: Option<&str>) {
         let store = &self.owned.durable_state_store;
-        let Ok(wakes) = store.agent_wakes(Some(room), Some(agent)) else {
+        let Ok(wakes) = store.agent_live_wakes_for_agent(room, agent) else {
             return;
         };
         let of_this_turn = |wake: &AgentWake| {
@@ -56,7 +56,7 @@ impl KernelRuntimeState {
         let Ok(wakes) = self
             .owned
             .durable_state_store
-            .agent_wakes(Some(room), Some(agent))
+            .agent_live_wakes_for_agent(room, agent)
         else {
             return;
         };

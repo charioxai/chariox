@@ -1134,9 +1134,9 @@ impl CommandRouter {
                     ProcessControlTarget::Process { process_id } => vec![process_id.clone()],
                     ProcessControlTarget::Agent { agent_id } => self
                         .runtime_state
-                        .session_jobs(&request.session_id)
+                        .live_session_jobs_for_agent(&request.session_id, agent_id)
                         .into_iter()
-                        .filter(|job| job.agent_id == *agent_id && job.result.is_none())
+                        .filter(|job| job.result.is_none())
                         .map(|job| job.job_id)
                         .collect(),
                 };

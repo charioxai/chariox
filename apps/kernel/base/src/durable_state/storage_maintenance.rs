@@ -1638,6 +1638,7 @@ mod tests {
         // non-JSON wake payload and prove maintenance guards json_extract with json_valid.
         db.execute_batch(
             "DROP INDEX IF EXISTS agent_wakes_room_armed;
+             DROP INDEX IF EXISTS agent_wakes_room_recency;
              DROP INDEX IF EXISTS agent_wakes_state;
              DROP INDEX IF EXISTS agent_wakes_live_task;",
         )

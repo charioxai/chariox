@@ -148,10 +148,7 @@ impl KernelRuntimeState {
         let store = &self.owned.durable_state_store;
         let wake = match store.leased_process_receipt(id)? {
             Some(receipt) => Some(receipt.wake),
-            None => store
-                .agent_wakes(None, None)?
-                .into_iter()
-                .find(|wake| wake.id == id),
+            None => store.agent_wake(id)?,
         };
         Ok(wake.filter(|wake| {
             wake.kind == "process"

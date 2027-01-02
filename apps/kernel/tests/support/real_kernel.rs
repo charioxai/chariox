@@ -69,6 +69,10 @@ impl Drop for Kernel {
 }
 
 impl Kernel {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn signal_shutdown(&mut self) {
         let pid = self.child.id() as i32;
         if pid > 1 && self.child.try_wait().unwrap().is_none() {

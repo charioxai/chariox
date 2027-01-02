@@ -100,6 +100,21 @@ pub fn seen_roots(session: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every session that currently has a seen tree root.
+pub fn seen_sessions() -> Vec<String> {
+    let revs = revs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut sessions = revs
+        .trees
+        .keys()
+        .map(|(session, _)| session.clone())
+        .collect::<Vec<_>>();
+    sessions.sort();
+    sessions.dedup();
+    sessions
+}
+
 /// Forgets the trees of agents that no longer exist.
 pub fn retain(live: impl Fn(&str, &str) -> bool) {
     let mut revs = revs()

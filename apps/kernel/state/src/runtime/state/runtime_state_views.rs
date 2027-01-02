@@ -330,6 +330,22 @@ impl KernelRuntimeState {
         )
     }
 
+    pub fn agent_activity_for_session_with_processes(
+        &self,
+        session: &crate::session::RuntimeSession,
+        unread_for_user_id: Option<&str>,
+        processes: &[crate::runtime::process_resources::SessionProcess],
+    ) -> BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity> {
+        self.agent_activity_projected(
+            session,
+            unread_for_user_id,
+            crate::session::unix_epoch_ms(),
+            processes,
+            false,
+        )
+        .expect("blocking projection never fails on process contention")
+    }
+
     pub fn agent_activity_for_session_at(
         &self,
         session: &crate::session::RuntimeSession,

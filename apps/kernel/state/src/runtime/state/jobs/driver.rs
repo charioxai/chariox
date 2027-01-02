@@ -31,19 +31,27 @@ impl WakeDriver for JobDriver {
         }
     }
     fn recover(&self, wake: &AgentWake) -> Recovery {
-        if self
+        let leased = self
             .state
             .owned
             .durable_state_store
             .leased_wake_binding(&wake.id)
-            .is_ok_and(|binding| binding.is_some())
-        {
+            .is_ok_and(|binding| binding.is_some());
+        let Some(id) = wake.detail["job_id"].as_str() else {
+            return if leased {
+                Recovery::Reattached
+            } else {
+                Recovery::Lost("job identity missing".into())
+            };
+        };
+        let record = self.read(id);
+        if let Ok(record) = &record {
+            summary::ensure_live(&self.state, record);
+        }
+        if leased {
             return Recovery::Reattached;
         }
-        let Some(id) = wake.detail["job_id"].as_str() else {
-            return Recovery::Lost("job identity missing".into());
-        };
-        let Ok(mut record) = self.read(id) else {
+        let Ok(mut record) = record else {
             return Recovery::Lost("job record missing".into());
         };
         let Some(state) = self.recovery_state() else {
@@ -327,6 +335,7 @@ impl KernelRuntimeState {
             self.recover_owner_jobs(driver);
             crate::hot_reload::discard_unclaimed_jobs();
             self.recover_placed_jobs(driver);
+            summary::rebuild_missing_indexes_on_startup(self);
         }
     }
 

@@ -13,7 +13,7 @@ impl KernelRuntimeState {
             .job_wake_driver
             .as_ref()
             .ok_or_else(|| ledger::error("Job service unavailable"))?;
-        let record = self.session_jobs(session_id).into_iter().filter(|view| view.result.is_none() && view.state != "finished" && view.read_error.is_none()).filter_map(|view| driver.read(&view.job_id).ok()).find(|record| record.job_id == process_id || record.exec_id.as_deref() == Some(process_id)).ok_or_else(|| ledger::error("Only a queued command started with chariox.jobs.run can move to a remote machine"))?;
+        let record = self.live_session_jobs(session_id).into_iter().filter(|view| view.result.is_none() && view.state != "finished" && view.read_error.is_none()).filter_map(|view| driver.read(&view.job_id).ok()).find(|record| record.job_id == process_id || record.exec_id.as_deref() == Some(process_id)).ok_or_else(|| ledger::error("Only a queued command started with chariox.jobs.run can move to a remote machine"))?;
         let request = crate::local::RunCommandRequest {
             target: crate::local::CommandTarget::RoomWorkspace {
                 session_id: session_id.into(),
@@ -135,11 +135,7 @@ impl KernelRuntimeState {
         let Some(driver) = self.job_wake_driver.as_ref() else {
             return;
         };
-        for job in self
-            .session_jobs(room)
-            .into_iter()
-            .filter(|job| job.agent_id == agent)
-        {
+        for job in self.live_session_jobs_for_agent(room, agent) {
             if driver
                 .read(&job.job_id)
                 .is_ok_and(|record| record.result.is_none())

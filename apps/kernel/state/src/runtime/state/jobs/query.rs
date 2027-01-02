@@ -119,10 +119,7 @@ impl KernelRuntimeState {
 
     /// The saved job headers of `agent` in `room`.
     pub fn own_headers(&self, room: &str, agent: &str) -> Vec<summary::Summary> {
-        summary::read(self, room)
-            .into_iter()
-            .filter(|header| header.view.agent_id == agent)
-            .collect()
+        summary::read_for_agent(self, room, agent)
     }
 
     /// The jobs of `headers`, oldest first, and the job of each live exec.

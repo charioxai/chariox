@@ -474,13 +474,7 @@ impl KernelRuntimeState {
             .leased_wake_binding(id)?
             .is_some()
         {
-            if let Some(wake) = self
-                .owned
-                .durable_state_store
-                .agent_wakes(None, None)?
-                .into_iter()
-                .find(|w| w.id == id)
-            {
+            if let Some(wake) = self.owned.durable_state_store.agent_wake(id)? {
                 self.ensure_leased_process_poll(&wake);
             }
             Ok(false)
