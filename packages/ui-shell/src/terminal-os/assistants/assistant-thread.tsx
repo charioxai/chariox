@@ -265,6 +265,7 @@ export function createStubAssistantSession(
     readImage: () => unavailable("Image read"),
     readVisual: () => unavailable("Visual read"),
     pageOlder: async () => {},
+    holdPlace: () => () => {},
     followAgents: () => ({ update: () => {}, release: () => {} }),
     loadBlob: async () => {},
     showing: () => {},

@@ -524,7 +524,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     target?.focus({ preventScroll: true })
   }
   return {
-    away: display.away, awayStart: display.awayStart, unread: display.unread, laidOut: display.laidOut, latest, previousPrompt, place, moved,
+    away: display.away, awayStart: display.awayStart, unread: display.unread, following: display.following, laidOut: display.laidOut, latest, previousPrompt, place, moved,
     events: {
       "data-scrolled": display.scrolled || undefined,
       onWheel: (event: React.WheelEvent) => { if (event.deltaY < 0) up(); else person() },
