@@ -2460,9 +2460,10 @@ impl KernelRuntimeState {
     }
 
     /// Enriches `lock.talk_to` for this device's own screen (PHONE-14): sets `room_title` for a
-    /// local Room agent on this phone, leaves it absent for an assistant or remote agent, and
-    /// optionally fills `name` while locked so the lock screen shows both agent and Room after a
-    /// locked restart without exposing any other Room.
+    /// live, visible local Room agent owned by the kernel owner on this phone, leaves it absent
+    /// for an assistant, remote, ended, archived, or hidden target, and optionally fills `name`
+    /// while locked so the lock screen shows both agent and Room after a locked restart without
+    /// exposing any other Room.
     pub fn enrich_lock_talk_to(
         &self,
         mut talk_to: crate::local::LockTalkAgent,
@@ -2472,11 +2473,24 @@ impl KernelRuntimeState {
         if talk_to.kernel_id.is_some() {
             return talk_to;
         }
-        let Ok(session) = self.session_with_agents(&talk_to.session_id) else {
+        let owner = self.kernel_owner_user_id();
+        let Ok((session_id, _, _)) =
+            self.resolve_app_prompt_target(&owner, &talk_to.agent_id, Some(&talk_to.session_id))
+        else {
             return talk_to;
         };
+        let Ok(session) = self.session_with_agents(&session_id) else {
+            return talk_to;
+        };
+        let needs_name = fill_name
+            && talk_to
+                .name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
         if let Some(assistant) = session.assistant() {
-            if fill_name && talk_to.name.is_none() {
+            if needs_name {
                 let trimmed = assistant.name.trim();
                 if !trimmed.is_empty() {
                     talk_to.name = Some(trimmed.to_owned());
@@ -2484,10 +2498,13 @@ impl KernelRuntimeState {
             }
             return talk_to;
         }
+        if session.is_hidden() {
+            return talk_to;
+        }
         let Some(agent_name) = session.agent_display_name(&talk_to.agent_id) else {
             return talk_to;
         };
-        if fill_name && talk_to.name.is_none() {
+        if needs_name {
             let trimmed = agent_name.trim();
             if !trimmed.is_empty() {
                 talk_to.name = Some(trimmed.to_owned());

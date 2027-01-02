@@ -3145,9 +3145,11 @@ async fn row_2942_device_focus_and_its_release_survive_restart_without_an_old_ch
 
     let lock = LockController::new(path.clone());
     assert_eq!(lock.talk_to(), None);
+    let mut with_room = second.clone();
+    with_room.room_title = Some("Kitchen".into());
     lock.run_command(
         LockCommand::TalkTo {
-            agent: Some(second.clone()),
+            agent: Some(with_room),
         },
         None,
         async { false },
@@ -3155,6 +3157,11 @@ async fn row_2942_device_focus_and_its_release_survive_restart_without_an_old_ch
     .await
     .unwrap();
     assert_eq!(lock.talk_to(), Some(second.clone()));
+    let persisted_raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !persisted_raw.contains("room_title"),
+        "device-lock.json must never persist room_title (L26 rollback safety): {persisted_raw}"
+    );
 
     lock.run_command(LockCommand::SetTalkWhileLocked { on: true }, None, async {
         false

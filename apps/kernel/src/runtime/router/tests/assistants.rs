@@ -3216,7 +3216,8 @@ async fn phone_14_locked_restart_exposes_only_focused_room_title_and_none_for_as
             panic!("expected AgentSpawned");
         };
 
-        // Focus Kitchen/Chef, then lock the phone.
+        // Focus Kitchen/Chef (even if caller passes a room_title, device-lock.json must strip it),
+        // then lock the phone.
         device_screen(
             &router,
             serde_json::json!({
@@ -3227,6 +3228,7 @@ async fn phone_14_locked_restart_exposes_only_focused_room_title_and_none_for_as
                         "agent": {
                             "session_id": kitchen.id(),
                             "agent_id": agent.id(),
+                            "room_title": "Kitchen",
                         }
                     }
                 }

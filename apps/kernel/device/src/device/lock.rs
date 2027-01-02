@@ -954,7 +954,12 @@ impl LockController {
                 }
                 Ok(self.snapshot())
             }
-            LockCommand::TalkTo { agent } => {
+            LockCommand::TalkTo { mut agent } => {
+                if let Some(target) = agent.as_mut() {
+                    // Never persist derived room_title into device-lock.json so L26 rollback
+                    // (`#[serde(deny_unknown_fields)]`) always loads cleanly.
+                    target.room_title = None;
+                }
                 {
                     let mut guard = self.lock_runtime();
                     if guard.persisted.chariox_locked || guard.shell_locked {
