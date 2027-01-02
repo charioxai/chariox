@@ -38,6 +38,9 @@ import { setKernelBrowserVisible } from "./visibility.js"
 import { browserTabShortcut, browserTabShortcutEvent, tabStripKey, type BrowserTabShortcut } from "./tab-strip-keys.js"
 import { IconArrowLeft, IconArrowRight, IconReload, IconVolume, IconVolumeOff, IconWorld } from "@tabler/icons-react"
 import { browserHeaderMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import "./browser-styles.js"
 
 /** How long the first open of the home page may take before the pane stops saying it is opening and offers Try again. */
@@ -658,28 +661,28 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
               if (fromId && fromId !== tab.tab_id) controller.moveTab(fromId, tab.tab_id, place)
             }}
             onDragEnd={() => { setDraggingTabId(null); setDropTarget(null) }}>
-            <button type="button" role="tab" id={`${panelId}-${tab.tab_id}`} aria-selected={selected} aria-controls={selected ? panelId : undefined} tabIndex={(current ? current.tab.tab_id === tab.tab_id : tab === tabs[0]) ? 0 : -1} data-tab-id={tab.tab_id} title={agentName ? `${label} (${agentName}) — ${tab.url}` : `${label} — ${tab.url}`} onClick={() => { activateTab(tab.tab_id) }}
+            <OpenArea role="tab" id={`${panelId}-${tab.tab_id}`} aria-selected={selected} aria-controls={selected ? panelId : undefined} tabIndex={(current ? current.tab.tab_id === tab.tab_id : tab === tabs[0]) ? 0 : -1} data-tab-id={tab.tab_id} title={agentName ? `${label} (${agentName}) — ${tab.url}` : `${label} — ${tab.url}`} onClick={() => { activateTab(tab.tab_id) }}
               onPointerEnter={selected ? undefined : () => { clearTimeout(hoverWarm.current); hoverWarm.current = setTimeout(() => controller.prewarm(tab.tab_id), HOVER_WARM_MS) }} onPointerLeave={() => clearTimeout(hoverWarm.current)}>
               {headerAvailable && tab.favicon_png_base64 ? <img className="kernel-browser-tab-icon" src={`data:image/png;base64,${tab.favicon_png_base64}`} width={16} height={16} alt="" /> : <IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" />}
               <span className="kernel-browser-tab-title">{label}</span>
               {tabAgent ? <span className="kernel-browser-tab-agent-pill" title={`Agent: ${agentName}`}>{tabAgentLine?.mark ?? <span className="kernel-browser-tab-agent-dot" aria-hidden="true" />}<span className="kernel-browser-tab-agent-name">{agentName}</span></span> : null}
-            </button>
+            </OpenArea>
             {(playing || tab.muted) && supportsBrowserMute(current?.client.localDaemonProtocolVersion ?? controller.rawClient()?.localDaemonProtocolVersion) ? (
-              <button type="button" className={`kernel-browser-tab-audio${playing ? " playing" : ""}`} draggable={false} data-tab-audio={tab.muted ? "muted" : "playing"} aria-label={tab.muted ? `Unmute tab ${label}` : `Mute tab ${label}`} aria-pressed={Boolean(tab.muted)} title={tab.muted ? "Unmute tab" : "Mute tab"} onMouseDown={event => event.stopPropagation()} onDragStart={event => { event.preventDefault(); event.stopPropagation() }} onClick={event => { event.stopPropagation(); void controller.setMuted(!tab.muted, tab.tab_id) }}>
+              <ToolbarButton className={`kernel-browser-tab-audio${playing ? " playing" : ""}`} draggable={false} data-tab-audio={tab.muted ? "muted" : "playing"} label={tab.muted ? `Unmute tab ${label}` : `Mute tab ${label}`} aria-pressed={Boolean(tab.muted)} title={tab.muted ? "Unmute tab" : "Mute tab"} onMouseDown={event => event.stopPropagation()} onDragStart={event => { event.preventDefault(); event.stopPropagation() }} onClick={event => { event.stopPropagation(); void controller.setMuted(!tab.muted, tab.tab_id) }}>
                 {tab.muted ? <IconVolumeOff size={14} aria-hidden="true" /> : <IconVolume size={14} aria-hidden="true" />}
-              </button>
+              </ToolbarButton>
             ) : null}
-            <button type="button" className="kernel-browser-tab-close" draggable={false} aria-label={`Close tab ${label}`} aria-hidden="true" tabIndex={-1} title="Close tab" onMouseDown={event => event.stopPropagation()} onDragStart={event => { event.preventDefault(); event.stopPropagation() }} onClick={() => { closeTab(tab.tab_id) }}>×</button>
+            <ToolbarButton className="kernel-browser-tab-close" draggable={false} label={`Close tab ${label}`} aria-hidden="true" tabIndex={-1} title="Close tab" onMouseDown={event => event.stopPropagation()} onDragStart={event => { event.preventDefault(); event.stopPropagation() }} onClick={() => { closeTab(tab.tab_id) }}>×</ToolbarButton>
           </div>
         })}
-        {(opening && !tabs.length) || comingTab ? <div className="kernel-browser-tab" data-selected data-opening-tab><button type="button" role="tab" aria-selected aria-busy disabled><IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" /><span className="kernel-browser-tab-title">New Tab</span></button></div> : null}
+        {(opening && !tabs.length) || comingTab ? <div className="kernel-browser-tab" data-selected data-opening-tab><OpenArea role="tab" aria-selected aria-busy disabled><IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" /><span className="kernel-browser-tab-title">New Tab</span></OpenArea></div> : null}
       </div>
-      <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={connecting || controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>
+      <ToolbarButton className="kernel-browser-new-tab" label="New tab" title="New tab" disabled={connecting || controller.busy || controller.homeOpening} onClick={openNewTab}>+</ToolbarButton>
     </div>
     <form className="kernel-browser-toolbar" onSubmit={event => { event.preventDefault(); startHeaderNavigation(() => submitAddress(url)) }}>
-      {headerAvailable ? <><button type="button" className="kernel-browser-tool" aria-label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { startHeaderNavigation(() => controller.history("back")) }}><IconArrowLeft size={18} aria-hidden="true" /></button>
-      <button type="button" className="kernel-browser-tool" data-browser-nav="forward" aria-label="Forward" title="Forward" disabled={!historyAvailable || current?.tab.can_go_forward !== true} onClick={() => { startHeaderNavigation(() => controller.history("forward")) }}><IconArrowRight size={18} aria-hidden="true" /></button></> : null}
-      <button type="button" className="kernel-browser-tool" aria-label="Reload" title="Reload" disabled={!current} onClick={() => { startHeaderNavigation(() => controller.reload()) }}><IconReload size={18} aria-hidden="true" /></button>
+      {headerAvailable ? <><ToolbarButton className="kernel-browser-tool" label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { startHeaderNavigation(() => controller.history("back")) }}><IconArrowLeft size={18} aria-hidden="true" /></ToolbarButton>
+      <ToolbarButton className="kernel-browser-tool" data-browser-nav="forward" label="Forward" title="Forward" disabled={!historyAvailable || current?.tab.can_go_forward !== true} onClick={() => { startHeaderNavigation(() => controller.history("forward")) }}><IconArrowRight size={18} aria-hidden="true" /></ToolbarButton></> : null}
+      <ToolbarButton className="kernel-browser-tool" label="Reload" title="Reload" disabled={!current} onClick={() => { startHeaderNavigation(() => controller.reload()) }}><IconReload size={18} aria-hidden="true" /></ToolbarButton>
       <input ref={address} className="kernel-browser-omnibox" aria-label="Browser address" placeholder="Search Google or type a URL" spellCheck={false} autoComplete="off"
         // Like Chrome's omnibox, Enter hands focus back to the page: a focused field would keep its selected address (a
         // Notes selection) and hold focus away from the page's own focused element. W0-T2: the Browser window takes it, as a
@@ -723,11 +726,11 @@ export function KernelBrowserModal({ controller, open, kernelId, roomId = null, 
         {emptyFailed
           ? <div className="kernel-browser-empty-failed" role="alert">
               <p className="kernel-browser-empty-message">{emptyFailureText}</p>
-              <button type="button" className="button-secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); onRetryConnection?.(); void controller.retry() }}>Try again</button>
+              <ActionButton kind="secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); onRetryConnection?.(); void controller.retry() }}>Try again</ActionButton>
             </div>
-          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={connecting || controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>}
+          : <ToolbarButton className="kernel-browser-new-tab" label="Open a new tab" title="New tab" disabled={connecting || controller.busy || controller.homeOpening} onClick={openNewTab}>+</ToolbarButton>}
       </BrowserPagePlaceholder> : null}
-      {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
+      {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <OpenArea className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</OpenArea></p> : null}
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}
 
     </div>
