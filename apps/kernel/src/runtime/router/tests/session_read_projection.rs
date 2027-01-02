@@ -2047,3 +2047,159 @@ async fn row2841_concurrent_rename_and_turn_end_during_disk_wait_stay_consistent
         "cancelled pending_profile must remain cleared after restart"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2841_pinned_durable_connection_does_not_starve_tokio_workers_during_maintenance_and_reads(
+) {
+    let worktree = crate::test_support::TestWorktree::new("row2841-pinned-conn-2worker");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_alias("pinned-conn-room"))
+        .expect("session should be created");
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let workspace_id = session.workspace_id().to_string();
+    let attachment_id = {
+        let mut sessions = app.sessions_mut();
+        app.attachments()
+            .attach(
+                &mut sessions,
+                crate::attachment::AttachRequest::new(
+                    &session_id,
+                    "cli-row2841-pinned-conn",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ),
+            )
+            .expect("attachment should attach")
+            .id()
+            .to_string()
+    };
+
+    let app = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 1);
+    let store = router.runtime_state().durable_state_store().clone();
+
+    // Hold durable_state_store.connection on a background thread to simulate a pure SQLite
+    // pread64 stuck in Dsl (e.g. ext4 relatime touch_atime on a frozen volume).
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let store_for_pin = store.clone();
+    let pin_thread = std::thread::spawn(move || {
+        let _guard = store_for_pin
+            .lock_connection("test.pinned_reader")
+            .expect("lock durable connection");
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().expect("durable connection pinned");
+
+    // Start background maintenance, lifecycle sweep, wake tick, and finished-task publisher
+    // concurrently on a 2-worker Tokio runtime. None of these may pin a Tokio core worker.
+    let wake_state = router.runtime_state().clone();
+    let wake_task = tokio::spawn(async move {
+        let _ = wake_state
+            .tick_agent_wakes(crate::session::unix_epoch_ms(), true)
+            .await;
+    });
+    let pub_state = router.runtime_state().clone();
+    let pub_task = tokio::spawn(async move {
+        pub_state.run_finished_task_publisher().await;
+    });
+    router.runtime_state().schedule_agent_lifecycle_sweep();
+
+    let maint_router = router.clone();
+    let maint_task = tokio::spawn(async move {
+        maint_router.pump_transport_runtime().await;
+    });
+
+    // Give all four background tasks (transport_maintenance, lifecycle sweep, wake tick,
+    // finished-task publisher) a moment to hit their blocking durable_state_store calls.
+    // On a 2-worker Tokio runtime, if any two of them blocked a core worker synchronously,
+    // every command below would starve and time out.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    // All three read-only queries must still complete promptly on the 2-worker runtime.
+    let list_req = LocalDaemonRequest::ListSessions(ListSessionsRequest);
+    let list_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-row2841-pin-list", None, None, &list_req),
+            list_req,
+        ),
+    )
+    .await
+    .expect("ListSessions must not starve while durable connection is pinned")
+    .expect("ListSessions succeeds");
+    assert!(matches!(
+        list_res,
+        LocalDaemonResponse::SessionsListed { .. }
+    ));
+
+    let state_req = LocalDaemonRequest::GetSessionState(GetSessionStateRequest {
+        session_id: session_id.clone(),
+    });
+    let state_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-row2841-pin-state", None, None, &state_req),
+            state_req,
+        ),
+    )
+    .await
+    .expect("GetSessionState must not starve while durable connection is pinned")
+    .expect("GetSessionState succeeds");
+    assert!(matches!(
+        state_res,
+        LocalDaemonResponse::SessionState { .. }
+    ));
+
+    let resolve_req = LocalDaemonRequest::ResolveSession(ResolveSessionRequest {
+        session_ref: "pinned-conn-room".to_string(),
+        workspace_id: Some(workspace_id),
+    });
+    let resolve_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-row2841-pin-resolve", None, None, &resolve_req),
+            resolve_req,
+        ),
+    )
+    .await
+    .expect("ResolveSession must not starve while durable connection is pinned")
+    .expect("ResolveSession succeeds");
+    assert!(matches!(
+        resolve_res,
+        LocalDaemonResponse::SessionResolved { .. }
+    ));
+
+    // A fenced prompt.submit must also be polled and rejected promptly (not wedged behind
+    // starved core workers).
+    store.set_writer_fatal_for_test(true);
+    let submit_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+        session_id: session_id.clone(),
+        attachment_id,
+        target_agent_id: Some(agent_id),
+        prompt: "ping while connection pinned".to_string(),
+        attachments: Vec::new(),
+    });
+    let submit_err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        router.dispatch(
+            KernelCommand::from_local_request("cmd-row2841-pin-submit", None, None, &submit_req),
+            submit_req,
+        ),
+    )
+    .await
+    .expect("fenced SubmitPrompt must complete promptly while durable connection is pinned")
+    .expect_err("fenced SubmitPrompt must fail");
+    assert!(
+        submit_err.to_string().contains("durable_state.fenced"),
+        "expected durable_state.fenced, got: {submit_err}"
+    );
+
+    pub_task.abort();
+    maint_task.abort();
+    let _ = release_tx.send(());
+    pin_thread.join().expect("release pinned connection");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), wake_task).await;
+}

@@ -197,7 +197,13 @@ impl KernelRuntimeState {
             return Ok(());
         }
         let mut due = Vec::new();
-        let deadlines = self.owned.durable_state_store.agent_deadlines()?;
+        let store = self.owned.durable_state_store.clone();
+        let deadlines = tokio::task::spawn_blocking(move || store.agent_deadlines())
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "agent.deadlines",
+                message: format!("agent deadlines read failed: {error}"),
+            })??;
         if deadlines.iter().any(|deadline| {
             deadline.state == AgentDeadlineState::Armed && deadline.deadline_ms > now
         }) {
@@ -206,9 +212,15 @@ impl KernelRuntimeState {
                 || now < last_beat
                 || now.saturating_sub(last_beat) >= DEADLINE_CLOCK_BEAT_INTERVAL_MS
             {
-                self.owned
-                    .durable_state_store
-                    .agent_lifecycle(Operation::BeatDeadlineClock { now })?;
+                let store = self.owned.durable_state_store.clone();
+                tokio::task::spawn_blocking(move || {
+                    store.agent_lifecycle(Operation::BeatDeadlineClock { now })
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "agent.deadlines",
+                    message: format!("agent deadline beat failed: {error}"),
+                })??;
             }
         }
         self.warn_of_deadlines(&deadlines, now);

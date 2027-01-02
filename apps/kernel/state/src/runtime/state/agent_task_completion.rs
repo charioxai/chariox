@@ -27,7 +27,8 @@ impl KernelRuntimeState {
     /// is started again when a place frees up.
     pub async fn run_finished_task_publisher(&self) {
         loop {
-            self.publish_due_finished_tasks();
+            let state = self.clone();
+            let _ = tokio::task::spawn_blocking(move || state.publish_due_finished_tasks()).await;
             tokio::select! {
                 () = self.owned.durable_state_store.agent_lifecycle_commit() => {}
                 () = self.owned.prompt_state_owner.prompt_cleared() => {}

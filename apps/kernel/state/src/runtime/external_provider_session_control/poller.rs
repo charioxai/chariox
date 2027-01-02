@@ -18,7 +18,20 @@ pub async fn refresh_external_provider_session_index(
             })
         })
         .flatten();
-    let profile_roots = runtime_state.map(registered_external_provider_profile_roots);
+    let profile_roots = match runtime_state {
+        Some(runtime_state) => {
+            let state = runtime_state.clone();
+            match crate::shutdown::spawn_blocking("external provider profile roots", move || {
+                registered_external_provider_profile_roots(&state)
+            })
+            .await
+            {
+                Ok(roots) => Some(roots),
+                Err(_) => return,
+            }
+        }
+        None => None,
+    };
     let mut signature_read = match read_external_provider_discovery_signature(
         cached_candidate_paths,
         profile_roots.clone(),

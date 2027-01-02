@@ -371,7 +371,11 @@ impl DurableSnapshotScheduler {
     }
 
     pub async fn run(self, poll_interval: Duration) {
-        let mut marker = self.resolve_checkpoint_marker().ok();
+        let resolve = self.clone();
+        let mut marker = tokio::task::spawn_blocking(move || resolve.resolve_checkpoint_marker())
+            .await
+            .ok()
+            .and_then(Result::ok);
         loop {
             if let Some(current) = marker {
                 if self.durable_state.committed_event_sequence() <= current.sequence {
@@ -381,7 +385,15 @@ impl DurableSnapshotScheduler {
                 }
             }
             sleep(poll_interval).await;
-            match self.tick_once() {
+            let tick = self.clone();
+            let outcome = match tokio::task::spawn_blocking(move || tick.tick_once()).await {
+                Ok(result) => result,
+                Err(error) => Err(DaemonError::LocalTransport {
+                    operation: "durable_state.snapshot",
+                    message: format!("durable snapshot task failed: {error}"),
+                }),
+            };
+            match outcome {
                 Ok(outcome) => {
                     marker = *self
                         .checkpoint_marker

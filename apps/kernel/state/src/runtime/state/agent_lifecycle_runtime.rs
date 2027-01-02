@@ -2541,73 +2541,86 @@ impl KernelRuntimeState {
             return Ok(());
         }
         // Before any task is judged: a delivery the kernel can settle is not unresolved work.
-        self.settle_interrupted_deliveries(now)?;
-        if let Err(error) = self.offer_legacy_goal_adoption() {
-            tracing::warn!(%error, "MP-08/MP-09/MP-10/MP-11 A12: legacy adoption offer unavailable; other goals continue");
-        }
-        step.enter("the wake dead-man check");
-        // The check runs apart from the pass: a source or a store that does not answer degrades
-        // wake delivery checks, reported once, and never holds this pass.
-        self.spawn_wake_deadman_check(now);
-        step.enter("peer follow settlement");
-        if let Err(error) = self.settle_lost_peer_follows(now) {
-            tracing::warn!(%error, "peer follows of gone agents retained for the next sweep");
-        }
-        // Cloud's kernel directory and the lost follows' inboxes are read in their own pass: a
-        // Cloud that does not answer never holds this sweep.
-        self.spawn_unpaired_peer_follow_settlement(now);
-        if let Err(error) = self.drop_unknown_peer_follows(now) {
-            tracing::warn!(%error, "peer follows of unanswered spawns retained for the next sweep");
-        }
-        // Outcomes another kernel did not take yet go out in their own pass: a kernel that does
-        // not answer never holds this sweep.
-        self.spawn_peer_agent_outcome_delivery();
-        // Recover replies orphaned before this version, even when delivery already ended.
-        for (room, agent) in self
-            .owned
-            .durable_state_store
-            .agent_unsettled_reply_recipients()?
-        {
-            match self.owned.agent_store.get_agent(&agent) {
-                Err(DaemonError::AgentNotFound { .. }) => {
-                    self.owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::RetireWakes {
-                            room,
-                            agent: Some(agent),
-                            now,
-                            deadline: false,
-                        })?;
-                }
-                Ok(recipient) if recipient.archived() => {
-                    self.owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::RetireWakes {
-                            room,
-                            agent: Some(agent),
-                            now,
-                            deadline: false,
-                        })?;
-                }
-                Ok(recipient)
-                    if recipient.state() == crate::agent::AgentState::Error
-                        && !self.owned.agent_has_open_reply_task(&room, &agent) =>
-                {
-                    self.owned
-                        .durable_state_store
-                        .agent_lifecycle(Operation::DelegateUnavailable {
-                        room,
-                        agent,
-                        reason:
-                            crate::durable_state::agent_lifecycle::DelegateGoneReason::SourceLost,
-                        now,
-                    })?;
-                }
-                Err(error) => return Err(error),
-                _ => {}
+        // Run synchronous durable_state_store reads/writes on a blocking thread so a
+        // Dsl-pinned SQLite reader never stalls a Tokio core worker.
+        let state = self.clone();
+        let tasks = tokio::task::spawn_blocking(move || -> Result<Vec<AgentTaskExecution>, DaemonError> {
+            state.settle_interrupted_deliveries(now)?;
+            if let Err(error) = state.offer_legacy_goal_adoption() {
+                tracing::warn!(%error, "MP-08/MP-09/MP-10/MP-11 A12: legacy adoption offer unavailable; other goals continue");
             }
-        }
-        let tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
+            state.owned.agent_wakes.sweep_step.enter("the wake dead-man check");
+            // The check runs apart from the pass: a source or a store that does not answer degrades
+            // wake delivery checks, reported once, and never holds this pass.
+            state.spawn_wake_deadman_check(now);
+            state.owned.agent_wakes.sweep_step.enter("peer follow settlement");
+            if let Err(error) = state.settle_lost_peer_follows(now) {
+                tracing::warn!(%error, "peer follows of gone agents retained for the next sweep");
+            }
+            // Cloud's kernel directory and the lost follows' inboxes are read in their own pass: a
+            // Cloud that does not answer never holds this sweep.
+            state.spawn_unpaired_peer_follow_settlement(now);
+            if let Err(error) = state.drop_unknown_peer_follows(now) {
+                tracing::warn!(%error, "peer follows of unanswered spawns retained for the next sweep");
+            }
+            // Outcomes another kernel did not take yet go out in their own pass: a kernel that does
+            // not answer never holds this sweep.
+            state.spawn_peer_agent_outcome_delivery();
+            // Recover replies orphaned before this version, even when delivery already ended.
+            for (room, agent) in state
+                .owned
+                .durable_state_store
+                .agent_unsettled_reply_recipients()?
+            {
+                match state.owned.agent_store.get_agent(&agent) {
+                    Err(DaemonError::AgentNotFound { .. }) => {
+                        state
+                            .owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::RetireWakes {
+                                room,
+                                agent: Some(agent),
+                                now,
+                                deadline: false,
+                            })?;
+                    }
+                    Ok(recipient) if recipient.archived() => {
+                        state
+                            .owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::RetireWakes {
+                                room,
+                                agent: Some(agent),
+                                now,
+                                deadline: false,
+                            })?;
+                    }
+                    Ok(recipient)
+                        if recipient.state() == crate::agent::AgentState::Error
+                            && !state.owned.agent_has_open_reply_task(&room, &agent) =>
+                    {
+                        state
+                            .owned
+                            .durable_state_store
+                            .agent_lifecycle(Operation::DelegateUnavailable {
+                                room,
+                                agent,
+                                reason:
+                                    crate::durable_state::agent_lifecycle::DelegateGoneReason::SourceLost,
+                                now,
+                            })?;
+                    }
+                    Err(error) => return Err(error),
+                    _ => {}
+                }
+            }
+            state.owned.durable_state_store.agent_tasks_to_sweep()
+        })
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "agent.lifecycle",
+            message: format!("agent lifecycle sweep prelude failed: {error}"),
+        })??;
         step.enter("leased worker probes");
         Box::pin(self.check_leased_task_connections(&tasks, now)).await?;
         step.enter("worker stop obligations");
@@ -2615,7 +2628,13 @@ impl KernelRuntimeState {
         let now = crate::session::unix_epoch_ms();
         let mut blocked = Vec::new();
         let mut patience = super::task_work_flight::SWEEP_PATIENCE;
-        let mut tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
+        let store = self.owned.durable_state_store.clone();
+        let mut tasks = tokio::task::spawn_blocking(move || store.agent_tasks_to_sweep())
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "agent.lifecycle",
+                message: format!("agent lifecycle sweep task list failed: {error}"),
+            })??;
         // Live work first: the task with the freshest progress is the newest turn's, and a
         // restored backlog (20A7 11-27: 2466 old tasks of 612 agents) never asks before it.
         tasks.sort_by_key(|task| std::cmp::Reverse(task.last_progress_at_ms));
@@ -2744,53 +2763,70 @@ impl KernelRuntimeState {
         }
         // Include taskless recipients: their active user/provider turn must
         // not consume the idle-refusal budget or suppress later urgent steering.
-        let mut busy_recipients = Vec::new();
-        let mut vault_wait_recipients = Vec::new();
-        let mut held_work = Vec::new();
         step.enter("the ledger commit");
-        for (room, agent) in self
-            .owned
-            .durable_state_store
-            .agent_pending_inbox_recipients()?
-        {
-            if let Some(work) = self.owned.sudo_work_task(&room, &agent) {
-                held_work.push((room.clone(), agent.clone(), work));
-            }
-            if let Ok(session) = self.owned.session_store.get_session(&room) {
-                if self
+        let state = self.clone();
+        let changed =
+            tokio::task::spawn_blocking(move || -> Result<Vec<AgentTaskExecution>, DaemonError> {
+                let mut busy_recipients = Vec::new();
+                let mut vault_wait_recipients = Vec::new();
+                let mut held_work = Vec::new();
+                for (room, agent) in state
                     .owned
-                    .prompt_state_owner
-                    .active_prompt_for_agent(&session, &agent)
-                    .is_some()
+                    .durable_state_store
+                    .agent_pending_inbox_recipients()?
                 {
-                    busy_recipients.push((room.clone(), agent.clone()));
+                    if let Some(work) = state.owned.sudo_work_task(&room, &agent) {
+                        held_work.push((room.clone(), agent.clone(), work));
+                    }
+                    if let Ok(session) = state.owned.session_store.get_session(&room) {
+                        if state
+                            .owned
+                            .prompt_state_owner
+                            .active_prompt_for_agent(&session, &agent)
+                            .is_some()
+                        {
+                            busy_recipients.push((room.clone(), agent.clone()));
+                        }
+                        if state.agent_inbox_waits_for_vault(&room, &agent) {
+                            vault_wait_recipients.push((room, agent));
+                        }
+                    }
                 }
-                if self.agent_inbox_waits_for_vault(&room, &agent) {
-                    vault_wait_recipients.push((room, agent));
-                }
-            }
-        }
-        // amsudo r1: this sweep awaited wake sources and relay round trips since
-        // `now` was read; a newer sweep may have committed meanwhile. Commit with
-        // the current clock, one sweep at a time, so an old `now` never reads as
-        // a clock rollback that wakes every waiting task early.
-        let swept = {
-            let _commit = SWEEP_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
-            self.owned
-                .durable_state_store
-                .agent_lifecycle(Operation::Sweep {
-                    now: crate::session::unix_epoch_ms(),
-                    busy_recipients,
-                    vault_wait_recipients,
-                    held_work,
-                })?
-        };
-        let Outcome::Swept(changed) = swept else {
-            unreachable!()
-        };
+                // amsudo r1: this sweep awaited wake sources and relay round trips since
+                // `now` was read; a newer sweep may have committed meanwhile. Commit with
+                // the current clock, one sweep at a time, so an old `now` never reads as
+                // a clock rollback that wakes every waiting task early.
+                let swept = {
+                    let _commit = SWEEP_COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+                    state
+                        .owned
+                        .durable_state_store
+                        .agent_lifecycle(Operation::Sweep {
+                            now: crate::session::unix_epoch_ms(),
+                            busy_recipients,
+                            vault_wait_recipients,
+                            held_work,
+                        })?
+                };
+                let Outcome::Swept(changed) = swept else {
+                    unreachable!()
+                };
+                Ok(changed)
+            })
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "agent.lifecycle",
+                message: format!("agent lifecycle sweep commit failed: {error}"),
+            })??;
         self.record_task_transition_notices(blocked.into_iter().chain(changed));
         self.move_unanswerable_decisions_up().await;
-        let tasks = self.owned.durable_state_store.agent_tasks_to_sweep()?;
+        let store = self.owned.durable_state_store.clone();
+        let tasks = tokio::task::spawn_blocking(move || store.agent_tasks_to_sweep())
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "agent.lifecycle",
+                message: format!("agent lifecycle sweep post-commit task list failed: {error}"),
+            })??;
         self.owned
             .human_control_task_waits
             .lock()

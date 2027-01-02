@@ -850,6 +850,49 @@ impl KernelRuntimeState {
         owner_user_id: &str,
         recorded_at_ms: u64,
     ) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = self.clone();
+            let session_id = session_id.to_string();
+            let agent_id = agent_id.to_string();
+            let provider_run_id = provider_run_id.to_string();
+            let provider = provider.to_string();
+            let account_profile = account_profile.map(str::to_string);
+            let owner_user_id = owner_user_id.to_string();
+            handle.spawn_blocking(move || {
+                state.evaluate_model_usage_alerts_blocking(
+                    &session_id,
+                    &agent_id,
+                    &provider_run_id,
+                    &provider,
+                    account_profile.as_deref(),
+                    &owner_user_id,
+                    recorded_at_ms,
+                );
+            });
+            return;
+        }
+        self.evaluate_model_usage_alerts_blocking(
+            session_id,
+            agent_id,
+            provider_run_id,
+            provider,
+            account_profile,
+            owner_user_id,
+            recorded_at_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_model_usage_alerts_blocking(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_run_id: &str,
+        provider: &str,
+        account_profile: Option<&str>,
+        owner_user_id: &str,
+        recorded_at_ms: u64,
+    ) {
         let owned = &self.owned;
         if let Err(error) = crate::runtime::usage_alerts::evaluate_agent_alert_from_runtime(
             self, session_id, agent_id,
