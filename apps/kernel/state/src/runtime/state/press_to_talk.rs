@@ -2459,11 +2459,12 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Enriches `lock.talk_to` for this device's own screen (PHONE-14): sets `room_title` for a
-    /// live, visible local Room agent owned by the kernel owner on this phone, leaves it absent
-    /// for an assistant, remote, ended, archived, or hidden target, and optionally fills `name`
-    /// while locked so the lock screen shows both agent and Room after a locked restart without
-    /// exposing any other Room.
+    /// Enriches `lock.talk_to` for this device's own screen (PHONE-14) on a strictly read-only
+    /// path (zero attachments or prompt IDs allocated): sets `room_title` for a live, visible
+    /// local Room agent owned by the kernel owner on this phone, leaves it absent for an
+    /// assistant, remote, ended, archived, or hidden target, and optionally fills `name` while
+    /// locked so the lock screen shows both agent and Room after a locked restart without exposing
+    /// any other Room.
     pub fn enrich_lock_talk_to(
         &self,
         mut talk_to: crate::local::LockTalkAgent,
@@ -2473,13 +2474,21 @@ impl KernelRuntimeState {
         if talk_to.kernel_id.is_some() {
             return talk_to;
         }
-        let owner = self.kernel_owner_user_id();
-        let Ok((session_id, _, _)) =
-            self.resolve_app_prompt_target(&owner, &talk_to.agent_id, Some(&talk_to.session_id))
-        else {
+        let Ok(session) = self.session_with_agents(&talk_to.session_id) else {
             return talk_to;
         };
-        let Ok(session) = self.session_with_agents(&session_id) else {
+        let owner = self.kernel_owner_user_id();
+        if session.status() == crate::session::SessionStatus::Ended
+            || (session.is_hidden() && session.assistant().is_none())
+            || !self.acts_for_room_owner(&session, &owner)
+        {
+            return talk_to;
+        }
+        let Some(agent) = session
+            .agents()
+            .iter()
+            .find(|agent| agent.id() == talk_to.agent_id && !agent.archived())
+        else {
             return talk_to;
         };
         let needs_name = fill_name
@@ -2498,10 +2507,7 @@ impl KernelRuntimeState {
             }
             return talk_to;
         }
-        if session.is_hidden() {
-            return talk_to;
-        }
-        let Some(agent_name) = session.agent_display_name(&talk_to.agent_id) else {
+        let Some(agent_name) = session.agent_display_name(agent.id()) else {
             return talk_to;
         };
         if needs_name {
