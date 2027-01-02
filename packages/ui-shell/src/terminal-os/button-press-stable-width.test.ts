@@ -24,12 +24,14 @@ test("Vault Copy, Settings Accounts Send, and Software Updates Copy command butt
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 }, reducedMotion: "reduce" })
 
   const html = (active: boolean) => `<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}${vaultStyles}${settingsAccountsStyles}${settingsWindowStyles}</style></head><body>
-    <div class="terminal-os">
-      <button type="button" class="button-inverted" data-vault-copy>${active ? "Copied" : "Copy"}</button>
-      <button type="button" class="button-inverted" data-vault-copy-username>${active ? "Copied" : "Copy"}</button>
+    <div class="terminal-os"><div class="shell">
+      <div class="vault-secret-line">
+        <button type="button" class="button-inverted" data-vault-copy>${active ? "Copied" : "Copy"}</button>
+        <button type="button" class="button-inverted" data-vault-copy-username>${active ? "Copied" : "Copy"}</button>
+      </div>
       <button type="submit" class="button-inverted settings-account-send">${active ? '<span class="agent-dot working"></span><span>Checking…</span>' : "Send"}</button>
       <button type="button" class="button-secondary" data-action="copy-manual-update">${active ? "Copied" : "Copy command"}</button>
-    </div></body></html>`
+    </div></div></body></html>`
 
   const widths = () => page.evaluate(() => ({
     vaultCopy: Math.round(document.querySelector("[data-vault-copy]")!.getBoundingClientRect().width),
