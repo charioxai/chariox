@@ -4,10 +4,9 @@
 import { Icon } from "./icon.js"
 
 /** Typing hides the access alone (row 1070); the variant and the fast mode always show. */
-export function PhoneModelDetails({ modeLabel, access, variant, fast }: { readonly modeLabel: string | null; readonly access: string | null; readonly variant: string | null; readonly fast: boolean }) {
-  if (!modeLabel && !access && !variant && !fast) return null
+export function PhoneModelDetails({ access, variant, fast }: { readonly access: string | null; readonly variant: string | null; readonly fast: boolean }) {
+  if (!access && !variant && !fast) return null
   return <span className="phone-model-details">
-    {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
     {access || variant ? <span className="phone-model-effort">
       {access ? <small className="phone-model-summary">{variant ? `${access} / ` : access}</small> : null}
       {variant ? <small className="phone-model-variant">{variant}</small> : null}

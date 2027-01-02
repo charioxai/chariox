@@ -84,7 +84,7 @@ test("room list cycles Claude modes as provider backends", () => {
   assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Codex")
 
   state = cycleRoomListValue(state, [], catalog, -1)
-  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude interactive")
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude")
   assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
 
   state = cycleRoomListValue(state, [], catalog, -1)

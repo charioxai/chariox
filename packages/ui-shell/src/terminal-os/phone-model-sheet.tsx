@@ -14,16 +14,12 @@ import {
   executionRouteView,
   formatServiceTierLabel,
   kernelEntrySupportsServiceTier,
-  launchCatalogScopeKey,
   launchOf,
-  modelIdForBackend,
   normalizeBackendProviderId,
   profileChoices,
-  providerExecutionModeOptions,
   providerModelChoices,
   resolveNewRoom,
   retryMoveChoice,
-  selectConfiguredModel,
   serviceTierChoices,
   type AccessMode,
   type AgentRef,
@@ -851,22 +847,6 @@ const RoomSheet = memo(function RoomSheet(props: Extract<PhoneModelSheetProps, {
       choices: accountChoices.map(choice => ({ value: choice.value, label: choice.label, selected: choice.value === config.accountProfile || choice.label === settings.label("account") })),
       onChoose: value => { void settings.chooseField("account", value) },
     })
-    const baseCatalog = config.workerKernelId
-      ? settings.launch.accountCatalogs?.[launchCatalogScopeKey({ provider: "", account: "", workerKernelId: config.workerKernelId })]?.catalog ?? null
-      : settings.launch.catalog?.catalog ?? null
-    const modeOptions = providerExecutionModeOptions(baseCatalog, config.provider)
-    if (modeOptions.length > 1) {
-      const activeBackend = normalizeBackendProviderId(config.provider)
-      const currentMode = modeOptions.find(mode => mode.id === activeBackend) ?? modeOptions[0]!
-      rows.push({
-        key: "runtime",
-        group: "context",
-        label: "Execution mode",
-        value: currentMode.label,
-        choices: modeOptions.map(mode => ({ value: mode.id, label: mode.label, caption: mode.caption, selected: mode.id === activeBackend })),
-        onChoose: value => { void settings.chooseExecutionMode(value) },
-      })
-    }
   }
 
   return (
@@ -878,7 +858,7 @@ const RoomSheet = memo(function RoomSheet(props: Extract<PhoneModelSheetProps, {
       selectedAccount={config.accountProfile}
       selectedModel={config.model}
       workerKernelId={config.workerKernelId}
-      settings={props.assistantMode ? rows.filter(row => row.key === "account" || row.key === "runtime") : rows}
+      settings={props.assistantMode ? rows.filter(row => row.key === "account") : rows}
       onChooseModel={choice => { void settings.chooseModel(choice) }}
       onClose={onClose}
     />
@@ -995,25 +975,6 @@ const NewRoomSheet = memo(function NewRoomSheet(props: Extract<PhoneModelSheetPr
       onChoose: value => applyPicks(pickNewRoomOption(selection.picks, "account", value, accountRow.value)),
     })
   }
-  const modeOptions = provider ? providerExecutionModeOptions(launch.catalog?.catalog ?? null, provider) : []
-  if (modeOptions.length > 1) {
-    const activeBackend = normalizeBackendProviderId(provider)
-    const currentMode = modeOptions.find(mode => mode.id === activeBackend) ?? modeOptions[0]!
-    rows.push({
-      key: "runtime",
-      group: "context",
-      label: "Execution mode",
-      value: currentMode.label,
-      choices: modeOptions.map(mode => ({ value: mode.id, label: mode.label, caption: mode.caption, selected: mode.id === activeBackend })),
-      onChoose: value => {
-        if (normalizeBackendProviderId(value) === activeBackend) return
-        const scopedCatalog = account ? launch.accountCatalogs?.[launchCatalogScopeKey({ provider: value, account })]?.catalog ?? null : null
-        const targetCatalog = scopedCatalog ?? launch.catalog?.catalog ?? null
-        const matched = modelRow.value ? selectConfiguredModel(targetCatalog, modelIdForBackend(modelRow.value, provider), value) : null
-        applyPicks({ ...selection.picks, provider: value, model: matched?.id, variant: undefined, serviceTier: undefined })
-      },
-    })
-  }
 
   return (
     <SheetBody
@@ -1023,7 +984,7 @@ const NewRoomSheet = memo(function NewRoomSheet(props: Extract<PhoneModelSheetPr
       selectedProvider={provider}
       selectedAccount={account}
       selectedModel={modelRow.value}
-      settings={props.assistantMode ? rows.filter(row => row.key === "account" || row.key === "runtime") : rows}
+      settings={props.assistantMode ? rows.filter(row => row.key === "account") : rows}
       onChooseModel={chooseModel}
       onClose={onClose}
     />

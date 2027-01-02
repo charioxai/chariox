@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
-export type { ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
+import type { ClaudeAccountMode, ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
+export type { ClaudeAccountMode, ProviderAccountIdentity, ProviderAccountProfile } from "@chariox/kernel-transport/provider-types"
 import type { KernelId } from "../platform/kernel-link.js"
 
 export type ProviderLoginStart = {
@@ -54,6 +54,7 @@ export interface ProviderAccountView {
   readonly managementUrl: string | null
   readonly preferredLoginMethod: string | null
   readonly pendingRenamePeers: readonly string[]
+  readonly claudeMode: ClaudeAccountMode
 }
 export interface ProviderAccountsGroup {
   readonly provider: string
@@ -63,6 +64,6 @@ export interface ProviderAccountsState {
   readonly kernelId: KernelId
   readonly phase: "idle" | "loading" | "ready" | "failed"
   readonly providers: readonly ProviderAccountsGroup[]
-  readonly pending: "add" | "sign-in" | "choose" | "rename" | "remove" | null
+  readonly pending: "add" | "sign-in" | "choose" | "rename" | "claude-mode" | "remove" | null
   readonly error: string | null
 }

@@ -33,6 +33,9 @@ export type { ModalProps, ModalSize } from "./Modal.js"
 export { Tooltip } from "./Tooltip.js"
 export type { TooltipProps, TooltipSide } from "./Tooltip.js"
 
+export { InfoPopover } from "./InfoPopover.js"
+export type { InfoPopoverProps, InfoPopoverSide } from "./InfoPopover.js"
+
 export { ToastRegion } from "./ToastRegion.js"
 export { toast, useToastStore } from "./toast-store.js"
 export type { ToastTone, ToastItem } from "./toast-store.js"

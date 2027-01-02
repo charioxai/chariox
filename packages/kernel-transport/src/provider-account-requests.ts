@@ -64,6 +64,22 @@ export function setDefaultProviderAccountProfileRequest(provider: string, accoun
   return { SetDefaultProviderAccountProfile: { provider, account_profile: accountProfile } }
 }
 
+export function setProviderAccountClaudeModeRequest(
+  provider: string,
+  accountProfile: string,
+  claudeMode: "standard" | "interactive",
+  everywhere?: boolean,
+) {
+  return {
+    SetProviderAccountClaudeMode: {
+      provider,
+      account_profile: accountProfile,
+      claude_mode: claudeMode,
+      ...(everywhere !== undefined ? { everywhere } : {}),
+    },
+  }
+}
+
 export function refreshProviderAccountProfileRequest(provider: string, accountProfile: string) {
   return { RefreshProviderAccountProfile: { provider, account_profile: accountProfile } }
 }

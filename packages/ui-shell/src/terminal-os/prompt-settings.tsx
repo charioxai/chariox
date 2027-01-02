@@ -4,7 +4,7 @@
 import { KernelStatus, KernelStatusOf, useKernelRoster } from "./kernel-status.js"
 import { MachineName, splitMachineName } from "./machine-name.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeLabel, accessModeOf, agentMoveChoices, backendExecutionModeLabel, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
+import { accessModeLabel, accessModeOf, agentMoveChoices, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { accessModeIcon, AgentChoices, applicablePromptFields, fastModeOn, namedTier, hasNamedProvider, modelVariant, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
 import { ActionControl } from "./action-control.js"
 import { FitName } from "./fit-name.js"
@@ -59,8 +59,7 @@ const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent
     : null
   const fast = config ? fastModeOn(settings.launch, config, settings.supportsServiceTier) : false
   const summary = [assistantMode ? null : accessLabel, effortSummary].filter(Boolean).join(" / ")
-  const modeLabel = config && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
-  const ariaDetails = [modeLabel, summary, fast ? "fast mode" : null].filter(Boolean).join(" · ")
+  const ariaDetails = [summary, fast ? "fast mode" : null].filter(Boolean).join(" · ")
 
   return <span className="prompt-settings prompt-settings-phone" aria-label="Prompt configuration">
     <button
@@ -76,7 +75,7 @@ const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent
     >
       {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
       <span className="phone-model-trigger-name">{modelLabel}</span>
-      <PhoneModelDetails modeLabel={modeLabel} access={assistantMode ? null : accessLabel} variant={effortSummary} fast={fast} />
+      <PhoneModelDetails access={assistantMode ? null : accessLabel} variant={effortSummary} fast={fast} />
     </button>
     {phoneSheetOpen && config ? (
       <PhoneModelSheet
@@ -214,9 +213,8 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
         const config = settings.config!
         const access = accessModeOf(config.mode, config.permission)
         const text = field === "access" ? accessModeLabel(access) : settings.label(field)
-        const modeLabel = field === "model" && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
         const tipName = field === "effort" ? "Variant" : field === "account" ? "Account" : field === "access" ? "Mode" : "Model"
-        const tipValue = modeLabel && text ? `${text} (${modeLabel})` : (text ?? "Loading…")
+        const tipValue = text ?? "Loading…"
         const speedShown = field === "effort" && (fast || tierWord !== null)
         return (
           <ActionControl key={field} action="agent.setting"><button
@@ -237,10 +235,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
                 {speed}
               </>
             ) : (
-              <>
-                <span>{text ?? <span className="agent-inline-pending" aria-hidden="true" />}</span>
-                {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
-              </>
+              <span>{text ?? <span className="agent-inline-pending" aria-hidden="true" />}</span>
             )}
           </button></ActionControl>
         )
@@ -252,15 +247,13 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
       {(() => {
         const config = settings.config!
         const named = hasNamedProvider(config.provider)
-        const compactMode = named ? backendExecutionModeLabel(config.provider) : null
         const model = settings.label("model")
-        const spoken = named ? [`${formatBackendProviderLabel(config.provider)}${compactMode ? ` (${compactMode})` : ""}`, model, variant, fast ? "Fast" : null].filter(Boolean).join(" · ") : ""
+        const spoken = named ? [formatBackendProviderLabel(config.provider), model, variant, fast ? "Fast" : null].filter(Boolean).join(" · ") : ""
         const compactTip = spoken ? `${spoken} prompt configuration` : "Prompt configuration"
         return (
           <button type="button" ref={compactTrigger} className="prompt-setting prompt-settings-compact" data-prompt-configuration-menu data-tooltip={compactTip} aria-label={compactTip} aria-haspopup="menu" aria-expanded={menu} onClick={() => { settings.close(); setMenu(value => !value) }}>
             <ProviderIcon provider={config.provider} />
             <FitName className="prompt-compact-model">{model}</FitName>
-            {compactMode ? <small className="prompt-model-mode" data-execution-mode-badge>{compactMode}</small> : null}
             {variant ? <span className="prompt-compact-variant">{variant}</span> : null}
             {fast ? <Icon name="bolt" className="prompt-speed-bolt" /> : null}
           </button>

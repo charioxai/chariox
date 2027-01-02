@@ -81,7 +81,7 @@ export function providerFamilyName(providerId: string) {
 export function backendProviderLabel(providerId: BackendProviderId) {
   for (const entry of providerRegistry) {
     const backend = entry.backends.find((candidate) => candidate.id === providerId)
-    if (backend) return backend.label
+    if (backend) return entry.id === "claude" ? entry.display_name : backend.label
   }
   return providerId
 }

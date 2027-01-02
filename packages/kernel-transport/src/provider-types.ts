@@ -35,6 +35,9 @@ export interface ProviderAccountIdentity {
   readonly label: string
 }
 
+/** How Chariox talks to a Claude account: direct (`claude -p`) or through Claude's own screen (`claude-headless`). */
+export type ClaudeAccountMode = "standard" | "interactive"
+
 export type ProviderAccountProfile = ProviderAccountIdentity & {
   readonly owner_user_id: string
   readonly origin: "default" | "chariox_created" | "linked"
@@ -44,6 +47,8 @@ export type ProviderAccountProfile = ProviderAccountIdentity & {
   readonly plan?: string | null
   readonly detected_provider_version?: string | null
   readonly last_validated_at_ms?: number | null
+  /** Present on Claude accounts; absent means `"standard"`. */
+  readonly claude_mode?: ClaudeAccountMode
   /** Machine aliases or kernel IDs still waiting to receive a pending cross-machine rename. */
   readonly pending_rename_peers?: readonly string[]
   /** Absent means a managed machine's context transfer can carry this login, a Vault login included. */

@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../design-system/ActionButton.js"
+import { InfoPopover } from "../design-system/InfoPopover.js"
 import { ShellLink } from "./shell-link.js"
 // Settings → Accounts: a kernel's provider accounts grouped by provider, with each one's sign-in state and Default.
 // The kernel owns the accounts; the domain's account model keeps one list per kernel, so the last list shows at once
@@ -10,7 +12,7 @@ import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 
 import {
   kernelEntrySupportsUsageAlert,
-  type AccountUsageFreshness, type AccountUsageSummary, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountIdentity, type ProviderAccountsRegistry, type ProviderAccountView, type ProviderLoginStart, type ProviderLoginState, type UsageAlertRule, type UsageAlertUnit, type VaultEntry,
+  type AccountUsageFreshness, type AccountUsageSummary, type ClaudeAccountMode, type KernelId, type Navigator, type OutlineKernel, type ProviderAccountIdentity, type ProviderAccountsRegistry, type ProviderAccountView, type ProviderLoginStart, type ProviderLoginState, type UsageAlertRule, type UsageAlertUnit, type VaultEntry,
   providerFamilyName,
 } from "@chariox/terminal-domain"
 import {
@@ -185,7 +187,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
               : accounts.length === 0 && loaded ? <p className="settings-account-empty">No {providerLabel(provider)} accounts yet.</p> : null}
             {accounts.map(account => {
               const usageKey = `${kernel.id}:${account.identity.provider}:${account.identity.profile_id}`
-              return <AccountRow key={account.key} account={account} connected={connected} summary={services.usageSummaries?.[usageKey]} freshness={services.usageFreshness?.[usageKey]} now={now} alert={services.usageAlerts?.[usageKey]} open={menu?.account.key === account.key} onSignIn={() => choose(account, "sign-in")} onMenu={trigger => setMenu(menu?.account.key === account.key ? null : { account, trigger })} />
+              return <AccountRow key={account.key} account={account} connected={connected} busyMode={state.pending === "claude-mode"} summary={services.usageSummaries?.[usageKey]} freshness={services.usageFreshness?.[usageKey]} now={now} alert={services.usageAlerts?.[usageKey]} open={menu?.account.key === account.key} onSignIn={() => choose(account, "sign-in")} onClaudeMode={mode => { void model.setClaudeMode(account.identity, mode, true).catch(error => reportUiError("accounts.claude-mode", error)) }} onMenu={trigger => setMenu(menu?.account.key === account.key ? null : { account, trigger })} />
             })}
           </section>
         )
@@ -249,12 +251,16 @@ function signInLine(account: ProviderAccountView): string {
   }
 }
 
-const AccountRow = memo(function AccountRow({ account, connected, summary, freshness, now, alert, open, onSignIn, onMenu }: { readonly account: ProviderAccountView; readonly connected: boolean; readonly summary?: AccountUsageSummary; readonly freshness?: AccountUsageFreshness; readonly now: number; readonly alert?: UsageAlertRule; readonly open: boolean; readonly onSignIn: () => void; readonly onMenu: (trigger: HTMLElement) => void }) {
+const CLAUDE_TERMS_URL = "https://support.claude.com/en/articles/15036540"
+
+const AccountRow = memo(function AccountRow({ account, connected, busyMode, summary, freshness, now, alert, open, onSignIn, onClaudeMode, onMenu }: { readonly account: ProviderAccountView; readonly connected: boolean; readonly busyMode: boolean; readonly summary?: AccountUsageSummary; readonly freshness?: AccountUsageFreshness; readonly now: number; readonly alert?: UsageAlertRule; readonly open: boolean; readonly onSignIn: () => void; readonly onClaudeMode: (mode: ClaudeAccountMode) => void; readonly onMenu: (trigger: HTMLElement) => void }) {
   const { label } = account.identity
   const usageReading = accountUsageReadingView(summary, freshness, now)
   const alertLine = usageAlertLabel(alert)
   const topAgents = accountTopAgentsView(summary)
   const needsSignIn = account.authState !== "authenticated"
+  const isClaude = account.identity.provider === "claude"
+  const claudeMode = account.claudeMode
   return (
     <div className="nav-row-action settings-account" data-settings-account={account.identity.profile_id} data-chosen={account.chosen}>
       <div className="settings-account-head">
@@ -285,6 +291,45 @@ const AccountRow = memo(function AccountRow({ account, connected, summary, fresh
         </div>
         <button type="button" className="nav-row-trailing-action" data-action="account-options" aria-haspopup="menu" aria-expanded={open} aria-label={`${label} options`} onClick={event => onMenu(event.currentTarget)}><Icon name="more-vertical" /></button>
       </div>
+      {isClaude ? (
+        <div className="settings-account-claude-mode" role="radiogroup" aria-label={`Claude mode for ${label}`} data-account-claude-mode={claudeMode}>
+          <span className="settings-account-claude-option">
+            <ActionButton
+              kind={claudeMode === "standard" ? "inverted" : "secondary"}
+              compact
+              role="radio"
+              aria-checked={claudeMode === "standard"}
+              className="settings-account-claude-choice"
+              data-claude-mode-choice="standard"
+              disabled={!connected || busyMode}
+              onClick={() => { if (claudeMode !== "standard") onClaudeMode("standard") }}
+            >
+              Standard
+            </ActionButton>
+            <InfoPopover label="About Standard mode">
+              Chariox talks to Claude directly <span className="settings-account-nowrap">(claude -p)</span>. The fastest way. It might require API credits: see{" "}
+              <ShellLink href={CLAUDE_TERMS_URL} target="_blank" rel="noopener noreferrer">Anthropic&apos;s terms</ShellLink>.
+            </InfoPopover>
+          </span>
+          <span className="settings-account-claude-option">
+            <ActionButton
+              kind={claudeMode === "interactive" ? "inverted" : "secondary"}
+              compact
+              role="radio"
+              aria-checked={claudeMode === "interactive"}
+              className="settings-account-claude-choice"
+              data-claude-mode-choice="interactive"
+              disabled={!connected || busyMode}
+              onClick={() => { if (claudeMode !== "interactive") onClaudeMode("interactive") }}
+            >
+              Interactive
+            </ActionButton>
+            <InfoPopover label="About Interactive mode">
+              Chariox works through Claude&apos;s own screen, as you would yourself. A little slower. Uses your Claude plan.
+            </InfoPopover>
+          </span>
+        </div>
+      ) : null}
       {topAgents.length > 0 ? (
         <ul className="settings-account-top-agents" data-account-top-agents>
           {topAgents.map(entry => (

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createStore, type Store } from "../store.js"
 import type { KernelId } from "../platform/kernel-link.js"
-import type { ProviderAccountIdentity, ProviderAccountPort, ProviderAccountProfile, ProviderAccountsState, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
-import { chooseProviderAccount, listProviderAccounts, providerAccountGroups, removeProviderAccount, renameProviderAccount, signInProviderAccount, readProviderAccountLogin, sendProviderAccountLoginInput, sendProviderAccountLoginVaultEntry, cancelProviderAccountLogin } from "./accounts.js"
+import type { ClaudeAccountMode, ProviderAccountIdentity, ProviderAccountPort, ProviderAccountProfile, ProviderAccountsState, ProviderLoginStart, ProviderLoginStatus } from "./types.js"
+import { chooseProviderAccount, listProviderAccounts, providerAccountGroups, removeProviderAccount, renameProviderAccount, setProviderAccountClaudeMode, signInProviderAccount, readProviderAccountLogin, sendProviderAccountLoginInput, sendProviderAccountLoginVaultEntry, cancelProviderAccountLogin } from "./accounts.js"
 import { enrollProviderAccount, type EnrollmentRequest } from "./enrollment.js"
 import { providerAccountFailure, ProviderAccountActionError } from "./failure.js"
 import { kernelSupportsProviderAccounts } from "@chariox/kernel-transport/provider-account-requests"
@@ -61,6 +61,11 @@ export class ProviderAccountsModel {
     const name = label.trim()
     if (!name) return Promise.reject(new ProviderAccountActionError("Name the account."))
     return this.change("rename", "Account renamed", providers => renameLocally(providers, account, name), () => renameProviderAccount(this.port, account, name, everywhere))
+  }
+
+  /** The chosen Claude mode shows at once; the kernel's refusal puts the previous list back. */
+  setClaudeMode(account: ProviderAccountIdentity, claudeMode: ClaudeAccountMode, everywhere = true): Promise<void> {
+    return this.change("claude-mode", "Claude mode updated", providers => setClaudeModeLocally(providers, account, claudeMode), () => setProviderAccountClaudeMode(this.port, account, claudeMode, everywhere))
   }
 
   remove(account: ProviderAccountIdentity): Promise<void> {
@@ -148,4 +153,7 @@ function chooseLocally(providers: ProviderAccountsState["providers"], account: P
 }
 function renameLocally(providers: ProviderAccountsState["providers"], account: ProviderAccountIdentity, label: string): ProviderAccountsState["providers"] {
   return providers.map(group => group.provider !== account.provider ? group : { ...group, accounts: group.accounts.map(entry => entry.identity.profile_id === account.profile_id ? { ...entry, identity: { ...entry.identity, label } } : entry).sort((left, right) => Number(right.chosen) - Number(left.chosen) || left.identity.label.localeCompare(right.identity.label)) })
+}
+function setClaudeModeLocally(providers: ProviderAccountsState["providers"], account: ProviderAccountIdentity, claudeMode: ClaudeAccountMode): ProviderAccountsState["providers"] {
+  return providers.map(group => group.provider !== account.provider ? group : { ...group, accounts: group.accounts.map(entry => entry.identity.profile_id === account.profile_id ? { ...entry, claudeMode } : entry) })
 }
