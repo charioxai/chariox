@@ -2926,3 +2926,290 @@ fn damaged_publication_snapshot_row_preserves_both_hot_rows_across_workflow_writ
         .expect("damaged publication_snapshot row must remain untouched on disk");
     assert_eq!(snap_row, "{corrupt-pub-snap");
 }
+
+#[test]
+fn damaged_access_event_with_publication_pair_and_reconciled_run_starts_cleanly_and_preserves_disk()
+{
+    let config = DaemonConfig::for_tests();
+    let (room_id, pub_id, bad_access_seq, orig_pub_json, orig_snap_json) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, agent) = svc
+            .create_session(CreateSessionRequest::new(
+                "pub-access-reconcile",
+                "pub-access-reconcile",
+            ))
+            .unwrap();
+        let room_id = room.id().to_string();
+        let agent_id = agent.id().to_string();
+
+        // Add non-owner member so we can verify Room access stays closed after restart.
+        let mut shared = app.sessions().get_session(&room_id).unwrap();
+        shared.add_member(
+            "guest-user",
+            Some(shared.owner_user_id().to_string()),
+            CollaborationLevel::Full,
+        );
+        app.sessions().restore_session(shared.clone());
+        store
+            .append_event(
+                "session.updated",
+                Some(room_id.clone()),
+                json!({ "session": &shared, "reason": "member_added" }),
+            )
+            .unwrap();
+
+        // Create a healthy publication + publication_snapshot pair.
+        let wf = app
+            .sessions_mut()
+            .create_workflow(&room_id, Some("pub-access-wf".into()))
+            .unwrap();
+        let node = app
+            .sessions_mut()
+            .add_workflow_node(&room_id, wf.id(), &agent_id)
+            .unwrap();
+        let mut session = app.sessions().get_session(&room_id).unwrap();
+        session
+            .workflow_mut(wf.id())
+            .unwrap()
+            .node_mut(node.id())
+            .unwrap()
+            .set_can_complete_workflow_run(true);
+        app.sessions().restore_session(session);
+        let endpoint = app
+            .sessions_mut()
+            .create_workflow_endpoint(&room_id, wf.id(), node.id(), Some("main".into()))
+            .unwrap();
+        let publication = app
+            .sessions_mut()
+            .create_workflow_publication_idempotent(
+                &room_id,
+                wf.id(),
+                endpoint.id(),
+                None,
+                None,
+                Some("default".into()),
+                Some("healthy-pub-on-damaged-access".into()),
+                Some("event_based".into()),
+                None,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                vec![agent.clone()],
+                "local".into(),
+            )
+            .unwrap();
+
+        // Also leave a Running workflow run + active provider run that must be reconciled on restart.
+        let mut running = app.sessions().get_session(&room_id).unwrap();
+        running.set_active_provider_run(Some("provider-run-before-access-damage".into()));
+        let mut run = crate::session::WorkflowRun::new(
+            "run-needs-reconcile-with-pub",
+            wf.id(),
+            endpoint.id(),
+            node.id(),
+            Some("interrupted before restart".into()),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        run.set_status(crate::session::WorkflowRunStatus::Running);
+        running.create_workflow_run(run);
+        app.sessions().restore_session(running.clone());
+        store
+            .append_event(
+                "session.updated",
+                Some(room_id.clone()),
+                json!({ "session": &running, "reason": "provider_turn_started" }),
+            )
+            .unwrap();
+        store
+            .persist_workflow_runtime_transition(&running, "pub_and_running_workflow")
+            .unwrap();
+
+        // Append a session.updated access event that we will corrupt on disk.
+        let bad = store
+            .append_event(
+                "session.updated",
+                Some(room_id.clone()),
+                json!({ "session": &running, "reason": "member_updated" }),
+            )
+            .unwrap();
+
+        let conn = Connection::open(config.durable_state_path()).unwrap();
+        let orig_pub: String = conn
+            .query_row(
+                "SELECT payload_json FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND entity_kind = 'publication' AND entity_id = ?3",
+                rusqlite::params![&config.daemon_id, &room_id, publication.id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orig_snap: String = conn
+            .query_row(
+                "SELECT payload_json FROM durable_workflow_hot_entities
+                 WHERE owner_id = ?1 AND session_id = ?2
+                   AND entity_kind = 'publication_snapshot' AND entity_id = ?3",
+                rusqlite::params![&config.daemon_id, &room_id, publication.id()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (
+            room_id,
+            publication.id().to_string(),
+            bad.sequence,
+            orig_pub,
+            orig_snap,
+        )
+    };
+
+    corrupt_event_payload(
+        &config.durable_state_path(),
+        bad_access_seq,
+        "{corrupt-access",
+    );
+
+    // Whole kernel start MUST succeed.
+    let app = DaemonApp::bootstrap(config.clone()).expect(
+        "startup must succeed when access-damaged Room has publication pair and run to reconcile",
+    );
+
+    let room = app.sessions().get_session(&room_id).unwrap();
+    assert!(
+        !room.has_member("guest-user"),
+        "Room extra access must stay closed after startup"
+    );
+    assert!(
+        room.workflow_publications().is_empty(),
+        "publications must stay closed in live memory when access record is damaged"
+    );
+    assert!(
+        room.durable_workflow_hot_state()
+            .workflow_publication_snapshots
+            .is_empty(),
+        "publication snapshots must also be cleared from live memory when access is closed"
+    );
+    assert!(
+        room.active_provider_run_id().is_none(),
+        "active provider run must be cleared by startup reconciliation"
+    );
+    let reconciled_run = room
+        .workflow_runs()
+        .iter()
+        .find(|r| r.id() == "run-needs-reconcile-with-pub")
+        .expect("interrupted workflow run must remain visible");
+    assert_eq!(
+        reconciled_run.status(),
+        crate::session::WorkflowRunStatus::Stopped,
+        "interrupted workflow run must be reconciled to Stopped"
+    );
+
+    // Both healthy publication records AND the damaged access event must remain untouched on disk.
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let pub_row: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2
+               AND entity_kind = 'publication' AND entity_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &pub_id],
+            |r| r.get(0),
+        )
+        .expect("publication row must remain untouched on disk");
+    assert_eq!(pub_row, orig_pub_json);
+    let snap_row: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_hot_entities
+             WHERE owner_id = ?1 AND session_id = ?2
+               AND entity_kind = 'publication_snapshot' AND entity_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &pub_id],
+            |r| r.get(0),
+        )
+        .expect("publication_snapshot row must remain untouched on disk");
+    assert_eq!(snap_row, orig_snap_json);
+    assert_eq!(
+        raw_event_payload(&config.durable_state_path(), bad_access_seq).as_deref(),
+        Some("{corrupt-access")
+    );
+}
+
+#[test]
+fn damaged_preserved_terminal_run_from_snapshot_does_not_fail_startup_reconciliation() {
+    let config = DaemonConfig::for_tests();
+    let (room_id, preserved_run_id) = {
+        let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let store = app.durable_state_store();
+        let mut svc = KernelSessionService::new(&mut app);
+        let (room, _) = svc
+            .create_session(CreateSessionRequest::new(
+                "preserved-run-snap",
+                "preserved-run-snap",
+            ))
+            .unwrap();
+        let room_id = room.id().to_string();
+        let wf = app
+            .sessions_mut()
+            .create_workflow(&room_id, Some("preserved-run-wf".into()))
+            .unwrap();
+        let mut session = app.sessions().get_session(&room_id).unwrap();
+        let mut completed_run = crate::session::WorkflowRun::new(
+            "run-terminal-in-snapshot",
+            wf.id(),
+            "endpoint-1",
+            "node-1",
+            Some("completed before snapshot".into()),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        completed_run.set_status(crate::session::WorkflowRunStatus::Completed);
+        session.create_workflow_run(completed_run);
+        session.set_active_provider_run(Some("provider-run-triggers-reconcile".into()));
+        app.sessions().restore_session(session.clone());
+        store
+            .persist_workflow_runtime_transition(&session, "terminal_run_and_active_provider")
+            .unwrap();
+        app.save_durable_state_snapshot().unwrap();
+        (room_id, "run-terminal-in-snapshot".to_string())
+    };
+
+    // Corrupt the normalized durable_workflow_runs row for the terminal run that is ALSO in the snapshot.
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE durable_workflow_runs
+             SET payload_json = '{\"corrupt_terminal_run\":true}'
+             WHERE owner_id = ?1 AND session_id = ?2 AND run_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &preserved_run_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+
+    // Startup must succeed even though the snapshot still held the terminal run while
+    // active_provider_run triggers reconciliation.changed().
+    let app = DaemonApp::bootstrap(config.clone()).expect(
+        "startup must succeed when preserved terminal run was in snapshot and Room reconciles",
+    );
+    let room = app.sessions().get_session(&room_id).unwrap();
+    assert!(
+        room.active_provider_run_id().is_none(),
+        "active provider run must still be reconciled"
+    );
+    let conn = Connection::open(config.durable_state_path()).unwrap();
+    let raw_run: String = conn
+        .query_row(
+            "SELECT payload_json FROM durable_workflow_runs
+             WHERE owner_id = ?1 AND session_id = ?2 AND run_id = ?3",
+            rusqlite::params![&config.daemon_id, &room_id, &preserved_run_id],
+            |r| r.get(0),
+        )
+        .expect("damaged run row must remain untouched on disk");
+    assert_eq!(raw_run, "{\"corrupt_terminal_run\":true}");
+}

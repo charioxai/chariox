@@ -728,7 +728,7 @@ impl RuntimeSession {
 
     /// Row 3248 fail-safe: when a stored record about access or sharing for this Room could not
     /// be read at startup, close non-owner membership, pending invites, and workflow publications
-    /// in memory without touching stored data on disk.
+    /// (including their publication snapshots) in memory without touching stored data on disk.
     pub fn close_extra_access_for_set_aside_record(&mut self) {
         self.members
             .retain(|member| member.user_id() == self.owner_user_id);
@@ -736,6 +736,90 @@ impl RuntimeSession {
         self.workflow_publication_state
             .workflow_publications
             .clear();
+        self.workflow_publication_state
+            .workflow_publication_snapshots
+            .clear();
+    }
+
+    /// Strips any workflow hot entity, workflow run, or delivery receipt that startup set aside
+    /// for disk preservation from live memory so startup reconciliation and later Room writes do
+    /// not re-emit and collide with preserved rows on disk.
+    pub fn remove_preserved_workflow_records_for_startup(
+        &mut self,
+        preserved_hot: &[(String, String)],
+        preserved_runs: &[String],
+        preserved_receipts: &[String],
+    ) -> bool {
+        let mut changed = false;
+        for (kind, id) in preserved_hot {
+            let before = match kind.as_str() {
+                "workflow" => {
+                    let len = self.workflows.len();
+                    self.workflows.retain(|item| item.id() != id);
+                    len != self.workflows.len()
+                }
+                "queue" => {
+                    let len = self.workflow_prompt_queues.len();
+                    self.workflow_prompt_queues.retain(|item| item.id() != id);
+                    len != self.workflow_prompt_queues.len()
+                }
+                "queued_prompt" => {
+                    let len = self.workflow_queued_prompts.len();
+                    self.workflow_queued_prompts.retain(|item| item.id() != id);
+                    len != self.workflow_queued_prompts.len()
+                }
+                "runtime_instance" => {
+                    let len = self.workflow_runtime_instances.len();
+                    self.workflow_runtime_instances
+                        .retain(|item| item.id() != id);
+                    len != self.workflow_runtime_instances.len()
+                }
+                "schedule" => {
+                    let len = self.workflow_schedules.len();
+                    self.workflow_schedules.retain(|item| item.id() != id);
+                    len != self.workflow_schedules.len()
+                }
+                "console" => {
+                    let len = self.workflow_consoles.len();
+                    self.workflow_consoles
+                        .retain(|item| item.workflow_id() != id);
+                    len != self.workflow_consoles.len()
+                }
+                "publication" => {
+                    let len = self.workflow_publication_state.workflow_publications.len();
+                    self.workflow_publication_state
+                        .workflow_publications
+                        .retain(|item| item.id() != id);
+                    len != self.workflow_publication_state.workflow_publications.len()
+                }
+                "publication_snapshot" => self
+                    .workflow_publication_state
+                    .workflow_publication_snapshots
+                    .remove(id)
+                    .is_some(),
+                _ => false,
+            };
+            changed |= before;
+        }
+        if !preserved_runs.is_empty() {
+            let len = self.workflow_runs.len();
+            self.workflow_runs
+                .retain(|run| !preserved_runs.iter().any(|id| id == run.id()));
+            changed |= len != self.workflow_runs.len();
+        }
+        if !preserved_receipts.is_empty() {
+            for delivery_id in preserved_receipts {
+                if self
+                    .workflow_publication_state
+                    .workflow_event_delivery_receipts
+                    .remove(delivery_id)
+                    .is_some()
+                {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub fn has_member(&self, user_id: &str) -> bool {

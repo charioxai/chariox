@@ -231,6 +231,10 @@ impl DaemonApp {
         }
         self.restore_local_kernel_external_provider_attachments();
         self.reconcile_restored_slice_agent_attachments()?;
+        // Close extra access and strip set-aside workflow records from live memory BEFORE
+        // restart reconciliation persists any Room transition, so preserved disk rows cannot
+        // collide with reconciliation writes.
+        self.close_startup_set_aside_room_access();
         self.reconcile_restored_runtime_state_after_restart()?;
         if !self.durable_state.has_startup_set_aside_records() {
             crate::workflow_node_instructions::remove_inactive_runs(
@@ -261,17 +265,14 @@ impl DaemonApp {
         Ok(())
     }
 
-    fn record_startup_set_aside_room_notices(&mut self) {
+    fn close_startup_set_aside_room_access(&mut self) {
         if !self.durable_state.has_startup_set_aside_records() {
             return;
         }
-        let snapshot = self.durable_state.startup_set_aside().snapshot();
-        let mut rooms_to_close: BTreeSet<String> = self
-            .durable_state
-            .startup_set_aside()
-            .closed_access_rooms()
-            .into_iter()
-            .collect();
+        let set_aside = self.durable_state.startup_set_aside();
+        let snapshot = set_aside.snapshot();
+        let mut rooms_to_close: BTreeSet<String> =
+            set_aside.closed_access_rooms().into_iter().collect();
         for (room_id, info) in &snapshot.affected_rooms {
             if info.missed_access_change || info.missed_closure {
                 rooms_to_close.insert(room_id.clone());
@@ -284,13 +285,50 @@ impl DaemonApp {
             if let Ok(before) = self.sessions.get_session(&room_id) {
                 let mut after = before.clone();
                 after.close_extra_access_for_set_aside_record();
-                self.durable_state
-                    .startup_set_aside()
-                    .record_preserved_room_access_diff(&before, &after);
+                set_aside.record_preserved_room_access_diff(&before, &after);
                 let session = self.sessions.restore_session(after);
                 self.update_session_projection(session);
             }
         }
+        let session_ids = self
+            .sessions
+            .read()
+            .store()
+            .list()
+            .into_iter()
+            .map(|session| session.id().to_string())
+            .collect::<Vec<_>>();
+        for room_id in session_ids {
+            let preserved_hot = set_aside.preserved_workflow_hot_entities(&room_id);
+            let preserved_runs = set_aside.preserved_workflow_runs(&room_id);
+            let preserved_receipts = set_aside.preserved_delivery_receipts(&room_id);
+            if preserved_hot.is_empty()
+                && preserved_runs.is_empty()
+                && preserved_receipts.is_empty()
+            {
+                continue;
+            }
+            if let Ok(mut session) = self.sessions.get_session(&room_id) {
+                if session.remove_preserved_workflow_records_for_startup(
+                    &preserved_hot,
+                    &preserved_runs,
+                    &preserved_receipts,
+                ) {
+                    let restored = self.sessions.restore_session(session);
+                    self.update_session_projection(restored);
+                }
+            }
+        }
+    }
+
+    fn record_startup_set_aside_room_notices(&mut self) {
+        if !self.durable_state.has_startup_set_aside_records() {
+            return;
+        }
+        // Re-run access closure after `restore_room_environments()` so any Room whose
+        // environment row was found damaged there also closes extra access in memory.
+        self.close_startup_set_aside_room_access();
+        let snapshot = self.durable_state.startup_set_aside().snapshot();
         for (room_id, info) in snapshot.affected_rooms {
             if !self.sessions.has_session(&room_id) {
                 continue;
@@ -985,9 +1023,23 @@ impl DaemonApp {
             // Normalized runs override the full snapshot at the next startup
             // and feed durable task/goal observers. Commit the recovery outcome
             // there too, so an orphan cannot return as Running after each restart.
-            self.durable_state
-                .persist_workflow_runtime_transition(&session, "kernel_restart_reconciled")?;
-            reconciled_runtime_state = true;
+            // Never abort kernel startup because one Room's reconciliation cannot
+            // be saved: keep its reconciled state open in memory and continue.
+            if let Err(error) = self
+                .durable_state
+                .persist_workflow_runtime_transition(&session, "kernel_restart_reconciled")
+            {
+                crate::logging::warn_with_fields(
+                    "durable_state.restore",
+                    "could not persist reconciled runtime state after kernel restart; keeping reconciled in-memory state",
+                    serde_json::json!({
+                        "session_id": session.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+            } else {
+                reconciled_runtime_state = true;
+            }
             let agents = self.agents.get_session_agents(session.id());
             session.set_agents(agents);
             self.prompt_state_owner.restore_session_state(&session);
