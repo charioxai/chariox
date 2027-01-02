@@ -364,6 +364,10 @@ user-select: none;
 .pay-note { margin: var(--size-6) 0 0; color: var(--muted); cursor: var(--cursor-default); }
 .ap-ask-text { margin: 0 0 var(--size-6); color: var(--ink); font-size: var(--ap-small); line-height: 1.4; overflow-wrap: anywhere; white-space: pre-wrap; }
 .ap-plan { margin: var(--ap-gap) 0; padding: calc(var(--density-gap) * 1.5) calc(var(--density-gap) * 1.75); border: var(--line-1) solid color-mix(in srgb, var(--pane-focus-border) 34%, var(--line)); border-radius: var(--density-radius); background: color-mix(in srgb, var(--pane-focus-border) 6%, var(--panel)); }
+.ap-release { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-gap); }
+.ap-release > div { min-width: 0; overflow-wrap: anywhere; }
+.ap-release > div > div { color: var(--muted); font-size: var(--ap-meta); }
+.ap-release .ap-btn { min-height: var(--touch-target); }
 .ap-plan > .ap-md { margin-bottom: var(--ap-gap); }
 .ap-actions { display: flex; flex-wrap: wrap; gap: var(--density-gap); align-items: center; }
 .ap-btn { display: inline-flex; align-items: center; height: var(--density-row-compact); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); cursor: var(--cursor-pointer); font: inherit; font-size: var(--ap-meta); font-weight: 600; }

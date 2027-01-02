@@ -8,6 +8,7 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import { reportUiError } from "./ui-error.js"
 import { type KernelId, type Navigator, type PendingUserPrompt, type RoomAgent, type RoomBanner, type RoomDecision, type RoomInteraction, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type RoomUsageLimit, type SessionHistoryOutlineTurn, decisionAsRequest } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
+import { AppReleasePage } from "./app-release-page.js"
 import { AgentDot } from "./agent-dot.js"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
@@ -555,6 +556,9 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {!transcript && subAgent && ownUsageLimit && !savingStopped(room.error) ? <ReadOnlyUsageLimitCard limit={ownUsageLimit} /> : null}
         {subAgent?.reason && !ownUsageLimit && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
+        {room.viewerOwnsRoom && room.phase === "ready" && !subAgentPane && !inlineConfirmOnly && !agentPending.length && latestTurn?.lifecycle === "completed" ? (
+          <AppReleasePage key={latestTurn.turn_id} navigator={navigator} kernelId={kernelId} sessionId={roomId} agentId={agent.id} turn={latestTurn} />
+        ) : null}
         <PendingPrompts rows={placed.turn} starting={agent.starting === true} stopping={stopping} />
         {agent.status === "working" && !agent.starting && latestTurn?.lifecycle !== "open" && placed.turn.length === 0 && !stopping && !subAgentPane && !inlineConfirmOnly && !waitShown ? <ContinuingClock sinceMs={liveness?.waitingOn?.sinceMs ?? liveness?.lastActivityAtMs} /> : null}
         <PromptFailures prompts={navigator.prompts} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
