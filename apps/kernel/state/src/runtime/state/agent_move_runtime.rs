@@ -166,6 +166,7 @@ impl KernelRuntimeState {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         // The other computer has no place for a visitor: it would run there with its owner's rights.
         agent.refuse_copy_of_visitors_agent("move agent")?;
+        self.owned.agent_moves.require_move_agent(agent.id())?;
         if self
             .owned
             .prompt_state_owner

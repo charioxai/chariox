@@ -468,7 +468,7 @@ async fn refuses_bad_receipt_cases() {
 #[test]
 fn mk03_chunk_admission_preserves_prefix_and_allows_retry_without_free_space() {
     let root = crate::test_support::TestWorktree::new("move-chunk-admission");
-    let store = crate::agent_move::AgentMoveStore::open(root.path().join("journal")).unwrap();
+    let store = crate::agent_move::AgentMoveStore::open(root.path().join("journal"));
     let identity = crate::agent_move::AgentMoveIdentity {
         operation_id: "chunk-admission".into(),
         generation: 1,
@@ -525,7 +525,7 @@ fn mk03_chunk_admission_preserves_prefix_and_allows_retry_without_free_space() {
         .unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(std::fs::read(files[0].path()).unwrap(), [1]);
-    let store = crate::agent_move::AgentMoveStore::open(root.path().join("journal")).unwrap();
+    let store = crate::agent_move::AgentMoveStore::open(root.path().join("journal"));
     store
         .write_chunk(&identity.operation_id, kind, 0, &[1, 2])
         .expect("retry after a partial write must repair the interrupted chunk");

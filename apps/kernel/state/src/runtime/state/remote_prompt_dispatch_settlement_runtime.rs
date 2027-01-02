@@ -53,6 +53,22 @@ impl KernelRuntimeState {
                     )?;
                 }
                 RemotePromptDispatchSettlement::Settled(_) => {
+                    if crate::agent_move::AgentMoveStore::is_move_recovery_wait(reason)
+                        && self
+                            .owned
+                            .agent_moves
+                            .note_pause_notice_shown(&dispatch.prompt_id, reason)
+                    {
+                        self.owned.record_notice_for_agent(
+                            &dispatch.session_id,
+                            None,
+                            Some(&dispatch.agent_id),
+                            self.owned
+                                .attachment_store
+                                .list_session_attachment_ids(&dispatch.session_id),
+                            reason,
+                        );
+                    }
                     self.owned
                         .update_metaagent_event_prompt_delivery_for_prompt(
                         &dispatch.prompt_id,

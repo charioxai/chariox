@@ -37,6 +37,30 @@ const BINDING_EVENT: &str = "remote_lease.leased_agent_binding";
 const PROVIDER_RUN_EVENT: &str = "remote_lease.leased_provider_run";
 const MAX_RETAINED_PROVIDER_RUNS_PER_AGENT: usize = 32;
 
+/// Loads all `(home_kernel_id, home_session_id, home_agent_id)` identities that previously held
+/// a leased agent on this worker before boot. Used during unidentified move-journal recovery so
+/// pre-existing moved/remote agents cannot bypass the hold by recreating a fresh lease.
+pub(crate) fn load_pre_boot_remote_agent_keys(
+    durable_state: &crate::durable_state::DurableKernelStateStore,
+) -> Result<std::collections::HashSet<(String, String, String)>, DaemonError> {
+    let mut keys = std::collections::HashSet::new();
+    for event in durable_state.load_events_by_kind(BINDING_EVENT)? {
+        let record: RetainedLeasedAgentBindingEvent = serde_json::from_value(event.payload)
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "load pre-boot remote agent keys",
+                message: error.to_string(),
+            })?;
+        if let Some(binding) = record.binding {
+            keys.insert((
+                binding.home_kernel_id,
+                binding.home_session_id,
+                binding.home_agent_id,
+            ));
+        }
+    }
+    Ok(keys)
+}
+
 /// Public mapping from a leased agent to its home and backing coordinates, kept past restart
 /// solely to serve turns that already finished before restart. Never restores a live lease,
 /// live agent, provider process, or sudo grant.
