@@ -2285,6 +2285,7 @@ fn revision_bump_while_primary_instance_busy_never_shares_agent_with_second_run_
                         wait_for_all_inputs: None,
                         intermediate_output_schema_ref: None,
                         max_turns: None,
+                        proof_checks: None,
                     },
                 },
             },

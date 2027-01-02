@@ -176,6 +176,8 @@ pub struct WorkflowNodeRun {
     thinking_traces: Vec<WorkflowNodeThinkingTrace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ran_on: Option<WorkflowNodeRunProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof_check_state: Option<super::workflow_proof_checks::WorkflowNodeProofCheckState>,
     created_at_ms: u64,
     started_at_ms: Option<u64>,
     completed_at_ms: Option<u64>,
@@ -204,6 +206,7 @@ impl WorkflowNodeRun {
             turn_envelope: None,
             thinking_traces: Vec::new(),
             ran_on: None,
+            proof_check_state: None,
             created_at_ms: unix_epoch_ms(),
             started_at_ms: None,
             completed_at_ms: None,
@@ -256,6 +259,19 @@ impl WorkflowNodeRun {
 
     pub fn set_ran_on(&mut self, ran_on: WorkflowNodeRunProvider) {
         self.ran_on = Some(ran_on);
+    }
+
+    pub fn proof_check_state(
+        &self,
+    ) -> Option<&super::workflow_proof_checks::WorkflowNodeProofCheckState> {
+        self.proof_check_state.as_ref()
+    }
+
+    pub fn set_proof_check_state(
+        &mut self,
+        state: Option<super::workflow_proof_checks::WorkflowNodeProofCheckState>,
+    ) {
+        self.proof_check_state = state;
     }
 
     pub fn has_valid_pending_final_output(&self) -> bool {

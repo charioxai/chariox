@@ -126,6 +126,14 @@ impl KernelRuntimeOwnedState {
                         message: "metaagents cannot be added as workflow nodes".to_string(),
                     });
                 }
+                if !node.proof_checks.is_empty() && agent.remote_execution().is_some() {
+                    return Err(DaemonError::LocalTransport {
+                        operation: "workflow.node.add",
+                        message: crate::session::remote_proof_checks_unsupported_message(
+                            node.label.as_deref(),
+                        ),
+                    });
+                }
                 if let Some(metaagent_id) = caller_metaagent_id {
                     if self.config_projection.snapshot().room_agent_tools {
                         let actor = self.agent_store.get_agent(metaagent_id)?;
@@ -151,9 +159,53 @@ impl KernelRuntimeOwnedState {
             WorkflowDesignOp::NodeUpdate {
                 workflow_id,
                 node_id,
-                ..
+                patch,
+            } => {
+                self.ensure_workflow_node_editor(
+                    session_id,
+                    workflow_id,
+                    node_id,
+                    caller_user_id,
+                    "apply workflow node design op",
+                )?;
+                if patch
+                    .proof_checks
+                    .as_ref()
+                    .is_some_and(|checks| !checks.is_empty())
+                {
+                    let (agent_id, existing_label) = {
+                        let workflows = self.session_store.read();
+                        let workflow = workflows.resolve_workflow_ref(session_id, workflow_id)?;
+                        let node = workflow.node(node_id).ok_or_else(|| {
+                            DaemonError::WorkflowNodeNotFound {
+                                session_id: session_id.to_string(),
+                                workflow_id: workflow.id().to_string(),
+                                node_id: node_id.clone(),
+                            }
+                        })?;
+                        (
+                            node.agent_id().to_string(),
+                            Some(node.public_label().to_string()),
+                        )
+                    };
+                    if self
+                        .agent_store
+                        .get_agent(&agent_id)
+                        .ok()
+                        .is_some_and(|agent| agent.remote_execution().is_some())
+                    {
+                        let step_label = patch.label.as_deref().or(existing_label.as_deref());
+                        return Err(DaemonError::LocalTransport {
+                            operation: "workflow.node.update",
+                            message: crate::session::remote_proof_checks_unsupported_message(
+                                step_label,
+                            ),
+                        });
+                    }
+                }
+                Ok(None)
             }
-            | WorkflowDesignOp::NodeRemove {
+            WorkflowDesignOp::NodeRemove {
                 workflow_id,
                 node_id,
             } => {

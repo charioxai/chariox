@@ -271,6 +271,7 @@ fn workflow_design_endpoints_enforce_canonical_aliases() {
                     wait_for_all_inputs: None,
                     intermediate_output_schema_ref: None,
                     max_turns: None,
+                    proof_checks: Vec::new(),
                 },
                 position: None,
             },
@@ -368,6 +369,7 @@ fn workflow_design_endpoint_max_instances_contract() {
                     wait_for_all_inputs: None,
                     intermediate_output_schema_ref: None,
                     max_turns: None,
+                    proof_checks: Vec::new(),
                 },
                 position: None,
             },
@@ -886,6 +888,7 @@ fn workflow_design_node_update_preserves_independent_output_capabilities() {
                     wait_for_all_inputs: None,
                     intermediate_output_schema_ref: None,
                     max_turns: None,
+                    proof_checks: None,
                 },
             },
             DEFAULT_LOCAL_USER_ID.to_string(),
@@ -925,6 +928,7 @@ fn workflow_design_node_update_preserves_independent_output_capabilities() {
                     wait_for_all_inputs: None,
                     intermediate_output_schema_ref: None,
                     max_turns: None,
+                    proof_checks: None,
                 },
             },
             DEFAULT_LOCAL_USER_ID.to_string(),
@@ -953,6 +957,7 @@ fn workflow_design_node_update_preserves_independent_output_capabilities() {
                     wait_for_all_inputs: None,
                     intermediate_output_schema_ref: None,
                     max_turns: None,
+                    proof_checks: None,
                 },
             },
             DEFAULT_LOCAL_USER_ID.to_string(),
@@ -1343,6 +1348,7 @@ fn workflow_design_ops_reject_invalid_or_ambiguous_graph_mutations() {
         wait_for_all_inputs: None,
         intermediate_output_schema_ref: None,
         max_turns: None,
+        proof_checks: Vec::new(),
     };
     for (id, agent_id) in [("node-a", "agent-a"), ("node-b", "agent-b")] {
         service

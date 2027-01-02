@@ -98,12 +98,28 @@ impl SessionService {
                 workflow_run_id: workflow_run_id.to_string(),
             }
         })?;
+        if matches!(
+            workflow_run.status(),
+            WorkflowRunStatus::Paused
+                | WorkflowRunStatus::Stopped
+                | WorkflowRunStatus::Completed
+                | WorkflowRunStatus::Failed
+        ) {
+            return Ok(());
+        }
         if let Some(node_run) = workflow_run
             .node_runs_mut()
             .iter_mut()
             .find(|node_run| node_run.id() == workflow_node_run_id)
         {
-            node_run.set_ran_on(ran_on);
+            if !matches!(
+                node_run.status(),
+                WorkflowNodeRunStatus::Stopped
+                    | WorkflowNodeRunStatus::Completed
+                    | WorkflowNodeRunStatus::Failed
+            ) {
+                node_run.set_ran_on(ran_on);
+            }
         }
         Ok(())
     }
@@ -158,6 +174,42 @@ impl SessionService {
                 handoff_validation_failure: None,
                 missing_output_failure: None,
                 run_output_validation_failure: None,
+            });
+        }
+        if matches!(
+            context.workflow_run.status(),
+            WorkflowRunStatus::Paused
+                | WorkflowRunStatus::Stopped
+                | WorkflowRunStatus::Completed
+                | WorkflowRunStatus::Failed
+        ) || matches!(
+            context.source_node_run.status(),
+            WorkflowNodeRunStatus::Stopped
+                | WorkflowNodeRunStatus::Completed
+                | WorkflowNodeRunStatus::Failed
+        ) {
+            return Ok(WorkflowCompletionUpdate {
+                workflow_run: context.workflow_run,
+                dispatches: Vec::new(),
+                validation_warnings: Vec::new(),
+                handoff_validation_failure: None,
+                missing_output_failure: None,
+                run_output_validation_failure: None,
+            });
+        }
+        let has_proof_checks = context
+            .workflow
+            .node(context.source_node_run.node_id())
+            .is_some_and(|node| !node.proof_checks().is_empty());
+        let proof_passed = context
+            .source_node_run
+            .proof_check_state()
+            .is_some_and(|state| state.passed);
+        if has_proof_checks && !proof_passed {
+            return Err(DaemonError::InvalidWorkflowRunState {
+                workflow_run_id: workflow_run_id.to_string(),
+                status: context.workflow_run.status(),
+                operation: "complete workflow node run without passing proof checks",
             });
         }
         let (emitted_messages, validation_warnings, handoff_validation_error) = match self

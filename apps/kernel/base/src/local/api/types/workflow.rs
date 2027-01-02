@@ -941,6 +941,8 @@ pub struct WorkflowDesignNode {
     pub intermediate_output_schema_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proof_checks: Vec<crate::session::WorkflowProofCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -971,6 +973,8 @@ pub struct WorkflowDesignNodePatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_turns: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_checks: Option<Vec<crate::session::WorkflowProofCheck>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

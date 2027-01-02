@@ -160,7 +160,11 @@ fn launch_workflow_provider_run_for_agent(
         app.end_agent_provider_run(session_id, agent_id)?;
     }
     app.retire_finished_turn_substitute_run(session_id, agent_id)?;
-    if let Some(run) = app.providers().get_run_for_agent(session_id, agent_id) {
+    if let Some(run) = app
+        .providers()
+        .get_run_for_agent(session_id, agent_id)
+        .filter(|run| run.state() != crate::provider::ProviderRunState::Ended)
+    {
         // A run of another kernel's agent offers the workflow actions from its start. A second
         // run beside it would take the turn away from the one the home kernel follows.
         if run.workflow_tools_enabled()

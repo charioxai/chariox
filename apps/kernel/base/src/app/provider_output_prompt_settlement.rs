@@ -406,6 +406,68 @@ impl<'a> ProviderOutputPromptSettlement<'a> {
                 Some(provider_run_id),
             )?;
         } else {
+            if prompt.workflow_run_id().is_some() && prompt.workflow_node_run_id().is_some() {
+                match self.app.evaluate_workflow_proof_checks_before_completion(
+                    session_id,
+                    provider_run_id,
+                    &prompt,
+                )? {
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed
+                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip
+                    | crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::DeferredToWait => {}
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
+                        ..
+                    } => {
+                        return Ok(());
+                    }
+                    crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Exhausted {
+                        reason,
+                    } => {
+                        if let (Some(workflow_run_id), Some(workflow_node_run_id)) =
+                            (prompt.workflow_run_id(), prompt.workflow_node_run_id())
+                        {
+                            let failure = crate::session::WorkflowFailureEvent::new(
+                                crate::session::WorkflowFailureKind::ProofCheckFailed,
+                                workflow_node_run_id,
+                                Vec::new(),
+                                reason.clone(),
+                            );
+                            let _ = self.app.sessions_mut().record_workflow_failure_event(
+                                session_id,
+                                workflow_run_id,
+                                failure,
+                            );
+                            let ran_on = self.provider_store.get_run(provider_run_id)?;
+                            self.app.sessions_mut().fail_workflow_node_run(
+                                session_id,
+                                workflow_run_id,
+                                workflow_node_run_id,
+                                Some((&ran_on).into()),
+                            )?;
+                            let _ = self.app.release_workflow_node_workspace_claim(
+                                session_id,
+                                workflow_run_id,
+                                workflow_node_run_id,
+                            );
+                            self.app.record_error_notice(
+                                session_id,
+                                Some(provider_run_id),
+                                self.app.attachments.list_session_attachment_ids(session_id),
+                                format!("The workflow stopped: {reason}"),
+                            );
+                            let _ = crate::app::KernelSessionReadService::new(self.app)
+                                .session_snapshot(session_id);
+                        }
+                        let _ = self.app.fail_active_prompt(
+                            session_id,
+                            &agent_id,
+                            Some(provider_run_id),
+                        )?;
+                        self.clear_active_turn(provider_run_id);
+                        return Ok(());
+                    }
+                }
+            }
             let _ =
                 self.app
                     .complete_active_prompt(session_id, &agent_id, Some(provider_run_id))?;

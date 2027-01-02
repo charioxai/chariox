@@ -1346,10 +1346,109 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.terminal-os .workflow-node-flags, .terminal-os .workflow-node-schema, .terminal-os .workflow-node-delete {
+.terminal-os .workflow-node-flags, .terminal-os .workflow-node-schema, .terminal-os .workflow-node-proof-checks, .terminal-os .workflow-node-delete {
   margin-top: calc(var(--density-gap) * 2);
   padding-top: calc(var(--density-gap) + var(--density-pad-block));
   border-top: var(--rule);
+}
+.terminal-os .workflow-proof-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--size-7);
+  margin-bottom: var(--size-8);
+}
+.terminal-os .workflow-proof-header h4 {
+  margin: 0;
+  color: var(--ink);
+  font-size: inherit;
+  font-weight: 600;
+}
+.terminal-os .workflow-proof-header p,
+.terminal-os .workflow-proof-empty {
+  margin: var(--size-3) 0 0;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.terminal-os .workflow-proof-list {
+  display: grid;
+  gap: var(--size-8);
+  margin: var(--size-8) 0;
+}
+.terminal-os .workflow-proof-card {
+  display: grid;
+  gap: var(--size-5);
+  min-width: 0;
+  padding: var(--density-pad-block) var(--density-pad-inline);
+  border: var(--rule);
+  border-radius: var(--density-radius);
+  background: var(--panel);
+}
+.terminal-os .workflow-proof-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size-6);
+  color: var(--ink);
+  font-weight: 600;
+}
+.terminal-os .workflow-proof-selector-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--size-6);
+  min-width: 0;
+}
+.terminal-os .workflow-proof-card .ui-input,
+.terminal-os .workflow-proof-card .ui-select,
+.terminal-os .workflow-proof-card .ui-textarea {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+.terminal-os .workflow-proof-error {
+  margin: var(--size-5) 0;
+  color: var(--danger, #c62828);
+  line-height: 1.4;
+}
+.terminal-os .workflow-run-proof-status {
+  margin: var(--size-6) 0;
+  padding: var(--density-pad-block) var(--density-pad-inline);
+  border: var(--rule);
+  border-radius: var(--density-radius);
+  background: var(--panel);
+}
+.terminal-os .workflow-run-proof-status ul {
+  margin: var(--size-5) 0 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: var(--size-3);
+}
+.terminal-os .workflow-run-proof-status li {
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.terminal-os .workflow-run-proof-status li small {
+  color: var(--muted);
+}
+.terminal-os .workflow-run-proof-status code.inline {
+  padding: .1em .35em;
+  border-radius: var(--radius-4);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  font-family: var(--ap-mono);
+  font-size: 0.92em;
+}
+.terminal-os .workflow-run-failure-details {
+  margin-top: var(--size-6);
+}
+.terminal-os .workflow-run-failure-details > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--ap-small, 0.85rem);
+  user-select: none;
+}
+.terminal-os .workflow-run-failure-details > pre {
+  margin-top: var(--size-4);
 }
 .terminal-os .workflow-node-schema > header {
   margin-bottom: var(--size-5);

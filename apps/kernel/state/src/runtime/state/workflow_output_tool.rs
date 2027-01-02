@@ -110,7 +110,7 @@ impl KernelRuntimeOwnedState {
         } else {
             context.workflow_intermediate_output_schema_ref.as_deref()
         };
-        let warning = schema_ref.and_then(|schema_ref| {
+        let mut warning = schema_ref.and_then(|schema_ref| {
             self.validate_workflow_runtime_schema_ref(
                 context,
                 schema_ref,
@@ -118,6 +118,126 @@ impl KernelRuntimeOwnedState {
             )
             .err()
         });
+        // Row 3019: Evaluate step proof checks outside sessions / prompt_state_owner locks before
+        // accepting final output or completing the run.
+        if is_final && warning.is_none() {
+            let proof_snapshot = {
+                let store = self.session_store.read();
+                store
+                    .get_session(&context.session_id)
+                    .ok()
+                    .and_then(|session| {
+                        let run = session.workflow_run(&workflow_run_id)?;
+                        let node_run = run
+                            .node_runs()
+                            .iter()
+                            .find(|node| node.id() == context.workflow_node_run_id)?;
+                        let node = session
+                            .workflow(run.workflow_id())
+                            .and_then(|workflow| workflow.node(node_run.node_id()));
+                        let checks = node
+                            .map(|node| node.proof_checks().to_vec())
+                            .unwrap_or_default();
+                        if checks.is_empty() {
+                            return None;
+                        }
+                        let step_label = node.map(|node| node.public_label().to_string());
+                        if self
+                            .agent_store
+                            .get_agent(node_run.agent_id())
+                            .ok()
+                            .is_some_and(|agent| agent.remote_execution().is_some())
+                        {
+                            return Some(Err(
+                                crate::session::remote_proof_checks_unsupported_message(
+                                    step_label.as_deref(),
+                                ),
+                            ));
+                        }
+                        let run_context = crate::session::WorkflowProofRunContext {
+                            run_id: run.id().to_string(),
+                            workflow_id: run.workflow_id().to_string(),
+                            created_at_ms: run.created_at_ms(),
+                            invocation_prompt: run.invocation_prompt().map(str::to_string),
+                            publication_input: run
+                                .publication_invocation()
+                                .map(|inv| inv.input.clone()),
+                        };
+                        Some(Ok((
+                            std::path::PathBuf::from(session.worktree_id()),
+                            run_context,
+                            checks,
+                        )))
+                    })
+            };
+            match proof_snapshot {
+                Some(Err(remote_reason)) => {
+                    warning = Some(remote_reason);
+                }
+                Some(Ok((workspace_root, run_context, checks))) => {
+                    let evaluation = crate::session::evaluate_node_proof_checks(
+                        &workspace_root,
+                        &run_context,
+                        &checks,
+                    );
+                    if evaluation.passed {
+                        let mut sessions_write = self.session_store.write();
+                        if let Ok(session) = sessions_write.get_session(&context.session_id) {
+                            if let Some(node_run) = session
+                                .workflow_run(&workflow_run_id)
+                                .filter(|run| {
+                                    matches!(
+                                        run.status(),
+                                        crate::session::WorkflowRunStatus::Running
+                                            | crate::session::WorkflowRunStatus::Waiting
+                                    )
+                                })
+                                .and_then(|run| {
+                                    run.node_runs().iter().find(|node| {
+                                        node.id() == context.workflow_node_run_id
+                                            && matches!(
+                                                node.status(),
+                                                crate::session::WorkflowNodeRunStatus::Running
+                                                    | crate::session::WorkflowNodeRunStatus::Waiting
+                                            )
+                                    })
+                                })
+                            {
+                                let prev_state = node_run.proof_check_state().cloned();
+                                let active_prompt_id = self
+                                    .prompt_state_owner
+                                    .active_prompt_for_agent(&session, node_run.agent_id())
+                                    .map(|prompt| prompt.id().to_string());
+                                let next_state = crate::session::WorkflowNodeProofCheckState {
+                                    passed: true,
+                                    outcomes: evaluation.outcomes,
+                                    best_failed_count: 0,
+                                    stalled_rounds: prev_state
+                                        .as_ref()
+                                        .map_or(0, |s| s.stalled_rounds),
+                                    reminder_count: prev_state
+                                        .as_ref()
+                                        .map_or(0, |s| s.reminder_count),
+                                    last_counted_prompt_id: active_prompt_id.or_else(|| {
+                                        prev_state.and_then(|s| s.last_counted_prompt_id)
+                                    }),
+                                    evaluated_at_ms: evaluation.evaluated_at_ms,
+                                };
+                                let _ = sessions_write.set_workflow_node_run_proof_check_state(
+                                    &context.session_id,
+                                    &workflow_run_id,
+                                    &context.workflow_node_run_id,
+                                    Some(next_state),
+                                );
+                            }
+                        }
+                    } else {
+                        warning = Some(evaluation.failure_summary());
+                    }
+                }
+                None => {}
+            }
+        }
         let workflow_output_json = args.workflow_output_json.clone();
         let output = crate::session::WorkflowOutputPayload::new(
             workflow_output_json.clone(),

@@ -679,22 +679,88 @@ impl KernelRuntimeState {
                 }
             }
         }
-        if !force
-            && provider_run.state() == crate::provider::ProviderRunState::Running
-            && owned
-                .provider_run_terminal_diagnostic(provider_run_id)
-                .is_none()
-        {
-            if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
-                active_prompt.workflow_run_id(),
-                active_prompt.workflow_node_run_id(),
-            ) {
-                if !owned.workflow_prompt_has_completion_output(
+        let mut proof_check_failure: Option<String> = None;
+        let mut skip_workflow_completion = false;
+        let mut proof_deferred_to_wait = false;
+        if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
+            active_prompt.workflow_run_id(),
+            active_prompt.workflow_node_run_id(),
+        ) {
+            let provider_healthy = provider_run.state()
+                == crate::provider::ProviderRunState::Running
+                && owned
+                    .provider_run_terminal_diagnostic(provider_run_id)
+                    .is_none();
+            if !force
+                && provider_healthy
+                && !owned.workflow_prompt_has_completion_output(
                     session_id,
                     workflow_run_id,
                     workflow_node_run_id,
                     provider_run_id,
-                ) {
+                )
+            {
+                if owned.config_projection.snapshot().room_agent_tools {
+                    owned.ensure_agent_task(
+                        session_id,
+                        &agent_id,
+                        &active_prompt,
+                        Some(provider_run_id),
+                    )?;
+                }
+                let activity = owned.begin_managed_activity_mutation();
+                let follow_up = crate::app::workflow_output_follow_up::prepare_follow_up(
+                    &owned.session_store,
+                    &owned.prompt_state_owner,
+                    &owned.durable_state_store,
+                    session_id,
+                    &active_prompt,
+                )?;
+                if follow_up.is_some() {
+                    activity.record();
+                } else {
+                    drop(activity);
+                }
+                if let Some(prompt) = follow_up {
+                    owned.clear_prompt_activity(provider_run_id);
+                    let _ = owned.session_snapshot(session_id)?;
+                    self.spawn_prompt_dispatch(
+                        crate::app::workflow_output_follow_up::local_dispatch(
+                            session_id,
+                            provider_run_id,
+                            &prompt,
+                        ),
+                        self.provider_runtime_lanes.clone(),
+                    );
+                    return Ok(crate::app::ProviderRunExitSessionSummary {
+                        had_active_prompt: true,
+                        cancelled_prompt: false,
+                        started_next_prompt: false,
+                    });
+                }
+            }
+            let step_has_proof_checks =
+                crate::app::workflow_output_follow_up::workflow_step_has_proof_checks(
+                    &owned.session_store,
+                    session_id,
+                    workflow_run_id,
+                    workflow_node_run_id,
+                )?;
+            if step_has_proof_checks {
+                // Row 3019: Always evaluate deterministic proof checks before completing a step,
+                // outside sessions / prompt_state_owner locks, regardless of output shape or `force`.
+                // An ordinary clean provider exit (`Ended` without a terminal diagnostic) still holds
+                // and reminds by starting a replacement workflow run; only a real failure ends the step.
+                let has_terminal_diagnostic = owned
+                    .provider_run_terminal_diagnostic(provider_run_id)
+                    .is_some();
+                let provider_can_remind = !has_terminal_diagnostic
+                    && matches!(
+                        provider_run.state(),
+                        crate::provider::ProviderRunState::Running
+                            | crate::provider::ProviderRunState::Ended
+                    );
+                if provider_can_remind {
                     if owned.config_projection.snapshot().room_agent_tools {
                         owned.ensure_agent_task(
                             session_id,
@@ -704,35 +770,115 @@ impl KernelRuntimeState {
                         )?;
                     }
                     let activity = owned.begin_managed_activity_mutation();
-                    let follow_up = crate::app::workflow_output_follow_up::prepare_follow_up(
-                        &owned.session_store,
-                        &owned.prompt_state_owner,
-                        &owned.durable_state_store,
-                        session_id,
-                        &active_prompt,
-                    )?;
-                    if follow_up.is_some() {
-                        activity.record();
-                    } else {
-                        drop(activity);
+                    let proof_outcome =
+                        crate::app::workflow_output_follow_up::prepare_proof_follow_up(
+                            &owned.session_store,
+                            &owned.agent_store,
+                            &owned.prompt_state_owner,
+                            &owned.durable_state_store,
+                            session_id,
+                            &active_prompt,
+                        )?;
+                    match proof_outcome {
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed => {
+                            drop(activity);
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
+                            skip_workflow_completion = true;
+                            drop(activity);
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::DeferredToWait => {
+                            proof_deferred_to_wait = true;
+                            drop(activity);
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
+                            prompt,
+                            summary,
+                        } => {
+                            activity.record();
+                            owned.clear_prompt_activity(provider_run_id);
+                            let target_provider_run_id = if provider_run.state()
+                                == crate::provider::ProviderRunState::Ended
+                            {
+                                let started = self
+                                    .with_app_side_effect(|app| {
+                                        crate::scheduler::runtime::start_workflow_provider_run_for_agent(
+                                            app,
+                                            session_id,
+                                            &agent_id,
+                                        )
+                                    })
+                                    .await;
+                                match started {
+                                    Ok(started_run) => {
+                                        match self.finish_prompt_provider_start(started_run).await {
+                                            Ok(PromptProviderStart::Live(new_run_id)) => {
+                                                owned.clear_prompt_activity(&new_run_id);
+                                                Some(new_run_id)
+                                            }
+                                            Ok(PromptProviderStart::Stopped(_)) => {
+                                                let _ = owned.session_snapshot(session_id)?;
+                                                return Ok(
+                                                    crate::app::ProviderRunExitSessionSummary {
+                                                        had_active_prompt: true,
+                                                        cancelled_prompt: true,
+                                                        started_next_prompt: false,
+                                                    },
+                                                );
+                                            }
+                                            Err(error) => {
+                                                active_prompt = prompt.clone();
+                                                proof_check_failure = Some(format!(
+                                                    "{summary}\nCould not restart the step agent for a reminder: {error}"
+                                                ));
+                                                None
+                                            }
+                                        }
+                                    }
+                                    Err(error) => {
+                                        active_prompt = prompt.clone();
+                                        proof_check_failure = Some(format!(
+                                            "{summary}\nCould not restart the step agent for a reminder: {error}"
+                                        ));
+                                        None
+                                    }
+                                }
+                            } else {
+                                Some(provider_run_id.to_string())
+                            };
+                            if let Some(dispatch_run_id) = target_provider_run_id {
+                                let _ = owned.session_snapshot(session_id)?;
+                                self.spawn_prompt_dispatch(
+                                    crate::app::workflow_output_follow_up::local_dispatch(
+                                        session_id,
+                                        &dispatch_run_id,
+                                        &prompt,
+                                    ),
+                                    self.provider_runtime_lanes.clone(),
+                                );
+                                return Ok(crate::app::ProviderRunExitSessionSummary {
+                                    had_active_prompt: true,
+                                    cancelled_prompt: false,
+                                    started_next_prompt: false,
+                                });
+                            }
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Exhausted {
+                            reason,
+                        } => {
+                            drop(activity);
+                            proof_check_failure = Some(reason);
+                        }
                     }
-                    if let Some(prompt) = follow_up {
-                        owned.clear_prompt_activity(provider_run_id);
-                        let _ = owned.session_snapshot(session_id)?;
-                        self.spawn_prompt_dispatch(
-                            crate::app::workflow_output_follow_up::local_dispatch(
-                                session_id,
-                                provider_run_id,
-                                &prompt,
-                            ),
-                            self.provider_runtime_lanes.clone(),
-                        );
-                        return Ok(crate::app::ProviderRunExitSessionSummary {
-                            had_active_prompt: true,
-                            cancelled_prompt: false,
-                            started_next_prompt: false,
-                        });
-                    }
+                } else {
+                    // Provider ended with a real failure/diagnostic: never bypass proof checks.
+                    proof_check_failure =
+                        crate::app::workflow_output_follow_up::evaluate_proof_checks_read_only(
+                            &owned.session_store,
+                            &owned.agent_store,
+                            session_id,
+                            &active_prompt,
+                        )?;
                 }
             }
         }
@@ -774,6 +920,14 @@ impl KernelRuntimeState {
                 provider_run_id,
                 crate::app::workflow_output_follow_up::EXHAUSTED_REASON,
             )?
+        } else if let Some(reason) = proof_check_failure.as_deref() {
+            owned.end_failed_agent_task_with_reason(
+                session_id,
+                &agent_id,
+                &active_prompt,
+                provider_run_id,
+                reason,
+            )?
         } else {
             owned.clear_unresponsive_turn_retries(&agent_id);
             let settled = owned.settle_agent_task(
@@ -789,6 +943,7 @@ impl KernelRuntimeState {
             settled
         };
         let workflow_task_pending = !output_follow_up_exhausted
+            && proof_check_failure.is_none()
             && task_settlement.as_ref().is_some_and(|(task, _)| {
                 !matches!(
                     task.state,
@@ -796,6 +951,17 @@ impl KernelRuntimeState {
                         | crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
                 )
             });
+        if proof_deferred_to_wait && !workflow_task_pending && proof_check_failure.is_none() {
+            // The supervised wait ended during task settlement (e.g. expired/invalid wait settled
+            // to Done); evaluate proof checks now instead of stranding or bypassing them.
+            proof_check_failure =
+                crate::app::workflow_output_follow_up::evaluate_proof_checks_read_only(
+                    &owned.session_store,
+                    &owned.agent_store,
+                    session_id,
+                    &active_prompt,
+                )?;
+        }
         let provider_run_was_running =
             provider_run.state() == crate::provider::ProviderRunState::Running;
         let next_queued_prompt_candidate = if provider_run_was_running {
@@ -890,6 +1056,8 @@ impl KernelRuntimeState {
                     super::workflow_completion_owned_state::EndedProviderTurn {
                         provider_run_id: Some(provider_run_id),
                         output_follow_up_exhausted,
+                        proof_check_failure,
+                        skip_workflow_completion,
                     },
                     Some(&agent_id),
                     activity_mutation,

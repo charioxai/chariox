@@ -558,6 +558,76 @@ export type RuntimeWorkflowCanvasLayout = {
   readonly edges?: Record<string, { readonly waypoints?: readonly RuntimeWorkflowCanvasPoint[] | null }> | null
 }
 
+export type WorkflowProofFieldSelector =
+  | { readonly kind: "json_pointer"; readonly pointer: string }
+  | { readonly kind: "key"; readonly key: string }
+
+export type WorkflowProofNumberComparison = "eq" | "ne" | "lt" | "le" | "gt" | "ge"
+
+export type WorkflowProofRunValue =
+  | { readonly kind: "run_id" }
+  | { readonly kind: "workflow_id" }
+  | { readonly kind: "input_field"; readonly selector: WorkflowProofFieldSelector }
+
+export type WorkflowProofCheck =
+  | {
+    readonly kind: "file_exists"
+    readonly label?: string | null
+    readonly path: string
+    readonly require_fresh?: boolean
+    readonly referenced_extensions?: readonly string[]
+  }
+  | {
+    readonly kind: "file_contains"
+    readonly label?: string | null
+    readonly path: string
+    readonly contains: readonly string[]
+    readonly require_fresh?: boolean
+  }
+  | {
+    readonly kind: "file_number"
+    readonly label?: string | null
+    readonly path: string
+    readonly selector: WorkflowProofFieldSelector
+    readonly comparison: WorkflowProofNumberComparison
+    readonly expected: string
+    readonly require_fresh?: boolean
+  }
+  | {
+    readonly kind: "field_equals_run_value"
+    readonly label?: string | null
+    readonly path: string
+    readonly selector: WorkflowProofFieldSelector
+    readonly run_value: WorkflowProofRunValue
+    readonly require_fresh?: boolean
+  }
+  | {
+    readonly kind: "fields_differ"
+    readonly label?: string | null
+    readonly path: string
+    readonly first: WorkflowProofFieldSelector
+    readonly second_path?: string | null
+    readonly second: WorkflowProofFieldSelector
+    readonly require_fresh?: boolean
+  }
+
+export type WorkflowProofCheckOutcome = {
+  readonly label: string
+  readonly passed: boolean
+  readonly path?: string | null
+  readonly reason?: string | null
+}
+
+export type WorkflowNodeProofCheckState = {
+  readonly passed: boolean
+  readonly outcomes?: readonly WorkflowProofCheckOutcome[] | null
+  readonly best_failed_count?: number | null
+  readonly stalled_rounds?: number | null
+  readonly reminder_count?: number | null
+  readonly last_counted_prompt_id?: string | null
+  readonly evaluated_at_ms?: number | null
+}
+
 export type RuntimeWorkflowNodeSummary = {
   readonly id: string
   readonly agent_id?: string | null
@@ -568,6 +638,7 @@ export type RuntimeWorkflowNodeSummary = {
   readonly wait_for_all_inputs?: boolean | null
   readonly intermediate_output_schema_ref?: string | null
   readonly max_turns?: number | null
+  readonly proof_checks?: readonly WorkflowProofCheck[] | null
 }
 
 export type RuntimeWorkflowEdgeSummary = {
@@ -637,6 +708,7 @@ export type RuntimeWorkflowNodeRunSummary = {
   readonly created_at_ms?: number | null
   readonly started_at_ms?: number | null
   readonly completed_at_ms?: number | null
+  readonly proof_check_state?: WorkflowNodeProofCheckState | null
 }
 
 type RuntimeWorkflowMessageSummary = {
@@ -703,6 +775,7 @@ export type RuntimeWorkflowRunSummary = {
   readonly created_at_ms?: number | null
   readonly started_at_ms?: number | null
   readonly completed_at_ms?: number | null
+  readonly proof_check_state?: WorkflowNodeProofCheckState | null
 }
 
 export type RuntimeWorkflowPromptQueueDefinition = {

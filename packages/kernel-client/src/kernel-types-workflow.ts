@@ -654,6 +654,59 @@ export type WorkflowDesignSchemaPatch = {
   schema?: unknown
 }
 
+export type WorkflowProofFieldSelector =
+  | { kind: "json_pointer"; pointer: string }
+  | { kind: "key"; key: string }
+
+export type WorkflowProofNumberComparison = "eq" | "ne" | "lt" | "le" | "gt" | "ge"
+
+export type WorkflowProofRunValue =
+  | { kind: "run_id" }
+  | { kind: "workflow_id" }
+  | { kind: "input_field"; selector: WorkflowProofFieldSelector }
+
+export type WorkflowProofCheck =
+  | {
+    kind: "file_exists"
+    label?: string | null
+    path: string
+    require_fresh?: boolean
+    referenced_extensions?: string[]
+  }
+  | {
+    kind: "file_contains"
+    label?: string | null
+    path: string
+    contains: string[]
+    require_fresh?: boolean
+  }
+  | {
+    kind: "file_number"
+    label?: string | null
+    path: string
+    selector: WorkflowProofFieldSelector
+    comparison: WorkflowProofNumberComparison
+    expected: string
+    require_fresh?: boolean
+  }
+  | {
+    kind: "field_equals_run_value"
+    label?: string | null
+    path: string
+    selector: WorkflowProofFieldSelector
+    run_value: WorkflowProofRunValue
+    require_fresh?: boolean
+  }
+  | {
+    kind: "fields_differ"
+    label?: string | null
+    path: string
+    first: WorkflowProofFieldSelector
+    second_path?: string | null
+    second: WorkflowProofFieldSelector
+    require_fresh?: boolean
+  }
+
 export type WorkflowDesignNode = {
   id: string
   agent_id: string
@@ -664,6 +717,7 @@ export type WorkflowDesignNode = {
   wait_for_all_inputs?: boolean | null
   intermediate_output_schema_ref?: string | null
   max_turns?: number | null
+  proof_checks?: WorkflowProofCheck[]
 }
 
 export type WorkflowDesignNodePatch = {
@@ -674,6 +728,7 @@ export type WorkflowDesignNodePatch = {
   wait_for_all_inputs?: boolean | null
   intermediate_output_schema_ref?: string | null
   max_turns?: number | null
+  proof_checks?: WorkflowProofCheck[]
 }
 
 export type WorkflowDesignEdge = {

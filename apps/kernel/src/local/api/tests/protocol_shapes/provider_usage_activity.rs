@@ -596,6 +596,7 @@ fn local_daemon_protocol_provider_run_usage_shape_is_versioned() {
                     wait_for_all_inputs: None,
                     intermediate_output_schema_ref: None,
                     max_turns: Some(3),
+                    proof_checks: Vec::new(),
                 },
                 position: Some(super::WorkflowDesignPoint { x: 120, y: 80 }),
             },

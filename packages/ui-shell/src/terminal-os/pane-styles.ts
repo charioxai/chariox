@@ -383,6 +383,8 @@ user-select: none;
 .terminal-os .agent-pane .pane-transcript-progress[data-room-open-error] { border-top: 0; padding: var(--size-4) 0; }
 .ap-error-final { margin: var(--ap-gap) 0; padding: calc(var(--density-gap) * 1.25) calc(var(--density-gap) * 1.5); border: var(--line-1) solid color-mix(in srgb, var(--danger) 36%, var(--line)); border-radius: var(--density-radius); background: color-mix(in srgb, var(--danger) 6%, var(--panel)); font-size: var(--ap-small); }
 .ap-error-final p { margin: 0 0 var(--size-6); overflow-wrap: anywhere; }
+.ap-error-final .ap-error-list { margin: 0 0 var(--size-6); padding-left: 1.2rem; display: grid; gap: var(--size-3); }
+.ap-error-final .ap-error-list li { line-height: 1.4; overflow-wrap: anywhere; }
 .ap-error-final > :last-child { margin-bottom: 0; }
 .ap-error-final[data-usage-limit-card] { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-gap) calc(var(--density-gap) * 1.5); }
 .ap-error-final[data-usage-limit-card] > .ap-usage-copy { flex: 1 1 calc(var(--px) * 180); min-width: 0; margin: 0; }

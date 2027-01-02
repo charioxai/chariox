@@ -338,6 +338,15 @@ impl SessionService {
                 if node.max_turns.is_some() {
                     definition.set_max_turns(node.max_turns);
                 }
+                if !node.proof_checks.is_empty() {
+                    crate::session::validate_workflow_proof_checks(&node.proof_checks).map_err(
+                        |message| DaemonError::LocalTransport {
+                            operation: "workflow.node.add",
+                            message,
+                        },
+                    )?;
+                    definition.set_proof_checks(node.proof_checks);
+                }
                 workflow.add_node(definition);
                 if let Some(point) = position {
                     workflow.set_node_position(
@@ -401,6 +410,15 @@ impl SessionService {
                     }
                     if let Some(value) = patch.max_turns {
                         node.set_max_turns(value);
+                    }
+                    if let Some(checks) = patch.proof_checks {
+                        crate::session::validate_workflow_proof_checks(&checks).map_err(
+                            |message| DaemonError::LocalTransport {
+                                operation: "workflow.node.update",
+                                message,
+                            },
+                        )?;
+                        node.set_proof_checks(checks);
                     }
                 }
                 if clear_exit_position {

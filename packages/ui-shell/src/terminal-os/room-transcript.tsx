@@ -905,7 +905,7 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false, u
   if (deliveryNote(entry)) return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><Icon name="warning" /><p>{entry.text}</p></div>
   if (entry.role === "error") {
     if (!entry.noticeKind) return null
-    return <div data-entry-key={entry.key} className="ap-error-final" role="alert"><p>{entry.text}</p></div>
+    return <div data-entry-key={entry.key} className="ap-error-final" role="alert"><ErrorNoticeBody text={entry.text} /></div>
   }
   if (entry.role === "reasoning") return <div data-entry-key={entry.key} className="ap-thought"><PaneMarkdown text={entry.sourceText ?? entry.text} /></div>
   if (entry.role === "compaction") return <CompactionRow entry={entry} />
@@ -915,6 +915,37 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false, u
     if (target.closest("[data-freeform-blob-toggle]")) setExpanded(value => !value)
   }} />
 })
+
+/** Render inline backtick spans without literal backticks and put `- ` bullet lines on separate rows. */
+function ErrorNoticeBody({ text }: { readonly text: string }) {
+  const inline = (value: string) =>
+    value.split(/(`[^`\n]+`)/).map((part, index) => /^`[^`\n]+`$/.test(part) ? <code key={index} className="inline">{part.slice(1, -1)}</code> : part)
+  const lines = text.split("\n")
+  if (lines.length === 1) return <p>{inline(text)}</p>
+  const blocks: ReactNode[] = []
+  let bullets: string[] = []
+  const flushBullets = (key: number) => {
+    if (bullets.length === 0) return
+    const items = bullets
+    bullets = []
+    blocks.push(<ul key={`ul-${key}`} className="ap-error-list">{items.map((item, idx) => <li key={idx}>{inline(item)}</li>)}</ul>)
+  }
+  lines.forEach((raw, index) => {
+    const line = raw.trim()
+    if (!line) {
+      flushBullets(index)
+      return
+    }
+    if (line.startsWith("- ") && line.length > 2) {
+      bullets.push(line.slice(2))
+      return
+    }
+    flushBullets(index)
+    blocks.push(<p key={`p-${index}`}>{inline(line)}</p>)
+  })
+  flushBullets(lines.length)
+  return <>{blocks}</>
+}
 
 // The text as paragraphs while the markdown library loads; a cached view of the pane stays over it until then (PaneMarkdown).
 const markdownSourceHtml = (state: "loading" | "failed") => (text: string) => `<div class="ap-md"${state === "loading" ? " data-markdown-pending" : ""}>${text.split(/\n{2,}/).map(paragraph => `<p>${escapeHtml(paragraph)}</p>`).join("")}</div>`

@@ -267,11 +267,11 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             let mut task = if let Some(existing) = for_turn(tx, &room, &agent, &prompt)? {
                 existing
             } else if let Some(source) =
-                prompt.strip_prefix(crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX)
+                crate::session::workflow_follow_up_previous_prompt_id(&prompt)
             {
-                // The output reminder continues the admitted workflow task, including
+                // The output or proof reminder continues the admitted workflow task, including
                 // its helper obligations. Recovery uses the same durable identity.
-                let mut task = for_turn(tx, &room, &agent, source)?
+                let mut task = for_turn(tx, &room, &agent, &source)?
                     .ok_or_else(|| error("workflow output follow-up has no source task"))?;
                 if task.state != ExecutionState::Working || task.pending_prompt_id.is_some() {
                     return Err(error(
