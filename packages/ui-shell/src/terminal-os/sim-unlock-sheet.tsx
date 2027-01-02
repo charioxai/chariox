@@ -32,7 +32,9 @@ export function simTriesLabel(retriesLeft: number | undefined): string | null {
 export const simUnlockStyles = `
 .terminal-os .shell .shell-overlay > .sim-unlock-popup,
 .terminal-os .shell .shell-overlay > .sim-unlock-popup[data-phone-sheet] {
-  background: var(--lens);
+  background: var(--tint, var(--panel));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   opacity: 1;
 }
 .terminal-os .shell .shell-overlay > .sim-unlock-popup:not([data-phone-sheet]) { animation: none; }

@@ -96,6 +96,7 @@ test("Row 1670: every lens overlay (including tooltips and toasts) pairs --lens 
   // Cascade check: across prototypeStyles + materialSurfaces, tooltips and every lens overlay end up with var(--ink) on var(--lens).
   const allRules = [...protoRules, ...surfaceRules]
   const ids = ["app-tip", "pick-tip", "ds-tip", "toast", "menu", "listbox", "dialog", "sub-agents", "desk-pop", "phone-sheet", "phone-menu", "notif", "carry"]
+  const solidIds = new Set(["dialog", "menu", "listbox", "sub-agents", "desk-pop", "phone-sheet", "phone-menu"])
   for (const id of ids) {
     const el = document.getElementById(id)!
     let bg = ""
@@ -109,7 +110,7 @@ test("Row 1670: every lens overlay (including tooltips and toasts) pairs --lens 
       if (ruleBg) bg = ruleBg
       if (ruleFg) fg = ruleFg
     }
-    const expectedBg = id === "dialog" ? "var(--tint, var(--panel))" : "var(--lens)"
+    const expectedBg = solidIds.has(id) ? "var(--tint, var(--panel))" : "var(--lens)"
     assert.equal(bg, expectedBg, `${id} should resolve to ${expectedBg} background`)
     assert.equal(fg, "var(--ink)", `${id} must resolve to var(--ink) text, not ${fg || "inherited"}`)
   }
