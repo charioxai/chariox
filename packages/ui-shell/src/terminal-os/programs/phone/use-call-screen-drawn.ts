@@ -21,7 +21,7 @@ export const answerShownTiming = (card: string) => ({ elementtiming: answerOf(ca
 export function useCallScreenDrawn(card: string | null, drawn: CallScreenDrawn | undefined): void {
   const told = useRef<Element | null>(null)
   useLayoutEffect(() => {
-    if (!card || !drawn) return
+    if (!card || !drawn || typeof window.PerformanceObserver !== "function") return
     const shown = new window.PerformanceObserver(list => {
       const answer = (list.getEntries() as ElementTiming[]).find(entry => entry.identifier === answerOf(card) && entry.element !== null)
       if (!answer) return

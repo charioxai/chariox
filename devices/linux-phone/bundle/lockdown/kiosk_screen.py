@@ -889,6 +889,8 @@ class ScreenController:
         if lit == self.page_lit:
             return
         self.page_lit = lit
+        if lit:
+            self.page_hung_since = None
         if lit and self._cover_held and self.locked and not self.screen_off and not self._waits_for_page():
             self._release_when_drawn(now)
 
@@ -1569,10 +1571,20 @@ class ScreenGuard:
         # The modem's word on the call comes first here: the kernel's may still name a call that has ended.
         if ringing or self.controller.call_active:
             call = next((call for call in self._told_calls if ringing == (call["answered_at_ms"] is None)), None)
+            if call is None and ringing and self._own_picture.rings:
+                # Kernel answered the call before ModemManager D-Bus caught up: show the answered call directly.
+                answered = next((c for c in self._told_calls if c["answered_at_ms"] is not None), None)
+                if answered is not None:
+                    call = answered
+                    ringing = False
         else:
             call = None
-        if call is None and self.controller.call_active and self._own_picture.rings:
-            # Answered, and the kernel is about to say so.
+        if (
+            call is None
+            and (ringing or self.controller.call_active)
+            and getattr(self._own_picture, "shows_call", self._own_picture.rings)
+        ):
+            # ModemManager and kernel momentarily disagreed on Answer or Hang up; keep the current call picture instead of flashing the clock.
             return
         self._own_picture.show(ringing=ringing, call=call, dark=self._dark)
         self.controller.on_neutral_ring_screen(call["modem_call"] if self._own_picture.rings else None)

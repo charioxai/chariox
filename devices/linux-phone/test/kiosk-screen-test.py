@@ -2715,6 +2715,66 @@ class PageHangRecoveryTest(unittest.TestCase):
         self.assertIsNone(ctrl.page_hung_since)
         self.assertFalse(ctrl.needs_page_restart(10.0))
 
+    def test_locked_page_lit_recovery_clears_hang_flag(self):
+        ctrl, _ = self._make()
+        ctrl.set_initial_lock(True, True, 0.0)
+        ctrl.on_page_shows((True, False), 0.1)
+        ctrl.on_page_lit(False, 0.1)
+        ctrl.on_call_waits(True, 1.0)
+        ctrl.on_call_state(True, False, 1.0)
+        ctrl.on_cover_release_timeout(1.0 + ks.NEUTRAL_AFTER_SECS)
+        self.assertIsNotNone(ctrl.page_hung_since)
+        ctrl.on_call_waits(False, 2.0)
+        ctrl.on_call_state(False, False, 2.0)
+        # Page recovers and lights its lock screen (same (True, False) report, lit flips True).
+        ctrl.on_page_lit(True, 2.5)
+        self.assertIsNone(ctrl.page_hung_since)
+        self.assertFalse(ctrl.needs_page_restart(20.0))
+
+    def test_show_neutral_does_not_flash_clock_when_kernel_beats_dbus(self):
+        shown = []
+
+        class FakeOwnPicture:
+            def __init__(self):
+                self.rings = False
+                self.shows_call = False
+                self._shown = None
+
+            def show(self, *, ringing, call, dark):
+                screen = "locked" if call is None else ("ringing" if ringing else "answered")
+                self._shown = (screen, call, dark, (412, 869))
+                self.rings = screen == "ringing"
+                self.shows_call = screen in ("ringing", "answered")
+                shown.append((screen, call["id"] if call else None))
+
+        guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+        guard._own_picture = FakeOwnPicture()
+        guard._dark = False
+        guard._told_calls = []
+        guard.controller, _ = self._make()
+        ringing_call = {"id": "c1", "modem_call": "0", "name": "Chariox Test", "number": "", "card": "Incoming call", "answered_at_ms": None}
+        answered_call = {**ringing_call, "card": None, "answered_at_ms": 1700000000000}
+
+        # 1. Ringing call shown.
+        guard._told_calls = [ringing_call]
+        guard.controller.ringing_in = True
+        guard.controller.call_active = False
+        guard._show_neutral(True)
+        self.assertEqual(shown[-1], ("ringing", "c1"))
+
+        # 2. Answer: kernel datagram arrives BEFORE ModemManager State=4 (ringing_in still True, call_active still False).
+        guard._told_calls = [answered_call]
+        guard._show_neutral(True)
+        self.assertEqual(shown[-1], ("answered", "c1"), "kernel-first Answer must transition directly to answered, never flash locked")
+
+        # 3. Hang up: kernel empty list arrives BEFORE ModemManager State=7 (call_active still True).
+        guard.controller.ringing_in = False
+        guard.controller.call_active = True
+        guard._told_calls = []
+        before_len = len(shown)
+        guard._show_neutral(False)
+        self.assertEqual(len(shown), before_len, "kernel-first Hang up must keep call picture until D-Bus ends call, never flash locked")
+
 
 if __name__ == "__main__":
     unittest.main()

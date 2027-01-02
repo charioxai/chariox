@@ -76,6 +76,10 @@ class OwnPicture:
     def rings(self):
         return bool(self._shown) and self._shown[0] == "ringing"
 
+    @property
+    def shows_call(self):
+        return bool(self._shown) and self._shown[0] in ("ringing", "answered")
+
     def show(self, *, ringing, call, dark):
         """`call` is the kernel's word on the call (docs/DEVICE_SERVICE_V1.md, section 7), or None before it came."""
         # Nobody may see a ringing call that they can neither take nor refuse: until the kernel has said that a card waits for
