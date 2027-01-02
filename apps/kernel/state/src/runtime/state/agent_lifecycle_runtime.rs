@@ -2821,12 +2821,27 @@ impl KernelRuntimeState {
         self.record_task_transition_notices(blocked.into_iter().chain(changed));
         self.move_unanswerable_decisions_up().await;
         let store = self.owned.durable_state_store.clone();
-        let tasks = tokio::task::spawn_blocking(move || store.agent_tasks_to_sweep())
-            .await
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "agent.lifecycle",
-                message: format!("agent lifecycle sweep post-commit task list failed: {error}"),
-            })??;
+        let (tasks, deleted_blocked_agents) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<AgentTaskExecution>, std::collections::BTreeSet<String>), DaemonError> {
+                let tasks = store.agent_tasks_to_sweep()?;
+                let mut deleted = std::collections::BTreeSet::new();
+                for task in &tasks {
+                    if task.state == ExecutionState::Blocked
+                        && store
+                            .agent_deletion_recorded(&task.agent_id)
+                            .unwrap_or(false)
+                    {
+                        deleted.insert(task.agent_id.clone());
+                    }
+                }
+                Ok((tasks, deleted))
+            },
+        )
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "agent.lifecycle",
+            message: format!("agent lifecycle sweep post-commit task list failed: {error}"),
+        })??;
         self.owned
             .human_control_task_waits
             .lock()
@@ -2855,11 +2870,7 @@ impl KernelRuntimeState {
                     .is_some_and(|stop| stop.prompt_id == task.prompt_id)
             });
             let agent_ended = !session_live
-                || self
-                    .owned
-                    .durable_state_store
-                    .agent_deletion_recorded(&task.agent_id)
-                    .unwrap_or(false)
+                || deleted_blocked_agents.contains(&task.agent_id)
                 || (agent.as_ref().is_some_and(|agent| agent.archived()) && !usage_limit_stopped);
             if agent_ended {
                 // An ended Room or deleted/archived agent cannot answer its blocked questions;
@@ -2891,11 +2902,15 @@ impl KernelRuntimeState {
         // A delivery submits or steers a turn and projects the whole Room, which
         // grows with the Room: each recipient's runs in its own work, so a Room of
         // many agents never holds this sweep past its cadence.
-        for (room, agent) in self
-            .owned
-            .durable_state_store
-            .agent_pending_inbox_recipients()?
-        {
+        let store = self.owned.durable_state_store.clone();
+        let pending_recipients =
+            tokio::task::spawn_blocking(move || store.agent_pending_inbox_recipients())
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "agent.lifecycle",
+                    message: format!("agent pending inbox recipients read failed: {error}"),
+                })??;
+        for (room, agent) in pending_recipients {
             if self.owned.session_store.get_session(&room).is_err() {
                 continue;
             }

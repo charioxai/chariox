@@ -2048,7 +2048,7 @@ async fn row2841_concurrent_rename_and_turn_end_during_disk_wait_stay_consistent
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn row2841_pinned_durable_connection_does_not_starve_tokio_workers_during_maintenance_and_reads(
 ) {
     let worktree = crate::test_support::TestWorktree::new("row2841-pinned-conn-2worker");

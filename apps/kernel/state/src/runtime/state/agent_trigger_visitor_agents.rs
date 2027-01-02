@@ -402,23 +402,39 @@ impl KernelRuntimeState {
     /// Puts away the agents of every trigger that is gone, with their folders: nobody can write to
     /// them or read their answers any more. One at work finishes first; a later pass takes it.
     pub async fn end_agents_of_gone_triggers(&self) -> Result<(), DaemonError> {
-        let store = &self.owned.durable_state_store;
-        for (session_id, trigger_id) in store.triggers_with_visitor_agents()? {
-            let Ok(session) = self.owned.session_store.get_session(&session_id) else {
-                continue;
-            };
-            let mut triggers = session.agent_triggers().iter();
-            if triggers.any(|trigger| trigger.id() == trigger_id) {
-                continue;
-            }
-            for (agent_id, current) in store.every_visitor_agent(&session_id, &trigger_id)? {
-                if !current && !VisitorPlace::of(&session_id, &agent_id).exists() {
-                    continue;
+        let state = self.clone();
+        let to_end =
+            tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>, DaemonError> {
+                let store = &state.owned.durable_state_store;
+                let mut to_end = Vec::new();
+                for (session_id, trigger_id) in store.triggers_with_visitor_agents()? {
+                    let Ok(session) = state.owned.session_store.get_session(&session_id) else {
+                        continue;
+                    };
+                    let mut triggers = session.agent_triggers().iter();
+                    if triggers.any(|trigger| trigger.id() == trigger_id) {
+                        continue;
+                    }
+                    for (agent_id, current) in
+                        store.every_visitor_agent(&session_id, &trigger_id)?
+                    {
+                        if !current && !VisitorPlace::of(&session_id, &agent_id).exists() {
+                            continue;
+                        }
+                        to_end.push((session_id.clone(), agent_id));
+                    }
                 }
-                if let Err(error) = self.end_visitor_agent(&session_id, &agent_id).await {
-                    tracing::warn!(%error, session_id, agent_id,
-                        "the agent of a deleted trigger's visitor is put away in the next pass");
-                }
+                Ok(to_end)
+            })
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "agent.lifecycle",
+                message: format!("gone trigger visitor scan failed: {error}"),
+            })??;
+        for (session_id, agent_id) in to_end {
+            if let Err(error) = self.end_visitor_agent(&session_id, &agent_id).await {
+                tracing::warn!(%error, session_id, agent_id,
+                    "the agent of a deleted trigger's visitor is put away in the next pass");
             }
         }
         Ok(())
