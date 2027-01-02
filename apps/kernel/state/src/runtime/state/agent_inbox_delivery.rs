@@ -560,14 +560,43 @@ impl KernelRuntimeState {
                 self.defer_inbox_steer(room, agent, event.sequence)?;
                 return Ok(InboxDeliveryOutcome::Settled);
             }
-            let through = batch.last().map_or(event.sequence, |last| last.sequence);
             let attachment = self.ensure_agent_message_attachment(room, &target)?;
+            let mut wake =
+                self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
+            // Admit only what fits in this turn's inline wake: trailing events past the inline
+            // budget stay pending so the next turn delivers them instead of hiding them behind
+            // a one-turn pointer as `accepted`.
+            if !batch.is_empty() {
+                let shown_set: std::collections::BTreeSet<u64> =
+                    wake.shown.iter().copied().collect();
+                let keep_len = if shown_set.is_empty() {
+                    0
+                } else {
+                    batch
+                        .iter()
+                        .take_while(|row| shown_set.contains(&row.sequence))
+                        .count()
+                };
+                if keep_len < batch.len() {
+                    batch.truncate(keep_len);
+                    wake = self.wake_batch(
+                        room,
+                        agent,
+                        &event,
+                        &batch,
+                        work.as_deref(),
+                        &tasks,
+                        None,
+                    )?;
+                }
+            }
+            let through = batch.last().map_or(event.sequence, |last| last.sequence);
             let WakeBatch {
                 mut text,
                 shown,
                 workflow,
                 for_a_guest,
-            } = self.wake_batch(room, agent, &event, &batch, work.as_deref(), &tasks, None)?;
+            } = wake;
             let workflow_attachment = workflow.as_ref().map(|(run, _)| {
                 crate::scheduler::runtime::workflow_prompt_source_attachment_id(run)
             });

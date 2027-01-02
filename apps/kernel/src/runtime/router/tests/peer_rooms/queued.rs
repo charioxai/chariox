@@ -16,14 +16,12 @@ async fn spawn_idle(rooms: &Rooms) -> crate::agent::AgentInstance {
     )
 }
 
-/// An idle agent that something will wake: its task is parked on a timer and it runs no turn, as
-/// after `events.yield`. A message that is not urgent waits for that next turn. (An idle agent with
-/// nothing armed has none coming, so the same message starts its turn: see
-/// `a_message_to_an_idle_agent_with_nothing_armed_starts_its_turn`.) The task is made in the durable
-/// store alone, so the session state the budget test reads holds no turn of the agent.
+/// An idle agent parked on a timer (resting, with no running turn), as after `events.yield`.
+/// A normal message starts this resting agent while keeping its timer intact.
 async fn spawn_waiting(rooms: &Rooms) -> crate::agent::AgentInstance {
     use crate::durable_state::agent_lifecycle::Operation;
     let agent = spawn_idle(rooms).await;
+    let now = crate::session::unix_epoch_ms();
     rooms
         .app
         .lock()
@@ -35,10 +33,47 @@ async fn spawn_waiting(rooms: &Rooms) -> crate::agent::AgentInstance {
             agent: agent.id().into(),
             prompt: "armed-turn".into(),
             run: None,
-            now: crate::session::unix_epoch_ms(),
+            now,
         })
         .expect("the agent has a task");
     rooms.park_on_timer(&rooms.peer_room, agent.id()).await;
+    rooms
+        .app
+        .lock()
+        .await
+        .durable_state_store()
+        .agent_lifecycle(Operation::Settle {
+            room: rooms.peer_room.clone(),
+            agent: agent.id().into(),
+            prompt: "armed-turn".into(),
+            run: "run".into(),
+            has_answer: true,
+            cancelled: false,
+            now,
+        })
+        .expect("settling yielded timer turn parks the task in Waiting");
+    agent
+}
+
+/// An agent with an unsettled working durable task (so normal messages queue for its next turn),
+/// without adding a turn to the session state read by the size-budget test.
+async fn spawn_busy(rooms: &Rooms) -> crate::agent::AgentInstance {
+    use crate::durable_state::agent_lifecycle::Operation;
+    let agent = spawn_idle(rooms).await;
+    rooms
+        .app
+        .lock()
+        .await
+        .durable_state_store()
+        .agent_lifecycle(Operation::Begin {
+            owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            room: rooms.peer_room.clone(),
+            agent: agent.id().into(),
+            prompt: "working-turn".into(),
+            run: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .expect("the agent has a working task");
     agent
 }
 
@@ -75,10 +110,10 @@ async fn states(rooms: &Rooms, agent: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_message_to_an_idle_agent_queues_and_starts_no_turn() {
-    run_peer_test("queued-idle", || async {
+fn a_message_to_a_busy_agent_queues_and_starts_no_turn() {
+    run_peer_test("queued-busy", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         let sent = send_to(&rooms, "idle", serde_json::json!({})).await;
         assert_eq!(sent["status"], "queued");
         assert_eq!(sent["note"], QUEUED_NOTE);
@@ -111,7 +146,7 @@ fn a_message_to_an_idle_agent_with_nothing_armed_starts_its_turn() {
         assert_eq!(sent["status"], "starting");
         assert_eq!(
             sent["note"],
-            "idle was idle with nothing armed, so this message starts its turn now; no urgent flag needed"
+            "idle was resting, so this message starts its turn now; no urgent flag needed"
         );
         assert!(
             rooms
@@ -209,7 +244,7 @@ fn an_urgent_message_to_an_idle_agent_starts_its_turn() {
 fn the_person_cancels_a_queued_message_from_the_queue() {
     run_peer_test("queued-person-cancel", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         send_to(&rooms, "idle", serde_json::json!({})).await;
         let id = stripe(&rooms).await[0].id.clone();
         let cancelled = rooms
@@ -239,7 +274,7 @@ fn the_person_cancels_a_queued_message_from_the_queue() {
 fn the_person_sends_a_queued_message_now_and_the_turn_starts() {
     run_peer_test("queued-person-send", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         send_to(&rooms, "idle", serde_json::json!({})).await;
         let id = stripe(&rooms).await[0].id.clone();
         rooms
@@ -267,7 +302,7 @@ fn the_person_sends_a_queued_message_now_and_the_turn_starts() {
 fn the_sender_promotes_its_queued_message_in_place_and_it_is_delivered_once() {
     run_peer_test("queued-promote", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         let sent = send_to(&rooms, "idle", serde_json::json!({})).await;
         let promoted = rooms.promote(sent["message_id"].as_str().unwrap()).await;
         assert_eq!(promoted["status"], "promoted");
@@ -292,7 +327,7 @@ fn the_sender_promotes_its_queued_message_in_place_and_it_is_delivered_once() {
 fn sending_the_same_key_again_as_urgent_promotes_the_queued_message() {
     run_peer_test("queued-resend-urgent", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         let key = serde_json::json!({"idempotency_key": "notes-1"});
         let queued = send_to(&rooms, "idle", key.clone()).await;
         let plain = send_to(&rooms, "idle", key).await;
@@ -319,9 +354,9 @@ fn sending_the_same_key_again_as_urgent_promotes_the_queued_message() {
 fn an_urgent_resend_of_a_message_already_read_says_it_was_delivered() {
     run_peer_test("queued-resend-after-read", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        // Its message waits for the armed turn. An agent with nothing armed gets its turn started
+        // Its message waits for the running task. An agent with nothing armed gets its turn started
         // at once, and that delivery refuses an acknowledgement while it is being submitted.
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         let key = serde_json::json!({"idempotency_key": "notes-2"});
         let queued = send_to(&rooms, "idle", key).await;
         // The recipient read and acknowledged it in a turn that gave it no prompt of its own.
@@ -355,7 +390,7 @@ fn an_urgent_resend_of_a_message_already_read_says_it_was_delivered() {
 fn only_the_sender_promotes_a_queued_message() {
     run_peer_test("queued-promote-sender-only", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         let sent = send_to(&rooms, "idle", serde_json::json!({})).await;
         let (stranger_token, _) = {
             let mut app = rooms.app.lock().await;
@@ -393,7 +428,7 @@ fn only_the_sender_promotes_a_queued_message() {
 fn a_promotion_after_the_person_cancelled_says_so() {
     run_peer_test("queued-promote-after-cancel", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         let sent = send_to(&rooms, "idle", serde_json::json!({})).await;
         let id = stripe(&rooms).await[0].id.clone();
         rooms
@@ -470,7 +505,7 @@ async fn send_long_messages(rooms: &Rooms, first: usize, count: usize) {
 fn many_long_queued_messages_keep_the_session_state_small() {
     run_peer_test("queued-bounded", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         let (state_empty, _) = session_state(&rooms, "cmd-queued-empty").await;
         let attach_empty = attach_view_size(&rooms, "perf-budget-empty").await;
 
@@ -732,7 +767,7 @@ fn receipt_unconfirmed_inline_message_keeps_a_lost_local_ack_unconfirmed() {
 fn receipt_explicit_read_before_ack_is_delivered_on_local_urgent_resend() {
     run_peer_test("receipt-explicit-local", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let idle = spawn_waiting(&rooms).await;
+        let idle = spawn_busy(&rooms).await;
         let sent = send_to(
             &rooms,
             "idle",
@@ -779,7 +814,7 @@ fn receipt_explicit_read_before_ack_is_delivered_on_local_urgent_resend() {
 fn receipt_explicit_promotions_report_failed_and_blocked_deliveries() {
     run_peer_test("receipt-terminal-promotions", || async {
         let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
-        let _idle = spawn_waiting(&rooms).await;
+        let _idle = spawn_busy(&rooms).await;
         for (state, expected) in [("failed", "undelivered"), ("blocked", "queued")] {
             let sent = send_to(&rooms, "idle", serde_json::json!({"idempotency_key":state})).await;
             let sequence = sent["sequence"].as_u64().unwrap();
@@ -1813,6 +1848,804 @@ fn row2987_promoted_nonurgent_message_emits_arrival_notice_once_delivered() {
                 notices.len(),
                 1,
                 "sender must receive exactly one message_delivered for promoted seq {seq}: {sender_inbox:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn row_3234_old_blocked_task_starts_on_quiet_message_while_question_limit_and_stop_hold() {
+    use crate::agent::{UsageLimitStop, UsageLimitStopState};
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    run_peer_test("row3234-old-blocked-and-counters", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let now = crate::session::unix_epoch_ms();
+
+        // 1. Idle agent with an old stale Blocked task (interrupted turn / old quota, no open
+        // owner question and no active usage limit), nothing armed: one quiet message MUST start
+        // its turn immediately.
+        let stale_blocked = {
+            let mut app = rooms.app.lock().await;
+            let agent = spawn_with_level(
+                &mut app,
+                &rooms.peer_room,
+                "oldblocked",
+                AgentPermissionLevel::Yolo,
+            );
+            let store = app.durable_state_store();
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: rooms.peer_room.clone(),
+                    agent: agent.id().into(),
+                    prompt: "stale-blocked-task".into(),
+                    run: None,
+                    now: now.saturating_sub(86_400_000),
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Block {
+                    task: "stale-blocked-task".into(),
+                    prompt: "stale-blocked-task".into(),
+                    reason: "old turn ended before work finished".into(),
+                })
+                .unwrap();
+            agent
+        };
+        assert!(
+            rooms
+                .router
+                .runtime_state
+                .owned
+                .agent_is_resting_for_message(&rooms.peer_room, stale_blocked.id())
+                .unwrap(),
+            "an old stale Blocked task with no owner question or active limit must not hold the agent"
+        );
+        let sent_stale = send_to(
+            &rooms,
+            "oldblocked",
+            serde_json::json!({"message": "wake-past-old-blocked-3234"}),
+        )
+        .await;
+        assert_eq!(
+            sent_stale["status"], "starting",
+            "quiet message must start an idle agent with an old stale Blocked task: {sent_stale}"
+        );
+        assert!(
+            rooms
+                .wait_for_message_delivery(&rooms.peer_room, stale_blocked.id())
+                .await,
+            "quiet message must be delivered to agent with old stale Blocked task"
+        );
+
+        // 2. Counter-test A: a present question to the owner (`BlockForQuestion`) keeps holding.
+        let with_question = {
+            let mut app = rooms.app.lock().await;
+            let agent = spawn_with_level(
+                &mut app,
+                &rooms.peer_room,
+                "askhold",
+                AgentPermissionLevel::Yolo,
+            );
+            let store = app.durable_state_store();
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: rooms.peer_room.clone(),
+                    agent: agent.id().into(),
+                    prompt: "open-question-task".into(),
+                    run: None,
+                    now,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::BlockForQuestion {
+                    task: "open-question-task".into(),
+                    prompt: "open-question-task".into(),
+                    reason: "Need owner approval for step?".into(),
+                    reply: None,
+                })
+                .unwrap();
+            agent
+        };
+        assert!(
+            !rooms
+                .router
+                .runtime_state
+                .owned
+                .agent_is_resting_for_message(&rooms.peer_room, with_question.id())
+                .unwrap(),
+            "a present question to the owner must keep holding the agent"
+        );
+        let sent_q = send_to(
+            &rooms,
+            "askhold",
+            serde_json::json!({"message": "hold-behind-owner-question"}),
+        )
+        .await;
+        assert_eq!(
+            sent_q["status"], "queued",
+            "quiet message must stay queued while a present owner question is open: {sent_q}"
+        );
+        assert!(
+            !rooms
+                .message_was_delivered(&rooms.peer_room, with_question.id())
+                .await
+        );
+        {
+            let app = rooms.app.lock().await;
+            let q_task = app
+                .durable_state_store()
+                .agent_task("open-question-task")
+                .unwrap()
+                .expect("question task exists");
+            assert_eq!(q_task.state, ExecutionState::Blocked);
+        }
+
+        // 3. Counter-test B: an active provider usage limit still running keeps holding.
+        let with_limit = {
+            let mut app = rooms.app.lock().await;
+            let mut agent = spawn_with_level(
+                &mut app,
+                &rooms.peer_room,
+                "limithold",
+                AgentPermissionLevel::Yolo,
+            );
+            agent.set_usage_limit_stop(Some(UsageLimitStop {
+                prompt_id: "limited-turn".into(),
+                provider: agent.provider().to_string(),
+                account_profile: agent.provider_account_profile().to_string(),
+                account_label: "default".into(),
+                stopped_at_ms: now,
+                resumes_at_ms: Some(now + 3_600_000),
+                refused: 0,
+                state: UsageLimitStopState::Armed {
+                    at_ms: now + 3_600_000,
+                },
+            }));
+            app.agents_mut().restore_agent(agent.clone());
+            agent
+        };
+        assert!(
+            !rooms
+                .router
+                .runtime_state
+                .owned
+                .agent_is_resting_for_message(&rooms.peer_room, with_limit.id())
+                .unwrap(),
+            "an active usage limit must hold quiet messages"
+        );
+        let sent_limit = send_to(
+            &rooms,
+            "limithold",
+            serde_json::json!({"message": "hold-behind-usage-limit"}),
+        )
+        .await;
+        assert_eq!(
+            sent_limit["status"], "queued",
+            "quiet message must stay queued while usage limit is active: {sent_limit}"
+        );
+        assert_eq!(sent_limit["held"], true);
+        assert!(
+            !rooms
+                .message_was_delivered(&rooms.peer_room, with_limit.id())
+                .await
+        );
+
+        // 4. Counter-test C: an agent the owner stopped stays stopped.
+        let stopped = {
+            let mut app = rooms.app.lock().await;
+            let agent = spawn_with_level(
+                &mut app,
+                &rooms.peer_room,
+                "stopped3234",
+                AgentPermissionLevel::Yolo,
+            );
+            running_turn(&mut app, &rooms.peer_room, agent.id());
+            agent
+        };
+        rooms.owner_stop(&rooms.peer_room, stopped.id()).await;
+        match rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, stopped.id(), true)
+            .await
+        {
+            Ok(()) | Err(DaemonError::NoActivePrompt { .. }) => {}
+            Err(error) => panic!("the cancelled turn settles: {error}"),
+        }
+        let sent_stopped = send_to(
+            &rooms,
+            "stopped3234",
+            serde_json::json!({"message": "stay-stopped-3234"}),
+        )
+        .await;
+        assert_eq!(sent_stopped["status"], "queued");
+        assert_eq!(sent_stopped["held"], true);
+        assert!(
+            !rooms.turn_running(&rooms.peer_room, stopped.id()).await,
+            "owner-stopped agent must stay stopped"
+        );
+        assert!(
+            !rooms
+                .message_was_delivered(&rooms.peer_room, stopped.id())
+                .await
+        );
+    });
+}
+
+#[test]
+fn row_3234_resting_timer_and_program_waits_start_and_keep_waits_intact() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    run_peer_test("row3234-resting-waits", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let now = crate::session::unix_epoch_ms();
+
+        // 1. Resting agent with a scheduled timer: quiet message starts turn, timer stays scheduled.
+        let with_timer = spawn_waiting(&rooms).await;
+        let sent_timer = send_to(
+            &rooms,
+            "idle",
+            serde_json::json!({"message": "wake-resting-timer-3234"}),
+        )
+        .await;
+        assert_eq!(
+            sent_timer["status"], "starting",
+            "quiet message must start a resting agent waiting on a timer: {sent_timer}"
+        );
+        assert!(
+            rooms
+                .wait_for_message_delivery(&rooms.peer_room, with_timer.id())
+                .await
+        );
+        {
+            let app = rooms.app.lock().await;
+            let store = app.durable_state_store();
+            let timer_wake = store
+                .agent_wakes(Some(&rooms.peer_room), Some(with_timer.id()))
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == "timer-parked")
+                .expect("timer wake must remain");
+            assert_eq!(timer_wake.state, "scheduled");
+            let waiting_task = store.agent_task("armed-turn").unwrap().unwrap();
+            assert_eq!(waiting_task.state, ExecutionState::Waiting);
+        }
+
+        // 2. Resting agent with a running program wait: quiet message starts turn, process wait stays running.
+        let with_prog = {
+            let mut app = rooms.app.lock().await;
+            let agent = spawn_with_level(
+                &mut app,
+                &rooms.peer_room,
+                "progwait",
+                AgentPermissionLevel::Yolo,
+            );
+            let store = app.durable_state_store();
+            store
+                .agent_lifecycle(Operation::Begin {
+                    owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+                    room: rooms.peer_room.clone(),
+                    agent: agent.id().into(),
+                    prompt: "prog-task-3234".into(),
+                    run: None,
+                    now,
+                })
+                .unwrap();
+            let wake: crate::durable_state::agent_lifecycle::AgentWake =
+                serde_json::from_value(serde_json::json!({
+                    "id": "proc-3234", "task_id": "prog-task-3234", "room_id": rooms.peer_room,
+                    "agent_id": agent.id(), "registration_id": "completion-proc-3234",
+                    "kind": "process", "label": "long-compile", "state": "running",
+                    "created_at_ms": now, "verified_at_ms": now, "next_due_ms": null,
+                    "interval_ms": null, "command": ["sleep", "60"], "match_text": null,
+                    "matched_at_ms": null, "pid": 4242, "exit_code": null, "fire_count": 0,
+                    "missed_fires": 0, "last_fired_at_ms": null, "last_sequence": null,
+                    "last_delivery": null, "last_delivered_at_ms": null,
+                    "last_acknowledged_at_ms": null, "alerted_sequence": null
+                }))
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::CreateWake {
+                    task: "prog-task-3234".into(),
+                    prompt: "prog-task-3234".into(),
+                    wake,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Yield {
+                    task: "prog-task-3234".into(),
+                    prompt: "prog-task-3234".into(),
+                    registrations: vec!["completion-proc-3234".into()],
+                    cursor: 0,
+                    reason: "waiting for long-compile".into(),
+                    deadline: Some(now + 3_600_000),
+                    now,
+                })
+                .unwrap();
+            store
+                .agent_lifecycle(Operation::Settle {
+                    room: rooms.peer_room.clone(),
+                    agent: agent.id().into(),
+                    prompt: "prog-task-3234".into(),
+                    run: "run".into(),
+                    has_answer: true,
+                    cancelled: false,
+                    now,
+                })
+                .unwrap();
+            agent
+        };
+        let sent_prog = send_to(
+            &rooms,
+            "progwait",
+            serde_json::json!({"message": "wake-resting-prog-3234"}),
+        )
+        .await;
+        assert_eq!(
+            sent_prog["status"], "starting",
+            "quiet message must start a resting agent waiting on a program: {sent_prog}"
+        );
+        assert!(
+            rooms
+                .wait_for_message_delivery(&rooms.peer_room, with_prog.id())
+                .await
+        );
+        {
+            let app = rooms.app.lock().await;
+            let store = app.durable_state_store();
+            let proc_wake = store
+                .agent_wakes(Some(&rooms.peer_room), Some(with_prog.id()))
+                .unwrap()
+                .into_iter()
+                .find(|w| w.id == "proc-3234")
+                .expect("program wake must remain");
+            assert!(matches!(proc_wake.state.as_str(), "starting" | "running"));
+            let prog_task = store.agent_task("prog-task-3234").unwrap().unwrap();
+            assert_eq!(prog_task.state, ExecutionState::Waiting);
+        }
+    });
+}
+
+async fn wait_for_prompt_id(rooms: &Rooms, room: &str, agent: &str, prompt_id: &str) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let found = rooms
+                .app
+                .lock()
+                .await
+                .durable_state_store()
+                .agent_tasks(Some(room), Some(agent))
+                .unwrap()
+                .iter()
+                .any(|task| task.prompt_id == prompt_id);
+            if found {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[test]
+fn row_3234_ten_waiting_messages_deliver_in_one_turn_and_overflow_in_next_turn() {
+    run_peer_test("row3234-batch-and-overflow", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let peer_id = rooms.peer.id().to_string();
+
+        // 1. Row 2772 preserved: 10 waiting messages while a turn runs become ONE single turn once
+        // the running turn ends, NOT 10 turns; list_session_agents reports all 10 while queued.
+        let mut ten_seqs = Vec::new();
+        for i in 1..=10 {
+            let sent = send_to(
+                &rooms,
+                "peer",
+                serde_json::json!({"message": format!("batch-ten-msg-{i:02}")}),
+            )
+            .await;
+            assert_eq!(sent["status"], "queued", "msg {i} waits while peer runs");
+            ten_seqs.push(sent["sequence"].as_u64().unwrap());
+        }
+        let peer_token = {
+            let app = rooms.app.lock().await;
+            app.providers()
+                .get_run_for_agent(&rooms.peer_room, &peer_id)
+                .unwrap()
+                .runtime_mcp_auth_token()
+                .unwrap()
+                .to_owned()
+        };
+        let listed = rooms
+            .router
+            .runtime_state
+            .dispatch_authenticated_runtime_tool_call(
+                &peer_token,
+                "chariox.list_session_agents",
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        let peer_row = listed.payload["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == peer_id)
+            .expect("peer listed");
+        assert_eq!(
+            peer_row["queued_prompt_count"].as_u64(),
+            Some(10),
+            "list_session_agents must show all 10 waiting messages: {peer_row}"
+        );
+
+        // End the running turn -> turn-end sweep delivers all 10 in ONE single wake turn.
+        rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, &peer_id, false)
+            .await
+            .unwrap();
+        rooms
+            .router
+            .runtime_state
+            .deliver_agent_inbox_for_test(&rooms.peer_room, &peer_id)
+            .await
+            .unwrap();
+        assert!(
+            wait_for_prompt_id(
+                &rooms,
+                &rooms.peer_room,
+                &peer_id,
+                &format!("agent-event-{peer_id}-{}", ten_seqs[0]),
+            )
+            .await,
+            "turn-end delivery must start the wake turn for the 10 waiting messages"
+        );
+        let turn1_prompt = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&rooms.peer_room).unwrap();
+            session
+                .active_prompt_for_agent(&peer_id)
+                .expect("one wake turn active for all 10 messages")
+                .clone()
+        };
+        for i in 1..=10 {
+            let marker = format!("batch-ten-msg-{i:02}");
+            assert!(
+                turn1_prompt.prompt().contains(&marker),
+                "single wake turn must include {marker}"
+            );
+        }
+        {
+            let app = rooms.app.lock().await;
+            let store = app.durable_state_store();
+            let prompt_ids: std::collections::BTreeSet<_> = ten_seqs
+                .iter()
+                .map(|seq| {
+                    store
+                        .agent_inbox_event(*seq)
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .prompt_id
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                prompt_ids.len(),
+                1,
+                "all 10 waiting messages must share one turn, not 10: {prompt_ids:?}"
+            );
+        }
+
+        // 2. Overflow past the 18,000-char inline limit: while Turn 1 runs, queue 24 messages of
+        // ~1,200 chars each (~28,800 chars). Only what fits in Turn 2 is admitted; overflow stays
+        // `pending` (not prematurely marked `accepted` behind a pointer) and arrives in Turn 3.
+        let mut overflow_seqs = Vec::new();
+        let pad = "x".repeat(1_150);
+        for i in 1..=24 {
+            let sent = send_to(
+                &rooms,
+                "peer",
+                serde_json::json!({"message": format!("overflow-msg-{i:02}:{pad}")}),
+            )
+            .await;
+            assert_eq!(sent["status"], "queued", "overflow msg {i} waits");
+            overflow_seqs.push(sent["sequence"].as_u64().unwrap());
+        }
+        // Finish Turn 1 -> deliver Turn 2 (first chunk up to 18k limit).
+        rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, &peer_id, false)
+            .await
+            .unwrap();
+        rooms
+            .router
+            .runtime_state
+            .deliver_agent_inbox_for_test(&rooms.peer_room, &peer_id)
+            .await
+            .unwrap();
+        assert!(
+            wait_for_prompt_id(
+                &rooms,
+                &rooms.peer_room,
+                &peer_id,
+                &format!("agent-event-{peer_id}-{}", overflow_seqs[0]),
+            )
+            .await,
+            "Turn 2 must start with the first chunk of overflow messages"
+        );
+        let turn2_text = {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&rooms.peer_room).unwrap();
+            session
+                .active_prompt_for_agent(&peer_id)
+                .expect("Turn 2 active")
+                .prompt()
+                .to_string()
+        };
+        let (admitted_in_turn2, still_pending_after_turn2): (Vec<u64>, Vec<u64>) = {
+            let app = rooms.app.lock().await;
+            let store = app.durable_state_store();
+            let mut admitted = Vec::new();
+            let mut pending = Vec::new();
+            for seq in &overflow_seqs {
+                let (ev, _) = store.agent_inbox_event(*seq).unwrap().unwrap();
+                if ev.state == "pending" {
+                    assert!(
+                        !ev.urgent,
+                        "unshown overflow seq {seq} must stay non-urgent so it does not steer Turn 2"
+                    );
+                    pending.push(*seq);
+                } else {
+                    admitted.push(*seq);
+                }
+            }
+            (admitted, pending)
+        };
+        assert!(
+            !admitted_in_turn2.is_empty() && !still_pending_after_turn2.is_empty(),
+            "Turn 2 must admit only the inline prefix and leave overflow pending (admitted={}, pending={})",
+            admitted_in_turn2.len(),
+            still_pending_after_turn2.len()
+        );
+        assert!(
+            turn2_text.contains("overflow-msg-01:"),
+            "Turn 2 must include the first overflow message"
+        );
+        let notice = rooms
+            .router
+            .runtime_state
+            .owned
+            .queued_messages_notice(&rooms.peer_room, &peer_id)
+            .unwrap()
+            .expect("queued_messages_notice must still name overflow messages left pending");
+        assert!(
+            notice.contains("queued for this turn"),
+            "notice must tell the agent overflow messages remain: {notice}"
+        );
+
+        // Finish Turn 2 -> deliver remaining overflow across subsequent turn(s) until zero remain.
+        let mut delivered_texts = vec![turn2_text];
+        for _ in 0..4 {
+            let next_pending_seq = {
+                let app = rooms.app.lock().await;
+                let store = app.durable_state_store();
+                overflow_seqs.iter().copied().find(|seq| {
+                    store.agent_inbox_event(*seq).unwrap().unwrap().0.state == "pending"
+                })
+            };
+            let Some(next_seq) = next_pending_seq else {
+                break;
+            };
+            rooms
+                .router
+                .runtime_state
+                .end_agent_turn_for_tests(&rooms.peer_room, &peer_id, false)
+                .await
+                .unwrap();
+            rooms
+                .router
+                .runtime_state
+                .deliver_agent_inbox_for_test(&rooms.peer_room, &peer_id)
+                .await
+                .unwrap();
+            assert!(
+                wait_for_prompt_id(
+                    &rooms,
+                    &rooms.peer_room,
+                    &peer_id,
+                    &format!("agent-event-{peer_id}-{next_seq}"),
+                )
+                .await,
+                "remaining overflow starting at seq {next_seq} must start its turn"
+            );
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&rooms.peer_room).unwrap();
+            if let Some(active) = session.active_prompt_for_agent(&peer_id) {
+                delivered_texts.push(active.prompt().to_string());
+            }
+        }
+        assert!(
+            delivered_texts.len() >= 2,
+            "overflow messages must span at least two turns: {}",
+            delivered_texts.len()
+        );
+        for i in 1..=24 {
+            let marker = format!("overflow-msg-{i:02}:");
+            let count = delivered_texts
+                .iter()
+                .filter(|text| text.contains(&marker))
+                .count();
+            assert_eq!(
+                count, 1,
+                "every overflow message ({marker}) must be delivered exactly once across turns"
+            );
+        }
+    });
+}
+
+#[test]
+fn row_3234_waiting_message_keeps_attachments_and_urgent_wake_precedes_old_long_message() {
+    run_peer_test("row3234-attachments-and-priority", || async {
+        let rooms = Rooms::new(AgentPermissionLevel::Yolo, AgentPermissionLevel::Yolo);
+        let peer_id = rooms.peer.id().to_string();
+
+        // 1. A quiet message with an attachment arrives while a turn runs; when the turn ends,
+        // the wake turn carries both the message text and its materialized attachment.
+        let sent_att = send_to(
+            &rooms,
+            "peer",
+            serde_json::json!({
+                "message": "check attached note",
+                "attachments": [{
+                    "url": "data:text/plain;base64,aGVsbG8gd29ybGQ=",
+                    "mime": "text/plain",
+                    "filename": "note.txt"
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(sent_att["status"], "queued");
+        rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, &peer_id, false)
+            .await
+            .unwrap();
+        rooms
+            .router
+            .runtime_state
+            .deliver_agent_inbox_for_test(&rooms.peer_room, &peer_id)
+            .await
+            .unwrap();
+        assert!(
+            rooms
+                .wait_for_message_delivery(&rooms.peer_room, &peer_id)
+                .await,
+            "waiting message with attachment must start its turn"
+        );
+        {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&rooms.peer_room).unwrap();
+            let active = session
+                .active_prompt_for_agent(&peer_id)
+                .expect("wake prompt active");
+            assert!(active.prompt().contains("check attached note"));
+            assert!(
+                !active.attachments().is_empty(),
+                "waiting message attachment must reach the agent's prompt"
+            );
+        }
+
+        // 2. While a turn runs, an old long waiting message (15,000 chars) arrives, then an urgent
+        // message is already pending at the front when the turn ends: the urgent wake runs first
+        // (not pushed behind the old long message), and the old long message runs on the next turn.
+        let long_old = format!("old-long-waiting:{}", "z".repeat(15_000));
+        let sent_long = send_to(&rooms, "peer", serde_json::json!({"message": long_old})).await;
+        assert_eq!(sent_long["status"], "queued");
+        let long_seq = sent_long["sequence"].as_u64().unwrap();
+        // Inject a pending timer wake after the long waiting message so both sit pending when
+        // the running turn ends.
+        let wake_seq = {
+            let app = rooms.app.lock().await;
+            let crate::durable_state::agent_lifecycle::Outcome::Event(ev) = app
+                .durable_state_store()
+                .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Occur(
+                    crate::durable_state::agent_lifecycle::occurrence(
+                        &rooms.peer_room,
+                        &peer_id,
+                        "timer-urgent-3234",
+                        "timer-urgent-3234-fire",
+                        "timer_fired",
+                        serde_json::json!({"label": "urgent-timer-reason"}),
+                    ),
+                ))
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            ev.sequence
+        };
+        assert!(wake_seq > long_seq);
+
+        rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, &peer_id, false)
+            .await
+            .unwrap();
+        rooms
+            .router
+            .runtime_state
+            .deliver_agent_inbox_for_test(&rooms.peer_room, &peer_id)
+            .await
+            .unwrap();
+        assert!(
+            wait_for_prompt_id(
+                &rooms,
+                &rooms.peer_room,
+                &peer_id,
+                &format!("agent-event-{peer_id}-{wake_seq}"),
+            )
+            .await,
+            "timer wake must run first"
+        );
+        {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&rooms.peer_room).unwrap();
+            let active = session
+                .active_prompt_for_agent(&peer_id)
+                .expect("timer wake turn active");
+            assert!(
+                active.prompt().contains("urgent-timer-reason"),
+                "timer wake reason must not be pushed behind an older long waiting message: {}",
+                active.prompt()
+            );
+            let (long_row, _) = app
+                .durable_state_store()
+                .agent_inbox_event(long_seq)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                long_row.state, "pending",
+                "older long waiting message stays pending for the following turn"
+            );
+        }
+        // Finish the timer wake turn -> the older long waiting message delivers immediately next.
+        rooms
+            .router
+            .runtime_state
+            .end_agent_turn_for_tests(&rooms.peer_room, &peer_id, false)
+            .await
+            .unwrap();
+        rooms
+            .router
+            .runtime_state
+            .deliver_agent_inbox_for_test(&rooms.peer_room, &peer_id)
+            .await
+            .unwrap();
+        assert!(
+            wait_for_prompt_id(
+                &rooms,
+                &rooms.peer_room,
+                &peer_id,
+                &format!("agent-event-{peer_id}-{long_seq}"),
+            )
+            .await,
+            "older long waiting message must start its own turn right after the timer wake"
+        );
+        {
+            let app = rooms.app.lock().await;
+            let session = app.sessions().get_session(&rooms.peer_room).unwrap();
+            let active = session
+                .active_prompt_for_agent(&peer_id)
+                .expect("long waiting message turn active");
+            assert!(
+                active.prompt().contains("old-long-waiting:"),
+                "older long waiting message must arrive on the following turn"
             );
         }
     });

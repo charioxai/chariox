@@ -1448,6 +1448,24 @@ impl DurableKernelStateStore {
         })
         .collect()
     }
+    /// How many non-urgent unread messages are currently waiting for `agent`'s next turn.
+    pub fn agent_queued_message_count(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<usize, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.queued_message_count")?;
+        let count: i64 = db
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence)"
+                ),
+                params![room, agent],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        Ok(count.max(0) as usize)
+    }
     /// Urgent steering is separate from FIFO idle wake admission. Only an in-flight
     /// (`submitting`) or unconfirmed (`uncertain`) attempt blocks subsequent urgent delivery;
     /// a quarantined `blocked` old delivery must not swallow new urgent work.
@@ -1521,9 +1539,15 @@ impl DurableKernelStateStore {
         start_failures::get(&tx, sequence)
     }
     /// Pending inbox rows, rather than task existence, own periodic delivery retries.
+    /// Includes unread waiting non-urgent messages so turn-end sweeps start their turn once the
+    /// agent rests instead of stranding them until an unrelated urgent wake arrives.
     pub fn agent_pending_inbox_recipients(&self) -> Result<Vec<(String, String)>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.pending_recipients")?;
-        let mut q = db.prepare(&format!("SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND {WAKE_KIND} ORDER BY room_id,agent_id")).map_err(sql)?;
+        let mut q = db
+            .prepare(&format!(
+                "SELECT DISTINCT room_id,agent_id FROM agent_inbox WHERE room_id>'' AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND json_extract(payload,'$.state')='pending' AND (({WAKE_KIND} AND NOT ({QUEUED_MESSAGE})) OR ({QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence))) ORDER BY room_id,agent_id"
+            ))
+            .map_err(sql)?;
         let rows = q
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(sql)?;

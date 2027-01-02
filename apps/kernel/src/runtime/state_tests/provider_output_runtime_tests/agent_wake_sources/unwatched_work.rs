@@ -195,8 +195,10 @@ async fn cell_1_a_background_command_left_running_at_turn_end_is_adopted_as_a_pr
             .owned
             .release_queued_for_stranded(&team.room, &team.child)
             .unwrap(),
-        "cell 1: an adopted command held the idle agent's message: {:?}",
-        team.runtime.owned.what_arms_agent(&team.room, &team.child)
+        "cell 1: an adopted command held the idle agent's message: resting={:?}",
+        team.runtime
+            .owned
+            .agent_is_resting_for_message(&team.room, &team.child)
     );
 
     // The command ends: the wake ends with it and the agent has an event to wake on.
@@ -558,8 +560,10 @@ async fn cell_2_a_backstop_does_not_wake_an_agent_another_turn_already_resumed()
             .owned
             .release_queued_for_stranded(&team.room, &team.child)
             .unwrap(),
-        "cell 2: a superseded backstop still holds the idle agent's message: {:?}",
-        team.runtime.owned.what_arms_agent(&team.room, &team.child)
+        "cell 2: a superseded backstop still holds the idle agent's message: resting={:?}",
+        team.runtime
+            .owned
+            .agent_is_resting_for_message(&team.room, &team.child)
     );
 
     // The deadline passes.

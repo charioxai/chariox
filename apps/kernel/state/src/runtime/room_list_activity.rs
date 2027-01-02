@@ -14,7 +14,12 @@ pub fn room_list_agent_activity_summary(
     let queued_prompt_count = session
         .queued_prompts_for_agent(agent.id())
         .map(|queued| queued.len())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + session
+            .queued_agent_messages()
+            .iter()
+            .filter(|message| message.agent_id == agent.id())
+            .count();
     let working = active_prompt_count > 0;
     let error = !working && agent.state() == AgentState::Error;
     RoomListItemActivitySummary {
@@ -85,7 +90,12 @@ pub fn room_list_session_activity_summary(
         .iter()
         .filter(|(agent_id, _)| !uncounted_agent_ids.contains(agent_id.as_str()))
         .map(|(_, state)| state.queued_prompts().len())
-        .sum();
+        .sum::<usize>()
+        + session
+            .queued_agent_messages()
+            .iter()
+            .filter(|message| !uncounted_agent_ids.contains(message.agent_id.as_str()))
+            .count();
     let mut working_agent_count = session
         .agents()
         .iter()
