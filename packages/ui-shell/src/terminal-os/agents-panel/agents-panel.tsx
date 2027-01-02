@@ -9,6 +9,7 @@
 import { OpenArea } from "../../design-system/OpenArea.js"
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { MenuRow } from "../../design-system/MenuRow.js"
 import { NavRowButton } from "../../design-system/NavRowButton.js"
 import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { Fragment, memo, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
@@ -509,7 +510,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
         {/* Archiving is the step after hiding, so its way back sits after Hidden; desktop compact has no room for it, phone shows it. */}
         {width === "expanded" || place.phone ? <section className="agents-section" data-section="archive">
           <header className="agents-section-header">
-            <ActionControl action="settings.open"><button type="button" className="agents-section-toggle" data-action="see-archive" onClick={onSeeArchive}><span>See archive</span><Icon name="chevron" /></button></ActionControl>
+            <ActionControl action="settings.open"><OpenArea className="agents-section-toggle" data-action="see-archive" onClick={onSeeArchive}><span>See archive</span><Icon name="chevron" /></OpenArea></ActionControl>
           </header>
         </section> : null}
       </div>
@@ -531,9 +532,9 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
 })
 
 function FilterButton({ label, value, open, onClick, plain = false }: { readonly label: string; readonly value: string; readonly open: boolean; readonly onClick: (event: React.MouseEvent<HTMLElement>) => void; readonly plain?: boolean }) {
-  const props = { type: "button" as const, className: `prompt-setting agents-filter${plain ? " plain" : ""}${value !== "All" && !plain ? " set" : ""}`, "data-filter": label, "aria-haspopup": "menu" as const, "aria-expanded": open, onClick }
+  const props = { className: `agents-filter${plain ? " plain" : ""}${value !== "All" && !plain ? " set" : ""}`, "data-filter": label, "aria-haspopup": "menu" as const, "aria-expanded": open, onClick }
   const body = <><span className="agents-filter-label">{label}</span><MachineName name={value} className="agents-filter-value" /><Icon name="chevron" /></>
-  return plain ? <ActionControl action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl action="panel.filter"><button {...props}>{body}</button></ActionControl>
+  return plain ? <ActionControl action="panel.group"><SettingButton {...props}>{body}</SettingButton></ActionControl> : <ActionControl action="panel.filter"><SettingButton {...props}>{body}</SettingButton></ActionControl>
 }
 
 /** The compact filter popover: the Room panel's row-options menu with one row per choice; each opens its list beside it. */
@@ -550,9 +551,9 @@ function FilterPopover({ anchor, values, group, open, onRow, close }: {
   useChoiceMenu(anchor, panel, close, values, "auto", true, false, null, undefined, ".agents-filter-menu")
   const host = anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   const row = (kind: "machine" | "project" | "room" | "group", label: string, value: string) => {
-    const props = { type: "button" as const, role: "menuitem" as const, className: `agent-option-row agents-filter-row${open === kind ? " open" : ""}`, "data-filter-row": kind, "aria-haspopup": "menu" as const, "aria-expanded": open === kind, "aria-label": `${label}: ${value}`, onClick: onRow(kind) }
+    const props = { role: "menuitem" as const, className: `agents-filter-row${open === kind ? " open" : ""}`, "data-filter-row": kind, "aria-haspopup": "menu" as const, "aria-expanded": open === kind, "aria-label": `${label}: ${value}`, onClick: onRow(kind) }
     const body = <><span>{label}</span><strong><MachineName name={value} /></strong><Icon name="chevron" /></>
-    return kind === "group" ? <ActionControl action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl action="panel.filter"><button {...props}>{body}</button></ActionControl>
+    return kind === "group" ? <ActionControl action="panel.group"><MenuRow {...props}>{body}</MenuRow></ActionControl> : <ActionControl action="panel.filter"><MenuRow {...props}>{body}</MenuRow></ActionControl>
   }
   return createPortal(<div ref={panel} className="provider-menu agent-options-menu agent-row-options-menu agents-filter-popover" role="menu" tabIndex={-1} aria-label="Filter and group">
     <div className="agent-option-list">
@@ -729,9 +730,9 @@ function MultiChooser({ anchor, beside, label, choices, chosen, choose, close, a
       {single ? null : <ActionControl action="panel.filter"><MenuChoice role="menuitemcheckbox" aria-checked={all} className={`${all ? " selected" : ""}`} data-value="" onClick={() => choose(null)}><span>All</span></MenuChoice></ActionControl>}
       {choices.map(choice => {
         const on = chosen.includes(choice.value)
-        const props = { type: "button" as const, role: (single ? "menuitemradio" : "menuitemcheckbox") as "menuitemradio" | "menuitemcheckbox", "aria-checked": on, "data-value": choice.value, className: `agent-option-choice${on ? " selected" : ""}`, onClick: () => choose(choice.value) }
+        const props = { role: (single ? "menuitemradio" : "menuitemcheckbox") as "menuitemradio" | "menuitemcheckbox", "aria-checked": on, "data-value": choice.value, className: on ? "selected" : undefined, onClick: () => choose(choice.value) }
         const body = <MachineName name={choice.label} />
-        return single ? <ActionControl key={choice.value} action="panel.group"><button {...props}>{body}</button></ActionControl> : <ActionControl key={choice.value} action="panel.filter"><button {...props}>{body}</button></ActionControl>
+        return single ? <ActionControl key={choice.value} action="panel.group"><MenuChoice {...props}>{body}</MenuChoice></ActionControl> : <ActionControl key={choice.value} action="panel.filter"><MenuChoice {...props}>{body}</MenuChoice></ActionControl>
       })}
     </div>
   </div>, host)
@@ -740,6 +741,6 @@ function MultiChooser({ anchor, beside, label, choices, chosen, choose, close, a
 /** A Room's or Project's header star: the same favorites (pinned Projects) the Desktop's tiles show. */
 function FavoriteButton({ kind, name, favorite, toggle }: { readonly kind: "room" | "project"; readonly name: string; readonly favorite: boolean; readonly toggle: () => void }) {
   const label = favorite ? "Remove from favorites" : "Add to favorites"
-  const props = { type: "button" as const, className: "agents-section-action", "data-action": `favorite-${kind}`, "data-tooltip": label, "aria-label": `${label}: ${name}`, "aria-pressed": favorite, onClick: toggle }
-  return kind === "project" ? <ActionControl action="project.pin"><button {...props}><Icon name="star" /></button></ActionControl> : <ActionControl action="room.star"><button {...props}><Icon name="star" /></button></ActionControl>
+  const props = { className: "agents-section-action", "data-action": `favorite-${kind}`, "data-tooltip": label, label: `${label}: ${name}`, "aria-pressed": favorite, onClick: toggle }
+  return kind === "project" ? <ActionControl action="project.pin"><ToolbarButton {...props}><Icon name="star" /></ToolbarButton></ActionControl> : <ActionControl action="room.star"><ToolbarButton {...props}><Icon name="star" /></ToolbarButton></ActionControl>
 }
