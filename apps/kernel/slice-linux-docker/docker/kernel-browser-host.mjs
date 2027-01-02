@@ -310,7 +310,7 @@ export function navigationUrl(raw) {
 }
 
 export class KernelBrowserHost {
-  constructor(root, { appStorageRoot, keychainPromptWaiting = () => isKeychainPromptWaiting(), keychainNavProbeDelayMs = 4_000, keychainCookieProbeTimeoutMs = 800, machineName = null, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot, keychainPromptWaiting }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS, phoneShownIdleMs = Math.min(shownIdleMs, PHONE_SHOWN_IDLE_MS), phoneUnwatchedMediaPauseMs = Math.min(unwatchedMediaPauseMs, PHONE_UNWATCHED_MEDIA_PAUSE_MS), phoneBackgroundFreezeMs = Math.min(backgroundFreezeMs, PHONE_BACKGROUND_FREEZE_MS), silentMediaMs = SILENT_MEDIA_MS } = {}) {
+  constructor(root, { appStorageRoot, keychainPromptWaiting = isKeychainPromptWaiting, keychainNavProbeDelayMs = 4_000, keychainCookieProbeTimeoutMs = 800, machineName = null, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot, keychainPromptWaiting }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS, backgroundFreezeMs = BACKGROUND_FREEZE_MS, phoneShownIdleMs = Math.min(shownIdleMs, PHONE_SHOWN_IDLE_MS), phoneUnwatchedMediaPauseMs = Math.min(unwatchedMediaPauseMs, PHONE_UNWATCHED_MEDIA_PAUSE_MS), phoneBackgroundFreezeMs = Math.min(backgroundFreezeMs, PHONE_BACKGROUND_FREEZE_MS), silentMediaMs = SILENT_MEDIA_MS } = {}) {
     this.root = root;
     this.personIdleMs = personIdleMs; this.backgroundIdleMs = backgroundIdleMs;
     this.shownIdleMs = shownIdleMs; this.unwatchedMediaPauseMs = unwatchedMediaPauseMs;
@@ -611,9 +611,17 @@ export class KernelBrowserHost {
       return false;
     }
   }
+  keychainPromptOpts() {
+    const startedAfterMs = this.chromium?.activeLaunch?.startedAtMs;
+    const chromePid = this.chromium?.browserPid ?? this.chromium?.process?.pid ?? null;
+    return {
+      ...(Number.isFinite(startedAfterMs) ? { startedAfterMs } : {}),
+      ...(Number.isInteger(chromePid) && chromePid > 0 ? { chromePid } : {}),
+    };
+  }
   async classifyKeychainWaiting(error, live, { targetId = null, requireCookieBlock = false, connection = null } = {}) {
     if (error?.code === "browser_macos_keychain_waiting") return this.makeKeychainWaitingError(error);
-    if (error?.code === "browser_cdp_timeout" && live && await this.keychainPromptWaiting().catch(() => false)) {
+    if (error?.code === "browser_cdp_timeout" && live && await this.keychainPromptWaiting(this.keychainPromptOpts()).catch(() => false)) {
       if (!requireCookieBlock || await this.isKeychainCookieStoreBlocked(targetId, this.keychainCookieProbeTimeoutMs, connection)) {
         return this.makeKeychainWaitingError(error);
       }
@@ -657,7 +665,7 @@ export class KernelBrowserHost {
         const frame = browser.currentPageFrame?.(targetId)?.frame;
         const currentDoc = browser.documentIdsByTarget?.get(targetId) ?? liveTab.document_id ?? "";
         if (frame?.url && frame.url !== "about:blank" && (!initialDocumentId || currentDoc !== initialDocumentId)) return;
-        if (!await this.keychainPromptWaiting().catch(() => false)) return;
+        if (!await this.keychainPromptWaiting(this.keychainPromptOpts()).catch(() => false)) return;
         if (!await this.isKeychainCookieStoreBlocked(targetId, this.keychainCookieProbeTimeoutMs)) return;
         const stillTab = this.tabs.get(tabId);
         if (!stillTab || stillTab.target_id !== targetId || !this.isBrowserLive(browser)) return;
@@ -699,7 +707,7 @@ export class KernelBrowserHost {
         if (this.keychainNavWaiting === entry) this.keychainNavWaiting = null;
         return;
       }
-      const stillBlocked = await this.keychainPromptWaiting().catch(() => false)
+      const stillBlocked = await this.keychainPromptWaiting(this.keychainPromptOpts()).catch(() => false)
         && await this.isKeychainCookieStoreBlocked(entry.targetId, this.keychainCookieProbeTimeoutMs);
       if (stillBlocked) return;
       if (this.keychainNavWaiting !== entry) return;

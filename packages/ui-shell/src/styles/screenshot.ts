@@ -109,7 +109,7 @@ export const browserStyles = `
 .screenshot-kernel-browser-surface[data-anchor="top"] { object-position: 50% 0; }
 .screenshot-kernel-browser-surface[hidden] { display: none; }
 .kernel-browser-page-surface { position: absolute; inset: 0; overflow: hidden; background: var(--paper); }
-.kernel-browser-page-placeholder { position: absolute; inset: 0; z-index: var(--z-raised); display: grid; place-items: center; background: var(--paper); color: var(--muted); pointer-events: none; }
+.kernel-browser-page-placeholder { position: absolute; inset: 0; z-index: var(--z-raised); display: grid; place-items: center; padding-inline: var(--ap-gap); text-align: center; background: var(--paper); color: var(--muted); pointer-events: none; }
 .kernel-browser-page-picture { position: absolute; inset: 0; z-index: var(--z-raised); display: block; width: 100%; height: 100%; object-fit: contain; object-position: center; pointer-events: none; user-select: none; }
 .kernel-browser-empty { pointer-events: auto; }
 .kernel-browser-empty .kernel-browser-new-tab { width: calc(var(--px) * 56); height: calc(var(--px) * 56); margin: 0; font-size: var(--ui-text); }

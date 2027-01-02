@@ -12220,3 +12220,64 @@ test("row 2647: post-launch startNow CDP timeout (Target.getTargets) with open c
   assert.equal(host.keychainWaitingError, null);
   assert.equal(host.keychainPausedConnection, null);
 }, { realCdp: true }));
+
+test("row 2647: KernelBrowserHost forwards startedAfterMs and chromePid into keychainPromptWaiting so an older SecurityAgent never hangs startup", async () => {
+  const { tmpdir } = await import("node:os");
+  const { isKeychainPromptWaiting } = await import("./kernel-browser-macos.mjs");
+  const seenOpts = [];
+  const root = await mkdtemp(path.join(tmpdir(), "kbh-r2647-opts-"));
+  const appStorageRoot = await mkdtemp(path.join(tmpdir(), "kbh-r2647-apps-"));
+  // 0. Default KernelBrowserHost constructor must wire isKeychainPromptWaiting directly without dropping opts.
+  const defaultHost = new KernelBrowserHost(root, { appStorageRoot });
+  try {
+    assert.equal(defaultHost.keychainPromptWaiting, isKeychainPromptWaiting, "default host keychainPromptWaiting must not drop { startedAfterMs, chromePid }");
+    assert.equal(defaultHost.chromium.keychainPromptWaiting, isKeychainPromptWaiting, "default HostChromium keychainPromptWaiting must receive opts");
+  } finally {
+    clearInterval(defaultHost.shownTimer);
+  }
+  const host = new KernelBrowserHost(root, {
+    appStorageRoot,
+    machineName: () => "Studio Mac",
+    keychainPromptWaiting: async (opts = {}) => {
+      seenOpts.push(opts);
+      // Simulate a SecurityAgent started 10 minutes before Chrome: must only match if filter opts were dropped!
+      return !(Number.isFinite(opts.startedAfterMs) && Number.isInteger(opts.chromePid));
+    },
+  });
+  try {
+    host.chromium.keychainProbeMs = 20;
+    host.chromium.startupAnswerMs = 60;
+    const child = { pid: 42424, exitCode: null, signalCode: null, kill() {} };
+    const connection = {
+      isOpen: () => true,
+      send: async () => new Promise((_, reject) => setTimeout(() => reject(new BrowserControllerError("browser_cdp_timeout", "timeout")), 80)),
+      close: async () => {},
+    };
+    const launchState = { startedAtMs: Date.now(), started: false, waitingForKeychain: false, stopping: false, startupStderr: "" };
+    host.chromium.activeLaunch = launchState;
+    host.chromium.browserPid = child.pid;
+    host.chromium.stop = async () => {};
+
+    // 1. finishStartup through KernelBrowserHost's own HostChromium must forward { startedAfterMs, chromePid } and time out cleanly.
+    await assert.rejects(
+      host.chromium.finishStartup(child, connection, launchState),
+      err => err?.code === "browser_startup_timeout",
+      "older SecurityAgent must not trigger keychain wait or hang startup indefinitely",
+    );
+    assert.ok(seenOpts.length >= 1, "finishStartup must invoke keychainPromptWaiting");
+    assert.ok(seenOpts.every(o => Number.isFinite(o.startedAfterMs) && o.chromePid === 42424), `expected { startedAfterMs, chromePid: 42424 } on every call, got: ${JSON.stringify(seenOpts)}`);
+
+    // 2. Host's classifyKeychainWaiting must also pass keychainPromptOpts() so older SecurityAgent is ignored.
+    seenOpts.length = 0;
+    const timeoutErr = new BrowserControllerError("browser_cdp_timeout", "timeout");
+    const classified = await host.classifyKeychainWaiting(timeoutErr, true, { requireCookieBlock: false });
+    assert.equal(classified.code, "browser_cdp_timeout", "classifyKeychainWaiting must ignore older SecurityAgent");
+    assert.equal(seenOpts.length, 1);
+    assert.equal(seenOpts[0].chromePid, 42424);
+    assert.ok(Number.isFinite(seenOpts[0].startedAfterMs));
+  } finally {
+    clearInterval(host.shownTimer);
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+    await rm(appStorageRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

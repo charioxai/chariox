@@ -290,22 +290,17 @@ export class KernelBrowserController {
       this.keychainRetryTimer = undefined
       if (this.disposed || !this.keychainWaiting || binding !== this.deps.bindingKey() || client !== this.deps.client()) return
       void (async () => {
-        const pendingUrl = this.takeKeychainPendingUrl()
-        if (pendingUrl) {
-          await this.open(pendingUrl)
-          return
-        }
-        if (!this.current && !this.tabs.length) {
-          const restored = await this.startRestoring()
+        if (this.keychainPendingUrl || (!this.current && !this.tabs.length)) {
+          const restored = await this.startRestoring(Boolean(this.keychainPendingUrl))
           if (this.disposed || binding !== this.deps.bindingKey() || client !== this.deps.client()) return
-          if (restored === "empty" && !this.current && !this.tabs.length && !this.homeOpening) {
+          if (restored === "empty" && !this.current && !this.tabs.length && !this.homeOpening && !this.homeSuperseded) {
             this.homeOpened = false
             await this.openHome()
           }
           return
         }
         await this.refreshWindowAccess(true)
-        if (!this.disposed && !this.keychainWaiting && !this.current && !this.tabs.length) {
+        if (!this.disposed && !this.keychainWaiting && !this.current && !this.tabs.length && !this.homeSuperseded) {
           this.homeOpened = false
           await this.openHome()
         }
@@ -1298,10 +1293,10 @@ export class KernelBrowserController {
   }
   /** Starts the stopped browser and reads its Tabs. "unsettled": the machine was away, the reads after Start did not settle
    * or the view moved to another kernel meanwhile. "failed": Start itself was refused, so the reason is shown at once. */
-  private async startRestoring(): Promise<"restored" | "empty" | "unsettled" | "failed"> {
+  private async startRestoring(allowWhenHomeSuperseded = false): Promise<"restored" | "empty" | "unsettled" | "failed"> {
     const client = this.deps.client(), binding = this.deps.bindingKey()
-    const current = () => !this.disposed && !this.homeSuperseded && binding === this.deps.bindingKey() && client === this.deps.client()
-    if (!client || this.disposed || this.homeSuperseded) return "unsettled"
+    const current = () => !this.disposed && (allowWhenHomeSuperseded || !this.homeSuperseded) && binding === this.deps.bindingKey() && client === this.deps.client()
+    if (!client || this.disposed || (!allowWhenHomeSuperseded && this.homeSuperseded)) return "unsettled"
     try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) }
     catch (error) {
       if (!current()) return "unsettled"
@@ -1403,6 +1398,13 @@ export class KernelBrowserController {
       } finally {
         await this.closeSupersededHomeTab(client, superseded.binding, superseded.tabId, superseded.generation)
       }
+      return
+    }
+    if (!this.current && this.keychainWaiting) {
+      this.supersedeHomeOpen(url)
+      this.keychainPendingUrl = url
+      this.scheduleKeychainRetry()
+      this.publish()
       return
     }
     const replacingInFlightHome = this.busy && this.homeOpenBusyToken > 0 && this.homeOpenBusyToken === this.busyToken

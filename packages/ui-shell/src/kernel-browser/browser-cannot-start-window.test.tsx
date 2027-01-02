@@ -552,3 +552,59 @@ test("row 2647: navigate(url) with watch() running, two typed URLs, and home-wai
     assert.equal(c.tabs.length, 2)
   }
 })
+
+test("row 2647: closing Browser while waiting for Keychain never sends retry open(url) and never opens the typed URL after answer", async t => {
+  let keychainOpen = true
+  let startCalls = 0
+  const openUrls: string[] = []
+  const client: UserAppKernelClient = {
+    localDaemonProtocolVersion: 492,
+    send: async <T,>(request: unknown): Promise<T> => {
+      const cmd = ((request as Record<string, unknown>).KernelBrowser as { command: { op: string; url?: string } }).command
+      if (cmd.op === "start") {
+        startCalls++
+        if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+        return { KernelBrowser: { result: { generation: 6, active_tab_id: null, tabs: [], dialogs: [] } } } as T
+      }
+      if (cmd.op === "state" || cmd.op === "state_wait") {
+        if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+        return { KernelBrowser: { result: { generation: 6, active_tab_id: null, tabs: [], dialogs: [] } } } as T
+      }
+      if (cmd.op === "open") {
+        openUrls.push(cmd.url ?? "")
+        if (keychainOpen) throw refused("browser_macos_keychain_waiting: Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+        return { KernelBrowser: { result: { generation: 6, tab_id: "t1", active_tab_id: "t1", tabs: [{ tab_id: "t1", url: cmd.url ?? "", title: "T", can_go_back: false, can_go_forward: false, active: true }] } } } as T
+      }
+      return { KernelBrowser: { result: { generation: 6, tabs: [] } } } as T
+    },
+  }
+  const c = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/mac-close", machineName: () => "Studio Mac" })
+  t.after(() => c.dispose())
+
+  // 1. Browser hits Keychain on initial refresh/openHome() (op="start"), then person types /alpha while waiting.
+  await c.refreshWindowAccess(true)
+  await c.openHome()
+  assert.equal(c.keychainWaiting, "Studio Mac is showing a keychain question on its own screen. Answer it there and this page opens by itself.")
+  const startsBeforeRetry = startCalls
+  await c.navigate("https://closed.example/alpha")
+  assert.equal(openUrls.length, 0, "typing an address while already in keychainWaiting must not send op=open")
+
+  // 2. Wait for at least one retry cycle: retries must probe via op=start only, never op=open.
+  await new Promise(resolve => setTimeout(resolve, 1700))
+  assert.ok(startCalls > startsBeforeRetry, `expected retry probe via op=start, got startCalls=${startCalls} (before=${startsBeforeRetry})`)
+  assert.equal(openUrls.length, 0, "keychain retry timer must probe via op=start, never op=open(url)")
+
+  // 3. Person closes the Browser window, then Keychain is answered: /alpha must never open.
+  c.dispose()
+  keychainOpen = false
+  await new Promise(resolve => setTimeout(resolve, 1700))
+  assert.equal(openUrls.length, 0, "closing Browser while waiting must never open the typed URL after Keychain clears")
+})
+
+test("row 2647: BrowserPagePlaceholder keeps design-token horizontal padding so 390px keychain notice never touches edges", async () => {
+  const { screenshotStyles } = await import("../styles/screenshot.js")
+  const match = screenshotStyles.match(/\.kernel-browser-page-placeholder\s*\{[^}]*\}/)
+  assert.ok(match, "expected .kernel-browser-page-placeholder rule in screenshotStyles")
+  assert.match(match[0], /padding-inline:\s*var\(--ap-gap\)/, "placeholder must use design-token horizontal padding")
+  assert.match(match[0], /text-align:\s*center/, "placeholder must center wrapped lines")
+})
