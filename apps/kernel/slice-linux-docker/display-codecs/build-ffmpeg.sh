@@ -155,7 +155,7 @@ fetch_and_verify "$tarball" "$ffmpeg_archive" "$expected_sha" "${ffmpeg_urls[@]}
 fetch_and_verify "$libva_tarball" "$libva_archive" "$libva_sha" "${libva_urls[@]}"
 fetch_and_verify "$libdrm_tarball" "$libdrm_archive" "$libdrm_sha" "${libdrm_urls[@]}"
 
-mkdir -p "$work/src/ffmpeg" "$work/src/libva" "$work/src/libdrm" "$work/stage/lib/pkgconfig" "$work/stage/include/libdrm"
+mkdir -p "$work/src/ffmpeg" "$work/src/libva" "$work/src/libdrm" "$work/stage/usr/lib/pkgconfig" "$work/stage/usr/include/libdrm"
 tar --no-same-owner --no-same-permissions -xf "$ffmpeg_archive" -C "$work/src/ffmpeg" --strip-components=1
 tar --no-same-owner --no-same-permissions -xf "$libdrm_archive" -C "$work/src/libdrm" --strip-components=1
 extract_archive "$libva_archive" "$work/src/libva"
@@ -176,16 +176,16 @@ extract_archive "$libva_archive" "$work/src/libva"
 #define HAVE_LIBDRM_ATOMIC_PRIMITIVES 1
 #define UDEV 0
 EOF
-  cc -O2 -fPIC -fvisibility=hidden -include config.h \
+  cc -O2 -fPIC -fvisibility=hidden "-ffile-prefix-map=$work=." -include config.h \
     -I. -Iinclude/drm \
     -shared "-Wl,-soname,${libdrm_soname}" -Wl,--disable-new-dtags,-rpath,'$ORIGIN' \
     xf86drm.c xf86drmHash.c xf86drmRandom.c xf86drmSL.c xf86drmMode.c \
-    -o "$work/stage/lib/$libdrm_soname"
-  ln -sf "$libdrm_soname" "$work/stage/lib/libdrm.so"
-  cp xf86drm.h xf86drmMode.h libsync.h "$work/stage/include/"
-  cp include/drm/*.h "$work/stage/include/libdrm/"
-  cat > "$work/stage/lib/pkgconfig/libdrm.pc" <<EOF
-prefix=$work/stage
+    -o "$work/stage/usr/lib/$libdrm_soname"
+  ln -sf "$libdrm_soname" "$work/stage/usr/lib/libdrm.so"
+  cp xf86drm.h xf86drmMode.h libsync.h "$work/stage/usr/include/"
+  cp include/drm/*.h "$work/stage/usr/include/libdrm/"
+  cat > "$work/stage/usr/lib/pkgconfig/libdrm.pc" <<EOF
+prefix=/usr
 libdir=\${prefix}/lib
 includedir=\${prefix}/include
 Name: libdrm
@@ -197,10 +197,17 @@ EOF
 )
 
 # 2. Build MIT-licensed libva.so.2 and libva-drm.so.2 (DRM backend only, no X11/GLX/Wayland).
+# Configure with fixed /usr and /etc paths and stage via DESTDIR so libva.so.2 reads /etc/libva.conf
+# rather than embedding the temporary build directory.
 (
   cd "$work/src/libva"
-  PKG_CONFIG_PATH="$work/stage/lib/pkgconfig" \
-  ./configure --prefix="$work/stage" \
+  PKG_CONFIG_SYSROOT_DIR="$work/stage" \
+  PKG_CONFIG_PATH="$work/stage/usr/lib/pkgconfig" \
+  CPATH="$work/stage/usr/include:$work/stage/usr/include/libdrm" \
+  LIBRARY_PATH="$work/stage/usr/lib" \
+  CFLAGS="-O2 -ffile-prefix-map=$work=." \
+  ./configure --prefix=/usr \
+    --sysconfdir=/etc \
     --disable-static \
     --enable-shared \
     --enable-drm \
@@ -215,8 +222,11 @@ EOF
     -e 's|^hardcode_into_libs=.*|hardcode_into_libs=no|' \
     -e 's|^runpath_var=.*|runpath_var=|' \
     libtool
+  CPATH="$work/stage/usr/include:$work/stage/usr/include/libdrm" \
+  LIBRARY_PATH="$work/stage/usr/lib" \
   make -j"$jobs" LDFLAGS="-Wl,--disable-new-dtags,-rpath,'\$\$ORIGIN'"
-  make install
+  LIBRARY_PATH="$work/stage/usr/lib" \
+  make DESTDIR="$work/stage" install
 )
 
 # 3. Build LGPL-clean minimal FFmpeg: H.264 output-guard decoder + VAAPI h264_vaapi and
@@ -255,28 +265,34 @@ fi
 
 (
   cd "$work/src/ffmpeg"
-  PKG_CONFIG_PATH="$work/stage/lib/pkgconfig" \
-  ./configure --prefix="$work/stage" "${configure_flags[@]}" \
-    --extra-cflags="-I$work/stage/include" \
-    --extra-ldflags="-L$work/stage/lib"
+  # Pass staging search paths through environment variables rather than --prefix/--extra-cflags/--extra-ldflags
+  # so FFMPEG_CONFIGURATION does not record the temporary build directory in shipped binaries.
+  PKG_CONFIG_SYSROOT_DIR="$work/stage" \
+  PKG_CONFIG_PATH="$work/stage/usr/lib/pkgconfig" \
+  CPATH="$work/stage/usr/include:$work/stage/usr/include/libdrm" \
+  LIBRARY_PATH="$work/stage/usr/lib" \
+  ./configure --prefix=/usr "${configure_flags[@]}"
   # Pin DT_RPATH=$ORIGIN directly in config.mak (library.mak runs SHFLAGS through
   # Make's $(eval), so $$$$ORIGIN expands to $$ORIGIN in the recipe -> '$ORIGIN').
-  printf '\nSHFLAGS += -Wl,--disable-new-dtags,-rpath,\x27$$$$ORIGIN\x27\n' >> ffbuild/config.mak
+  # Also remap $work in CFLAGS here (rather than --extra-cflags) so neither FFMPEG_CONFIGURATION nor debug info leaks $work.
+  printf '\nSHFLAGS += -Wl,--disable-new-dtags,-rpath,\x27$$$$ORIGIN\x27\nCFLAGS += -ffile-prefix-map=%s=.\n' "$work" >> ffbuild/config.mak
   grep -qx '#define CONFIG_GPL 0' config.h || { echo "build-ffmpeg: CONFIG_GPL must be 0" >&2; exit 1; }
   grep -qx '#define CONFIG_NONFREE 0' config.h || { echo "build-ffmpeg: CONFIG_NONFREE must be 0" >&2; exit 1; }
   grep -qx '#define CONFIG_VAAPI 1' config.h || { echo "build-ffmpeg: CONFIG_VAAPI must be 1" >&2; exit 1; }
   grep -qx '#define CONFIG_V4L2_M2M 1' config.h || { echo "build-ffmpeg: CONFIG_V4L2_M2M must be 1" >&2; exit 1; }
   grep -qx '#define CONFIG_H264_VAAPI_ENCODER 1' config_components.h || { echo "build-ffmpeg: CONFIG_H264_VAAPI_ENCODER must be 1" >&2; exit 1; }
   grep -qx '#define CONFIG_H264_V4L2M2M_ENCODER 1' config_components.h || { echo "build-ffmpeg: CONFIG_H264_V4L2M2M_ENCODER must be 1" >&2; exit 1; }
+  CPATH="$work/stage/usr/include:$work/stage/usr/include/libdrm" \
+  LIBRARY_PATH="$work/stage/usr/lib" \
   make -j"$jobs"
-  make install
+  make DESTDIR="$work/stage" install
 )
 
 mkdir -p "$output/include" "$output/lib"
-cp -R "$work/stage/include/libavcodec" "$work/stage/include/libavutil" "$output/include/"
+cp -R "$work/stage/usr/include/libavcodec" "$work/stage/usr/include/libavutil" "$output/include/"
 # Dereference version symlinks into regular files: release manifests refuse symlinks.
 for soname in "$avcodec_soname" "$avutil_soname" "$libva_soname" "$libva_drm_soname" "$libdrm_soname"; do
-  cp -L "$work/stage/lib/$soname" "$output/lib/$soname"
+  cp -L "$work/stage/usr/lib/$soname" "$output/lib/$soname"
 done
 
 # "make install" takes the function names out. scripts/check-program-processor.mjs needs them to see which function asks for the
@@ -388,6 +404,15 @@ check_rpath_and_needed "$avcodec_soname" "$avutil_soname" "$libva_soname" "libc.
 
 grep -aFq "$va_drivers_path" "$output/lib/$libva_soname" \
   || { echo "build-ffmpeg: $libva_soname missing multi-distro VA_DRIVERS_PATH" >&2; exit 1; }
+# Keep exact /etc/libva.conf (NUL-terminated in ELF .rodata) and ensure no temporary build path leaks.
+python3 -c 'import pathlib, sys; sys.exit(0 if b"\x00/etc/libva.conf\x00" in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "$output/lib/$libva_soname" \
+  || { echo "build-ffmpeg: $libva_soname missing exact /etc/libva.conf sysconfdir" >&2; exit 1; }
+for soname in "$avcodec_soname" "$avutil_soname" "$libva_soname" "$libva_drm_soname" "$libdrm_soname"; do
+  if grep -aFq "$work" "$output/lib/$soname"; then
+    echo "build-ffmpeg: $soname embeds temporary build path $work" >&2
+    exit 1
+  fi
+done
 grep -aFq 'libavcodec license: LGPL version 2.1 or later' "$output/lib/$avcodec_soname" \
   || { echo "build-ffmpeg: $avcodec_soname did not report LGPL license" >&2; exit 1; }
 grep -aFq 'h264_vaapi' "$output/lib/$avcodec_soname" \
