@@ -25,7 +25,7 @@ test("Vault Copy, Settings Accounts Send, and Software Updates Copy command butt
 
   const html = (active: boolean) => `<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}${vaultStyles}${settingsAccountsStyles}${settingsWindowStyles}</style></head><body>
     <div class="terminal-os"><div class="shell"><div style="display:flex;flex-direction:column;align-items:flex-start;gap:8px;width:600px">
-      <div class="vault-secret-line" style="width:100%"><div class="vault-value-field"></div><button type="button" class="button-inverted" data-vault-copy>${active ? "Copied" : "Copy"}</button></div>
+      <div class="vault-secret-line" style="width:100%"><div class="vault-value-field"></div><button type="button" class="window-action vault-reveal"></button><button type="button" class="button-inverted" data-vault-copy>${active ? "Copied" : "Copy"}</button></div>
       <div class="vault-secret-line" data-vault-username-row style="width:100%"><div class="vault-value-field"></div><button type="button" class="button-inverted" data-vault-copy-username>${active ? "Copied" : "Copy"}</button></div>
       <div class="settings-account-input" style="display:flex;gap:8px"><button type="submit" class="button-inverted settings-account-send">${active ? '<span class="agent-dot working"></span><span>Checking…</span>' : "Send"}</button></div>
       <div><button type="button" class="button-secondary" data-action="copy-manual-update">${active ? "Copied" : "Copy command"}</button></div>
