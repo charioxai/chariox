@@ -327,7 +327,10 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const turnIdsKey = useMemo(() => transcript?.turns.map(turn => turn.turn_id).join() ?? "", [transcript])
   const follow = usePaneScroll(scroll, transcript?.revision ?? "", latestTurn?.turn_id, latestTurn?.lifecycle === "open", output, transcript?.turns.length === 1 && !transcript.cursor, pageAtBoundary, !floating)
   // The place the reader left comes back after a reload or when the Room returns; older turns are read until the place's turn is there.
-  const restoring = usePanePlace(scroll, follow.place, follow.moved, floating ? undefined : { kernelId, roomId, agentId: agent.id }, follow.laidOut, turnIdsKey, !transcript || !ready ? "loading" : transcript.error ? "whole" : transcript.paging ? "paging" : transcript.cursor ? "older" : "whole", () => void session.pageOlder(agent.id), turnId => { const turn = transcript?.turns.find(candidate => candidate.turn_id === turnId); return turn !== undefined && longMessages(turn, transcript!).every(message => message.complete) })
+  const { restoring, hidden: placing } = usePanePlace(scroll, follow.place, follow.moved, floating ? undefined : { kernelId, roomId, agentId: agent.id }, follow.laidOut, turnIdsKey, !transcript || !ready ? "loading" : transcript.error ? "whole" : transcript.paging ? "paging" : transcript.cursor ? "older" : "whole", () => void session.pageOlder(agent.id), turnId => { const turn = transcript?.turns.find(candidate => candidate.turn_id === turnId); return turn !== undefined && longMessages(turn, transcript!).every(message => message.complete) })
+  // A reader who has left the end keeps the turns they read, also when many new ones begin while the page is away.
+  const readsBack = !floating && !follow.following
+  useEffect(() => readsBack ? session.holdPlace(agent.id) : undefined, [session, agent.id, readsBack])
   function pageAtBoundary(): void {
     if (!restoring) void session.pageOlder(agent.id, "boundary")
   }
@@ -543,7 +546,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
       </header>
       {/* Above the conversation, not in it: a question that waits stays in sight wherever the person reads. */}
       <OperationStatusLines statuses={operationStatuses} actions={interactionActions} disabled={!ready} />
-      <div ref={scroll} className={`agent-terminal ap ap-column${filling || (restoring && !showRememberedStripe) ? " filling" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
+      <div ref={scroll} className={`agent-terminal ap ap-column${filling || (placing && !showRememberedStripe) ? " filling" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
         {agent.id === room.firstAgentId ? <RoomSetupRows steps={room.setup} retry={() => { void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)) }} dismiss={() => { void session.dismissSetup().catch(error => reportUiError("room-setup.dismiss", error)) }} /> : null}
         {room.connectionLost && !kernelRestarted ? <p className="pane-transcript-progress" role="status" data-connection-lost>Connection lost{room.manualRetry ? <> <ActionControl action="room.retry"><button type="button" className="button-secondary button-compact" disabled={retryRoom.busy} onClick={() => { void retryRoom.run() }}>Retry</button></ActionControl></> : null}</p> : null}
         {agent.subscriptionErrors?.map(id => <p key={id} className="pane-transcript-progress" role="alert" data-subscription-error={id}>Subscription stopped</p>)}

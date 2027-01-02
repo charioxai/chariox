@@ -23,7 +23,7 @@ test("the agent the prompt addresses is always the pane that is active, also whi
   const spawns = createStore<readonly { room: { kernelId: string; sessionId: string }; seq: number; failed: boolean; agentId?: string }[]>([])
   const session = {
     kernelId: "k1", roomId: "r1", state, stops: createStore({ waits: [], wakes: [], prompts: [] }), refresh: async () => {}, refreshHistory: async () => {}, showing: () => {},
-    followAgents: () => ({ update: () => {}, release: () => {} }), attachment: () => null, markRead: () => {}, close: () => {},
+    followAgents: () => ({ update: () => {}, release: () => {} }), holdPlace: () => () => {}, attachment: () => null, markRead: () => {}, close: () => {},
   }
   const navigator = {
     kernels: createStore({ byId: { k1: { id: "k1", name: "Studio", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected" }, serviceTierSupported: false } }, order: ["k1"] }),
@@ -70,7 +70,7 @@ test("handing off selection from a pending spawn to the created agent never flas
   const spawns = createStore<readonly { room: { kernelId: string; sessionId: string }; seq: number; failed: boolean; agentId?: string }[]>([])
   const session = {
     kernelId: "k1", roomId: "r1", state, stops: createStore({ waits: [], wakes: [], prompts: [] }), refresh: async () => {}, refreshHistory: async () => {}, showing: () => {},
-    followAgents: () => ({ update: () => {}, release: () => {} }), attachment: () => null, markRead: () => {}, close: () => {},
+    followAgents: () => ({ update: () => {}, release: () => {} }), holdPlace: () => () => {}, attachment: () => null, markRead: () => {}, close: () => {},
   }
   const navigator = {
     kernels: createStore({ byId: { k1: { id: "k1", name: "Studio", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected" }, serviceTierSupported: false } }, order: ["k1"] }),
