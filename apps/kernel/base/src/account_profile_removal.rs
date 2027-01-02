@@ -184,6 +184,48 @@ impl RemovalUndoState {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingRuntimeCleanup {
+    profile: ProviderAccountProfile,
+    removal_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fallback_agents: Vec<PendingRemovalAgentFallback>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fallback_aliases: Vec<String>,
+}
+
+impl PendingRuntimeCleanup {
+    fn from_undo(undo: &UndoableAccountRemoval) -> Self {
+        Self {
+            profile: project_usage_freshness(undo.stored.public.clone()),
+            removal_id: undo.removal_id.clone(),
+            fallback_agents: undo.fallback_agents.clone(),
+            fallback_aliases: undo.fallback_aliases.clone(),
+        }
+    }
+
+    fn to_completed(
+        &self,
+        pending: &LocalAccountRemoval,
+        local_cleanup_deferred_for_vault: bool,
+    ) -> CompletedLocalAccountRemoval {
+        CompletedLocalAccountRemoval {
+            owner: pending.owner.clone(),
+            provider: pending.provider.clone(),
+            profile_id: pending.profile_id.clone(),
+            profile: Some(self.profile.clone()),
+            removal_id: Some(self.removal_id.clone()),
+            fallback_agents: self.fallback_agents.clone(),
+            fallback_aliases: self.fallback_aliases.clone(),
+            local_cleanup_deferred_for_vault,
+        }
+    }
+}
+
 /// Stored instead of the active registration until local cleanup is complete.
 /// No provider value or path from a request is stored or replayed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -198,6 +240,10 @@ pub struct LocalAccountRemoval {
     claude_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undo: Option<UndoableAccountRemoval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_cleanup: Option<PendingRuntimeCleanup>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    local_cleanup_done: bool,
 }
 
 impl LocalAccountRemoval {
@@ -221,6 +267,11 @@ impl LocalAccountRemoval {
         self.same_marks(other)
             && self.undo.as_ref().map(|u| u.removal_id.as_str())
                 == other.undo.as_ref().map(|u| u.removal_id.as_str())
+            && self.runtime_cleanup.as_ref().map(|c| c.removal_id.as_str())
+                == other
+                    .runtime_cleanup
+                    .as_ref()
+                    .map(|c| c.removal_id.as_str())
     }
 
     pub(super) fn hash_for_auth_digest<H: Hasher>(&self, hasher: &mut H) {
@@ -503,6 +554,8 @@ impl ProviderAccountProfileRegistry {
                 None
             },
             undo: None,
+            runtime_cleanup: None,
+            local_cleanup_done: false,
         })
     }
 
@@ -857,13 +910,72 @@ impl ProviderAccountProfileRegistry {
             }
         }
         let mut next = document.clone();
-        next.pending_account_removals
-            .retain(|entry| !entry.same_entry(pending));
+        if pending.undo.is_some() || pending.runtime_cleanup.is_some() {
+            if let Some(entry) = next
+                .pending_account_removals
+                .iter_mut()
+                .find(|entry| entry.same_entry(pending))
+            {
+                if entry.runtime_cleanup.is_none() {
+                    entry.runtime_cleanup =
+                        entry.undo.as_ref().map(PendingRuntimeCleanup::from_undo);
+                }
+                entry.undo = None;
+                entry.local_cleanup_done = true;
+            }
+        } else {
+            next.pending_account_removals
+                .retain(|entry| !entry.same_entry(pending));
+        }
         next.credential_copy_notices.retain(|notice| {
             !(notice.matches_profile(&pending.owner, &pending.provider, &pending.profile_id))
         });
         self.persist_locked(&next)?;
         *document = next;
+        Ok(())
+    }
+
+    pub fn acknowledge_runtime_cleanup(
+        &self,
+        owner: &str,
+        provider: &str,
+        profile_id: &str,
+        removal_id: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        let mut document = self.write_document()?;
+        let mut next = document.clone();
+        let mut changed = false;
+        let mut idx = 0;
+        while idx < next.pending_account_removals.len() {
+            let matches = {
+                let entry = &next.pending_account_removals[idx];
+                entry.owner == owner
+                    && entry.provider == provider
+                    && entry.profile_id == profile_id
+                    && match removal_id {
+                        Some(wanted) => entry
+                            .runtime_cleanup
+                            .as_ref()
+                            .is_some_and(|cleanup| cleanup.removal_id == wanted),
+                        None => entry.runtime_cleanup.is_some(),
+                    }
+            };
+            if matches {
+                next.pending_account_removals[idx].runtime_cleanup = None;
+                changed = true;
+                if next.pending_account_removals[idx].local_cleanup_done
+                    && next.pending_account_removals[idx].undo.is_none()
+                {
+                    next.pending_account_removals.remove(idx);
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+        if changed {
+            self.persist_locked(&next)?;
+            *document = next;
+        }
         Ok(())
     }
 
@@ -881,6 +993,22 @@ impl ProviderAccountProfileRegistry {
                 .as_ref()
                 .is_some_and(|undo| now_ms < undo.finalize_at_ms)
             {
+                continue;
+            }
+            if pending.local_cleanup_done {
+                if let Some(cleanup) = pending.runtime_cleanup.as_ref() {
+                    completed.push(cleanup.to_completed(&pending, false));
+                } else {
+                    let mut next = document.clone();
+                    next.pending_account_removals
+                        .retain(|entry| !entry.same_entry(&pending));
+                    match self.persist_locked(&next) {
+                        Ok(()) => *document = next,
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
                 continue;
             }
             let vault_locked = if pending.descriptor.is_some() {
@@ -907,6 +1035,7 @@ impl ProviderAccountProfileRegistry {
             };
             if vault_locked {
                 if let Some(undo) = pending.undo.clone() {
+                    let cleanup = PendingRuntimeCleanup::from_undo(&undo);
                     let mut next = document.clone();
                     if let Some(entry) = next
                         .pending_account_removals
@@ -914,6 +1043,7 @@ impl ProviderAccountProfileRegistry {
                         .find(|entry| entry.same_entry(&pending))
                     {
                         entry.undo = None;
+                        entry.runtime_cleanup = Some(cleanup.clone());
                     }
                     if let Err(error) = self.persist_locked(&next) {
                         failure.get_or_insert(error);
@@ -922,51 +1052,41 @@ impl ProviderAccountProfileRegistry {
                     *document = next;
                     self.removal_state
                         .record_finalized(&pending.owner, &undo.removal_id);
-                    completed.push(CompletedLocalAccountRemoval {
-                        owner: pending.owner.clone(),
-                        provider: pending.provider.clone(),
-                        profile_id: pending.profile_id.clone(),
-                        profile: Some(project_usage_freshness(undo.stored.public)),
-                        removal_id: Some(undo.removal_id),
-                        fallback_agents: undo.fallback_agents,
-                        fallback_aliases: undo.fallback_aliases,
-                        local_cleanup_deferred_for_vault: true,
-                    });
+                    completed.push(cleanup.to_completed(&pending, true));
+                } else if let Some(cleanup) = pending.runtime_cleanup.as_ref() {
+                    completed.push(cleanup.to_completed(&pending, true));
                 }
                 continue;
             }
             match self.finish_local_removal(config, &mut document, &pending) {
                 Ok(()) => {
-                    let (profile, removal_id, fallback_agents, fallback_aliases) =
-                        match pending.undo {
-                            Some(undo) => {
-                                self.removal_state
-                                    .record_finalized(&pending.owner, &undo.removal_id);
-                                (
-                                    Some(project_usage_freshness(undo.stored.public)),
-                                    Some(undo.removal_id),
-                                    undo.fallback_agents,
-                                    undo.fallback_aliases,
-                                )
-                            }
-                            None => (None, None, Vec::new(), Vec::new()),
-                        };
-                    completed.push(CompletedLocalAccountRemoval {
-                        owner: pending.owner,
-                        provider: pending.provider,
-                        profile_id: pending.profile_id,
-                        profile,
-                        removal_id,
-                        fallback_agents,
-                        fallback_aliases,
-                        local_cleanup_deferred_for_vault: false,
-                    });
+                    if let Some(undo) = pending.undo.as_ref() {
+                        self.removal_state
+                            .record_finalized(&pending.owner, &undo.removal_id);
+                        completed.push(
+                            PendingRuntimeCleanup::from_undo(undo).to_completed(&pending, false),
+                        );
+                    } else if let Some(cleanup) = pending.runtime_cleanup.as_ref() {
+                        completed.push(cleanup.to_completed(&pending, false));
+                    } else {
+                        completed.push(CompletedLocalAccountRemoval {
+                            owner: pending.owner,
+                            provider: pending.provider,
+                            profile_id: pending.profile_id,
+                            profile: None,
+                            removal_id: None,
+                            fallback_agents: Vec::new(),
+                            fallback_aliases: Vec::new(),
+                            local_cleanup_deferred_for_vault: false,
+                        });
+                    }
                 }
                 Err(error) => {
                     // Once the Undo window has passed, keep the removal non-undoable even if
-                    // local cleanup hit an error; preserve runtime cleanup metadata and never
-                    // strand unrelated removals.
+                    // local cleanup hit an error; persist runtime cleanup metadata until
+                    // RuntimeState acknowledges it, and never strand unrelated removals.
                     if let Some(undo) = pending.undo.clone() {
+                        let cleanup = PendingRuntimeCleanup::from_undo(&undo);
                         let mut next = document.clone();
                         if let Some(entry) = next
                             .pending_account_removals
@@ -974,27 +1094,21 @@ impl ProviderAccountProfileRegistry {
                             .find(|entry| entry.same_entry(&pending))
                         {
                             entry.undo = None;
+                            entry.runtime_cleanup = Some(cleanup.clone());
                         }
                         match self.persist_locked(&next) {
                             Ok(()) => {
                                 *document = next;
                                 self.removal_state
                                     .record_finalized(&pending.owner, &undo.removal_id);
-                                completed.push(CompletedLocalAccountRemoval {
-                                    owner: pending.owner,
-                                    provider: pending.provider,
-                                    profile_id: pending.profile_id,
-                                    profile: Some(project_usage_freshness(undo.stored.public)),
-                                    removal_id: Some(undo.removal_id),
-                                    fallback_agents: undo.fallback_agents,
-                                    fallback_aliases: undo.fallback_aliases,
-                                    local_cleanup_deferred_for_vault: false,
-                                });
+                                completed.push(cleanup.to_completed(&pending, false));
                             }
                             Err(save_error) => {
                                 failure.get_or_insert(save_error);
                             }
                         }
+                    } else if let Some(cleanup) = pending.runtime_cleanup.as_ref() {
+                        completed.push(cleanup.to_completed(&pending, false));
                     }
                     failure.get_or_insert(error);
                 }
@@ -1008,18 +1122,19 @@ impl ProviderAccountProfileRegistry {
         config: &DaemonConfig,
     ) -> Result<(), DaemonError> {
         let now_ms = crate::session::unix_epoch_ms();
-        let has_due_undo = {
+        let needs_runtime_finalizer = {
             let document = self.read_document()?;
             document.pending_account_removals.iter().any(|entry| {
-                entry
-                    .undo
-                    .as_ref()
-                    .is_some_and(|undo| now_ms >= undo.finalize_at_ms)
+                entry.runtime_cleanup.is_some()
+                    || entry
+                        .undo
+                        .as_ref()
+                        .is_some_and(|undo| now_ms >= undo.finalize_at_ms)
             })
         };
-        if has_due_undo {
-            // Leave due Undo removals for the runtime bootstrap finalizer so RuntimeState
-            // reconciles fallback agents, usage alert rules, and sign-in notices.
+        if needs_runtime_finalizer {
+            // Leave due Undo removals and unacknowledged runtime cleanups for the runtime
+            // bootstrap finalizer so RuntimeState reconciles agents, alerts, and notices.
             return Ok(());
         }
         let (_, failure) = self.finish_due_account_removals_at(config, now_ms)?;

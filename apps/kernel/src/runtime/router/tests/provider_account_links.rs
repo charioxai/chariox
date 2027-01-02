@@ -1796,3 +1796,228 @@ async fn undo_remove_keeps_account_names_unique_across_rename_and_create() {
     assert_eq!(renamed.label, "Work");
     router.runtime_state().shutdown_cleanup().await.unwrap();
 }
+
+#[tokio::test]
+async fn row2952_crash_between_first_save_and_runtime_apply_replays_on_bootstrap() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("row2952-crash-between-saves");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+
+    let (session_id, agent_id, profile_id, folder) = {
+        let router = CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(
+                crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
+            )),
+            4,
+        );
+        let profile = router
+            .provider_account_profiles
+            .create_managed("local", "codex", "crash-between-saves")
+            .unwrap();
+        let folder = config
+            .account_profile_registry_path()
+            .parent()
+            .unwrap()
+            .join("provider-accounts/local/codex")
+            .join(&profile.profile_id);
+        assert!(folder.is_dir());
+
+        let created_session = request(
+            &router,
+            serde_json::json!({
+                "CreateSession": root.session_request()
+                    .with_alias("CrashBetweenSaves")
+                    .with_agent_defaults(
+                        crate::session::SessionAgentDefaults::new("codex")
+                            .with_account_profile(&profile.profile_id)
+                    )
+            }),
+        )
+        .await
+        .expect("session bound to account should be created");
+        let LocalDaemonResponse::SessionCreated { session, .. } = created_session else {
+            panic!("expected SessionCreated");
+        };
+        let session_id = session.id().to_string();
+        let agent_id = session.agents()[0].id().to_string();
+
+        let removed = request(
+            &router,
+            serde_json::json!({
+                "RemoveProviderAccountProfile": {
+                    "provider": "codex",
+                    "account_profile": profile.profile_id,
+                }
+            }),
+        )
+        .await
+        .expect("removing account must open Undo window");
+        let LocalDaemonResponse::ProviderAccountProfileRemoved {
+            pending_removal: Some(pending),
+            ..
+        } = removed
+        else {
+            panic!("expected pending removal");
+        };
+
+        // Execute ONLY the first save (local deletion + persist runtime_cleanup), then
+        // simulate a hard stop / task abort BEFORE apply_completed_provider_account_removals runs.
+        let (completed, err) = router
+            .runtime_state()
+            .provider_account_profile_registry()
+            .finish_due_account_removals_at(&config, pending.finalize_at_ms)
+            .unwrap();
+        assert!(err.is_none());
+        assert_eq!(completed.len(), 1);
+        assert!(!folder.exists(), "first save deleted the local folder");
+
+        // Verify the agent is still bound to the removed account and runtime_cleanup is on disk.
+        let state_before = request(
+            &router,
+            serde_json::json!({ "GetSessionState": { "session_id": session_id } }),
+        )
+        .await
+        .unwrap();
+        let LocalDaemonResponse::SessionState { session, .. } = state_before else {
+            panic!("expected SessionState");
+        };
+        assert_eq!(
+            session.agents()[0].provider_account_profile(),
+            profile.profile_id
+        );
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config.account_profile_registry_path()).unwrap(),
+        )
+        .unwrap();
+        let pending_arr = raw["pending_account_removals"].as_array().unwrap();
+        assert_eq!(pending_arr.len(), 1);
+        assert_eq!(
+            pending_arr[0]["local_cleanup_done"],
+            serde_json::json!(true)
+        );
+        assert!(pending_arr[0]["runtime_cleanup"].is_object());
+
+        router.runtime_state().shutdown_cleanup().await.unwrap();
+        (session_id, agent_id, profile.profile_id, folder)
+    };
+
+    // Real DaemonApp::bootstrap + router composition after the crash must replay
+    // apply_completed_provider_account_removals and then clear pending_account_removals.
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(
+            crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
+        )),
+        4,
+    );
+    assert!(!folder.exists());
+    let state_after = request(
+        &router,
+        serde_json::json!({ "GetSessionState": { "session_id": session_id } }),
+    )
+    .await
+    .unwrap();
+    let LocalDaemonResponse::SessionState { session, .. } = state_after else {
+        panic!("expected SessionState");
+    };
+    let agent = session
+        .agents()
+        .iter()
+        .find(|entry| entry.id() == agent_id)
+        .expect("restored agent should exist");
+    assert_eq!(
+        agent.provider_account_profile(),
+        "default",
+        "bootstrap replay must move the bound agent off {profile_id} onto default after a crash between saves"
+    );
+    let raw_after: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(config.account_profile_registry_path()).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        raw_after
+            .get("pending_account_removals")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "second save after replay must clear pending_account_removals, got {raw_after}"
+    );
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn row2952_background_finalizer_loop_wakes_and_finalizes_staged_removal() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("row2952-real-loop-wakeup");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(
+            crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
+        )),
+        4,
+    );
+
+    // Start the REAL background finalizer loop while there are 0 pending removals so it
+    // parks on notified.await.
+    let finalizer_task = tokio::spawn(
+        crate::runtime::provider_account_control::run_provider_account_removal_finalizer(
+            router.runtime_state().clone(),
+        ),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let profile = router
+        .provider_account_profiles
+        .create_managed("local", "codex", "loop-wake-trial")
+        .unwrap();
+    let folder = config
+        .account_profile_registry_path()
+        .parent()
+        .unwrap()
+        .join("provider-accounts/local/codex")
+        .join(&profile.profile_id);
+    assert!(folder.is_dir());
+
+    // Stage an undoable removal with an already-elapsed deadline via the real registry API
+    // so begin_undoable_local_removal's notify_waiters() wakes the parked background loop.
+    let runtime = router.runtime_state();
+    let registry = runtime.provider_account_profile_registry();
+    let removal = registry
+        .prepare_local_removal(&config, "local", "codex", &profile.profile_id)
+        .unwrap();
+    let now_ms = crate::session::unix_epoch_ms();
+    let past_ms = now_ms.saturating_sub(20_000);
+    registry
+        .begin_undoable_local_removal(&config, &removal, past_ms, || Ok((Vec::new(), Vec::new())))
+        .unwrap();
+
+    // The real background loop must wake from notified.await and finalize without any manual call.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(config.account_profile_registry_path()).unwrap(),
+        )
+        .unwrap();
+        let empty = raw
+            .get("pending_account_removals")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if empty && !folder.exists() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "real run_provider_account_removal_finalizer loop did not wake and finalize removal: folder_exists={} raw={raw}",
+            folder.exists()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    finalizer_task.abort();
+    let _ = finalizer_task.await;
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}

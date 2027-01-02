@@ -530,8 +530,11 @@ async fn execute_undo_profile_removal(
 fn apply_completed_provider_account_removals(
     runtime_state: &KernelRuntimeState,
     completed: Vec<crate::account_profile::CompletedLocalAccountRemoval>,
-) {
+) -> bool {
+    let registry = runtime_state.provider_account_profile_registry();
+    let mut had_error = false;
     for entry in completed {
+        let mut entry_ok = true;
         if !entry.fallback_agents.is_empty() {
             let label = entry
                 .profile
@@ -557,6 +560,7 @@ fn apply_completed_provider_account_removals(
                 |account_profile| aliases.iter().any(|alias| alias == account_profile.trim()),
             ) {
                 tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not move agents off finalized removed account");
+                entry_ok = false;
             }
         }
         if let Err(error) = runtime_state.durable_state_store().clear_usage_alert_rule(
@@ -567,13 +571,29 @@ fn apply_completed_provider_account_removals(
             },
         ) {
             tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not clear usage alert rule for finalized removed account");
+            entry_ok = false;
         }
         if let Some(profile) = entry.profile.as_ref() {
             if let Err(error) = runtime_state.clear_provider_account_sign_in_notice(profile) {
                 tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not clear sign-in notice for finalized removed account");
+                entry_ok = false;
             }
         }
+        if entry_ok {
+            if let Err(error) = registry.acknowledge_runtime_cleanup(
+                &entry.owner,
+                &entry.provider,
+                &entry.profile_id,
+                entry.removal_id.as_deref(),
+            ) {
+                tracing::warn!(%error, provider = %entry.provider, profile_id = %entry.profile_id, "Could not persist runtime cleanup acknowledgement for removed account");
+                had_error = true;
+            }
+        } else {
+            had_error = true;
+        }
     }
+    had_error
 }
 
 /// Synchronously finalizes due account removals once `KernelRuntimeState` is constructed so
@@ -590,7 +610,7 @@ pub fn finalize_due_provider_account_removals_on_bootstrap(runtime_state: &Kerne
                 tracing::warn!(%error, "A removed account still needs local cleanup");
             }
             if !completed.is_empty() {
-                apply_completed_provider_account_removals(runtime_state, completed);
+                let _ = apply_completed_provider_account_removals(runtime_state, completed);
                 runtime_state.record_room_list_change();
             }
         }
@@ -617,12 +637,22 @@ fn finalizer_wait_ms(
     had_error: bool,
     retry_backoff_ms: u64,
 ) -> Option<u64> {
-    let deadline_ms = deadline_ms?;
-    let remaining = deadline_ms.saturating_sub(now_ms);
-    if had_error || remaining == 0 {
-        Some(retry_backoff_ms.max(FINALIZER_RETRY_BASE_MS))
-    } else {
-        Some(remaining)
+    let retry_ms = retry_backoff_ms.max(FINALIZER_RETRY_BASE_MS);
+    match deadline_ms {
+        Some(deadline_ms) => {
+            let remaining = deadline_ms.saturating_sub(now_ms);
+            if remaining == 0 {
+                Some(retry_ms)
+            } else if had_error {
+                // Retry the failing entry with backoff without delaying an earlier
+                // healthy Undo deadline past its own expiry.
+                Some(remaining.min(retry_ms))
+            } else {
+                Some(remaining)
+            }
+        }
+        None if had_error => Some(retry_ms),
+        None => None,
     }
 }
 
@@ -640,12 +670,14 @@ async fn finalize_due_provider_account_removals_with_status(
         operation: "finalize pending provider account removals",
         message: error.to_string(),
     })??;
-    let had_failure = failure.is_some();
+    let mut had_failure = failure.is_some();
     if let Some(error) = failure {
         tracing::warn!(%error, "A removed account still needs local cleanup");
     }
     let count = completed.len();
-    apply_completed_provider_account_removals(runtime_state, completed);
+    if apply_completed_provider_account_removals(runtime_state, completed) {
+        had_failure = true;
+    }
     if count > 0 {
         runtime_state
             .with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
@@ -1145,7 +1177,7 @@ mod tests {
         // Normal future deadline with no error waits exact remaining duration.
         assert_eq!(finalizer_wait_ms(Some(10_500), 10_000, false, 0), Some(500));
         assert_eq!(finalizer_wait_ms(None, 10_000, false, 0), None);
-        // Past deadline (wait_ms == 0) or error uses bounded non-zero retry backoff.
+        // Past deadline (wait_ms == 0) uses bounded non-zero retry backoff.
         let b1 = next_finalizer_retry_backoff_ms(0);
         assert_eq!(b1, FINALIZER_RETRY_BASE_MS);
         assert_eq!(
@@ -1154,7 +1186,12 @@ mod tests {
         );
         let b2 = next_finalizer_retry_backoff_ms(b1);
         assert_eq!(b2, FINALIZER_RETRY_BASE_MS * 2);
-        assert_eq!(finalizer_wait_ms(Some(10_500), 10_000, true, b2), Some(b2));
+        // Error with no remaining Undo deadline still retries with bounded backoff.
+        assert_eq!(finalizer_wait_ms(None, 10_000, true, b2), Some(b2));
+        // Error with a closer healthy future Undo deadline never delays that deadline.
+        assert_eq!(finalizer_wait_ms(Some(10_500), 10_000, true, b2), Some(500));
+        // Error with a farther future Undo deadline wakes earlier at retry backoff.
+        assert_eq!(finalizer_wait_ms(Some(20_000), 10_000, true, b2), Some(b2));
         // Backoff caps cleanly at FINALIZER_RETRY_MAX_MS.
         assert_eq!(
             next_finalizer_retry_backoff_ms(FINALIZER_RETRY_MAX_MS),

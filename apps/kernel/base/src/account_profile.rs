@@ -12240,12 +12240,23 @@ echo "$3" >> "$HOME/calls"
             );
         assert_eq!(first_done.fallback_agents.len(), 1);
         assert_eq!(first_done.fallback_agents[0].agent_id, "worker-b");
-        assert!(
-            completed
-                .iter()
-                .any(|entry| entry.profile_id == second.profile_id),
-            "failure on first due removal must not abort unrelated second due removal"
-        );
+        let second_done = completed
+            .iter()
+            .find(|entry| entry.profile_id == second.profile_id)
+            .expect("failure on first due removal must not abort unrelated second due removal");
+        // Runtime cleanup metadata stays persisted until RuntimeState acknowledges it.
+        assert!(registry
+            .read_document()
+            .unwrap()
+            .removing("local", "codex", &second.profile_id));
+        registry
+            .acknowledge_runtime_cleanup(
+                &second_done.owner,
+                &second_done.provider,
+                &second_done.profile_id,
+                second_done.removal_id.as_deref(),
+            )
+            .unwrap();
         assert!(!registry
             .read_document()
             .unwrap()
