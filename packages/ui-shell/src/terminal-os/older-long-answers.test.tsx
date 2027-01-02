@@ -38,7 +38,7 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
       entries: inline ? [{ entry_index: turn * 10 + 1, entry: { kind: "provider_output", agent_id: "agent-1", text: "word ".repeat(1020) + `Answer ${turn} ends` } }] : [reply.row], blobs: inline ? [] : long ? [prompt.blob, reply.blob] : [reply.blob],
     }
   })
-  const history = { SessionHistoryOutline: { agents: [{ agent_id: "agent-1", turns, next_cursor: undefined, prefetched_blobs: inline ? [] : [contents.get(blobOf(41))] }] } }
+  let history = { SessionHistoryOutline: { agents: [{ agent_id: "agent-1", turns, next_cursor: undefined, prefetched_blobs: inline ? [] : [contents.get(blobOf(41))] }] } }
   const asked: string[] = []
   const page = await mount(t, {
     localKernelId: id("k1"),
@@ -104,7 +104,15 @@ async function openConversation(t: TestContext, longPromptOf?: number, missing: 
   }
   const watchers = () => new Set([...watched].filter(watch => watch.target.matches("[data-answer-rest], .ap-turn")).map(watch => watch.observer))
   const pane = page.doc.querySelector<HTMLElement>("[data-room-pane='agent-1'] .agent-terminal")!
-  return { page, pane, asked, come, near, press, said, whole, leave, watchers, watched, settle }
+  const storeLatest = async () => {
+    const reply = longRow(51, "provider_output", answer(5))
+    const updated = turns.map(turn => turn.turn_id === "turn-5" ? { ...turn, entries: [reply.row], blobs: [reply.blob] } : turn)
+    history = { SessionHistoryOutline: { agents: [{ agent_id: "agent-1", turns: updated, next_cursor: undefined, prefetched_blobs: [reply.content] }] } }
+    await act(async () => { page.kernel.setStatus({ state: "reconnecting", reason: "connection lost" }) })
+    await act(async () => { page.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+    await settle()
+  }
+  return { page, pane, asked, come, near, press, said, whole, leave, watchers, watched, settle, turn, storeLatest }
 }
 
 test("row 2815: an older long answer is neither read nor drawn whole before the reader comes near its rest", async t => {
@@ -189,6 +197,37 @@ test("row 2815: the rest of an answer that is gone is asked for a few times, the
 test("row 2815: one pane shares the watcher for all cut answers", async t => {
   const view = await openConversation(t)
   assert.equal(view.watchers().size, 1)
+})
+
+test("a pending answer stays collapsed after leaving the viewport until it comes near again", async t => {
+  let release!: () => void
+  const view = await openConversation(t, undefined, undefined, undefined, new Promise<void>(resolve => { release = resolve }))
+  t.after(() => release())
+  const article = view.turn(2)!
+  const watchingArticle = () => [...view.watched].some(watch => watch.target === article)
+  await view.near(2)
+  assert.ok(watchingArticle())
+  await view.leave(2)
+  assert.equal(watchingArticle(), false, "an old intersection must not re-arm the article observer")
+  assert.ok([...view.watched].some(watch => watch.target === article.querySelector("[data-answer-rest]")))
+  await view.near(2)
+  assert.ok(watchingArticle())
+  await act(async () => { release() })
+  await view.settle()
+  assert.deepEqual(view.whole(), [2, 5])
+  assert.equal(view.asked.filter(id => id === blobOf(21)).length, 1)
+})
+
+test("the first stored answer keeps the existing turn and prompt mounted", async t => {
+  const view = await openConversation(t, undefined, undefined, undefined, undefined, true)
+  const article = view.turn(5)!
+  const prompt = article.querySelector("[data-turn-prompt]")
+  assert.ok(prompt)
+  assert.ok(!view.said(5).includes("Answer 5 begins"))
+  await view.storeLatest()
+  assert.ok(view.said(5).includes("Answer 5 begins"), "the stored answer arrived")
+  assert.ok(view.turn(5) === article, "the reader's turn must stay mounted")
+  assert.ok(article.querySelector("[data-turn-prompt]") === prompt, "the prompt anchor must survive")
 })
 
 test("row 2815: an answer far outside the pane lets go of its full rendering", async t => {
