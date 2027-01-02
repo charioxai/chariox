@@ -377,3 +377,66 @@ fn an_inherited_inbox_only_brief_cannot_silence_a_separate_requested_result() {
         .unwrap()
         .is_some());
 }
+
+#[test]
+fn explicitly_waiting_on_an_inbox_only_peer_in_another_room_survives_restart() {
+    for waiting in [false, true] {
+        let mut f = Fixture::new();
+        brief(&f, false, "p", "pick", "inbox_only");
+        f.apply(Operation::Begin {
+            owner: "owner".into(),
+            room: "garden".into(),
+            agent: "lead".into(),
+            prompt: "plan".into(),
+            run: Some("planning".into()),
+            now: 1102,
+        });
+        f.apply(Operation::Subscribe {
+            task: "plan".into(),
+            prompt: "plan".into(),
+            registration: Registration {
+                id: "follow".into(),
+                task_id: "plan".into(),
+                source_id: "agent".into(),
+                obligation_id: None,
+                source_cursor: 0,
+                live: true,
+                peer: true,
+            },
+        });
+        if waiting {
+            f.apply(Operation::Yield {
+                task: "plan".into(),
+                prompt: "plan".into(),
+                registrations: vec!["follow".into()],
+                cursor: 0,
+                deadline: Some(60_000),
+                reason: "waiting for apples".into(),
+                now: 1103,
+            });
+            f.apply(Operation::Settle {
+                room: "garden".into(),
+                agent: "lead".into(),
+                prompt: "plan".into(),
+                run: "planning".into(),
+                has_answer: true,
+                cancelled: false,
+                now: 1104,
+            });
+        }
+        reopen(&mut f);
+        f.apply(Operation::SourceOutcome {
+            room: "room".into(),
+            source: "agent".into(),
+            occurrence: "task-terminal-p".into(),
+            success: true,
+            public_answer: None,
+            now: 1105,
+        });
+        let rows = f.store.agent_inbox("garden", "lead", 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payload["notify"], "inbox_only");
+        let front = f.store.agent_delivery_front("garden", "lead").unwrap();
+        assert_eq!(front.as_ref(), waiting.then_some(&rows[0]));
+    }
+}

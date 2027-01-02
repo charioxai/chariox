@@ -786,7 +786,10 @@ fn releasing_an_ordinary_message_for_an_idle_leader_preserves_the_result() {
         let started = front(&f.store).unwrap();
         assert_eq!(started.sequence, sent.sequence);
         handled(&f.store, &started);
-        let reopened = DurableKernelStateStore::open_owned(f.root.join("state.sqlite")).unwrap();
+        let mut f = f;
+        let temporary = DurableKernelStateStore::open_owned(f.root.join("temporary.sqlite")).unwrap();
+        drop(std::mem::replace(&mut f.store, temporary));
+        f.store = DurableKernelStateStore::open_owned(f.root.join("state.sqlite")).unwrap();
         let finish = if peer {
             occurrence(
                 ROOM, LEAD, "south/garden/elm", "task-terminal-pick", "peer_event",
@@ -795,8 +798,8 @@ fn releasing_an_ordinary_message_for_an_idle_leader_preserves_the_result() {
         } else {
             end("elm", "pick", json!({"notify":"results"}))
         };
-        let row = record(&reopened, finish);
-        assert_eq!(front(&reopened), Some(row), "peer={peer}");
+        let row = record(&f.store, finish);
+        assert_eq!(front(&f.store), Some(row), "peer={peer}");
     }
 }
 
