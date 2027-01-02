@@ -85,6 +85,33 @@ test('catches planted wait text in a brand-new file under another name and in a 
     assert.equal(resSurviving.status, 1, 'waitReasonText after https:// URL on same line must fail')
     assert.match(resSurviving.text, /sidebar-roster-card\.tsx:1: uses waitReasonText outside the agent pane/)
     assert.match(resSurviving.text, /sidebar-roster-card\.tsx:2: uses waitReasonText outside the agent pane/)
+
+    // Planted 5: new file using only data-agent={id} + literal "Waiting for"
+    r.write(
+      'packages/ui-shell/src/terminal-os/sidebar-roster-card.tsx',
+      'export const Card = ({ id }: any) => <div data-agent={id}><span>Waiting for CI</span></div>\n',
+    )
+    const resDataAgent = r.run(check.name)
+    assert.equal(resDataAgent.status, 1, 'new file with data-agent={id} + "Waiting for" must fail')
+    assert.match(resDataAgent.text, /sidebar-roster-card\.tsx:1: renders "Waiting for" text in an agent row or list/)
+
+    // Non-false-positives: JSX apostrophe before // comment, non-list view with "Waiting for", and status-dot map
+    r.write(
+      'packages/ui-shell/src/terminal-os/sidebar-roster-card.tsx',
+      [
+        'export const Card = ({ id }: any) => <div data-agent={id}><span>Don\'t show wait text</span></div>',
+        '// Row 3286: never render "Waiting for" in agent rows',
+      ].join('\n') + '\n',
+    )
+    r.write(
+      'packages/ui-shell/src/terminal-os/settings-cloud-account.tsx',
+      'export const Cloud = () => <p>Waiting for your approval</p>\n',
+    )
+    r.write(
+      'packages/ui-shell/src/terminal-os/phone-assistant-window.tsx',
+      'const stateLabel = { waiting: "Waiting for you" }\nexport const W = () => <span>{stateLabel.waiting}</span>\n',
+    )
+    assert.equal(r.run(check.name).status, 0, 'JSX apostrophe before comment, non-list view, and status-dot map pass')
   } finally {
     r.dispose()
   }

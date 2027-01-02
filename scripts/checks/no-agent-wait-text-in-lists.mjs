@@ -22,7 +22,7 @@ const AGENT_LIST_PATH_RE = /(?:\/agents-panel\/|\/agents-panel-slot\.tsx$|\/room
 
 // Any UI file rendering agent-list DOM markers is also treated as an agent list/row file,
 // catching brand-new files added under any name.
-const AGENT_LIST_MARKER_RE = /\b(?:room-agent-item|room-agent-row|agents-item|agents-row|data-agent=|data-assistant=|data-sub-agent)\b/
+const AGENT_LIST_MARKER_RE = /(?:\b(?:room-agent-item|room-agent-row|agents-item|agents-row|data-sub-agent|data-room-agent)\b|\b(?:data-agent|data-assistant)=)/
 
 // Cause-based ban: no UI file outside ALLOWED_PANE_FILES may touch the wait-text helpers or DOM markers.
 const WAIT_HELPER_RE = /\b(?:waitingForText|roomAgentWaitText|waitReasonText|waitSentence)\b|data-agent-wait|\bagents-wait-line\b/
@@ -60,7 +60,8 @@ function stripCommentsByLine(fileText) {
     if (quote) {
       out.push(ch)
       if (ch === '\\' && next !== undefined) { out.push(next); i++; continue }
-      if (ch === quote) quote = null
+      // Single/double quotes cannot span unescaped newlines in JS; resetting avoids JSX apostrophes (e.g. Don't) swallowing later // comments.
+      if (ch === quote || (ch === '\n' && quote !== '`')) quote = null
       continue
     }
     if (ch === '/' && next === '*') { inBlock = true; i++; continue }
@@ -80,10 +81,12 @@ export default {
     const cloud = isCloudRepo(ctx)
     const excluded = cloud ? excludedWebSources(ctx) : new Set()
     const findings = []
+    let scanned = 0
     for (const file of ctx.files) {
       if (!inScope(file, cloud, excluded)) continue
       const text = ctx.read(file)
       if (text === null) continue
+      scanned++
       const lines = stripCommentsByLine(text)
       const stripped = lines.join('\n')
       const isAgentList = AGENT_LIST_PATH_RE.test(file) || AGENT_LIST_MARKER_RE.test(stripped)
@@ -107,6 +110,13 @@ export default {
           })
         }
       }
+    }
+    if (scanned === 0) {
+      findings.push({
+        file: cloud ? 'apps/web/src' : 'packages/ui-shell/src',
+        line: 1,
+        what: 'no UI source files were scanned; check scope configuration',
+      })
     }
     return findings
   },
