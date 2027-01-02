@@ -152,8 +152,8 @@ export const TabArrangementPopover = memo(function TabArrangementPopover({ ancho
           ))}
         </div>
       ) : null}
-      {draft.preset === null ? <div className="arrangement-start"><strong>Choose an arrangement</strong><span>Each slot becomes a sub-window inside this window.</span></div>
-        : draft.preset === "freeform" ? <div className="arrangement-start"><strong>Single tab</strong><span>Return to the regular tabbed window.</span></div>
+      {draft.preset === null ? <div key="choose" className="arrangement-start"><strong>Choose an arrangement</strong><span>Each slot becomes a sub-window inside this window.</span></div>
+        : draft.preset === "freeform" ? <div key="freeform" className="arrangement-start"><strong>Single tab</strong><span>Return to the regular tabbed window.</span></div>
         : <div className="arrangement-board">{column("left", draft.left, 0)}{column("right", draft.right, draft.left)}</div>}
       <div className={`arrangement-tray${tray.length ? "" : " empty"}${over === "tray" ? " drag-over" : ""}`} data-tab-arrangement-tray>
         <span className="arrangement-tray-label">Unassigned</span>

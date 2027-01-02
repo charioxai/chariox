@@ -40,6 +40,7 @@ export const agentsPanelStyles = `
 .terminal-os .agents-section:first-of-type { padding-top: 0; }
 .terminal-os .agents-section-header { display: flex; align-items: center; height: var(--size-20); margin-bottom: 0; padding: 0 var(--size-8); }
 .terminal-os .agents-section-title, .terminal-os .agents-section-toggle { display: inline-flex; min-width: 0; align-items: baseline; gap: var(--size-6); padding: 0; border: 0; background: transparent; color: var(--muted); font: inherit; font-weight: 600; white-space: nowrap; }
+.terminal-os :is(.agents-section-title, .agents-section-toggle) > small { font-variant-numeric: tabular-nums; }
 .terminal-os .agents-section-title > span, .terminal-os .agents-section-toggle > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .agents-section-toggle { cursor: var(--cursor-pointer); align-items: center; }
 .terminal-os .agents-section-open { cursor: var(--cursor-pointer); }
@@ -78,7 +79,7 @@ export const agentsPanelStyles = `
 .terminal-os .agents-assistants-list { display: grid; gap: calc(var(--density-pad-block) / 2); max-height: calc(var(--density-row) * 6); overflow-y: auto; margin-top: calc(var(--density-pad-block) / 2); scrollbar-width: none; }
 .terminal-os .agents-assistants-list::-webkit-scrollbar { display: none; }
 .terminal-os .assistant-menu-row.room-agent-row { display: grid; width: 100%; min-height: 0; grid-template-columns: minmax(0, 1fr); align-items: start; padding: calc(var(--density-pad-block) * 0.75) var(--density-pad-inline); text-align: left; font: inherit; }
-.terminal-os .assistant-menu-row .room-agent-content { gap: 0; }
+.terminal-os .assistant-menu-row .room-agent-content { grid-auto-rows: var(--size-20); gap: 0; }
 .terminal-os .assistant-menu-row .room-agent-state { width: auto; min-width: calc(var(--density-pad-block) * 5); flex: none; grid-template-columns: minmax(0, auto); }
 .terminal-os .assistant-menu-row .room-agent-state > * { grid-area: 1 / 1; }
 .terminal-os .assistant-menu-row .room-agent-state .agent-dot { justify-self: center; }
@@ -88,7 +89,7 @@ export const agentsPanelStyles = `
 .terminal-os .assistant-menu-row.inner-list-row small { margin-left: 0; }
 .terminal-os .assistant-menu-name > strong { flex: 0 1 auto; color: var(--ink); }
 .terminal-os .assistant-default-tag { flex: none; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); background: var(--surface-selected); color: var(--muted); font-weight: 500; }
-.terminal-os .agents-assistants-empty { margin: var(--density-pad-block) var(--density-pad-inline) 0; color: var(--muted); }
+.terminal-os .agents-assistants-empty { display: flex; align-items: center; min-height: calc(var(--size-20) * 2 + var(--density-pad-block) * 1.5); margin: calc(var(--density-pad-block) / 2) var(--density-pad-inline) 0; color: var(--muted); }
 .terminal-os .agents-rooms-head { justify-content: space-between; flex: none; padding: var(--density-gap) calc(var(--density-pad-block) * 1.5 + var(--density-pad-inline)) var(--density-pad-block); }
 .terminal-os .agents-new-room { flex: none; color: var(--ink); }
 .terminal-os .agents-list-wrap { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
