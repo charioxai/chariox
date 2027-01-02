@@ -6,9 +6,10 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
-import { createStore, type AgentRef, type KernelId, type Navigator, type RoomSession, type RoomTranscript as Transcript, type RoomWaitEvent, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
+import { createStore, type AgentRef, type KernelId, type Navigator, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type RoomWaitEvent, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
 import { RoomTranscript } from "./room-transcript.js"
-import { PaneWaitContext, TranscriptWaitRow } from "./pane-activity.js"
+import { PaneWaitContext, TranscriptWaitRow, transcriptWaitActive } from "./pane-activity.js"
+import { paneStyles } from "./pane-styles.js"
 
 function setupDom(t: { after: (fn: () => Promise<void> | void) => void }) {
   const dom = new JSDOM('<!doctype html><div id="app"></div>', { pretendToBeVisual: true })
@@ -109,29 +110,28 @@ test("row 2950: finished wait ('Waited 14 min 58 s · woken by its source event'
   assert.equal(doc.querySelector('[data-action="cancel-wait"]'), null, "finished wait inside opened group has no remove button")
 })
 
-test("row 2950: every finished wait ending (timer, message, sub-agent, timed out, cancelled, machine removed, connection lost, source ended) folds cleanly without error styling", async t => {
+const waitTurn = (turnId: string, texts: readonly string[], lifecycle = "completed") => ({
+  turn_id: turnId,
+  lifecycle,
+  started_at_ms: 1_000_000,
+  ...lifecycle === "completed" ? { completed_at_ms: 1_900_000 } : {},
+  user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Watch the build" } },
+  entries: texts.map((text, index) => toolEntry(index + 2, text)),
+} as unknown as SessionHistoryOutlineTurn)
+
+test("row 2950: every wait that ended normally (its source, a message, a sub-agent, timed out) folds cleanly without error styling", async t => {
   const { doc, root } = setupDom(t)
   const session = makeSession()
   const endings: readonly { readonly kind: string; readonly status: string; readonly expectedTitle: RegExp }[] = [
     { kind: "source_completed", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by its source ending/ },
     { kind: "message", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by a message/ },
     { kind: "child_finished", status: "completed", expectedTitle: /Waited 14 min 58 s · woken by a sub-agent finishing/ },
+    { kind: "deadline_reached", status: "completed", expectedTitle: /Timed out after 14 min 58 s/ },
     { kind: "deadline_reached", status: "failed", expectedTitle: /Timed out after 14 min 58 s/ },
-    { kind: "cancelled", status: "cancelled", expectedTitle: /Waited 14 min 58 s · cancelled/ },
-    { kind: "machine_removed", status: "error", expectedTitle: /Waited 14 min 58 s · machine removed/ },
-    { kind: "connection_lost", status: "failed", expectedTitle: /Waited 14 min 58 s · connection lost/ },
-    { kind: "source_lost", status: "error", expectedTitle: /Waited 14 min 58 s · wait ended/ },
   ]
 
   for (const [idx, ending] of endings.entries()) {
-    const transcript = makeTranscript([{
-      turn_id: `turn-end-${idx}`,
-      lifecycle: "completed",
-      started_at_ms: 1_000_000,
-      completed_at_ms: 1_900_000,
-      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: `Run ${ending.kind}` } },
-      entries: [toolEntry(2, waitRecord({ id: `wait:w-${idx}:1000000`, status: ending.status, woken_by: { kind: ending.kind, source_id: `s-${idx}` } }))],
-    } as unknown as SessionHistoryOutlineTurn])
+    const transcript = makeTranscript([waitTurn(`turn-end-${idx}`, [waitRecord({ id: `wait:w-${idx}:1000000`, status: ending.status, woken_by: { kind: ending.kind, source_id: `s-${idx}` } })])])
 
     await act(async () => root.render(<RoomTranscript agentId="a1" transcript={transcript} session={session} suppressLiveWait />))
     const collapsed = doc.body.textContent ?? ""
@@ -143,6 +143,53 @@ test("row 2950: every finished wait ending (timer, message, sub-agent, timed out
     await act(async () => { toggle.click() })
     assert.match(doc.body.textContent ?? "", ending.expectedTitle, `opening ${ending.kind} shows its wait title`)
     await act(async () => { toggle.click() })
+  }
+})
+
+// The kernel stores every ended wait as "completed" and names the ending in `woken_by.kind`; an older or outside record may carry it in its status.
+for (const ending of [
+  { name: "was stopped", kind: "cancelled", status: "cancelled", state: "stopped", title: "Waited 14 min 58 s · cancelled" },
+  { name: "lost its source", kind: "source_lost", status: "error", state: "failed", title: "Waited 14 min 58 s · wait ended" },
+  { name: "lost its connection", kind: "connection_lost", status: "failed", state: "failed", title: "Waited 14 min 58 s · connection lost" },
+  { name: "lost its machine", kind: "machine_removed", status: "error", state: "failed", title: "Waited 14 min 58 s · machine removed" },
+]) test(`row 2950: a wait that ${ending.name} stays a visible row of its own`, async t => {
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+  const rows = () => [...doc.querySelectorAll<HTMLElement>(".ap-steps > .ap-step")]
+  for (const status of ["completed", ending.status]) {
+    const text = waitRecord({ status, woken_by: { kind: ending.kind, source_id: "s-1" } })
+    const draw = async (transcript: Transcript, readOnly: boolean) => { await act(async () => root.render(<RoomTranscript key={`${status}:${transcript.revision}:${readOnly}`} agentId="a1" transcript={transcript} session={session} readOnly={readOnly} suppressLiveWait />)) }
+    const stands = (where: string) => {
+      const row = rows().find(candidate => candidate.querySelector(".ap-what")?.textContent?.startsWith(ending.title))
+      assert.ok(row, `${where}, stored ${status}: the wait stands as its own row (got: ${doc.body.textContent})`)
+      assert.equal(row.querySelector(".ap-step-body"), null, `${where}, stored ${status}: the row is its title, without the stored record`)
+      const state = status === "completed" ? null : ending.state
+      assert.equal(row.classList.contains("failed"), state === "failed", `${where}, stored ${status}: red only when the record says it failed`)
+      assert.equal(row.classList.contains("live"), false, `${where}, stored ${status}: never looks like it is still running`)
+      assert.equal(row.querySelector(".sr-only")?.textContent ?? null, state && ` (${state})`, `${where}, stored ${status}: spoken state`)
+    }
+
+    await draw(makeTranscript([waitTurn("turn-alone", [text])]), false)
+    stands("alone")
+    assert.doesNotMatch(doc.body.textContent ?? "", /Called/)
+
+    // Between two calls on each side: both groups fold around it and neither counts it or turns red.
+    const call = (id: string) => JSON.stringify({ id, tool: "bash", status: "completed", title: `Ran step ${id}`, input: { command: `echo ${id}` } })
+    await draw(makeTranscript([waitTurn("turn-between", [call("a"), call("b"), text, call("c"), call("d")])]), false)
+    stands("between calls")
+    assert.equal(doc.querySelectorAll(".ap-steps > .ap-run").length, 2)
+    assert.equal(doc.querySelector(".ap-run.failed"), null)
+
+    // The last thing so far in a turn that goes on: the wait has ended all the same.
+    await draw(makeTranscript([waitTurn("turn-open", [text], "open")]), false)
+    stands("last in an open turn")
+    await draw(makeTranscript([waitTurn("turn-open-after-calls", [call("a"), call("b"), text], "open")]), false)
+    stands("last in an open turn, after calls")
+
+    // The preview of a stored call that is not loaded yet, in a sub-agent's conversation.
+    const blobTurn = { ...waitTurn("turn-blob", []), blobs: [{ blob_id: "blob-1", kind: "provider_tool", sequence_start: 2, sequence_end: 2, entry_count: 1, total_chars: text.length, timestamp_ms: 1_900_000, preview: text }] } as unknown as SessionHistoryOutlineTurn
+    await draw(makeTranscript([blobTurn]), true)
+    stands("stored preview")
   }
 })
 
@@ -284,7 +331,9 @@ test("row 2950: two waits in a row, sub-agent readOnly pane, reload mid-wait & p
 
   await act(async () => root.render(<RoomTranscript agentId="a1" transcript={mixedTranscript} session={session} readOnly suppressLiveWait />))
   const text = doc.body.textContent ?? ""
-  assert.doesNotMatch(text, /Waited /, "reloaded blob preview and legacy finished wait stay folded in sub-agent/old conversations")
+  assert.doesNotMatch(text, /Waited 12 s/, "reloaded blob preview of a finished wait stays folded in sub-agent conversations")
+  assert.match(text, /Waited · cancelled/, "an old stopped wait without its end time stays visible and never reads as still waiting")
+  assert.doesNotMatch(text, /Waiting/)
   assert.match(text, /Called 1 tool/, "reloaded blob preview folds immediately before blob loads")
   assert.match(text, /Ran npm test/, "real failed tool call stays visible")
   assert.ok(doc.querySelector(".ap-step.failed"), "real failed tool call keeps .failed class")
@@ -442,4 +491,179 @@ test("row 2950: large readOnly sub-agent turn (>32 rows) ending in >=4 suppresse
   assert.match(text, /Sub-agent step 1/, "earliest row must be revealed after rAF grows visibleRows")
   assert.match(text, /Sub-agent step 34/, "newest non-wait row must render immediately")
   assert.doesNotMatch(text, /\bWaiting\b|\bWaited\b/)
+})
+
+test("row 2950 (1): active non-stalled 'running opencode-pty since ...' never shows in TranscriptWaitRow or transcriptWaitActive while stalled and long-silent warnings stay", async (t) => {
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+  const navigator = { kernels: createStore({ byId: {}, order: [] }) } as unknown as Navigator
+  const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "a1" }
+  const now = Date.now()
+  const emptyStops = { waits: [], wakes: [] }
+
+  // Active long command with recent output (or no lastActivityAtMs) -> must NOT render "running opencode-pty since ..."
+  const activePty: RoomLiveness = {
+    stalled: false,
+    events: [],
+    lastActivityAtMs: now - 2_000,
+    waitingOn: { kind: "tool", detail: "opencode-pty", sinceMs: now - 5 * 60_000 },
+  }
+  const activePtyNoActivity: RoomLiveness = {
+    stalled: false,
+    events: [],
+    waitingOn: { kind: "tool", detail: "opencode-pty", sinceMs: now - 5 * 60_000 },
+  }
+  assert.equal(transcriptWaitActive([], activePty, emptyStops, now), false, "active non-stalled tool must not mark transcriptWaitActive")
+  assert.equal(transcriptWaitActive([], activePtyNoActivity, emptyStops, now), false, "active non-stalled tool without lastActivityAtMs must not mark transcriptWaitActive")
+
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[]} liveness={activePty} session={session} />))
+  assert.equal(doc.querySelector("[data-wait-row]"), null, "active 'running opencode-pty since ...' must not render in conversation")
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[]} liveness={activePtyNoActivity} session={session} />))
+  assert.equal(doc.querySelector("[data-wait-row]"), null, "active 'running opencode-pty since ...' (no lastActivityAtMs) must not render in conversation")
+
+  // Truly silent tool (no output for 2 min, row 1283) and stalled provider still show
+  const silentTool: RoomLiveness = {
+    stalled: false,
+    events: [],
+    lastActivityAtMs: now - 2 * 60_000,
+    waitingOn: { kind: "tool", detail: "bash", sinceMs: now - 2 * 60_000 },
+  }
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[]} liveness={silentTool} session={session} />))
+  assert.match(doc.querySelector("[data-wait-row]")?.textContent ?? "", /Running bash · 2 min, no output for 2 min/)
+
+  const stalled: RoomLiveness = {
+    stalled: true,
+    events: [],
+    lastActivityAtMs: now - 4 * 60_000,
+    waitingOn: { kind: "tool", detail: "opencode-pty", sinceMs: now - 4 * 60_000 },
+  }
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={[]} liveness={stalled} session={session} />))
+  assert.match(doc.querySelector('[data-wait-row][data-wait-reason="stalled"]')?.textContent ?? "", /stalled: no provider activity/)
+})
+
+test("row 2950 (2): Waiting line shows local 24h screen time without Z in collapsed line and expanded list", async (t) => {
+  const prevTz = process.env.TZ
+  process.env.TZ = "Europe/Madrid"
+  t.after(() => {
+    if (prevTz === undefined) delete process.env.TZ
+    else process.env.TZ = prevTz
+  })
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+  const navigator = { kernels: createStore({ byId: {}, order: [] }) } as unknown as Navigator
+  const agent: AgentRef = { kernelId: "k1" as KernelId, sessionId: "r1", agentId: "a1" }
+  // 2027-01-01T14:30:00Z -> 15:30 in Europe/Madrid (UTC+1 in January)
+  const due1 = Date.UTC(2027, 0, 1, 14, 30, 0)
+  const due2 = Date.UTC(2027, 0, 1, 15, 45, 0)
+  const now = Date.UTC(2027, 0, 1, 13, 0, 0)
+  const events: RoomWaitEvent[] = [
+    { id: "w1", kind: "timer", label: "timer check build", sinceMs: now, dueAtMs: due1, taskId: "t1", waitStartedAtMs: now, cancelWakeId: "w1" },
+    { id: "w2", kind: "timer", label: "timer release check", sinceMs: now, dueAtMs: due2, taskId: "t1", waitStartedAtMs: now, cancelWakeId: "w2" },
+  ]
+  await act(async () => root.render(<TranscriptWaitRow navigator={navigator} agent={agent} events={events} liveness={undefined} session={session} />))
+  const collapsed = doc.querySelector("[data-wait-row]")?.textContent ?? ""
+  assert.match(collapsed, /Waiting for check build \(due 15:30\) and 1 more/)
+  assert.doesNotMatch(collapsed, /Z|UTC|AM|PM/i)
+
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-wait-row] button[aria-expanded]")!.click() })
+  const expanded = doc.querySelector("[data-wait-row]")?.textContent ?? ""
+  assert.match(expanded, /due 15:30/)
+  assert.match(expanded, /due 16:45/)
+  assert.doesNotMatch(expanded, /Z|UTC|AM|PM/i)
+})
+
+test("row 2950 (3): hidden wake turns in parent and readOnly sub-agent panes close the empty inter-turn gap", async (t) => {
+  const { dom, doc, root } = setupDom(t)
+  const style = doc.createElement("style")
+  style.textContent = paneStyles
+  doc.head.appendChild(style)
+
+  const session = makeSession()
+  const turns: SessionHistoryOutlineTurn[] = [
+    {
+      turn_id: "t-first",
+      lifecycle: "completed",
+      started_at_ms: 1_000_000,
+      completed_at_ms: 1_005_000,
+      user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Set a timer and reply SUB-AWAKE-26." } },
+      entries: [
+        toolEntry(2, waitRecord({ id: "wait:sub:1000", status: "completed", woken_by: { kind: "source_completed" } })),
+        { entry_index: 3, entry: { agent_id: "sub-1", kind: "provider_output", text: "Scheduled timer." } },
+      ],
+    } as unknown as SessionHistoryOutlineTurn,
+    {
+      turn_id: "t-wake",
+      lifecycle: "completed",
+      system_prompt: true,
+      prompt_id: "agent-event-sub-1-40",
+      started_at_ms: 1_045_000,
+      completed_at_ms: 1_046_000,
+      user_prompt: {
+        entry_index: 4,
+        entry: {
+          kind: "user_prompt",
+          text: "Inbox: 1 new event; lines starting with > are quoted from it.\n\nEvent 40 (finished, arrived 2027-01-01T19:22:00.000Z). From wake-40.\n> {\"kind\":\"timer\"}",
+        },
+      },
+      entries: [
+        { entry_index: 5, entry: { agent_id: "sub-1", kind: "provider_output", text: "SUB-AWAKE-26" } },
+      ],
+    } as unknown as SessionHistoryOutlineTurn,
+  ]
+
+  for (const readOnly of [false, true]) {
+    await act(async () => root.render(<RoomTranscript agentId="sub-1" transcript={makeTranscript(turns)} session={session} readOnly={readOnly} suppressLiveWait />))
+    const articles = [...doc.querySelectorAll<HTMLElement>("article.ap-turn")]
+    assert.equal(articles.length, 2, `readOnly=${readOnly}: both turns render`)
+    assert.equal(articles[1]!.dataset.hiddenHead, "true", `readOnly=${readOnly}: hidden-head wake turn must mark data-hidden-head`)
+    const wakeStyle = dom.window.getComputedStyle(articles[1]!)
+    assert.equal(wakeStyle.marginTop, "0px", `readOnly=${readOnly}: hidden-head wake turn must leave 0px inter-turn margin gap`)
+    assert.equal(wakeStyle.paddingTop, "0px", `readOnly=${readOnly}: hidden-head wake turn must leave 0px top padding gap`)
+  }
+})
+
+test("row 2950 (4): 'Waited for updates' from provider-prefixed events.yield folds into 'Called 1 tool' before and after wake", async (t) => {
+  const { doc, root } = setupDom(t)
+  const session = makeSession()
+  const yieldToolNames = [
+    "chariox.events.yield",
+    "mcp__chariox__events_yield",
+    "mcp__chariox__chariox_events_yield",
+    "mcp__chariox_local__chariox_events_yield",
+    "chariox_chariox_events_yield",
+    "mcp_chariox_chariox_events_yield",
+  ]
+  for (const toolName of yieldToolNames) {
+    const transcript = makeTranscript([
+      {
+        turn_id: `t-yield-${toolName}`,
+        lifecycle: "completed",
+        started_at_ms: 1_000_000,
+        completed_at_ms: 1_002_000,
+        user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Wait 60s and check again." } },
+        entries: [
+          { entry_index: 2, entry: { agent_id: "a1", kind: "provider_output", text: "I set a 60-second timer." } },
+          toolEntry(3, JSON.stringify({ id: "yield-1", tool: toolName, status: "completed", input: { registration_ids: ["r1"], reason: "60s check" }, output: "{\"yield_requested\":true}" })),
+          { entry_index: 4, entry: { agent_id: "a1", kind: "provider_output", text: "I will report after it fires." } },
+        ],
+      } as unknown as SessionHistoryOutlineTurn,
+      {
+        turn_id: `t-after-wake-${toolName}`,
+        lifecycle: "completed",
+        system_prompt: true,
+        prompt_id: "agent-event-a1-55",
+        started_at_ms: 1_062_000,
+        completed_at_ms: 1_064_000,
+        user_prompt: { entry_index: 5, entry: { kind: "user_prompt", text: "Inbox: 1 new event; lines starting with > are quoted from it.\n\nEvent 55 (finished). From wake-55.\n> {\"kind\":\"timer\"}" } },
+        entries: [
+          toolEntry(6, waitRecord({ id: "wait:w1:1000", status: "completed", woken_by: { kind: "source_completed" } })),
+          { entry_index: 7, entry: { agent_id: "a1", kind: "provider_output", text: "Second reading: 20:51:15" } },
+        ],
+      } as unknown as SessionHistoryOutlineTurn,
+    ])
+    await act(async () => root.render(<RoomTranscript agentId="a1" transcript={transcript} session={session} suppressLiveWait />))
+    const collapsed = doc.body.textContent ?? ""
+    assert.doesNotMatch(collapsed, /Waited for updates|Waited 14 min/, `${toolName}: 'Waited for updates' must never stand as a collapsed line`)
+    assert.match(collapsed, /Called 1 tool/, `${toolName}: single yield call must fold into 'Called 1 tool'`)
+  }
 })

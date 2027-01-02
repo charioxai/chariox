@@ -351,7 +351,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const turnEmpty = !turnHasPrompt && !turnHasPromptImages && parts.length === 0 && !showsClock && !showsFailure && !showsContinue
   onParts?.(turn.turn_id, turnEmpty ? 0 : parts.length + 1)
   if (turnEmpty || (!showsPrompt && !showsPromptImages && !showsTurnInfo && drawnParts.length === 0 && !showsClock && !showsFailure && !showsContinue)) return null
-  return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} data-usage-continuation={usageResumePrompt ? "true" : undefined} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
+  return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} data-usage-continuation={usageResumePrompt ? "true" : undefined} data-hidden-head={hiddenHead ? "true" : undefined} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
     {showsPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} unconfirmed={promptUnconfirmed} entry={{ ...prompt!, ...(wakePrompt !== undefined ? { text: wakePrompt, sourceText: wakePrompt } : {}), attachments: prompt!.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
     {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
     {showsPromptImages ? <div className="ap-prompt-images">{prompt!.attachments!.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
@@ -369,7 +369,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
         body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} catalog={catalog} readOnly={readOnly} nextUnconfirmed={nextUnconfirmed} />
       } else {
         // The open turn's last call keeps its spinner between calls. Consecutive calls and thoughts fold under one line that says what
-        // they did; a plan or a picture is never folded and splits them.
+        // they did; a plan, a picture or a wait that was stopped or lost its source is never folded and splits them.
         const sources = part.items.map(({ item, index, source }) => ({ item, at: index, source: source! }))
         const segments = partitionActivity(sources, ({ source }) => source.folds === true)
         body = <div className="ap-steps">{segments.map(segment => segment.kind === "single"
@@ -572,7 +572,7 @@ function toolSource(text: string): ActivitySource {
   // The page a show call kept is drawn where the call was made, above the reply, and splits the calls around it like a picture.
   // The call is known by its tool name, so a stored one whose outline preview has no output yet is not folded and loads on its own.
   const visual = shownVisual(text)
-  const folds = exitPlanModePlan(text) === null && !row.pictured && !row.phoneCall && !isVisualShow(text)
+  const folds = exitPlanModePlan(text) === null && !row.pictured && !row.phoneCall && !row.waitBroken && !isVisualShow(text)
   return { member: row.member, title: row.title, summary: row.summary, hint: row.hint, toolText: text, folds, ...row.pictured ? { pictured: true } : {}, ...row.housekeeping ? { housekeeping: true as const } : {}, ...visual ? { visual } : {}, ...row.timing ? { timing: row.timing } : {}, ...row.background ? { background: row.background } : {}, ...row.job ? { job: true } : {}, ...row.phoneCall ? { phoneCall: row.phoneCall } : {}, ...row.words ? { words: row.words } : {} }
 }
 
@@ -707,7 +707,9 @@ const ActivityItem = memo(function ActivityItem({ id, item, source, working, age
   if (plan) return <PlanCard plan={plan} />
   if (source.phoneCall) return <PhoneCallRow call={source.phoneCall} title={source.title} />
   if (source.visual) return <div className="ap-visual-call"><HtmlVisual path={source.visual.path} caption="Page" wide={source.visual.wide} /></div>
-  const status = working && source.member.status === "done" ? "running" : source.member.status
+  // An ended wait has ended, also as the last thing so far in a turn that goes on.
+  if (source.background?.wait) return <ActivityRow title={source.title} hint={source.hint} status={source.member.status} />
+  const status = callStatus(source, working)
   // A pictured call always renders its image in place while keeping raw Input/Output details folded until expanded.
   if (source.pictured && source.toolText !== undefined) {
     if (blob && !loaded) {

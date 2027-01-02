@@ -67,7 +67,7 @@ contain-intrinsic-size: auto calc(var(--px) * 140);
 }
 .ap-turn.live, .ap-turn.latest { content-visibility: visible; }
 .ap-turn + .ap-turn { margin-top: var(--size-28); }
-.ap-turn[data-usage-continuation="true"] { padding-top: 0; margin-top: 0; }
+.ap-turn:is([data-usage-continuation="true"], [data-hidden-head="true"]) { padding-top: 0; margin-top: 0; }
 .terminal-os .agents-found { outline: var(--line-2) solid var(--accent); outline-offset: var(--line-2); border-radius: var(--radius-4); transition: outline-color calc(var(--ms) * 400); }
 .ap-turn > .pane-transcript-prompt {
 display: flex;

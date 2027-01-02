@@ -147,6 +147,20 @@ function formatWaitSummaryTime(event: Pick<RoomWaitEvent, "kind" | "sinceMs" | "
   return null
 }
 
+/**
+ * Row 2950: never show the non-stalled `"running <command> since ..."` line in the conversation
+ * while a tool call is still actively producing output (active work belongs in the step row / turn clock).
+ * Keep stalled provider faults (`stalled: true`), held/paused commands, and long-silent tool warnings (row 1283).
+ */
+function transcriptFallbackReason(liveness: RoomLiveness | undefined, now: number): string | undefined {
+  if (!liveness) return undefined
+  if (liveness.stalled) return waitReasonText(liveness, now)
+  if (liveness.events.length === 0 && liveness.waitingOn?.kind === "tool" && runningStepWaitNote(liveness, now) === undefined) {
+    return undefined
+  }
+  return waitReasonText(liveness, now)
+}
+
 /** Whether TranscriptWaitRow renders a live Waiting row for this agent (shared with AgentPane so the TurnClock pill never doubles above it). */
 export function transcriptWaitActive(
   events: readonly RoomWaitEvent[],
@@ -162,7 +176,7 @@ export function transcriptWaitActive(
   )
   if (taskEvents.length > 0 && shown.length === 0) return false
   const hasListed = shown.length > 0 || (taskEvents.length === 0 && (taskLiveness?.events.length ?? 0) > 0)
-  return hasListed || taskLiveness?.stalled === true || waitReasonText(taskLiveness, now) !== undefined
+  return hasListed || taskLiveness?.stalled === true || transcriptFallbackReason(taskLiveness, now) !== undefined
 }
 
 /** Row 1256 / Row 2725: unified "Waiting for <name> (<time>) and N more" summary for the transcript Waiting row. */
@@ -388,7 +402,8 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
   const needsClock = !allStoppedOptimistically && (shown.some(event => event.dueAtMs === undefined && event.sinceMs !== undefined) || livenessNeedsClock(taskLiveness))
   const now = usePaneNow(needsClock)
   // A silent tool call has a reason only once it is quiet for long enough, so this asks with the present time.
-  const activeWait = !allStoppedOptimistically && (listed.length > 0 || taskLiveness?.stalled === true || waitReasonText(taskLiveness, now) !== undefined)
+  const fallbackReason = transcriptFallbackReason(taskLiveness, now)
+  const activeWait = !allStoppedOptimistically && (listed.length > 0 || taskLiveness?.stalled === true || fallbackReason !== undefined)
   const paneVisible = active && deskActive
   const seenWaitKeysRef = useRef<Set<string>>(new Set())
   const currentWaitKeys = listed.map(event => event.id || `${event.taskId}@${event.waitStartedAtMs}:${event.label}`)
@@ -427,10 +442,10 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
   if (!activeWait) return null
   const stalledOnly = listed.length === 0 && taskLiveness?.stalled === true
   const summary = stalledOnly
-    ? (waitReasonText(taskLiveness, now) ?? "stalled: no provider activity")
+    ? (fallbackReason ?? "stalled: no provider activity")
     : listed.length > 0
       ? waitSummarySentence(listed, now)
-      : (waitReasonText(taskLiveness, now) ?? "Waiting")
+      : (fallbackReason ?? "Waiting")
   // Only show an X when that wait can be stopped by itself (never a card, goal, liveness-only fallback, or shared wait without cancelWakeId).
   const canStopAlone = (event: RoomWaitEvent): boolean => {
     if (readOnly || unreachable) return false
