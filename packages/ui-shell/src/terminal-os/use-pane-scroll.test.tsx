@@ -586,6 +586,8 @@ test("Row 2476: resize() during rapid scroll burst never snaps scrollTop back, s
   const expectedAfterWheel = TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT - 80
   assert.equal(scrollTop, expectedAfterWheel, "streaming resize() within 80 ms of wheel scroll must not rubber-band scrollTop")
 
+  assert.equal(pane.style.overflowAnchor, "", "inline turns keep native scroll anchoring")
+
   // Multiple rapid touchmove + scroll steps interleaved with streaming resize() every step.
   await act(async () => {
     for (let step = 1; step <= 4; step++) {
@@ -633,4 +635,153 @@ test("Row 2476: resize() during rapid scroll burst never snaps scrollTop back, s
     await new Promise(resolve => setTimeout(resolve, 95))
   })
   assert.equal(latestAwayStart, true, "DOM turn prepend must invalidate firstPromptRef so awayStart reflects the new first prompt")
+})
+
+test("row 2815: the rest of an answer drawn below the reader leaves the page where it is, drawn above them it keeps their line", async t => {
+  const prevHidden = Object.getOwnPropertyDescriptor(document, "hidden")
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => false })
+  t.after(() => {
+    if (prevHidden) Object.defineProperty(document, "hidden", prevHidden)
+    else delete (document as { hidden?: boolean }).hidden
+  })
+  const VIEW = 600, CODE = 3000, REST = 20_000
+  // The answer's beginning is one code block taller than the pane; its rest is still to come at the mark, and the next prompt follows.
+  for (const { name, at, moves, delta = 0, touch = false, above = 0 } of [
+    { name: "inside a tall code block", at: 1500, moves: 0 },
+    { name: "markdown replaced as an earlier turn grows", at: 1500, moves: 75, above: 75 },
+    { name: "at the end of the block, with the mark and the next prompt in view", at: CODE - 200, moves: 0 },
+    { name: "below the mark", at: CODE + 60, moves: REST },
+    { name: "slow wheel while expanding", at: CODE + 60, moves: REST, delta: -4 },
+    { name: "fast wheel while expanding", at: CODE + 500, moves: REST, delta: -440 },
+    { name: "finger while expanding", at: CODE + 60, moves: REST, delta: -35, touch: true },
+  ]) await t.test(name, async t => {
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    t.after(async () => { await act(async () => root.unmount()); container.remove() })
+    const frames = installFrameStub(t)
+    let scrollTop = at, rest = 0, shift = 0
+    const place = (top: () => number, height: () => number) => (el: HTMLElement | null) => { if (el) el.getBoundingClientRect = () => box(top() + shift - scrollTop, 390, height()) }
+    function Harness({ whole }: { readonly whole: boolean }) {
+      const area = useRef<HTMLDivElement | null>(null)
+      const follow = usePaneScroll(area, whole ? `whole-${rest}` : "cut", "t-1", false)
+      return <div className="agent-terminal ap" data-long-answers {...follow.events} ref={node => {
+        area.current = node
+        if (!node) return
+        Object.defineProperty(node, "clientWidth", { configurable: true, get: () => 390 })
+        Object.defineProperty(node, "clientHeight", { configurable: true, get: () => VIEW })
+        Object.defineProperty(node, "scrollHeight", { configurable: true, get: () => CODE + 20 + rest + 5000 })
+        Object.defineProperty(node, "scrollTop", { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value } })
+        node.getBoundingClientRect = () => box(0, 390, VIEW)
+      }}>
+        <article className="ap-turn" ref={place(() => 0, () => CODE + 20 + rest)}>
+          <div data-entry-key="answer" ref={place(() => 0, () => CODE + rest)}><div className="ap-md">
+            <pre key={whole ? "full" : "preview"} ref={place(() => 0, () => CODE)}>code</pre>
+            {whole ? <p ref={place(() => CODE, () => REST)}>rest</p> : null}
+          </div></div>
+          {whole ? null : <span data-answer-rest ref={place(() => CODE, () => 20)}>Loading</span>}
+        </article>
+        <article className="ap-turn" ref={place(() => CODE + 20 + rest, () => 5000)}>
+          <div data-turn-prompt="" ref={place(() => CODE + (delta === -440 ? 550 : 100) + rest, () => 40)}>Next prompt</div>
+        </article>
+      </div>
+    }
+    await act(async () => { root.render(<Harness whole={false} />); frames.flush() })
+    scrollTop = at
+    const pane = container.querySelector<HTMLDivElement>(".agent-terminal")!
+    const View = pane.ownerDocument.defaultView!
+    await act(async () => { pane.dispatchEvent(new View.WheelEvent("wheel", { bubbles: true, deltaY: -1 })) })
+    assert.equal(scrollTop, at)
+    if (delta) {
+      await act(async () => {
+        pane.dispatchEvent(touch ? new View.Event("touchmove") : new View.WheelEvent("wheel", { bubbles: true, deltaY: delta }))
+      })
+      // The compositor has applied the gesture before its scroll event reaches the pane.
+      scrollTop += delta
+    }
+    rest = REST
+    shift = above
+    await act(async () => { root.render(<Harness whole />); frames.flush() })
+    assert.equal(scrollTop - (at + moves + delta), 0, "loading must not undo the gesture")
+    if (moves === REST) {
+      // A prepended turn above the reader gets its actual height after the first scroll adjustment.
+      // Chrome delivers the adjustment's scroll events before ResizeObserver sees this second layout.
+      rest += 6000
+      await act(async () => {
+        pane.dispatchEvent(new View.Event("scroll"))
+        pane.dispatchEvent(new View.Event("scrollend"))
+        root.render(<Harness whole />)
+        frames.flush()
+      })
+      assert.equal(scrollTop, at + moves + delta + 6000, "the second layout must keep the original prompt in place")
+    }
+  })
+})
+
+test("row 2815: prepending stored answers keeps the prompt in place before the next resize notification", async t => {
+  const view = document.defaultView!
+  const original = Object.getOwnPropertyDescriptor(view, "ResizeObserver")
+  const hidden = Object.getOwnPropertyDescriptor(document, "hidden")
+  Object.defineProperty(document, "hidden", { configurable: true, value: false })
+  let notify = () => {}
+  class Observer {
+    constructor(callback: () => void) { notify = callback }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  Object.defineProperty(view, "ResizeObserver", { configurable: true, value: Observer })
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    container.remove()
+    if (original) Object.defineProperty(view, "ResizeObserver", original)
+    else Reflect.deleteProperty(view, "ResizeObserver")
+    if (hidden) Object.defineProperty(document, "hidden", hidden)
+    else Reflect.deleteProperty(document, "hidden")
+  })
+  let scrollTop = 0, height = 638
+  function History({ older }: { older: boolean }) {
+    const area = useRef<HTMLDivElement | null>(null)
+    // Paging history leaves the latest output revision unchanged.
+    const follow = usePaneScroll(area, "same", "current", false)
+    const top = () => (older ? height : 0) - scrollTop
+    return <div data-long-answers {...follow.events} ref={node => {
+      area.current = node
+      if (!node) return
+      Object.defineProperties(node, {
+        scrollTop: { configurable: true, get: () => scrollTop, set: (y: number) => { scrollTop = y } },
+        scrollHeight: { configurable: true, get: () => 4000 + (older ? height : 0) },
+        clientHeight: { configurable: true, value: 600 },
+      })
+      node.getBoundingClientRect = () => box(0, 390, 600)
+    }}>
+      {older && <article className="ap-turn" ref={el => { if (el) el.getBoundingClientRect = () => box(-scrollTop, 390, height) }}>Earlier</article>}
+      <article className="ap-turn" ref={el => { if (el) el.getBoundingClientRect = () => box(top(), 390, 4000) }}>
+        <div data-turn-prompt="" ref={el => { if (el) el.getBoundingClientRect = () => box(top() + 4, 390, 48) }}>Keep reading</div>
+      </article>
+    </div>
+  }
+  await act(async () => root.render(<History older={false} />))
+  await act(async () => { notify() })
+  const pane = container.firstElementChild!
+  const prompt = pane.querySelector("[data-turn-prompt]")!
+  await act(async () => {
+    pane.dispatchEvent(new view.WheelEvent("wheel", { bubbles: true, deltaY: -5000 }))
+    scrollTop = 0
+    pane.dispatchEvent(new view.Event("scroll"))
+  })
+  assert.equal(prompt.getBoundingClientRect().top, 4)
+  await act(async () => root.render(<History older />))
+  assert.equal(prompt.getBoundingClientRect().top, 4)
+  await act(async () => {
+    height += 1200
+    pane.querySelector(".ap-turn")!.textContent = "The rest of the older answer"
+  })
+  assert.equal(prompt.getBoundingClientRect().top, 4)
+  height += 400
+  await act(async () => { notify() })
+  assert.equal(prompt.getBoundingClientRect().top, 4)
 })

@@ -48,3 +48,33 @@ test("a Room with a very long stripe still remembers its other stripes", () => {
   assert.equal(kept?.transcripts.long?.partial, true)
   assert.deepEqual(kept?.transcripts.other, other)
 })
+
+test("row 2815: remembering a Room never serializes a hydrated long answer or repeatedly sizes its outline", () => {
+  const blob = { blob_id: "answer", kind: "provider_output", title: "Reply", summary: "", sequence_start: 2, sequence_end: 2, entry_count: 1, total_chars: 524_288, timestamp_ms: 1 }
+  const turn = { turn_id: "turn", started_at_ms: 1, lifecycle: "completed", blobs: [blob] }
+  const answer = { entries: [{ entry_index: 2, entry: { kind: "provider_output", text: "x".repeat(blob.total_chars) } }] }
+  let answers = 0, outlines = 0
+  Object.defineProperty(answer, "toJSON", { value: () => { answers++; return { ...answer } } })
+  Object.defineProperty(turn, "toJSON", { value: () => { outlines++; return { ...turn } } })
+  const transcript = { turns: [turn], blobs: { answer }, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }
+  const kept = roomViewResource.sanitize({ title: "Room", agents: [], transcripts: { child: transcript } })
+  assert.deepEqual(kept?.transcripts.child?.turns, [turn])
+  assert.deepEqual(kept?.transcripts.child?.blobs, {})
+  assert.deepEqual({ answers, outlines }, { answers: 0, outlines: 1 })
+})
+
+test("row 2815: trimming counts escaped names, separators and the changed cursor at the exact Room limit", () => {
+  const name = 'reader"\\'
+  const turn = (index: number, text: string) => ({ turn_id: String(index), started_at_ms: index, lifecycle: "completed", entries: [{ entry_index: index, entry: { kind: "provider_output", text } }] })
+  const fields = { revision: "", paging: false, loadingBlobs: [], blobs: {}, blobErrors: {}, error: null }
+  const short = { ...fields, cursor: null, turns: [turn(1, "short")] }
+  const page = (extra: number) => ({ title: "Room", agents: [], transcripts: { short, [name]: { ...fields, cursor: { before_sequence: 4 }, turns: [turn(4, "older"), turn(5, "middle"), turn(6, "x".repeat(extra))] } } })
+  const atLimit = roomViewResource.maxBytes - JSON.stringify(page(0)).length
+  assert.deepEqual(roomViewResource.sanitize(page(atLimit)), page(atLimit))
+  const kept = roomViewResource.sanitize(page(atLimit + 1))!
+  assert.ok(JSON.stringify(kept).length <= roomViewResource.maxBytes)
+  assert.deepEqual(kept.transcripts.short, short)
+  assert.deepEqual(kept.transcripts[name]?.turns.map(turn => turn.turn_id), ["5", "6"])
+  assert.equal(kept.transcripts[name]?.cursor, null)
+  assert.equal(kept.transcripts[name]?.partial, true)
+})
