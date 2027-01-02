@@ -52,7 +52,11 @@ BIN_DIR=$HOME/.local/bin
 LIB_DIR=$HOME/.local/lib/chariox
 RELEASES_DIR=$LIB_DIR/releases
 RELEASE_MARKER=.chariox-release
+# In a release that no longer runs: when it stopped, as "<boot id> <clock ticks since that boot>".
+RELEASE_ENDED=.chariox-ended
 CURRENT=$LIB_DIR/current
+# The release that ran before the current one. It always stays: the way back needs no download.
+PREVIOUS=$LIB_DIR/previous
 KERNEL=$BIN_DIR/chariox-kernel
 CLI=$BIN_DIR/chariox
 # The kernel opens its App workers only beside itself and trusts them only when they are not writable by their owner.
@@ -89,6 +93,10 @@ RUNNING_STATE_PIDFILE_ID=
 RUNNING_STATE_RELEASE_ID=
 IN_USE_UNCERTAIN=0
 IN_USE_RELEASES=()
+# Set while a living process keeps its environment to itself: the clock tick its line of processes began at (0: unknown,
+# so since the boot). It may name any release that ran since then.
+HELD_SINCE=
+HELD_BY=
 
 is_valid_release_id() {
   [[ "${1:-}" =~ ^[0-9a-f]{32}$ ]]
@@ -692,10 +700,119 @@ running_release_id_for_pid() {
   return 1
 }
 
+process_name() {
+  local name=
+  IFS= read -r name 2>/dev/null < "/proc/$1/comm" || true
+  printf '%s\n' "$name"
+}
+
+process_parent() {
+  local stat_line rest
+  IFS= read -r stat_line 2>/dev/null < "/proc/$1/stat" || return 1
+  rest=${stat_line##*) }
+  rest=${rest#* }
+  printf '%s\n' "${rest%% *}"
+}
+
+process_group() {
+  awk -F: '$1 == "0" || $2 == "name=systemd" {print $3; exit}' "/proc/$1/cgroup" 2>/dev/null || true
+}
+
+environment_readable() {
+  { : < "/proc/$1/environ"; } 2>/dev/null
+}
+
+# Returns 0 if process $1 is the program that systemd itself started for a service, so its environment is systemd's.
+is_main_process_of_a_service() {
+  local pid=$1 group unit scope=()
+  group=$(process_group "$pid")
+  unit=${group##*/}
+  [[ "$unit" == *.service ]] || return 1
+  [[ "$group" == */user@*.service/* ]] && scope=(--user)
+  [[ "$(systemctl "${scope[@]}" show --property MainPID --value "$unit" 2>/dev/null || true)" == "$pid" ]]
+}
+
+# Prints the clock tick from which releases may be named by process $1, whose environment cannot be read; 0 when nothing
+# bounds it. Prints nothing when it names none. An environment comes from the process that started this one, so it can
+# only name releases that ran since the oldest process of its line began.
+unreadable_since() {
+  local pid=$1 first=$1 parent name group
+  name=$(process_name "$pid")
+  parent=$(process_parent "$pid") || return 0
+  # The login itself: started by the system's sshd and by systemd, and never by an agent.
+  if [[ "$name" == sshd* && ! -O "/proc/$parent" ]]; then return 0; fi
+  group=$(process_group "$pid")
+  # The user's own systemd and its helper: the system starts them. On Ubuntu 24.04 they always keep their environment
+  # to themselves, for as long as the user is logged in.
+  if [[ "$group" == */init.scope && ( "$name" == "(sd-pam)" || ( "$name" == systemd && "$parent" == 1 ) ) ]]; then return 0; fi
+  while :; do
+    parent=$(process_parent "$first") || { printf '0\n'; return 0; }
+    name=$(process_name "$parent")
+    if [[ "$name" == chariox-kernel ]]; then
+      # The kernel gave this line its environment when it started it. Where that can be read, it was read above.
+      environment_readable "$first" || proc_start_time "$first" || printf '0\n'
+      return 0
+    fi
+    # What has lost its parent is given to one of these: its line may have begun with a process that has ended.
+    [[ "$parent" =~ ^[0-9]+$ ]] && (( parent > 1 )) && [[ "$name" != systemd && -n "$name" ]] || break
+    first=$parent
+  done
+  if is_main_process_of_a_service "$first"; then
+    [[ "$first" == "$pid" ]] || proc_start_time "$first" || printf '0\n'
+  elif [[ "$first" != "$pid" ]] && environment_readable "$first"; then
+    proc_start_time "$first" || printf '0\n'
+  else
+    printf '0\n'
+  fi
+}
+
+# Sets HELD_SINCE to the earliest tick from which a process of this user with an unreadable environment may name releases.
+scan_unreadable_environments() {
+  local skip_pid=$1 proc_dir pid since
+  for proc_dir in /proc/[0-9]*; do
+    pid=${proc_dir#/proc/}
+    [[ -O "$proc_dir" && "$pid" != "$skip_pid" && "$pid" != "$$" ]] || continue
+    environment_readable "$pid" && continue
+    since=$(unreadable_since "$pid")
+    [[ "$since" =~ ^[0-9]+$ && -d "$proc_dir" ]] || continue
+    if [[ -z "$HELD_SINCE" ]] || (( since < HELD_SINCE )); then
+      HELD_SINCE=$since
+      HELD_BY="$(process_name "$pid"), process $pid"
+    fi
+    (( HELD_SINCE > 0 )) || return 0
+  done
+}
+
+this_boot() {
+  cat /proc/sys/kernel/random/boot_id 2>/dev/null || true
+}
+
+# Notes that release $1 does not run any more. The clock is the one of process starts: that of a process started now.
+note_release_ended() {
+  local note="$RELEASES_DIR/$1/$RELEASE_ENDED" now
+  [[ ! -e "$note" && ! -L "$note" ]] || return 0
+  now=$(proc_start_time "$BASHPID") || return 0
+  printf '%s %s\n' "$(this_boot)" "$now" 2>/dev/null > "$note" || true
+}
+
+# Returns 0 if a process whose environment cannot be read may name release $1.
+release_may_be_held() {
+  local note="$RELEASES_DIR/$1/$RELEASE_ENDED" boot ended now
+  [[ -n "$HELD_SINCE" ]] || return 1
+  [[ -f "$note" && ! -L "$note" ]] && read -r boot ended < "$note" || return 0
+  [[ -n "$boot" && "$ended" =~ ^[0-9]+$ ]] || return 0
+  now=$(this_boot)
+  [[ -n "$now" ]] || return 0
+  [[ "$boot" == "$now" ]] || return 1
+  (( ended >= HELD_SINCE ))
+}
+
 # Inspects all living processes of this user and all Chariox pid files (excluding $1 if given,
 # which the caller verifies separately). Sets IN_USE_RELEASES and sets IN_USE_UNCERTAIN=1 whenever
 # another living Chariox process exists whose release cannot be read ("in doubt keep").
 scan_other_in_use_releases() {
+  HELD_SINCE=
+  HELD_BY=
   local skip_pid=${1:-}
   IN_USE_UNCERTAIN=0
   IN_USE_RELEASES=()
@@ -759,6 +876,25 @@ scan_other_in_use_releases() {
     fi
   done < <(find /proc/[0-9]*/fd -maxdepth 1 -type l -lname "$real_releases/*" 2>/dev/null || true)
 
+  # 3. A living process may name a release without holding a file of it: an agent finds the chariox command by its
+  #    PATH and CHARIOX_CLI, and a program can be told a path by its arguments. Such a release stays until it ends.
+  local named_file
+  while IFS= read -r named_file; do
+    [[ -n "$named_file" ]] || continue
+    other_pid=${named_file#/proc/}
+    other_pid=${other_pid%%/*}
+    [[ "$other_pid" != "$skip_pid" && "$other_pid" != "$$" ]] || continue
+    while IFS= read -r rel; do
+      is_valid_release_id "$rel" && IN_USE_RELEASES+=("$rel")
+    done < <(tr '\0' '\n' 2>/dev/null < "$named_file" \
+      | awk -v real="$real_releases/" -v given="$RELEASES_DIR/" '
+          { for (n = 1; n <= 2; n++) { p = n == 1 ? real : given; s = $0
+              while ((i = index(s, p)) > 0) { s = substr(s, i + length(p)); if (match(s, /^[0-9a-f]+/)) print substr(s, 1, RLENGTH) } } }' | sort -u)
+  done < <(grep -Fsl -e "$real_releases/" -e "$RELEASES_DIR/" /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null || true)
+
+  # 4. A process of this user that keeps its environment to itself may name a release too.
+  scan_unreadable_environments "$skip_pid"
+
   local proc_dir comm argv0 real_bin real_lib real_argv0
   real_bin=$(realpath -m -- "$BIN_DIR" 2>/dev/null || printf '%s' "$BIN_DIR")
   real_lib=$(realpath -m -- "$LIB_DIR" 2>/dev/null || printf '%s' "$LIB_DIR")
@@ -819,12 +955,23 @@ release_dir_in_use() {
   for rel in "${IN_USE_RELEASES[@]}"; do
     [[ "$rel" == "$target_rel" ]] && return 0
   done
-  return 1
+  release_may_be_held "$target_rel"
+}
+
+# The release that ran before $1: what runs now, or the installed one while nothing runs.
+remember_previous_release() {
+  local next=$1 before= service_pid
+  service_pid=$(service_main_pid || true)
+  [[ -z "$service_pid" ]] || before=$(running_release_id_for_pid "$service_pid" || true)
+  [[ -n "$before" ]] || before=$(active_release_id || true)
+  [[ -n "$before" && "$before" != "$next" && -d "$RELEASES_DIR/$before" ]] || return 0
+  put_symlink "releases/$before" "$PREVIOUS" || true
 }
 
 # Removes superseded installer-owned release directories ONLY when every check is certain:
 # service state is unambiguous, the new release answers as running, and no other living process
-# of this user holds any release files open or runs from an unknown release. In doubt, keeps all.
+# of this user holds any release files open, names one in its environment or arguments, or runs
+# from an unknown release. In doubt, keeps all. The release before the current one always stays.
 prune_old_releases() {
   [[ -d "$RELEASES_DIR" && ! -L "$RELEASES_DIR" ]] || return 0
   local keep_active keep_running= state service_pid=
@@ -844,23 +991,27 @@ prune_old_releases() {
   esac
   scan_other_in_use_releases "$service_pid"
   (( IN_USE_UNCERTAIN == 0 )) || return 0
-  local entry name in_use_rel keep
+  local entry name in_use_rel keep previous
+  previous=$(readlink -- "$PREVIOUS" 2>/dev/null || true)
   for entry in "$RELEASES_DIR"/*; do
     is_installer_owned_release_dir "$entry" || continue
     name=$(basename -- "$entry")
     keep=0
-    if [[ "$name" == "$keep_active" || ( -n "$keep_running" && "$name" == "$keep_running" ) ]]; then
-      keep=1
+    [[ "$name" != "$keep_active" && ( -z "$keep_running" || "$name" != "$keep_running" ) ]] || keep=1
+    for in_use_rel in "${IN_USE_RELEASES[@]}"; do
+      [[ "$name" != "$in_use_rel" ]] || keep=1
+    done
+    if (( keep == 1 )); then
+      # A second kernel may still run it and start agents that name it, so it has not ended yet.
+      rm -f -- "$entry/$RELEASE_ENDED" 2>/dev/null || true
+      continue
     fi
-    if (( keep == 0 )); then
-      for in_use_rel in "${IN_USE_RELEASES[@]}"; do
-        if [[ "$name" == "$in_use_rel" ]]; then
-          keep=1
-          break
-        fi
-      done
+    note_release_ended "$name"
+    [[ "$previous" != "releases/$name" ]] || continue
+    if release_may_be_held "$name"; then
+      say "keep $entry: $HELD_BY may still use it"
+      continue
     fi
-    (( keep == 0 )) || continue
     say "remove old release $entry"
     safe_remove_release_dir "$entry" || true
   done
@@ -1083,6 +1234,7 @@ case "$command" in
     [[ ! -L "$RELEASES_DIR" ]] || die "$RELEASES_DIR must not be a symlink"
     [[ ! -L "$CODEC_DIR" ]] || die "$CODEC_DIR must not be a symlink"
     [[ ! -e "$CURRENT" || -L "$CURRENT" ]] || die "$CURRENT must be a symlink"
+    [[ ! -e "$PREVIOUS" || -L "$PREVIOUS" ]] || die "$PREVIOUS must be a symlink"
     prev_release_id=$(active_release_id || true)
     release_id=$(compute_release_id "$cli" "$kernel" "$worker" "$node_worker" "$bundle_codecs")
 
@@ -1109,6 +1261,8 @@ case "$command" in
     stage_release "$release_id" "$cli" "$kernel" "$worker" "$node_worker" "$bundle_codecs"
     ensure_real_dir "$BIN_DIR" 0755
     ensure_real_dir "$CODEC_DIR" 0755
+    remember_previous_release "$release_id"
+    rm -f -- "$RELEASES_DIR/$release_id/$RELEASE_ENDED"
     if put_symlink "releases/$release_id" "$CURRENT"; then
       reload_only=1
     fi
@@ -1200,10 +1354,12 @@ case "$command" in
       say "stop and disable $SERVICE"
       systemctl --user disable --now --quiet "$SERVICE"
     fi
-    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$NODE_WORKER" "$NODE_ENV_FILE" "$CURRENT" "$RUNNING_STATE_FILE" "${CODEC_FILES[@]/#/$CODEC_DIR/}"; do
+    for path in "$UNIT" "$START" "$KERNEL" "$CLI" "$WORKER" "$NODE_WORKER" "$NODE_ENV_FILE" "$CURRENT" "$PREVIOUS" "$RUNNING_STATE_FILE" "${CODEC_FILES[@]/#/$CODEC_DIR/}"; do
       if [[ -e "$path" || -L "$path" ]]; then say "remove $path"; rm -f -- "$path"; fi
     done
     if [[ -d "$RELEASES_DIR" && ! -L "$RELEASES_DIR" ]]; then
+      # Chariox goes: what may merely remember a release by name has no kernel left to ask, so only what runs from one or
+      # names it stays.
       scan_other_in_use_releases ""
       if (( IN_USE_UNCERTAIN == 0 )); then
         for entry in "$RELEASES_DIR"/*; do
