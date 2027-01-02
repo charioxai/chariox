@@ -1256,8 +1256,43 @@ pub fn recover_source(
     // A followed task may end in another room of the owner; its outcome is recorded there.
     let any_room = registration.peer
         && super::peer_follows::followed_task(tx, &registration.source_id)?.is_some();
-    let source: Option<(i64,String,bool,Option<String>,Option<String>)> = tx.query_row("SELECT sequence,occurrence_id,success,public_answer,notice FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 AND (peer_only=0 OR ?5) ORDER BY sequence DESC LIMIT 1",params![task.room_id,registration.source_id,sql_integer(registration.source_cursor)?,any_room,registration.peer],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(sql)?;
-    if let Some((seq, id, success, answer, notice)) = source {
+    struct RecoveredSource {
+        seq: i64,
+        id: String,
+        success: bool,
+        answer: Option<String>,
+        notice: Option<String>,
+    }
+    let source = tx
+        .query_row(
+            "SELECT sequence,occurrence_id,success,public_answer,notice FROM agent_source_occurrences WHERE (room_id=?1 OR ?4) AND source_id=?2 AND sequence>?3 AND (peer_only=0 OR ?5) ORDER BY sequence DESC LIMIT 1",
+            params![
+                task.room_id,
+                registration.source_id,
+                sql_integer(registration.source_cursor)?,
+                any_room,
+                registration.peer
+            ],
+            |r| {
+                Ok(RecoveredSource {
+                    seq: r.get(0)?,
+                    id: r.get(1)?,
+                    success: r.get(2)?,
+                    answer: r.get(3)?,
+                    notice: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql)?;
+    if let Some(RecoveredSource {
+        seq,
+        id,
+        success,
+        answer,
+        notice,
+    }) = source
+    {
         if success && super::delegation::unbound(task, &registration) {
             return Ok(());
         }
