@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useCallback, useMemo, useState, type ComponentProps } from "react"
-import type { Navigator } from "@chariox/terminal-domain"
+import { clockTime, type Navigator } from "@chariox/terminal-domain"
 import type { AppNavigationRequest } from "./app-deep-links.js"
 import type { MachineAppEntry } from "./machine-apps.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
@@ -39,40 +39,21 @@ export function calendarDateNavigation(date: Date, options?: { readonly create?:
 }
 
 const barDateFormatCache = new Map<string, Intl.DateTimeFormat>()
-const barTimeFormatCache = new Map<string, Intl.DateTimeFormat>()
 const compactDateFormatCache = new Map<string, Intl.DateTimeFormat>()
 
-function hourCycleForLocale(regionLocale?: string): "h11" | "h12" | "h23" | "h24" | undefined {
-  try {
-    const hc = new Intl.DateTimeFormat(regionLocale, { hour: "numeric", minute: "2-digit" }).resolvedOptions().hourCycle
-    if (hc === "h11" || hc === "h12" || hc === "h23" || hc === "h24") return hc
-  } catch {
-    // Fall through to undefined.
-  }
-  return undefined
-}
-
-/** True when the person's regional locale uses a 24-hour clock. */
-export function is24HourLocale(regionLocale?: string): boolean {
-  const hc = hourCycleForLocale(regionLocale)
-  return hc === "h23" || hc === "h24"
-}
-
 /**
- * Combines the interface language (English) with the person's regional date order and 12h/24h cycle:
- * month and weekday names stay in English while day/month order and 24-hour time follow the region.
+ * Combines the interface language (English) with the person's regional date order:
+ * month and weekday names stay in English while day/month order follows the region.
  */
 export function interfaceLocaleForRegion(regionLocale?: string): string {
   const raw = regionLocale ?? Intl.DateTimeFormat().resolvedOptions().locale
-  const hc = hourCycleForLocale(raw)
   let region: string | undefined
   try {
     region = new Intl.Locale(raw).maximize().region?.toUpperCase()
   } catch {
     region = undefined
   }
-  const suffix = hc ? `-u-hc-${hc}` : ""
-  let candidate = region ? `en-${region}${suffix}` : `en${suffix}`
+  let candidate = region ? `en-${region}` : "en"
   try {
     const sample = new Date(2026, 11, 31)
     const dayBeforeMonth = (loc: string | undefined, opts: Intl.DateTimeFormatOptions) => {
@@ -87,7 +68,7 @@ export function interfaceLocaleForRegion(regionLocale?: string): string {
       (wantShortDmy && !dayBeforeMonth(candidate, { day: "numeric", month: "short" })) ||
       (wantNumDmy && !dayBeforeMonth(candidate, { day: "2-digit", month: "2-digit" }))
     ) {
-      candidate = `en-150${suffix}`
+      candidate = "en-150"
     }
   } catch {
     // Keep candidate when parts inspection fails.
@@ -99,35 +80,30 @@ function clockFormatters(locale?: string) {
   const effectiveLocale = interfaceLocaleForRegion(locale)
   const key = effectiveLocale
   let dateFmt = barDateFormatCache.get(key)
-  let timeFmt = barTimeFormatCache.get(key)
   let compactDateFmt = compactDateFormatCache.get(key)
   if (!dateFmt) {
     dateFmt = new Intl.DateTimeFormat(effectiveLocale, { weekday: "short", day: "numeric", month: "short" })
     barDateFormatCache.set(key, dateFmt)
   }
-  if (!timeFmt) {
-    timeFmt = new Intl.DateTimeFormat(effectiveLocale, { hour: is24HourLocale(locale) ? "2-digit" : "numeric", minute: "2-digit" })
-    barTimeFormatCache.set(key, timeFmt)
-  }
   if (!compactDateFmt) {
     compactDateFmt = new Intl.DateTimeFormat(effectiveLocale, { day: "2-digit", month: "2-digit" })
     compactDateFormatCache.set(key, compactDateFmt)
   }
-  return { dateFmt, timeFmt, compactDateFmt }
+  return { dateFmt, compactDateFmt }
 }
 
-/** Formats the desktop System bar clock in one line using the person's system locale (weekday, day, month, time; 12h or 24h). */
+/** Formats the desktop System bar clock in one line (regional date order + shared 24-hour clockTime). */
 export function formatSystemBarClock(now: Date, locale?: string): { readonly date: string; readonly time: string; readonly isoTime: string } {
-  const { dateFmt, timeFmt } = clockFormatters(locale)
-  const isoTime = [now.getHours(), now.getMinutes()].map(pad2).join(":")
-  return { date: dateFmt.format(now), time: timeFmt.format(now), isoTime }
+  const { dateFmt } = clockFormatters(locale)
+  const time = clockTime(now)
+  return { date: dateFmt.format(now), time, isoTime: time }
 }
 
-/** Formats the compact phone status bar clock in the same system locale (12h/24h time and locale day/month order). */
+/** Formats the compact phone status bar clock (shared 24-hour clockTime and regional day/month order). */
 export function formatCompactClock(now: Date, locale?: string): { readonly date: string; readonly time: string; readonly isoTime: string } {
-  const { timeFmt, compactDateFmt } = clockFormatters(locale)
-  const isoTime = [now.getHours(), now.getMinutes()].map(pad2).join(":")
-  return { date: compactDateFmt.format(now), time: timeFmt.format(now), isoTime }
+  const { compactDateFmt } = clockFormatters(locale)
+  const time = clockTime(now)
+  return { date: compactDateFmt.format(now), time, isoTime: time }
 }
 
 const StatusTime = memo(function StatusTime({ date, time, isoTime }: { date: string; time: string; isoTime: string }) {

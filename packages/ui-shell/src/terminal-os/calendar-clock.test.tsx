@@ -73,14 +73,14 @@ test("Open Calendar sends a day navigation request for the chosen date", async (
   assert.equal(parsed2.getDate(), 1)
 })
 
-test("row 1447: desktop and phone clocks both follow the person's system locale (12h/24h and day/month order)", () => {
+test("row 1447: desktop and phone clocks follow regional date order and use the shared 24-hour clockTime", () => {
   const sample = new Date(2026, 11, 31, 17, 5)
   const us = formatSystemBarClock(sample, "en-US")
   assert.match(us.date, /Thu.*Dec.*31|Thu.*31.*Dec/)
-  assert.match(us.time, /5:05\s*PM/i)
+  assert.equal(us.time, "17:05")
   assert.equal(us.isoTime, "17:05")
   const usCompact = formatCompactClock(sample, "en-US")
-  assert.match(usCompact.time, /5:05\s*PM/i)
+  assert.equal(usCompact.time, "17:05")
   assert.equal(usCompact.date, "12/31")
 
   const gb = formatSystemBarClock(sample, "en-GB")
@@ -106,7 +106,7 @@ test("row 1447: desktop and phone clocks both follow the person's system locale 
   assert.equal(br.time, "17:05")
   assert.equal(formatCompactClock(sample, "pt-BR").date, "31/12")
 
-  const { container } = render(<Clock compact locale="es-ES" />)
+  const { container } = render(<Clock compact locale="en-US" />)
   assert.match(container.textContent!, /^\d{2}:\d{2} \d{2}\/\d{2}$/)
 })
 

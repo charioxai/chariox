@@ -360,7 +360,7 @@ test("row 1447: wheel steps through months, pressing 't' or the month heading ju
   assert.deepEqual([created[0]!.getFullYear(), created[0]!.getMonth(), created[0]!.getDate()], [2028, 1, 14])
 })
 
-test("row 1447: popover agenda times follow the same 12h/24h locale as the bar and place titles in a left-aligned column behind time", async () => {
+test("row 1447: popover agenda times use the shared 24-hour clockTime and place titles in a left-aligned column behind time", async () => {
   const renderAgenda = async (locale: string) => {
     cleanup()
     render(<div className="terminal-os"><div className="shell">
@@ -378,7 +378,7 @@ test("row 1447: popover agenda times follow the same 12h/24h locale as the bar a
 
   const usPanel = await renderAgenda("en-US")
   const usRow = usPanel.querySelector<HTMLElement>(".calendar-agenda-row")!
-  assert.match(usRow.querySelector(".calendar-agenda-time")?.textContent ?? "", /4:00\s*PM/i)
+  assert.equal(usRow.querySelector(".calendar-agenda-time")?.textContent, "16:00")
   assert.equal(usRow.querySelector(".calendar-agenda-title")?.textContent, "Design review")
 })
 

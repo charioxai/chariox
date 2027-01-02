@@ -4,8 +4,8 @@ import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
-import type { Navigator } from "@chariox/terminal-domain"
-import { interfaceLocaleForRegion, is24HourLocale } from "./calendar-clock.js"
+import { clockTime, type Navigator } from "@chariox/terminal-domain"
+import { interfaceLocaleForRegion } from "./calendar-clock.js"
 import { useCalendarEvents } from "./data/use-calendar-events.js"
 import type { MachineAppEntry } from "./machine-apps.js"
 import { Icon } from "./icon.js"
@@ -192,13 +192,12 @@ export const CalendarPopover = memo(function CalendarPopover({ now, locale, load
   const { shortDate, formatTime, monthYearFormat, fullDateFormat, firstDay, weekdays } = useMemo(() => {
     const displayLocale = interfaceLocaleForRegion(locale)
     const shortFmt = new Intl.DateTimeFormat(displayLocale, { month: "short", day: "numeric" })
-    const timeFmt = new Intl.DateTimeFormat(displayLocale, { hour: is24HourLocale(locale) ? "2-digit" : "numeric", minute: "2-digit" })
     const monthYearFormat = new Intl.DateTimeFormat(displayLocale, { month: "long", year: "numeric" })
     const fullDateFormat = new Intl.DateTimeFormat(displayLocale, { dateStyle: "full" })
     const { firstDay, labels } = weekdayHeadersForLocale(locale)
     return {
       shortDate: (value: Date) => shortFmt.format(value),
-      formatTime: (value: Date) => timeFmt.format(value),
+      formatTime: (value: Date) => clockTime(value),
       monthYearFormat,
       fullDateFormat,
       firstDay,
