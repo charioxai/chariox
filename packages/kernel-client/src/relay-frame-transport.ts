@@ -8,6 +8,19 @@ export function relayTransportUrl(value: string): string {
   url.searchParams.set("chariox_transport", "chunks-v2")
   return url.href
 }
+/** A relay is reached over wss://; a relay on this machine (self-hosted, loopback) may use ws://. */
+export function isSecureRelayUrl(value: string): boolean {
+  if (typeof value !== "string") return false
+  try {
+    const url = new URL(value)
+    if (!url.hostname || url.username || url.password) return false
+    if (url.protocol === "wss:") return true
+    return url.protocol === "ws:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
+  } catch {
+    return false
+  }
+}
+
 export const relayMaxTransfers = 4
 export const relayMaxAssemblyBytes = 128 * 1024 * 1024
 // Socket-local only: no payload inspection or request authority. A stalled
