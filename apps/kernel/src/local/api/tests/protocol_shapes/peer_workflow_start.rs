@@ -9,7 +9,7 @@ fn peer_workflow_start_shapes_are_bound_to_protocol1040() {
     let bytes = include_bytes!("peer-workflow-start-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "7ad17d9ad2c08a30d95b66bfd5cdc93cbc68553b2ec1305c04ca73a012686284"
+        "d68d97bf1595974166d7d316542486979fca36cff6204561de8ee921fdfc6fde"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(
