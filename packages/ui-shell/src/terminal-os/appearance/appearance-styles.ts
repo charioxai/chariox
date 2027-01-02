@@ -31,10 +31,11 @@ export const appearanceStyles = `
 .terminal-os .appearance-value { display: flex; flex: 0 0 calc(var(--room-panel-w) - var(--density-gap)); justify-content: flex-end; min-width: 0; }
 .terminal-os .appearance-trail { display: flex; flex: 0 0 calc(var(--density-gap) * 8); justify-content: flex-end; }
 .terminal-os .appearance-value > .workflow-settings-button, .terminal-os .appearance-value > input { width: 100%; max-width: 100%; box-sizing: border-box; justify-content: flex-start; overflow: hidden; white-space: nowrap; }
+.terminal-os .appearance-page .appearance-value > :is(.workflow-settings-button, input:not([type="checkbox"])) { font-variant-numeric: tabular-nums; }
 .terminal-os .appearance-value > .workflow-settings-button > span, .terminal-os .appearance-value > .workflow-settings-button > small { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .terminal-os .appearance-value > .workflow-settings-button > .icon:last-child:not(:first-child) { margin-left: auto; color: var(--muted); }
 .terminal-os .appearance-value > .workflow-settings-button > small { color: var(--muted); }
-.terminal-os .appearance-page > .nav-row-primary > small { margin-left: auto; }
+.terminal-os .appearance-page > .nav-row-primary > small { margin-left: auto; font-variant-numeric: tabular-nums; }
 .terminal-os .appearance-page > .nav-row-primary > small + .icon:last-child { margin-left: var(--density-pad-inline); }
 .terminal-os [data-import-menu] { width: var(--workflow-settings-width); }
 @container (max-width: 30em) {
