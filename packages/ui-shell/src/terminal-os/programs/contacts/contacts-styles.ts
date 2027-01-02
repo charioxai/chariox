@@ -419,6 +419,7 @@ export const contactsProgramStyles = `
 }
 .terminal-os .contacts-row-sub {
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -472,6 +473,7 @@ ${contactAvatarStyles}
   padding: calc(var(--px) * 20) 0 calc(var(--px) * 8);
   text-align: center;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .terminal-os .contacts-empty-box {
   display: grid;
