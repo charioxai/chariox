@@ -6,9 +6,11 @@
 // is handed in rather than imported, so this chunk shares no module with the first load. An agent's preview on one of the kernels is
 // painted over the document's look until it ends (person-doc-preview.ts). The person's files are kept in a database of their own, opened
 // here (indexeddb-person-asset-store.ts); the client's `assets` is what the editor calls.
-import type { DataStore, PersonDocRecord, ResolvedPersonDoc, Resource } from "@chariox/terminal-domain"
+import { readPersonDocSynced } from "@chariox/kernel-client/person-doc"
+import type { DataStore, KernelId, PersonDocRecord, ResolvedPersonDoc, Resource } from "@chariox/terminal-domain"
 import type { PersonDocKernels } from "@chariox/terminal-domain/dist/person-doc/person-doc-carrier.js"
 import { startPersonDocClient, type PersonDocClient } from "@chariox/terminal-domain/dist/person-doc/person-doc-client.js"
+import { newPersonDocCopy, personDocSynced, resolvedPersonDoc } from "@chariox/terminal-domain/dist/person-doc/person-doc-copy.js"
 import { memoryPersonAssetStore, type PersonAssetStore } from "@chariox/terminal-domain/dist/platform/person-asset-store.js"
 import { memoryPersonDocPersistence, type PersonDocPersistence } from "@chariox/terminal-domain/dist/platform/person-doc-persistence.js"
 
@@ -25,6 +27,19 @@ export { navigatorPersonDocKernels } from "@chariox/terminal-domain/dist/person-
 /** A replica id made once per copy: random, so it names no device. */
 const replica = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, "0")).join("")
 
+/** Derives the initial confirmed PersonLook directly from an early `SyncPersonDoc(0, [])` reply on a brand-new browser. */
+export function lookFromSyncedReply(reply: unknown, kernelId: KernelId, lookKit: LookKit): PersonLook | null {
+  try {
+    const raw = (reply as { readonly PersonDocSynced?: unknown } | null)?.PersonDocSynced
+    if (!raw) return null
+    const synced = readPersonDocSynced(raw)
+    const merged = personDocSynced(newPersonDocCopy("early", "0000000000000000"), kernelId, 0, synced, Date.now()).copy
+    return lookOfDocument(resolvedPersonDoc(merged), lookKit)
+  } catch {
+    return null
+  }
+}
+
 export function startPersonDoc(options: {
   /** The page's live kernel links (`navigatorPersonDocKernels`). */
   readonly kernels: PersonDocKernels
@@ -33,7 +48,8 @@ export function startPersonDoc(options: {
   readonly resource: Resource<PersonDocRecord, undefined>
   /** `lookKit`: the registry and built-in themes the look of a document is made from. */
   readonly lookKit: LookKit
-  readonly show: (look: PersonLook) => void
+  /** The look of the document as it is now; `noLook` says that the document holds nothing about it. */
+  readonly show: (look: PersonLook, noLook: boolean) => void
   /** The look with an agent's preview over it, or null when the preview ended. */
   readonly preview: (look: PersonLook | null) => void
   /**
@@ -57,9 +73,9 @@ export function startPersonDoc(options: {
     objectUrls: { create: blob => URL.createObjectURL(blob), revoke: url => URL.revokeObjectURL(url) },
     kernels: options.kernels,
     replica,
-    onResolved: resolved => {
+    onResolved: (resolved, noLook) => {
       document = resolved
-      options.show(lookOfDocument(resolved, options.lookKit))
+      options.show(lookOfDocument(resolved, options.lookKit), noLook)
       // The document changed under a preview: the preview stays painted over the new look.
       if (previews.current()) paintPreview()
     },

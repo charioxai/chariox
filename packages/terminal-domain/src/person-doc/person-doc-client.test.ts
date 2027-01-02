@@ -13,6 +13,7 @@ import { memoryPersonDocPersistence, type PersonDocPersistence } from "../platfo
 import { editPauseMs, type PersonDocKernels } from "./person-doc-carrier.js"
 import { startPersonDocClient } from "./person-doc-client.js"
 import { FakePersonDocKernel, fakePersonDocKernels } from "./fake-person-doc-kernel.testing.js"
+import { markPersonDocDeviceOnly, newPersonDocCopy, writePersonDoc } from "./person-doc-copy.js"
 import { personDocResource } from "./person-doc-resource.js"
 
 const id = (value: string) => value as KernelId
@@ -305,3 +306,96 @@ test("row 2368: SyncPersonDoc stops retrying on device_locked and resumes when u
   assert.equal(calls, beforeRace + 2, "unlock arriving while device_locked refusal is in flight immediately retries once settled")
   client.close()
 })
+
+for (const order of ["kernel-first", "store-first"] as const) {
+  test(`row 3061 (${order}): second opening never flashes non-deviceOnly dock order or stale kernel look and never overwrites unsent local edits`, async () => {
+    const time = manualTime()
+    const kernelId = id("local")
+    const kernel = new FakePersonDocKernel(kernelId)
+    // Kernel holds older look ("catppuccin-mocha"), remote panel width ("compact"), and remote dock position (terminal="y").
+    const remoteSeed = writePersonDoc(newPersonDocCopy("person-1", "aaaaaaaaaaaaaaaa"), [
+      { path: "appearance.active", value: "catppuccin-mocha" },
+      { path: "layout.desktop.panelWidth", value: "compact" },
+      { path: "layout.desktop.dock.apps.terminal.position", value: "y" },
+    ], 100)
+    kernel.handle({ SyncPersonDoc: { after: 0, entries: remoteSeed.entries.map(item => item.entry) } })
+
+    // This browser's stored copy has deviceOnly overrides for dock order (terminal="b") and panelWidth ("expanded"),
+    // plus an unsent newer local look edit ("nord", t=200 > 100).
+    const basePersistence = memoryPersonDocPersistence()
+    let localCopy = writePersonDoc(newPersonDocCopy("person-1", "bbbbbbbbbbbbbbbb"), [
+      { path: "appearance.active", value: "nord" },
+      { path: "layout.desktop.panelWidth", value: "expanded" },
+      { path: "layout.desktop.dock.apps.terminal.position", value: "b" },
+    ], 200)
+    localCopy = markPersonDocDeviceOnly(localCopy, "layout.desktop.panelWidth", true)
+    localCopy = markPersonDocDeviceOnly(localCopy, "layout.desktop.dock", true)
+    await basePersistence.update("person-1", () => localCopy)
+
+    let releaseRead!: () => void
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve })
+    let releaseKernel!: () => void
+    const kernelGate = new Promise<void>(resolve => { releaseKernel = resolve })
+
+    const gatedPersistence: PersonDocPersistence = {
+      ...basePersistence,
+      read: async owner => {
+        if (order === "kernel-first") await readGate
+        return basePersistence.read(owner)
+      },
+    }
+    const baseKernels = fakePersonDocKernels([kernel]).port
+    const gatedKernels: PersonDocKernels = {
+      ...baseKernels,
+      send: async (k, request) => {
+        if (order === "store-first") await kernelGate
+        return baseKernels.send(k, request)
+      },
+    }
+
+    const data = createDataStore({ principal: "person-1", persistence: null })
+    const seenLooks: (string | undefined)[] = []
+    const seenPanelWidths: unknown[] = []
+    const seenTerminalPos: (string | undefined)[] = []
+    const client = startPersonDocClient({
+      data,
+      resource: personDocResource,
+      persistence: gatedPersistence,
+      assets: memoryPersonAssetStore(),
+      objectUrls: noUrls,
+      kernels: gatedKernels,
+      replica: nextReplica,
+      now: time.now,
+      schedule: time.schedule,
+      onResolved: doc => {
+        seenLooks.push(doc.appearance.active)
+        seenPanelWidths.push(doc.layout.desktop.panelWidth)
+        seenTerminalPos.push(doc.layout.desktop.dock.apps.terminal?.position)
+      },
+    })
+
+    await flushPromises()
+    if (order === "kernel-first") {
+      // While IndexedDB read is pending, kernel's stale look and remote dock order must NOT paint.
+      assert.deepEqual(seenLooks, [], "must not paint stale kernel look before stored copy is read")
+      assert.deepEqual(seenPanelWidths, [], "must not paint non-deviceOnly panelWidth before stored copy is read")
+      assert.deepEqual(seenTerminalPos, [], "must not paint non-deviceOnly dock position before stored copy is read")
+      releaseRead()
+    } else {
+      assert.deepEqual(seenLooks, ["nord"])
+      assert.deepEqual(seenPanelWidths, ["expanded"])
+      assert.deepEqual(seenTerminalPos, ["b"])
+      releaseKernel()
+    }
+
+    await client.initialSync
+    await settle(time)
+
+    assert.ok(seenLooks.length >= 1, "resolved at least once")
+    assert.ok(seenLooks.every(v => v === "nord"), `never flashed stale kernel look; saw ${JSON.stringify(seenLooks)}`)
+    assert.ok(seenPanelWidths.every(v => v === "expanded"), `never flashed remote panelWidth; saw ${JSON.stringify(seenPanelWidths)}`)
+    assert.ok(seenTerminalPos.every(v => v === "b"), `never flashed remote dock order; saw ${JSON.stringify(seenTerminalPos)}`)
+    assert.ok(kernel.held.some(({ entry }) => entry.path === "appearance.active" && valueOf(entry) === "nord"), "unsent local look edit reached the kernel without being overwritten")
+    client.close()
+  })
+}

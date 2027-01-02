@@ -8,10 +8,23 @@
 // already, so it is handed in (`lookKit`) rather than imported: the client's chunk then shares no module with the first load.
 import type { ResolvedPersonDoc } from "@chariox/terminal-domain"
 
-import type { PersonLook } from "./person-look.js"
+import type { PersonLook, PersonLookBackground } from "./person-look.js"
 import type { ServiceId, Token } from "./tokens/registry.js"
 import type { ThemeDocument } from "./tokens/theme-document.js"
 import { tokenValueFits } from "./tokens/token-value.js"
+
+const bgSha256 = /^[0-9a-f]{64}$/
+const bgImageType = /^image\/[a-z0-9][a-z0-9.+-]*$/
+
+function readLookBackground(value: unknown): PersonLookBackground | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  if (Object.keys(record).length !== 3) return undefined
+  if (typeof record.sha256 !== "string" || !bgSha256.test(record.sha256)) return undefined
+  if (typeof record.size !== "number" || !Number.isSafeInteger(record.size) || record.size <= 0) return undefined
+  if (typeof record.type !== "string" || !bgImageType.test(record.type)) return undefined
+  return { sha256: record.sha256, size: record.size, type: record.type }
+}
 
 export interface LookKit {
   readonly themes: readonly ThemeDocument[]
@@ -47,7 +60,11 @@ export function lookOfDocument(document: ResolvedPersonDoc, kit: LookKit): Perso
   const theme = builtIn ?? ownTheme(active, document.themes[active], kit)
   if (!theme) return kit.builtInLook(kit.defaultThemeId)
   const rawOverrides = document.appearance.overrides[active]
-  if (builtIn && !hasOwnKeys(rawOverrides)) return kit.builtInLook(theme.id)
+  const rawBackground = rawOverrides && Object.hasOwn(rawOverrides, "background-image")
+    ? rawOverrides["background-image"]
+    : document.themes[active]?.tokens.global?.["background-image"]
+  const background = readLookBackground(rawBackground)
+  if (builtIn && !hasOwnKeys(rawOverrides) && !background) return kit.builtInLook(theme.id)
   const global: Record<string, string> = { ...theme.tokens.global }
   const byService: Partial<Record<ServiceId, Record<string, string>>> = {}
   const themeServices = theme.tokens.services
@@ -71,7 +88,13 @@ export function lookOfDocument(document: ResolvedPersonDoc, kit: LookKit): Perso
   }
   const painted: ThemeDocument = { ...theme, tokens: { global, services: byService } }
   const resolved = (name: string) => kit.resolvedTokenValue(painted, name)
-  return { theme: theme.id, base: theme.base, declarations: kit.themeDeclarations(painted), skin: [resolved("desktop"), resolved("ink"), resolved("muted"), resolved("line")] }
+  return {
+    theme: theme.id,
+    base: theme.base,
+    declarations: kit.themeDeclarations(painted),
+    skin: [resolved("desktop"), resolved("ink"), resolved("muted"), resolved("line")],
+    ...(background ? { background } : {}),
+  }
 }
 
 /**

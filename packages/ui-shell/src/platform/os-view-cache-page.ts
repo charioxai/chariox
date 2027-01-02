@@ -13,6 +13,7 @@ import { copySlices, inertTerminalViewHtml, type CopyYield } from "../terminal/t
 import { pageRuntimeState } from "@chariox/kernel-transport/page-runtime-state"
 import { visibleScreenshotSurfaces } from "../screenshot/registry.js"
 import { preloadShellFonts, shellFontFaces } from "../terminal-os/fonts.js"
+import { discardEarlyPromptTyping, startEarlyPromptTyping } from "./early-prompt-typing.js"
 
 const storageKey = "chariox.os.painted-view.v1"
 const limit = 2 * 1024 * 1024
@@ -28,9 +29,9 @@ type Preview = { html: string; rect: Rect; frame?: Rect | null } & (
   | { kind: "workflow"; kernel: string; room: string; workflow: string } & Place
   | { kind: CachedViewKind; window: string | null }
 )
-type PagePreview = { principal: string; epoch: string; path: string; shell: string | null; width: number; height: number; panes: Preview[] }
+type PagePreview = { principal: string; epoch: string; path: string; shell: string | null; width: number; height: number; recipient?: string | null; panes: Preview[] }
 const state = pageRuntimeState("os-view-first-paint", () => ({ overlays: new Map<Preview, HTMLElement>(), started: false }))
-const invalidate = () => { forget(); try { sessionStorage.removeItem(storageKey) } catch { /* storage may be disabled in private contexts */ } }
+const invalidate = () => { discardEarlyPromptTyping(document); forget(); try { window.sessionStorage.removeItem(storageKey) } catch { /* storage may be disabled in private contexts */ } }
 /** A pane read back from storage is trusted only when every field the paint reads is there. */
 const isRect = (r: Rect | null | undefined): boolean => !!r && [r.x, r.y, r.width, r.height].every(value => typeof value === "number" && Number.isFinite(value)) && r.width > 0 && r.height > 0
 const wellFormed = (p: Preview): boolean => !!p && typeof p.html === "string" && isRect(p.rect) && (p.frame == null || isRect(p.frame))
@@ -38,7 +39,7 @@ const wellFormed = (p: Preview): boolean => !!p && typeof p.html === "string" &&
     : typeof p.kernel === "string" && typeof p.room === "string" && (typeof p.windowId === "string" || p.windowId === null) && (typeof p.tabId === "string" || p.tabId === null) && (p.kind === "room" || p.kind === "agent" && typeof p.agent === "string" || p.kind === "browser" && (p.part === "page" || p.part === "chrome") && typeof p.documentId === "string" || p.kind === "workflow" && typeof p.workflow === "string"))
 const syncPresence = () => document.documentElement.toggleAttribute("data-os-view-cached", state.overlays.size > 0)
 const forget = () => { for (const overlay of state.overlays.values()) overlay.remove(); state.overlays.clear(); syncPresence() }
-const shell = (principal: string) => { try { const key = `${shellStateStorageName}:${encodeURIComponent(principal)}`; return sessionStorage.getItem(key) ?? localStorage.getItem(key) } catch { return null } }
+const shell = (principal: string) => { try { const key = `${shellStateStorageName}:${encodeURIComponent(principal)}`; return window.sessionStorage.getItem(key) ?? window.localStorage.getItem(key) } catch { return null } }
 const path = () => window.location.pathname + window.location.search
 const visible = (e: Element) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== "hidden" && !e.closest("[inert], [data-under-sheet]") }
 /** The Room a view belongs to: its Room window, or the Browser window that shows the Room's browser. */
@@ -96,15 +97,24 @@ export function startOsViewFirstPaint(): void {
   state.started = true
   window.addEventListener(terminalViewCacheInvalidatedEvent, invalidate)
   window.addEventListener("storage", e => { if (e.key === "chariox.terminal-view-cache-epoch" || e.key === "chariox.browser-cache-principal-v1") invalidate() })
-  let preview: PagePreview
+  const principal = lastBrowserCachePrincipal()
+  let preview: PagePreview | null = null
   try {
-    const raw = sessionStorage.getItem(storageKey)
-    if (!raw || raw.length > limit) return
-    preview = JSON.parse(raw)
-    if (!preview || preview.principal !== lastBrowserCachePrincipal() || preview.epoch !== terminalViewStorageEpoch() || preview.path !== path() || preview.shell !== shell(preview.principal)
-      || preview.width !== innerWidth || preview.height !== innerHeight || !Array.isArray(preview.panes) || preview.panes.length > 24) return
-    if (!preview.panes.every(wellFormed)) return
-  } catch { return }
+    const raw = window.sessionStorage.getItem(storageKey)
+    if (raw && raw.length <= limit) {
+      const parsed = JSON.parse(raw) as PagePreview
+      if (parsed && parsed.principal === principal && parsed.epoch === terminalViewStorageEpoch() && parsed.path === path() && parsed.shell === shell(parsed.principal)
+        && parsed.width === window.innerWidth && parsed.height === window.innerHeight && Array.isArray(parsed.panes) && parsed.panes.length <= 24
+        && parsed.panes.every(wellFormed)) {
+        preview = parsed
+      }
+    }
+  } catch { preview = null }
+  startEarlyPromptTyping(document, {
+    expectedPrincipal: principal,
+    expectedRecipient: typeof preview?.recipient === "string" && preview.recipient.length > 0 ? preview.recipient : null,
+  })
+  if (!preview) return
   // The copy keeps its text's font-family and widths, but the shell's faces come with its sheets: without them here, its first frames
   // lay the text out in a fallback font and cut labels short ("Fil…") until the live view replaces it.
   const faces = document.createElement("style")
@@ -437,10 +447,11 @@ export function startOsViewCache(document: Document): void {
         if (pane.kind === "browser" && pane.part === "page") picturedBrowsers++
       }
       if (!valid() || state.overlays.size || !roomsReady() || picturedBrowsers + unpictured !== browsers) return
-      const preview: PagePreview = { principal: owner!, epoch: terminalViewStorageEpoch(), path: path(), shell: shell(owner!), width: innerWidth, height: innerHeight, panes: panes.slice(0, 24) }
+      const recipient = document.querySelector<HTMLElement>("[data-prompt-bar]")?.dataset.composerTarget || null
+      const preview: PagePreview = { principal: owner!, epoch: terminalViewStorageEpoch(), path: path(), shell: shell(owner!), width: window.innerWidth, height: window.innerHeight, recipient, panes: panes.slice(0, 24) }
       const raw = JSON.stringify(preview)
-      if (raw.length <= limit) { sessionStorage.setItem(storageKey, raw); stored = at === seen() ? at : null }
-      else { sessionStorage.removeItem(storageKey); stored = null }
+      if (raw.length <= limit) { window.sessionStorage.setItem(storageKey, raw); stored = at === seen() ? at : null }
+      else { window.sessionStorage.removeItem(storageKey); stored = null }
     } catch { /* Losing a preview must not interrupt the live view. */ }
     finally {
       // A warm pass the leaving page took over from leaves `saving` to that save.

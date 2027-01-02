@@ -3,6 +3,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { JSDOM } from "jsdom"
+import { builtInLook, lookOwnerStorageName, lookStorageKey, lookStorageName } from "@chariox/terminal-os-model"
 import { onDemandScreensTimeoutMs, startTerminalOs, showTerminalStartupFailure, waitForOnDemandScreens } from "./start.js"
 
 test("startTerminalOs catches rejected local-UI POST and GET bootstrap and renders recovery alert without unhandled rejections", async () => {
@@ -123,5 +124,43 @@ test("row 1709: waitForOnDemandScreens bounds a hanging on-demand group and clea
     assert.deepEqual(unhandled, [])
   } finally {
     process.off("unhandledRejection", onUnhandled)
+  }
+})
+
+test("row 3061: startTerminalOs does not fetch uncached built-in wallpaper over network before mount when a stored look exists", async () => {
+  const dom = new JSDOM("<!doctype html><html data-chariox-local-ui=\"1\" data-terminal-boot=\"pending\"><body><div data-terminal-boot-placeholder></div></body></html>", {
+    url: "http://127.0.0.1:44123/terminal",
+  })
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const previousFetch = globalThis.fetch
+  const previousConsoleError = console.error
+  dom.window.localStorage.setItem(lookStorageName, lookStorageKey.serialize(builtInLook("original")))
+  dom.window.localStorage.setItem(lookOwnerStorageName, "person-1")
+  let imageLoads = 0
+  class SpyImage {
+    src = ""
+    decode() {
+      imageLoads += 1
+      return Promise.resolve()
+    }
+  }
+  ;(dom.window as unknown as { Image: typeof SpyImage }).Image = SpyImage
+  globalThis.window = dom.window as unknown as Window & typeof globalThis
+  globalThis.document = dom.window.document
+  console.error = () => {}
+  const failingFetch: typeof fetch = async () => new Response("unauthorized", { status: 401 })
+  globalThis.fetch = failingFetch
+  ;(dom.window as unknown as { fetch: typeof fetch }).fetch = failingFetch
+  try {
+    await startTerminalOs(dom.window.document)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.equal(imageLoads, 0, "startTerminalOs must not start network wallpaper decode before mount on an empty cache")
+  } finally {
+    console.error = previousConsoleError
+    globalThis.fetch = previousFetch
+    globalThis.document = previousDocument
+    globalThis.window = previousWindow
+    dom.window.close()
   }
 })

@@ -6,7 +6,7 @@
 // "Open windows" menu.
 import { SteadyTitle } from "../design-system/SteadyTitle.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 import { loadSystemBarWindowsMenu, SystemBarWindowsMenu } from "./lazy-surfaces.js"
 
@@ -16,6 +16,7 @@ import { activeTabForFrame, observeWindowSwitcherOverflow, visibleDeskWindows } 
 import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { useOpenRoomActivities } from "./data/use-open-room-activities.js"
 import { ProviderUsage } from "./provider-usage.js"
+import { useProviderUsagePending } from "./use-usage-reference.js"
 import { MachineChip } from "./machine-chip.js"
 import { observeMachineNameRoom } from "./machine-name-room.js"
 
@@ -23,6 +24,8 @@ import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
 import { WindowIcon } from "./window-icon.js"
 import { windowTitle } from "./window-title.js"
+
+const noopSubscribe = () => () => {}
 
 export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
   /** Row 989: the waiting Software Update count of a machine, shown on its row of the machine menu. */
@@ -103,10 +106,31 @@ export const SystemBar = memo(function SystemBar({ clock, status, talkNotice, is
   const close = (frame: WindowFrame) => { setMenuOpen(false); onClose(frame.id) }
   const reveal = (frame: WindowFrame) => { setMenuOpen(false); onReveal(frame.id) }
   const [providerMenuOpen, setProviderMenuOpen] = useState(false)
+  const providersPending = useProviderUsagePending(navigator, storage, principal)
+  const directoryState = useSyncExternalStore(
+    navigator.directoryPhase?.subscribe ?? noopSubscribe,
+    () => navigator.directoryPhase?.get().state ?? "ready",
+  )
+  const directoryEmpty = directoryState === "ready" && outline.length === 0
+  const [leftRevealed, setLeftRevealed] = useState(() => !providersPending || directoryEmpty)
+  useEffect(() => {
+    if (leftRevealed) return
+    if (!providersPending || directoryEmpty) {
+      setLeftRevealed(true)
+      return
+    }
+    const view = bar.current?.ownerDocument.defaultView
+    if (!view) return
+    const timer = view.setTimeout(() => setLeftRevealed(true), 800)
+    return () => view.clearTimeout(timer)
+  }, [leftRevealed, providersPending, directoryEmpty])
+  // On a fresh browser with no cached provider list yet, hold the controls left of ProviderUsage until the first
+  // reading arrives (bounded fail-open) so they paint once at their final x instead of shifting when usage loads.
+  const hidePendingLeft = !leftRevealed && providersPending && !directoryEmpty
   const visibleWindows = desk ? visibleDeskWindows(desk) : []
   const openWindows = visibleWindows.map(frame => frame.id).join(" ")
   return (
-    <header ref={bar} className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
+    <header ref={bar} className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} data-providers-pending={hidePendingLeft ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
       <span className="system-dock-slot"><ActionControl action="dock.hide"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></ActionControl></span>
       <div ref={area} className={`system-window-area${collapsed ? " collapsed" : ""}${menuOpen ? " open" : ""}`}>
         <nav ref={strip} className="system-window-strip" aria-label="Open windows">
