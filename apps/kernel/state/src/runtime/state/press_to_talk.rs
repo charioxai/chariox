@@ -2484,11 +2484,12 @@ impl KernelRuntimeState {
         {
             return talk_to;
         }
-        let Some(agent) = session
-            .agents()
-            .iter()
-            .find(|agent| agent.id() == talk_to.agent_id && !agent.archived())
-        else {
+        let Some(agent) = session.agents().iter().find(|agent| {
+            agent.id() == talk_to.agent_id
+                && !agent.archived()
+                && !agent.hidden()
+                && agent.parent_agent_id().is_none()
+        }) else {
             return talk_to;
         };
         let needs_name = fill_name
