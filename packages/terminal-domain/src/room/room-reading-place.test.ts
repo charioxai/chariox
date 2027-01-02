@@ -153,3 +153,25 @@ test("row 2821: a view remembered while turns are missing keeps only the newest 
   assert.deepEqual(kept.cursor, { before_sequence: 10 * (29 - shown.length + 1) }, "the turns before it stay reachable")
   await room.close()
 })
+
+test("reading ahead adds one contiguous batch without replacing the visible turns", async () => {
+  const kernel = growingKernel(200)
+  const room = await openScrolledUp(kernel)
+  try {
+    const initial = ids(room)
+    const changes: number[] = []
+    const stop = room.state.subscribe(() => {
+      const length = ids(room).length
+      if (length !== initial.length && changes.at(-1) !== length) changes.push(length)
+    })
+    await Promise.all([room.pageOlder("a1", "ahead"), room.pageOlder("a1", "ahead")])
+    stop()
+    assert.equal(kernel.earlierPages, 4)
+    assert.deepEqual(changes, [initial.length + 80])
+    assert.deepEqual(ids(room), upTo(200, 200 - initial.length - 80))
+    await room.pageOlder("a1", "ahead")
+    await room.pageOlder("a1", "ahead")
+    assert.deepEqual(ids(room), upTo(200))
+    assert.equal(room.state.get().transcripts.a1!.cursor, null)
+  } finally { await room.close() }
+})

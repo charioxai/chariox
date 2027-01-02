@@ -53,9 +53,9 @@ padding: var(--density-pad-block) calc(var(--density-gap) * 2) calc(var(--densit
 overflow-anchor: auto;
 container-type: inline-size;
 }
-/* When previews expand, the pane compensates layout itself. A second correction
+/* When earlier turns arrive or previews expand, the pane compensates layout itself. A second correction
    from the browser would be indistinguishable from the reader scrolling. */
-.agent-terminal.ap[data-long-answers] { overflow-anchor: none; }
+.agent-terminal.ap[data-pane-anchor] { overflow-anchor: none; }
 .ap-start { margin: var(--ap-gap) 0; color: var(--muted); font-size: var(--ap-meta); text-align: center; }
 .ap-skeleton { margin: 0 0 var(--size-12); }
 .ap-skeleton i { display: block; height: var(--size-24); margin-bottom: var(--size-6); border: var(--rule); border-radius: var(--radius-6); background: var(--pane-prompt-surface); }
@@ -69,7 +69,9 @@ content-visibility: auto;
 contain-intrinsic-size: auto calc(var(--px) * 140);
 }
 .ap-turn.live, .ap-turn.latest { content-visibility: visible; }
-.ap-turn + .ap-turn { margin-top: var(--size-28); }
+/* Let each inserted turn bring its gap. The former first turn can be skipped
+   by content-visibility, delaying a new top margin until after anchoring. */
+.ap-turn:not(.latest):not(:has(+ [data-usage-continuation="true"])) { margin-bottom: var(--size-28); }
 .ap-turn[data-usage-continuation="true"] { padding-top: 0; margin-top: 0; }
 .terminal-os .agents-found { outline: var(--line-2) solid var(--accent); outline-offset: var(--line-2); border-radius: var(--radius-4); transition: outline-color calc(var(--ms) * 400); }
 .ap-turn > .pane-transcript-prompt {
