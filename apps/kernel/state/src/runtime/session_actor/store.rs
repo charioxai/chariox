@@ -99,6 +99,47 @@ impl SessionRuntimeStore {
         Self::new(state)
     }
 
+    pub(super) fn placements(&self) -> &super::placements::Placements {
+        &self.state.placements
+    }
+
+    pub(super) fn borrow_origin(
+        &self,
+        room: &str,
+        agent: Option<&str>,
+        caller: &std::sync::Arc<()>,
+    ) -> Result<super::placements::BorrowOrigin, DaemonError> {
+        let turn = match agent {
+            Some(id) => {
+                let parent = self.state.owned.agent_store.get_agent(id)?;
+                let room = parent.session_id();
+                self.state
+                    .running_agent_message_sender_prompt(room, id)?
+                    .map(|prompt| (room.to_owned(), id.to_owned(), prompt))
+            }
+            None => None,
+        };
+        Ok(super::placements::BorrowOrigin {
+            focus_generation: self
+                .state
+                .owned
+                .session_store
+                .read()
+                .active_focus_generation(room),
+            caller: std::sync::Arc::downgrade(caller),
+            turn,
+        })
+    }
+
+    pub(super) fn with_borrow_origin(
+        &self,
+        origin: Option<super::placements::BorrowOrigin>,
+    ) -> Self {
+        let mut state = self.state.clone();
+        state.borrow_origin = origin;
+        Self::new(state)
+    }
+
     pub fn with_room_request_origin(
         &self,
         actor: Option<&str>,

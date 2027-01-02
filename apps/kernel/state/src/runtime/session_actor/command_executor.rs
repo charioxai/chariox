@@ -63,6 +63,15 @@ impl SessionRuntimeCommandExecutor {
         executor
     }
 
+    pub(super) fn with_borrow_origin(
+        &self,
+        origin: Option<super::placements::BorrowOrigin>,
+    ) -> Self {
+        let mut executor = self.clone();
+        executor.store = self.store.with_borrow_origin(origin);
+        executor
+    }
+
     pub fn with_room_request_origin(
         &self,
         actor: Option<&str>,

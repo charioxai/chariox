@@ -608,9 +608,17 @@ impl KernelRuntimeState {
         &self,
         mut request: crate::agent::CreateAgentRequest,
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        self.authorize_current_external_command()?;
+        self.authorize_placement()?;
         request.works_for_a_guest |= self.is_carried_out_elevated_for_a_guest();
         request.kernel_ref = self.settle_kernel_ref(request.kernel_ref.take()).await?;
+        self.authorize_placement()?;
+        if let Some(origin) = self
+            .borrow_origin
+            .as_ref()
+            .filter(|_| request.focus == crate::agent::SpawnFocus::Normal)
+        {
+            request.focus = crate::agent::SpawnFocus::IfUnchanged(origin.focus_generation);
+        }
         if request.kernel_ref.is_none() {
             self.check_child_directory(&request)?;
             let (request, checkout) = self.prepare_local_agent_worktree_placement(request)?;
@@ -631,9 +639,7 @@ impl KernelRuntimeState {
             return self
                 .with_app_side_effect(|app| {
                     crate::app::KernelSessionService::new(app)
-                        .spawn_agent_authorized(request, &|| {
-                            self.authorize_current_external_command()
-                        })
+                        .spawn_agent_authorized(request, &|| self.authorize_placement())
                 })
                 .await;
         }
@@ -658,17 +664,18 @@ impl KernelRuntimeState {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         let (obligation, mut plan) = self
             .with_authorized_app_side_effect(|app| {
+                self.authorize_placement()?;
                 crate::app::KernelSessionService::new(app).begin_remote_spawn(request, worker_ref)
             })
             .await?;
         let authorizer = self.clone();
-        plan.authorizer = Arc::new(move || authorizer.authorize_current_external_command());
+        plan.authorizer = Arc::new(move || authorizer.authorize_placement());
         let placed = Box::pin(plan.execute()).await;
         let (result, unused) = self
             .with_app_side_effect(|app| {
                 let (agent, unused) = match placed {
                     Ok(placed) => match self
-                        .authorize_current_external_command()
+                        .authorize_placement()
                         .and_then(|()| app.commit_remote_agent_spawn(&placed))
                     {
                         Ok(agent) => (Ok(agent), None),
@@ -810,33 +817,23 @@ impl KernelRuntimeState {
         .await
     }
 
+    /// `None`: the agent was deleted before it could be attached.
     pub async fn attach_slice_agent(
         &self,
         slice_ref: &str,
         session_id: &str,
         agent_id: &str,
-    ) -> Result<crate::slice::SliceRecord, DaemonError> {
-        let slice_ref = slice_ref.to_string();
-        let session_id = session_id.to_string();
-        let agent_id = agent_id.to_string();
-        let slice = self
-            .with_app_side_effect(move |app| {
-                app.slices().attach_agent(
-                    &slice_ref,
-                    &session_id,
-                    &agent_id,
-                    crate::session::unix_epoch_ms(),
-                )
-            })
-            .await?;
-        self.owned.durable_state_store.append_event(
-            "slice.updated",
-            Some(slice.id.clone()),
-            serde_json::json!({ "slice": &slice }),
-        )?;
-        Ok(slice)
+    ) -> Result<Option<crate::slice::SliceRecord>, DaemonError> {
+        let attachment = crate::slice::SliceAgentAttachment {
+            slice_ref: slice_ref.to_string(),
+            session_id: session_id.to_string(),
+            agent_id: agent_id.to_string(),
+        };
+        Ok(self.attach_slice_agents(vec![attachment]).await?.pop())
     }
 
+    /// Attaches the agents that still exist: the Room goes on while others of their batch are
+    /// placed, and a deleted agent must not hold its slice.
     pub async fn attach_slice_agents(
         &self,
         attachments: Vec<crate::slice::SliceAgentAttachment>,
@@ -846,8 +843,11 @@ impl KernelRuntimeState {
         }
         let slices = self
             .with_app_side_effect(move |app| {
-                app.slices()
-                    .attach_agents(attachments, crate::session::unix_epoch_ms())
+                app.slices().attach_present_agents(
+                    attachments,
+                    crate::session::unix_epoch_ms(),
+                    |agent_id| app.agents().get_agent(agent_id).is_ok(),
+                )
             })
             .await?;
         for slice in &slices {
@@ -969,18 +969,6 @@ impl KernelRuntimeState {
         } else {
             Vec::new()
         };
-        // Slice membership is the durable attachment authority. A worker kernel id can
-        // legitimately be stale after a slice or home-kernel restart, so inferring the
-        // attachment from remote execution would leave a deleted agent pinned to its
-        // slice forever.
-        let slice_refs = self
-            .owned
-            .slice_store
-            .list()
-            .into_iter()
-            .filter(|slice| slice.agent_ids.iter().any(|value| value == agent_id))
-            .map(|slice| slice.id)
-            .collect::<Vec<_>>();
         self.owned
             .ensure_agent_owner(agent.id(), caller_user_id, "destroy agent")?;
         self.authorize_destroy(cascade)?;
@@ -991,6 +979,18 @@ impl KernelRuntimeState {
         } else {
             self.owned.destroy_agent(agent_id, caller_user_id)?
         };
+        // Slice membership is the durable attachment authority. A worker kernel id can
+        // legitimately be stale after a slice or home-kernel restart, so inferring the
+        // attachment from remote execution would leave a deleted agent pinned to its
+        // slice forever. Read once the agent is gone: it may have been attached until then.
+        let slice_refs = self
+            .owned
+            .slice_store
+            .list()
+            .into_iter()
+            .filter(|slice| slice.agent_ids.iter().any(|value| value == agent_id))
+            .map(|slice| slice.id)
+            .collect::<Vec<_>>();
         let mut detached_slices = Vec::new();
         for slice_ref in slice_refs {
             let slice = self.owned.slice_store.detach_agent(

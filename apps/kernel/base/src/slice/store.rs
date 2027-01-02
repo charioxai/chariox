@@ -1435,6 +1435,18 @@ impl SliceStore {
         attachments: Vec<SliceAgentAttachment>,
         now_ms: u64,
     ) -> Result<Vec<SliceRecord>, DaemonError> {
+        self.attach_present_agents(attachments, now_ms, |_| true)
+    }
+
+    /// Attaches the agents that `is_present` still finds. It is asked under this store's lock, and
+    /// deleting an agent looks for its slices only after the agent is gone: so an agent deleted
+    /// meanwhile is either not attached or detached again.
+    pub fn attach_present_agents(
+        &self,
+        attachments: Vec<SliceAgentAttachment>,
+        now_ms: u64,
+        is_present: impl Fn(&str) -> bool,
+    ) -> Result<Vec<SliceRecord>, DaemonError> {
         if attachments.is_empty() {
             return Ok(Vec::new());
         }
@@ -1459,6 +1471,9 @@ impl SliceStore {
         }
         let mut changed_slice_ids = Vec::new();
         for (slice_id, attachment) in resolved {
+            if !is_present(&attachment.agent_id) {
+                continue;
+            }
             let record = state
                 .records
                 .get_mut(&slice_id)

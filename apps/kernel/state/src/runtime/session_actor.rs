@@ -4,6 +4,7 @@ pub mod command_executor;
 pub mod focus_projection;
 pub mod lane_resolution;
 pub mod lane_runtime;
+pub(crate) mod placements;
 pub mod projection_policy;
 pub mod store;
 

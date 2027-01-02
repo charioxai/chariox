@@ -1328,6 +1328,14 @@ fn restore_legacy_substitute_primary(value: &mut serde_json::Value) {
     agent.remove("provider_resume_state");
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpawnFocus {
+    #[default]
+    Normal,
+    IfUnchanged(u64),
+    AfterBatch,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateAgentRequest {
     pub session_id: String,
@@ -1347,6 +1355,9 @@ pub struct CreateAgentRequest {
     /// A kernel recovery and a visitor's agent have a parent but no turn of it that created them.
     #[serde(skip)]
     pub stall_recovery: bool,
+    /// A delayed placement must respect a later choice in the Room.
+    #[serde(skip)]
+    pub focus: SpawnFocus,
     #[serde(default)]
     pub role: AgentRole,
     pub alias: Option<String>,
@@ -1378,6 +1389,7 @@ impl CreateAgentRequest {
             peer_spawn_limit: None,
             works_for_a_guest: false,
             stall_recovery: false,
+            focus: SpawnFocus::Normal,
             answers_visitor: false,
             role: AgentRole::Standard,
             alias: None,
