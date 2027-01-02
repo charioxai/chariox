@@ -20,6 +20,7 @@ import { browserH264Resource } from "../browser-video/kernel-browser-h264.js"
 import { usageLimitResumeResource } from "../usage-limit/kernel-usage-limit-resume.js"
 import { assistantToolLoadingResource, roomAgentToolLoadingResource } from "../tool-loading/kernel-tool-loading.js"
 import { roomWorkflowsResource } from "../room/room-workflows.js"
+import { withoutGap } from "../room/transcript-gap.js"
 import { deviceLockResource } from "../device/kernel-lock.js"
 import { ownerViewResource } from "./owner-view.js"
 import { agentInstructionsResource } from "../agents/agent-instructions.js"
@@ -111,20 +112,20 @@ const validAgent = (agent: unknown): boolean => isRecord(agent) && typeof agent.
 function validTranscript(id: string, value: unknown): boolean {
   if (!isRecord(value) || !Array.isArray(value.turns) || typeof value.revision !== "string" || !isRecord(value.blobs) || !isRecord(value.blobErrors) || !Array.isArray(value.loadingBlobs)) return false
   parseSessionHistoryOutlineResponse({ SessionHistoryOutline: { agents: [{ agent_id: id, turns: value.turns, next_cursor: value.cursor }] } })
-  for (const [blobId, blob] of Object.entries(value.blobs)) parseSessionHistoryBlobContentResponse({ SessionHistoryBlobContent: { ...(blob as object), blob_id: blobId } }, blobId)
   return true
 }
 
 type Transcript = RoomViewSnapshot["transcripts"][string]
 const blocksOf = (turn: Transcript["turns"][number]) => Math.max(1, (turn.entries?.length ?? 0) + (turn.blobs?.length ?? 0))
 
-/** The newest turns of one agent that fit `roomViewBlockLimit` blocks (always at least the newest), with only the blobs they name. */
-function newestBlocks(transcript: Transcript): Transcript {
+/** The newest turns of one agent that fit `roomViewBlockLimit` blocks (always at least the newest), with blob references only. Turns before a gap are not remembered. */
+function newestBlocks(loaded: Transcript): Transcript {
+  const transcript = withoutGap(loaded)
   let blocks = 0, first = transcript.turns.length
   while (first > 0 && (blocks + blocksOf(transcript.turns[first - 1]!) <= roomViewBlockLimit || first === transcript.turns.length)) { blocks += blocksOf(transcript.turns[first - 1]!); first-- }
   const turns = transcript.turns.slice(first)
-  const named = new Set(turns.flatMap(turn => (turn.blobs ?? []).map(blob => blob.blob_id)))
-  const kept = { ...transcript, turns, blobs: Object.fromEntries(Object.entries(transcript.blobs).filter(([id]) => named.has(id))) }
+  // The live session owns loaded contents. A remembered outline can fetch them again when the reader reaches them.
+  const kept = { ...transcript, turns, blobs: {}, paging: false, loadingBlobs: [], blobErrors: {}, error: null }
   // The cursor reaches the turns before the oldest one loaded, which are no longer these: a trimmed transcript gets its cursor back from the kernel's first page.
   return first > 0 ? { ...kept, cursor: null, partial: true } : kept
 }
@@ -138,30 +139,56 @@ export const roomViewResource = defineResource<RoomViewSnapshot, { readonly room
       if (!value.agents.every(validAgent) || !Object.entries(value.transcripts).every(([id, transcript]) => validTranscript(id, transcript))) return undefined
       // Questions, grants, trigger controls and a usage-limit decision are live authority, never remembered (a stop can change in another client while this one is away); the queued prompts are the person's own words.
       const agents = (value.agents as RoomViewSnapshot["agents"]).map(({ usageLimit: _live, ...agent }) => ({ ...agent, banners: agent.banners.filter(banner => banner.queuedPromptId !== undefined), interactions: [], decisions: [] }))
-      let transcripts = Object.fromEntries(Object.entries(value.transcripts as RoomViewSnapshot["transcripts"]).map(([id, transcript]) => [id, newestBlocks({ ...transcript, paging: false, loadingBlobs: [], blobErrors: {}, error: null })]))
-      let snapshot: RoomViewSnapshot = { title: value.title, agents, transcripts }
-      // Keep the outlines for reload when the full contents of their blobs would crowd them out.
-      if (serializedSize(snapshot) > roomViewMaxBytes) {
-        transcripts = Object.fromEntries(Object.entries(transcripts).map(([id, transcript]) => [id, { ...transcript, blobs: {} }]))
-        snapshot = { ...snapshot, transcripts }
-      }
-      // Still too big: the agent with the longest history gives up its oldest turn first.
-      while (serializedSize(snapshot) > roomViewMaxBytes) {
-        const [longest] = Object.entries(transcripts).sort((a, b) => b[1].turns.length - a[1].turns.length)
-        if (!longest || longest[1].turns.length <= 1) {
+      const loaded = value.transcripts as RoomViewSnapshot["transcripts"]
+      const transcripts = Object.fromEntries(Object.entries(loaded).map(([id, transcript]) => [id, newestBlocks(transcript)]))
+      const snapshot: RoomViewSnapshot = { title: value.title, agents, transcripts }
+      // Measure each outline turn once. Removing the oldest also removes the comma before the next turn.
+      const histories = Object.entries(transcripts).map(([id, transcript]) => {
+        const sizes = transcript.turns.map(serializedSize)
+        const header = serializedSize({ ...transcript, turns: [] })
+        return { id, sizes, header, size: header + sizes.reduce((n, size) => n + size, 0) + Math.max(0, sizes.length - 1) }
+      })
+      let size = serializedSize({ ...snapshot, transcripts: {} }) + Math.max(0, histories.length - 1)
+      for (const history of histories) size += serializedSize(history.id) + 1 + history.size
+      while (size > roomViewMaxBytes) {
+        const [longest] = histories.sort((a, b) => b.sizes.length - a.sizes.length)
+        if (!longest || longest.sizes.length <= 1) {
           // One very long turn can still fill the whole Room cache. Keep its prompt and latest summary.
-          transcripts = { ...transcripts }
-          snapshot = { ...snapshot, transcripts }
-          const largest = Object.entries(transcripts).map(([id, transcript]) => ({ id, transcript, size: serializedSize(transcript) })).sort((a, b) => b.size - a.size)
-          for (const { id, transcript } of largest) {
-            transcripts[id] = { ...transcript, partial: true, revision: "", turns: transcript.turns.map(({ entries: _entries, blobs: _blobs, ...turn }) => turn) }
-            if (serializedSize(snapshot) <= roomViewMaxBytes) break
+          for (const history of histories.sort((a, b) => b.size - a.size)) {
+            const transcript = transcripts[history.id]!
+            const brief = { ...transcript, partial: true as const, revision: "", turns: transcript.turns.map(({ entries: _entries, blobs: _blobs, ...turn }) => turn) }
+            transcripts[history.id] = brief
+            size += serializedSize(brief) - history.size
+            if (size <= roomViewMaxBytes) break
           }
-          if (serializedSize(snapshot) > roomViewMaxBytes) return undefined
+          if (size > roomViewMaxBytes) return undefined
           break
         }
-        transcripts = { ...transcripts, [longest[0]]: newestBlocks({ ...longest[1], turns: longest[1].turns.slice(1), cursor: null, partial: true }) }
-        snapshot = { ...snapshot, transcripts }
+        const transcript = transcripts[longest.id]!
+        const trimmed = { ...transcript, turns: transcript.turns.slice(1), cursor: null, partial: true as const }
+        const header = transcript.partial && transcript.cursor === null ? longest.header : serializedSize({ ...trimmed, turns: [] })
+        const delta = header - longest.header - longest.sizes.shift()! - 1
+        size += delta
+        longest.size += delta
+        longest.header = header
+        transcripts[longest.id] = trimmed
+      }
+      // Never evict an outline to save text. Spend only the remaining space on complete
+      // newest replies, so reopening at the bottom need not flash a truncated answer.
+      for (const [id, transcript] of Object.entries(transcripts)) {
+        const output = transcript.turns.at(-1)?.blobs?.filter(blob => blob.kind === "provider_output")
+        if (!output?.length || output.reduce((n, blob) => n + blob.total_chars, 0) > roomViewMaxBytes - size) continue
+        const contents = loaded[id]!.blobs
+        if (!output.every(blob => contents[blob.blob_id]?.entries?.length)) continue
+        const blobs = Object.fromEntries(output.map(({ blob_id }) => {
+          const content = contents[blob_id]!
+          parseSessionHistoryBlobContentResponse({ SessionHistoryBlobContent: { ...content, blob_id } }, blob_id)
+          return [blob_id, content]
+        }))
+        const extra = serializedSize(blobs) - 2 // Replaces the empty object in the measured header.
+        if (size + extra > roomViewMaxBytes) continue
+        size += extra
+        transcripts[id] = { ...transcript, blobs }
       }
       return withoutSecretShapedFields(snapshot)
     } catch { return undefined }

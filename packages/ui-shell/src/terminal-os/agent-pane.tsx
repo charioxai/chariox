@@ -18,7 +18,7 @@ import { SettingRefusal, type ReportedSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { useCarryAgent } from "./carry-state.js"
 import { WAIT_ALREADY_ENDED, fullReplyPending, launchOf, livenessWithoutShownCards, livenessWithoutSubAgents, longMessages, savingStopped, savingStoppedAdvice, savingStoppedForGuest, stopTurnOf, turnOutcomeFailed, waitReasonText, withRunningTurn } from "@chariox/terminal-domain"
-import { ReadOnlyUsageLimitCard, RoomTranscript, supersededTurnOutcomes, turnFailureMatchesText } from "./room-transcript.js"
+import { hasStoredAnswer, ReadOnlyUsageLimitCard, RoomTranscript, supersededTurnOutcomes, turnFailureMatchesText } from "./room-transcript.js"
 import { PaneFind, PromptFailures, RoomWork } from "./lazy-surfaces.js"
 import { useAgentNotices } from "./data/person-notices.js"
 import { PanePlanContext } from "./pane-plan.js"
@@ -28,6 +28,8 @@ import { ContinuingClock } from "./pane-turn-info.js"
 
 import { PendingPrompts, placePendingPrompts, type PendingSeen } from "./pending-prompts.js"
 import type { AgentTree } from "./sub-agent-tree.js"
+import { TURN_BUFFER } from "./use-turn-window.js"
+import { usePaneSelection } from "./use-pane-selection.js"
 import { usePaneScroll } from "./use-pane-scroll.js"
 import { RoomSetupRows } from "./room-setup.js"
 import { usePanePlace } from "./use-pane-place.js"
@@ -207,8 +209,18 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   // What an App's offer left behind when the browser could not carry it out (the kernel closes the card when it hands the offer over).
   const [offerNotices, setOfferNotices] = useState<readonly OfferNotice[]>([])
   const findFrom = useRef<HTMLElement | null>(null)
-  const find = (event: { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return
+  const hasLongAnswers = useMemo(() => transcript?.turns.some(hasStoredAnswer) ?? false, [transcript?.turns])
+  const needsFullPane = hasLongAnswers || (transcript?.turns.length ?? 0) > TURN_BUFFER
+  const selection = usePaneSelection(scroll, agent.id, session, needsFullPane)
+  const find = (event: { target: EventTarget; key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
+    if (event.key.toLowerCase() === "a" && scroll.current?.contains(event.target as Node)
+        && !(event.target as Element).closest("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=dialog]")) {
+      event.preventDefault(); event.stopPropagation()
+      selection.selectAll()
+      return
+    }
+    if (event.key.toLowerCase() !== "f") return
     event.preventDefault(); event.stopPropagation()
     if (!finding) { const active = scroll.current?.ownerDocument.activeElement; findFrom.current = active instanceof scroll.current!.ownerDocument.defaultView!.HTMLElement ? active : null }
     setFinding(request => request + 1)
@@ -325,11 +337,23 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   const stopping = stopOpen && (stoppedTurn.current === undefined || stoppedTurn.current === latestTurn?.turn_id)
   const output = useOutputRevision(latestTurn, mine)
   const turnIdsKey = useMemo(() => transcript?.turns.map(turn => turn.turn_id).join() ?? "", [transcript])
-  const follow = usePaneScroll(scroll, transcript?.revision ?? "", latestTurn?.turn_id, latestTurn?.lifecycle === "open", output, transcript?.turns.length === 1 && !transcript.cursor, pageAtBoundary, !floating)
+  const follow = usePaneScroll(scroll, transcript?.revision ?? "", latestTurn?.turn_id, latestTurn?.lifecycle === "open", output, transcript?.turns.length === 1 && !transcript.cursor, readBack, !floating)
   // The place the reader left comes back after a reload or when the Room returns; older turns are read until the place's turn is there.
-  const restoring = usePanePlace(scroll, follow.place, follow.moved, floating ? undefined : { kernelId, roomId, agentId: agent.id }, follow.laidOut, turnIdsKey, !transcript || !ready ? "loading" : transcript.error ? "whole" : transcript.paging ? "paging" : transcript.cursor ? "older" : "whole", () => void session.pageOlder(agent.id), turnId => { const turn = transcript?.turns.find(candidate => candidate.turn_id === turnId); return turn !== undefined && longMessages(turn, transcript!).every(message => message.complete) })
-  function pageAtBoundary(): void {
-    if (!restoring) void session.pageOlder(agent.id, "boundary")
+  const { restoring, hidden: placing } = usePanePlace(scroll, follow.place, follow.moved, floating ? undefined : { kernelId, roomId, agentId: agent.id }, follow.laidOut, turnIdsKey, !transcript || !ready ? "loading" : transcript.error ? "whole" : transcript.paging ? "paging" : transcript.cursor ? "older" : "whole", () => void session.pageOlder(agent.id, "ahead"), turnId => { const turn = transcript?.turns.find(candidate => candidate.turn_id === turnId); return turn !== undefined && longMessages(turn, transcript!).every(message => message.complete) })
+  // A reader who has left the end keeps the turns they read, also when many new ones begin while the page is away.
+  const readsBack = !floating && !follow.following
+  useEffect(() => readsBack ? session.holdPlace(agent.id) : undefined, [session, agent.id, readsBack])
+  // Start on the first upward input, even inside a single answer many screens tall.
+  // After that, refill only the stretch just above the reader.
+  const readingBack = useRef(false)
+  useEffect(() => { if (follow.following) readingBack.current = false }, [follow.following, agent.id])
+  function readBack(top: number): void {
+    if (restoring || !transcript?.cursor) return
+    const first = !readingBack.current
+    readingBack.current = true
+    if (top <= 0) void session.pageOlder(agent.id, "boundary")
+    else if (first) void session.pageOlder(agent.id, "ahead")
+    else page()
   }
   // A prompt the kernel just started has its turn open in the kernel's history at once; the Room only learns of it by asking.
   const creationIssueKey = useMemo(() => JSON.stringify([kernelId, roomId]), [kernelId, roomId])
@@ -411,7 +435,15 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
   useOutputPresentation({ session, agentId: agent.id, revision: transcript?.revision ?? "", unread: agent.unread, focused: focused && !holdDone && (!agent.unread || !fullReplyPending(transcript)), tail })
   // Older turns load as the person reads back to the top of the pane.
   const olderAt = transcript?.cursor && !transcript.paging
-  const page = () => { const element = scroll.current; if (olderAt && element && element.scrollTop < 40) void session.pageOlder(agent.id) }
+  const page = () => {
+    const element = scroll.current
+    if (!transcript?.cursor || !element || restoring || transcript.error) return
+    if (readingBack.current && element.scrollTop < element.clientHeight * 120) void session.pageOlder(agent.id, "refill")
+    else if (olderAt && element.scrollTop < 40) void session.pageOlder(agent.id)
+  }
+  useEffect(() => {
+    if (readingBack.current && ready && follow.laidOut) page()
+  }, [ready, follow.laidOut, olderAt, transcript?.cursor])
   // A pane whose turns fit has nothing to scroll, so reading back could never reach the earlier ones: fill it until it scrolls or the history ends.
   // It stays hidden while it fills, so the earlier turns never push the later ones down in front of the person.
   // A failed page stops the filling; scrolling to the top retries it.
@@ -426,6 +458,9 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
       const fits = element.scrollHeight <= element.clientHeight + 1
       setFilling(fits)
       if (fits) void session.pageOlder(agent.id)
+      // A saved place may be only one gesture from the oldest loaded turn.
+      // Give it the same head start as a short tail before the first gesture.
+      else if (!restoring && element.scrollTop < element.clientHeight * 48) void session.pageOlder(agent.id, "refill")
     }
     // In a real browser, ResizeObserver delivers after the frame's natural layout before paint,
     // avoiding a synchronous forced clientHeight/scrollHeight layout inside the open click task.
@@ -435,8 +470,30 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
       return () => resize.disconnect()
     }
     fill()
-  }, [session, agent.id, ready, olderAt, transcript?.error, transcript?.turns.length])
+  }, [session, agent.id, ready, olderAt, transcript?.error, transcript?.turns.length, restoring])
+  // A remembered outline can win the race with its newest reply even after the
+  // Room is ready. Hold only the opening picture, never a later streaming turn.
+  const [opened, setOpened] = useState(false)
+  const latest = transcript?.turns.at(-1)
+  const openingReply = !opened && room.phase !== "offline" && !room.connectionLost && !room.error
+    && latest?.lifecycle === "completed" && !transcript?.error && fullReplyPending(transcript)
+  useEffect(() => {
+    if (opened || !latest) return
+    if (!openingReply) { if (ready && follow.laidOut) setOpened(true); return }
+    // As with the initial session read, a slow or unavailable reply must not hide the history indefinitely.
+    const timer = setTimeout(() => setOpened(true), 1_500)
+    return () => clearTimeout(timer)
+  }, [opened, openingReply, latest?.turn_id, ready, follow.laidOut])
   const showRememberedStripe = subAgentPane && !ready && Boolean(transcript?.turns.length)
+  const paneHidden = filling || openingReply || (placing && !showRememberedStripe)
+  const wasPaneHidden = useRef(paneHidden)
+  useLayoutEffect(() => {
+    const revealed = wasPaneHidden.current && !paneHidden
+    wasPaneHidden.current = paneHidden
+    if (!revealed) return
+    const pane = scroll.current
+    if (pane && follow.following && pane.clientHeight > 0) pane.scrollTop = pane.scrollHeight
+  }, [paneHidden, follow.following])
   const liveness = subAgent ? subAgent.liveness : agent.liveness
   // Omit cards already rendered in this pane's InteractionCards from WaitReasonLine so one pending card never repeats as stacked "Waiting …" rows.
   const shownCardIds = useMemo(() => new Set(requests.map(interaction => interaction.id)), [requests])
@@ -543,14 +600,14 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
       </header>
       {/* Above the conversation, not in it: a question that waits stays in sight wherever the person reads. */}
       <OperationStatusLines statuses={operationStatuses} actions={interactionActions} disabled={!ready} />
-      <div ref={scroll} className={`agent-terminal ap ap-column${filling || (restoring && !showRememberedStripe) ? " filling" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
+      <div ref={scroll} data-pane-anchor={needsFullPane || !!transcript?.cursor || undefined} className={`agent-terminal ap ap-column${paneHidden ? " filling" : ""}`} role="log" aria-live="off" tabIndex={0} aria-label={`${agent.name} transcript`} {...follow.events} onScroll={() => { follow.events.onScroll(); page() }}>
         {agent.id === room.firstAgentId ? <RoomSetupRows steps={room.setup} retry={() => { void session.retrySetup().catch(error => reportUiError("room-setup.retry", error)) }} dismiss={() => { void session.dismissSetup().catch(error => reportUiError("room-setup.dismiss", error)) }} /> : null}
         {room.connectionLost && !kernelRestarted ? <p className="pane-transcript-progress" role="status" data-connection-lost>Connection lost{room.manualRetry ? <> <ActionControl action="room.retry"><button type="button" className="button-secondary button-compact" disabled={retryRoom.busy} onClick={() => { void retryRoom.run() }}>Retry</button></ActionControl></> : null}</p> : null}
         {agent.subscriptionErrors?.map(id => <p key={id} className="pane-transcript-progress" role="alert" data-subscription-error={id}>Subscription stopped</p>)}
         {creation?.machine ? machines?.renderProgress(creation.machine,
           cancelCreatingMachine ? () => { void cancelCreatingMachine(creation.id) } : undefined) : null}
         {creation?.progress ? <p className="pane-transcript-progress" role="status">{creation.progress}</p> : null}
-        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={tasksOnlyLiveness} hideClock={agent.status === "unreachable" || (!stopping && (inlineConfirmOnly || (!awaiting && waitShown)))} agentWorking={agent.status === "working"} usageLimit={ownUsageLimit} usageLimitControls={subAgentPane ? undefined : { navigator, model: agent.model }} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
+        {transcript ? <PaneWorkspaceContext.Provider value={agent.workspace?.id}><PaneWaitContext.Provider value={paneWait}><PanePlanContext.Provider value={plans}><RoomTranscript progressive={!restoring} wholeAnswers={restoring || finding > 0 || selection.active} initialParts={initialTranscriptParts} readOnly={subAgentPane} suppressLiveWait onContinue={continueTurn} status={stopping ? "Stopping…" : awaiting} statusSinceMs={stopping ? undefined : awaitingSince} liveness={tasksOnlyLiveness} hideClock={agent.status === "unreachable" || (!stopping && (inlineConfirmOnly || (!awaiting && waitShown)))} agentWorking={agent.status === "working"} usageLimit={ownUsageLimit} usageLimitControls={subAgentPane ? undefined : { navigator, model: agent.model }} agentId={agent.id} transcript={shownTranscript!} roomNotices={agent.id === room.firstAgentId ? room.roomNotices : undefined} session={session} catalog={catalog} mentions={mentions} onMention={onMention} /></PanePlanContext.Provider></PaneWaitContext.Provider></PaneWorkspaceContext.Provider> : savingStopped(room.error) ? <div className="ap-error-final" role="alert" data-saving-stopped><p>This machine can no longer save, so this Room cannot be opened.</p><p className="ap-why">{savingStoppedAdvice(savingStoppedForGuest(room.error))}</p></div>
           : openFailure ? <p className="pane-transcript-progress" role="alert" data-room-open-error>{openFailure}</p>
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {!transcript && subAgent && ownUsageLimit && !savingStopped(room.error) ? <ReadOnlyUsageLimitCard limit={ownUsageLimit} /> : null}
