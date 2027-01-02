@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Confirmations use the shell's notice. Failed background actions are logged elsewhere.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import { ActionControl } from "./action-control.js"
@@ -50,9 +51,9 @@ export const Toast = memo(function Toast({ message, onDismiss, download, action,
   if (!visible) return null
   return <div ref={toastRef} className={download ? "toast toast-download" : "toast"} role="status" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}>
     <span>{message}</span>
-    {action ? <ActionControl action={action.actionId ?? "shell.reload"}><button type="button" className="window-tab-action" data-action={action.actionId ?? "shell.reload"} onClick={action.onClick}>{action.label}</button></ActionControl> : null}
-    {download ? <ActionControl action="notice.download"><button type="button" className="window-tab-action" aria-label="Show in folder" title="Show in folder" onClick={download.reveal}><Icon name="folder" /></button></ActionControl> : null}
-    {download?.open ? <ActionControl action="notice.download"><button type="button" className="window-tab-action toast-open" onClick={download.open}>Open</button></ActionControl> : null}
-    <ActionControl action="notice.dismiss"><button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={() => dismiss.current()}><Icon name="close" /></button></ActionControl>
+    {action ? <ActionControl action={action.actionId ?? "shell.reload"}><ToolbarButton className="window-tab-action" label={action.label} data-action={action.actionId ?? "shell.reload"} onClick={action.onClick}>{action.label}</ToolbarButton></ActionControl> : null}
+    {download ? <ActionControl action="notice.download"><ToolbarButton className="window-tab-action" label="Show in folder" title="Show in folder" onClick={download.reveal}><Icon name="folder" /></ToolbarButton></ActionControl> : null}
+    {download?.open ? <ActionControl action="notice.download"><ToolbarButton className="window-tab-action toast-open" label="Open" onClick={download.open}>Open</ToolbarButton></ActionControl> : null}
+    <ActionControl action="notice.dismiss"><ToolbarButton className="window-tab-action" label="Dismiss notification" onClick={() => dismiss.current()}><Icon name="close" /></ToolbarButton></ActionControl>
   </div>
 })

@@ -68,26 +68,25 @@ export const DeskOverview = memo(function DeskOverview({ state, audioSources = [
           const hasAudio = deskAudio.length > 0
           return (
             <div key={desk.id} className={`window-card desk-card${current ? " focused" : ""}${hasAudio ? " playing-audio" : ""}${confirming === desk.id ? " confirming-delete" : ""}`} data-desk-id={desk.id} data-desk-audio={hasAudio ? "playing" : undefined}>
-              <ActionControl action="desk.switch"><button type="button" className="desk-card-preview" data-action="overview-desk" data-desk-id={desk.id} data-active={current} {...(current ? { "data-autofocus": "" } : {})}
+              <ActionControl action="desk.switch"><OpenArea className="desk-card-preview" data-action="overview-desk" data-desk-id={desk.id} data-active={current} {...(current ? { "data-autofocus": "" } : {})}
                 aria-label={`${label}, ${visibleCount === 1 ? "1 window" : `${visibleCount} windows`}${current ? ", current" : ""}${hasAudio ? ", playing audio" : ""}`} onClick={event => { event.currentTarget.blur(); onSwitch(desk.id) }}>
                 <DeskPicture desk={desk} />
-              </button></ActionControl>
+              </OpenArea></ActionControl>
               <span className="desk-card-footer">
                 <strong>{label}</strong>
                 <span className="desk-card-actions">
                   {hasAudio ? (
-                    <button
-                      type="button"
+                    <ToolbarButton
                       className="desk-audio-button"
                       data-action="overview-mute-desk"
                       data-desk-id={desk.id}
                       title={`Mute audio on ${label}`}
-                      aria-label={`Mute audio on ${label}`}
+                      label={`Mute audio on ${label}`}
                       onClick={() => onMuteDesk?.(desk.id)}
                     >
                       <Icon name="speaker" />
                       <span>Mute</span>
-                    </button>
+                    </ToolbarButton>
                   ) : null}
                   <ActionControl action="desk.remove"><ToolbarButton className="desk-delete-button" data-action="overview-remove-desk" title={canDelete ? `Delete ${label}` : "At least one Desk is required"} label={`Delete ${label}`} aria-expanded={confirming === desk.id} disabled={!canDelete} onClick={() => setConfirming(desk.id)}><Icon name="trash" /></ToolbarButton></ActionControl>
                 </span>

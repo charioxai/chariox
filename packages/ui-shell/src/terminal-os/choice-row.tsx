@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A settings row that opens a short menu of choices, as the Dictation settings use it.
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { Fragment, useEffect, useRef, useState, memo, type ReactElement, type ReactNode, type RefObject } from "react"
 
 import { ActionControl } from "./action-control.js"
@@ -57,26 +58,25 @@ export const ChoiceRow = memo(function ChoiceRow({ label, marker = label, value,
   const [open, setOpen] = useState(false)
   const close = () => setOpen(false)
   const labelled = (button: ReactElement<{ readonly "data-ui-action"?: string }>) => action ? <ActionControl action={action}>{button}</ActionControl> : button
-  const row = <button ref={trigger} type="button" className={`inner-list-row nav-row nav-row-compact${noteAction ? " choice-row-main" : ""}`} {...marks[marker]} data-value={value} data-setting-loading={pending ? "true" : undefined} aria-label={label} aria-haspopup="menu" aria-expanded={open} disabled={disabled || pending} onClick={() => setOpen(value => !value)}>
+  const row = <NavRowButton ref={trigger} className={`inner-list-row nav-row-compact${noteAction ? " choice-row-main" : ""}`} {...marks[marker]} data-value={value} data-setting-loading={pending ? "true" : undefined} aria-label={label} aria-haspopup="menu" aria-expanded={open} disabled={disabled || pending} onClick={() => setOpen(value => !value)}>
       {detail ? <span className="settings-app-identity"><span className="settings-kernel-name">{label}</span><small className="settings-app-meta">{detail}</small></span> : <span className="settings-kernel-name">{label}</span>}<span className="nav-row-count">{options.find(option => option.value === value)?.label ?? placeholder}{note ? ` (${note})` : ""}</span><span data-menu-anchor><Icon name="chevron" className="choice-row-chevron" /></span>
-    </button>
+    </NavRowButton>
   return <>
     {noteAction ? (
       <div className="choice-row-split" data-choice-row-split="">
         {labelled(row)}
-        <button
-          type="button"
-          className="inner-list-row nav-row nav-row-compact choice-row-note-action"
+        <NavRowButton
+          className="inner-list-row nav-row-compact choice-row-note-action"
           data-action={noteAction.dataAction}
           aria-label={noteAction.ariaLabel}
           onClick={() => { setOpen(false); noteAction.onClick() }}
         >
           <span className="choice-row-note-action-label">{noteAction.label}</span>
-        </button>
+        </NavRowButton>
       </div>
     ) : labelled(row)}
     {open && trigger.current ? <DictationMenu trigger={trigger.current} label={`${label} choices`} row close={close}>
-      {options.map(option => <Fragment key={option.value}>{labelled(<button type="button" className={`nav-row nav-row-primary${option.value === value ? " active" : ""}`} role="menuitemradio" aria-checked={option.value === value} data-choice={option.value} disabled={option.disabled} onClick={() => { setOpen(false); trigger.current?.focus(); change(option.value) }}><span>{option.label}</span></button>)}</Fragment>)}
+      {options.map(option => <Fragment key={option.value}>{labelled(<NavRowButton className={`nav-row-primary${option.value === value ? " active" : ""}`} role="menuitemradio" aria-checked={option.value === value} data-choice={option.value} disabled={option.disabled} onClick={() => { setOpen(false); trigger.current?.focus(); change(option.value) }}><span>{option.label}</span></NavRowButton>)}</Fragment>)}
       {menuFooter?.(close)}
     </DictationMenu> : null}
   </>

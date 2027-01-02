@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room footer's pane controls: arrows and a minimap to move the view, the keys that do it, and the buttons for the
 // Overview and for full screen.
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useRef, type KeyboardEvent, type PointerEvent } from "react"
 
 import { formatShortcut, shortcutTable, type KeyPlatform } from "@chariox/terminal-os-model"
@@ -70,7 +71,7 @@ export const PaneMinimap = memo(function PaneMinimap({ strip, platform }: { read
     strip.viewFrom(Math.max(0, Math.min(count - 1, column - Math.floor((plan.count - 1) / 2))))
   }
   return <>
-    <ActionControl action="room.pane_previous"><button type="button" className="pane-action room-footer-step" data-action="room-panes-previous" data-tooltip={layout.fullScreen ? "Previous pane" : "Move one column left"} aria-label={layout.fullScreen ? "Previous pane" : "Move one column left"} onClick={() => strip.scroll(-1)}><Icon name="chevron" /></button></ActionControl>
+    <ActionControl action="room.pane_previous"><ToolbarButton className="pane-action room-footer-step" data-action="room-panes-previous" data-tooltip={layout.fullScreen ? "Previous pane" : "Move one column left"} label={layout.fullScreen ? "Previous pane" : "Move one column left"} onClick={() => strip.scroll(-1)}><Icon name="chevron" /></ToolbarButton></ActionControl>
     <div className="room-minimap" data-room-minimap role="group" aria-label="Columns" data-tooltip={hint(platform)}
       onPointerDown={event => { event.currentTarget.setPointerCapture?.(event.pointerId); drag.current = { x: event.clientX, moved: false, target: (event.target as HTMLElement).closest<HTMLElement>("[data-agent]")?.dataset.agent ?? null } }}
       onPointerMove={event => { const current = drag.current; if (!current) return; if (Math.abs(event.clientX - current.x) > moved) current.moved = true; if (current.moved) goTo(event.clientX, event.currentTarget) }}
@@ -92,7 +93,7 @@ export const PaneMinimap = memo(function PaneMinimap({ strip, platform }: { read
         <div {...edgeProps("right")} />
       </div>}
     </div>
-    <ActionControl action="room.pane_next"><button type="button" className="pane-action room-footer-step" data-action="room-panes-next" data-tooltip={layout.fullScreen ? "Next pane" : "Move one column right"} aria-label={layout.fullScreen ? "Next pane" : "Move one column right"} onClick={() => strip.scroll(1)}><Icon name="chevron" /></button></ActionControl>
+    <ActionControl action="room.pane_next"><ToolbarButton className="pane-action room-footer-step" data-action="room-panes-next" data-tooltip={layout.fullScreen ? "Next pane" : "Move one column right"} label={layout.fullScreen ? "Next pane" : "Move one column right"} onClick={() => strip.scroll(1)}><Icon name="chevron" /></ToolbarButton></ActionControl>
   </>
 })
 
@@ -100,7 +101,7 @@ export const PaneMinimap = memo(function PaneMinimap({ strip, platform }: { read
 export const PaneModeButtons = memo(function PaneModeButtons({ strip, onFullScreen }: { readonly strip: RoomStrip; readonly onFullScreen: () => void }) {
   const { layout, overview } = strip
   return <>
-    <ActionControl action="room.overview"><button type="button" className={`pane-action room-footer-overview${overview ? " active" : ""}`} data-action="room-panes-overview" data-tooltip-shortcut="toggleRoomOverview" data-tooltip={overview ? "Return to the panes" : "Overview"} aria-label={overview ? "Return to the panes" : "Overview"} aria-pressed={overview} onClick={strip.toggleOverview}><Icon name="overview" /></button></ActionControl>
-    <ActionControl action="room.panes_fullscreen"><button type="button" className={`pane-action room-footer-fullscreen${layout.fullScreen ? " active" : ""}`} data-action="room-panes-fullscreen" data-tooltip-shortcut="toggleRoomPanesFullscreen" data-tooltip={layout.fullScreen ? "Exit full screen" : "Full screen"} aria-label={layout.fullScreen ? "Exit full screen" : "Full screen"} aria-pressed={layout.fullScreen} onClick={onFullScreen}><Icon name={layout.fullScreen ? "fullscreen-exit" : "maximize"} /></button></ActionControl>
+    <ActionControl action="room.overview"><ToolbarButton className={`pane-action room-footer-overview${overview ? " active" : ""}`} data-action="room-panes-overview" data-tooltip-shortcut="toggleRoomOverview" data-tooltip={overview ? "Return to the panes" : "Overview"} label={overview ? "Return to the panes" : "Overview"} aria-pressed={overview} onClick={strip.toggleOverview}><Icon name="overview" /></ToolbarButton></ActionControl>
+    <ActionControl action="room.panes_fullscreen"><ToolbarButton className={`pane-action room-footer-fullscreen${layout.fullScreen ? " active" : ""}`} data-action="room-panes-fullscreen" data-tooltip-shortcut="toggleRoomPanesFullscreen" data-tooltip={layout.fullScreen ? "Exit full screen" : "Full screen"} label={layout.fullScreen ? "Exit full screen" : "Full screen"} aria-pressed={layout.fullScreen} onClick={onFullScreen}><Icon name={layout.fullScreen ? "fullscreen-exit" : "maximize"} /></ToolbarButton></ActionControl>
   </>
 })

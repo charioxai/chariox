@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The files on a prompt draft: one square tile each in a row above the Prompt box, with a thumbnail, the note mark or the extension, and a way to remove it.
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo } from "react"
 import { noteMime, type PromptAttachment } from "@chariox/terminal-domain"
@@ -49,11 +50,11 @@ export const PromptAttachmentTilesView = memo(function PromptAttachmentTilesView
           <span key={attachment.url} className="prompt-file-tile" data-attachment-tile data-kind={kind} title={kind === "note" || displayName !== name ? name : undefined}>
             {kind === "note"
               ? onEdit
-                ? <button type="button" className="prompt-file-edit" data-action="edit-attachment" aria-label={`Edit note: ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{noteBody}</button>
+                ? <OpenArea className="prompt-file-edit" data-action="edit-attachment" aria-label={`Edit note: ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{noteBody}</OpenArea>
                 : <span className="prompt-file-note-body">{noteBody}</span>
               : <>
                   {kind === "image" && onEdit
-                    ? <button type="button" className="prompt-file-edit" data-action="edit-attachment" aria-label={`Edit ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{content}</button>
+                    ? <OpenArea className="prompt-file-edit" data-action="edit-attachment" aria-label={`Edit ${name}`} onClick={event => onEdit(index, event.currentTarget.getBoundingClientRect())}>{content}</OpenArea>
                     : content}
                   <span className="prompt-file-name">{displayName}</span>
                 </>}
@@ -70,7 +71,7 @@ export const PromptAttachmentTilesView = memo(function PromptAttachmentTilesView
             <span className="prompt-file-capturing" aria-hidden="true">
               <span className="prompt-file-capturing-frame" style={frameStyle} />
             </span>
-            {onCancelPending ? <button type="button" className="prompt-file-remove" data-action="cancel-capture" aria-label="Cancel capture" title="Cancel capture" onClick={() => onCancelPending(capture.id)}><Icon name="close" /></button> : null}
+            {onCancelPending ? <ToolbarButton className="prompt-file-remove" data-action="cancel-capture" label="Cancel capture" title="Cancel capture" onClick={() => onCancelPending(capture.id)}><Icon name="close" /></ToolbarButton> : null}
           </span>
         )
       })}
