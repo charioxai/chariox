@@ -1976,5 +1976,93 @@ class KioskScreenTests(unittest.TestCase):
             guard._sync_wake_talk_file()
             self.assertEqual(len(wakes), 2, "new wake_talk_ms wakes again")
 
+    def test_row3370_page_losing_listens_sign_does_not_send_talk_stop(self):
+        # Moment 1 (while listening) and Moment 2 (after question sent, while thinking/speaking):
+        # the page losing its listening sign is not the person pressing Power, so kiosk must
+        # neither clear talk_pressed_ms (talk(False)) nor write talk_stop_ms (stop_talk()).
+        talks = []
+        stops = []
+        ctrl, events, _sched, _rel = self._make_controller(
+            talk=talks.append,
+            stop_talk=lambda: stops.append("stop"),
+        )
+        ctrl.set_initial_lock(False, True, 0.0)
+        ctrl.on_page_shows((False, False), 0.0)
+
+        # Start unlocked Talk via double press.
+        ctrl.on_power_key(1, 10.0)
+        ctrl.on_power_key(0, 10.05)
+        self.assertEqual(ctrl.on_power_key(1, 10.18), "talk")
+        ctrl.on_power_key(0, 10.22)
+        self.assertEqual(talks, [True])
+        self.assertEqual(stops, [])
+
+        # Page draws listening mark, then loses it transiently while kernel is listening / thinking / speaking.
+        # Kiosk clears local state AND talk_pressed_ms (talk(False)) so no stale press survives into
+        # a later blank, while NEVER writing talk_stop_ms (stop_talk / Power).
+        ctrl.on_page_listens(True, 10.40)
+        ctrl.on_page_listens(False, 11.00)
+        self.assertFalse(ctrl.talking)
+        self.assertEqual(
+            talks,
+            [True, False],
+            "dropping the page listens sign must clear talk_pressed_ms so no stale press blocks Power lock",
+        )
+        self.assertEqual(
+            stops,
+            [],
+            "dropping the page listens sign must not send stop_talk (Power) to the kernel",
+        )
+
+        # (b) Page lost sign / crashed / other App in front, then Power once -> blanks (DarkScreen) so kernel stops Talk and locks.
+        ctrl.on_power_key(1, 11.20)
+        self.assertEqual(ctrl.on_power_key(0, 11.25), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(11.25 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        self.assertTrue(ctrl.screen_off)
+        self.assertIn("display_off", events)
+
+        # Wake & unlock; page crashes/closes (on_page_shows(None)) before drawing listens mark -> Power once still blanks cleanly.
+        ctrl.on_lock_changed(True, False, 14.5)
+        ctrl.on_lock_changed(False, False, 15.0)
+        ctrl.on_page_shows((False, False), 15.1)
+        talks.clear()
+        stops.clear()
+        events.clear()
+        ctrl.on_power_key(1, 16.0)
+        ctrl.on_power_key(0, 16.05)
+        self.assertEqual(ctrl.on_power_key(1, 16.18), "talk")
+        ctrl.on_power_key(0, 16.22)
+        self.assertEqual(talks, [True])
+        ctrl.on_page_shows(None, 16.50)
+        self.assertFalse(ctrl.talking)
+        self.assertEqual(talks, [True, False])
+        self.assertEqual(stops, [])
+        ctrl.on_power_key(1, 17.00)
+        self.assertEqual(ctrl.on_power_key(0, 17.05), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(17.05 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        self.assertTrue(ctrl.screen_off)
+
+        # If the page redraws the listening mark later (thinking/speaking), a real Power press still stops it.
+        ctrl.on_lock_changed(True, False, 17.6)
+        ctrl.on_lock_changed(False, False, 18.0)
+        ctrl.on_page_shows((False, False), 18.1)
+        ctrl.on_page_listens(True, 18.50)
+        ctrl.on_power_key(1, 19.00)
+        self.assertEqual(ctrl.on_power_key(0, 19.05), "stop_talk")
+        self.assertEqual(stops, ["stop"])
+        self.assertFalse(ctrl.screen_off)
+
+        # Dark screen / lock still stops Talk as before.
+        ctrl.on_power_key(1, 20.0)
+        ctrl.on_power_key(0, 20.05)
+        self.assertEqual(ctrl.on_power_key(1, 20.18), "talk")
+        ctrl.on_power_key(0, 20.22)
+        ctrl.on_page_listens(True, 20.40)
+        ctrl.on_lock_changed(True, True, 21.00)
+        self.assertFalse(ctrl.talking)
+        self.assertTrue(ctrl.screen_off)
+        self.assertIn("display_off", events)
+
+
 if __name__ == "__main__":
     unittest.main()
