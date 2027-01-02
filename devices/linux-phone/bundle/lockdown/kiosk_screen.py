@@ -799,6 +799,7 @@ class ScreenController:
                 else:
                     self._release_when_drawn(now)
         elif not self.locked and prev_locked:
+            self._cancel_unlocked_blank_timer()
             self._end_talk()
             self._lock_pending = False
             self._locked_at = None
@@ -868,10 +869,11 @@ class ScreenController:
             self._blanked_by_lock_at = None
             if self.screen_off:
                 return "blank"
-            if not self.locked and not self.ringing_in:
-                # Row 2429 / 2544: on an unlocked phone, hold blanking for the double-press window so a
-                # second press talks (or shows the in-call notice) without locking or flashing black;
-                # a single press still locks and blanks at the latest TALK_SECOND_PRESS_SECS (0.35 s) after release.
+            if not self.ringing_in and not self.talking and not self.page_listens:
+                # Row 2429 / 2455 / 2544: on an awake phone (locked or unlocked), hold blanking for the
+                # double-press window so a second press talks (or shows the in-call notice) without
+                # blanking, emitting dark_screen, or flashing the display off/on; a single press still
+                # blanks (and locks if unlocked) at TALK_SECOND_PRESS_SECS (0.35 s) after release.
                 self._unlocked_blank_deadline = at + TALK_SECOND_PRESS_SECS
                 delay = TALK_SECOND_PRESS_SECS - max(0.0, now - at)
                 self._schedule_unlocked_blank(max(0.001, delay))
@@ -902,9 +904,9 @@ class ScreenController:
         if now + 1e-6 < self._unlocked_blank_deadline:
             return None
         self._unlocked_blank_deadline = None
-        if self.locked or self.screen_off or self.talking or self.ringing_in:
+        if self.screen_off or self.talking or self.page_listens or self.ringing_in:
             return None
-        if self.pin_configured:
+        if not self.locked and self.pin_configured:
             self._lock_pending = True
             self._locked_at = now
             self._lock_paint_confirmed = False
@@ -918,23 +920,24 @@ class ScreenController:
     def _start_talk(self, now):
         """The second press: the phone listens, with the screen lit. Unlocked phones stay unlocked."""
         self._cancel_unlocked_blank_timer()
+        if not self.locked:
+            self._lock_pending = False
+            self._locked_at = None
         self.talking = True
         self._talk_started_unlocked = not self.locked
         self._saw_page_listens = False
-        self._talk(True)
-        if self._talk_started_unlocked:
-            if self.screen_off:
-                self._wake(now, absorb_touch=True)
-            return
         if self.screen_off:
             self._wake(now, absorb_touch=True)
-        else:
-            self._arm_idle(now)
+        self._talk(True)
+        if self._talk_started_unlocked:
+            return
+        self._arm_idle(now)
 
     def on_wake_talk(self, now):
         """Accepted 'Hey phone': light the locked panel the same way a double press does."""
         if not self.locked or not self._may_talk():
             return None
+        self._cancel_unlocked_blank_timer()
         if self.screen_off:
             self._wake(now, absorb_touch=False)
             return "wake_talk"
