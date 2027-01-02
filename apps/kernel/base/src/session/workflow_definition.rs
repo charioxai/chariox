@@ -191,6 +191,10 @@ pub struct WorkflowDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_for_a_guest: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_for_a_guest: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     controlled_by_metaagent_id: Option<String>,
     #[serde(default)]
     created_by_agent_id: Option<String>,
@@ -239,6 +243,8 @@ impl WorkflowDefinition {
             alias,
             gate: None,
             prompt: None,
+            prompt_for_a_guest: None,
+            code_for_a_guest: None,
             controlled_by_metaagent_id: None,
             created_by_agent_id: None,
             responsible: WorkflowResponsible::Person,
@@ -485,6 +491,66 @@ impl WorkflowDefinition {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         self.bump_revision();
+    }
+
+    pub fn prompt_for_a_guest(&self) -> Option<bool> {
+        self.prompt_for_a_guest
+    }
+
+    pub fn set_prompt_for_a_guest(&mut self, value: Option<bool>) {
+        self.prompt_for_a_guest = value;
+    }
+
+    pub fn set_prompt_with_origin(&mut self, prompt: Option<String>, for_a_guest: bool) {
+        let normalized = prompt
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let changed = self.prompt != normalized;
+        self.prompt = normalized;
+        if for_a_guest {
+            self.prompt_for_a_guest = Some(true);
+        } else if changed {
+            self.prompt_for_a_guest = Some(false);
+        }
+        self.bump_revision();
+    }
+
+    pub fn code_for_a_guest(&self) -> Option<bool> {
+        self.code_for_a_guest
+    }
+
+    pub fn set_code_for_a_guest(&mut self, value: Option<bool>) {
+        self.code_for_a_guest = value;
+    }
+
+    pub fn mark_code_origin(&mut self, for_a_guest: bool, changed: bool) {
+        if for_a_guest {
+            self.code_for_a_guest = Some(true);
+        } else if changed {
+            self.code_for_a_guest = Some(false);
+        }
+    }
+
+    pub fn is_marked_for_a_guest(&self, legacy_counts_as_guest: bool) -> bool {
+        let prompt_marked = match self.prompt_for_a_guest {
+            Some(true) => true,
+            Some(false) => false,
+            None => self.prompt.is_some() && legacy_counts_as_guest,
+        };
+        let code_marked = match self.code_for_a_guest {
+            Some(true) => true,
+            Some(false) => false,
+            None => self.code_source.is_some() && legacy_counts_as_guest,
+        };
+        let any_node_marked = self
+            .nodes
+            .iter()
+            .any(|node| match node.instructions_for_a_guest() {
+                Some(true) => true,
+                Some(false) => false,
+                None => legacy_counts_as_guest,
+            });
+        prompt_marked || code_marked || any_node_marked
     }
 
     pub fn set_controlled_by_metaagent_id(&mut self, metaagent_id: Option<String>) {

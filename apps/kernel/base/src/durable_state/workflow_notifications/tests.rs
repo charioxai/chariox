@@ -801,6 +801,7 @@ fn notification_prompt_header_is_reserved_before_source_persistence_and_target_a
         output: WorkflowOutputPayload::new("", vec![]),
         ancestry: vec![workflow_identity(&source.kernel_id, &f.session, &a)],
         deadline_ms: crate::session::unix_epoch_ms() + 7 * 86_400_000,
+        for_a_guest: false,
     };
     // The output is bounded below the prompt, so the reserve is consumed by lineage entries
     // (each adds its length plus the quotes and the comma).

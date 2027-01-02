@@ -667,6 +667,14 @@ impl KernelRuntimeOwnedState {
     ) -> WorkflowPromptDispatches {
         let title = title.into();
         let summary = summary.into();
+        let run_for_a_guest = detail
+            .get("workflow_run_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|run_id| {
+                self.session_store
+                    .get_session(session_id)
+                    .is_ok_and(|session| self.workflow_run_is_for_a_guest(&session, run_id))
+            });
         let prompt_id = self.session_store.reserve_prompt_id();
         let record =
             self.metaagent_events
@@ -691,7 +699,7 @@ impl KernelRuntimeOwnedState {
                 body: summary,
             },
         );
-        let prompt = crate::session::PromptQueueItem::new(
+        let mut prompt = crate::session::PromptQueueItem::new(
             prompt_id,
             source_attachment_id,
             metaagent.id(),
@@ -699,6 +707,12 @@ impl KernelRuntimeOwnedState {
             crate::session::PromptStatus::Queued,
         )
         .with_hidden_system_context(assembly.hidden_system_context);
+        if run_for_a_guest {
+            prompt.mark_written_by(
+                crate::session::PromptWriter::Guest,
+                crate::session::unix_epoch_ms(),
+            );
+        }
         self.submit_metaagent_event_prompt(session_id, &record.event_id, prompt)
             .unwrap_or_default()
     }

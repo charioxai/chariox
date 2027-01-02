@@ -81,6 +81,7 @@ fn workflow_notification_437_shapes_have_no_caller_owner_or_ancestry() {
         output: crate::session::WorkflowOutputPayload::new("output", vec![]),
         ancestry: vec!["[\"k\",\"s\",\"w\"]".into()],
         deadline_ms: 604800001,
+        for_a_guest: false,
     };
     let responses = vec![
         LocalDaemonResponse::WorkflowNotificationDetached {

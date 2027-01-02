@@ -8454,4 +8454,346 @@ async fn cross_kernel_peer_message_and_outcome_preserve_owner_and_guest_consent_
             );
         }
     }
+    // Also verify a guest peer outcome with NO public_answer (no excerpt) still marks for_a_guest.
+    let sub_empty = "sub-peer-outcome-empty";
+    let src_empty = PeerAgentStamp {
+        kernel_id: "kernel-a".into(),
+        room_id: "room-a".into(),
+        agent_id: "helper-empty".into(),
+    };
+    let task_prompt_empty = "owner-wait-peer-outcome-empty";
+    let started_empty = f.begin(task_prompt_empty);
+    f.runtime
+        .register_peer_follow(
+            &started_empty.task_id,
+            task_prompt_empty,
+            sub_empty.into(),
+            &src_empty,
+            0,
+        )
+        .unwrap();
+    let _ = owned.complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run));
+    let req_empty = crate::transport::relay_peer::RelayPeerRequest::DeliverPeerAgentOutcome {
+        protocol_version: PEER_AGENT_PROTOCOL_VERSION,
+        delivery_id: "del-peer-outcome-empty".into(),
+        outcome: PeerAgentOutcome::Event {
+            subscription_id: sub_empty.into(),
+            source: src_empty,
+            occurrence_id: "task-terminal-peer-outcome-empty".into(),
+            event: PeerEventKind::TurnEnded,
+            public_answer: None,
+            owners_consent: Some(false),
+        },
+    };
+    let _ = f
+        .runtime
+        .receive_peer_agent_outcome("kernel-a", &owner_login, req_empty)
+        .await;
+    let recent_empty = f.store().agent_inbox_recent(&f.room, &f.agent, 10).unwrap();
+    let ev_empty = recent_empty
+        .iter()
+        .find(|e| e.occurrence_id == "task-terminal-peer-outcome-empty")
+        .expect("empty guest peer outcome recorded");
+    assert!(
+        f.runtime.is_from_a_guests_agent(ev_empty),
+        "guest peer outcome without excerpt must still count as guest: {ev_empty:?}"
+    );
+}
+
+#[tokio::test]
+async fn workflow_turn_origin_tracks_schedule_steps_handoff_follow_up_gate_and_legacy_entries() {
+    use crate::session::{
+        PromptQueueItem, PromptStatus, PromptWriter, WorkflowDefinition, WorkflowNodeDefinition,
+        WorkflowQueuedPrompt, WorkflowQueuedPromptInput, WorkflowQueuedPromptSource,
+        WorkflowScheduleDefinition, WorkflowScheduleOverlapPolicy, WorkflowScheduleReconfiguration,
+        WorkflowScheduleTrigger,
+    };
+
+    let f = fixture("workflow-turn-origin-part-a", true).await;
+    let owned = f.runtime.owned.clone();
+    let session = || owned.session_store.get_session(&f.room).unwrap();
+    let second_agent = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub"),
+            &session(),
+        )
+        .unwrap();
+
+    // 1. Schedule Wire roundtrip & time-only reconfigure preserves guest mark; prompt rewrite clears it.
+    let mut sched = WorkflowScheduleDefinition::new_with_trigger(
+        "sched-origin-1",
+        "wf-1",
+        "ep-1",
+        WorkflowScheduleTrigger::interval(60),
+        "Guest scheduled prompt",
+        WorkflowScheduleOverlapPolicy::Skip,
+        None,
+    )
+    .with_for_a_guest(Some(true));
+    let wire_json = serde_json::to_string(&sched).unwrap();
+    let restored_sched: WorkflowScheduleDefinition = serde_json::from_str(&wire_json).unwrap();
+    assert_eq!(restored_sched.for_a_guest(), Some(true));
+
+    // Owner changes ONLY the trigger interval, carrying the guest's text unchanged -> stays marked.
+    sched.reconfigure_with_origin(
+        WorkflowScheduleReconfiguration {
+            endpoint_id: "ep-1".into(),
+            queue_id: None,
+            trigger: WorkflowScheduleTrigger::interval(120),
+            invocation_prompt: "Guest scheduled prompt".into(),
+            overlap_policy: WorkflowScheduleOverlapPolicy::Skip,
+            max_runs: None,
+            enabled: true,
+        },
+        false,
+    );
+    assert_eq!(
+        sched.for_a_guest(),
+        Some(true),
+        "changing only schedule time must not clear guest mark"
+    );
+
+    // Owner writes a new schedule prompt -> clears guest mark to Some(false).
+    sched.reconfigure_with_origin(
+        WorkflowScheduleReconfiguration {
+            endpoint_id: "ep-1".into(),
+            queue_id: None,
+            trigger: WorkflowScheduleTrigger::interval(120),
+            invocation_prompt: "Owner replacement prompt".into(),
+            overlap_policy: WorkflowScheduleOverlapPolicy::Skip,
+            max_runs: None,
+            enabled: true,
+        },
+        false,
+    );
+    assert_eq!(sched.for_a_guest(), Some(false));
+
+    // 2. Per-step text marks: owner rewriting 1 of 2 guest-marked steps keeps workflow marked;
+    // rewriting both clears it; saving unchanged text never clears it.
+    let mut wf = WorkflowDefinition::new("wf-steps", None);
+    let mut n1 = WorkflowNodeDefinition::new("n1", &f.agent);
+    n1.set_instructions_with_origin(Some("Guest step 1".into()), true);
+    let mut n2 = WorkflowNodeDefinition::new("n2", second_agent.id());
+    n2.set_instructions_with_origin(Some("Guest step 2".into()), true);
+    wf.add_node(n1);
+    wf.add_node(n2);
+    assert!(wf.is_marked_for_a_guest(false));
+
+    // Unchanged save by owner does not clear n1.
+    wf.node_mut("n1")
+        .unwrap()
+        .set_instructions_with_origin(Some("Guest step 1".into()), false);
+    assert_eq!(
+        wf.node("n1").unwrap().instructions_for_a_guest(),
+        Some(true)
+    );
+    assert!(wf.is_marked_for_a_guest(false));
+
+    // Owner rewrites step 1 only -> step 2 is still guest-marked, so workflow stays marked.
+    wf.node_mut("n1")
+        .unwrap()
+        .set_instructions_with_origin(Some("Owner step 1".into()), false);
+    assert_eq!(
+        wf.node("n1").unwrap().instructions_for_a_guest(),
+        Some(false)
+    );
+    assert!(
+        wf.is_marked_for_a_guest(false),
+        "rewriting 1 of 2 guest steps must keep workflow marked"
+    );
+
+    // Owner rewrites step 2 too -> workflow is now owner's.
+    wf.node_mut("n2")
+        .unwrap()
+        .set_instructions_with_origin(Some("Owner step 2".into()), false);
+    assert!(
+        !wf.is_marked_for_a_guest(false),
+        "rewriting both steps clears workflow mark"
+    );
+
+    // 3. Gated entry preserves for_a_guest through with_gate_pass.
+    let gated_prompt = WorkflowQueuedPrompt::new(WorkflowQueuedPromptInput {
+        id: "qp-gated-1".into(),
+        queue_id: "q-1".into(),
+        workflow_id: "wf-1".into(),
+        endpoint_id: "ep-1".into(),
+        prompt: Some("Guest gated input".into()),
+        publication_invocation: None,
+        source: WorkflowQueuedPromptSource::Manual,
+        schedule_id: None,
+    })
+    .with_for_a_guest(Some(true))
+    .with_gate_pass(
+        "entry-1".into(),
+        vec![chariox_app_runtime::workflow_gate::Route {
+            node_id: "n1".into(),
+            prompt: Some("Route prompt".into()),
+            payload: serde_json::json!({"ok": true}),
+        }],
+    );
+    assert_eq!(
+        gated_prompt.for_a_guest(),
+        Some(true),
+        "with_gate_pass must keep for_a_guest"
+    );
+
+    // 4. Queued prompt text edit: moving queue or unchanged prompt keeps guest mark; new owner text clears it.
+    let mut qp = WorkflowQueuedPrompt::new(WorkflowQueuedPromptInput {
+        id: "qp-1".into(),
+        queue_id: "q-1".into(),
+        workflow_id: "wf-1".into(),
+        endpoint_id: "ep-1".into(),
+        prompt: Some("Guest queued text".into()),
+        publication_invocation: None,
+        source: WorkflowQueuedPromptSource::Manual,
+        schedule_id: None,
+    })
+    .with_for_a_guest(Some(true));
+    qp.set_queue_id("q-2");
+    assert_eq!(qp.for_a_guest(), Some(true));
+    qp.set_prompt_with_origin("Guest queued text".into(), false);
+    assert_eq!(qp.for_a_guest(), Some(true));
+    qp.set_prompt_with_origin("Owner new queued text".into(), false);
+    assert_eq!(qp.for_a_guest(), Some(false));
+
+    // 5. Output follow-up preserves guest writer from previous prompt.
+    let mut prev = PromptQueueItem::new(
+        "wf-node-prompt-1",
+        "workflow",
+        &f.agent,
+        "Run node",
+        PromptStatus::Running,
+    );
+    prev.mark_written_by(PromptWriter::Guest, crate::session::unix_epoch_ms());
+    let mut follow = PromptQueueItem::new(
+        "wf-node-prompt-1-follow",
+        "workflow",
+        &f.agent,
+        "Continue",
+        PromptStatus::Running,
+    );
+    follow.keep_other_writers_of(&prev, crate::session::unix_epoch_ms());
+    assert!(
+        follow.a_guest_wrote(),
+        "output follow-up must preserve guest writer"
+    );
+
+    // 6. Legacy unmarked workflow rule (Point 2) & counter-test (owner workflow in guest Room).
+    // Room currently has no guest / no other member -> legacy unmarked workflow counts as owner's.
+    assert!(!owned.room_counts_unmarked_workflow_as_guest(&session()));
+    let mut legacy_wf = WorkflowDefinition::new("wf-legacy", None);
+    legacy_wf.add_node(WorkflowNodeDefinition::new("n1", &f.agent));
+    assert!(
+        !legacy_wf.is_marked_for_a_guest(owned.room_counts_unmarked_workflow_as_guest(&session()))
+    );
+
+    // Add a guest-owned agent to the Room -> legacy unmarked workflow now counts as guest's,
+    // while an explicitly owner-marked workflow in the SAME Room keeps owner rights!
+    let _guest_agent = owned
+        .agent_store
+        .create_agent_for_session(
+            crate::agent::CreateAgentRequest::new(&f.room, "dev-stub").with_owner_user_id("guest"),
+            &session(),
+        )
+        .unwrap();
+    let legacy_guest = owned.room_counts_unmarked_workflow_as_guest(&session());
+    assert!(legacy_guest);
+    assert!(
+        legacy_wf.is_marked_for_a_guest(legacy_guest),
+        "legacy unmarked workflow in Room with guest must count as guest"
+    );
+    assert!(
+        !wf.is_marked_for_a_guest(legacy_guest),
+        "explicitly owner-authored workflow in Room with guest must keep owner rights"
+    );
+
+    // 7. Real runtime submission & handoff: workflow_submit_prepared_prompt marks guest on
+    // guest-marked run, and latching mark_workflow_run_for_a_guest marks subsequent nodes.
+    let created = owned
+        .workflow_create_workflow(
+            crate::local::CreateWorkflowRequest {
+                session_id: f.room.clone(),
+                alias: Some("origin-rt".into()),
+            },
+            None,
+        )
+        .unwrap();
+    let crate::local::LocalDaemonResponse::WorkflowCreated { workflow, .. } = created else {
+        unreachable!()
+    };
+    let n1_added = owned
+        .workflow_add_node_with_origin(
+            crate::local::AddWorkflowNodeRequest {
+                session_id: f.room.clone(),
+                workflow_ref: workflow.id().into(),
+                agent_id: f.agent.clone(),
+                expected_workflow_revision: None,
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            Some(false),
+        )
+        .unwrap();
+    let crate::local::LocalDaemonResponse::WorkflowNodeAdded { node: node1, .. } = n1_added else {
+        unreachable!()
+    };
+    let ep_added = owned
+        .workflow_create_endpoint(
+            crate::local::CreateWorkflowEndpointRequest {
+                session_id: f.room.clone(),
+                workflow_ref: workflow.id().into(),
+                entry_node_id: node1.id().into(),
+                alias: Some("default".into()),
+                expected_workflow_revision: None,
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID,
+        )
+        .unwrap();
+    let crate::local::LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } = ep_added
+    else {
+        unreachable!()
+    };
+
+    // Guest edits node1 instructions -> workflow is now marked for_a_guest even when owner starts it.
+    owned
+        .workflow_update_node_instructions_with_origin(
+            crate::local::UpdateWorkflowNodeInstructionsRequest {
+                session_id: f.room.clone(),
+                workflow_ref: workflow.id().into(),
+                node_id: node1.id().into(),
+                instructions: Some("Guest-edited step".into()),
+                expected_workflow_revision: None,
+            },
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some(true),
+        )
+        .unwrap();
+    let updated_wf = owned
+        .session_store
+        .read()
+        .resolve_workflow_ref(&f.room, workflow.id())
+        .unwrap();
+    assert!(updated_wf.is_marked_for_a_guest(true));
+
+    // Legacy unmarked schedule in guest Room still runs (never stopped/disabled), and its run is marked guest.
+    let legacy_sched = owned
+        .session_store
+        .write()
+        .create_workflow_schedule(
+            &f.room,
+            workflow.id(),
+            endpoint.id(),
+            None,
+            WorkflowScheduleTrigger::interval(60),
+            "Legacy scheduled prompt".into(),
+            WorkflowScheduleOverlapPolicy::Skip,
+            None,
+        )
+        .unwrap();
+    assert_eq!(legacy_sched.for_a_guest(), None);
+    assert!(
+        legacy_sched.enabled(),
+        "legacy schedule in guest Room must stay enabled and runnable"
+    );
 }

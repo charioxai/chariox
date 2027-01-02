@@ -398,6 +398,7 @@ impl SessionService {
                             endpoint_id: watchdog.endpoint_id().to_string(),
                             queue_id: watchdog.queue_id().map(str::to_string),
                             invocation_prompt: watchdog.invocation_prompt().to_string(),
+                            for_a_guest: watchdog.for_a_guest(),
                             enqueue_prompt: !queued_watchdog_ids.contains(watchdog.id()),
                             enqueue_only: false,
                         });
@@ -452,6 +453,7 @@ impl SessionService {
                                         endpoint_id: watchdog.endpoint_id().to_string(),
                                         queue_id: watchdog.queue_id().map(str::to_string),
                                         invocation_prompt: watchdog.invocation_prompt().to_string(),
+                                        for_a_guest: watchdog.for_a_guest(),
                                         enqueue_prompt: true,
                                         enqueue_only: true,
                                     });
@@ -475,6 +477,7 @@ impl SessionService {
                         endpoint_id: watchdog.endpoint_id().to_string(),
                         queue_id: watchdog.queue_id().map(str::to_string),
                         invocation_prompt: watchdog.invocation_prompt().to_string(),
+                        for_a_guest: watchdog.for_a_guest(),
                         enqueue_prompt: !queued_watchdog_ids.contains(watchdog.id()),
                         enqueue_only: false,
                     });

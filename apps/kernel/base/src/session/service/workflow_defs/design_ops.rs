@@ -19,6 +19,25 @@ impl SessionService {
         node_owner_user_id: Option<String>,
         controlled_by_metaagent_id: Option<String>,
     ) -> Result<WorkflowDefinition, DaemonError> {
+        self.apply_workflow_design_op_with_origin(
+            session_id,
+            op,
+            caller_user_id,
+            node_owner_user_id,
+            controlled_by_metaagent_id,
+            None,
+        )
+    }
+
+    pub fn apply_workflow_design_op_with_origin(
+        &mut self,
+        session_id: &str,
+        op: crate::local::WorkflowDesignOp,
+        caller_user_id: String,
+        node_owner_user_id: Option<String>,
+        controlled_by_metaagent_id: Option<String>,
+        for_a_guest: Option<bool>,
+    ) -> Result<WorkflowDefinition, DaemonError> {
         match op {
             crate::local::WorkflowDesignOp::WorkflowCreate { workflow } => {
                 let alias =
@@ -35,7 +54,13 @@ impl SessionService {
                 }
                 let mut definition = WorkflowDefinition::new(workflow.id, alias);
                 definition.set_controlled_by_metaagent_id(controlled_by_metaagent_id);
-                definition.set_prompt(workflow.prompt);
+                if let Some(for_a_guest) = for_a_guest {
+                    if workflow.prompt.is_some() {
+                        definition.set_prompt_with_origin(workflow.prompt, for_a_guest);
+                    }
+                } else {
+                    definition.set_prompt(workflow.prompt);
+                }
                 if let Some(value) = workflow.flush_agent_context_before_run {
                     definition.set_flush_agent_context_before_run(value);
                 }
@@ -100,7 +125,11 @@ impl SessionService {
                     workflow.set_alias(alias);
                 }
                 if let Some(prompt) = patch.prompt {
-                    workflow.set_prompt(prompt);
+                    if let Some(for_a_guest) = for_a_guest {
+                        workflow.set_prompt_with_origin(prompt, for_a_guest);
+                    } else {
+                        workflow.set_prompt(prompt);
+                    }
                 }
                 if let Some(value) = patch.flush_agent_context_before_run {
                     workflow.set_flush_agent_context_before_run(value);
@@ -320,7 +349,14 @@ impl SessionService {
                     definition.set_public_label(label);
                 }
                 if node.instructions.is_some() {
-                    definition.set_instructions(node.instructions);
+                    if let Some(for_a_guest) = for_a_guest {
+                        definition.set_instructions_with_origin(node.instructions, for_a_guest);
+                        if definition.instructions_for_a_guest().is_none() {
+                            definition.set_instructions_for_a_guest(Some(for_a_guest));
+                        }
+                    } else {
+                        definition.set_instructions(node.instructions);
+                    }
                 }
                 if let Some(value) = node.can_complete_workflow_run {
                     definition.set_can_complete_workflow_run(value);
@@ -384,7 +420,11 @@ impl SessionService {
                         node.set_public_label(label);
                     }
                     if let Some(value) = patch.instructions {
-                        node.set_instructions(value);
+                        if let Some(for_a_guest) = for_a_guest {
+                            node.set_instructions_with_origin(value, for_a_guest);
+                        } else {
+                            node.set_instructions(value);
+                        }
                     }
                     if let Some(value) = patch.can_complete_workflow_run {
                         node.set_can_complete_workflow_run(value);

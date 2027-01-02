@@ -502,6 +502,12 @@ impl KernelRuntimeOwnedState {
                 return Ok(WorkflowPromptDispatches::default());
             }
         }
+        if prompt.a_guest_wrote() {
+            let _ = self
+                .session_store
+                .write()
+                .mark_workflow_run_for_a_guest(session_id, workflow_run_id);
+        }
         let max_turns = self.workflow_max_turns(session_id);
         let completion_result = self
             .session_store

@@ -9,6 +9,16 @@ impl KernelRuntimeOwnedState {
         caller_user_id: &str,
         caller_metaagent_id: Option<&str>,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.workflow_add_node_with_origin(request, caller_user_id, caller_metaagent_id, None)
+    }
+
+    pub fn workflow_add_node_with_origin(
+        &self,
+        request: crate::local::AddWorkflowNodeRequest,
+        caller_user_id: &str,
+        caller_metaagent_id: Option<&str>,
+        for_a_guest: Option<bool>,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         self.ensure_workflow_revision(
             &request.session_id,
             &request.workflow_ref,
@@ -48,14 +58,28 @@ impl KernelRuntimeOwnedState {
                 });
             }
         }
-        let node = self.session_store.write().add_workflow_node_owned(
-            &request.session_id,
-            &request.workflow_ref,
-            &request.agent_id,
-            agent.owner_user_id().to_string(),
-            caller_user_id.to_string(),
-            request.agent_id.clone(),
-        )?;
+        let node = if let Some(for_a_guest) = for_a_guest {
+            self.session_store
+                .write()
+                .add_workflow_node_owned_with_origin(
+                    &request.session_id,
+                    &request.workflow_ref,
+                    &request.agent_id,
+                    agent.owner_user_id().to_string(),
+                    caller_user_id.to_string(),
+                    request.agent_id.clone(),
+                    for_a_guest,
+                )?
+        } else {
+            self.session_store.write().add_workflow_node_owned(
+                &request.session_id,
+                &request.workflow_ref,
+                &request.agent_id,
+                agent.owner_user_id().to_string(),
+                caller_user_id.to_string(),
+                request.agent_id.clone(),
+            )?
+        };
         let workflow = self
             .session_store
             .read()
@@ -107,6 +131,15 @@ impl KernelRuntimeOwnedState {
         request: crate::local::UpdateWorkflowNodeInstructionsRequest,
         caller_user_id: &str,
     ) -> Result<LocalDaemonResponse, DaemonError> {
+        self.workflow_update_node_instructions_with_origin(request, caller_user_id, None)
+    }
+
+    pub fn workflow_update_node_instructions_with_origin(
+        &self,
+        request: crate::local::UpdateWorkflowNodeInstructionsRequest,
+        caller_user_id: &str,
+        for_a_guest: Option<bool>,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         self.ensure_workflow_revision(
             &request.session_id,
             &request.workflow_ref,
@@ -119,15 +152,26 @@ impl KernelRuntimeOwnedState {
             caller_user_id,
             "update workflow node instructions",
         )?;
-        let node = self
-            .session_store
-            .write()
-            .update_workflow_node_instructions(
-                &request.session_id,
-                &request.workflow_ref,
-                &request.node_id,
-                request.instructions,
-            )?;
+        let node = if let Some(for_a_guest) = for_a_guest {
+            self.session_store
+                .write()
+                .update_workflow_node_instructions_with_origin(
+                    &request.session_id,
+                    &request.workflow_ref,
+                    &request.node_id,
+                    request.instructions,
+                    for_a_guest,
+                )?
+        } else {
+            self.session_store
+                .write()
+                .update_workflow_node_instructions(
+                    &request.session_id,
+                    &request.workflow_ref,
+                    &request.node_id,
+                    request.instructions,
+                )?
+        };
         let workflow = self
             .session_store
             .read()

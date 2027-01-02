@@ -84,16 +84,18 @@ impl PreparedNotification {
             mode: None,
             caller: serde_json::json!({"kind":"workflow_completion","owner_id":sub.owner_user_id,"installation_id":env.source_id}),
         };
-        let queued = sessions.prepare_workflow_prompt_with_publication_invocation(
-            session.id(),
-            &sub.workflow_id,
-            &sub.endpoint_id,
-            Some(prompt),
-            Some(&sub.queue_id),
-            WorkflowQueuedPromptSource::Event,
-            None,
-            Some(invocation),
-        )?;
+        let queued = sessions
+            .prepare_workflow_prompt_with_publication_invocation(
+                session.id(),
+                &sub.workflow_id,
+                &sub.endpoint_id,
+                Some(prompt),
+                Some(&sub.queue_id),
+                WorkflowQueuedPromptSource::Event,
+                None,
+                Some(invocation),
+            )?
+            .with_for_a_guest(Some(env.for_a_guest));
         let mut gate = if workflow.gate().is_some() {
             Some(crate::durable_state::workflow_gate::Admission::from_prompt(
                 &session,

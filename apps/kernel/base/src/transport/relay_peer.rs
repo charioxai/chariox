@@ -3360,6 +3360,7 @@ mod workflow_notification_shapes {
             output: crate::session::WorkflowOutputPayload::new("approved", vec![]),
             ancestry: vec!["source-workflow".into()],
             deadline_ms: 604800000,
+            for_a_guest: false,
         };
         let requests = vec![
             RelayPeerRequest::ListWorkflowNotificationSources {

@@ -1256,6 +1256,16 @@ impl RuntimeSession {
         prompt: Option<String>,
         queue_id: Option<String>,
     ) -> Option<WorkflowQueuedPrompt> {
+        self.update_queued_workflow_prompt_with_origin(queue_item_id, prompt, queue_id, None)
+    }
+
+    pub fn update_queued_workflow_prompt_with_origin(
+        &mut self,
+        queue_item_id: &str,
+        prompt: Option<String>,
+        queue_id: Option<String>,
+        for_a_guest: Option<bool>,
+    ) -> Option<WorkflowQueuedPrompt> {
         let queued_prompt = self
             .workflow_queued_prompts
             .iter_mut()
@@ -1269,9 +1279,39 @@ impl RuntimeSession {
         // An absent prompt leaves the queued text alone: moving a head to
         // another queue must not erase what its run will be asked to do.
         if let Some(prompt) = prompt {
-            queued_prompt.set_prompt(prompt);
+            if let Some(for_a_guest) = for_a_guest {
+                queued_prompt.set_prompt_with_origin(prompt, for_a_guest);
+            } else {
+                queued_prompt.set_prompt(prompt);
+            }
         }
         Some(queued_prompt.clone())
+    }
+
+    pub fn set_queued_workflow_prompt_for_a_guest(
+        &mut self,
+        queue_item_id: &str,
+        for_a_guest: Option<bool>,
+    ) -> Option<WorkflowQueuedPrompt> {
+        let queued_prompt = self
+            .workflow_queued_prompts
+            .iter_mut()
+            .find(|item| item.id() == queue_item_id)?;
+        queued_prompt.set_for_a_guest(for_a_guest);
+        Some(queued_prompt.clone())
+    }
+
+    pub fn set_workflow_watchdog_for_a_guest(
+        &mut self,
+        watchdog_id: &str,
+        for_a_guest: Option<bool>,
+    ) -> Option<WorkflowWatchdogDefinition> {
+        let watchdog = self
+            .workflow_schedules_mut()
+            .iter_mut()
+            .find(|item| item.id() == watchdog_id)?;
+        watchdog.set_for_a_guest(for_a_guest);
+        Some(watchdog.clone())
     }
 
     pub fn remove_queued_workflow_prompt(

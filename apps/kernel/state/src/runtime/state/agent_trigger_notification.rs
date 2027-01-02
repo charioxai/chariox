@@ -820,25 +820,31 @@ impl KernelRuntimeState {
             .durable_state_store
             .reserve_agent_notification_lineage(receipt_id, operation_id)?;
         // Several occurrences behind a busy agent cost one turn: this one joins the
-        // notification prompt that already waits. The caller settles its receipt with that
-        // prompt, so the occurrence keeps its own inbox row and acknowledgement.
-        if let Some((prompt_id, joined)) = self.owned.join_queued_agent_notification(
-            session_id,
-            agent_id,
-            trigger_id,
-            notification.clone(),
-            deadline,
-        )? {
-            if !joined {
+        // notification prompt that already waits. A guest-origin notification never mixes
+        // into an owner notification prompt.
+        let guest_notification = payload
+            .get("for_a_guest")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if !guest_notification {
+            if let Some((prompt_id, joined)) = self.owned.join_queued_agent_notification(
+                session_id,
+                agent_id,
+                trigger_id,
+                notification.clone(),
+                deadline,
+            )? {
+                if !joined {
+                    return Ok(Some(prompt_id));
+                }
+                self.owned
+                    .session_store
+                    .write()
+                    .count_agent_trigger_joined_occurrence(session_id, trigger_id)?;
+                self.owned
+                    .persist_agent_trigger_session(session_id, "agent_trigger_joined")?;
                 return Ok(Some(prompt_id));
             }
-            self.owned
-                .session_store
-                .write()
-                .count_agent_trigger_joined_occurrence(session_id, trigger_id)?;
-            self.owned
-                .persist_agent_trigger_session(session_id, "agent_trigger_joined")?;
-            return Ok(Some(prompt_id));
         }
         let Some(mut dispatch) = self.owned.session_store.write().claim_input_agent_trigger(
             session_id,

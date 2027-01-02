@@ -798,11 +798,20 @@ impl KernelRuntimeState {
         } else {
             prompt
         };
-        let prompt = if let Some(original_prompt_id) = resend_of {
+        let mut prompt = if let Some(original_prompt_id) = resend_of {
             prompt.with_trigger_resend(original_prompt_id)
         } else {
             prompt
         };
+        if dispatch
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("for_a_guest"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            prompt.mark_written_by(crate::session::PromptWriter::Guest, sent_at_ms);
+        }
         let admission_hold = if let Some(original_prompt_id) = resend_of {
             let reservation =
                 prompt

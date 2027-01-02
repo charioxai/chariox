@@ -88,13 +88,14 @@ fn alert_owner(
         .to_string(),
         Vec::new(),
     );
-    super::completion::publish_in(
+    super::completion::publish_in_with_origin(
         tx,
         &source,
         &occurrence,
         output,
         Vec::new(),
         crate::session::unix_epoch_ms(),
+        run.for_a_guest() == Some(true),
     )
     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     prune_occurrences(tx)

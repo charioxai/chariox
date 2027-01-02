@@ -117,7 +117,7 @@ pub fn deliver(
         return Ok(());
     }
     ancestry.push(identity);
-    publish_in(
+    publish_in_with_origin(
         tx,
         source,
         occurrence_id,
@@ -126,6 +126,7 @@ pub fn deliver(
         run.completed_at_ms()
             .or(encoded.completed_at_ms)
             .unwrap_or_else(crate::session::unix_epoch_ms),
+        run.for_a_guest() == Some(true),
     )
     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
@@ -144,7 +145,18 @@ pub fn publish_in(
     ancestry: Vec<String>,
     at: u64,
 ) -> Result<(), DaemonError> {
-    publish_sql(tx, source, occurrence_id, output, ancestry, at).map_err(sql)
+    publish_in_with_origin(tx, source, occurrence_id, output, ancestry, at, false)
+}
+pub fn publish_in_with_origin(
+    tx: &Transaction<'_>,
+    source: &WorkflowNotificationSource,
+    occurrence_id: &str,
+    output: crate::session::WorkflowOutputPayload,
+    ancestry: Vec<String>,
+    at: u64,
+    for_a_guest: bool,
+) -> Result<(), DaemonError> {
+    publish_sql(tx, source, occurrence_id, output, ancestry, at, for_a_guest).map_err(sql)
 }
 fn publish_sql(
     tx: &Transaction<'_>,
@@ -153,6 +165,7 @@ fn publish_sql(
     output: crate::session::WorkflowOutputPayload,
     ancestry: Vec<String>,
     at: u64,
+    for_a_guest: bool,
 ) -> rusqlite::Result<()> {
     let display_name = naming::display_name_in(tx, source)?;
     let mut q=tx.prepare("SELECT notification_json FROM app_automations WHERE source_kind='workflow_completion' AND installation_id=?1 AND owner_id=?2 AND status='active' ORDER BY automation_id")?;
@@ -170,6 +183,7 @@ fn publish_sql(
             output: output.clone(),
             ancestry: ancestry.clone(),
             deadline_ms: at.saturating_add(crate::local::NOTIFICATION_RETENTION_MS),
+            for_a_guest,
         };
         let env = protect_envelope(env)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;

@@ -80,6 +80,11 @@ pub fn prepare_follow_up(
             previous.hidden_system_context()
         ))
         .with_durable_operation(&id, id.clone());
+        let now = crate::session::unix_epoch_ms();
+        next.keep_other_writers_of(previous, now);
+        if run.for_a_guest() == Some(true) {
+            next.mark_written_by(crate::session::PromptWriter::Guest, now);
+        }
         next.set_durable_delivery(DurablePromptDeliveryPhase::Accepted, None, None);
         let agent_id = previous.target_agent_id();
         if !prompts.replace_active_prompt_if_matches(&session, agent_id, previous, next.clone()) {

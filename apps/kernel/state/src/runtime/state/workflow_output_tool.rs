@@ -203,6 +203,20 @@ impl KernelRuntimeOwnedState {
                         .get_run_for_agent(&context.session_id, agent_id)
                 })
                 .map(|run| crate::session::WorkflowNodeRunProvider::from(&run));
+            if let Some(agent_id) = source_agent_id.as_deref() {
+                if let Ok(session) = self.session_store.get_session(&context.session_id) {
+                    let guest_wrote = self
+                        .prompt_state_owner
+                        .active_prompt_for_agent(&session, agent_id)
+                        .is_some_and(|prompt| prompt.a_guest_wrote());
+                    if guest_wrote {
+                        let _ = self
+                            .session_store
+                            .write()
+                            .mark_workflow_run_for_a_guest(&context.session_id, &workflow_run_id);
+                    }
+                }
+            }
             let activity_mutation = self.begin_managed_activity_mutation();
             let update = self
                 .session_store

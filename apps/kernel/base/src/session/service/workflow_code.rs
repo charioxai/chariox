@@ -414,15 +414,18 @@ impl SessionService {
                 .iter_mut()
                 .find(|schedule| schedule.id() == schedule_id)
             {
-                schedule.reconfigure(crate::session::WorkflowScheduleReconfiguration {
-                    endpoint_id,
-                    queue_id,
-                    trigger: source.trigger.clone(),
-                    invocation_prompt: source.invocation_prompt.clone(),
-                    overlap_policy: source.overlap_policy,
-                    max_runs: source.max_runs,
-                    enabled: source.enabled.unwrap_or(true),
-                });
+                schedule.reconfigure_with_origin(
+                    crate::session::WorkflowScheduleReconfiguration {
+                        endpoint_id,
+                        queue_id,
+                        trigger: source.trigger.clone(),
+                        invocation_prompt: source.invocation_prompt.clone(),
+                        overlap_policy: source.overlap_policy,
+                        max_runs: source.max_runs,
+                        enabled: source.enabled.unwrap_or(true),
+                    },
+                    false,
+                );
             } else {
                 let mut schedule = crate::session::WorkflowScheduleDefinition::new_with_trigger(
                     schedule_id,

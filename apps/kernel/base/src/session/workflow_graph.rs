@@ -118,6 +118,8 @@ pub struct WorkflowNodeDefinition {
     public_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions_for_a_guest: Option<bool>,
     #[serde(default = "default_workflow_node_can_complete_workflow_run")]
     can_complete_workflow_run: bool,
     #[serde(default = "default_workflow_node_can_emit_intermediate_run_output")]
@@ -140,6 +142,7 @@ impl WorkflowNodeDefinition {
             owner_user_id: default_workflow_owner_user_id(),
             created_by_user_id: default_workflow_owner_user_id(),
             instructions: None,
+            instructions_for_a_guest: None,
             can_complete_workflow_run: default_workflow_node_can_complete_workflow_run(),
             can_emit_intermediate_run_output:
                 default_workflow_node_can_emit_intermediate_run_output(),
@@ -189,8 +192,30 @@ impl WorkflowNodeDefinition {
         self.instructions.as_deref()
     }
 
+    pub fn instructions_for_a_guest(&self) -> Option<bool> {
+        self.instructions_for_a_guest
+    }
+
+    pub fn set_instructions_for_a_guest(&mut self, value: Option<bool>) {
+        self.instructions_for_a_guest = value;
+    }
+
     pub fn set_instructions(&mut self, instructions: Option<String>) {
         self.instructions = instructions;
+    }
+
+    pub fn set_instructions_with_origin(
+        &mut self,
+        instructions: Option<String>,
+        for_a_guest: bool,
+    ) {
+        let changed = self.instructions != instructions;
+        self.instructions = instructions;
+        if for_a_guest {
+            self.instructions_for_a_guest = Some(true);
+        } else if changed {
+            self.instructions_for_a_guest = Some(false);
+        }
     }
 
     pub fn can_complete_workflow_run(&self) -> bool {

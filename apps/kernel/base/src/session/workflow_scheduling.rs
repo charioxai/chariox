@@ -278,6 +278,8 @@ pub struct WorkflowQueuedPrompt {
     id: String,
     #[serde(default)]
     created_by_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    for_a_guest: Option<bool>,
     queue_id: String,
     workflow_id: String,
     endpoint_id: String,
@@ -357,6 +359,26 @@ impl WorkflowQueuedPrompt {
         self.created_by_agent_id = creator;
         self
     }
+    pub fn for_a_guest(&self) -> Option<bool> {
+        self.for_a_guest
+    }
+    pub fn with_for_a_guest(mut self, value: Option<bool>) -> Self {
+        self.for_a_guest = value;
+        self
+    }
+    pub fn set_for_a_guest(&mut self, value: Option<bool>) {
+        self.for_a_guest = value;
+    }
+    pub fn set_prompt_with_origin(&mut self, prompt: String, for_a_guest: bool) {
+        let changed = self.prompt.as_deref() != Some(prompt.as_str());
+        self.prompt = Some(prompt);
+        if for_a_guest {
+            self.for_a_guest = Some(true);
+        } else if changed {
+            self.for_a_guest = Some(false);
+        }
+        self.updated_at_ms = unix_epoch_ms();
+    }
 
     pub fn new(input: WorkflowQueuedPromptInput) -> Self {
         let now = unix_epoch_ms();
@@ -365,6 +387,7 @@ impl WorkflowQueuedPrompt {
             gate_routes: vec![],
             id: input.id,
             created_by_agent_id: None,
+            for_a_guest: None,
             queue_id: input.queue_id,
             workflow_id: input.workflow_id,
             endpoint_id: input.endpoint_id,
@@ -516,6 +539,8 @@ pub struct WorkflowScheduleDefinition {
     enabled: bool,
     trigger: WorkflowScheduleTrigger,
     invocation_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    for_a_guest: Option<bool>,
     overlap_policy: WorkflowScheduleOverlapPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_runs: Option<u64>,
@@ -553,6 +578,8 @@ struct WorkflowScheduleDefinitionWire {
     #[serde(default)]
     interval_seconds: Option<u64>,
     invocation_prompt: String,
+    #[serde(default)]
+    for_a_guest: Option<bool>,
     #[serde(default)]
     overlap_policy: Option<WorkflowScheduleOverlapPolicy>,
     #[serde(default)]
@@ -604,6 +631,7 @@ impl<'de> Deserialize<'de> for WorkflowScheduleDefinition {
             enabled: wire.enabled,
             trigger,
             invocation_prompt: wire.invocation_prompt,
+            for_a_guest: wire.for_a_guest,
             overlap_policy,
             max_runs: wire.max_runs.or(wire.max_wakeups),
             runs_started: wire.runs_started.or(wire.wakeups_executed).unwrap_or(0),
@@ -662,6 +690,7 @@ impl WorkflowScheduleDefinition {
             enabled: true,
             trigger,
             invocation_prompt: invocation_prompt.into(),
+            for_a_guest: None,
             overlap_policy,
             max_runs,
             runs_started: 0,
@@ -769,6 +798,33 @@ impl WorkflowScheduleDefinition {
             .next_run_after_ms(now)
             .unwrap_or_else(|_| now.saturating_add(60_000));
         self.updated_at_ms = now;
+    }
+
+    pub fn for_a_guest(&self) -> Option<bool> {
+        self.for_a_guest
+    }
+
+    pub fn with_for_a_guest(mut self, value: Option<bool>) -> Self {
+        self.for_a_guest = value;
+        self
+    }
+
+    pub fn set_for_a_guest(&mut self, value: Option<bool>) {
+        self.for_a_guest = value;
+    }
+
+    pub fn reconfigure_with_origin(
+        &mut self,
+        replacement: WorkflowScheduleReconfiguration,
+        for_a_guest: bool,
+    ) {
+        let changed = self.invocation_prompt != replacement.invocation_prompt;
+        if for_a_guest {
+            self.for_a_guest = Some(true);
+        } else if changed {
+            self.for_a_guest = Some(false);
+        }
+        self.reconfigure(replacement);
     }
 
     pub fn set_next_run_at_ms(&mut self, value: u64) {
