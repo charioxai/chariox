@@ -4,6 +4,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Background, Controls, Handle, Panel, Position, ReactFlow, applyNodeChanges, type Edge, type NodeProps, type ReactFlowInstance } from "@xyflow/react"
 import type { WorkflowCanvasLayoutPatch } from "@chariox/terminal-domain"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { ActionControl } from "../action-control.js"
 import type { WorkflowViewports } from "./workflow-viewports.js"
 import type { GraphNode } from "./workflow-graph.js"
@@ -38,7 +39,7 @@ const AgentNode = memo(function AgentNode({ id, data }: NodeProps<InteractiveNod
     </div>
     <div className="wf-agent-extensions">
       <div className="wf-agent-extension-labels">{extensions.map(grant => <span key={`${grant.kind}:${grant.name}`}>{grant.name}</span>)}</div>
-      <ActionControl action="workflow.inspect"><button className="nodrag nopan" type="button" data-node-extension-add={id} data-extensions-active={data.extensionsActive ? "true" : "false"} aria-label={`Edit extensions for ${data.label}`} onPointerDown={event => event.stopPropagation()} onClick={event => { event.preventDefault(); event.stopPropagation(); data.editExtensions(id) }}>+</button></ActionControl>
+      <ActionControl action="workflow.inspect"><ToolbarButton className="nodrag nopan" data-node-extension-add={id} data-extensions-active={data.extensionsActive ? "true" : "false"} label={`Edit extensions for ${data.label}`} onPointerDown={event => event.stopPropagation()} onClick={event => { event.preventDefault(); event.stopPropagation(); data.editExtensions(id) }}>+</ToolbarButton></ActionControl>
     </div>
     {sourceSides.map(side => <Handle key={side} id={`${side}-source`} type="source" position={side as Position} />)}
   </div>
@@ -189,7 +190,7 @@ export const WorkflowFlow = memo(function WorkflowFlow({ graph, viewKey, viewpor
   >
     <Background gap={18} size={0.8} color="var(--muted)" />
     <Controls position="bottom-left" showInteractive={false} />
-    <Panel position="top-left" className="wf-canvas-panel"><ActionControl action="workflow.node"><button type="button" onClick={event => add(event.currentTarget)} aria-label="Add node">+</button></ActionControl></Panel>
-    <Panel position="top-right" className="wf-canvas-panel"><ActionControl action="workflow.inspect"><button type="button" onClick={() => { select(null); inspect({ type: "workflow", id: "" }) }} aria-label="Workflow settings">☰</button></ActionControl></Panel>
+    <Panel position="top-left" className="wf-canvas-panel"><ActionControl action="workflow.node"><ToolbarButton onClick={event => add(event.currentTarget)} label="Add node">+</ToolbarButton></ActionControl></Panel>
+    <Panel position="top-right" className="wf-canvas-panel"><ActionControl action="workflow.inspect"><ToolbarButton onClick={() => { select(null); inspect({ type: "workflow", id: "" }) }} label="Workflow settings">☰</ToolbarButton></ActionControl></Panel>
   </ReactFlow>
 })
