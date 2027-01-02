@@ -27,11 +27,12 @@ export function sendDeviceLockAction(
   return navigator.requestKernel(kernelId, deviceLockRequest(payload) as unknown as Record<string, unknown>)
 }
 
-/** Watches `device_area { area: "lock" }` for every known >= 1040 kernel and returns the locked device screen, keeping the overlay closed-fail across temporary reconnects. */
+/** Watches `device_area { area: "lock" }` for every known >= 1040 kernel and returns the locked device screen, keeping the overlay closed-fail across temporary reconnects and resyncing on visibility/focus/online wake (Row 3294). */
 export function useEnforcedDeviceLock(
   navigator: Navigator,
   outline: readonly OutlineKernel[],
 ): { readonly kernel: OutlineKernel; readonly state: DeviceLockState } | null {
+  const store = useDataStore()
   const holders = useHolders(deviceLockResource)
   const knownCapableRef = useRef<Set<string>>(new Set())
 
@@ -55,8 +56,85 @@ export function useEnforcedDeviceLock(
       lockFeedParams,
       () => {},
     ))
-    return () => { for (const stop of stops) stop() }
-  }, [navigator, capableKey])
+
+    // Row 3294: zero polling at rest; resync once whenever the page wakes, gains focus, or comes online
+    // so a push missed while the screen was dark can never leave the kiosk stuck without GLASS_LOCK_MARK.
+    let active = true
+    const inFlight = new Set<string>()
+    const lastResyncAt = new Map<string, number>()
+    const seenView = new Map<string, unknown>()
+    const lockVersion = new Map<string, number>()
+    for (const kernel of capable) {
+      seenView.set(kernel.id, store.view(deviceLockResource, kernel.id, undefined))
+      lockVersion.set(kernel.id, 0)
+    }
+    const unsubscribe = store.subscribe(() => {
+      for (const kernel of capable) {
+        const current = store.view(deviceLockResource, kernel.id, undefined)
+        if (current !== seenView.get(kernel.id)) {
+          seenView.set(kernel.id, current)
+          lockVersion.set(kernel.id, (lockVersion.get(kernel.id) ?? 0) + 1)
+        }
+      }
+    })
+    const RESYNC_COOLDOWN_MS = 1_000
+    const resyncAll = () => {
+      if (!active) return
+      const now = Date.now()
+      for (const kernel of capable) {
+        if (inFlight.has(kernel.id)) continue
+        const last = lastResyncAt.get(kernel.id) ?? 0
+        if (now - last < RESYNC_COOLDOWN_MS) continue
+        inFlight.add(kernel.id)
+        lastResyncAt.set(kernel.id, now)
+        const sentVersion = lockVersion.get(kernel.id) ?? 0
+        const sentView = store.view(deviceLockResource, kernel.id, undefined)
+        const sentConfirmedAt = store.confirmedAt(deviceLockResource, kernel.id, undefined)
+        const sentRevision = store.revision(deviceLockResource, kernel.id, undefined)
+        const api = startKernelDeviceLock(request => navigator.requestKernel(kernel.id, request as unknown as Record<string, unknown>))
+        void api.status()
+          .then(next => {
+            if (!active) return
+            if (
+              (lockVersion.get(kernel.id) ?? 0) !== sentVersion
+              || store.view(deviceLockResource, kernel.id, undefined) !== sentView
+              || store.confirmedAt(deviceLockResource, kernel.id, undefined) !== sentConfirmedAt
+              || store.revision(deviceLockResource, kernel.id, undefined) !== sentRevision
+            ) {
+              return
+            }
+            store.put(deviceLockResource, kernel.id, undefined, next)
+          })
+          .catch(() => {})
+          .finally(() => { inFlight.delete(kernel.id) })
+      }
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) resyncAll()
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility)
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", resyncAll)
+      window.addEventListener("online", resyncAll)
+      window.addEventListener("pageshow", resyncAll)
+    }
+
+    return () => {
+      active = false
+      unsubscribe()
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility)
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", resyncAll)
+        window.removeEventListener("online", resyncAll)
+        window.removeEventListener("pageshow", resyncAll)
+      }
+      for (const stop of stops) stop()
+    }
+  }, [navigator, store, capableKey])
 
   return useMemo(() => {
     for (const kernel of capable) {
