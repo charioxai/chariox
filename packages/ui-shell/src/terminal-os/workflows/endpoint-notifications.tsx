@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { memo, useEffect, useRef, useState } from "react"
 import { endpointNotificationBindings, notificationInventory, readRecordField, type NotificationInventory, type NotificationSource } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
@@ -30,8 +32,8 @@ export const EndpointNotifications = memo(function EndpointNotifications({ sessi
     await load()
   }
   const place = (source: NotificationSource) => sourceLocation ? sourceLocation(source) : source.roomId === session.id ? session.alias || session.id : [source.roomId, source.kernelId].filter(Boolean).join(" · ")
-  return <section className="workflow-settings-section" aria-label="Subscribed to"><header>Subscribed to</header><div className="notification-list">{bindings.map(binding => <div key={binding.id} className="notification-list-row"><span className="notification-list-name" data-tooltip={binding.source.name} data-tooltip-overflow="">{binding.source.name}</span><span className="notification-source-location">{binding.source.available ? place(binding.source) : "offline"}</span><ActionControl action="workflow.notification"><button type="button" className="nav-row-trailing-action" aria-label={`Remove ${binding.source.name}`} onClick={() => run(async () => { await ops.removeNotificationBinding(binding.remove); await load() })}><Icon name="close" /></button></ActionControl></div>)}</div>
-    <div className="workflow-node-field-actions"><ActionControl action="workflow.notification"><button ref={add} type="button" className="button-secondary" onClick={() => setOpen(!open)}>Add</button></ActionControl></div>
+  return <section className="workflow-settings-section" aria-label="Subscribed to"><header>Subscribed to</header><div className="notification-list">{bindings.map(binding => <div key={binding.id} className="notification-list-row"><span className="notification-list-name" data-tooltip={binding.source.name} data-tooltip-overflow="">{binding.source.name}</span><span className="notification-source-location">{binding.source.available ? place(binding.source) : "offline"}</span><ActionControl action="workflow.notification"><ToolbarButton className="nav-row-trailing-action" label={`Remove ${binding.source.name}`} onClick={() => run(async () => { await ops.removeNotificationBinding(binding.remove); await load() })}><Icon name="close" /></ToolbarButton></ActionControl></div>)}</div>
+    <div className="workflow-node-field-actions"><ActionControl action="workflow.notification"><ActionButton ref={add} kind="secondary" onClick={() => setOpen(!open)}>Add</ActionButton></ActionControl></div>
     {open && add.current ? <NotificationSourceMenu anchor={add.current} load={load} choose={choose} close={() => setOpen(false)} label={place} /> : null}
   </section>
 })

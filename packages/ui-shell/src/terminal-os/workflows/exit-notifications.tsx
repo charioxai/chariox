@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { Switch } from "../../design-system/Switch.js"
 import { listWorkflowNotificationsRequest } from "@chariox/kernel-client/notifications"
 import { memo, useEffect, useState } from "react"
 import { readRecordField, readRecordArrayField, type NotificationRequest } from "@chariox/terminal-domain"
@@ -34,7 +36,7 @@ export const ExitNotifications = memo(function ExitNotifications({ session, kern
   // An outside agent's follow carries no workflow and no agent, only its grant id.
   const name = (row: Record<string, unknown>) => row.target_kind === "outside_agent" ? "Outside agent" : row.target_kind === "agent" ? session.agents?.find(agent => agent.id === row.agent_id)?.alias || String(row.agent_id) : session.workflows?.find(workflow => workflow.id === row.workflow_id)?.alias || String(row.workflow_id)
   return <>
-    <div className="notification-exit-switch"><label><input type="checkbox" role="switch" checked={pending ?? Boolean(source)} disabled={source === undefined || pending !== null} aria-busy={source === undefined || pending !== null} onChange={toggle} /><span>Generate a notification when the workflow finishes</span></label><ActionControl action="workflow.notification"><button type="button" className="button-ghost button-compact" aria-label="About workflow notifications" data-tooltip-placement="bottom" data-tooltip-align="end" data-tooltip="Other workflows and agents can subscribe to the event when this workflow emits it"><Icon name="info" /></button></ActionControl></div>
+    <div className="notification-exit-switch"><label><Switch checked={pending ?? Boolean(source)} disabled={source === undefined || pending !== null} aria-busy={source === undefined || pending !== null} onChange={toggle} /><span>Generate a notification when the workflow finishes</span></label><ActionControl action="workflow.notification"><ActionButton kind="ghost" compact aria-label="About workflow notifications" data-tooltip-placement="bottom" data-tooltip-align="end" data-tooltip="Other workflows and agents can subscribe to the event when this workflow emits it"><Icon name="info" /></ActionButton></ActionControl></div>
     {source ? <section className="workflow-settings-section" aria-label="Listeners"><header>Listeners</header><div className="notification-list">{listeners.map(row => <div key={String(row.subscription_id)} className="notification-list-row"><span className="notification-list-name">{name(row)}</span><span className="notification-source-location">{listenerLocation ? listenerLocation(row) : row.session_id === session.id ? "This room" : [row.session_id, row.target_kernel_id].join(" · ")}</span></div>)}</div></section> : null}
   </>
 })
