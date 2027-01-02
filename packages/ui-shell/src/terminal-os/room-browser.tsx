@@ -21,6 +21,7 @@ import { LoadingMark } from "./loading-mark.js"
 import { PERSON_BROWSER_KEY, registerRoomBrowserAudio } from "./browser-audio.js"
 import { useScreenBlanked, useScreenLocked } from "./screen-lock-context.js"
 import { useCompact } from "./use-compact.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ActionControl } from "./action-control.js"
 import { browserWindowIdOf, setBrowserChromeSnapshot, useBrowserCommands, type BrowserChromeSnapshot, type BrowserCommandEnvelope } from "./ui-actions/browser-commands.js"
 
@@ -242,8 +243,8 @@ const RoomBrowser = memo(function RoomBrowser(props: Omit<Parameters<typeof Kern
   }, [cardToken, bound, card, props.kernelId, props.roomId])
   if(bound) return <div ref={pagesRef} data-room-browser-pages className="room-browser">
     <div className="view-tabs" role="tablist" aria-label="Browser pages">
-      <ActionControl action="browser.view"><button type="button" className="view-tab" role="tab" aria-selected={!card} onClick={()=>switchView("room")}>Room browser</button></ActionControl>
-      <ActionControl action="browser.view"><button type="button" className="view-tab" role="tab" aria-selected={card} onClick={()=>switchView("card")}>Card page</button></ActionControl>
+      <ActionControl action="browser.view"><OpenArea className="view-tab" role="tab" aria-selected={!card} onClick={()=>switchView("room")}>Room browser</OpenArea></ActionControl>
+      <ActionControl action="browser.view"><OpenArea className="view-tab" role="tab" aria-selected={card} onClick={()=>switchView("card")}>Card page</OpenArea></ActionControl>
     </div>
     <div className="room-browser">{card ? props.context ? <RoomBoundBrowser key={JSON.stringify([bound.binding,bound.region.generation,bound.region.document_id])} host={props.host} kernelId={props.kernelId} binding={bound.binding} region={bound.region} focused={props.focused} context={props.context} /> : <LoadingMark /> : <KernelRoomBrowser {...props} selectedTab={null} hasCardPage onSwitchView={switchView} />}</div>
   </div>

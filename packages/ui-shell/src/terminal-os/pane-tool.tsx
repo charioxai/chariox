@@ -5,6 +5,7 @@ import type { ToolDisplay, ToolDisplayBlock } from "@chariox/tool-display"
 import type { KernelId } from "@chariox/terminal-domain"
 import { parseToolDisplay } from "@chariox/terminal-domain/dist/transcript/tool-display.js"
 import { parseUnifiedDiff } from "../markdown/diff-view.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { PaneCode, PaneMarkdown } from "./pane-content.js"
@@ -198,10 +199,10 @@ export const PhoneCallRow = memo(function PhoneCallRow({ call, title }: { readon
   const { callId, kernelId = roomKernelId } = call
   if (!openPhone || !kernelId) return <ActivityRow title={title} status="done" />
   return <section className="ap-step">
-    <ActionControl action="app.open"><button type="button" className="ap-step-row" data-phone-call-row={callId} onClick={() => openPhone(kernelId as KernelId, "recents", callId)}>
+    <ActionControl action="app.open"><OpenArea className="ap-step-row" data-phone-call-row={callId} onClick={() => openPhone(kernelId as KernelId, "recents", callId)}>
       <span className="ap-what ap-link" title={title}>{title}</span>
       <Icon name="chevron" />
-    </button></ActionControl>
+    </OpenArea></ActionControl>
   </section>
 })
 

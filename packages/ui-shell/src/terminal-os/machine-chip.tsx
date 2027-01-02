@@ -4,6 +4,7 @@
 // It shows the selected machine (central connection dot, name, chevron), opens the standard machine list menu (with per-row inline rename),
 // and shows a small amber warning icon when the focused agent runs on another machine; nothing switches by itself.
 import { useContext, useState, memo, useMemo, useSyncExternalStore } from "react"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 
 import type { Desk } from "@chariox/terminal-os-model"
 import { activeTabForFrame } from "@chariox/terminal-os-model"
@@ -95,7 +96,7 @@ export const MachineChip = memo(function MachineChip({ navigator, kernels: outli
   const peerNames = useMemo(() => outline.map(kernel => kernel.name), [outline])
   const hasSuffix = displayKernel ? splitMachineName(displayKernel.name, peerNames).suffix !== null : false
   return <>
-    {displayKernel ? <button type="button" className="sidebar-kernel-chooser prompt-setting machine-chip" data-machine-chip={displayKernel.id} data-connectivity-state={phoneStatus?.kind} data-agent-elsewhere={agentMachine ? "true" : undefined} aria-label={phoneStatus ? `Machine ${displayKernel.name}, ${phoneStatus.hint}` : `Machine ${displayKernel.name}`} title={phoneStatus ? `${displayKernel.name} — ${phoneStatus.hint}` : undefined} aria-haspopup={reconnectOnTap ? undefined : "menu"} aria-expanded={reconnectOnTap ? undefined : chooser !== null}
+    {displayKernel ? <ToolbarButton className="sidebar-kernel-chooser prompt-setting machine-chip" data-machine-chip={displayKernel.id} data-connectivity-state={phoneStatus?.kind} data-agent-elsewhere={agentMachine ? "true" : undefined} label={phoneStatus ? `Machine ${displayKernel.name}, ${phoneStatus.hint}` : `Machine ${displayKernel.name}`} title={phoneStatus ? `${displayKernel.name} — ${phoneStatus.hint}` : undefined} aria-haspopup={reconnectOnTap ? undefined : "menu"} aria-expanded={reconnectOnTap ? undefined : chooser !== null}
       onClick={event => {
         if (reconnectOnTap) {
           void reconnectMachines.run(reconnectableKernelIds(outline, displayKernel.id))
@@ -107,7 +108,7 @@ export const MachineChip = memo(function MachineChip({ navigator, kernels: outli
       {phoneStatus ? <span className="machine-chip-status" role="status" aria-live="polite" data-connectivity-label={phoneStatus.kind}>{phoneStatus.label}</span> : hasSuffix ? <MachineName name={displayKernel.name} peers={peerNames} /> : <FitName><MachineName name={displayKernel.name} /></FitName>}
       {warningText ? <span className="machine-chip-warning" data-agent-elsewhere-warning role="img" aria-label={warningText} data-tooltip={warningText} data-tooltip-placement="bottom" data-tooltip-align="end"><Icon name="warning" /></span> : null}
       {reconnectOnTap ? null : <Icon name="chevron" />}
-    </button> : null}
+    </ToolbarButton> : null}
     {chooser && !reconnectOnTap ? <KernelChooser anchor={chooser} kernels={chooserKernels} note={id => id === handset ? "This phone" : null} selected={selected?.id ?? ""} {...(updateBadge ? { badge: updateBadge } : {})} allowOutdated={inSettings} choose={id => {
       setChooser(null)
       const chosen = outline.find(kernel => kernel.id === id)

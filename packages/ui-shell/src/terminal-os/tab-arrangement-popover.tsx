@@ -130,10 +130,10 @@ export const TabArrangementPopover = memo(function TabArrangementPopover({ ancho
           const name = single ? "Single tab" : preset.label
           return (
             <ActionControl key={preset.id} action="window.arrange_tabs">
-              <button type="button" className={`arrangement-preset${draft.preset === preset.id ? " selected" : ""}`} data-tab-arrangement-preset={preset.id} role="radio" aria-label={name} aria-checked={draft.preset === preset.id} title={name}
+              <ToolbarButton className={`arrangement-preset${draft.preset === preset.id ? " selected" : ""}`} data-tab-arrangement-preset={preset.id} role="radio" label={name} aria-checked={draft.preset === preset.id} title={name}
                 onClick={() => setDraft(current => selectArrangement(current, preset.id, tabIds))}>
                 <GlyphView glyph={single ? arrangementGlyph(1, 0, "single") : arrangementGlyph(preset.left, preset.right, preset.id)} />
-              </button>
+              </ToolbarButton>
             </ActionControl>
           )
         })}

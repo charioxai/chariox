@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
+import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
@@ -318,27 +320,25 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
             {mobile?.sim.state === "missing" ? (
               <span className="phone-sim-badge" data-sim-indicator="missing">No SIM</span>
             ) : mobile?.sim.state === "pin_required" ? (
-              <button
-                type="button"
+              <ToolbarButton
                 className="phone-sim-badge phone-sim-action"
                 data-sim-indicator="pin_required"
                 data-action="phone-open-sim-unlock"
-                aria-label="SIM PIN required, open SIM unlock"
+                label="SIM PIN required, open SIM unlock"
                 onClick={() => setDismissedSimState(null)}
               >
                 SIM PIN
-              </button>
+              </ToolbarButton>
             ) : mobile?.sim.state === "puk_required" ? (
-              <button
-                type="button"
+              <ToolbarButton
                 className="phone-sim-badge phone-sim-action"
                 data-sim-indicator="puk_required"
                 data-action="phone-open-sim-unlock"
-                aria-label="SIM PUK required, open SIM unlock"
+                label="SIM PUK required, open SIM unlock"
                 onClick={() => setDismissedSimState(null)}
               >
                 SIM PUK
-              </button>
+              </ToolbarButton>
             ) : mobile?.sim.state === "carrier_locked" ? (
               <span className="phone-sim-badge" data-sim-indicator="carrier_locked">SIM locked</span>
             ) : null}
@@ -381,9 +381,9 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
     </div>
     {status.modemStopped && !statusBlanked && <div className="phone-sim-notice" role="alert" data-modem-stopped>{status.modemStopped}</div>}
     {kernel && !locked && lockedSim && !showSimPrompt && (
-      <button type="button" className="phone-sim-notice" data-action="sim-unlock-notice" onClick={() => setDismissedSimState(null)}>
+      <OpenArea className="phone-sim-notice" data-action="sim-unlock-notice" onClick={() => setDismissedSimState(null)}>
         SIM locked · <strong>Unlock</strong>
-      </button>
+      </OpenArea>
     )}
     {!locked && !showSimPrompt && vault?.card.kind === "needs_you" ? (
       <InteractionCards key={vault.key} roomId={vault.card.roomId} interactions={[vault.card.interaction]}

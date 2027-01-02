@@ -337,7 +337,7 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
           {shownError ? <p role="alert" data-passkey-popup-error>{shownError}</p> : <p role="status" className="passkey-popup-meta" data-passkey-popup-status>{pending ? "Sending approval…" : open.length > 1 ? `Request ${index + 1} of ${open.length}` : ""}</p>}
           <div className="dialog-actions">
             {open.length > 1 ? <ActionButton kind="secondary" className="dialog-actions-lead" disabled={pending} onClick={() => setShown(open[(index + 1) % open.length]!.key)}>Next</ActionButton> : null}
-            <button type="button" className={prompt.kind === "vault_secret" || install ? "button-secondary" : "button-danger"} disabled={pending || !entry.confirmed} data-passkey-popup-refuse onClick={() => { (document.getElementById(formId) as HTMLFormElement | null)?.reset(); void answer(prompt.refuseChoiceId) }}>{prompt.kind === "vault_secret" || install ? "Cancel" : "Refuse"}</button>
+            <ActionButton kind={prompt.kind === "vault_secret" || install ? "secondary" : "danger"} disabled={pending || !entry.confirmed} data-passkey-popup-refuse onClick={() => { (document.getElementById(formId) as HTMLFormElement | null)?.reset(); void answer(prompt.refuseChoiceId) }}>{prompt.kind === "vault_secret" || install ? "Cancel" : "Refuse"}</ActionButton>
             <ActionButton kind="inverted" type="submit" form={formId} disabled={pending || !entry.confirmed || Boolean(prompt.approvalUnavailable) || overLimit === entry.key || voiceSetupBlocked} data-passkey-popup-approve>{prompt.kind === "vault_secret" ? "Send" : install ? install.heading.split(" ")[0] : "Approve"}</ActionButton>
           </div>
         </div>

@@ -512,15 +512,14 @@ export const TranscriptWaitRow = memo(function TranscriptWaitRow({
           {showBulkStop ? (
             <div className="ap-wait-footer">
               <ActionControl action="agent.wait_cancel">
-                <button
-                  type="button"
+                <OpenArea
                   className="ap-wait-stop-all"
                   data-action="cancel-all-waits"
                   disabled={stopAll.busy || stopOne.busy}
                   onClick={() => { void stopAll.run(stopPlan) }}
                 >
                   {bulkStopLabel}
-                </button>
+                </OpenArea>
               </ActionControl>
             </div>
           ) : null}
@@ -589,7 +588,7 @@ export const WaitLine = memo(function WaitLine({ title, hint, status: reported, 
   return <section ref={section} className="ap-step ap-wait">
     <div className="ap-step-row">
       {listed
-        ? <ActionControl action="pane.disclosure"><button type="button" className="ap-what ap-wait-what" aria-expanded={open} title={hintTitle(hint, words, root)} onClick={() => setOpen(!open)}>{words}</button></ActionControl>
+        ? <ActionControl action="pane.disclosure"><OpenArea className="ap-what ap-wait-what" aria-expanded={open} title={hintTitle(hint, words, root)} onClick={() => setOpen(!open)}>{words}</OpenArea></ActionControl>
         : <span className="ap-what" title={hintTitle(hint, words, root)}>{words}</span>}
       {(!phone || !listed) && stop}
     </div>

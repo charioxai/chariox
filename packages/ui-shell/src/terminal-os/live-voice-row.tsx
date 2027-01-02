@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared Live/Standard live-voice row used for both Calls ("Agent voice in calls") and Talk ("Voice in Talk").
 import { memo, useEffect, useMemo, useRef, useState } from "react"
+import { ActionButton } from "../design-system/ActionButton.js"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { ChoiceRow, useSlowSetting } from "./choice-row.js"
@@ -82,7 +83,7 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
       <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-talk-voice-load-error>
         <span className="settings-kernel-name">{label}</span>
         <small className="nav-row-count">Could not load voice in Talk.</small>
-        <button type="button" className="button-secondary settings-app-action" data-action="retry-talk-voice" onClick={refresh}>Try again</button>
+        <ActionButton kind="secondary" className="settings-app-action" data-action="retry-talk-voice" onClick={refresh}>Try again</ActionButton>
       </div>
     )
   }
@@ -111,7 +112,7 @@ export const LiveVoiceRow = memo(function LiveVoiceRow({
     if (locked) {
       return <>
         <p className={noteClass} {...noteProps}>Standard is used until the Vault is unlocked.</p>
-        {!inMenu && openVault ? <button type="button" className="button-secondary" data-action={unlockAction} onClick={() => { close?.(); openVault() }}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
+        {!inMenu && openVault ? <ActionButton kind="secondary" data-action={unlockAction} onClick={() => { close?.(); openVault() }}>{runtimeCardCopy.vault_unlock.phone_unlock}</ActionButton> : null}
       </>
     }
     if (missing) return <p className={noteClass} {...noteProps}>Standard is used until your {status.service} API key is saved.</p>
