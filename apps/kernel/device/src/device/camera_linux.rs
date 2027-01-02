@@ -945,15 +945,39 @@ impl CameraBackend for LinuxCameraBackend {
 
     fn set_torch(&self, enabled: bool) -> Result<(), DaemonError> {
         let value = if enabled { "180" } else { "0" };
+        let mut wrote_any = false;
+        let mut saw_error = false;
         for path in &self.flash_leds {
             if path.exists() {
-                if let Err(error) = std::fs::write(path, value) {
-                    super::log_warn(
-                        "Camera torch LED write refused",
-                        serde_json::json!({"path": path.display().to_string(), "error": error.to_string()}),
-                    );
+                match std::fs::write(path, value) {
+                    Ok(()) => wrote_any = true,
+                    Err(error) => {
+                        saw_error = true;
+                        super::log_warn(
+                            "Camera torch LED write refused",
+                            serde_json::json!({"path": path.display().to_string(), "error": error.to_string()}),
+                        );
+                    }
                 }
             }
+        }
+        if enabled && !wrote_any {
+            if !saw_error {
+                super::log_warn(
+                    "Camera torch LED unavailable",
+                    serde_json::json!({
+                        "paths": self
+                            .flash_leds
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                    }),
+                );
+            }
+            return Err(DaemonError::MachineRequest {
+                code: "camera_flash_failed".into(),
+                message: "The camera flash did not fire.".into(),
+            });
         }
         Ok(())
     }
@@ -1049,7 +1073,7 @@ impl CameraBackend for LinuxCameraBackend {
         let pulse_flash =
             camera.has_flash && matches!(flash, CameraFlashMode::On | CameraFlashMode::Auto);
         if pulse_flash {
-            let _ = self.set_torch(true);
+            self.set_torch(true)?;
         }
         let result = self.run_gstreamer_photo(
             &node,
@@ -1087,7 +1111,7 @@ impl CameraBackend for LinuxCameraBackend {
         let torch =
             camera.has_flash && matches!(flash, CameraFlashMode::On | CameraFlashMode::Torch);
         if torch {
-            let _ = self.set_torch(true);
+            self.set_torch(true)?;
         }
         let result =
             self.run_gstreamer_video(&node, out_res, zoom_tenths, duration_seconds, output_path);

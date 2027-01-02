@@ -391,6 +391,7 @@ impl CameraController {
             } => {
                 let cameras = self.discover_cameras().await?;
                 let mut torch_change: Option<bool> = None;
+                let mut prev_flash_for_rollback = CameraFlashMode::Off;
                 {
                     let mut guard = self.lock_inner()?;
                     let selected = resolve_camera(
@@ -400,6 +401,7 @@ impl CameraController {
                         guard.config.settings.camera_id.as_deref(),
                     )?;
                     let prev_flash = guard.config.settings.flash;
+                    prev_flash_for_rollback = prev_flash;
                     if camera_id.is_some() || lens.is_some() {
                         guard.config.settings.camera_id = Some(selected.id.clone());
                         if guard.active.viewfinder_open {
@@ -484,7 +486,22 @@ impl CameraController {
                 }
                 if let Some(torch_on) = torch_change {
                     let backend = self.backend.clone();
-                    let _ = tokio::task::spawn_blocking(move || backend.set_torch(torch_on)).await;
+                    let torch_result =
+                        tokio::task::spawn_blocking(move || backend.set_torch(torch_on))
+                            .await
+                            .map_err(|_| DaemonError::MachineRequest {
+                                code: "camera_flash_failed".into(),
+                                message: "The camera flash did not fire.".into(),
+                            })?;
+                    if torch_on {
+                        if let Err(error) = torch_result {
+                            if let Ok(mut guard) = self.lock_inner() {
+                                guard.config.settings.flash = prev_flash_for_rollback;
+                                let _ = save_persisted_config(&self.settings_path, &guard.config);
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
                 self.bump_revision(panels);
                 let state = self.build_state(DEFAULT_GALLERY_LIMIT).await?;
