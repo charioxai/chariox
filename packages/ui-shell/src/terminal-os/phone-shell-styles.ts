@@ -61,7 +61,6 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell[data-local-restarted="true"] .window-body { padding-top: var(--density-gap); }
   .terminal-os .phone-controls > .reload-notice { position: absolute; top: 0; bottom: 0; left: var(--reload-notice-left, 0px); right: var(--reload-notice-right, 0px); z-index: var(--z-lifted); height: var(--touch-target); gap: var(--size-2); padding: 0 var(--size-6) 0 var(--size-10); justify-content: space-between; text-align: left; background: var(--panel); }
   .terminal-os[data-look] .shell .phone-controls > .reload-notice { background: var(--panel); }
-  .terminal-os .shell :is(.phone-controls, .phone-bar) > .reload-notice { font-size: var(--ui-text-small) !important; }
   .terminal-os .shell :is(.phone-controls, .phone-bar) > .reload-notice > .reload-notice-message:not(.reload-notice-split) { white-space: normal; line-height: 1.15; }
   .terminal-os :is(.phone-controls, .phone-bar) > .reload-notice .reload-notice-tail { flex: 0 0 auto; }
   .terminal-os :is(.phone-controls, .phone-bar) > .reload-notice .reload-notice-actions { gap: var(--size-1); }
