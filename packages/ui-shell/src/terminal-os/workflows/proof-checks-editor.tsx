@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Plain-language editor for deterministic step proof checks (Row 3019, Draft 1).
+// Plain-language editor for deterministic step proof checks (Row 3019).
 import { memo, useEffect, useState } from "react"
 import type {
   WorkflowProofCheck,
@@ -19,6 +19,7 @@ const CHECK_KIND_LABELS: readonly (readonly [ProofCheckKind, string])[] = [
   ["file_number", "Number in file"],
   ["field_equals_run_value", "Field matches this run"],
   ["fields_differ", "Two fields differ"],
+  ["command", "Command exits 0"],
 ]
 
 const COMPARISON_LABELS: readonly (readonly [WorkflowProofNumberComparison, string])[] = [
@@ -55,7 +56,7 @@ function defaultCheck(kind: ProofCheckKind): WorkflowProofCheck {
         run_value: { kind: "input_field", selector: { kind: "key", key: "commit" } },
         require_fresh: true,
       }
-    case "fields_differ":
+      case "fields_differ":
       return {
         kind: "fields_differ",
         label: "",
@@ -64,6 +65,14 @@ function defaultCheck(kind: ProofCheckKind): WorkflowProofCheck {
         second_path: null,
         second: { kind: "json_pointer", pointer: "/reviewer" },
         require_fresh: true,
+      }
+    case "command":
+      return {
+        kind: "command",
+        label: "",
+        argv: [""],
+        cwd: null,
+        timeout_ms: 30_000,
       }
   }
 }
@@ -90,12 +99,16 @@ function updateSelectorValue(
 type DraftEntry = {
   readonly check: WorkflowProofCheck
   readonly extensionsDraft: string
+  readonly timeoutSecondsDraft: string
 }
 
 function toDraftEntry(check: WorkflowProofCheck): DraftEntry {
   return {
     check,
     extensionsDraft: check.kind === "file_exists" ? (check.referenced_extensions ?? []).join(", ") : "",
+    timeoutSecondsDraft: check.kind === "command"
+      ? String(Number(((check.timeout_ms ?? 30_000) / 1000).toFixed(3)))
+      : "30",
   }
 }
 
@@ -108,6 +121,29 @@ function sanitizeChecks(drafts: readonly DraftEntry[]): {
     const entry = drafts[i]!
     const item = entry.check
     const label = item.label?.trim() ? item.label.trim() : null
+    if (item.kind === "command") {
+      const program = (item.argv[0] ?? "").trim()
+      if (!program || /[\r\n]/.test(program)) {
+        return { checks: [], error: `Check ${i + 1} needs a program name (no shell command line).` }
+      }
+      const extraArgs = item.argv.slice(1)
+      if (extraArgs.length + 1 > 64) {
+        return { checks: [], error: `Check ${i + 1} can have at most 64 command arguments.` }
+      }
+      const seconds = Number(entry.timeoutSecondsDraft.trim())
+      if (!Number.isFinite(seconds) || seconds < 0.1 || seconds > 300) {
+        return { checks: [], error: `Check ${i + 1} time limit must be between 0.1 and 300 seconds.` }
+      }
+      const cwd = item.cwd?.trim() ? item.cwd.trim() : null
+      checks.push({
+        kind: "command",
+        ...(label ? { label } : {}),
+        argv: [program, ...extraArgs],
+        ...(cwd ? { cwd } : {}),
+        timeout_ms: Math.round(seconds * 1000),
+      })
+      continue
+    }
     const path = item.path.trim()
     if (!path) return { checks: [], error: `Check ${i + 1} needs a file path inside the Room folder.` }
     const require_fresh = item.require_fresh !== false
@@ -268,11 +304,19 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
     setValidationError(null)
   }, [nodeId, serialized])
 
-  const updateAt = (index: number, next: WorkflowProofCheck, extensionsDraft?: string) => {
+  const updateAt = (
+    index: number,
+    next: WorkflowProofCheck,
+    patch?: { readonly extensionsDraft?: string; readonly timeoutSecondsDraft?: string },
+  ) => {
     setValidationError(null)
     setDrafts(current => current.map((entry, i) => (
       i === index
-        ? { check: next, extensionsDraft: extensionsDraft ?? entry.extensionsDraft }
+        ? {
+          check: next,
+          extensionsDraft: patch?.extensionsDraft ?? entry.extensionsDraft,
+          timeoutSecondsDraft: patch?.timeoutSecondsDraft ?? entry.timeoutSecondsDraft,
+        }
         : entry
     )))
   }
@@ -340,13 +384,99 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
             onChange={event => {
               const nextKind = event.target.value as ProofCheckKind
               const fresh = defaultCheck(nextKind)
-              updateAt(index, { ...fresh, label: item.label ?? "", path: item.path }, "")
+              const prevPath = item.kind === "command" ? "" : item.path
+              const next = fresh.kind === "command"
+                ? { ...fresh, label: item.label ?? "" }
+                : { ...fresh, label: item.label ?? "", path: prevPath }
+              updateAt(index, next, { extensionsDraft: "", timeoutSecondsDraft: "30" })
             }}
           >
             {CHECK_KIND_LABELS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
-        <label className="workflow-inspector-text">
+        {item.kind === "command" ? <>
+          <label className="workflow-inspector-text">
+            <span>Program (runs directly, no shell)</span>
+            <input
+              className="ui-input"
+              value={item.argv[0] ?? ""}
+              placeholder="e.g. pytest or node"
+              onChange={event => updateAt(index, { ...item, argv: [event.target.value, ...item.argv.slice(1)] })}
+            />
+          </label>
+          <div className="workflow-proof-args" data-proof-command-args>
+            <div className="workflow-proof-args-header">
+              <span>Arguments ({Math.max(0, item.argv.length - 1)})</span>
+              <ActionControl action="workflow.node">
+                <button
+                  type="button"
+                  className="button-secondary button-compact"
+                  disabled={busy || item.argv.length >= 64}
+                  onClick={() => updateAt(index, { ...item, argv: [...item.argv, ""] })}
+                >
+                  <Icon name="plus" />
+                  <span>Add argument</span>
+                </button>
+              </ActionControl>
+            </div>
+            {item.argv.length <= 1
+              ? <p className="workflow-proof-empty">No arguments. Add one per entry; multiline and empty arguments stay intact.</p>
+              : item.argv.slice(1).map((arg, argIndex) => (
+                <div key={argIndex} className="workflow-proof-arg-row" data-proof-command-arg={argIndex}>
+                  <textarea
+                    className="ui-textarea"
+                    rows={arg.includes("\n") ? Math.min(6, arg.split("\n").length) : 1}
+                    aria-label={`Argument ${argIndex + 1}`}
+                    value={arg}
+                    placeholder={argIndex === 0 ? "e.g. -q or script body" : "Argument value (may be empty or multiline)"}
+                    onChange={event => {
+                      const nextArgv = [...item.argv]
+                      nextArgv[argIndex + 1] = event.target.value
+                      updateAt(index, { ...item, argv: nextArgv })
+                    }}
+                  />
+                  <ActionControl action="workflow.node">
+                    <button
+                      type="button"
+                      className="button-danger button-compact"
+                      disabled={busy}
+                      aria-label={`Remove argument ${argIndex + 1}`}
+                      onClick={() => {
+                        const nextArgv = [item.argv[0] ?? "", ...item.argv.slice(1).filter((_, i) => i !== argIndex)]
+                        updateAt(index, { ...item, argv: nextArgv })
+                      }}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  </ActionControl>
+                </div>
+              ))}
+          </div>
+          <div className="workflow-proof-selector-row">
+            <label className="workflow-inspector-text">
+              <span>Subfolder (optional)</span>
+              <input
+                className="ui-input"
+                value={item.cwd ?? ""}
+                placeholder="Room folder root"
+                onChange={event => updateAt(index, { ...item, cwd: event.target.value || null })}
+              />
+            </label>
+            <label className="workflow-inspector-text">
+              <span>Time limit (seconds)</span>
+              <input
+                className="ui-input"
+                type="number"
+                min="0.1"
+                max="300"
+                step="any"
+                value={entry.timeoutSecondsDraft}
+                onChange={event => updateAt(index, item, { timeoutSecondsDraft: event.target.value })}
+              />
+            </label>
+          </div>
+          <p className="workflow-proof-empty">Only runs if this step&apos;s agent is in Build mode and works without asking (no approval prompts). Output is shortened and secrets are hidden.</p>
+        </> : <label className="workflow-inspector-text">
           <span>File in Room folder</span>
           <input
             className="ui-input"
@@ -354,14 +484,14 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
             placeholder="e.g. qa-runs/report.md"
             onChange={event => updateAt(index, { ...item, path: event.target.value })}
           />
-        </label>
+        </label>}
         {item.kind === "file_exists" ? <label className="workflow-inspector-text">
           <span>Also check files named inside (optional extensions, comma-separated)</span>
           <input
             className="ui-input"
             value={entry.extensionsDraft}
             placeholder="e.g. .png, .jpg"
-            onChange={event => updateAt(index, item, event.target.value)}
+            onChange={event => updateAt(index, item, { extensionsDraft: event.target.value })}
           />
         </label> : null}
         {item.kind === "file_contains" ? <label className="workflow-inspector-text">
@@ -454,7 +584,7 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
             onChange={second => updateAt(index, { ...item, second })}
           />
         </> : null}
-        <label className="workflow-inspector-check">
+        {item.kind !== "command" ? <label className="workflow-inspector-check">
           <input
             type="checkbox"
             checked={item.require_fresh !== false}
@@ -462,7 +592,7 @@ export const ProofChecksEditor = memo(function ProofChecksEditor({
             onChange={event => updateAt(index, { ...item, require_fresh: event.target.checked })}
           />
           <span>Must be created or updated during this run</span>
-        </label>
+        </label> : null}
       </article>
       })}
     </div>}

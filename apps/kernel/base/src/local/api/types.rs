@@ -1033,4 +1033,5 @@ pub use workspace::*;
 /// Local 1138 (Build 6 local trial; relay peer 494): joins Build 5 + local 1137 (provider table login_methods/reports_usage_meters) + row 2739 (durable ClearDefault) + peer 494 (row 3025 PeerAgentSubscribed.alias).
 /// Local 1144 (row 2924, relay peer unchanged): adds `prompt.hide` to the compiled shell UI catalogue so agents can hide and show the desktop prompt area.
 /// Local 1156 (row 3019, relay peer unchanged): adds deterministic step `proof_checks` on `WorkflowNodeDefinition`/`WorkflowDesignNode`/`WorkflowDesignNodePatch`, `proof_check_state` on `WorkflowNodeRun`, and `WorkflowFailureKind::ProofCheckFailed`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1156;
+/// Local 1157 (row 3019 part 2, relay peer unchanged): adds `WorkflowProofCheckKind::Command` (confined `argv`, live step-agent rights, process-group timeout termination, secret-redacted truncated output).
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1157;

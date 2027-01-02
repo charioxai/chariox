@@ -163,10 +163,16 @@ impl KernelRuntimeOwnedState {
                                 .publication_invocation()
                                 .map(|inv| inv.input.clone()),
                         };
+                        let active_prompt_id = self
+                            .prompt_state_owner
+                            .active_prompt_for_agent(&session, node_run.agent_id())
+                            .map(|prompt| prompt.id().to_string());
                         Some(Ok((
                             std::path::PathBuf::from(session.worktree_id()),
                             run_context,
                             checks,
+                            node_run.agent_id().to_string(),
+                            active_prompt_id,
                         )))
                     })
             };
@@ -174,40 +180,77 @@ impl KernelRuntimeOwnedState {
                 Some(Err(remote_reason)) => {
                     warning = Some(remote_reason);
                 }
-                Some(Ok((workspace_root, run_context, checks))) => {
-                    let evaluation = crate::session::evaluate_node_proof_checks(
+                Some(Ok((
+                    workspace_root,
+                    run_context,
+                    checks,
+                    step_agent_id,
+                    active_prompt_id,
+                ))) => {
+                    let _proof_in_flight = if let Some(prompt_id) = active_prompt_id.as_deref() {
+                        match self.acquire_workflow_proof_in_flight(&context.session_id, prompt_id)
+                        {
+                            Some(guard) => Some(guard),
+                            None => {
+                                return Err(DaemonError::LocalTransport {
+                                    operation: "workflow_proof_check_in_flight",
+                                    message:
+                                        "workflow proof checks are already running for this turn"
+                                            .to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let runner =
+                        super::workflow_proof_command::KernelWorkflowProofCommandRunner::new(
+                            self,
+                            &context.session_id,
+                            &workflow_run_id,
+                            &context.workflow_node_run_id,
+                            &step_agent_id,
+                            None,
+                        );
+                    let evaluation = crate::session::evaluate_node_proof_checks_with_commands(
                         &workspace_root,
                         &run_context,
                         &checks,
+                        Some(&runner),
                     );
-                    if evaluation.passed {
-                        let mut sessions_write = self.session_store.write();
-                        if let Ok(session) = sessions_write.get_session(&context.session_id) {
-                            if let Some(node_run) = session
-                                .workflow_run(&workflow_run_id)
-                                .filter(|run| {
-                                    matches!(
-                                        run.status(),
-                                        crate::session::WorkflowRunStatus::Running
-                                            | crate::session::WorkflowRunStatus::Waiting
-                                    )
+                    if evaluation.interrupted_by_shutdown {
+                        return Err(DaemonError::LocalTransport {
+                            operation: "workflow_proof_check_shutdown",
+                            message: "kernel is shutting down; workflow proof check interrupted"
+                                .to_string(),
+                        });
+                    }
+                    let failure_summary =
+                        (!evaluation.passed).then(|| evaluation.failure_summary());
+                    let mut sessions_write = self.session_store.write();
+                    if let Ok(session) = sessions_write.get_session(&context.session_id) {
+                        if let Some(node_run) = session
+                            .workflow_run(&workflow_run_id)
+                            .filter(|run| {
+                                matches!(
+                                    run.status(),
+                                    crate::session::WorkflowRunStatus::Running
+                                        | crate::session::WorkflowRunStatus::Waiting
+                                )
+                            })
+                            .and_then(|run| {
+                                run.node_runs().iter().find(|node| {
+                                    node.id() == context.workflow_node_run_id
+                                        && matches!(
+                                            node.status(),
+                                            crate::session::WorkflowNodeRunStatus::Running
+                                                | crate::session::WorkflowNodeRunStatus::Waiting
+                                        )
                                 })
-                                .and_then(|run| {
-                                    run.node_runs().iter().find(|node| {
-                                        node.id() == context.workflow_node_run_id
-                                            && matches!(
-                                                node.status(),
-                                                crate::session::WorkflowNodeRunStatus::Running
-                                                    | crate::session::WorkflowNodeRunStatus::Waiting
-                                            )
-                                    })
-                                })
-                            {
-                                let prev_state = node_run.proof_check_state().cloned();
-                                let active_prompt_id = self
-                                    .prompt_state_owner
-                                    .active_prompt_for_agent(&session, node_run.agent_id())
-                                    .map(|prompt| prompt.id().to_string());
+                            })
+                        {
+                            let prev_state = node_run.proof_check_state().cloned();
+                            if evaluation.passed {
                                 let next_state = crate::session::WorkflowNodeProofCheckState {
                                     passed: true,
                                     outcomes: evaluation.outcomes,
@@ -229,10 +272,38 @@ impl KernelRuntimeOwnedState {
                                     &context.workflow_node_run_id,
                                     Some(next_state),
                                 );
+                            } else if let Some(prev) = prev_state {
+                                // Turn-end settlement is the sole round counter: never stamp
+                                // last_counted_prompt_id on a failing tool check or synthesize
+                                // prev_state from None, so stalled_rounds still increments cleanly.
+                                let last_counted_prompt_id =
+                                    if prev.last_counted_prompt_id.as_deref()
+                                        == active_prompt_id.as_deref()
+                                    {
+                                        None
+                                    } else {
+                                        prev.last_counted_prompt_id
+                                    };
+                                let next_state = crate::session::WorkflowNodeProofCheckState {
+                                    passed: false,
+                                    outcomes: evaluation.outcomes,
+                                    best_failed_count: prev.best_failed_count,
+                                    stalled_rounds: prev.stalled_rounds,
+                                    reminder_count: prev.reminder_count,
+                                    last_counted_prompt_id,
+                                    evaluated_at_ms: evaluation.evaluated_at_ms,
+                                };
+                                let _ = sessions_write.set_workflow_node_run_proof_check_state(
+                                    &context.session_id,
+                                    &workflow_run_id,
+                                    &context.workflow_node_run_id,
+                                    Some(next_state),
+                                );
                             }
                         }
-                    } else {
-                        warning = Some(evaluation.failure_summary());
+                    }
+                    if let Some(reason) = failure_summary {
+                        warning = Some(reason);
                     }
                 }
                 None => {}

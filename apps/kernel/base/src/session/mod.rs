@@ -171,13 +171,19 @@ pub use workflow_instances::{
     WorkflowEndpointRuntimeInstance, WorkflowEndpointRuntimeInstanceStatus,
 };
 pub use workflow_proof_checks::{
-    evaluate_node_proof_checks, remote_proof_checks_unsupported_message,
+    evaluate_node_proof_checks, evaluate_node_proof_checks_with_commands,
+    format_command_proof_output, format_command_proof_output_with_scrubber,
+    remote_proof_checks_unsupported_message, resolve_confined_workspace_dir,
     validate_workflow_proof_checks, WorkflowNodeProofCheckState, WorkflowProofCheck,
-    WorkflowProofCheckKind, WorkflowProofCheckOutcome, WorkflowProofEvaluation,
-    WorkflowProofFieldSelector, WorkflowProofNumberComparison, WorkflowProofRunContext,
-    WorkflowProofRunValue, MAX_WORKFLOW_PROOF_CHECKS_PER_NODE, MAX_WORKFLOW_PROOF_FILE_BYTES,
+    WorkflowProofCheckKind, WorkflowProofCheckOutcome, WorkflowProofCommandResult,
+    WorkflowProofCommandRunner, WorkflowProofEvaluation, WorkflowProofFieldSelector,
+    WorkflowProofNumberComparison, WorkflowProofRunContext, WorkflowProofRunValue,
+    DEFAULT_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS, MAX_WORKFLOW_PROOF_CHECKS_PER_NODE,
+    MAX_WORKFLOW_PROOF_COMMAND_ARGS, MAX_WORKFLOW_PROOF_COMMAND_ARG_BYTES,
+    MAX_WORKFLOW_PROOF_COMMAND_OUTPUT_BYTES, MAX_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS,
+    MAX_WORKFLOW_PROOF_COMMAND_TOTAL_BYTES, MAX_WORKFLOW_PROOF_FILE_BYTES,
     MAX_WORKFLOW_PROOF_PATH_BYTES, MAX_WORKFLOW_PROOF_REFERENCED_FILES,
-    MAX_WORKFLOW_PROOF_STALLED_ROUNDS,
+    MAX_WORKFLOW_PROOF_STALLED_ROUNDS, MIN_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS,
 };
 pub use workflow_publication::{
     WorkflowEventDeliveryReceipt, WorkflowPublicationRuntimeMaterialization,

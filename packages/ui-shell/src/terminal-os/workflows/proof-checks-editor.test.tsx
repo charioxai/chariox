@@ -152,3 +152,155 @@ test("ProofChecksEditor preserves comma and trailing space while typing extensio
     host.remove()
   }
 })
+
+test("ProofChecksEditor configures, validates, and saves a command proof check", async () => {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const saved: (readonly WorkflowProofCheck[])[] = []
+
+  try {
+    await act(async () => {
+      root.render(
+        <ProofChecksEditor
+          nodeId="node-cmd"
+          checks={[]}
+          busy={false}
+          onSave={checks => saved.push(checks)}
+        />,
+      )
+    })
+
+    const addButton = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.includes("Add check"))
+    const saveButton = Array.from(host.querySelectorAll("button")).find(b => b.textContent?.includes("Save proof checks"))
+    assert.ok(addButton && saveButton)
+    await act(async () => { addButton.click() })
+
+    const card = host.querySelector('[data-proof-check-index="0"]')
+    assert.ok(card)
+    const kindSelect = card.querySelector("select") as HTMLSelectElement
+    await act(async () => { setInputValue(kindSelect, "command") })
+
+    // Saving without a program name fails validation cleanly.
+    await act(async () => { saveButton.click() })
+    assert.equal(saved.length, 0)
+    assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /needs a program name/i)
+
+    // Fill label, program, individual arguments, subfolder, and time limit.
+    const addArgButton = Array.from(card.querySelectorAll("button")).find(b => b.textContent?.includes("Add argument"))
+    assert.ok(addArgButton, "Add argument button should exist")
+    await act(async () => { addArgButton.click() })
+    await act(async () => { addArgButton.click() })
+    await act(async () => { addArgButton.click() })
+    const inputs = Array.from(card.querySelectorAll("input"))
+    const argBoxes = Array.from(card.querySelectorAll("textarea"))
+    assert.equal(argBoxes.length, 3)
+    await act(async () => {
+      setInputValue(inputs[0]!, "Smoke suite passes")
+      setInputValue(inputs[1]!, "python3")
+      setInputValue(argBoxes[0]!, "-m")
+      setInputValue(argBoxes[1]!, "pytest")
+      setInputValue(argBoxes[2]!, "-q")
+      setInputValue(inputs[2]!, "tests")
+      setInputValue(inputs[3]!, "45")
+    })
+
+    // Invalid timeout (> 300s) is rejected.
+    await act(async () => { setInputValue(inputs[3]!, "600") })
+    await act(async () => { saveButton.click() })
+    assert.equal(saved.length, 0)
+    assert.match(host.querySelector('[role="alert"]')?.textContent ?? "", /between 0.1 and 300 seconds/i)
+
+    await act(async () => { setInputValue(inputs[3]!, "45") })
+    await act(async () => { saveButton.click() })
+    assert.equal(saved.length, 1)
+    assert.deepEqual(saved[0], [
+      {
+        kind: "command",
+        label: "Smoke suite passes",
+        argv: ["python3", "-m", "pytest", "-q"],
+        cwd: "tests",
+        timeout_ms: 45_000,
+      },
+    ])
+
+    // Round-trip multiline script and empty argument untouched when editing another check or label.
+    await act(async () => {
+      root.render(
+        <ProofChecksEditor
+          nodeId="node-cmd-lossless"
+          checks={[
+            {
+              kind: "command",
+              label: "Failing python script",
+              argv: ["python3", "-c", "import sys\nsys.exit(1)", ""],
+              timeout_ms: 500,
+            },
+            {
+              kind: "file_exists",
+              label: "Report",
+              path: "report.md",
+              require_fresh: true,
+            },
+          ]}
+          busy={false}
+          onSave={checks => saved.push(checks)}
+        />,
+      )
+    })
+    const cmdCard = host.querySelector('[data-proof-check-index="0"]')
+    const fileCard = host.querySelector('[data-proof-check-index="1"]')
+    assert.ok(cmdCard && fileCard)
+    const cmdInputs = Array.from(cmdCard.querySelectorAll("input"))
+    assert.equal(cmdInputs[3]?.value, "0.5")
+    const cmdArgBoxes = Array.from(cmdCard.querySelectorAll("textarea"))
+    assert.equal(cmdArgBoxes.length, 3)
+    assert.equal(cmdArgBoxes[0]?.value, "-c")
+    assert.equal(cmdArgBoxes[1]?.value, "import sys\nsys.exit(1)")
+    assert.equal(cmdArgBoxes[2]?.value, "")
+
+    // Edit only the sibling check's label and save the full list.
+    const fileLabelInput = fileCard.querySelector("input") as HTMLInputElement
+    await act(async () => { setInputValue(fileLabelInput, "Updated report") })
+    await act(async () => { saveButton.click() })
+    assert.equal(saved.length, 2)
+    assert.deepEqual(saved[1], [
+      {
+        kind: "command",
+        label: "Failing python script",
+        argv: ["python3", "-c", "import sys\nsys.exit(1)", ""],
+        timeout_ms: 500,
+      },
+      {
+        kind: "file_exists",
+        label: "Updated report",
+        path: "report.md",
+        require_fresh: true,
+      },
+    ])
+
+    // Removing the empty argument removes only that entry while keeping the multiline script intact.
+    const removeEmptyArg = cmdCard.querySelector('button[aria-label="Remove argument 3"]') as HTMLButtonElement
+    assert.ok(removeEmptyArg)
+    await act(async () => { removeEmptyArg.click() })
+    await act(async () => { saveButton.click() })
+    assert.equal(saved.length, 3)
+    assert.deepEqual(saved[2]![0], {
+      kind: "command",
+      label: "Failing python script",
+      argv: ["python3", "-c", "import sys\nsys.exit(1)"],
+      timeout_ms: 500,
+    })
+
+    // Editor states the Build + no-asking requirement in plain caption text without adding a warning barrier.
+    assert.match(cmdCard.textContent ?? "", /Build mode and works without asking/i)
+    assert.equal(
+      host.querySelector("[data-proof-command-rights-warning]"),
+      null,
+      "editor must not render a standing warning barrier",
+    )
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})

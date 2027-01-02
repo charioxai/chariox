@@ -341,3 +341,202 @@ impl KernelRuntimeState {
         unreachable!("loop returns on the final attempt")
     }
 }
+
+/// Re-check step agent rights and workflow status every 100 ms using zero-clone session reads
+/// while child exit / timeout / shutdown continue to be polled every 50 ms.
+const RIGHTS_RECHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IsolatedCommandExit {
+    Exited(i32),
+    /// The command outlived its timeout and was stopped.
+    TimedOut,
+    /// Kernel shutdown terminated the command; caller must leave durable state for restart.
+    Shutdown,
+    /// Process termination could not be confirmed.
+    Lost,
+}
+
+pub struct IsolatedCommandOutput {
+    pub exit: IsolatedCommandExit,
+    pub stdout: Zeroizing<Vec<u8>>,
+    pub stderr: Zeroizing<Vec<u8>>,
+    pub truncated: bool,
+}
+
+impl KernelRuntimeOwnedState {
+    /// Blocking: runs an explicit `argv` (never a shell) inside the step agent's managed isolation
+    /// and resource domain with an owned process session so timeout, cancellation, or kernel
+    /// shutdown terminates the entire child process tree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_isolated_agent_command(
+        &self,
+        id_prefix: &str,
+        session_id: &str,
+        agent_id: &str,
+        pty_env: &BTreeMap<String, String>,
+        pty_env_remove: &[String],
+        argv: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        recheck: &(dyn Fn() -> Result<(), DaemonError> + Sync),
+    ) -> Result<IsolatedCommandOutput, DaemonError> {
+        recheck()?;
+        let failed = |e: &dyn std::fmt::Display| {
+            crate::runtime::kernel_access::error(format!("command launch failed: {e}"))
+        };
+        let deadline = Instant::now() + timeout;
+        #[cfg(target_os = "linux")]
+        let max_attempts = MAX_CGROUP_SETUP_ATTEMPTS;
+        #[cfg(not(target_os = "linux"))]
+        let max_attempts = 1usize;
+
+        for attempt in 1..=max_attempts {
+            #[cfg(not(target_os = "linux"))]
+            let _ = attempt;
+            recheck()?;
+            let id = format!("{id_prefix}-{:016x}", rand::random::<u64>());
+            let resources = crate::runtime::process_resources::PreparedDomain::new(agent_id)
+                .map_err(|e| failed(&e))?;
+            let command = command(&id, argv, cwd, pty_env, pty_env_remove, &resources)
+                .map_err(|e| failed(&e))?;
+            let run = resources.run().map_err(|e| failed(&e))?;
+            #[cfg(target_os = "linux")]
+            if !run.path().is_dir() {
+                if attempt < max_attempts && Instant::now() < deadline {
+                    continue;
+                }
+                return Ok(IsolatedCommandOutput {
+                    exit: IsolatedCommandExit::Exited(
+                        crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_EXIT,
+                    ),
+                    truncated: false,
+                    stdout: Zeroizing::new(Vec::new()),
+                    stderr: Zeroizing::new(
+                        format!(
+                            "{}\n",
+                            crate::runtime::process_resources::RESOURCE_GROUP_UNAVAILABLE_NOTICE
+                        )
+                        .into_bytes(),
+                    ),
+                });
+            }
+            let mut child = match spawn_owned_session(command, &run) {
+                Ok(child) => child,
+                Err(error) => {
+                    #[cfg(target_os = "linux")]
+                    if !run.path().is_dir() && attempt < max_attempts && Instant::now() < deadline {
+                        continue;
+                    }
+                    return Err(failed(&error));
+                }
+            };
+            let streams = [
+                child.stdout.take().map(collect),
+                child.stderr.take().map(collect),
+            ];
+            let pid = child.id();
+            let owned: Owned = Arc::new(std::sync::Mutex::new(
+                OwnedChild::new(child, &id)
+                    .map_err(|e| failed(&e))?
+                    .holding(run),
+            ));
+            if let Ok(domain) = resources.start(pid) {
+                domain.bind_key(&id);
+                domain.list_as(
+                    session_id,
+                    crate::runtime::process_resources::SessionProcessOwner::Agent(agent_id.into()),
+                );
+                if let Ok(mut child) = owned.lock() {
+                    child.resources = Some(domain);
+                }
+            }
+            let processes = &self.agent_wakes.processes;
+            if let Ok(mut live) = processes.live.lock() {
+                live.insert(id.clone(), owned.clone());
+            }
+            let mut stopped_at = None;
+            let mut stopped_by_shutdown = false;
+            let mut cancelled = None;
+            let mut last_recheck = Instant::now();
+            let exit = loop {
+                let now = Instant::now();
+                if stopped_at.is_none() {
+                    if processes.stopping() {
+                        stopped_by_shutdown = true;
+                        stopped_at = Some(now);
+                        processes.terminate(&id);
+                    } else if now >= deadline {
+                        stopped_at = Some(now);
+                        processes.terminate(&id);
+                    } else if now.duration_since(last_recheck) >= RIGHTS_RECHECK_INTERVAL {
+                        last_recheck = now;
+                        cancelled = recheck().err();
+                        if cancelled.is_some() {
+                            stopped_at = Some(now);
+                            processes.terminate(&id);
+                        }
+                    }
+                }
+                match owned.lock().map(|mut c| c.poll()) {
+                    Ok(Ok(Some(status))) if stopped_at.is_none() => {
+                        if processes.stopping() {
+                            break IsolatedCommandExit::Shutdown;
+                        }
+                        if let Err(err) = recheck() {
+                            cancelled = Some(err);
+                            break IsolatedCommandExit::TimedOut;
+                        }
+                        break IsolatedCommandExit::Exited(
+                            status
+                                .code()
+                                .or_else(|| status.signal().map(|s| 128 + s))
+                                .unwrap_or(-1),
+                        );
+                    }
+                    Ok(Ok(Some(_))) if stopped_by_shutdown => break IsolatedCommandExit::Shutdown,
+                    Ok(Ok(Some(_))) => break IsolatedCommandExit::TimedOut,
+                    Ok(Ok(None)) => {}
+                    _ if owned.lock().map_or(true, |c| c.lost) => break IsolatedCommandExit::Lost,
+                    _ => {}
+                }
+                if stopped_at.is_some_and(|stopped| Instant::now() >= stopped + SETTLE_LIMIT) {
+                    break IsolatedCommandExit::Lost;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            if exit != IsolatedCommandExit::Lost {
+                if let Ok(mut live) = processes.live.lock() {
+                    live.remove(&id);
+                }
+            }
+            let drained = Instant::now() + Duration::from_secs(1);
+            for (_, reader) in streams.iter().flatten() {
+                while !reader.is_finished() && Instant::now() < drained {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            let [stdout, stderr] = streams.map(|stream| {
+                stream.map_or_else(|| (Zeroizing::new(Vec::new()), false), |(c, _)| taken(&c))
+            });
+            if exit == IsolatedCommandExit::Shutdown {
+                return Ok(IsolatedCommandOutput {
+                    exit,
+                    truncated: false,
+                    stdout: Zeroizing::new(Vec::new()),
+                    stderr: Zeroizing::new(Vec::new()),
+                });
+            }
+            if let Some(error) = cancelled {
+                return Err(error);
+            }
+            return Ok(IsolatedCommandOutput {
+                exit,
+                truncated: stdout.1 || stderr.1,
+                stdout: stdout.0,
+                stderr: stderr.0,
+            });
+        }
+        unreachable!("loop returns on the final attempt")
+    }
+}

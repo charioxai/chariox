@@ -62,11 +62,17 @@ impl KernelRuntimeState {
                     workflow_node_run_id,
                     requested_delivery_token,
                 )?;
-                let (result, dispatches) = owned.dispatch_workflow_runtime_tool_call(
-                    canonical_tool_name.to_string(),
-                    arguments,
-                    context,
-                )?;
+                let owned_for_tool = owned.clone();
+                let tool_name = canonical_tool_name.to_string();
+                let (result, dispatches) = tokio::task::spawn_blocking(move || {
+                    owned_for_tool
+                        .dispatch_workflow_runtime_tool_call(tool_name, arguments, context)
+                })
+                .await
+                .map_err(|error| DaemonError::LocalTransport {
+                    operation: "workflow_runtime_tool_join",
+                    message: format!("workflow runtime tool task failed: {error}"),
+                })??;
                 self.spawn_workflow_prompt_dispatches(dispatches);
                 Ok(result)
             }

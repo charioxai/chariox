@@ -8,16 +8,27 @@
 //! no symbolic links on the way or at the target. No free regular expressions are used.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const MAX_WORKFLOW_PROOF_CHECKS_PER_NODE: usize = 32;
 pub const MAX_WORKFLOW_PROOF_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_WORKFLOW_PROOF_REFERENCED_FILES: usize = 64;
 pub const MAX_WORKFLOW_PROOF_STALLED_ROUNDS: u32 = 3;
 pub const MAX_WORKFLOW_PROOF_PATH_BYTES: usize = 4096;
+pub const MAX_WORKFLOW_PROOF_COMMAND_ARGS: usize = 64;
+pub const MAX_WORKFLOW_PROOF_COMMAND_ARG_BYTES: usize = 4096;
+pub const MAX_WORKFLOW_PROOF_COMMAND_TOTAL_BYTES: usize = 32 * 1024;
+pub const DEFAULT_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS: u64 = 30_000;
+pub const MIN_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS: u64 = 100;
+pub const MAX_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS: u64 = 300_000;
+pub const MAX_WORKFLOW_PROOF_COMMAND_OUTPUT_BYTES: usize = 1024;
 
 fn default_require_fresh() -> bool {
     true
+}
+
+fn default_command_timeout_ms() -> u64 {
+    DEFAULT_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +108,16 @@ pub enum WorkflowProofCheckKind {
         #[serde(default = "default_require_fresh")]
         require_fresh: bool,
     },
+    /// Runs an explicit program (`argv`, never a shell) inside the step agent's confined workspace
+    /// using the step agent's own live rights at check time (never the check author's rights).
+    /// Passes iff the program exits with code 0 within `timeout_ms`.
+    Command {
+        argv: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default = "default_command_timeout_ms")]
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,10 +165,38 @@ pub struct WorkflowProofRunContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowProofCommandResult {
+    /// Command ran under the step agent's rights and exited with code 0.
+    Passed,
+    /// Command ran and failed (non-zero exit, timeout, or runtime failure); retryable via reminder.
+    Failed { reason: String },
+    /// Step agent lacks rights to execute commands at check time; fail step immediately without reminding.
+    RightsRefused { reason: String },
+    /// Kernel is shutting down; child was stopped and durable state must stay untouched for restart recovery.
+    Shutdown,
+}
+
+pub trait WorkflowProofCommandRunner {
+    fn run_command(
+        &self,
+        canonical_workspace_root: &Path,
+        argv: &[String],
+        cwd: Option<&str>,
+        timeout_ms: u64,
+    ) -> WorkflowProofCommandResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowProofEvaluation {
     pub passed: bool,
     pub outcomes: Vec<WorkflowProofCheckOutcome>,
     pub evaluated_at_ms: u64,
+    /// True when a check failed for a non-retryable authority/configuration reason (for example the
+    /// step agent lacks command execution rights at check time) so the step should fail immediately.
+    pub non_retryable: bool,
+    /// True when evaluation was interrupted by kernel shutdown so the caller must skip settlement
+    /// and leave durable prompt/workflow state untouched for restart recovery.
+    pub interrupted_by_shutdown: bool,
 }
 
 impl WorkflowProofEvaluation {
@@ -261,6 +310,51 @@ pub fn validate_workflow_proof_checks(checks: &[WorkflowProofCheck]) -> Result<(
                 }
                 validate_selector(second, check_num)?;
             }
+            WorkflowProofCheckKind::Command {
+                argv,
+                cwd,
+                timeout_ms,
+            } => {
+                validate_command_argv(argv, check_num)?;
+                if let Some(dir) = cwd {
+                    validate_check_path(dir, check_num)?;
+                }
+                if !(MIN_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS..=MAX_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS)
+                    .contains(timeout_ms)
+                {
+                    return Err(format!(
+                        "proof check #{check_num} timeout_ms must be between {MIN_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS} and {MAX_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_command_argv(argv: &[String], check_num: usize) -> Result<(), String> {
+    if argv.is_empty() || argv.len() > MAX_WORKFLOW_PROOF_COMMAND_ARGS {
+        return Err(format!(
+            "proof check #{check_num} command requires between 1 and {MAX_WORKFLOW_PROOF_COMMAND_ARGS} arguments"
+        ));
+    }
+    if argv[0].trim().is_empty() || argv[0].contains(['\0', '\r', '\n']) {
+        return Err(format!(
+            "proof check #{check_num} command program must be a non-empty single-line executable name"
+        ));
+    }
+    let mut total_bytes = 0usize;
+    for arg in argv {
+        if arg.len() > MAX_WORKFLOW_PROOF_COMMAND_ARG_BYTES || arg.contains('\0') {
+            return Err(format!(
+                "proof check #{check_num} command argument is invalid or exceeds {MAX_WORKFLOW_PROOF_COMMAND_ARG_BYTES} bytes"
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(arg.len());
+        if total_bytes > MAX_WORKFLOW_PROOF_COMMAND_TOTAL_BYTES {
+            return Err(format!(
+                "proof check #{check_num} command arguments exceed {MAX_WORKFLOW_PROOF_COMMAND_TOTAL_BYTES} bytes total"
+            ));
         }
     }
     Ok(())
@@ -298,12 +392,25 @@ fn validate_selector(
     Ok(())
 }
 
-/// Evaluates all proof checks for a step against `workspace_root`.
+/// Evaluates all proof checks for a step against `workspace_root` without a command runner.
+/// Any `Command` check fails closed as non-retryable.
 /// Must be called without holding `sessions` or `prompt_state_owner` locks.
 pub fn evaluate_node_proof_checks(
     workspace_root: &Path,
     run: &WorkflowProofRunContext,
     checks: &[WorkflowProofCheck],
+) -> WorkflowProofEvaluation {
+    evaluate_node_proof_checks_with_commands(workspace_root, run, checks, None)
+}
+
+/// Evaluates all proof checks for a step against `workspace_root`, delegating `Command` checks to
+/// `command_runner` so they run under the step agent's live rights.
+/// Must be called without holding `sessions` or `prompt_state_owner` locks.
+pub fn evaluate_node_proof_checks_with_commands(
+    workspace_root: &Path,
+    run: &WorkflowProofRunContext,
+    checks: &[WorkflowProofCheck],
+    command_runner: Option<&dyn WorkflowProofCommandRunner>,
 ) -> WorkflowProofEvaluation {
     let evaluated_at_ms = super::types::unix_epoch_ms();
     if checks.is_empty() {
@@ -311,6 +418,8 @@ pub fn evaluate_node_proof_checks(
             passed: true,
             outcomes: Vec::new(),
             evaluated_at_ms,
+            non_retryable: false,
+            interrupted_by_shutdown: false,
         };
     }
     let canonical_root = match std::fs::canonicalize(workspace_root) {
@@ -325,6 +434,8 @@ pub fn evaluate_node_proof_checks(
                     reason: Some("The Room folder is not a directory.".to_string()),
                 }],
                 evaluated_at_ms,
+                non_retryable: false,
+                interrupted_by_shutdown: false,
             };
         }
         Err(_) => {
@@ -337,20 +448,34 @@ pub fn evaluate_node_proof_checks(
                     reason: Some("The Room folder is unavailable.".to_string()),
                 }],
                 evaluated_at_ms,
+                non_retryable: false,
+                interrupted_by_shutdown: false,
             };
         }
     };
 
     let mut outcomes = Vec::with_capacity(checks.len());
+    let mut non_retryable = false;
     for (index, item) in checks.iter().enumerate() {
         let label = item
             .label
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty())
-            .map(str::to_string)
+            .map(|text| crate::secret_redaction::redact_secrets(text).into_owned())
             .unwrap_or_else(|| default_check_label(index + 1, &item.check));
-        let outcome = evaluate_single_check(&canonical_root, run, &label, &item.check);
+        let (outcome, check_non_retryable, shutdown) =
+            evaluate_single_check(&canonical_root, run, &label, &item.check, command_runner);
+        if shutdown {
+            return WorkflowProofEvaluation {
+                passed: false,
+                outcomes,
+                evaluated_at_ms,
+                non_retryable: false,
+                interrupted_by_shutdown: true,
+            };
+        }
+        non_retryable |= check_non_retryable;
         outcomes.push(outcome);
     }
     let passed = outcomes.iter().all(|item| item.passed);
@@ -358,6 +483,8 @@ pub fn evaluate_node_proof_checks(
         passed,
         outcomes,
         evaluated_at_ms,
+        non_retryable,
+        interrupted_by_shutdown: false,
     }
 }
 
@@ -370,7 +497,197 @@ fn default_check_label(index: usize, check: &WorkflowProofCheckKind) -> String {
             format!("Check #{index} ({path})")
         }
         WorkflowProofCheckKind::FieldsDiffer { path, .. } => format!("Check #{index} ({path})"),
+        WorkflowProofCheckKind::Command { argv, .. } => {
+            let program = argv
+                .first()
+                .map(|arg| crate::secret_redaction::redact_secrets(arg).into_owned())
+                .unwrap_or_else(|| "command".to_string());
+            format!("Check #{index} ({program})")
+        }
     }
+}
+
+/// Resolves an optional workspace-relative subdirectory without traversing symlinks or escaping
+/// `canonical_root`. Returns `canonical_root` when `rel_dir` is `None`.
+pub fn resolve_confined_workspace_dir(
+    canonical_root: &Path,
+    rel_dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    let Some(raw) = rel_dir else {
+        return Ok(canonical_root.to_path_buf());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(canonical_root.to_path_buf());
+    }
+    if trimmed.len() > MAX_WORKFLOW_PROOF_PATH_BYTES || trimmed.contains('\0') {
+        return Err(format!(
+            "Working folder `{raw}` is not a valid Room-relative path."
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return Err(format!(
+            "Working folder `{raw}` must stay inside the Room folder."
+        ));
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        return Err(format!(
+            "Working folder `{raw}` must stay inside the Room folder."
+        ));
+    }
+    let mut current = canonical_root.to_path_buf();
+    for component in candidate.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                current.push(seg);
+                let meta = std::fs::symlink_metadata(&current).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        format!("Working folder `{raw}` does not exist inside the Room folder.")
+                    } else {
+                        format!("Working folder `{raw}` could not be inspected ({error}).")
+                    }
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Working folder `{raw}` traverses a symbolic link, which is not allowed."
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("Working folder `{raw}` is not a directory."));
+                }
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("Working folder `{raw}` leaves the Room folder."));
+            }
+        }
+    }
+    let canonical = std::fs::canonicalize(&current)
+        .map_err(|error| format!("Working folder `{raw}` could not be resolved ({error})."))?;
+    if !canonical.starts_with(canonical_root) {
+        return Err(format!(
+            "Working folder `{raw}` resolves outside the Room folder."
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Sanitizes ANSI/control sequences, redacts secret-shaped substrings across the full collected
+/// stream BEFORE truncating, and returns at most `MAX_WORKFLOW_PROOF_COMMAND_OUTPUT_BYTES` of the
+/// tail (where command errors usually appear).
+pub fn format_command_proof_output(
+    stdout: &[u8],
+    stderr: &[u8],
+    capture_truncated: bool,
+) -> String {
+    format_command_proof_output_with_scrubber(stdout, stderr, capture_truncated, |text| {
+        text.to_string()
+    })
+}
+
+/// Like [`format_command_proof_output`], but also applies a Room-scoped secret scrubber across
+/// the full collected output BEFORE truncating so opaque Room-protected Vault values cannot leak
+/// or split across the truncation boundary.
+pub fn format_command_proof_output_with_scrubber(
+    stdout: &[u8],
+    stderr: &[u8],
+    capture_truncated: bool,
+    scrub: impl FnOnce(&str) -> String,
+) -> String {
+    let mut combined = String::new();
+    let stdout_clean = sanitize_output_bytes(stdout);
+    let stderr_clean = sanitize_output_bytes(stderr);
+    if !stdout_clean.trim().is_empty() {
+        combined.push_str(stdout_clean.trim_end());
+    }
+    if !stderr_clean.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr_clean.trim_end());
+    }
+    if combined.is_empty() {
+        return if capture_truncated {
+            "...[output truncated]".to_string()
+        } else {
+            String::new()
+        };
+    }
+    // Redact and scrub the full collected text BEFORE cutting so no secret token is split across the cut.
+    let redacted = crate::secret_redaction::redact_secrets(&combined);
+    let scrubbed = scrub(&redacted);
+    let (tail, cut) = truncate_utf8_tail(&scrubbed, MAX_WORKFLOW_PROOF_COMMAND_OUTPUT_BYTES);
+    if cut || capture_truncated {
+        format!("...[output truncated]\n{tail}")
+    } else {
+        tail.to_string()
+    }
+}
+
+fn sanitize_output_bytes(raw: &[u8]) -> String {
+    let lossy = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(lossy.len());
+    let mut chars = lossy.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\r' {
+            if chars.peek() != Some(&'\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || (!ch.is_control() && ch != '\u{7f}') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn truncate_utf8_tail(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let min_start = text.len() - max_bytes;
+    let start = text
+        .char_indices()
+        .find(|(idx, _)| *idx >= min_start)
+        .map_or(text.len(), |(idx, _)| idx);
+    (&text[start..], true)
 }
 
 #[derive(Debug)]
@@ -734,18 +1051,55 @@ fn evaluate_single_check(
     run: &WorkflowProofRunContext,
     label: &str,
     check: &WorkflowProofCheckKind,
-) -> WorkflowProofCheckOutcome {
-    let ok = |path: Option<String>| WorkflowProofCheckOutcome {
-        label: label.to_string(),
-        passed: true,
-        path,
-        reason: None,
+    command_runner: Option<&dyn WorkflowProofCommandRunner>,
+) -> (WorkflowProofCheckOutcome, bool, bool) {
+    let ok = |path: Option<String>| {
+        (
+            WorkflowProofCheckOutcome {
+                label: label.to_string(),
+                passed: true,
+                path,
+                reason: None,
+            },
+            false,
+            false,
+        )
     };
-    let fail = |path: Option<String>, reason: String| WorkflowProofCheckOutcome {
-        label: label.to_string(),
-        passed: false,
-        path,
-        reason: Some(reason),
+    let fail = |path: Option<String>, reason: String| {
+        (
+            WorkflowProofCheckOutcome {
+                label: label.to_string(),
+                passed: false,
+                path,
+                reason: Some(reason),
+            },
+            false,
+            false,
+        )
+    };
+    let fail_non_retryable = |path: Option<String>, reason: String| {
+        (
+            WorkflowProofCheckOutcome {
+                label: label.to_string(),
+                passed: false,
+                path,
+                reason: Some(reason),
+            },
+            true,
+            false,
+        )
+    };
+    let shutdown = |path: Option<String>| {
+        (
+            WorkflowProofCheckOutcome {
+                label: label.to_string(),
+                passed: false,
+                path,
+                reason: None,
+            },
+            false,
+            true,
+        )
     };
 
     match check {
@@ -986,6 +1340,39 @@ fn evaluate_single_check(
                     Some(path.clone()),
                     format!("Both compared fields have the same value `{first_value}`."),
                 )
+            }
+        }
+        WorkflowProofCheckKind::Command {
+            argv,
+            cwd,
+            timeout_ms,
+        } => {
+            if let Err(reason) = validate_command_argv(argv, 1) {
+                return fail_non_retryable(cwd.clone(), reason);
+            }
+            if !(MIN_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS..=MAX_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS)
+                .contains(timeout_ms)
+            {
+                return fail_non_retryable(
+                    cwd.clone(),
+                    format!(
+                        "Command timeout {timeout_ms}ms is outside [{MIN_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS}, {MAX_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS}]ms."
+                    ),
+                );
+            }
+            let Some(runner) = command_runner else {
+                return fail_non_retryable(
+                    cwd.clone(),
+                    "Command proof check cannot run without an active local step-agent execution runtime.".to_string(),
+                );
+            };
+            match runner.run_command(canonical_root, argv, cwd.as_deref(), *timeout_ms) {
+                WorkflowProofCommandResult::Passed => ok(cwd.clone()),
+                WorkflowProofCommandResult::Failed { reason } => fail(cwd.clone(), reason),
+                WorkflowProofCommandResult::RightsRefused { reason } => {
+                    fail_non_retryable(cwd.clone(), reason)
+                }
+                WorkflowProofCommandResult::Shutdown => shutdown(cwd.clone()),
             }
         }
     }
@@ -1345,5 +1732,264 @@ mod tests {
         let node_run: crate::session::WorkflowNodeRun = serde_json::from_value(legacy_node_run)
             .expect("legacy node run json should deserialize");
         assert!(node_run.proof_check_state().is_none());
+    }
+
+    #[test]
+    fn command_validation_rejects_empty_nul_multiline_and_out_of_range_timeout() {
+        let bad_cases = vec![
+            WorkflowProofCheck {
+                label: None,
+                check: WorkflowProofCheckKind::Command {
+                    argv: vec![],
+                    cwd: None,
+                    timeout_ms: 5_000,
+                },
+            },
+            WorkflowProofCheck {
+                label: None,
+                check: WorkflowProofCheckKind::Command {
+                    argv: vec!["   ".to_string()],
+                    cwd: None,
+                    timeout_ms: 5_000,
+                },
+            },
+            WorkflowProofCheck {
+                label: None,
+                check: WorkflowProofCheckKind::Command {
+                    argv: vec!["sh\necho".to_string()],
+                    cwd: None,
+                    timeout_ms: 5_000,
+                },
+            },
+            WorkflowProofCheck {
+                label: None,
+                check: WorkflowProofCheckKind::Command {
+                    argv: vec!["echo".to_string(), "bad\0arg".to_string()],
+                    cwd: None,
+                    timeout_ms: 5_000,
+                },
+            },
+            WorkflowProofCheck {
+                label: None,
+                check: WorkflowProofCheckKind::Command {
+                    argv: vec!["true".to_string()],
+                    cwd: None,
+                    timeout_ms: 50,
+                },
+            },
+            WorkflowProofCheck {
+                label: None,
+                check: WorkflowProofCheckKind::Command {
+                    argv: vec!["true".to_string()],
+                    cwd: None,
+                    timeout_ms: MAX_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS + 1,
+                },
+            },
+        ];
+        for bad in bad_cases {
+            assert!(
+                validate_workflow_proof_checks(&[bad.clone()]).is_err(),
+                "expected invalid command check to fail validation: {bad:?}"
+            );
+        }
+        let ok = WorkflowProofCheck {
+            label: Some("Run unit check".to_string()),
+            check: WorkflowProofCheckKind::Command {
+                argv: vec!["/bin/true".to_string()],
+                cwd: Some("sub".to_string()),
+                timeout_ms: DEFAULT_WORKFLOW_PROOF_COMMAND_TIMEOUT_MS,
+            },
+        };
+        assert!(validate_workflow_proof_checks(&[ok]).is_ok());
+    }
+
+    #[test]
+    fn resolve_confined_workspace_dir_rejects_escape_and_symlink() {
+        let dir = TestTempDir::new("wf-proof-cmd-cwd");
+        let outside = TestTempDir::new("wf-proof-cmd-outside");
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let canonical = fs::canonicalize(dir.path()).unwrap();
+
+        assert_eq!(
+            resolve_confined_workspace_dir(&canonical, None).unwrap(),
+            canonical
+        );
+        assert_eq!(
+            resolve_confined_workspace_dir(&canonical, Some("sub")).unwrap(),
+            fs::canonicalize(&sub).unwrap()
+        );
+        assert!(resolve_confined_workspace_dir(&canonical, Some("../escape")).is_err());
+        assert!(resolve_confined_workspace_dir(&canonical, Some("/etc")).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link-out");
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            let err = resolve_confined_workspace_dir(&canonical, Some("link-out"))
+                .expect_err("symlinked cwd must be rejected");
+            assert!(err.contains("symbolic link"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn format_command_proof_output_redacts_secrets_before_truncating_and_strips_ansi() {
+        let noise = "x".repeat(4000);
+        let raw_stdout = format!(
+            "{noise}\n\x1b[31mFAIL\x1b[0m token=ghp_1234567890abcdef1234567890abcdef1234\nAuthorization: Bearer supersecretbearertoken1234567890\nkey=sk-ant-api03-abcdefghijklmnopqrstuvwx1234567890\npassword=hunter2_very_secret\n"
+        );
+        let formatted = format_command_proof_output(raw_stdout.as_bytes(), b"", false);
+        assert!(
+            formatted.starts_with("...[output truncated]\n"),
+            "got: {formatted}"
+        );
+        assert!(
+            formatted.len() <= MAX_WORKFLOW_PROOF_COMMAND_OUTPUT_BYTES + 32,
+            "stored output must stay bounded: len={}",
+            formatted.len()
+        );
+        assert!(
+            !formatted.contains('\u{1b}'),
+            "ANSI escapes must be stripped"
+        );
+        assert!(
+            !formatted.contains("ghp_1234567890"),
+            "GitHub token leaked: {formatted}"
+        );
+        assert!(
+            !formatted.contains("supersecretbearertoken"),
+            "Bearer token leaked: {formatted}"
+        );
+        assert!(
+            !formatted.contains("sk-ant-api03"),
+            "Anthropic key leaked: {formatted}"
+        );
+        assert!(
+            !formatted.contains("hunter2_very_secret"),
+            "password leaked: {formatted}"
+        );
+        assert!(
+            formatted.contains("[redacted:"),
+            "expected redaction marker: {formatted}"
+        );
+    }
+
+    #[test]
+    fn command_check_fails_closed_non_retryable_without_runner() {
+        let dir = TestTempDir::new("wf-proof-cmd-no-runner");
+        let run = run_context(1_000, None, None);
+        let checks = vec![WorkflowProofCheck {
+            label: Some("Must have runner".to_string()),
+            check: WorkflowProofCheckKind::Command {
+                argv: vec!["/bin/true".to_string()],
+                cwd: None,
+                timeout_ms: 5_000,
+            },
+        }];
+        let eval = evaluate_node_proof_checks(dir.path(), &run, &checks);
+        assert!(!eval.passed);
+        assert!(eval.non_retryable, "missing runner must be non-retryable");
+        assert!(eval.failure_summary().contains("execution runtime"));
+    }
+
+    #[test]
+    fn workflow_proof_big_room_rights_check_60s_cost_measurement() {
+        use super::super::{
+            CreateSessionRequest, SessionService, SessionStateStore, WorkflowNodeRun,
+            WorkflowNodeRunStatus, WorkflowRun, WorkflowRunStatus,
+        };
+        let config = crate::config::DaemonConfig::for_tests();
+        let mut service = SessionService::new(&config);
+        let session = service
+            .create_session(CreateSessionRequest::new("ws-big", "wt-big"))
+            .expect("big room created");
+        let session_id = session.id().to_string();
+        let mut big = service.get_session(&session_id).expect("session");
+        for w in 0..20 {
+            let wf_id = format!("wf-{w}");
+            for r in 0..10 {
+                let run_id = format!("run-{w}-{r}");
+                let mut node_runs = Vec::new();
+                for n in 0..5 {
+                    let mut nr = WorkflowNodeRun::new(
+                        format!("nr-{w}-{r}-{n}"),
+                        format!("node-{n}"),
+                        format!("agent-{n}"),
+                        1,
+                        WorkflowNodeRunStatus::Completed,
+                    );
+                    nr.set_proof_check_state(Some(WorkflowNodeProofCheckState {
+                        passed: true,
+                        outcomes: vec![WorkflowProofCheckOutcome {
+                            label: "Check".to_string(),
+                            passed: true,
+                            path: Some("qa-runs/report.md".to_string()),
+                            reason: Some("x".repeat(256)),
+                        }],
+                        best_failed_count: 0,
+                        stalled_rounds: 0,
+                        reminder_count: 0,
+                        last_counted_prompt_id: Some(format!("p-{w}-{r}-{n}")),
+                        evaluated_at_ms: 1_000,
+                    }));
+                    node_runs.push(nr);
+                }
+                let mut wr = WorkflowRun::new(
+                    &run_id,
+                    &wf_id,
+                    "ep-1",
+                    "node-0",
+                    Some("payload ".repeat(64)),
+                    None,
+                    node_runs,
+                    Vec::new(),
+                );
+                wr.set_status(if w == 0 && r == 0 {
+                    WorkflowRunStatus::Running
+                } else {
+                    WorkflowRunStatus::Completed
+                });
+                big.create_workflow_run(wr);
+            }
+        }
+        service.restore_session(big);
+        let store = SessionStateStore::new(service);
+
+        // Old path: 60s at 50ms interval = 1,200 full Room clones via get_session().
+        let t0 = std::time::Instant::now();
+        let mut old_hits = 0usize;
+        for _ in 0..1_200 {
+            let cloned = store.get_session(&session_id).expect("clone");
+            if cloned
+                .workflow_run("run-0-0")
+                .is_some_and(|r| r.status() == WorkflowRunStatus::Running)
+            {
+                old_hits += 1;
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // New path: 60s at 1s interval = 60 zero-clone reads via with_live_session().
+        let t1 = std::time::Instant::now();
+        let mut new_hits = 0usize;
+        for _ in 0..60 {
+            let active = store
+                .with_live_session(&session_id, |s| {
+                    s.workflow_run("run-0-0")
+                        .is_some_and(|r| r.status() == WorkflowRunStatus::Running)
+                })
+                .unwrap_or(false);
+            if active {
+                new_hits += 1;
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(old_hits, 1_200);
+        assert_eq!(new_hits, 60);
+        println!(
+            "BIG_ROOM_60S_RIGHTS_POLL: old_1200x_clone={old_ms:.2}ms new_60x_zero_clone={new_ms:.3}ms speedup={:.1}x",
+            old_ms / new_ms.max(0.001)
+        );
     }
 }

@@ -610,6 +610,13 @@ export type WorkflowProofCheck =
     readonly second: WorkflowProofFieldSelector
     readonly require_fresh?: boolean
   }
+  | {
+    readonly kind: "command"
+    readonly label?: string | null
+    readonly argv: readonly string[]
+    readonly cwd?: string | null
+    readonly timeout_ms?: number
+  }
 
 export type WorkflowProofCheckOutcome = {
   readonly label: string

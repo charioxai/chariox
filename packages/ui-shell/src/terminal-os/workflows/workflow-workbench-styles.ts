@@ -1399,6 +1399,26 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   gap: var(--size-6);
   min-width: 0;
 }
+.terminal-os .workflow-proof-args {
+  display: grid;
+  gap: var(--size-4);
+  min-width: 0;
+}
+.terminal-os .workflow-proof-args-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size-6);
+  color: var(--muted);
+}
+.terminal-os .workflow-proof-arg-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--size-4);
+  min-width: 0;
+}
 .terminal-os .workflow-proof-card .ui-input,
 .terminal-os .workflow-proof-card .ui-select,
 .terminal-os .workflow-proof-card .ui-textarea {

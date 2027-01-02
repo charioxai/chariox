@@ -682,6 +682,7 @@ impl KernelRuntimeState {
         let mut proof_check_failure: Option<String> = None;
         let mut skip_workflow_completion = false;
         let mut proof_deferred_to_wait = false;
+        let mut _workflow_proof_in_flight_guard = None;
         if let (Some(workflow_run_id), Some(workflow_node_run_id)) = (
             active_prompt.workflow_run_id(),
             active_prompt.workflow_node_run_id(),
@@ -749,8 +750,20 @@ impl KernelRuntimeState {
             if step_has_proof_checks {
                 // Row 3019: Always evaluate deterministic proof checks before completing a step,
                 // outside sessions / prompt_state_owner locks, regardless of output shape or `force`.
+                // Hold a per-(session, prompt) in-flight guard across the entire async proof evaluation
+                // and settlement so concurrent settle triggers never run the same command twice.
                 // An ordinary clean provider exit (`Ended` without a terminal diagnostic) still holds
                 // and reminds by starting a replacement workflow run; only a real failure ends the step.
+                let Some(guard) =
+                    owned.acquire_workflow_proof_in_flight(session_id, active_prompt.id())
+                else {
+                    return Ok(crate::app::ProviderRunExitSessionSummary {
+                        had_active_prompt: true,
+                        cancelled_prompt: false,
+                        started_next_prompt: false,
+                    });
+                };
+                _workflow_proof_in_flight_guard = Some(guard);
                 let has_terminal_diagnostic = owned
                     .provider_run_terminal_diagnostic(provider_run_id)
                     .is_some();
@@ -769,33 +782,58 @@ impl KernelRuntimeState {
                             Some(provider_run_id),
                         )?;
                     }
-                    let activity = owned.begin_managed_activity_mutation();
-                    let proof_outcome =
-                        crate::app::workflow_output_follow_up::prepare_proof_follow_up(
-                            &owned.session_store,
-                            &owned.agent_store,
-                            &owned.prompt_state_owner,
-                            &owned.durable_state_store,
-                            session_id,
-                            &active_prompt,
-                        )?;
+                    let owned_for_proof = owned.clone();
+                    let session_id_for_proof = session_id.to_string();
+                    let agent_id_for_proof = agent_id.clone();
+                    let provider_run_id_for_proof = provider_run_id.to_string();
+                    let active_prompt_for_proof = active_prompt.clone();
+                    let proof_outcome = tokio::task::spawn_blocking(move || {
+                        let runner =
+                            super::workflow_proof_command::KernelWorkflowProofCommandRunner::for_prompt(
+                                &owned_for_proof,
+                                &session_id_for_proof,
+                                &active_prompt_for_proof,
+                                &agent_id_for_proof,
+                                Some(provider_run_id_for_proof),
+                            );
+                        crate::app::workflow_output_follow_up::prepare_proof_follow_up_with_commands(
+                            &owned_for_proof.session_store,
+                            &owned_for_proof.agent_store,
+                            &owned_for_proof.prompt_state_owner,
+                            &owned_for_proof.durable_state_store,
+                            &session_id_for_proof,
+                            &active_prompt_for_proof,
+                            runner
+                                .as_ref()
+                                .map(|r| r as &dyn crate::session::WorkflowProofCommandRunner),
+                        )
+                    })
+                    .await
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "workflow_proof_follow_up_join",
+                        message: format!("workflow proof check task failed: {error}"),
+                    })??;
                     match proof_outcome {
-                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed => {
-                            drop(activity);
-                        }
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Passed => {}
                         crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Skip => {
                             skip_workflow_completion = true;
-                            drop(activity);
                         }
                         crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::DeferredToWait => {
                             proof_deferred_to_wait = true;
-                            drop(activity);
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Shutdown => {
+                            owned.clear_prompt_activity(provider_run_id);
+                            return Ok(crate::app::ProviderRunExitSessionSummary {
+                                had_active_prompt: true,
+                                cancelled_prompt: false,
+                                started_next_prompt: false,
+                            });
                         }
                         crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::HoldAndRemind {
                             prompt,
                             summary,
                         } => {
-                            activity.record();
+                            owned.begin_managed_activity_mutation().record();
                             owned.clear_prompt_activity(provider_run_id);
                             let target_provider_run_id = if provider_run.state()
                                 == crate::provider::ProviderRunState::Ended
@@ -866,19 +904,59 @@ impl KernelRuntimeState {
                         crate::app::workflow_output_follow_up::ProofCheckFollowUpOutcome::Exhausted {
                             reason,
                         } => {
-                            drop(activity);
                             proof_check_failure = Some(reason);
                         }
                     }
                 } else {
                     // Provider ended with a real failure/diagnostic: never bypass proof checks.
-                    proof_check_failure =
-                        crate::app::workflow_output_follow_up::evaluate_proof_checks_read_only(
-                            &owned.session_store,
-                            &owned.agent_store,
-                            session_id,
-                            &active_prompt,
-                        )?;
+                    let owned_for_proof = owned.clone();
+                    let session_id_for_proof = session_id.to_string();
+                    let agent_id_for_proof = agent_id.clone();
+                    let provider_run_id_for_proof = provider_run_id.to_string();
+                    let active_prompt_for_proof = active_prompt.clone();
+                    let read_only = tokio::task::spawn_blocking(move || {
+                        let runner =
+                            super::workflow_proof_command::KernelWorkflowProofCommandRunner::for_prompt(
+                                &owned_for_proof,
+                                &session_id_for_proof,
+                                &active_prompt_for_proof,
+                                &agent_id_for_proof,
+                                Some(provider_run_id_for_proof),
+                            );
+                        crate::app::workflow_output_follow_up::evaluate_proof_checks_read_only_with_commands(
+                            &owned_for_proof.session_store,
+                            &owned_for_proof.agent_store,
+                            &session_id_for_proof,
+                            &active_prompt_for_proof,
+                            runner
+                                .as_ref()
+                                .map(|r| r as &dyn crate::session::WorkflowProofCommandRunner),
+                        )
+                    })
+                    .await
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "workflow_proof_read_only_join",
+                        message: format!("workflow proof check task failed: {error}"),
+                    })??;
+                    match read_only {
+                        crate::app::workflow_output_follow_up::ProofCheckReadOnlyOutcome::Passed => {}
+                        crate::app::workflow_output_follow_up::ProofCheckReadOnlyOutcome::Skip => {
+                            skip_workflow_completion = true;
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckReadOnlyOutcome::Shutdown => {
+                            owned.clear_prompt_activity(provider_run_id);
+                            return Ok(crate::app::ProviderRunExitSessionSummary {
+                                had_active_prompt: true,
+                                cancelled_prompt: false,
+                                started_next_prompt: false,
+                            });
+                        }
+                        crate::app::workflow_output_follow_up::ProofCheckReadOnlyOutcome::Failed(
+                            reason,
+                        ) => {
+                            proof_check_failure = Some(reason);
+                        }
+                    }
                 }
             }
         }
@@ -952,15 +1030,54 @@ impl KernelRuntimeState {
                 )
             });
         if proof_deferred_to_wait && !workflow_task_pending && proof_check_failure.is_none() {
-            // The supervised wait ended during task settlement (e.g. expired/invalid wait settled
-            // to Done); evaluate proof checks now instead of stranding or bypassing them.
-            proof_check_failure =
-                crate::app::workflow_output_follow_up::evaluate_proof_checks_read_only(
-                    &owned.session_store,
-                    &owned.agent_store,
-                    session_id,
-                    &active_prompt,
-                )?;
+            let owned_for_proof = owned.clone();
+            let session_id_for_proof = session_id.to_string();
+            let agent_id_for_proof = agent_id.clone();
+            let provider_run_id_for_proof = provider_run_id.to_string();
+            let active_prompt_for_proof = active_prompt.clone();
+            let read_only = tokio::task::spawn_blocking(move || {
+                let runner =
+                    super::workflow_proof_command::KernelWorkflowProofCommandRunner::for_prompt(
+                        &owned_for_proof,
+                        &session_id_for_proof,
+                        &active_prompt_for_proof,
+                        &agent_id_for_proof,
+                        Some(provider_run_id_for_proof),
+                    );
+                crate::app::workflow_output_follow_up::evaluate_proof_checks_read_only_with_commands(
+                    &owned_for_proof.session_store,
+                    &owned_for_proof.agent_store,
+                    &session_id_for_proof,
+                    &active_prompt_for_proof,
+                    runner
+                        .as_ref()
+                        .map(|r| r as &dyn crate::session::WorkflowProofCommandRunner),
+                )
+            })
+            .await
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "workflow_proof_read_only_join",
+                message: format!("workflow proof check task failed: {error}"),
+            })??;
+            match read_only {
+                crate::app::workflow_output_follow_up::ProofCheckReadOnlyOutcome::Passed => {}
+                crate::app::workflow_output_follow_up::ProofCheckReadOnlyOutcome::Skip => {
+                    skip_workflow_completion = true;
+                }
+                crate::app::workflow_output_follow_up::ProofCheckReadOnlyOutcome::Shutdown => {
+                    owned.clear_prompt_activity(provider_run_id);
+                    return Ok(crate::app::ProviderRunExitSessionSummary {
+                        had_active_prompt: true,
+                        cancelled_prompt: false,
+                        started_next_prompt: false,
+                    });
+                }
+                crate::app::workflow_output_follow_up::ProofCheckReadOnlyOutcome::Failed(
+                    reason,
+                ) => {
+                    proof_check_failure = Some(reason);
+                }
+            }
         }
         let provider_run_was_running =
             provider_run.state() == crate::provider::ProviderRunState::Running;

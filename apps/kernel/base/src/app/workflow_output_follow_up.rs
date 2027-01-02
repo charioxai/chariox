@@ -32,6 +32,8 @@ pub enum ProofCheckFollowUpOutcome {
     /// The step's durable agent task is actively supervised (waiting/blocked on a wake or helper);
     /// defer proof evaluation until the supervised wait ends.
     DeferredToWait,
+    /// Evaluation was interrupted by kernel shutdown; caller must leave durable state for restart.
+    Shutdown,
 }
 
 fn remote_proof_unsupported_state(
@@ -80,6 +82,20 @@ pub fn workflow_step_has_proof_checks(
         .is_some_and(|node| !node.proof_checks().is_empty()))
 }
 
+/// Result of evaluating proof checks in read-only mode (when the provider already failed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofCheckReadOnlyOutcome {
+    /// All proof checks passed (or none configured).
+    Passed,
+    /// Proof checks failed with the given human-readable summary.
+    Failed(String),
+    /// Workflow run/step was already paused or stopped; settle only the agent prompt without
+    /// completing or failing the workflow step.
+    Skip,
+    /// Evaluation was interrupted by kernel shutdown; caller must leave durable state for restart.
+    Shutdown,
+}
+
 /// Evaluates proof checks for a workflow prompt outside any `sessions` or `prompt_state_owner`
 /// lock, returning `None` if no checks are configured, the run/step is no longer active, or all
 /// pass, or `Some(reason)` if any fail.
@@ -89,18 +105,36 @@ pub fn evaluate_proof_checks_read_only(
     session_id: &str,
     prompt: &PromptQueueItem,
 ) -> Result<Option<String>, DaemonError> {
+    match evaluate_proof_checks_read_only_with_commands(sessions, agents, session_id, prompt, None)?
+    {
+        ProofCheckReadOnlyOutcome::Passed
+        | ProofCheckReadOnlyOutcome::Skip
+        | ProofCheckReadOnlyOutcome::Shutdown => Ok(None),
+        ProofCheckReadOnlyOutcome::Failed(reason) => Ok(Some(reason)),
+    }
+}
+
+/// Evaluates proof checks (including `command` checks through `command_runner`) outside any
+/// `sessions` or `prompt_state_owner` lock.
+pub fn evaluate_proof_checks_read_only_with_commands(
+    sessions: &SessionStateStore,
+    agents: &AgentServiceStore,
+    session_id: &str,
+    prompt: &PromptQueueItem,
+    command_runner: Option<&dyn crate::session::WorkflowProofCommandRunner>,
+) -> Result<ProofCheckReadOnlyOutcome, DaemonError> {
     let (Some(run_id), Some(node_run_id)) =
         (prompt.workflow_run_id(), prompt.workflow_node_run_id())
     else {
-        return Ok(None);
+        return Ok(ProofCheckReadOnlyOutcome::Passed);
     };
     let snapshot = {
         let session = sessions.get_session(session_id)?;
         let Some(run) = session.workflow_run(run_id) else {
-            return Ok(None);
+            return Ok(ProofCheckReadOnlyOutcome::Passed);
         };
         let Some(node_run) = run.node_runs().iter().find(|node| node.id() == node_run_id) else {
-            return Ok(None);
+            return Ok(ProofCheckReadOnlyOutcome::Passed);
         };
         let node = session
             .workflow(run.workflow_id())
@@ -109,7 +143,7 @@ pub fn evaluate_proof_checks_read_only(
             .map(|node| node.proof_checks().to_vec())
             .unwrap_or_default();
         if checks.is_empty() {
-            return Ok(None);
+            return Ok(ProofCheckReadOnlyOutcome::Passed);
         }
         if !matches!(
             run.status(),
@@ -118,7 +152,12 @@ pub fn evaluate_proof_checks_read_only(
             node_run.status(),
             WorkflowNodeRunStatus::Running | WorkflowNodeRunStatus::Waiting
         ) {
-            return Ok(None);
+            return Ok(ProofCheckReadOnlyOutcome::Skip);
+        }
+        if node_run.proof_check_state().is_some_and(|state| {
+            state.passed && state.last_counted_prompt_id.as_deref() == Some(prompt.id())
+        }) {
+            return Ok(ProofCheckReadOnlyOutcome::Passed);
         }
         let step_label = node.map(|node| node.public_label().to_string());
         if agents
@@ -135,7 +174,7 @@ pub fn evaluate_proof_checks_read_only(
                 node_run_id,
                 Some(state),
             );
-            return Ok(Some(reason));
+            return Ok(ProofCheckReadOnlyOutcome::Failed(reason));
         }
         let run_context = crate::session::WorkflowProofRunContext {
             run_id: run.id().to_string(),
@@ -151,46 +190,77 @@ pub fn evaluate_proof_checks_read_only(
         )
     };
     let (workspace_root, run_context, checks) = snapshot;
-    let evaluation =
-        crate::session::evaluate_node_proof_checks(&workspace_root, &run_context, &checks);
+    let evaluation = crate::session::evaluate_node_proof_checks_with_commands(
+        &workspace_root,
+        &run_context,
+        &checks,
+        command_runner,
+    );
+    if evaluation.interrupted_by_shutdown {
+        return Ok(ProofCheckReadOnlyOutcome::Shutdown);
+    }
     if evaluation.passed {
         let mut sessions_write = sessions.write();
-        if let Ok(session) = sessions_write.get_session(session_id) {
-            if let Some(run) = session.workflow_run(run_id).filter(|run| {
+        let Ok(session) = sessions_write.get_session(session_id) else {
+            return Ok(ProofCheckReadOnlyOutcome::Skip);
+        };
+        let Some(run) = session.workflow_run(run_id).filter(|run| {
+            matches!(
+                run.status(),
+                WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
+            )
+        }) else {
+            return Ok(ProofCheckReadOnlyOutcome::Skip);
+        };
+        let Some(node_run) = run.node_runs().iter().find(|node| {
+            node.id() == node_run_id
+                && matches!(
+                    node.status(),
+                    WorkflowNodeRunStatus::Running | WorkflowNodeRunStatus::Waiting
+                )
+        }) else {
+            return Ok(ProofCheckReadOnlyOutcome::Skip);
+        };
+        let prev_state = node_run.proof_check_state().cloned();
+        let next_state = crate::session::WorkflowNodeProofCheckState {
+            passed: true,
+            outcomes: evaluation.outcomes,
+            best_failed_count: 0,
+            stalled_rounds: prev_state.as_ref().map_or(0, |s| s.stalled_rounds),
+            reminder_count: prev_state.as_ref().map_or(0, |s| s.reminder_count),
+            last_counted_prompt_id: Some(prompt.id().to_string()),
+            evaluated_at_ms: evaluation.evaluated_at_ms,
+        };
+        let _ = sessions_write.set_workflow_node_run_proof_check_state(
+            session_id,
+            run_id,
+            node_run_id,
+            Some(next_state),
+        );
+        return Ok(ProofCheckReadOnlyOutcome::Passed);
+    }
+    let still_active = sessions
+        .with_live_session(session_id, |session| {
+            session.workflow_run(run_id).is_some_and(|run| {
                 matches!(
                     run.status(),
                     WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
-                )
-            }) {
-                if let Some(node_run) = run.node_runs().iter().find(|node| {
+                ) && run.node_runs().iter().any(|node| {
                     node.id() == node_run_id
                         && matches!(
                             node.status(),
                             WorkflowNodeRunStatus::Running | WorkflowNodeRunStatus::Waiting
                         )
-                }) {
-                    let prev_state = node_run.proof_check_state().cloned();
-                    let next_state = crate::session::WorkflowNodeProofCheckState {
-                        passed: true,
-                        outcomes: evaluation.outcomes,
-                        best_failed_count: 0,
-                        stalled_rounds: prev_state.as_ref().map_or(0, |s| s.stalled_rounds),
-                        reminder_count: prev_state.as_ref().map_or(0, |s| s.reminder_count),
-                        last_counted_prompt_id: Some(prompt.id().to_string()),
-                        evaluated_at_ms: evaluation.evaluated_at_ms,
-                    };
-                    let _ = sessions_write.set_workflow_node_run_proof_check_state(
-                        session_id,
-                        run_id,
-                        node_run_id,
-                        Some(next_state),
-                    );
-                }
-            }
-        }
-        return Ok(None);
+                })
+            })
+        })
+        .unwrap_or(false);
+    if !still_active {
+        return Ok(ProofCheckReadOnlyOutcome::Skip);
     }
-    Ok(Some(evaluation.failure_summary()))
+    Ok(ProofCheckReadOnlyOutcome::Failed(
+        evaluation.failure_summary(),
+    ))
 }
 
 /// Evaluates proof checks outside any `sessions` or `prompt_state_owner` lock, then applies the
@@ -202,6 +272,23 @@ pub fn prepare_proof_follow_up(
     durable: &DurableKernelStateStore,
     session_id: &str,
     previous: &PromptQueueItem,
+) -> Result<ProofCheckFollowUpOutcome, DaemonError> {
+    prepare_proof_follow_up_with_commands(
+        sessions, agents, prompts, durable, session_id, previous, None,
+    )
+}
+
+/// Evaluates proof checks (including `command` checks through `command_runner`) outside any
+/// `sessions` or `prompt_state_owner` lock, then applies the durable hold/remind or exhaustion
+/// decision through the same follow-up prompt path.
+pub fn prepare_proof_follow_up_with_commands(
+    sessions: &SessionStateStore,
+    agents: &AgentServiceStore,
+    prompts: &PromptStateOwner,
+    durable: &DurableKernelStateStore,
+    session_id: &str,
+    previous: &PromptQueueItem,
+    command_runner: Option<&dyn crate::session::WorkflowProofCommandRunner>,
 ) -> Result<ProofCheckFollowUpOutcome, DaemonError> {
     let (Some(run_id), Some(node_run_id)) =
         (previous.workflow_run_id(), previous.workflow_node_run_id())
@@ -241,6 +328,11 @@ pub fn prepare_proof_follow_up(
         {
             return Ok(ProofCheckFollowUpOutcome::Skip);
         }
+        if node_run.proof_check_state().is_some_and(|state| {
+            state.passed && state.last_counted_prompt_id.as_deref() == Some(previous.id())
+        }) {
+            return Ok(ProofCheckFollowUpOutcome::Passed);
+        }
         let step_label = node.map(|node| node.public_label().to_string());
         if agents
             .get_agent(previous.target_agent_id())
@@ -272,10 +364,18 @@ pub fn prepare_proof_follow_up(
         )
     };
 
-    // Step 2: Evaluate all proof checks on disk with NO sessions or prompt_state_owner lock held.
+    // Step 2: Evaluate all proof checks on disk (and confined commands) with NO sessions or prompt_state_owner lock held.
     let (workspace_root, run_context, checks) = snapshot;
-    let evaluation =
-        crate::session::evaluate_node_proof_checks(&workspace_root, &run_context, &checks);
+    let evaluation = crate::session::evaluate_node_proof_checks_with_commands(
+        &workspace_root,
+        &run_context,
+        &checks,
+        command_runner,
+    );
+
+    if evaluation.interrupted_by_shutdown {
+        return Ok(ProofCheckFollowUpOutcome::Shutdown);
+    }
 
     // Step 3: Commit the durable state transition under the workflow runtime lock.
     durable.with_workflow_runtime_transition_lock(|| {
@@ -374,13 +474,21 @@ pub fn prepare_proof_follow_up(
             passed: false,
             outcomes: evaluation.outcomes.clone(),
             best_failed_count,
-            stalled_rounds,
-            reminder_count,
+            stalled_rounds: if evaluation.non_retryable {
+                crate::session::MAX_WORKFLOW_PROOF_STALLED_ROUNDS
+            } else {
+                stalled_rounds
+            },
+            reminder_count: if evaluation.non_retryable {
+                prev_state.as_ref().map_or(0, |s| s.reminder_count)
+            } else {
+                reminder_count
+            },
             last_counted_prompt_id: Some(previous.id().to_string()),
             evaluated_at_ms: evaluation.evaluated_at_ms,
         };
 
-        if stalled_rounds >= crate::session::MAX_WORKFLOW_PROOF_STALLED_ROUNDS {
+        if evaluation.non_retryable || stalled_rounds >= crate::session::MAX_WORKFLOW_PROOF_STALLED_ROUNDS {
             sessions.set_workflow_node_run_proof_check_state(
                 session_id,
                 run_id,
