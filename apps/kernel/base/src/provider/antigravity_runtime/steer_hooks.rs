@@ -26,6 +26,7 @@ const CONTINUATION_DIR_NAME: &str = "continuation";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
 const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
 const MODEL_IN_FLIGHT_FILE_NAME: &str = "model-in-flight";
+const YIELD_STOP_READY_FILE_NAME: &str = "yield-stop-ready";
 /// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
 /// a fence that sits longer than the idle-settle grace while a steer arrives directly
 /// came from an earlier mid-turn `Stop`. Kept slightly above `DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE`
@@ -70,10 +71,6 @@ pub struct AntigravitySteerChannel {
     /// Fast-path gate: `false` when no steer has been staged or adopted, so output polling does
     /// zero `readdir`/`read` syscalls on `taken/` in the common case.
     has_staged_steers: AtomicBool,
-    /// Filenames in `taken/` already drained during this kernel process lifetime.
-    /// `taken/*.json` stays on disk until `MarkShown` commits and `remove_taken_steer_receipts`
-    /// unlinks the specific reconciled file, so crash/stop/cancel/restart never drops a receipt.
-    reported_taken: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl AntigravitySteerChannel {
@@ -85,14 +82,13 @@ impl AntigravitySteerChannel {
             .filter(|value| !value.is_empty())?;
         let root = PathBuf::from(dir);
         let owned = is_managed_steer_hook_dir(&root);
-        let has_existing = !scan_receipt_dir(&root.join(TAKEN_DIR_NAME)).is_empty()
+        let has_existing = !read_taken_steer_prompt_ids(&root).is_empty()
             || !scan_receipt_dir(&root.join(PENDING_DIR_NAME)).is_empty();
         Some(Self {
             root,
             owned,
             next_sequence: 0,
             has_staged_steers: AtomicBool::new(has_existing),
-            reported_taken: std::sync::Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -113,7 +109,6 @@ impl AntigravitySteerChannel {
             owned,
             next_sequence,
             has_staged_steers: AtomicBool::new(true),
-            reported_taken: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -122,13 +117,14 @@ impl AntigravitySteerChannel {
         self.clear_stop_allowed();
         self.clear_continuation_paused();
         self.clear_model_in_flight();
-        let has_unreconciled = !scan_receipt_dir(&self.taken_dir()).is_empty();
+        let has_unreconciled = !read_taken_steer_prompt_ids(&self.root).is_empty();
         self.has_staged_steers
             .store(has_unreconciled, Ordering::Release);
     }
 
     pub fn clear_stop_allowed(&self) {
         let _ = fs::remove_file(self.stop_allowed_path());
+        let _ = fs::remove_file(self.yield_stop_ready_path());
     }
 
     pub fn clear_continuation_paused(&self) {
@@ -192,28 +188,15 @@ impl AntigravitySteerChannel {
         self.has_staged_steers.store(true, Ordering::Release);
     }
 
-    /// Returns prompt IDs of steers that Antigravity's hook positively recorded in `taken/`
-    /// right before emitting them to `agy acp`. Does zero filesystem work on turns where no steer
-    /// was staged or adopted, and leaves `taken/*.json` on disk until `MarkShown` commits.
-    /// Once a steer is staged in a turn, `has_staged_steers` stays `true` for the rest of that
-    /// turn (reset only at `begin_turn`) so draining cannot race the hook's
-    /// `pending -> claimed -> unlink -> taken` window.
+    /// Returns prompt IDs of steers positively recorded in `taken/` or `continuation/` on disk.
+    /// Does zero filesystem work on turns where no steer was staged or adopted. Receipts stay on
+    /// disk — and are reported on every subsequent drain — until `MarkShown` commits durably and
+    /// `remove_taken_steer_receipts` unlinks them, so a failed save never silences a receipt.
     pub fn drain_claimed_steer_prompt_ids(&self) -> Vec<String> {
         if !self.has_staged_steers.load(Ordering::Acquire) {
             return Vec::new();
         }
-        let mut reported = self
-            .reported_taken
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let taken = scan_receipt_dir(&self.taken_dir());
-        let mut claimed = Vec::new();
-        for (name, prompt_id) in &taken {
-            if reported.insert(name.clone()) {
-                claimed.push(prompt_id.clone());
-            }
-        }
-        claimed
+        read_taken_steer_prompt_ids(&self.root)
     }
 
     pub fn take_unclaimed_steers(&self) -> Vec<UnclaimedAntigravitySteer> {
@@ -363,10 +346,6 @@ impl AntigravitySteerChannel {
         self.root.join(CLAIMED_DIR_NAME)
     }
 
-    fn taken_dir(&self) -> PathBuf {
-        self.root.join(TAKEN_DIR_NAME)
-    }
-
     fn continuation_dir(&self) -> PathBuf {
         self.root.join(CONTINUATION_DIR_NAME)
     }
@@ -382,12 +361,17 @@ impl AntigravitySteerChannel {
     fn model_in_flight_path(&self) -> PathBuf {
         self.root.join(MODEL_IN_FLIGHT_FILE_NAME)
     }
+
+    fn yield_stop_ready_path(&self) -> PathBuf {
+        self.root.join(YIELD_STOP_READY_FILE_NAME)
+    }
 }
 
 /// Positive-sign check for settling an open yielded Antigravity turn: returns `true` ONLY when
-/// a final idle `Stop` (`fullyIdle != false`, `continuationActive != true`) has positively written
-/// a readable `stop-allowed` marker AND no `model-in-flight` marker exists (fail-closed if
-/// unreadable or missing; `continuation-paused` means Antigravity is NOT idle and never qualifies).
+/// a final idle `Stop` with an explicit `terminationReason` (`fullyIdle != false`,
+/// `continuationActive != true`) has positively written a readable `yield-stop-ready` marker AND
+/// no `model-in-flight` marker exists (fail-closed if unreadable or missing; `continuation-paused`
+/// and legacy `stop-allowed` without `terminationReason` never qualify).
 pub fn antigravity_positive_yield_stop_ready(root: &Path) -> bool {
     if !root.is_dir() {
         return false;
@@ -396,7 +380,7 @@ pub fn antigravity_positive_yield_stop_ready(root: &Path) -> bool {
         Ok(false) => {}
         Ok(true) | Err(_) => return false,
     }
-    fs::read(root.join(STOP_ALLOWED_FILE_NAME)).is_ok()
+    fs::read(root.join(YIELD_STOP_READY_FILE_NAME)).is_ok()
 }
 
 /// Reads all steer `promptId`s positively recorded in `taken/*.json` (by Antigravity's hook) or
@@ -561,6 +545,15 @@ pub fn create_antigravity_steer_hook_root() -> Result<AntigravitySteerHookRoot, 
 
 pub fn cleanup_antigravity_steer_hook_dir(root: &Path) {
     if !is_managed_steer_hook_dir(root) {
+        return;
+    }
+    // Never delete the hook dir while unreconciled `taken/` or `continuation/` receipts remain
+    // (for example on normal run end or graceful stop after the last output poll). Clear only
+    // staged `pending/` and `claimed/` scratch files so post-stop/restart reconciliation can
+    // commit `MarkShown` first.
+    if !read_taken_steer_prompt_ids(root).is_empty() {
+        clear_directory_files(&root.join(PENDING_DIR_NAME));
+        clear_directory_files(&root.join(CLAIMED_DIR_NAME));
         return;
     }
     let _ = fs::remove_dir_all(root);

@@ -118,6 +118,11 @@ impl KernelRuntimeState {
             .ok_or_else(|| DaemonError::AgentNotFound {
                 agent_id: "provider run has no agent".to_string(),
             })?;
+        if crate::provider::canonical_provider_family(provider_run.provider())
+            == Some("antigravity")
+        {
+            self.reconcile_taken_antigravity_steers_for_agent(session_id, &agent_id);
+        }
         if owned
             .provider_store
             .get_run_for_agent(session_id, &agent_id)

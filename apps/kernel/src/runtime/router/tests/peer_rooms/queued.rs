@@ -2128,6 +2128,13 @@ fn row3369_antigravity_taken_steer_survives_cold_restart_without_duplicate() {
                 }
                 seqs.push(sent.sequence);
             }
+            // Simulate graceful stop / terminate trying to clean up the hook dir while taken/ and
+            // continuation/ still hold unreconciled receipts: the folder and receipts MUST survive.
+            crate::provider::cleanup_antigravity_steer_hook_dir(hook_dir.path());
+            assert!(
+                !crate::provider::read_taken_steer_prompt_ids(hook_dir.path()).is_empty(),
+                "graceful stop cleanup must not delete unreconciled taken/ or continuation/ receipts"
+            );
             (
                 home,
                 peer_room,
@@ -2139,7 +2146,7 @@ fn row3369_antigravity_taken_steer_survives_cold_restart_without_duplicate() {
                 seqs[1],
                 seqs[2],
             )
-            // app1 drops here: simulates hard kernel stop between receipt write and MarkShown.
+            // app1 drops here: simulates kernel stop between receipt write and MarkShown.
         };
 
         // Boot a brand-new DaemonApp #2 from the saved SQLite state (empty provider_store!).
@@ -2563,9 +2570,9 @@ fn row2987_antigravity_yielded_turn_settles_only_on_positive_stop_and_protects_s
         );
 
         // 2. Hook killed between PreInvocation and PostInvocation (model-in-flight present):
-        // stays undisturbed even if a stale stop-allowed exists.
+        // stays undisturbed even if a stale yield-stop-ready exists.
         std::fs::write(hook_dir.path().join("model-in-flight"), "1").unwrap();
-        std::fs::write(hook_dir.path().join("stop-allowed"), "1").unwrap();
+        std::fs::write(hook_dir.path().join("yield-stop-ready"), "1").unwrap();
         assert_eq!(
             runtime
                 .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
@@ -2575,24 +2582,25 @@ fn row2987_antigravity_yielded_turn_settles_only_on_positive_stop_and_protects_s
             "model-in-flight left by a killed hook must keep the yielded turn undisturbed"
         );
         std::fs::remove_file(hook_dir.path().join("model-in-flight")).unwrap();
-        std::fs::remove_file(hook_dir.path().join("stop-allowed")).unwrap();
+        std::fs::remove_file(hook_dir.path().join("yield-stop-ready")).unwrap();
 
-        // 3a. `continuation-paused` (fullyIdle=false) means Antigravity is NOT idle -> undisturbed
-        // even with zero tracked tools.
+        // 3a. `continuation-paused` (fullyIdle=false) AND bare `stop-allowed` (Stop missing
+        // terminationReason) must never settle an open yielded turn.
         std::fs::write(hook_dir.path().join("continuation-paused"), "1").unwrap();
+        std::fs::write(hook_dir.path().join("stop-allowed"), "1").unwrap();
         assert_eq!(
             runtime
                 .settle_open_yielded_turn_if_ready(&peer_room, &peer_id)
                 .await
                 .unwrap(),
             YieldedTurnSettle::NotYielded,
-            "continuation-paused alone must never settle an open yielded turn"
+            "continuation-paused or bare stop-allowed without yield-stop-ready must never settle"
         );
         std::fs::remove_file(hook_dir.path().join("continuation-paused")).unwrap();
 
         // 3b. Background build or sub-agent in active_background_tools: stays undisturbed even
-        // when stop-allowed is on disk.
-        std::fs::write(hook_dir.path().join("stop-allowed"), "1").unwrap();
+        // when yield-stop-ready is on disk.
+        std::fs::write(hook_dir.path().join("yield-stop-ready"), "1").unwrap();
         {
             let mut activity = runtime.owned.prompt_activity.write();
             let entry = activity.entry(initial_run_id.clone()).or_default();
@@ -2825,6 +2833,7 @@ fn row2987_yielded_claude_turn_with_open_tool_steers_urgent_message_directly() {
         let peer_room = rooms.peer_room.clone();
         let hook_dir = crate::test_support::TestTempDir::new("row2987-claude-noop");
         std::fs::write(hook_dir.path().join("stop-allowed"), "1").unwrap();
+        std::fs::write(hook_dir.path().join("yield-stop-ready"), "1").unwrap();
 
         let now = crate::session::unix_epoch_ms();
         let old_ms = now.saturating_sub(300_000);

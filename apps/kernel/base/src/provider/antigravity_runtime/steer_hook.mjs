@@ -17,6 +17,7 @@ const takenDir = join(hookRoot, "taken");
 const stopAllowedPath = join(hookRoot, "stop-allowed");
 const continuationPausedPath = join(hookRoot, "continuation-paused");
 const modelInFlightPath = join(hookRoot, "model-in-flight");
+const yieldStopReadyPath = join(hookRoot, "yield-stop-ready");
 
 function readInput() {
   try {
@@ -172,6 +173,14 @@ function clearModelInFlight() {
   }
 }
 
+function clearYieldStopReady() {
+  try {
+    unlinkSync(yieldStopReadyPath);
+  } catch {
+    // Marker file was not present or was already cleared.
+  }
+}
+
 const input = readInput();
 const eventName =
   typeof input.hookEventName === "string" ? input.hookEventName : "";
@@ -180,6 +189,7 @@ if (eventName === "PreInvocation") {
   markModelInFlight();
   clearStopAllowed();
   clearContinuationPaused();
+  clearYieldStopReady();
   const claimed = claimPendingSteers();
   const steps = buildInjectSteps(claimed);
   if (steps.length > 0) {
@@ -190,6 +200,7 @@ if (eventName === "PreInvocation") {
   clearModelInFlight();
   clearStopAllowed();
   clearContinuationPaused();
+  clearYieldStopReady();
   const claimed = claimPendingSteers();
   const steps = buildInjectSteps(claimed);
   if (steps.length > 0) {
@@ -202,8 +213,15 @@ if (eventName === "PreInvocation") {
   );
 } else if (eventName === "Stop") {
   const hasTerminationReason = typeof input.terminationReason === "string";
-  const canContinue =
-    !hasTerminationReason || input.terminationReason === "NO_TOOL_CALL";
+  if (hasTerminationReason) {
+    clearModelInFlight();
+  }
+  const canContinue = input.terminationReason === "NO_TOOL_CALL";
+  // Antigravity fires Stop with fullyIdle=false (or continuationActive=true)
+  // when pausing mid-turn for background tasks/timers/subagents within the same
+  // session/prompt turn; only a final idle Stop should raise stop-allowed.
+  const isFinalStop =
+    input.fullyIdle !== false && input.continuationActive !== true;
   if (canContinue) {
     const claimed = claimPendingSteers();
     const reason = formatStopReason(claimed);
@@ -211,25 +229,15 @@ if (eventName === "PreInvocation") {
       recordTakenSteers(claimed);
       clearStopAllowed();
       clearContinuationPaused();
+      clearYieldStopReady();
       emit({ decision: "continue", reason });
       process.exit(0);
     }
   }
-  // Other Antigravity versions may omit terminationReason; fall back to main's
-  // behaviour without publishing a positive stop sign when required fields are absent.
-  if (!hasTerminationReason) {
-    emit({ decision: "allow" });
-    process.exit(0);
-  }
-  clearModelInFlight();
-  // Antigravity fires Stop with fullyIdle=false (or continuationActive=true)
-  // when pausing mid-turn for background tasks/timers/subagents within the same
-  // session/prompt turn; only a final idle Stop should raise stop-allowed.
-  const isFinalStop =
-    input.fullyIdle !== false && input.continuationActive !== true;
 
   if (!isFinalStop) {
     clearStopAllowed();
+    clearYieldStopReady();
     // Publish continuation-paused before a final pending re-check so the kernel
     // knows model generation ended and only an internal background task/timer
     // keeps session/prompt open.
@@ -267,8 +275,20 @@ if (eventName === "PreInvocation") {
     if (lateReason.length > 0) {
       recordTakenSteers(lateClaimed);
       clearStopAllowed();
+      clearYieldStopReady();
       emit({ decision: "continue", reason: lateReason });
       process.exit(0);
+    }
+  }
+
+  // Dedicated positive sign for yielded-turn settlement: written ONLY when
+  // terminationReason was explicitly present on a final idle Stop, leaving
+  // main's stop-allowed idle-settle behaviour intact when terminationReason is absent.
+  if (hasTerminationReason) {
+    try {
+      writeFileSync(yieldStopReadyPath, "1");
+    } catch {
+      // Hook directory was removed during shutdown.
     }
   }
 

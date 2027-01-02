@@ -4438,10 +4438,10 @@ for raw in sys.stdin:
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(completed_case2, "case 2 should finish cleanly");
-        assert_eq!(
-            claimed_case2,
-            vec!["steer-cont-ok".to_string()],
-            "continuation that emitted real output must claim its steer prompt_id exactly once"
+        assert!(
+            !claimed_case2.is_empty()
+                && claimed_case2.iter().all(|id| id == "steer-cont-ok"),
+            "continuation that emitted real output must keep reporting its steer prompt_id until MarkShown removes the receipt: {claimed_case2:?}"
         );
         assert_eq!(
             super::read_taken_steer_prompt_ids(&hook_root),
@@ -4524,45 +4524,53 @@ for raw in sys.stdin:
         assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
 
         // Hook killed between PreInvocation and PostInvocation: model-in-flight remains on disk
-        // and blocks positive readiness even if a stale stop-allowed exists.
-        fs::write(hook_root.join("stop-allowed"), "1").expect("write stale stop-allowed");
+        // and blocks positive readiness even if a stale yield-stop-ready exists.
+        fs::write(hook_root.join("yield-stop-ready"), "1").expect("write stale yield-stop-ready");
         assert!(
             !super::antigravity_positive_yield_stop_ready(&hook_root),
-            "model-in-flight must block readiness even if stop-allowed exists"
+            "model-in-flight must block readiness even if yield-stop-ready exists"
         );
-        let _ = fs::remove_file(hook_root.join("stop-allowed"));
+        let _ = fs::remove_file(hook_root.join("yield-stop-ready"));
 
-        // Stop without terminationReason: behaves like main (still claims pending steers, never
-        // clears model-in-flight or publishes stop-allowed / continuation-paused).
+        // Stop without terminationReason: exact main behaviour — claims NOTHING (pending steer
+        // stays pending), answers allow, STILL writes stop-allowed (so main's idle-settle still
+        // works), and does NOT clear model-in-flight or write yield-stop-ready.
+        let pending_path = hook_root.join("pending").join("00000000000000000001.json");
         fs::write(
-            hook_root.join("pending").join("00000000000000000001.json"),
+            &pending_path,
             serde_json::json!({"userMessage": "steer without term reason", "promptId": "p-no-tr"})
                 .to_string(),
         )
         .expect("stage pending steer");
-        let stop_with_steer = invoke_hook(serde_json::json!({
-            "hookEventName": "Stop"
-        }));
-        assert_eq!(stop_with_steer["decision"], "continue");
-        assert!(stop_with_steer["reason"]
-            .as_str()
-            .unwrap()
-            .contains("steer without term reason"));
-        assert!(hook_root.join("model-in-flight").is_file());
-        assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
-
         let stop_no_reason = invoke_hook(serde_json::json!({
             "hookEventName": "Stop"
         }));
-        assert_eq!(stop_no_reason, serde_json::json!({ "decision": "allow" }));
+        assert_eq!(
+            stop_no_reason,
+            serde_json::json!({ "decision": "allow" }),
+            "Stop missing terminationReason must match main: claim nothing and answer allow"
+        );
+        assert!(
+            pending_path.is_file(),
+            "Stop missing terminationReason must leave pending steers unclaimed like main"
+        );
+        assert!(
+            hook_root.join("stop-allowed").is_file(),
+            "Stop missing terminationReason must still write stop-allowed so main's idle-settle runs"
+        );
+        assert!(
+            !hook_root.join("yield-stop-ready").exists(),
+            "Stop missing terminationReason must NOT write yield-stop-ready"
+        );
         assert!(
             hook_root.join("model-in-flight").is_file(),
             "Stop missing terminationReason must not clear model-in-flight"
         );
         assert!(
             !super::antigravity_positive_yield_stop_ready(&hook_root),
-            "Stop missing terminationReason must not publish a positive stop sign"
+            "Stop missing terminationReason must not publish a positive yield-stop sign"
         );
+        let _ = fs::remove_file(&pending_path);
 
         // PostInvocation clears model-in-flight, but without Stop it is still not ready.
         assert_eq!(
@@ -4590,7 +4598,7 @@ for raw in sys.stdin:
             "continuation-paused means Antigravity is not idle and must never trigger settlement"
         );
 
-        // Stop(NO_TOOL_CALL, fullyIdle: true) -> writes stop-allowed -> ready.
+        // Stop(NO_TOOL_CALL, fullyIdle: true) -> writes both stop-allowed and yield-stop-ready -> ready.
         assert_eq!(
             invoke_hook(serde_json::json!({
                 "hookEventName": "Stop",
@@ -4600,17 +4608,56 @@ for raw in sys.stdin:
             serde_json::json!({ "decision": "allow" })
         );
         assert!(hook_root.join("stop-allowed").is_file());
+        assert!(hook_root.join("yield-stop-ready").is_file());
         assert!(super::antigravity_positive_yield_stop_ready(&hook_root));
 
         // Unreadable marker (directory in place of file so fs::read fails even as root) -> false.
         let _ = fs::remove_file(hook_root.join("stop-allowed"));
         let _ = fs::remove_file(hook_root.join("continuation-paused"));
-        fs::create_dir(hook_root.join("stop-allowed")).expect("create unreadable marker dir");
+        let _ = fs::remove_file(hook_root.join("yield-stop-ready"));
+        fs::create_dir(hook_root.join("yield-stop-ready")).expect("create unreadable marker dir");
         assert!(
             !super::antigravity_positive_yield_stop_ready(&hook_root),
-            "unreadable stop marker must fail closed"
+            "unreadable yield-stop-ready marker must fail closed"
         );
-        let _ = fs::remove_dir(hook_root.join("stop-allowed"));
+        let _ = fs::remove_dir(hook_root.join("yield-stop-ready"));
+
+        // Receipt retry + graceful-stop preservation: drain_claimed_steer_prompt_ids keeps
+        // reporting an uncommitted taken/ receipt on every poll (if MarkShown failed or was
+        // skipped), and cleanup_antigravity_steer_hook_dir (called on normal run end and graceful
+        // stop) preserves the folder and receipt until remove_taken_steer_receipts commits.
+        fs::write(
+            hook_root.join("taken").join("00000000000000000007.json"),
+            serde_json::json!({"promptId": "p-retry-after-fail"}).to_string(),
+        )
+        .expect("write taken receipt");
+        let channel = super::steer_hooks::AntigravitySteerChannel::from_env(&launch.pty_env)
+            .expect("channel from env");
+        assert_eq!(
+            channel.drain_claimed_steer_prompt_ids(),
+            vec!["p-retry-after-fail".to_string()]
+        );
+        assert_eq!(
+            channel.drain_claimed_steer_prompt_ids(),
+            vec!["p-retry-after-fail".to_string()],
+            "uncommitted receipt must be reported again on the next poll until MarkShown removes it"
+        );
+        super::cleanup_antigravity_steer_hook_dir(&hook_root);
+        assert!(
+            hook_root.is_dir(),
+            "cleanup_antigravity_steer_hook_dir on graceful stop must preserve dir with unreconciled receipts"
+        );
+        assert_eq!(
+            super::read_taken_steer_prompt_ids(&hook_root),
+            vec!["p-retry-after-fail".to_string()]
+        );
+        super::remove_taken_steer_receipts(&hook_root, &["p-retry-after-fail".to_string()]);
+        assert!(channel.drain_claimed_steer_prompt_ids().is_empty());
+        drop(channel);
+        assert!(
+            !hook_root.exists(),
+            "once all receipts are reconciled, dropping the channel cleans up the hook dir"
+        );
         drop(hook_root_guard);
     }
 
