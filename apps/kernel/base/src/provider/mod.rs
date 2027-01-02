@@ -118,8 +118,9 @@ pub use antigravity::{
     resolve_antigravity_executable, shutdown_antigravity_account_catalogs,
 };
 pub use antigravity_runtime::{
-    cleanup_antigravity_steer_hook_dir, read_taken_steer_prompt_ids, remove_taken_steer_receipts,
-    AntigravityRuntimeState, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    antigravity_positive_yield_stop_ready, cleanup_antigravity_steer_hook_dir,
+    read_taken_steer_prompt_ids, remove_taken_steer_receipts, AntigravityRuntimeState,
+    ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 #[cfg(unix)]
 pub use antigravity_runtime::{hand_over_antigravity_runtime, AntigravityHandover};

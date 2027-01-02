@@ -25,6 +25,7 @@ const TAKEN_DIR_NAME: &str = "taken";
 const CONTINUATION_DIR_NAME: &str = "continuation";
 const STOP_ALLOWED_FILE_NAME: &str = "stop-allowed";
 const CONTINUATION_PAUSED_FILE_NAME: &str = "continuation-paused";
+const MODEL_IN_FLIGHT_FILE_NAME: &str = "model-in-flight";
 /// A real final `Stop` delivers the JSON-RPC `session/prompt` response in milliseconds;
 /// a fence that sits longer than the idle-settle grace while a steer arrives directly
 /// came from an earlier mid-turn `Stop`. Kept slightly above `DEFAULT_ANTIGRAVITY_IDLE_SETTLE_GRACE`
@@ -120,6 +121,7 @@ impl AntigravitySteerChannel {
         self.clear_pending();
         self.clear_stop_allowed();
         self.clear_continuation_paused();
+        self.clear_model_in_flight();
         let has_unreconciled = !scan_receipt_dir(&self.taken_dir()).is_empty();
         self.has_staged_steers
             .store(has_unreconciled, Ordering::Release);
@@ -131,6 +133,10 @@ impl AntigravitySteerChannel {
 
     pub fn clear_continuation_paused(&self) {
         let _ = fs::remove_file(self.continuation_paused_path());
+    }
+
+    pub fn clear_model_in_flight(&self) {
+        let _ = fs::remove_file(self.model_in_flight_path());
     }
 
     pub fn stop_allowed_age(&self) -> Option<Duration> {
@@ -372,6 +378,25 @@ impl AntigravitySteerChannel {
     fn continuation_paused_path(&self) -> PathBuf {
         self.root.join(CONTINUATION_PAUSED_FILE_NAME)
     }
+
+    fn model_in_flight_path(&self) -> PathBuf {
+        self.root.join(MODEL_IN_FLIGHT_FILE_NAME)
+    }
+}
+
+/// Positive-sign check for settling an open yielded Antigravity turn: returns `true` ONLY when
+/// `Stop` has positively written a readable `stop-allowed` or `continuation-paused` marker AND
+/// no `model-in-flight` marker exists (fail-closed if unreadable or missing).
+pub fn antigravity_positive_yield_stop_ready(root: &Path) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    match root.join(MODEL_IN_FLIGHT_FILE_NAME).try_exists() {
+        Ok(false) => {}
+        Ok(true) | Err(_) => return false,
+    }
+    fs::read(root.join(STOP_ALLOWED_FILE_NAME)).is_ok()
+        || fs::read(root.join(CONTINUATION_PAUSED_FILE_NAME)).is_ok()
 }
 
 /// Reads all steer `promptId`s positively recorded in `taken/*.json` (by Antigravity's hook) or

@@ -150,7 +150,249 @@ fn wake_disposition(
     }
     WakeDisposition::Deliver
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YieldedTurnSettle {
+    NotYielded,
+    Deferred,
+    Settled,
+}
+
 impl KernelRuntimeState {
+    /// Schedules at most ONE single-shot follow-up check per `(room, agent)` when the provider
+    /// lane was transiently contended. Never chains or spawns a second timer while one is pending.
+    fn schedule_single_yielded_turn_settle_check(
+        &self,
+        room: &str,
+        agent: &str,
+        delay: std::time::Duration,
+    ) {
+        let key = (room.to_owned(), agent.to_owned());
+        {
+            let mut active = self
+                .owned
+                .yielded_turn_settle_timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !active.insert(key.clone()) {
+                return;
+            }
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            {
+                let mut active = state
+                    .owned
+                    .yielded_turn_settle_timers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                active.remove(&key);
+            }
+            if state.is_shutting_down() {
+                return;
+            }
+            if matches!(
+                state
+                    .settle_open_yielded_turn_if_ready(&key.0, &key.1)
+                    .await,
+                Ok(YieldedTurnSettle::Settled)
+            ) {
+                let _ = Box::pin(state.deliver_agent_inbox(&key.0, &key.1)).await;
+                let _ = state.owned.session_snapshot(&key.0);
+            }
+        });
+    }
+
+    /// Whether `agent` currently has a pending wake or urgent message waiting to be delivered.
+    pub fn agent_has_deliverable_inbox_work(
+        &self,
+        room: &str,
+        agent: &str,
+        tasks: &[ledger::AgentTaskExecution],
+    ) -> Result<bool, DaemonError> {
+        Ok(self
+            .owned
+            .durable_state_store
+            .agent_urgent_delivery_front(room, agent)?
+            .is_some()
+            || self
+                .owned
+                .durable_state_store
+                .agent_work_delivery_front(room, agent, None)?
+                .is_some_and(|front| {
+                    front.state == "pending"
+                        && ((front.kind == "message" && front.urgent)
+                            || (front.kind != "message"
+                                && matches!(
+                                    wake_disposition(&front, tasks),
+                                    WakeDisposition::Deliver
+                                )))
+                }))
+    }
+
+    /// Row 2987 (second half), Antigravity ONLY: when an Antigravity agent already committed
+    /// `chariox.events.yield` (`Working` + `task.wait.is_some()`), settle the lingering turn ONLY
+    /// on a positive provider sign (`Stop` wrote readable `stop-allowed` or `continuation-paused`,
+    /// `model-in-flight` is absent, zero foreground tools, zero `active_background_tools`, and zero
+    /// in-flight Chariox runtime tool calls — rechecked after taking the lane and pumping output).
+    /// Never uses a silence timeout; if the sign is missing/unreadable or any work is active,
+    /// returns `NotYielded` so behaviour matches `main` (and non-Antigravity providers are untouched).
+    pub async fn settle_open_yielded_turn_if_ready(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<YieldedTurnSettle, DaemonError> {
+        let target = self.owned.agent_store.get_agent(agent)?;
+        if target.archived() || target.remote_execution().is_some() {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        let session = self.owned.session_store.get_session(room)?;
+        let Some(active) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+            .filter(|prompt| {
+                prompt.status() == crate::session::PromptStatus::Running
+                    && !prompt.is_external()
+                    && prompt.prompt_origin() != crate::session::PromptOrigin::CompletionCheck
+                    && !prompt.delivery_pending()
+            })
+        else {
+            return Ok(YieldedTurnSettle::NotYielded);
+        };
+        let tasks = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?;
+        let active_yielded = tasks.iter().any(|task| {
+            task.state == ExecutionState::Working
+                && task.prompt_id == active.id()
+                && task.wait.is_some()
+        });
+        if !active_yielded {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        let Some(run) = self.owned.provider_store.get_run_for_agent(room, agent) else {
+            return Ok(YieldedTurnSettle::NotYielded);
+        };
+        // Only Antigravity; Claude, Codex, and OpenCode behave identically to main.
+        if crate::provider::canonical_provider_family(run.provider()) != Some("antigravity") {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        let Some(hook_dir) = run
+            .process_environment()
+            .get(crate::provider::ANTIGRAVITY_STEER_HOOK_DIR_ENV)
+            .filter(|value| !value.trim().is_empty())
+            .cloned()
+        else {
+            return Ok(YieldedTurnSettle::NotYielded);
+        };
+        let has_in_flight_activity = |run_id: &str| {
+            self.owned
+                .prompt_activity
+                .read()
+                .get(run_id)
+                .is_some_and(|state| {
+                    !state.active_tools.is_empty() || !state.active_background_tools.is_empty()
+                })
+                || self.owned.runtime_tool_call_activity.active_count(run_id) > 0
+        };
+        if has_in_flight_activity(run.id())
+            || !crate::provider::antigravity_positive_yield_stop_ready(std::path::Path::new(
+                &hook_dir,
+            ))
+        {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        let initial_last_output_ms = run.last_output_at_ms();
+        let Ok(_lane) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            self.provider_runtime_lanes.acquire(run.id()),
+        )
+        .await
+        else {
+            self.schedule_single_yielded_turn_settle_check(
+                room,
+                agent,
+                std::time::Duration::from_secs(1),
+            );
+            return Ok(YieldedTurnSettle::Deferred);
+        };
+        let has_managed_process = self
+            .owned
+            .provider_process_tracking
+            .read()
+            .run_processes
+            .contains_key(run.id());
+        if has_managed_process && run.state() != crate::provider::ProviderRunState::Ended {
+            let recipients = self
+                .owned
+                .attachment_store
+                .list_session_attachment_ids(room);
+            let _ = self
+                .pump_owned_provider_output(room, run.id(), recipients, false)
+                .await;
+        }
+        let session = self.owned.session_store.get_session(room)?;
+        let Some(current) = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent)
+        else {
+            return Ok(YieldedTurnSettle::Settled);
+        };
+        if current.id() != active.id() || current.status() != crate::session::PromptStatus::Running
+        {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        let Some(refreshed_run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(room, agent)
+            .filter(|current_run| current_run.id() == run.id())
+        else {
+            return Ok(YieldedTurnSettle::NotYielded);
+        };
+        let still_yielded = self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(room), Some(agent))?
+            .iter()
+            .any(|task| {
+                task.state == ExecutionState::Working
+                    && task.prompt_id == active.id()
+                    && task.wait.is_some()
+            });
+        if !still_yielded {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        // Recheck all positive stop conditions and fresh output after acquiring the lane and
+        // draining output.
+        if has_in_flight_activity(refreshed_run.id())
+            || refreshed_run.last_output_at_ms() > initial_last_output_ms
+            || !crate::provider::antigravity_positive_yield_stop_ready(std::path::Path::new(
+                &hook_dir,
+            ))
+        {
+            return Ok(YieldedTurnSettle::NotYielded);
+        }
+        // Reconcile any positive `taken/` or `continuation/` steers before retiring the run.
+        self.reconcile_taken_antigravity_steers_for_agent(room, agent);
+        crate::logging::warn_with_fields(
+            "runtime.agent_inbox",
+            "settling open yielded Antigravity turn on positive Stop sign so wakes and urgent messages can proceed",
+            serde_json::json!({
+                "session_id": room,
+                "agent_id": agent,
+                "provider_run_id": refreshed_run.id(),
+                "prompt_id": active.id(),
+            }),
+        );
+        self.settle_owned_provider_prompt_retiring_run(room, refreshed_run.id())
+            .await?;
+        Ok(YieldedTurnSettle::Settled)
+    }
+
     /// A delivery waits for the person only while the agent's start waits on the Vault unlock
     /// card. Any open card of the agent held every delivery of it, also one whose attempt was
     /// lost, which then sat `submitting` until a restart (row 746).
@@ -438,6 +680,26 @@ impl KernelRuntimeState {
                     return Ok(InboxDeliveryOutcome::Settled);
                 }
                 self.defer_unrelated_sudo_event(room, agent, work)?;
+            }
+            // Row 2987 (second half), Antigravity ONLY: if the active turn already committed
+            // `chariox.events.yield` and Antigravity's Stop hook positively signalled it is idle
+            // with zero tools/background tasks/model-in-flight, settle it cleanly to Waiting so
+            // the agent's own wake or an urgent message starts its next turn.
+            if let Some(active_prompt) = active.as_ref().filter(|_| !leased && work.is_none()) {
+                let active_yielded = tasks.iter().any(|task| {
+                    task.state == ExecutionState::Working
+                        && task.prompt_id == active_prompt.id()
+                        && task.wait.is_some()
+                });
+                if active_yielded && self.agent_has_deliverable_inbox_work(room, agent, &tasks)? {
+                    match self.settle_open_yielded_turn_if_ready(room, agent).await? {
+                        YieldedTurnSettle::Settled => continue,
+                        YieldedTurnSettle::Deferred => {
+                            return Ok(InboxDeliveryOutcome::HandedOff);
+                        }
+                        YieldedTurnSettle::NotYielded => {}
+                    }
+                }
             }
             let event = loop {
                 let front = if active.is_some() {

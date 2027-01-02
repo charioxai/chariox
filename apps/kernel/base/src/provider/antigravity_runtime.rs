@@ -20,9 +20,9 @@ pub use lifecycle::{
 };
 pub use state::{AntigravityRunSelection, AntigravityRuntimeBinding, AntigravityRuntimeState};
 pub use steer_hooks::{
-    attach_antigravity_steer_hooks, cleanup_antigravity_steer_hook_dir,
-    read_taken_steer_prompt_ids, remove_taken_steer_receipts, strip_antigravity_steer_hook_args,
-    ANTIGRAVITY_STEER_HOOK_DIR_ENV,
+    antigravity_positive_yield_stop_ready, attach_antigravity_steer_hooks,
+    cleanup_antigravity_steer_hook_dir, read_taken_steer_prompt_ids, remove_taken_steer_receipts,
+    strip_antigravity_steer_hook_args, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
 
 #[cfg(test)]
@@ -4450,6 +4450,165 @@ for raw in sys.stdin:
         );
         super::remove_taken_steer_receipts(&hook_root, &["steer-cont-ok".to_string()]);
         drop(binding);
+    }
+
+    /// Row 2987: positive yield-stop sign (`steer_hook.mjs` + `antigravity_positive_yield_stop_ready`)
+    /// is strictly fail-closed:
+    /// - `PreInvocation` writes `model-in-flight` -> never ready;
+    /// - hook killed between `PreInvocation` and `PostInvocation` leaves `model-in-flight` -> never ready;
+    /// - `PostInvocation` clears `model-in-flight` without writing a Stop marker -> never ready;
+    /// - `Stop` missing `terminationReason` still claims pending steers like `main` and never writes a
+    ///   positive stop marker -> never ready;
+    /// - `Stop(NO_TOOL_CALL)` with `fullyIdle: true` (`stop-allowed`) or `fullyIdle: false`
+    ///   (`continuation-paused`) clears `model-in-flight` and makes `antigravity_positive_yield_stop_ready`
+    ///   return `true`;
+    /// - unreadable marker (e.g. replaced with a directory) fails closed (`false`).
+    #[test]
+    fn row2987_positive_yield_stop_hook_and_fail_closed_cases() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut launch = crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
+            process_label: "antigravity-yield-stop-hook-test".to_string(),
+            pty_target: None,
+            pty_program: Some("agy".to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: None,
+            structured_endpoint: None,
+        };
+        let hook_root_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("steer hook root");
+        let hook_root = hook_root_guard.path().to_path_buf();
+        let hook_script = hook_root.join(".agents").join("chariox-steer-hook.mjs");
+
+        let invoke_hook = |payload: serde_json::Value| -> serde_json::Value {
+            let mut child = Command::new("node")
+                .arg(&hook_script)
+                .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn steer_hook.mjs");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(payload.to_string().as_bytes())
+                .expect("write hook payload");
+            let output = child.wait_with_output().expect("wait hook");
+            assert!(
+                output.status.success(),
+                "steer_hook.mjs failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice(&output.stdout).expect("parse hook stdout")
+        };
+
+        // Initially no Stop marker -> false.
+        assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // PreInvocation writes model-in-flight (and clears any prior stop markers).
+        assert_eq!(
+            invoke_hook(serde_json::json!({
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0
+            })),
+            serde_json::json!({})
+        );
+        assert!(hook_root.join("model-in-flight").is_file());
+        assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // Hook killed between PreInvocation and PostInvocation: model-in-flight remains on disk
+        // and blocks positive readiness even if a stale stop-allowed exists.
+        fs::write(hook_root.join("stop-allowed"), "1").expect("write stale stop-allowed");
+        assert!(
+            !super::antigravity_positive_yield_stop_ready(&hook_root),
+            "model-in-flight must block readiness even if stop-allowed exists"
+        );
+        let _ = fs::remove_file(hook_root.join("stop-allowed"));
+
+        // Stop without terminationReason: behaves like main (still claims pending steers, never
+        // clears model-in-flight or publishes stop-allowed / continuation-paused).
+        fs::write(
+            hook_root.join("pending").join("00000000000000000001.json"),
+            serde_json::json!({"userMessage": "steer without term reason", "promptId": "p-no-tr"})
+                .to_string(),
+        )
+        .expect("stage pending steer");
+        let stop_with_steer = invoke_hook(serde_json::json!({
+            "hookEventName": "Stop"
+        }));
+        assert_eq!(stop_with_steer["decision"], "continue");
+        assert!(stop_with_steer["reason"]
+            .as_str()
+            .unwrap()
+            .contains("steer without term reason"));
+        assert!(hook_root.join("model-in-flight").is_file());
+        assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        let stop_no_reason = invoke_hook(serde_json::json!({
+            "hookEventName": "Stop"
+        }));
+        assert_eq!(stop_no_reason, serde_json::json!({ "decision": "allow" }));
+        assert!(
+            hook_root.join("model-in-flight").is_file(),
+            "Stop missing terminationReason must not clear model-in-flight"
+        );
+        assert!(
+            !super::antigravity_positive_yield_stop_ready(&hook_root),
+            "Stop missing terminationReason must not publish a positive stop sign"
+        );
+
+        // PostInvocation clears model-in-flight, but without Stop it is still not ready.
+        assert_eq!(
+            invoke_hook(serde_json::json!({
+                "hookEventName": "PostInvocation",
+                "invocationNum": 0
+            })),
+            serde_json::json!({})
+        );
+        assert!(!hook_root.join("model-in-flight").exists());
+        assert!(!super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // Stop(NO_TOOL_CALL, fullyIdle: false) -> writes continuation-paused -> ready.
+        assert_eq!(
+            invoke_hook(serde_json::json!({
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            })),
+            serde_json::json!({ "decision": "allow" })
+        );
+        assert!(hook_root.join("continuation-paused").is_file());
+        assert!(super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // Stop(NO_TOOL_CALL, fullyIdle: true) -> writes stop-allowed -> ready.
+        assert_eq!(
+            invoke_hook(serde_json::json!({
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            })),
+            serde_json::json!({ "decision": "allow" })
+        );
+        assert!(hook_root.join("stop-allowed").is_file());
+        assert!(super::antigravity_positive_yield_stop_ready(&hook_root));
+
+        // Unreadable marker (directory in place of file so fs::read fails even as root) -> false.
+        let _ = fs::remove_file(hook_root.join("stop-allowed"));
+        let _ = fs::remove_file(hook_root.join("continuation-paused"));
+        fs::create_dir(hook_root.join("stop-allowed")).expect("create unreadable marker dir");
+        assert!(
+            !super::antigravity_positive_yield_stop_ready(&hook_root),
+            "unreadable stop marker must fail closed"
+        );
+        let _ = fs::remove_dir(hook_root.join("stop-allowed"));
+        drop(hook_root_guard);
     }
 
     /// Row 2987: an urgent steer enqueued while Antigravity is paused on a background command

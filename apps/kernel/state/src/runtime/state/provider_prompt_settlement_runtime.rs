@@ -32,6 +32,7 @@ impl KernelRuntimeState {
                 prompt_completed,
                 saw_settlement_blocking_activity,
                 force,
+                false,
             )
             .await;
         let refused_write = matches!(
@@ -62,6 +63,19 @@ impl KernelRuntimeState {
         settled
     }
 
+    /// Settles an active turn cleanly as completed (`cancelled: false`) and retires its lingering
+    /// provider run before any next turn starts, preserving resume state. Used when Antigravity
+    /// leaves a turn open after the agent already called `chariox.events.yield` and `Stop`
+    /// positively signalled idle.
+    pub async fn settle_owned_provider_prompt_retiring_run(
+        &self,
+        session_id: &str,
+        provider_run_id: &str,
+    ) -> Result<crate::app::ProviderRunExitSessionSummary, DaemonError> {
+        self.settle_owned_provider_prompt_once(session_id, provider_run_id, true, false, true, true)
+            .await
+    }
+
     async fn settle_owned_provider_prompt_once(
         &self,
         session_id: &str,
@@ -69,6 +83,7 @@ impl KernelRuntimeState {
         prompt_completed: bool,
         saw_settlement_blocking_activity: bool,
         force: bool,
+        retire_run: bool,
     ) -> Result<crate::app::ProviderRunExitSessionSummary, DaemonError> {
         let mut history_flush_failed = false;
         if force
@@ -830,6 +845,7 @@ impl KernelRuntimeState {
             },
         );
         let defer_queued_prompt = is_workflow_prompt
+            || retire_run
             || owned.agent_store.has_pending_profile(&agent_id)
             || provider_run_stale
             || next_queued_prompt_candidate.as_ref().is_some_and(|prompt| {
@@ -1128,8 +1144,9 @@ impl KernelRuntimeState {
         } else if let Some(workflow_run_id) = settling_workflow_run_id.as_deref() {
             owned.clear_workflow_run_settling_and_archive(session_id, workflow_run_id)?;
         }
-        if provider_run.turn_substitute().is_some() && !started_next_on_run {
-            // The substitute served only this turn; the next starts on the agent's profile.
+        if (retire_run || provider_run.turn_substitute().is_some()) && !started_next_on_run {
+            // Either the lingering yielded run is retiring or the substitute served only this
+            // turn; the next turn starts cleanly on a fresh resumed run of the agent's profile.
             self.retire_owned_provider_run_after_terminal_failure(session_id, provider_run_id)
                 .await;
         }

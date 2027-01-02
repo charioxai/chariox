@@ -359,6 +359,7 @@ pub fn abort_antigravity_turn(
     if let Some(channel) = state.steer_channel.as_ref() {
         channel.clear_pending();
         channel.clear_continuation_paused();
+        channel.clear_model_in_flight();
     }
     let cancel_result = match state.session_id.clone() {
         Some(session_id) => {
@@ -1324,6 +1325,7 @@ fn retire_antigravity_child(run: &RuntimeProviderRun, state: &mut AntigravityRun
         channel.clear_pending();
         channel.clear_stop_allowed();
         channel.clear_continuation_paused();
+        channel.clear_model_in_flight();
     }
     release_antigravity_resources_for_restart(run, state);
     let domain_run = state.domain_run.take();
