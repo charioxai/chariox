@@ -2451,8 +2451,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           </>}
         </span>
       </div>
+      {unlockedTalkRunning && unlockedTalk?.talk.state === "listening" && !unlockedTalk.talk.auto_ends ? <p className="prompt-bar-note" role="status" data-unlocked-talk-hint>{onPhone ? "Press the power button or tap when done." : "Tap when done."}</p> : null}
     </div>
-    {unlockedTalkRunning && unlockedTalk?.talk.state === "listening" && !unlockedTalk.talk.auto_ends ? <p className="prompt-bar-note" role="status" data-unlocked-talk-hint>{onPhone ? "Press the power button or tap when done." : "Tap when done."}</p> : null}
     {stopAsked.confirmation}
     {(() => {
       const resumable = returnedMachineDrafts.filter(draft => panel !== "newRoom" || activeReturnedDraftId !== draft.draftId)
