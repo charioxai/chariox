@@ -14,6 +14,9 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+#[path = "press_to_talk_spelling.rs"]
+mod press_to_talk_spelling;
+
 use crate::calls::caller_voice::{CallerVoiceCheck, VoiceMatch};
 use crate::calls::CallTranscriber;
 use crate::dictation::streaming::{
@@ -22,6 +25,7 @@ use crate::dictation::streaming::{
 use crate::error::DaemonError;
 use crate::local::{LockTalk, LockTalkState};
 use crate::runtime::bounded_process::AsyncChildOwner as _;
+use press_to_talk_spelling::looks_like_spelling;
 
 /// A press in a pocket: nobody speaks, and the microphone goes off again.
 pub const NOBODY_SPEAKS: Duration = Duration::from_secs(6);
@@ -34,6 +38,8 @@ const PRE_ROLL: usize = SECOND_OF_SOUND * 2 / 5;
 /// requests that these numbers were not chosen on: they cut off 39 people, and none of the 164 who said less than 3 s.
 /// 600 ms for everybody cut off 118.
 const PAUSE: usize = 60;
+/// Extended pause allowed while spelling a name, email, or code, in 20 ms frames (4.0 s).
+pub const PAUSE_WHILE_SPELLING: usize = 200;
 /// The same for a short request that reads as a finished sentence.
 const PAUSE_AFTER_SHORT_SENTENCE: usize = 25;
 const SHORT: usize = SECOND_OF_SOUND * 3;
@@ -444,6 +450,12 @@ pub async fn listen_with_owner_filter_and_noise_floor<S: AsyncRead + Unpin>(
                     }
                     if so_far != words {
                         words = so_far;
+                        let target = if looks_like_spelling(&words) {
+                            PAUSE_WHILE_SPELLING
+                        } else {
+                            PAUSE
+                        };
+                        detector.set_hangover_frames(target);
                         listening(&words, &levels);
                     }
                 }
