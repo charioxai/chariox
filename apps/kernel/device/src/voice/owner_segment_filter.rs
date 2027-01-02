@@ -10,6 +10,14 @@
 //! trimmed down to `[first_fg - 20 frames .. last_fg + 15 frames]` (35 frames of intentional
 //! consonant padding).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
 use crate::calls::caller_voice::{CallerVoiceCheck, VoiceMatch};
 use crate::dictation::streaming::{pcm16_rms_dbfs, VAD_FRAME_BYTES};
 
@@ -41,6 +49,8 @@ const MAX_SEGMENT_FRAMES: usize = 200;
 const MAX_MERGED_SEGMENT_FRAMES: usize = 300;
 /// Cap on voiced frames sent to a single speaker check (500 * 20 ms = 10.0 s).
 const MAX_CHECK_FRAMES: usize = 500;
+/// Minimum new frames between incremental segment scans during streaming (10 * 20 ms = 200 ms).
+const STREAMING_SCAN_STRIDE_FRAMES: usize = 10;
 
 /// Policy controlling when positively identified `VoiceMatch::AnotherVoice` segments are dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,52 +149,49 @@ enum SegmentVerdict {
     Short,
 }
 
-/// Filters 16 kHz mono s16le PCM for dictation and talk capture.
-///
-/// - When `owner_check` is `Some`, splits voiced speech into pause-bounded segments (subdividing
-///   continuous spans at 4 s) and scores segments with >= 600 ms of voiced speech.
-/// - Under [`OwnerFilterMode::KeepUnlessOwnerFits`] (open-phone mic button), `AnotherVoice`
-///   segments are dropped only if at least one segment in the recording scores `VoiceMatch::Fits`;
-///   otherwise the recording is kept untouched so deliberate guest dictation works as on `main`.
-/// - Under [`OwnerFilterMode::DropStrangerOnly`] (locked phone), positively identified
-///   `AnotherVoice` segments are dropped even if no owner segment is present.
-/// - Unscored `Short` segments (< 600 ms), `Fits`, `NotSure`, and check errors are always
-///   preserved so an owner's short reply ("Yes", "Stop") is never cut.
-/// - Applies `trim_dictation_foreground_pcm` to any remaining non-empty speech.
-pub async fn filter_pcm_for_owner(
-    pcm: Vec<u8>,
-    owner_check: Option<&dyn CallerVoiceCheck>,
-    mode: OwnerFilterMode,
-) -> FilteredSpeech {
-    let Some(owner_check) = owner_check else {
-        let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&pcm);
-        return FilteredSpeech {
-            pcm: trimmed,
-            segments_checked: 0,
-            segments_dropped: 0,
-            foreground_trimmed,
-        };
-    };
+#[derive(Clone, Copy)]
+struct ScoredSegment {
+    verdict: SegmentVerdict,
+    is_fits: bool,
+}
 
-    let dbs = frame_dbfs_list(&pcm);
-    let n_frames = dbs.len();
-    if n_frames == 0 {
-        return FilteredSpeech {
-            pcm,
-            segments_checked: 0,
-            segments_dropped: 0,
-            foreground_trimmed: false,
-        };
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SegmentKey {
+    start: usize,
+    end: usize,
+    pcm_sha256: [u8; 32],
+}
+
+impl SegmentKey {
+    fn new(start: usize, end: usize, check_pcm: &[u8]) -> Self {
+        Self {
+            start,
+            end,
+            pcm_sha256: Sha256::digest(check_pcm).into(),
+        }
     }
+}
 
-    let mut sorted = dbs.clone();
-    sorted.sort_by(f32::total_cmp);
-    let floor = percentile_sorted(&sorted, 15, 100).min(MAX_NOISE_FLOOR_DBFS);
-    let voiced_thresh = (floor + VOICED_ABOVE_FLOOR_DB).max(VOICED_FLOOR_MIN_DBFS);
-    let voiced: Vec<bool> = dbs.iter().map(|&db| db >= voiced_thresh).collect();
+/// Counts from a streaming owner-voice filter run (numbers only, never audio or words).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamingFilterStats {
+    /// Finished segments queued to the background speaker check while audio was still arriving.
+    pub segments_dispatched_live: usize,
+    /// Final segments whose verdict was reused from the live cache with zero post-speech wait.
+    pub segments_reused_from_cache: usize,
+    /// Final segments scored after speech ended (typically only the trailing unclosed piece).
+    pub segments_scored_after_end: usize,
+}
 
-    // 1. Collect voiced spans separated by pauses >= PAUSE_SPLIT_FRAMES (600 ms).
-    let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+fn voiced_threshold_from_sorted(sorted_dbs: &[f32]) -> f32 {
+    let floor = percentile_sorted(sorted_dbs, 15, 100).min(MAX_NOISE_FLOOR_DBFS);
+    (floor + VOICED_ABOVE_FLOOR_DB).max(VOICED_FLOOR_MIN_DBFS)
+}
+
+/// Collects voiced spans separated by pauses >= PAUSE_SPLIT_FRAMES (600 ms).
+fn collect_raw_spans(voiced: &[bool]) -> Vec<(usize, usize)> {
+    let n_frames = voiced.len();
+    let mut raw_spans = Vec::new();
     let mut i = 0usize;
     while i < n_frames {
         if !voiced[i] {
@@ -209,68 +216,69 @@ pub async fn filter_pcm_for_owner(
         }
         raw_spans.push((start, last_voiced + 1));
     }
+    raw_spans
+}
 
-    if raw_spans.is_empty() {
-        return FilteredSpeech {
-            pcm,
-            segments_checked: 0,
-            segments_dropped: 0,
-            foreground_trimmed: false,
-        };
+/// Subdivides a continuous voiced span into <= 4 s chunks, folding tiny trailing fragments
+/// (< MIN_CHECK_VOICED_FRAMES) when total span stays <= MAX_MERGED_SEGMENT_FRAMES.
+fn subdivide_span(s: usize, e: usize, out: &mut Vec<(usize, usize)>) {
+    let mut cur = s;
+    while cur < e {
+        let mut nxt = (cur + MAX_SEGMENT_FRAMES).min(e);
+        if e > nxt && (e - nxt) < MIN_CHECK_VOICED_FRAMES && (e - cur) <= MAX_MERGED_SEGMENT_FRAMES
+        {
+            nxt = e;
+        }
+        out.push((cur, nxt));
+        cur = nxt;
     }
+}
 
-    // 2. Subdivide long continuous spans into <= 4 s chunks so uninterrupted talk is still checked.
-    let mut segments: Vec<(usize, usize)> = Vec::new();
-    for (s, e) in raw_spans {
-        let mut cur = s;
-        while cur < e {
-            let mut nxt = (cur + MAX_SEGMENT_FRAMES).min(e);
-            if e > nxt
-                && (e - nxt) < MIN_CHECK_VOICED_FRAMES
-                && (e - cur) <= MAX_MERGED_SEGMENT_FRAMES
-            {
-                nxt = e;
-            }
-            segments.push((cur, nxt));
-            cur = nxt;
-        }
+/// Extracts voiced frames in `[s, e)` for speaker scoring, or `None` when fewer than
+/// `MIN_CHECK_VOICED_FRAMES` voiced frames exist (unscored `Short` segment).
+fn segment_check_pcm(pcm: &[u8], voiced: &[bool], s: usize, e: usize) -> Option<Vec<u8>> {
+    let voiced_indices: Vec<usize> = (s..e).filter(|&idx| voiced[idx]).collect();
+    if voiced_indices.len() < MIN_CHECK_VOICED_FRAMES {
+        return None;
     }
-
-    // 3. Score each segment that has >= MIN_CHECK_VOICED_FRAMES voiced frames.
-    let mut verdicts = Vec::with_capacity(segments.len());
-    let mut segments_checked = 0usize;
-    let mut segments_dropped = 0usize;
-    let mut any_fits = false;
-
-    for &(s, e) in &segments {
-        let voiced_indices: Vec<usize> = (s..e).filter(|&idx| voiced[idx]).collect();
-        if voiced_indices.len() < MIN_CHECK_VOICED_FRAMES {
-            verdicts.push(SegmentVerdict::Short);
-            continue;
-        }
-        segments_checked += 1;
-        let take_frames = voiced_indices.len().min(MAX_CHECK_FRAMES);
-        let mut check_pcm = Vec::with_capacity(take_frames * VAD_FRAME_BYTES);
-        for &idx in &voiced_indices[..take_frames] {
-            let start_byte = idx * VAD_FRAME_BYTES;
-            check_pcm.extend_from_slice(&pcm[start_byte..start_byte + VAD_FRAME_BYTES]);
-        }
-        // Fail open on errors or NotSure so the owner's sentence is never cut.
-        match owner_check.compare(check_pcm).await {
-            Ok(VoiceMatch::AnotherVoice) => {
-                segments_dropped += 1;
-                verdicts.push(SegmentVerdict::Drop);
-            }
-            Ok(VoiceMatch::Fits) => {
-                any_fits = true;
-                verdicts.push(SegmentVerdict::Keep);
-            }
-            Ok(VoiceMatch::NotSure) | Err(_) => {
-                verdicts.push(SegmentVerdict::Keep);
-            }
-        }
+    let take_frames = voiced_indices.len().min(MAX_CHECK_FRAMES);
+    let mut check_pcm = Vec::with_capacity(take_frames * VAD_FRAME_BYTES);
+    for &idx in &voiced_indices[..take_frames] {
+        let start_byte = idx * VAD_FRAME_BYTES;
+        check_pcm.extend_from_slice(&pcm[start_byte..start_byte + VAD_FRAME_BYTES]);
     }
+    Some(check_pcm)
+}
 
+async fn score_check_pcm(owner_check: &dyn CallerVoiceCheck, check_pcm: Vec<u8>) -> ScoredSegment {
+    // Fail open on errors or NotSure so the owner's sentence is never cut.
+    match owner_check.compare(check_pcm).await {
+        Ok(VoiceMatch::AnotherVoice) => ScoredSegment {
+            verdict: SegmentVerdict::Drop,
+            is_fits: false,
+        },
+        Ok(VoiceMatch::Fits) => ScoredSegment {
+            verdict: SegmentVerdict::Keep,
+            is_fits: true,
+        },
+        Ok(VoiceMatch::NotSure) | Err(_) => ScoredSegment {
+            verdict: SegmentVerdict::Keep,
+            is_fits: false,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_filtered_speech(
+    pcm: Vec<u8>,
+    n_frames: usize,
+    segments: &[(usize, usize)],
+    verdicts: &[SegmentVerdict],
+    segments_checked: usize,
+    segments_dropped: usize,
+    any_fits: bool,
+    mode: OwnerFilterMode,
+) -> FilteredSpeech {
     // Open-phone rule: a guest holding the open phone who taps the mic button is deliberate.
     // Drop other voices ONLY when the owner (`Fits`) is somewhere in the same recording;
     // otherwise keep the whole recording as on `main`.
@@ -325,12 +333,377 @@ pub async fn filter_pcm_for_owner(
     }
 }
 
+struct WorkerHandle {
+    cancelled: Arc<AtomicBool>,
+    handle: Option<JoinHandle<HashMap<SegmentKey, ScoredSegment>>>,
+}
+
+impl WorkerHandle {
+    fn cancel_now(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+
+    async fn drain(mut self) -> HashMap<SegmentKey, ScoredSegment> {
+        let Some(handle) = self.handle.as_mut() else {
+            return HashMap::new();
+        };
+        // Keep `self.handle` armed while awaiting so cancelling `finish_with_stats()` drops
+        // `WorkerHandle` and aborts the background worker immediately.
+        let completed = handle.await.unwrap_or_default();
+        self.handle = None;
+        completed
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.cancel_now();
+    }
+}
+
+/// Streams 16 kHz mono s16le PCM into the owner-voice segment filter while speech is being
+/// recorded, so finished segments are scored in the background before the person stops speaking.
+///
+/// [`Self::push`] is synchronous and never blocks the microphone reader. At [`Self::finish`], the
+/// exact batch segmentation runs over the complete recording and every segment whose voiced PCM
+/// matches a live-scored segment byte-for-byte reuses its cached verdict immediately, leaving only
+/// the trailing unclosed piece (and any segment affected by a late noise-floor shift) to be scored
+/// after speech ends. Output is bit-for-bit identical to [`filter_pcm_for_owner`].
+pub struct StreamingOwnerSegmentFilter {
+    owner_check: Option<Arc<dyn CallerVoiceCheck>>,
+    mode: OwnerFilterMode,
+    pcm: Vec<u8>,
+    dbs: Vec<f32>,
+    sorted_dbs: Vec<f32>,
+    dispatched_keys: HashSet<SegmentKey>,
+    segments_dispatched_live: usize,
+    tx: Option<mpsc::UnboundedSender<(SegmentKey, Vec<u8>)>>,
+    worker: Option<WorkerHandle>,
+    last_scan_frames: usize,
+}
+
+impl StreamingOwnerSegmentFilter {
+    /// Creates a streaming filter for one recording. Spawns one ordered background worker on the
+    /// current Tokio runtime when `owner_check` is `Some`.
+    pub fn new(owner_check: Option<Arc<dyn CallerVoiceCheck>>, mode: OwnerFilterMode) -> Self {
+        let (tx, worker) = match owner_check.as_ref() {
+            Some(check) if tokio::runtime::Handle::try_current().is_ok() => {
+                let (tx, mut rx) = mpsc::unbounded_channel::<(SegmentKey, Vec<u8>)>();
+                let worker_check = Arc::clone(check);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let worker_cancelled = Arc::clone(&cancelled);
+                let handle = tokio::spawn(async move {
+                    let mut completed = HashMap::new();
+                    while let Some((key, check_pcm)) = rx.recv().await {
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let scored = score_check_pcm(worker_check.as_ref(), check_pcm).await;
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        completed.insert(key, scored);
+                    }
+                    completed
+                });
+                (
+                    Some(tx),
+                    Some(WorkerHandle {
+                        cancelled,
+                        handle: Some(handle),
+                    }),
+                )
+            }
+            _ => (None, None),
+        };
+        Self {
+            owner_check,
+            mode,
+            pcm: Vec::new(),
+            dbs: Vec::new(),
+            sorted_dbs: Vec::new(),
+            dispatched_keys: HashSet::new(),
+            segments_dispatched_live: 0,
+            tx,
+            worker,
+            last_scan_frames: 0,
+        }
+    }
+
+    /// Appends the next microphone chunk (any byte length, including partial 20 ms frames) without
+    /// blocking and queues any newly closed voiced segments for background speaker scoring.
+    pub fn push(&mut self, pcm_chunk: &[u8]) {
+        if pcm_chunk.is_empty() {
+            return;
+        }
+        self.pcm.extend_from_slice(pcm_chunk);
+        if self.owner_check.is_none() {
+            return;
+        }
+        let complete_frames = self.pcm.len() / VAD_FRAME_BYTES;
+        while self.dbs.len() < complete_frames {
+            let idx = self.dbs.len();
+            let start = idx * VAD_FRAME_BYTES;
+            let db = pcm16_rms_dbfs(&self.pcm[start..start + VAD_FRAME_BYTES]);
+            self.dbs.push(db);
+            let pos = self
+                .sorted_dbs
+                .partition_point(|existing| existing.total_cmp(&db).is_le());
+            self.sorted_dbs.insert(pos, db);
+        }
+        if self.tx.is_none()
+            || self.dbs.len().saturating_sub(self.last_scan_frames) < STREAMING_SCAN_STRIDE_FRAMES
+        {
+            return;
+        }
+        self.last_scan_frames = self.dbs.len();
+        self.dispatch_closed_segments();
+    }
+
+    fn dispatch_closed_segments(&mut self) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        let n_frames = self.dbs.len();
+        if n_frames < MIN_CHECK_VOICED_FRAMES {
+            return;
+        }
+        let voiced_thresh = voiced_threshold_from_sorted(&self.sorted_dbs);
+        let voiced: Vec<bool> = self.dbs.iter().map(|&db| db >= voiced_thresh).collect();
+        let raw_spans = collect_raw_spans(&voiced);
+        let mut sub_segments = Vec::new();
+        for (span_s, span_e) in raw_spans {
+            let pause_closed = span_e + PAUSE_SPLIT_FRAMES <= n_frames;
+            sub_segments.clear();
+            subdivide_span(span_s, span_e, &mut sub_segments);
+            for &(seg_s, seg_e) in &sub_segments {
+                // A segment is immutable only when its enclosing span is already separated by a
+                // full pause (>= 600 ms) OR when continuous speech has already continued at least
+                // MIN_CHECK_VOICED_FRAMES past MAX_SEGMENT_FRAMES so the trailing-merge rule
+                // cannot extend seg_e.
+                let length_closed = seg_e - seg_s == MAX_SEGMENT_FRAMES
+                    && span_e >= seg_e + MIN_CHECK_VOICED_FRAMES;
+                if !pause_closed && !length_closed {
+                    continue;
+                }
+                let Some(check_pcm) = segment_check_pcm(&self.pcm, &voiced, seg_s, seg_e) else {
+                    continue;
+                };
+                let key = SegmentKey::new(seg_s, seg_e, &check_pcm);
+                if self.dispatched_keys.insert(key) && tx.send((key, check_pcm)).is_ok() {
+                    self.segments_dispatched_live += 1;
+                }
+            }
+        }
+    }
+
+    /// Completes filtering and returns the exact same [`FilteredSpeech`] as
+    /// [`filter_pcm_for_owner`].
+    pub async fn finish(self) -> FilteredSpeech {
+        self.finish_with_stats().await.0
+    }
+
+    /// Completes filtering and returns both the [`FilteredSpeech`] and live-vs-tail counters.
+    pub async fn finish_with_stats(mut self) -> (FilteredSpeech, StreamingFilterStats) {
+        let mut stats = StreamingFilterStats {
+            segments_dispatched_live: self.segments_dispatched_live,
+            segments_reused_from_cache: 0,
+            segments_scored_after_end: 0,
+        };
+        let Some(owner_check) = self.owner_check.take() else {
+            let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&self.pcm);
+            return (
+                FilteredSpeech {
+                    pcm: trimmed,
+                    segments_checked: 0,
+                    segments_dropped: 0,
+                    foreground_trimmed,
+                },
+                stats,
+            );
+        };
+
+        // Close the submission channel so the background worker drains only already-queued segments.
+        drop(self.tx.take());
+        let completed = match self.worker.take() {
+            Some(worker) => worker.drain().await,
+            None => HashMap::new(),
+        };
+
+        let n_frames = self.dbs.len();
+        if n_frames == 0 {
+            return (
+                FilteredSpeech {
+                    pcm: self.pcm,
+                    segments_checked: 0,
+                    segments_dropped: 0,
+                    foreground_trimmed: false,
+                },
+                stats,
+            );
+        }
+
+        let voiced_thresh = voiced_threshold_from_sorted(&self.sorted_dbs);
+        let voiced: Vec<bool> = self.dbs.iter().map(|&db| db >= voiced_thresh).collect();
+        let raw_spans = collect_raw_spans(&voiced);
+        if raw_spans.is_empty() {
+            return (
+                FilteredSpeech {
+                    pcm: self.pcm,
+                    segments_checked: 0,
+                    segments_dropped: 0,
+                    foreground_trimmed: false,
+                },
+                stats,
+            );
+        }
+
+        let mut segments = Vec::new();
+        for (s, e) in raw_spans {
+            subdivide_span(s, e, &mut segments);
+        }
+
+        let mut verdicts = Vec::with_capacity(segments.len());
+        let mut segments_checked = 0usize;
+        let mut segments_dropped = 0usize;
+        let mut any_fits = false;
+
+        for &(s, e) in &segments {
+            let Some(check_pcm) = segment_check_pcm(&self.pcm, &voiced, s, e) else {
+                verdicts.push(SegmentVerdict::Short);
+                continue;
+            };
+            segments_checked += 1;
+            let key = SegmentKey::new(s, e, &check_pcm);
+            let scored = if let Some(&cached) = completed.get(&key) {
+                stats.segments_reused_from_cache += 1;
+                cached
+            } else {
+                stats.segments_scored_after_end += 1;
+                score_check_pcm(owner_check.as_ref(), check_pcm).await
+            };
+            if matches!(scored.verdict, SegmentVerdict::Drop) {
+                segments_dropped += 1;
+            }
+            if scored.is_fits {
+                any_fits = true;
+            }
+            verdicts.push(scored.verdict);
+        }
+
+        let filtered = assemble_filtered_speech(
+            self.pcm,
+            n_frames,
+            &segments,
+            &verdicts,
+            segments_checked,
+            segments_dropped,
+            any_fits,
+            self.mode,
+        );
+        (filtered, stats)
+    }
+}
+
+/// Filters 16 kHz mono s16le PCM for dictation and talk capture.
+///
+/// - When `owner_check` is `Some`, splits voiced speech into pause-bounded segments (subdividing
+///   continuous spans at 4 s) and scores segments with >= 600 ms of voiced speech.
+/// - Under [`OwnerFilterMode::KeepUnlessOwnerFits`] (open-phone mic button), `AnotherVoice`
+///   segments are dropped only if at least one segment in the recording scores `VoiceMatch::Fits`;
+///   otherwise the recording is kept untouched so deliberate guest dictation works as on `main`.
+/// - Under [`OwnerFilterMode::DropStrangerOnly`] (locked phone), positively identified
+///   `AnotherVoice` segments are dropped even if no owner segment is present.
+/// - Unscored `Short` segments (< 600 ms), `Fits`, `NotSure`, and check errors are always
+///   preserved so an owner's short reply ("Yes", "Stop") is never cut.
+/// - Applies `trim_dictation_foreground_pcm` to any remaining non-empty speech.
+pub async fn filter_pcm_for_owner(
+    pcm: Vec<u8>,
+    owner_check: Option<&dyn CallerVoiceCheck>,
+    mode: OwnerFilterMode,
+) -> FilteredSpeech {
+    let Some(owner_check) = owner_check else {
+        let (trimmed, foreground_trimmed) = trim_dictation_foreground_pcm(&pcm);
+        return FilteredSpeech {
+            pcm: trimmed,
+            segments_checked: 0,
+            segments_dropped: 0,
+            foreground_trimmed,
+        };
+    };
+
+    let dbs = frame_dbfs_list(&pcm);
+    let n_frames = dbs.len();
+    if n_frames == 0 {
+        return FilteredSpeech {
+            pcm,
+            segments_checked: 0,
+            segments_dropped: 0,
+            foreground_trimmed: false,
+        };
+    }
+
+    let mut sorted = dbs.clone();
+    sorted.sort_by(f32::total_cmp);
+    let voiced_thresh = voiced_threshold_from_sorted(&sorted);
+    let voiced: Vec<bool> = dbs.iter().map(|&db| db >= voiced_thresh).collect();
+
+    let raw_spans = collect_raw_spans(&voiced);
+    if raw_spans.is_empty() {
+        return FilteredSpeech {
+            pcm,
+            segments_checked: 0,
+            segments_dropped: 0,
+            foreground_trimmed: false,
+        };
+    }
+
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in raw_spans {
+        subdivide_span(s, e, &mut segments);
+    }
+
+    let mut verdicts = Vec::with_capacity(segments.len());
+    let mut segments_checked = 0usize;
+    let mut segments_dropped = 0usize;
+    let mut any_fits = false;
+
+    for &(s, e) in &segments {
+        let Some(check_pcm) = segment_check_pcm(&pcm, &voiced, s, e) else {
+            verdicts.push(SegmentVerdict::Short);
+            continue;
+        };
+        segments_checked += 1;
+        let scored = score_check_pcm(owner_check, check_pcm).await;
+        if matches!(scored.verdict, SegmentVerdict::Drop) {
+            segments_dropped += 1;
+        }
+        if scored.is_fits {
+            any_fits = true;
+        }
+        verdicts.push(scored.verdict);
+    }
+
+    assemble_filtered_speech(
+        pcm,
+        n_frames,
+        &segments,
+        &verdicts,
+        segments_checked,
+        segments_dropped,
+        any_fits,
+        mode,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::calls::agent_loop::CallFuture;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     /// Generates `frames` of 20 ms s16le sine wave at the target RMS dBFS.
     fn tone_frames(frames: usize, rms_dbfs: f32, freq_hz: f32) -> Vec<u8> {
@@ -687,5 +1060,378 @@ mod tests {
         .await;
         assert_eq!(open_out.segments_dropped, 0);
         assert_eq!(open_out.pcm, pcm);
+    }
+
+    struct DelayedFrequencyVoiceCheck {
+        delay: std::time::Duration,
+        inner: FrequencyVoiceCheck,
+    }
+
+    impl CallerVoiceCheck for DelayedFrequencyVoiceCheck {
+        fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let delay = self.delay;
+            let fut = self.inner.compare(speech);
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                fut.await
+            })
+        }
+    }
+
+    async fn run_streaming_in_chunks(
+        pcm: &[u8],
+        check: Option<Arc<dyn CallerVoiceCheck>>,
+        mode: OwnerFilterMode,
+        chunk_bytes: usize,
+    ) -> (FilteredSpeech, StreamingFilterStats) {
+        let mut filter = StreamingOwnerSegmentFilter::new(check, mode);
+        for chunk in pcm.chunks(chunk_bytes) {
+            filter.push(chunk);
+        }
+        filter.finish_with_stats().await
+    }
+
+    #[tokio::test]
+    async fn streaming_filter_matches_batch_byte_for_byte_across_all_invented_scenarios() {
+        let fits: Arc<dyn CallerVoiceCheck> = Arc::new(FrequencyVoiceCheck::new(VoiceMatch::Fits));
+        let not_sure: Arc<dyn CallerVoiceCheck> =
+            Arc::new(FrequencyVoiceCheck::new(VoiceMatch::NotSure));
+        let failing: Arc<dyn CallerVoiceCheck> = Arc::new(FailingVoiceCheck);
+
+        // 1. 14 s continuous owner (4s + 4s + 4s + 2s, zero pauses).
+        let mut continuous_14s = tone_frames(20, -60.0, 100.0);
+        continuous_14s.extend_from_slice(&tone_frames(700, -27.0, 220.0));
+        continuous_14s.extend_from_slice(&tone_frames(20, -60.0, 100.0));
+
+        // 2. 14 s paused owner (4 utterances separated by 700 ms pauses).
+        let mut paused_14s = tone_frames(20, -60.0, 100.0);
+        for _ in 0..4 {
+            paused_14s.extend_from_slice(&tone_frames(150, -27.0, 220.0));
+            paused_14s.extend_from_slice(&tone_frames(35, -60.0, 100.0));
+        }
+
+        // 3. 21.7 s stranger alone.
+        let mut stranger_21s = tone_frames(20, -60.0, 100.0);
+        for _ in 0..5 {
+            stranger_21s.extend_from_slice(&tone_frames(180, -33.0, 900.0));
+            stranger_21s.extend_from_slice(&tone_frames(35, -60.0, 100.0));
+        }
+        stranger_21s.truncate(1085 * VAD_FRAME_BYTES);
+
+        // 4. Owner + -6 dB loud stranger before and after.
+        let mut mixed_stranger_owner_stranger = tone_frames(25, -60.0, 100.0);
+        mixed_stranger_owner_stranger.extend_from_slice(&tone_frames(150, -33.0, 900.0));
+        mixed_stranger_owner_stranger.extend_from_slice(&tone_frames(40, -60.0, 100.0));
+        mixed_stranger_owner_stranger.extend_from_slice(&tone_frames(140, -27.0, 220.0));
+        mixed_stranger_owner_stranger.extend_from_slice(&tone_frames(40, -60.0, 100.0));
+        mixed_stranger_owner_stranger.extend_from_slice(&tone_frames(160, -33.0, 900.0));
+        mixed_stranger_owner_stranger.extend_from_slice(&tone_frames(25, -60.0, 100.0));
+
+        // 5. Rejected 2 s stranger + 1 s pause + unscored 400 ms "Yes".
+        let mut stranger_then_short_yes = tone_frames(20, -60.0, 100.0);
+        stranger_then_short_yes.extend_from_slice(&tone_frames(100, -27.0, 900.0));
+        stranger_then_short_yes.extend_from_slice(&tone_frames(50, -60.0, 100.0));
+        stranger_then_short_yes.extend_from_slice(&tone_frames(20, -27.0, 220.0));
+        stranger_then_short_yes.extend_from_slice(&tone_frames(20, -60.0, 100.0));
+
+        // 6. Late noise-floor shift: 8 s continuous speech (-27 dB) then 4 s silence (-62 dB).
+        let mut late_silence = tone_frames(400, -27.0, 220.0);
+        late_silence.extend_from_slice(&tone_frames(200, -62.0, 100.0));
+
+        // 7. Quiet 1 m owner (-45 dB) with zero initial silence and late 3 s silence (-62 dB).
+        let mut quiet_late_silence = tone_frames(260, -45.0, 220.0);
+        quiet_late_silence.extend_from_slice(&tone_frames(150, -62.0, 100.0));
+
+        // 8. 4.4 s (220 frames) continuous span that must merge trailing 20 frames into one segment.
+        let mut merged_tail_220 = tone_frames(20, -60.0, 100.0);
+        merged_tail_220.extend_from_slice(&tone_frames(220, -27.0, 220.0));
+        merged_tail_220.extend_from_slice(&tone_frames(20, -60.0, 100.0));
+
+        type ParityScenario<'a> = (
+            &'static str,
+            &'a [u8],
+            Option<Arc<dyn CallerVoiceCheck>>,
+            usize,
+        );
+        let scenarios: [ParityScenario<'_>; 11] = [
+            (
+                "continuous_14s_fits",
+                continuous_14s.as_slice(),
+                Some(Arc::clone(&fits)),
+                3,
+            ),
+            (
+                "paused_14s_fits",
+                paused_14s.as_slice(),
+                Some(Arc::clone(&fits)),
+                3,
+            ),
+            (
+                "stranger_21s",
+                stranger_21s.as_slice(),
+                Some(Arc::clone(&fits)),
+                4,
+            ),
+            (
+                "mixed_stranger_owner_stranger",
+                mixed_stranger_owner_stranger.as_slice(),
+                Some(Arc::clone(&fits)),
+                2,
+            ),
+            (
+                "stranger_then_short_yes",
+                stranger_then_short_yes.as_slice(),
+                Some(Arc::clone(&fits)),
+                1,
+            ),
+            (
+                "late_silence",
+                late_silence.as_slice(),
+                Some(Arc::clone(&fits)),
+                2,
+            ),
+            (
+                "quiet_late_silence",
+                quiet_late_silence.as_slice(),
+                Some(Arc::clone(&fits)),
+                0,
+            ),
+            (
+                "merged_tail_220",
+                merged_tail_220.as_slice(),
+                Some(Arc::clone(&fits)),
+                0,
+            ),
+            (
+                "not_sure_paused",
+                paused_14s.as_slice(),
+                Some(Arc::clone(&not_sure)),
+                3,
+            ),
+            (
+                "failing_paused",
+                paused_14s.as_slice(),
+                Some(Arc::clone(&failing)),
+                3,
+            ),
+            (
+                "no_owner_check",
+                mixed_stranger_owner_stranger.as_slice(),
+                None,
+                0,
+            ),
+        ];
+
+        for mode in [
+            OwnerFilterMode::DropStrangerOnly,
+            OwnerFilterMode::KeepUnlessOwnerFits,
+        ] {
+            for (name, pcm, check, min_live_reused) in &scenarios {
+                let expected = filter_pcm_for_owner(pcm.to_vec(), check.as_deref(), mode).await;
+                for chunk_bytes in [137usize, VAD_FRAME_BYTES, 1000, 3200] {
+                    let (actual, stats) =
+                        run_streaming_in_chunks(pcm, check.clone(), mode, chunk_bytes).await;
+                    assert_eq!(
+                        actual, expected,
+                        "streaming mismatch for {name} (mode={mode:?}, chunk={chunk_bytes})"
+                    );
+                    assert!(
+                        stats.segments_reused_from_cache >= *min_live_reused,
+                        "{name} (mode={mode:?}, chunk={chunk_bytes}): expected >= {min_live_reused} cached live segments, got {stats:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_filter_scores_earlier_pieces_during_speech_leaving_only_tail_after_end() {
+        // 14 s continuous owner (4s + 4s + 4s + 2s = 4 segments) with 120 ms/segment speaker check.
+        let mut pcm = tone_frames(20, -60.0, 100.0);
+        pcm.extend_from_slice(&tone_frames(700, -27.0, 220.0));
+        pcm.extend_from_slice(&tone_frames(20, -60.0, 100.0));
+
+        let batch_check = Arc::new(DelayedFrequencyVoiceCheck {
+            delay: std::time::Duration::from_millis(100),
+            inner: FrequencyVoiceCheck::new(VoiceMatch::Fits),
+        });
+        let batch_started = std::time::Instant::now();
+        let batch_out = filter_pcm_for_owner(
+            pcm.clone(),
+            Some(batch_check.as_ref()),
+            OwnerFilterMode::DropStrangerOnly,
+        )
+        .await;
+        let batch_after_end = batch_started.elapsed();
+        assert_eq!(batch_check.inner.calls.load(Ordering::SeqCst), 4);
+
+        let stream_check = Arc::new(DelayedFrequencyVoiceCheck {
+            delay: std::time::Duration::from_millis(100),
+            inner: FrequencyVoiceCheck::new(VoiceMatch::Fits),
+        });
+        let mut streaming = StreamingOwnerSegmentFilter::new(
+            Some(Arc::clone(&stream_check) as Arc<dyn CallerVoiceCheck>),
+            OwnerFilterMode::DropStrangerOnly,
+        );
+        // Simulate speech arriving over ~975 ms so the background worker completes all 3
+        // closed segments before speech ends, leaving only the 4th (tail) segment for finish().
+        let chunk_frames = 50; // 1.0 s of PCM per push
+        for chunk in pcm.chunks(chunk_frames * VAD_FRAME_BYTES) {
+            streaming.push(chunk);
+            tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+        }
+        let finish_started = std::time::Instant::now();
+        let (stream_out, stats) = streaming.finish_with_stats().await;
+        let stream_after_end = finish_started.elapsed();
+
+        assert_eq!(stream_out, batch_out);
+        assert_eq!(stream_check.inner.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(stats.segments_reused_from_cache, 3);
+        assert_eq!(stats.segments_scored_after_end, 1);
+        assert!(
+            stream_after_end < batch_after_end / 2,
+            "streaming post-speech time ({stream_after_end:?}) must be well under half of batch ({batch_after_end:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_filter_matches_batch_through_owner_voice_service() {
+        use crate::calls::owner_voice_fixture::{put_model, speech, test_service};
+
+        let state = tempfile::tempdir().unwrap();
+        put_model(state.path());
+        let (voice, _model) = test_service(state.path());
+        // Owner speaks at peak 0.3 (loud = false); stranger speaks at peak 0.9 (loud = true).
+        voice.record("owner", &speech(21, false)).unwrap();
+        let check = voice
+            .check_for_dictation_filter("owner")
+            .expect("dictation filter check");
+
+        let mut recording = tone_frames(20, -60.0, 100.0);
+        recording.extend_from_slice(&speech(3, true)); // stranger
+        recording.extend_from_slice(&tone_frames(40, -60.0, 100.0));
+        recording.extend_from_slice(&speech(3, false)); // owner
+        recording.extend_from_slice(&tone_frames(40, -60.0, 100.0));
+        recording.extend_from_slice(&speech(3, true)); // stranger
+        recording.extend_from_slice(&tone_frames(20, -60.0, 100.0));
+
+        for mode in [
+            OwnerFilterMode::DropStrangerOnly,
+            OwnerFilterMode::KeepUnlessOwnerFits,
+        ] {
+            let expected =
+                filter_pcm_for_owner(recording.clone(), Some(check.as_ref()), mode).await;
+            let (actual, stats) =
+                run_streaming_in_chunks(&recording, Some(Arc::clone(&check)), mode, 1000).await;
+            assert_eq!(actual, expected, "OwnerVoice parity mismatch for {mode:?}");
+            assert_eq!(actual.segments_checked, 3);
+            assert_eq!(actual.segments_dropped, 2);
+            assert_eq!(stats.segments_reused_from_cache, 2);
+            assert_eq!(stats.segments_scored_after_end, 1);
+        }
+    }
+
+    struct GatedVoiceCheck {
+        started: Arc<AtomicUsize>,
+        first_started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl CallerVoiceCheck for GatedVoiceCheck {
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let started = Arc::clone(&self.started);
+            let first_started = Arc::clone(&self.first_started);
+            let release = Arc::clone(&self.release);
+            Box::pin(async move {
+                if started.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_started.notify_one();
+                }
+                release.notified().await;
+                Ok(VoiceMatch::Fits)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_filter_drop_mid_recording_cancels_cleanly() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let check = Arc::new(GatedVoiceCheck {
+            started: Arc::clone(&started),
+            first_started: Arc::clone(&first_started),
+            release: Arc::clone(&release),
+        });
+
+        let mut filter = StreamingOwnerSegmentFilter::new(
+            Some(check as Arc<dyn CallerVoiceCheck>),
+            OwnerFilterMode::DropStrangerOnly,
+        );
+        // 14 s continuous speech queues 3 closed 4 s segments into the background worker.
+        let pcm = tone_frames(700, -27.0, 220.0);
+        for chunk in pcm.chunks(1000) {
+            filter.push(chunk);
+        }
+        assert_eq!(filter.segments_dispatched_live, 3);
+
+        // Wait until segment 1 has entered compare() while segments 2 and 3 remain queued.
+        tokio::time::timeout(std::time::Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first queued segment should start");
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+
+        // Dropping the filter must abort the worker so queued segments 2 and 3 never start.
+        drop(filter);
+        release.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "queued segments must never start after filter drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_filter_cancelled_finish_future_aborts_queued_checks() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let check = Arc::new(GatedVoiceCheck {
+            started: Arc::clone(&started),
+            first_started: Arc::clone(&first_started),
+            release: Arc::clone(&release),
+        });
+
+        let mut filter = StreamingOwnerSegmentFilter::new(
+            Some(check as Arc<dyn CallerVoiceCheck>),
+            OwnerFilterMode::DropStrangerOnly,
+        );
+        let pcm = tone_frames(700, -27.0, 220.0);
+        for chunk in pcm.chunks(1000) {
+            filter.push(chunk);
+        }
+        assert_eq!(filter.segments_dispatched_live, 3);
+        tokio::time::timeout(std::time::Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first queued segment should start");
+
+        // Poll finish_with_stats() while segment 1 is blocked, then cancel (drop) the future.
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            filter.finish_with_stats(),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "finish future should time out while gated"
+        );
+
+        release.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "queued segments must never start after finish_with_stats() is cancelled"
+        );
     }
 }
