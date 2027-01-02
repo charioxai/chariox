@@ -315,3 +315,118 @@ async fn saved_port_is_shared_with_deployment_copy() {
     drop(socket);
     kernel.stop_keeping_state(Duration::from_secs(15)).await;
 }
+
+#[tokio::test]
+async fn displaced_last_listener_keeps_its_duplicate_claim() {
+    recover_displaced_owner(false).await;
+}
+
+#[tokio::test]
+async fn displaced_owner_keeps_its_claim_across_restart_before_neighbour_starts() {
+    recover_displaced_owner(true).await;
+}
+
+async fn recover_displaced_owner(delay_neighbour: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path();
+    let boot = installed_kernel(scratch);
+    let kernel = boot();
+    let mut socket = connect(&kernel).await;
+    let room = create_session(&mut socket, scratch).await;
+    let first = create_extra_publication(&mut socket, &room, "orchard", "/orchard").await;
+    let second = create_extra_publication(&mut socket, &room, "garden", "/garden").await;
+    drop(socket);
+    kernel.stop_keeping_state(Duration::from_secs(15)).await;
+
+    // Durable entities in a Room load in ID order. Make the first one
+    // younger, so only its record of listening on P gives it priority.
+    let (owner, other) = if first < second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let (blocker, next) = adjacent_ports();
+    let port = blocker.local_addr().unwrap().port();
+    seed_port(scratch, &owner, port, true);
+    seed_port(scratch, &other, port, false);
+    {
+        let db = rusqlite::Connection::open(scratch.join("home/.chariox/state/kernel.db")).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE durable_workflow_hot_entities SET payload_json=json_set(
+                payload_json, '$.created_at_ms', CASE WHEN entity_id=?1 THEN 2 ELSE 1 END)
+             WHERE entity_kind='publication' AND session_id=?2",
+                rusqlite::params![owner, room],
+            )
+            .unwrap();
+        assert_eq!(changed, 2);
+        if delay_neighbour {
+            assert_eq!(
+                db.execute(
+                    "UPDATE durable_workflow_hot_entities SET payload_json=json_set(
+                    payload_json, '$.deployment.desired_state', 'stopped')
+                 WHERE entity_kind='publication' AND entity_id=?1",
+                    [&other],
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+    drop(next);
+    let kernel = boot();
+    let mut socket = connect(&kernel).await;
+    let temporary = restored(&mut socket, &room, &owner).await;
+    let (kernel, mut socket, temporary) = if delay_neighbour {
+        // Refresh the temporary endpoint and reboot with the other claim
+        // still unresolved. The original owner must survive both writes.
+        request(
+            &mut socket,
+            json!({"ControlWorkflowPublicationRuntime":{
+                "session_id":room, "publication_ref":owner, "action":"inspect"
+            }}),
+        )
+        .await
+        .unwrap();
+        drop(socket);
+        kernel.stop_keeping_state(Duration::from_secs(15)).await;
+        drop(wait_for_port(temporary).await);
+        let kernel = boot();
+        let mut socket = connect(&kernel).await;
+        let temporary = restored(&mut socket, &room, &owner).await;
+        request(
+            &mut socket,
+            json!({"ControlWorkflowPublicationRuntime":{
+                "session_id":room, "publication_ref":other, "action":"start"
+            }}),
+        )
+        .await
+        .unwrap();
+        (kernel, socket, temporary)
+    } else {
+        (kernel, socket, temporary)
+    };
+    let replacement = restored(&mut socket, &room, &other).await;
+    assert_ne!(temporary, port);
+    assert_ne!(temporary, replacement);
+    assert_eq!(
+        get_publication_state(&mut socket, &room, &owner).await["deployment"]["port"],
+        port
+    );
+    assert_eq!(
+        get_publication_state(&mut socket, &room, &other).await["deployment"]["port"],
+        replacement,
+        "moving the owner temporarily must not revive the older claim"
+    );
+    drop(socket);
+    kernel.stop_keeping_state(Duration::from_secs(15)).await;
+    drop(wait_for_port(temporary).await);
+    drop(wait_for_port(replacement).await);
+    drop(blocker);
+    let kernel = boot();
+    let mut socket = connect(&kernel).await;
+    assert_eq!(restored(&mut socket, &room, &owner).await, port);
+    assert_eq!(restored(&mut socket, &room, &other).await, replacement);
+    drop(socket);
+    kernel.stop_keeping_state(Duration::from_secs(15)).await;
+}

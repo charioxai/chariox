@@ -486,8 +486,38 @@ fn saved_publication_port(publication: &WorkflowPublicationDefinition) -> Option
 }
 
 fn last_gateway_port(publication: &WorkflowPublicationDefinition) -> Option<u16> {
-    let url = publication.deployment()?.get("local_url")?.as_str()?;
+    deployment_listener_port(publication.deployment()?)
+}
+
+fn deployment_listener_port(deployment: &serde_json::Value) -> Option<u16> {
+    let url = deployment.get("local_url")?.as_str()?;
     url::Url::parse(url).ok()?.port_or_known_default()
+}
+
+fn listened_on_saved_port(publication: &WorkflowPublicationDefinition, port: u16) -> bool {
+    last_gateway_port(publication) == Some(port)
+        || publication
+            .deployment()
+            .and_then(|d| d.get("confirmed_port"))
+            .and_then(serde_json::Value::as_u64)
+            == Some(u64::from(port))
+}
+
+// Replacing local_url with a temporary listener must not change who wins
+// a duplicate claim, even if recovery stops before the next Room starts.
+fn preserve_port_claim(
+    publication: &WorkflowPublicationDefinition,
+    deployment: &mut serde_json::Value,
+) {
+    let Some(port) = saved_publication_port(publication) else {
+        return;
+    };
+    if deployment.get("port").and_then(serde_json::Value::as_u64) == Some(u64::from(port))
+        && deployment_listener_port(deployment) != Some(port)
+        && listened_on_saved_port(publication, port)
+    {
+        deployment["confirmed_port"] = serde_json::json!(port);
+    }
 }
 
 // Two older records can claim one address. Prefer its last listener, then
@@ -497,7 +527,7 @@ fn port_claim_order(
     port: u16,
 ) -> (bool, u64, &str, &str) {
     (
-        last_gateway_port(publication) != Some(port),
+        !listened_on_saved_port(publication, port),
         publication.created_at_ms(),
         publication.session_id(),
         publication.id(),
@@ -646,7 +676,7 @@ async fn try_adopt_surviving_publication_runtime(
     let process_id = Some(verified_pid);
     let local_url = publication_local_url(host, port);
     let kernel_url = publication_runtime_kernel_url(runtime_state, None);
-    let deployment = publication_runtime_deployment_metadata(
+    let mut deployment = publication_runtime_deployment_metadata(
         "running",
         host,
         saved_publication_port(publication)
@@ -658,6 +688,7 @@ async fn try_adopt_surviving_publication_runtime(
         saved_identity.as_deref(),
         None,
     );
+    preserve_port_claim(publication, &mut deployment);
     runtime_state
         .owned
         .workflow_publication_runtimes
@@ -1516,6 +1547,7 @@ pub async fn start_publication_runtime_claimed(
         process_identity.as_deref(),
         launch_context.binding.as_ref(),
     );
+    preserve_port_claim(&publication, &mut deployment);
     if let Some(copy_session_id) = copy_session_id.as_deref() {
         deployment["app_copy_session_id"] = serde_json::json!(copy_session_id);
         // The gateway registers the copy's endpoint: the same binding gives it
@@ -2113,6 +2145,7 @@ pub fn publication_runtime_metadata_preserving_binding(
     if publication_deployment_binding(publication).is_none() {
         if let Some(port) = saved_publication_port(publication) {
             metadata["port"] = serde_json::json!(port);
+            preserve_port_claim(publication, &mut metadata);
             if metadata.get("host").is_none() {
                 if let Some(host) = publication.deployment().and_then(|d| d.get("host")) {
                     metadata["host"] = host.clone();
