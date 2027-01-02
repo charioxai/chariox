@@ -68,6 +68,7 @@ export interface KernelDevice {
     setVolume(kernelId: KernelId, target: SoundTarget, percent: number): Promise<SoundState>
     setMuted(kernelId: KernelId, target: SoundTarget, muted: boolean): Promise<SoundState>
     setDefault(kernelId: KernelId, target: SoundTarget, id: number): Promise<SoundState>
+    setVibration(kernelId: KernelId, enabled: boolean): Promise<SoundState>
   }
   readonly display: {
     status(kernelId: KernelId): Promise<DisplayState>
@@ -159,6 +160,7 @@ export function startKernelDevice(request: Request): KernelDevice {
       setVolume: (kernelId, target, percent) => sound(kernelId, { action: "set_volume", target, percent }),
       setMuted: (kernelId, target, muted) => sound(kernelId, { action: "set_muted", target, muted }),
       setDefault: (kernelId, target, id) => sound(kernelId, { action: "set_default", target, id }),
+      setVibration: (kernelId, enabled) => sound(kernelId, { action: "set_vibration", enabled }),
     },
     display: {
       status: kernelId => ask(kernelId, { op: "display", action: "status" }, displayStateOf),

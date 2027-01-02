@@ -256,6 +256,8 @@ pub enum SoundCommand {
     /// Makes the output or input with this `id` the default one: sound plays through it, or is
     /// recorded from it.
     SetDefault { target: SoundTarget, id: u32 },
+    /// Turns device-wide vibration on or off (feedbackd `max-haptic-strength`: `1.0` or `0.0`).
+    SetVibration { enabled: bool },
 }
 
 /// Which side of the sound a command is about.
@@ -731,6 +733,14 @@ pub struct SoundState {
     /// Separate incoming-call ringer loudness, persisted alongside call volumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ringer: Option<RingerState>,
+    /// Global device vibration (`feedbackd` `max-haptic-strength > 0.0`); omitted when absent
+    /// or unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vibration: Option<bool>,
+    /// Plain reason when a vibration motor is present but its setting could not be read;
+    /// omitted when vibration is absent or read cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vibration_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

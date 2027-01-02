@@ -345,14 +345,32 @@ export function useSoundArea(navigator: Navigator, kernelId: KernelId, enabled: 
   const setVolumeAction = useDeviceMutation("device-settings.sound.volume", target => `Couldn’t change the volume of the ${soundNames[target]}`, set, (target: SoundTarget, percent: number) => device.sound.setVolume(kernelId, target, percent))
   const setMutedAction = useDeviceMutation("device-settings.sound.mute", (target, muted) => `Couldn’t ${muted ? "mute" : "unmute"} the ${soundNames[target]}`, set, (target: SoundTarget, muted: boolean) => device.sound.setMuted(kernelId, target, muted))
   const setDefaultAction = useDeviceMutation("device-settings.sound.device", target => `Couldn’t switch the ${soundNames[target]}`, set, (target: SoundTarget, id: number) => device.sound.setDefault(kernelId, target, id))
+  const setVibrationAction = useDeviceMutation(
+    "device-settings.sound.vibration",
+    on => on ? "Couldn’t turn on vibration" : "Couldn’t turn off vibration",
+    set,
+    async (on: boolean) => {
+      try {
+        return await device.sound.setVibration(kernelId, on)
+      } catch (error) {
+        try {
+          set(await device.sound.status(kernelId))
+        } catch {
+          // Keep the last value read from the phone when status itself cannot be read.
+        }
+        throw error
+      }
+    },
+  )
   const refreshAction = useDeviceMutation("device-settings.sound.status", "Couldn’t read the sound settings", set, () => device.sound.status(kernelId))
   return {
     view,
     data,
-    busy: setVolumeAction.busy || setMutedAction.busy || setDefaultAction.busy || refreshAction.busy,
+    busy: setVolumeAction.busy || setMutedAction.busy || setDefaultAction.busy || setVibrationAction.busy || refreshAction.busy,
     setVolume: setVolumeAction.run,
     setMuted: setMutedAction.run,
     setDefault: setDefaultAction.run,
+    setVibration: setVibrationAction.run,
     refresh: refreshAction.run,
   }
 }

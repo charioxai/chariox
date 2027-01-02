@@ -643,6 +643,26 @@ async fn leased_agent_room_run_command_routes_phone_surfaces_for_owner_and_forei
     );
 }
 
+/// Row 2666: an agent of the person turns device vibration on and off with the Settings switch's own request.
+#[test]
+fn settings_sound_turns_vibration_on_and_off() {
+    for enabled in [true, false] {
+        let command = format!("{{\"enabled\":{enabled}}}");
+        let request = crate::transport::runtime_tools::phone_surfaces::command_request(&[
+            "settings".into(),
+            "sound".into(),
+            "set_vibration".into(),
+            command,
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            request["request"]["Device"]["command"],
+            serde_json::json!({"op": "sound", "action": "set_vibration", "enabled": enabled})
+        );
+    }
+}
+
 /// Row 1827: an agent of the person turns battery saving on and off with the page's own request.
 #[test]
 fn settings_power_turns_battery_saving_on_and_off() {

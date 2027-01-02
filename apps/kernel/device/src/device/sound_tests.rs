@@ -366,6 +366,8 @@ async fn status_lists_outputs_and_inputs_with_the_default_first() {
                 volume_percent: RINGD_DEFAULT_PERCENT,
                 muted: false,
             }),
+            vibration: None,
+            vibration_error: None,
         }
     );
     assert!(phone.changes().is_empty());
@@ -419,6 +421,8 @@ async fn set_volume_changes_the_default_output_and_nothing_else() {
                 volume_percent: RINGD_DEFAULT_PERCENT,
                 muted: false,
             }),
+            vibration: None,
+            vibration_error: None,
         }
     );
 }
@@ -1119,5 +1123,389 @@ fn ringer_uses_ringd_home_and_only_appears_when_installed() {
     assert_eq!(
         ringer_volume_path(home, &daemon),
         Some(home.join(".config/chariox/call-volume.json"))
+    );
+}
+
+const GSETTINGS: &str = r#"#!/bin/sh
+state='STATE'
+if [ -e "$state/no-feedbackd-schema" ]; then
+  echo "No such schema 'org.sigxcpu.feedbackd'" >&2
+  exit 1
+fi
+if [ -e "$state/no-schemas-installed" ]; then
+  echo "No schemas installed" >&2
+  exit 1
+fi
+if [ -e "$state/gsettings-hangs" ]; then
+  exec sleep 30
+fi
+if [ -e "$state/gsettings-refuses" ]; then
+  echo "dconf refused" >&2
+  exit 1
+fi
+case "$1" in
+  get)
+    [ "$2" = "org.sigxcpu.feedbackd" ] && [ "$3" = "max-haptic-strength" ] || exit 2
+    cat "$state/max-haptic-strength"
+    ;;
+  set)
+    [ "$2" = "org.sigxcpu.feedbackd" ] && [ "$3" = "max-haptic-strength" ] || exit 2
+    echo "$*" >> "$state/gsettings-changes"
+    if [ ! -e "$state/gsettings-ignores-write" ]; then
+      printf '%s\n' "$4" > "$state/max-haptic-strength"
+    fi
+    ;;
+  *) exit 2 ;;
+esac
+"#;
+
+impl Phone {
+    fn install_gsettings(&self, initial_strength: &str) {
+        let state = self.temp.path().join("state");
+        std::fs::write(
+            state.join("max-haptic-strength"),
+            format!("{initial_strength}\n"),
+        )
+        .unwrap();
+        let file = self.temp.path().join("tools/gsettings");
+        let script = GSETTINGS.replace("STATE", state.to_str().unwrap());
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn install_vibration_motor(&self, ff_mask: &str) {
+        let caps = self.temp.path().join("no-input-class/input0/capabilities");
+        std::fs::create_dir_all(&caps).unwrap();
+        std::fs::write(caps.join("ff"), format!("{ff_mask}\n")).unwrap();
+    }
+
+    fn gsettings_changes(&self) -> Vec<String> {
+        std::fs::read_to_string(self.state("gsettings-changes"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2666_vibration_reads_off_without_writing_and_toggles_max_haptic_strength() {
+    let phone = phone(Setup::default());
+    phone.install_vibration_motor("10000 0");
+    phone.install_gsettings("0.0");
+
+    // On a phone where vibration is already off (0.0), status reads false and writes nothing.
+    let initial = phone.sound(SoundCommand::Status).await.unwrap();
+    assert_eq!(initial.vibration, Some(false));
+    assert!(phone.gsettings_changes().is_empty());
+
+    // Turning vibration on writes 1.0 and reads back true.
+    let turned_on = phone
+        .sound(SoundCommand::SetVibration { enabled: true })
+        .await
+        .unwrap();
+    assert_eq!(turned_on.vibration, Some(true));
+    assert_eq!(
+        phone.gsettings_changes(),
+        ["set org.sigxcpu.feedbackd max-haptic-strength 1.0"]
+    );
+
+    // Turning vibration off writes 0.0 and reads back false.
+    let turned_off = phone
+        .sound(SoundCommand::SetVibration { enabled: false })
+        .await
+        .unwrap();
+    assert_eq!(turned_off.vibration, Some(false));
+    assert_eq!(
+        phone.gsettings_changes(),
+        [
+            "set org.sigxcpu.feedbackd max-haptic-strength 1.0",
+            "set org.sigxcpu.feedbackd max-haptic-strength 0.0",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2666_vibration_omitted_and_refused_without_motor_or_feedbackd() {
+    let phone = phone(Setup::default());
+    // Without vibration motor even when feedbackd schema + gsettings are installed: omitted and refused cleanly.
+    phone.install_gsettings("0.0");
+    assert_eq!(
+        phone.sound(SoundCommand::Status).await.unwrap().vibration,
+        None
+    );
+    let err = phone
+        .sound(SoundCommand::SetVibration { enabled: false })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(err),
+        refusal(
+            "sound_vibration_unsupported",
+            "This machine does not have vibration control."
+        )
+    );
+
+    // Input device with zero force-feedback mask (e.g. touchscreen or power key) still counts as no motor.
+    phone.install_vibration_motor("0");
+    assert_eq!(
+        phone.sound(SoundCommand::Status).await.unwrap().vibration,
+        None
+    );
+
+    // With vibration motor present but feedbackd schema absent: omitted and refused with one plain sentence.
+    phone.install_vibration_motor("10000 0");
+    phone.now("no-feedbackd-schema");
+    assert_eq!(
+        phone.sound(SoundCommand::Status).await.unwrap().vibration,
+        None
+    );
+    let err = phone
+        .sound(SoundCommand::SetVibration { enabled: false })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(err),
+        refusal(
+            "sound_vibration_unsupported",
+            "This machine does not have vibration control."
+        )
+    );
+    std::fs::remove_file(phone.state("no-feedbackd-schema")).unwrap();
+
+    // Minimal Linux machines with gsettings installed but zero GSettings schemas ("No schemas installed").
+    phone.now("no-schemas-installed");
+    assert_eq!(
+        phone.sound(SoundCommand::Status).await.unwrap().vibration,
+        None
+    );
+    let err = phone
+        .sound(SoundCommand::SetVibration { enabled: false })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(err),
+        refusal(
+            "sound_vibration_unsupported",
+            "This machine does not have vibration control."
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2666_vibration_refuses_when_phone_does_not_take_value() {
+    let phone = phone(Setup::default());
+    phone.install_vibration_motor("10000 0");
+    phone.install_gsettings("0.0");
+
+    // Case 1: gsettings exits non-zero.
+    phone.now("gsettings-refuses");
+    let err = phone
+        .sound(SoundCommand::SetVibration { enabled: true })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(err),
+        refusal(
+            "sound_refused",
+            "The phone did not take the vibration change. Try again."
+        )
+    );
+    std::fs::remove_file(phone.state("gsettings-refuses")).unwrap();
+
+    // Case 2: gsettings exits 0, but read-back still shows 0.0 (locked dconf key / silent ignore).
+    phone.now("gsettings-ignores-write");
+    let err = phone
+        .sound(SoundCommand::SetVibration { enabled: true })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(err),
+        refusal(
+            "sound_refused",
+            "The phone did not take the vibration change. Try again."
+        )
+    );
+    // True state read from the phone is still off.
+    assert_eq!(
+        phone.sound(SoundCommand::Status).await.unwrap().vibration,
+        Some(false)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2666_vibration_read_failure_preserves_sound_state_without_retrying() {
+    let phone = phone(Setup {
+        shorten: |waits| waits.call = Duration::from_millis(120),
+        ..Setup::default()
+    });
+    phone.install_vibration_motor("10000 0");
+    phone.install_gsettings("0.0");
+
+    // Case 1: gsettings exits non-zero while a motor is present.
+    phone.now("gsettings-refuses");
+    let state = phone
+        .sound(SoundCommand::Status)
+        .await
+        .expect("gsettings error must not fail the whole Sound page");
+    assert_eq!(state.outputs.len(), 2);
+    assert_eq!(state.inputs.len(), 3);
+    assert!(state.ringer.is_some());
+    assert_eq!(state.vibration, None);
+    assert_eq!(
+        state.vibration_error.as_deref(),
+        Some("Couldn’t read the vibration setting.")
+    );
+    std::fs::remove_file(phone.state("gsettings-refuses")).unwrap();
+
+    // Case 2: gsettings prints something that is not a number.
+    std::fs::write(phone.state("max-haptic-strength"), "not-a-number\n").unwrap();
+    let state = phone
+        .sound(SoundCommand::Status)
+        .await
+        .expect("malformed gsettings output must not fail the whole Sound page");
+    assert_eq!(state.outputs.len(), 2);
+    assert_eq!(state.inputs.len(), 3);
+    assert!(state.ringer.is_some());
+    assert_eq!(state.vibration, None);
+    assert_eq!(
+        state.vibration_error.as_deref(),
+        Some("Couldn’t read the vibration setting.")
+    );
+    std::fs::write(phone.state("max-haptic-strength"), "0.0\n").unwrap();
+
+    // Case 3: gsettings hangs / times out — Sound status must return after one timeout, not 6 retries.
+    phone.now("gsettings-hangs");
+    let started = std::time::Instant::now();
+    let state = phone
+        .sound(SoundCommand::Status)
+        .await
+        .expect("slow/hung gsettings must not fail the whole Sound page");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "vibration timeout must not trigger 6x PROFILE_SWITCH_RETRIES (took {elapsed:?})"
+    );
+    assert_eq!(state.outputs.len(), 2);
+    assert_eq!(state.inputs.len(), 3);
+    assert!(state.ringer.is_some());
+    assert_eq!(state.vibration, None);
+    assert_eq!(
+        state.vibration_error.as_deref(),
+        Some("Reading the vibration setting timed out.")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2666_no_motor_never_watches_xdg_config_for_dconf() {
+    let temp = TestTempDir::new("vibration-no-motor-watch");
+    let runtime = temp.path().join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let cfg = temp.path().join("cfg");
+    std::fs::create_dir_all(cfg.join("other-app/nested")).unwrap();
+    let no_motor = temp.path().join("no-input-class");
+
+    let prev = std::env::var_os("XDG_CONFIG_HOME");
+    std::env::set_var("XDG_CONFIG_HOME", &cfg);
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+    let _restore = Restore(prev);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let tell = crate::device::Tell::from_sender(tx);
+    let rt = runtime.clone();
+    let nm = no_motor.clone();
+    let handle = tokio::spawn(async move {
+        crate::device::sound::follow(
+            Some(&rt),
+            None,
+            Duration::from_millis(200),
+            None,
+            &nm,
+            &tell,
+        )
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    // On a machine without a vibration motor, creating dconf/user must NOT trigger any sound watch.
+    std::fs::create_dir_all(cfg.join("dconf")).unwrap();
+    std::fs::write(cfg.join("dconf/user"), b"v1").unwrap();
+    let notified = tokio::time::timeout(Duration::from_millis(350), rx.recv()).await;
+    handle.abort();
+    assert!(
+        notified.is_err(),
+        "machine without a vibration motor must not watch XDG_CONFIG_HOME for dconf"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2666_motor_watches_only_dconf_non_recursively_and_drops_config_watch() {
+    let temp = TestTempDir::new("vibration-motor-nonrecursive-watch");
+    let cfg = temp.path().join("cfg");
+    std::fs::create_dir_all(cfg.join("other-app/nested")).unwrap();
+    let input_dir = temp.path().join("input-class");
+    let caps = input_dir.join("input0/capabilities");
+    std::fs::create_dir_all(&caps).unwrap();
+    std::fs::write(caps.join("ff"), "10000 0\n").unwrap();
+
+    // Without a motor, watch_dconf_in returns None directly.
+    let (tx_none, _rx_none) = tokio::sync::mpsc::channel(4);
+    let tell_none = crate::device::Tell::from_sender(tx_none);
+    assert!(sound::vibration::watch_dconf_in(
+        &temp.path().join("no-motor"),
+        Some(&cfg),
+        &tell_none
+    )
+    .is_none());
+
+    // With a motor and no dconf/ yet: nested changes in other folders below ~/.config are NOT watched.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let tell = crate::device::Tell::from_sender(tx);
+    let _watcher = sound::vibration::watch_dconf_in(&input_dir, Some(&cfg), &tell)
+        .expect("motor with existing config dir must start a non-recursive watch");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    std::fs::write(cfg.join("other-app/nested/noise.txt"), b"hello").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .is_err(),
+        "nested files below ~/.config must never trigger notifications"
+    );
+
+    // Creating dconf/ notifies once and switches the single watch onto ~/.config/dconf only.
+    std::fs::create_dir_all(cfg.join("dconf")).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1000), rx.recv())
+            .await
+            .is_ok(),
+        "creating ~/.config/dconf must notify subscribers"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while rx.try_recv().is_ok() {}
+
+    // Writing an unrelated file in ~/.config after dconf exists must NOT notify (parent watch dropped).
+    std::fs::write(cfg.join("unrelated-file"), b"noise").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .is_err(),
+        "~/.config watch must be released once ~/.config/dconf exists"
+    );
+
+    // Writing ~/.config/dconf/user notifies cleanly.
+    std::fs::write(cfg.join("dconf/user"), b"dconf-v1").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1000), rx.recv())
+            .await
+            .is_ok(),
+        "writing ~/.config/dconf/user must notify subscribers"
     );
 }

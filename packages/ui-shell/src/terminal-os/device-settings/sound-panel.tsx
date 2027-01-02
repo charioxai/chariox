@@ -166,51 +166,87 @@ const SoundGroup = memo(function SoundGroup({
 
 const RingerGroup = memo(function RingerGroup({
   ringer,
+  vibration,
+  vibrationError,
   busy,
   onVolume,
   onMute,
+  onVibration,
   volumeApplyAll,
   muteApplyAll,
 }: {
-  readonly ringer: RingerState
+  readonly ringer?: RingerState | undefined
+  readonly vibration?: boolean | undefined
+  readonly vibrationError?: string | undefined
   readonly busy: boolean
   readonly onVolume: (percent: number) => Promise<DeviceMutationResult>
   readonly onMute: (muted: boolean) => void
+  readonly onVibration: (enabled: boolean) => void
   readonly volumeApplyAll: ReactNode
   readonly muteApplyAll: ReactNode
 }) {
   const sliderId = "device-sound-ringer-volume"
   const muteId = "device-sound-ringer-mute"
+  const vibrationId = "device-sound-vibration"
 
   return (
     <>
       <h3 className="choice-section-label device-settings-section">Ringer and alerts</h3>
       <div className="settings-kernels" data-sound-group="ringer">
-        <VolumeSlider
-          id={sliderId}
-          label="Volume"
-          value={ringer.volume_percent}
-          disabled={busy}
-          onCommit={onVolume}
-          after={volumeApplyAll}
-        />
+        {ringer ? (
+          <>
+            <VolumeSlider
+              id={sliderId}
+              label="Volume"
+              value={ringer.volume_percent}
+              disabled={busy}
+              onCommit={onVolume}
+              after={volumeApplyAll}
+            />
 
-        <div className="device-setting-row" data-sound-mute-row="ringer">
-          <div className="notification-exit-switch device-switch-row">
-            <label htmlFor={muteId}>
-              <span className="settings-kernel-name">Mute</span>
-              <Switch
-                id={muteId}
-                className="device-switch"
-                checked={ringer.muted}
-                disabled={busy}
-                aria-label="Mute ringer and alerts"
-                onChange={event => onMute(event.currentTarget.checked)}
-              />
-            </label>
+            <div className="device-setting-row" data-sound-mute-row="ringer">
+              <div className="notification-exit-switch device-switch-row">
+                <label htmlFor={muteId}>
+                  <span className="settings-kernel-name">Mute</span>
+                  <Switch
+                    id={muteId}
+                    className="device-switch"
+                    checked={ringer.muted}
+                    disabled={busy}
+                    aria-label="Mute ringer and alerts"
+                    onChange={event => onMute(event.currentTarget.checked)}
+                  />
+                </label>
+              </div>
+              {muteApplyAll}
+            </div>
+          </>
+        ) : null}
+
+        {typeof vibration === "boolean" ? (
+          <div className="device-setting-row" data-sound-vibration-row>
+            <div className="notification-exit-switch device-switch-row">
+              <label htmlFor={vibrationId}>
+                <span className="settings-kernel-name">Vibration</span>
+                <Switch
+                  id={vibrationId}
+                  className="device-switch"
+                  checked={vibration}
+                  disabled={busy}
+                  aria-label="Vibration"
+                  onChange={event => onVibration(event.currentTarget.checked)}
+                />
+              </label>
+            </div>
           </div>
-          {muteApplyAll}
-        </div>
+        ) : vibrationError ? (
+          <div className="device-setting-row" data-sound-vibration-row data-sound-vibration-error>
+            <div className="notification-exit-switch device-switch-row">
+              <span className="settings-kernel-name">Vibration</span>
+              <small className="nav-row-count">{vibrationError}</small>
+            </div>
+          </div>
+        ) : null}
       </div>
     </>
   )
@@ -265,9 +301,11 @@ export const SoundPanel = memo(function SoundPanel({
             volumeApplyAll={applyOutputVolume.control}
             muteApplyAll={applyOutputMute.control}
           />
-          {state.ringer ? (
+          {state.ringer || typeof state.vibration === "boolean" || Boolean(state.vibration_error) ? (
             <RingerGroup
               ringer={state.ringer}
+              vibration={state.vibration}
+              vibrationError={state.vibration_error}
               busy={sound.busy}
               onVolume={percent => {
                 levels.current.ringer = percent
@@ -278,6 +316,9 @@ export const SoundPanel = memo(function SoundPanel({
                 mutes.current.ringer = muted
                 applyRingerMute.offer()
                 void sound.setMuted("ringer", muted)
+              }}
+              onVibration={enabled => {
+                void sound.setVibration(enabled)
               }}
               volumeApplyAll={applyRingerVolume.control}
               muteApplyAll={applyRingerMute.control}

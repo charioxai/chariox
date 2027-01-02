@@ -23,6 +23,7 @@ const PROFILE_SWITCH_RETRIES: usize = 6;
 const PROFILE_SWITCH_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 mod ringer;
+pub(super) mod vibration;
 
 /// What a machine without sound control is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +155,8 @@ pub struct Sound {
     runtime_dir: PathBuf,
     pw_dump: PathBuf,
     wpctl: PathBuf,
+    gsettings: Option<PathBuf>,
+    input_class_dir: PathBuf,
     ringer_volume_path: Option<PathBuf>,
     /// How long one run of a tool may take.
     call: Duration,
@@ -180,9 +183,16 @@ impl Sound {
             runtime_dir: runtime_dir.to_owned(),
             pw_dump: tool("pw-dump").ok_or(Missing::Tools)?,
             wpctl: tool("wpctl").ok_or(Missing::Tools)?,
+            gsettings: tool("gsettings"),
+            input_class_dir: PathBuf::from("/sys/class/input"),
             ringer_volume_path: ringer_volume_path.map(Path::to_path_buf),
             call,
         })
+    }
+
+    pub(crate) fn with_input_class_dir(mut self, input_class_dir: PathBuf) -> Self {
+        self.input_class_dir = input_class_dir;
+        self
     }
 
     pub async fn run(&self, command: SoundCommand) -> Result<SoundState, DaemonError> {
@@ -191,6 +201,7 @@ impl Sound {
             SoundCommand::SetVolume { target, percent } => self.set_volume(target, percent).await,
             SoundCommand::SetMuted { target, muted } => self.set_muted(target, muted).await,
             SoundCommand::SetDefault { target, id } => self.set_default(target, id).await,
+            SoundCommand::SetVibration { enabled } => self.set_vibration(enabled).await,
         }
     }
 
@@ -268,11 +279,17 @@ impl Sound {
             unavailable()
         })?;
         let nodes = nodes(&dump);
-        let volumes = join_all(nodes.iter().map(|node| self.volume(node.id))).await;
+        let (volumes, ringer, vibration) = tokio::join!(
+            join_all(nodes.iter().map(|node| self.volume(node.id))),
+            self.read_ringer(),
+            self.read_vibration(),
+        );
         let mut state = SoundState {
             outputs: Vec::new(),
             inputs: Vec::new(),
-            ringer: self.read_ringer().await?,
+            ringer: ringer?,
+            vibration: vibration.value,
+            vibration_error: vibration.error,
         };
         for (node, volume) in nodes.into_iter().zip(volumes) {
             let (volume_percent, muted) = volume?;
@@ -366,6 +383,22 @@ impl Sound {
         self.status().await
     }
 
+    async fn set_vibration(&self, enabled: bool) -> Result<SoundState, DaemonError> {
+        self.write_vibration(enabled).await?;
+        let state = self.status().await?;
+        if state.vibration != Some(enabled) {
+            log_warn(
+                "vibration did not keep the requested state",
+                serde_json::json!({"requested": enabled, "actual": state.vibration}),
+            );
+            return Err(failure(
+                "sound_refused",
+                "The phone did not take the vibration change. Try again.".to_owned(),
+            ));
+        }
+        Ok(state)
+    }
+
     async fn read_ringer(&self) -> Result<Option<RingerState>, DaemonError> {
         let Some(path) = self.ringer_volume_path.clone() else {
             return Ok(None);
@@ -442,6 +475,15 @@ impl Sound {
     /// Runs a tool against the kernel user's PipeWire until it ends, at most `call` long; a tool
     /// still running then is stopped. The C locale keeps `0.40` from being printed as `0,40`.
     async fn tool(&self, tool: &Path, arguments: &[&str]) -> Result<Output, DaemonError> {
+        self.tool_with_bus(tool, arguments, None).await
+    }
+
+    pub(super) async fn tool_with_bus(
+        &self,
+        tool: &Path,
+        arguments: &[&str],
+        session_bus: Option<&str>,
+    ) -> Result<Output, DaemonError> {
         let mut command = tokio::process::Command::new(tool);
         command
             .args(arguments)
@@ -449,6 +491,9 @@ impl Sound {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .kill_on_drop(true);
+        if let Some(address) = session_bus {
+            command.env("DBUS_SESSION_BUS_ADDRESS", address);
+        }
         match tokio::time::timeout(self.call, command.bounded_output()).await {
             Ok(Ok(output)) => Ok(output),
             Ok(Err(error)) => {
@@ -481,6 +526,7 @@ pub async fn follow(
     tool_path: Option<&OsStr>,
     call: Duration,
     ringer_volume_path: Option<&Path>,
+    input_class_dir: &Path,
     tell: &Tell,
 ) {
     use notify::{EventKind, RecursiveMode, Watcher as _};
@@ -512,6 +558,7 @@ pub async fn follow(
         watcher.watch(&parent, RecursiveMode::NonRecursive).ok()?;
         Some(watcher)
     });
+    let _vibration_watcher = vibration::watch_dconf(input_class_dir, tell);
     let (socket_changed, mut socket_changes) = tokio::sync::mpsc::channel(1);
     let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let socket = event.is_ok_and(|event| {

@@ -921,6 +921,9 @@ fn synonyms_for(term: &str) -> &'static [&'static str] {
         "phonebook" => &["contacts", "contact", "addre"],
         "recent" => &["calls", "recents", "history"],
         "setting" => &["settings", "device", "power", "sound", "display"],
+        "haptic" | "vibrate" | "vibration" => {
+            &["vibration", "sound", "settings", "setting", "device"]
+        }
         "volume" => &["sound", "settings", "setting", "device"],
         "worker" => &["agent"],
         _ => &[],
