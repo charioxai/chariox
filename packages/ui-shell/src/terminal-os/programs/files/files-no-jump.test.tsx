@@ -125,6 +125,7 @@ test("Place 6 Files toolbar buttons stay steady when transfers start and column 
 
   await act(async () => { root.render(renderFiles(true, { percent: 100 }, ["/home", "/home/alpha"], true)) })
   assert.equal(host.querySelector<HTMLElement>('[data-files-column="/home"]')!.style.flexBasis, "", "follow() must keep column 1 flexBasis empty when column 2 opens")
+  assert.equal(host.querySelector<HTMLElement>('[data-files-column="/home/alpha"]')!.style.flexBasis, "", "follow() must not set inline flexBasis on newly opened last directory column")
   await paint()
   const after = await measure()
 
