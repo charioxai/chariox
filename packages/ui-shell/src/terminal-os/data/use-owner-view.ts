@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { ownerViewResource, type KernelId, type Navigator, type OwnerViewStatus, type OwnerViewWatcher } from "@chariox/terminal-domain"
 import { ownerViewMutationNeedsPublish, ownerViewRows, ownerViewTargets } from "../owner-view-rows.js"
 import { ownerViewBrowserStats, ownerViewPictureRequests, ownerViewSnapshot, type OwnerViewPath, type OwnerViewSnapshot } from "../owner-view-browser-stats.js"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "../page-screen-blank.js"
 import { reportUiError } from "../ui-error.js"
 import { useOptimisticAction } from "./use-action.js"
 
@@ -67,7 +68,7 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
       const key = JSON.stringify(rows)
       for (const target of targets) {
         const wanted = target.status.snapshotWanted
-        const statsDue = stats !== null && wanted !== null && performance.now() - target.statsAt >= statsEveryMs
+        const statsDue = stats !== null && wanted !== null && !pageScreenIsBlanked() && performance.now() - target.statsAt >= statsEveryMs
         const pictureDue = pictures.current.due(target.kernelId, wanted)
         if (target.waiting || (target.last === key && !statsDue && !pictureDue) || (target.status.tabId === null && !host.ownerDocument.hasFocus())) continue
         const earlier = pending.current.get(target.kernelId)
@@ -108,7 +109,7 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
 
     let statsTimer = 0
     const startStats = () => {
-      if (!stats || statsTimer || host.ownerDocument.visibilityState !== "visible") return
+      if (!stats || statsTimer || host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) return
       statsTimer = window.setInterval(schedule, statsEveryMs)
     }
     const stopStats = () => {
@@ -117,7 +118,7 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
       statsTimer = 0
     }
     const onVisibility = () => {
-      if (host.ownerDocument.visibilityState !== "visible") stopStats()
+      if (host.ownerDocument.visibilityState !== "visible" || pageScreenIsBlanked()) stopStats()
       else {
         startStats()
         schedule()
@@ -126,6 +127,7 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
     const observer = new window.MutationObserver(records => { if (ownerViewMutationNeedsPublish(records, window)) schedule() })
     observer.observe(host, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["aria-hidden", "class", "hidden", "inert", "style"] })
     host.ownerDocument.addEventListener("visibilitychange", onVisibility)
+    const stopBlanked = onPageScreenBlanked(onVisibility)
     window.addEventListener("focus", schedule)
     window.addEventListener("resize", schedule)
     const stopWatchingKernels = navigator.kernels.subscribe(() => schedule())
@@ -134,6 +136,7 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
     return () => {
       stopped = true
       stopStats()
+      stopBlanked()
       observer.disconnect()
       stopWatchingKernels()
       if (frame) window.cancelAnimationFrame(frame)
