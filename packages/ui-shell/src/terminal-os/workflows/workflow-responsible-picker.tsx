@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { NavRowButton } from "../../design-system/NavRowButton.js"
+import { SearchInput } from "../../design-system/SearchInput.js"
 import { PhoneSheet } from "../phone-sheet.js"
 import { Fragment, memo, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
@@ -33,7 +34,7 @@ export const WorkflowResponsiblePicker = memo(function WorkflowResponsiblePicker
   const rows = () => [...(panel.current?.querySelectorAll<HTMLElement>("button:not(:disabled)") ?? [])]
   return createPortal(<div ref={panel} className="provider-menu notification-source-menu workflow-responsible-menu" role="menu" aria-label="Responsible" tabIndex={-1}>
     <PhoneSheet back={close} opener={anchor} deferFocus={compact} />
-    <input className="notification-source-search" aria-label="Search agents" placeholder="Search" value={search} autoFocus={!compact} onChange={event => setSearch(event.target.value)}
+    <SearchInput className="notification-source-search" aria-label="Search agents" placeholder="Search" value={search} autoFocus={!compact} onChange={event => setSearch(event.target.value)}
       onKeyDown={event => {
         if (event.key === "ArrowDown") { event.preventDefault(); rows()[0]?.focus() }
         // Enter takes the first agent the search leaves; with nothing typed it takes the person.
