@@ -86,11 +86,13 @@ export const slicesStyles = `
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 100%;
+  font-variant-numeric: tabular-nums;
 }
 .slices-progress {
   color: var(--muted);
   overflow-wrap: anywhere;
   max-width: 100%;
+  font-variant-numeric: tabular-nums;
 }
 .slices-row-actions {
   display: flex;
@@ -161,6 +163,7 @@ export const slicesStyles = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .slices-detail-error {
   color: var(--danger);
