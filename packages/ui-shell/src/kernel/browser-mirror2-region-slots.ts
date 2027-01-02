@@ -263,14 +263,18 @@ export class Mirror2RegionSlots {
     const visibleSlots: LayoutSlot[] = []
     const hidden: Element[] = []
     for (const [id, slot] of this.slots) {
-      if (!this.visible.has(id) || this.scrollSuspended.has(id)) continue
+      if (!this.visible.has(id)) continue
+      const suspended = this.scrollSuspended.has(id)
       const node = this.context.node(id) as Element | undefined
+      // Non-composited <video> renders directly on the mirrored <video> element in DOM stacking order,
+      // so keep its region stream alive while scrolling (still deferring compositedSize reads).
+      if (suspended && !(slot.video && !slot.composited && !node?.hasAttribute?.('controls'))) continue
       if (!node?.isConnected || !regionVisible(node, this.context.owner)) {
         if (node) hidden.push(node)
         continue
       }
       let current = slot
-      if (this.compositedDirty.has(id) && this.lastPacketMeta) {
+      if (!suspended && this.compositedDirty.has(id) && this.lastPacketMeta) {
         const record = this.context.record(id)
         if (record?.size) {
           this.syncSlot(id, node as HTMLElement, [...record.size] as [number, number], this.lastPacketMeta, true)

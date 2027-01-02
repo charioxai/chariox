@@ -1419,3 +1419,125 @@ test('row 1218 fix 7 v3: DisplayStream falls back to lossless frame on BrowserEn
   await stream.close();
  }
 });
+
+test('tryDirectVideoRegion captures full <video> element box so viewport clipping during scroll keeps stream alive without geometry_size retirement', async () => {
+ const { tryDirectVideoRegion } = await import('./kernel-browser-screencast-region.mjs');
+ const connection = {
+  isOpen: () => true,
+  subscribe: () => () => {},
+  send: async (method, params) => {
+   if (method === 'Runtime.addBinding') return {};
+   if (method === 'Runtime.evaluate' && params?.expression?.includes('installDirectVideoController')) {
+    return { result: { value: { ok: true, tag: 'video', acceleration: 'prefer-software' } } };
+   }
+   return { result: { value: true } };
+  },
+ };
+ let alive = true, closed = false, attached = null;
+ const lease = {
+  binding_id: 'b-direct-full', tab_id: 't1', document_id: 'D1', sequence: 5, device_scale_factor: 1,
+  rect: { x: 0, y: 0, width: 640, height: 300 },
+  element_offset: { x: 0, y: 100 },
+  isAlive: () => alive,
+  isCurrent: async () => alive,
+  publishCurrent: async () => alive,
+  publishBeside: async () => alive,
+  directElement: () => ({
+   connection, sessionId: 's1', executionContextId: 1, uniqueContextId: null, worldRef: 'obs',
+   regionId: 'n1', clipped: true, elementWidth: 640, elementHeight: 400,
+  }),
+  attachDisplay: d => { attached = d; },
+  close: async () => { alive = false; closed = true; },
+ };
+ const host = {
+  generation: 1,
+  protection: { unknown: false, display_masked: false, targets: [] },
+  displays: new Map(),
+  scales: new Map([['t1', 1]]),
+  displayTarget: async () => ({ tab_id: 't1', target_id: 'T1', document_id: 'D1' }),
+  armDisplayExpiry: () => {},
+  timing: () => {},
+  mirror: { v2: { regions: { resolve: async () => lease } } },
+ };
+ const command = {
+  tab_id: 't1', generation: 1, codecs: ['png', 'avc1.420033'], bitrate: 2_000_000, device_scale_factor: 1,
+  target: { kind: 'region', mirror_subscription_id: 'm1', document_id: 'D1', sequence: 5, region_id: 'n1' },
+ };
+ const res = await tryDirectVideoRegion(host, command, 'owner', new AbortController().signal);
+ assert.ok(res, 'eligible top-level <video> must subscribe via tryDirectVideoRegion');
+ try {
+  assert.equal(res.css_width, 640, 'full-element DirectVideoCapture uses full element width');
+  assert.equal(res.css_height, 400, 'full-element DirectVideoCapture uses full element height even when viewport-clipped at open');
+  assert.deepEqual(res.region_offset, { x: 0, y: 0 }, 'full-element DirectVideoCapture uses zero region_offset');
+  assert.equal(attached.isFullElementDirect, true);
+
+  // Scrolling further off the top (visible height shrinks 300 -> 180) must move in-place without retiring.
+  assert.equal(await attached.moveRegionCrop({ box: [0, -220, 640, 400], rect: { x: 0, y: 0, width: 640, height: 180 }, composited: false }), true);
+  let invalidations = 0;
+  attached.refiner = { invalidate: () => { invalidations++; }, close: () => {} };
+  const revBeforeUnclip = attached.regionCropRevision();
+  // Scrolling back fully into view (visible height grows 180 -> 400) must bump cropRevision & invalidate refiner.
+  assert.equal(await attached.moveRegionCrop({ box: [0, 80, 640, 400], rect: { x: 0, y: 80, width: 640, height: 400 }, composited: false }), true);
+  assert.ok(attached.regionCropRevision() > revBeforeUnclip, 'clipped -> unclipped transition must bump cropRevision');
+  assert.ok(invalidations >= 1, 'clipped -> unclipped transition must invalidate refiner');
+  // Transitioning unclipped -> clipped must ALSO bump cropRevision & invalidate refiner.
+  const revBeforeReclip = attached.regionCropRevision();
+  const invBeforeReclip = invalidations;
+  assert.equal(attached.syncFullElementBox({ box: [0, -40, 640, 400], rect: { x: 0, y: 0, width: 640, height: 360 }, composited: false }), true);
+  assert.ok(attached.regionCropRevision() > revBeforeReclip, 'unclipped -> clipped transition must bump cropRevision');
+  assert.ok(invalidations > invBeforeReclip, 'unclipped -> clipped transition must invalidate refiner');
+  // Clipped exact capture must fail closed with busy:true.
+  await assert.rejects(() => attached.regionSource.exactCapture(), err => err?.busy === true);
+  // Actual element resize (640x400 -> 320x200) or composited transition must still return false so lease retires.
+  assert.equal(await attached.moveRegionCrop({ box: [0, 80, 320, 200], rect: { x: 0, y: 80, width: 320, height: 200 }, composited: false }), false);
+  assert.equal(await attached.moveRegionCrop({ box: [0, 80, 640, 400], rect: { x: 0, y: 80, width: 640, height: 400 }, composited: true }), false);
+ } finally {
+  await attached.close();
+  assert.equal(closed, true);
+ }
+});
+
+test('fullElementDirect resolveInput maps element-relative coordinates against clipped rect without double-offsetting and rejects clipped margins', async () => {
+ const { Mirror2Regions } = await import('./kernel-browser-mirror2-regions.mjs');
+ const seenActions = [];
+ let currentBox = { id: 'n1', box: [0, -100, 640, 400], clip: [0, 0, 640, 300], distorted: false };
+ const host = {
+  generation: 1,
+  protection: { key: 'p', values: [] },
+  displays: new Map(),
+  scales: new Map([['t1', 1]]),
+  removeDisplay: async () => {},
+  pageSize: () => ({ width: 1280, height: 800 }),
+  tabs: new Map([['t1', { tab_id: 't1', target_id: 'T1', document_id: 'D1' }]]),
+ };
+ const stream = {
+  id: 'm1', wire: 2, tab_id: 't1', document_id: 'D1', scope: 'owner', audience: 'owner', generation: 1,
+  issued: 5, resetAt: 1, density: 1, policy: host.protection, chain: Promise.resolve(),
+  attrSequence: new Map(), introduced: new Map([['n1', 1]]), identity: new Map([['n1', 1]]),
+  regionRecords: new Map([['n1', { id: 'n1', kind: 'tile', tag: 'video', parent: null }]]),
+  world: { connection: { isOpen: () => true }, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T1', loaderId: 'D1' } },
+ };
+ const mirror = {
+  host,
+  wake: () => {},
+  service: { require: () => stream },
+  regionBoxes: async () => [currentBox],
+  resolveInput: async (_s, _t, req) => { seenActions.push(req.action); return { input: req.action, guard: async () => {} }; },
+ };
+ const regions = new Mirror2Regions(mirror);
+ const lease = await regions.resolve({ mirror_subscription_id: 'm1', document_id: 'D1', sequence: 5, region_id: 'n1', generation: 1 }, 'owner');
+ const display = {
+  subscription_id: 'd-full-input', tab_id: 't1', observed_by: 'owner', isFullElementDirect: true,
+  syncFullElementBox: () => true, moveRegionCrop: async () => true, endLease: () => {},
+ };
+ lease.attachDisplay(display);
+ try {
+  // Click inside clipped-off top margin (element y=50 < clip offset 100) must be refused.
+  await assert.rejects(() => lease.resolveInput({ kind: 'click', x: 100, y: 50, sequence: 5 }, 'owner'), err => err?.mirrorReason === 'region_input');
+  // Click in visible bottom portion (element y=350 -> clipped rect ry=250 < 300) must succeed and forward exact element-relative y=350 (no double-offset to 450).
+  await lease.resolveInput({ kind: 'click', x: 320, y: 350, sequence: 5 }, 'owner');
+  assert.deepEqual(seenActions.at(-1), { kind: 'click', node_id: 'n1', x: 320, y: 350 });
+ } finally {
+  await lease.close();
+ }
+});

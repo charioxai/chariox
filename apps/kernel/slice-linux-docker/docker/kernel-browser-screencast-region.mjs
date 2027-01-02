@@ -42,6 +42,50 @@ function warmSpareEncoder(host){
  const timer=setTimeout(()=>{if(host.spareRegionEncoder?.encoder===encoder){host.spareRegionEncoder=null;void encoder.close();}},SPARE_ENCODER_MS);
  timer.unref?.();host.spareRegionEncoder={encoder,timer};
 }
+function createExactCapture({host,tab,lease,scale,motion,width,height,getTarget,getCrop,isClipped,setMeasuring}){
+ const originMatches=(a,b)=>a&&b&&a.scale===1&&b.scale===1&&Math.abs(a.pageX-b.pageX)<=1e-3&&Math.abs(a.pageY-b.pageY)<=1e-3;
+ const sampleMatches=(a,b)=>originMatches(a,b)&&a.scroll_gen===b.scroll_gen;
+ return async()=>{
+  if(isClipped?.())throw Object.assign(Error('MP-08: clipped direct video skips viewport exact capture'),{busy:true});
+  setMeasuring?.(1);
+  try{
+   if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired before exact capture'),{busy:true});
+  }finally{setMeasuring?.(-1);}
+  if(isClipped?.())throw Object.assign(Error('MP-08: clipped direct video skips viewport exact capture'),{busy:true});
+  const {rev,left:snapLeft,top:snapTop}=getCrop();
+  const sampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
+  if(sampled&&!(sampled.scale===1&&Number.isFinite(sampled.pageX)&&Number.isFinite(sampled.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});
+  const factor=scale/(host.scales.get(tab.tab_id)??1);
+  const targetConn=getTarget();
+  const origin=async()=>{const v=(await targetConn.connection.send('Page.getLayoutMetrics',{},targetConn.sessionId))?.cssVisualViewport;
+   if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
+  const before=await origin();
+  if(sampled&&!originMatches(before,sampled))throw Object.assign(Error('MP-08: screencast region viewport origin moved before exact capture'),{busy:true});
+  const {protected_regions=[],...shot}=await host.screenshot(tab,{x:snapLeft/motion,y:snapTop/motion,width:width/motion,height:height/motion,scale:factor,origin:sampled??before},true,'png',false,true);
+  const after=await origin();
+  if(after.pageX!==before.pageX||after.pageY!==before.pageY||(sampled&&!originMatches(after,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+  if(sampled&&Number.isSafeInteger(sampled.scroll_gen)){
+   const flushed=typeof lease.flushScroll==='function'
+     ?await lease.flushScroll(60)
+     :await new Promise(resolve=>{
+       if(typeof targetConn?.connection?.send!=='function'||targetConn.connection.isOpen?.()===false){resolve(false);return;}
+       let done=false;
+       const finish=ok=>{if(done)return;done=true;clearTimeout(timer);resolve(ok);};
+       const timer=setTimeout(()=>finish(false),60);
+       timer.unref?.();
+       targetConn.connection.send('Runtime.evaluate',{expression:'typeof requestAnimationFrame==="function"?new Promise(r=>requestAnimationFrame(()=>r(true))):true',awaitPromise:true,...(Number.isSafeInteger(targetConn.executionContextId)?{contextId:targetConn.executionContextId}:{})},targetConn.sessionId,{timeoutMs:60})
+         .then(r=>finish(!r?.exceptionDetails&&r?.result?.value===true),()=>finish(false));
+     });
+   if(!flushed)throw Object.assign(Error('MP-08: screencast region scroll flush timed out'),{busy:true});
+  }
+  if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired during its exact capture'),{busy:true});
+  const postSampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
+  if(isClipped?.()||getCrop().rev!==rev||(sampled&&!sampleMatches(postSampled,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
+  if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
+  const png=Buffer.from(shot.data_base64,'base64');
+  return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),crop_revision:rev,[displayMaskRegions]:[],[displayFullMaskRegions]:[]};
+ };
+}
 export async function subscribeScreencastRegion(host,command,scope,signal,{Screencast}){
  const target=command.target,tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions||typeof host.screencastFor!=='function')refuse();
@@ -81,59 +125,11 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   const placement=Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
   if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
   const allowed=p=>host.protection===p&&!screencastProtected(host,tab,p)&&host.generation===generation;
-  const originMatches=(a,b)=>a&&b&&a.scale===1&&b.scale===1&&Math.abs(a.pageX-b.pageX)<=1e-3&&Math.abs(a.pageY-b.pageY)<=1e-3;
-  const sampleMatches=(a,b)=>originMatches(a,b)&&a.scroll_gen===b.scroll_gen;
-  const makeExact=getTarget=>async()=>{
-   // Row 1301: remeasure live geometry (and its co-sampled viewport page origin) before exact
-   // readback so a paused video scrolled in-place—or scrolled and returned before post-readback
-   // validation—never combines a displaced Page.getLayoutMetrics origin with an earlier viewport crop.
-   exactMeasuring++;
-   try{
-    if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired before exact capture'),{busy:true});
-   }finally{exactMeasuring--;}
-   const rev=cropRevision,snapLeft=cropLeft,snapTop=cropTop;
-   const sampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
-   if(sampled&&!(sampled.scale===1&&Number.isFinite(sampled.pageX)&&Number.isFinite(sampled.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});
-   const factor=scale/(host.scales.get(tab.tab_id)??1);
-   // The lease rect is in viewport coordinates: the clip carries the visual viewport's page origin it was measured at, read
-   // around the capture and verified against the co-sampled origin from the live region check; an unzoomed viewport only,
-   // and one that moved before or during the capture refuses as `busy` so the refiner retries cleanly.
-   const targetConn=getTarget();
-   const origin=async()=>{const v=(await targetConn.connection.send('Page.getLayoutMetrics',{},targetConn.sessionId))?.cssVisualViewport;
-    if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
-   const before=await origin();
-   if(sampled&&!originMatches(before,sampled))throw Object.assign(Error('MP-08: screencast region viewport origin moved before exact capture'),{busy:true});
-   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:snapLeft/motion,y:snapTop/motion,width:width/motion,height:height/motion,scale:factor,origin:sampled??before},true,'png',false,true);
-   const after=await origin();
-   if(after.pageX!==before.pageX||after.pageY!==before.pageY||(sampled&&!originMatches(after,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
-   // Row 1301: a scroll performed inside requestAnimationFrame paints in that frame (visible to
-   // Page.captureScreenshot) while its DOM scroll event fires in the next frame's RunScrollSteps.
-   // Flush only this region's frame chain under a host-enforced deadline (60 ms) and fail closed
-   // as `busy` if unconfirmed so a throttled renderer never admits stale pixels and an unrelated
-   // busy sibling iframe never delays this capture.
-   if(sampled&&Number.isSafeInteger(sampled.scroll_gen)){
-    const flushed=typeof lease.flushScroll==='function'
-      ?await lease.flushScroll(60)
-      :await new Promise(resolve=>{
-        if(typeof targetConn?.connection?.send!=='function'||targetConn.connection.isOpen?.()===false){resolve(false);return;}
-        let done=false;
-        const finish=ok=>{if(done)return;done=true;clearTimeout(timer);resolve(ok);};
-        const timer=setTimeout(()=>finish(false),60);
-        timer.unref?.();
-        targetConn.connection.send('Runtime.evaluate',{expression:'typeof requestAnimationFrame==="function"?new Promise(r=>requestAnimationFrame(()=>r(true))):true',awaitPromise:true,...(Number.isSafeInteger(targetConn.executionContextId)?{contextId:targetConn.executionContextId}:{})},targetConn.sessionId,{timeoutMs:60})
-          .then(r=>finish(!r?.exceptionDetails&&r?.result?.value===true),()=>finish(false));
-      });
-    if(!flushed)throw Object.assign(Error('MP-08: screencast region scroll flush timed out'),{busy:true});
-   }
-   // Row 1301: uncached live lease check after readback confirms geometry and viewport origin
-   // stayed consistent across the readback even when Mirror2 movedAt is delayed.
-   if(!await lease.isCurrent())throw Object.assign(Error('MP-08: screencast region retired during its exact capture'),{busy:true});
-   const postSampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
-   if(cropRevision!==rev||(sampled&&!sampleMatches(postSampled,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
-   if(protected_regions.length)throw Error('MP-11: protected pixels in a screencast region');
-   const png=Buffer.from(shot.data_base64,'base64');
-   return {...shot,width:png.readUInt32BE(16),height:png.readUInt32BE(20),crop_revision:rev,[displayMaskRegions]:[],[displayFullMaskRegions]:[]};
-  };
+  const makeExact=getTarget=>createExactCapture({
+   host,tab,lease,scale,motion,width,height,getTarget,
+   getCrop:()=>({rev:cropRevision,left:cropLeft,top:cropTop}),
+   setMeasuring:d=>{exactMeasuring+=d;},
+  });
   // Row 1218 / 1127: for untransformed top-level <video> regions without protection (including clipped
   // intersections >= 16px on each axis), capture VideoFrame(video) directly inside the Mirror2 isolated
   // world with WebCodecs H.264 before starting a full-page Page.startScreencast.
@@ -257,6 +253,130 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    host.cpuGovernor?.unregister(stream.subscription_id);
    try{const errors=(await Promise.allSettled([close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
    finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!usedDirect&&!host.portableEncoderUnavailable&&host.generation===generation&&!host.stopping&&!host.stopped)warmSpareEncoder(host);}
+  })();
+  lease.attachDisplay(stream);host.armDisplayExpiry(stream);
+  return result;
+ }catch(error){
+  let current;
+  try{current=await lease.isCurrent();}
+  finally{if(stream)await stream.close();else{try{await Promise.all([source?.close(),encoder?.close?.()]);}finally{await lease.close();}}}
+  if(!current)refuse();
+  throw error;
+ }
+}
+// Direct VideoFrame(<video>) region capture for headed Linux too: captures the full <video> element box
+// when it fits within WebCodecs bounds so scrolling across viewport edges never retires on geometry_size.
+// Returns null (closing its lease cleanly) when the region is not an eligible unprotected <video>, letting
+// the caller fall back to NativeWindowRegionCapture without side effects.
+export async function tryDirectVideoRegion(host,command,scope,signal){
+ if(process.env.CHARIOX_BROWSER_DIRECT_VIDEO==='0')return null;
+ const target=command.target,tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
+ if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions)return null;
+ const {kind,...reference}=target,codec=regionCodecs.find(value=>command.codecs.includes(value));
+ if(!codec)return null;
+ const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
+ let source,stream,encoder=null;
+ try{
+  const allowed=p=>host.protection===p&&!screencastProtected(host,tab,p)&&host.generation===generation;
+  const directTarget=typeof lease.directElement==='function'?lease.directElement():null;
+  if(lease.tab_id!==tab.tab_id||lease.document_id!==tab.document_id||!directTarget||!allowed(policy)||!await lease.isCurrent()){
+   await lease.close();
+   return null;
+  }
+  const scale=lease.device_scale_factor,motion=1,r=lease.rect;
+  const elemW=2*Math.floor((directTarget.elementWidth??0)/2),elemH=2*Math.floor((directTarget.elementHeight??0)/2);
+  const fullElementDirect=elemW>=2&&elemH>=2&&elemW<=2560&&elemH<=1600&&elemW*elemH<=2560*1600;
+  const clipLeft=Math.ceil(r.x*motion),clipTop=Math.ceil(r.y*motion);
+  const clipWidth=2*Math.floor((Math.floor((r.x+r.width)*motion)-clipLeft)/2),clipHeight=2*Math.floor((Math.floor((r.y+r.height)*motion)-clipTop)/2);
+  const capWidth=fullElementDirect?elemW:clipWidth,capHeight=fullElementDirect?elemH:clipHeight;
+  const capClipped=fullElementDirect?false:Boolean(directTarget.clipped);
+  if(capWidth<2||capHeight<2||(capClipped&&(capWidth<16||capHeight<16))){
+   await lease.close();
+   return null;
+  }
+  const clipOffset={x:clipLeft/motion-r.x,y:clipTop/motion-r.y};
+  const element=lease.element_offset;
+  if(!fullElementDirect&&(!element||![element.x,element.y].every(v=>Number.isFinite(v)&&v>=0))){
+   await lease.close();
+   return null;
+  }
+  const placement=fullElementDirect?Object.freeze({x:0,y:0}):Object.freeze({x:element.x+clipOffset.x,y:element.y+clipOffset.y});
+  const offset=fullElementDirect?{x:0,y:0}:clipOffset;
+  let cropLeft=fullElementDirect?r.x*motion:clipLeft,cropTop=fullElementDirect?r.y*motion:clipTop,cropRevision=0,exactMeasuring=0;
+  let directCurrentlyClipped=Boolean(directTarget.clipped);
+  const updateCropOrigin=(newLeft,newTop)=>{
+   if(newLeft!==cropLeft||newTop!==cropTop){cropLeft=newLeft;cropTop=newTop;cropRevision++;if(exactMeasuring===0)stream?.refiner?.invalidate();}
+  };
+  const makeExact=createExactCapture({
+   host,tab,lease,scale,motion,width:capWidth,height:capHeight,
+   getTarget:()=>directTarget,
+   getCrop:()=>({rev:cropRevision,left:cropLeft,top:cropTop}),
+   isClipped:()=>fullElementDirect&&directCurrentlyClipped,
+   setMeasuring:d=>{exactMeasuring+=d;},
+  });
+  host.directVideoRegions??=new Set();
+  const candidate=new DirectVideoCapture({
+   ...directTarget,tab,width:capWidth,height:capHeight,bitrate:command.bitrate,codec,policy,allowed,
+   clipped:capClipped,cropX:capClipped?placement.x:0,cropY:capClipped?placement.y:0,
+   preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1',
+   exactCapture:makeExact,timing:host.timing,
+   onRegister:s=>host.directVideoRegions.add(s),
+   onUnregister:s=>host.directVideoRegions.delete(s),
+  });
+  if(!await candidate.start()){
+   await candidate.close().catch(()=>{});
+   await lease.close();
+   return null;
+  }
+  source=candidate;
+  assertNotCancelled(signal);
+  encoder=new DirectVideoEncoder(candidate,{bitrate:command.bitrate});
+  if(host.protection!==policy||!await lease.isCurrent())refuse();
+  const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
+   subscription_id:`host-display-${randomUUID()}`,codec,bitrate:command.bitrate,device_scale_factor:scale,
+   css_width:source.region.css_width,css_height:source.region.css_height,region_offset:placement};
+  stream=new DisplayStream({...result,tab_id:tab.tab_id,observed_by:scope,relay_binary:command.codecs.includes('chariox-relay-binary-v96'),
+   dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:false},{timing:host.timing,encoder});
+  stream.viewFocused=command.focused!==false;
+  host.cpuGovernor?.register(stream.subscription_id,{focused:stream.viewFocused,parked:Boolean(stream.parked)});
+  const syncFullElementBox=now=>{
+   const nr=now?.rect;
+   if(!nr||now.composited||nr.width<2||nr.height<2)return false;
+   if(Math.abs(now.box[2]-directTarget.elementWidth)>1+1e-6||Math.abs(now.box[3]-directTarget.elementHeight)>1+1e-6)return false;
+   const nowClipped=Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1;
+   if(nowClipped!==directCurrentlyClipped){
+    directCurrentlyClipped=nowClipped;
+    cropRevision++;
+    if(exactMeasuring===0)stream?.refiner?.invalidate();
+   }
+   if(!nowClipped)updateCropOrigin(nr.x*motion,nr.y*motion);
+   stream.regionOffset={x:0,y:0};
+   return true;
+  };
+  Object.assign(stream,{regionScreencast:true,isFullElementDirect:fullElementDirect,...(fullElementDirect?{syncFullElementBox}:{}),regionLease:lease,regionSource:source,regionTarget:target,regionOffset:offset,regionPlacement:placement,regionCropRevision:()=>cropRevision,regionCurrent:lease.isCurrent,...(typeof lease.publishCurrent==='function'?{regionFrameCurrent:lease.publishBeside||lease.publishCurrent}:{}),regionWindow:{isCurrent:()=>source.valid()}});
+  stream.moveRegionCrop=async now=>{
+   if(fullElementDirect)return syncFullElementBox(now);
+   const nr=now?.rect;
+   if(!nr||now.composited)return false;
+   const nowClipped=Math.abs(nr.x-now.box[0])>=1||Math.abs(nr.y-now.box[1])>=1||Math.abs(nr.width-now.box[2])>=1||Math.abs(nr.height-now.box[3])>=1;
+   if(nowClipped!==capClipped)return false;
+   if(Math.abs(now.box[2]-directTarget.elementWidth)>1+1e-6||Math.abs(now.box[3]-directTarget.elementHeight)>1+1e-6)return false;
+   const newLeft=Math.ceil(nr.x*motion),newTop=Math.ceil(nr.y*motion);
+   const newWidth=2*Math.floor((Math.floor((nr.x+nr.width)*motion)-newLeft)/2),newHeight=2*Math.floor((Math.floor((nr.y+nr.height)*motion)-newTop)/2);
+   if(newWidth!==capWidth||newHeight!==capHeight)return false;
+   const newOffset={x:newLeft/motion-nr.x,y:newTop/motion-nr.y},newElement={x:nr.x-now.box[0],y:nr.y-now.box[1]};
+   if(![newElement.x,newElement.y,newOffset.x,newOffset.y].every(v=>Number.isFinite(v)&&v>=0))return false;
+   if(Math.abs((newElement.x+newOffset.x)-placement.x)>1/motion+1e-6||Math.abs((newElement.y+newOffset.y)-placement.y)>1/motion+1e-6)return false;
+   updateCropOrigin(newLeft,newTop);
+   stream.regionOffset=newOffset;
+   return true;
+  };
+  const close=stream.close.bind(stream);
+  let closing;
+  stream.close=()=>closing??=(async()=>{
+   host.cpuGovernor?.unregister(stream.subscription_id);
+   try{const errors=(await Promise.allSettled([close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
+   finally{await lease.close();}
   })();
   lease.attachDisplay(stream);host.armDisplayExpiry(stream);
   return result;
