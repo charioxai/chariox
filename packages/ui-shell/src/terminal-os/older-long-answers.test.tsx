@@ -507,9 +507,80 @@ test("a long pane retains the visible article across window moves and brings bac
 test("the first wheel at the tail does not mount every prefetched turn before scrolling", async t => {
   const { pane, turn } = await openConversation(t, undefined, undefined, undefined, undefined, true, 164, "initial")
   assert.ok(turn(164))
-  assert.ok(turn(150))
-  assert.ok(pane.querySelectorAll("article[data-turn-id]").length < 100)
+  assert.ok(turn(160))
+  assert.ok(pane.querySelectorAll("article[data-turn-id]").length <= 6, `expected <= 6 articles at tail, got ${pane.querySelectorAll("article[data-turn-id]").length}`)
   assert.equal(turn(1), null)
   await act(async () => { completePane(pane) })
   assert.ok(turn(1))
+})
+
+test("row 3409: revealing a pane after its newest long answer arrives snaps scrollTop to the tail before paint", async t => {
+  let resolveBlob!: () => void
+  const blobReady = new Promise<void>(resolve => { resolveBlob = resolve })
+  const reply = longRow(51, "provider_output", answer(5))
+  const turns = Array.from({ length: 5 }, (_, index) => {
+    const n = index + 1
+    const isLatest = n === 5
+    return {
+      turn_id: `turn-${n}`, prompt_id: `turn-${n}`, started_at_ms: n * 10, completed_at_ms: n * 10 + 1, lifecycle: "completed",
+      user_prompt: { entry_index: n * 10, entry: { kind: "user_prompt", agent_id: "agent-1", text: `Question ${n}` } },
+      entries: isLatest ? [reply.row] : [{ entry_index: n * 10 + 1, entry: { kind: "provider_output", agent_id: "agent-1", text: `Short ${n}` } }],
+      blobs: isLatest ? [reply.blob] : [],
+    }
+  })
+  const history = { SessionHistoryOutline: { agents: [{ agent_id: "agent-1", turns, next_cursor: undefined, prefetched_blobs: [] }] } }
+  const page = await mount(t, {
+    localKernelId: id("k1"),
+    beforeStart: ({ kernel }: { readonly kernel: FakeKernel }) => {
+      const send = kernel.send.bind(kernel)
+      kernel.send = async <R,>(request: Parameters<typeof send>[0]): Promise<R> => {
+        if ("GetSessionHistoryOutline" in request) return history as R
+        if ("GetSessionHistoryBlobContent" in request) {
+          await blobReady
+          return { SessionHistoryBlobContent: reply.content } as R
+        }
+        if ("GetSessionHistoryBlobContents" in request) {
+          await blobReady
+          return { SessionHistoryBlobContents: { blobs: [reply.content] } } as R
+        }
+        const res = await send<Record<string, unknown>>(request)
+        const view = (res as { SessionViewAttached?: Record<string, unknown> }).SessionViewAttached
+        return (view ? { SessionViewAttached: { ...view, history } } : res) as R
+      }
+    },
+  })
+  const view = page.doc.defaultView as Window & typeof globalThis
+  const prevRO = view.ResizeObserver
+  const prevRaf = view.requestAnimationFrame
+  const prevCancelRaf = view.cancelAnimationFrame
+  const pendingRafs: FrameRequestCallback[] = []
+  let rafId = 0
+  view.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver
+  view.requestAnimationFrame = (cb: FrameRequestCallback) => { pendingRafs.push(cb); return ++rafId }
+  view.cancelAnimationFrame = () => {}
+  t.after(() => {
+    view.ResizeObserver = prevRO
+    view.requestAnimationFrame = prevRaf
+    view.cancelAnimationFrame = prevCancelRaf
+  })
+  await act(async () => { page.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await page.openRoom()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  const pane = page.doc.querySelector<HTMLElement>("[data-room-pane='agent-1'] .agent-terminal")!
+  assert.ok(pane.classList.contains("filling"), "pane stays hidden while opening reply blob is pending")
+  let currentHeight = 11774
+  Object.defineProperty(pane, "clientHeight", { configurable: true, get: () => 640 })
+  Object.defineProperty(pane, "clientWidth", { configurable: true, get: () => 390 })
+  Object.defineProperty(pane, "scrollHeight", { configurable: true, get: () => currentHeight })
+  pane.scrollTop = 11774
+  currentHeight = 95525
+  pendingRafs.length = 0
+  resolveBlob()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(pane.classList.contains("filling"), false, "pane reveals once full opening reply arrives")
+  assert.equal(pane.scrollTop, 95525, "pane must snap to the expanded tail synchronously on the reveal commit before rAF/paint")
 })
