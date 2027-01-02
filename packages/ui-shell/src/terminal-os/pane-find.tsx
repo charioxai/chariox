@@ -120,6 +120,6 @@ export const PaneFind = memo(function PaneFind({ scroll, request, initialQuery, 
       if (event.key === "Enter") { event.preventDefault(); step(event.shiftKey ? -1 : 1) }
       else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close() }
     }} />
-    {words ? <span className="pane-find-count" aria-live="polite">{found.ranges.length ? `${found.current + 1} of ${found.ranges.length}` : "0 of 0"}</span> : null}
+    <span className="pane-find-count" aria-live="polite" data-empty={!words ? "true" : undefined}>{words ? (found.ranges.length ? `${found.current + 1} of ${found.ranges.length}` : "0 of 0") : ""}</span>
   </label>
 })
