@@ -678,6 +678,159 @@ impl KernelRuntimeState {
         Ok(submission)
     }
 
+    /// A prompt whose pre-start preparation timed out stays in the conversation as a failed turn
+    /// with a plain reason and a resumable blocked task so Resume sends the original message and
+    /// attached files once after the hold clears. Returns the background operational-history task
+    /// so the caller can await it for a bounded window without holding `prompt.submit` when the
+    /// history disk is stalled.
+    pub fn settle_prompt_of_timed_out_start(
+        &self,
+        prepared: &crate::app::KernelPreparedPromptSubmission,
+        reason: &str,
+    ) -> Result<
+        (
+            crate::app::KernelPromptSubmission,
+            Option<tokio::task::JoinHandle<()>>,
+        ),
+        DaemonError,
+    > {
+        let (mut submission, started_at_ms) = self
+            .owned
+            .admit_prompt_of_stopped_start_without_history(prepared)?;
+        let mut history_persist_handle = None;
+        if let crate::session::PromptSubmissionOutcome::Started { prompt } = &submission.outcome {
+            let session_id = prepared.session_id.as_str();
+            let agent_id = prompt.target_agent_id();
+            let outcome = crate::provider::TurnOutcome::new(
+                crate::provider::TurnOutcomeKind::Other,
+                true,
+                reason,
+            );
+            let ended_turn = match self.owned.end_turn_without_history_publish(
+                session_id,
+                agent_id,
+                Some(prompt.id()),
+                crate::runtime::prompt_state::TurnTake::Any,
+                super::prompt_cancellation_owned_state::TurnEnding {
+                    failure: Some(outcome.clone()),
+                    step_failure: Some(reason.to_string()),
+                    ..Default::default()
+                },
+            ) {
+                Ok(ended) => Some(ended),
+                Err(DaemonError::NoActivePrompt { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            if self.owned.config_projection.snapshot().room_agent_tools {
+                if let Some(task) = self.owned.durable_state_store.agent_turn_task(
+                    session_id,
+                    agent_id,
+                    prompt.id(),
+                )? {
+                    if task.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                    {
+                        let prev_blocked_revision = task.blocked_revision;
+                        let crate::durable_state::agent_lifecycle::Outcome::Task(blocked) =
+                            self.owned.durable_state_store.agent_lifecycle(
+                                crate::durable_state::agent_lifecycle::Operation::BlockInterrupted {
+                                    task: task.task_id,
+                                    prompt: prompt.id().to_string(),
+                                    reason: reason.to_string(),
+                                },
+                            )?
+                        else {
+                            unreachable!()
+                        };
+                        let unsent_prompt =
+                            if prev_blocked_revision == 0 && prompt.id() == blocked.task_id {
+                                Some(crate::durable_state::agent_lifecycle::UnsentTaskPrompt {
+                                    text: prompt.prompt().to_string(),
+                                    attachments: prompt.attachments().to_vec(),
+                                })
+                            } else if prev_blocked_revision > 0
+                                && crate::durable_state::agent_lifecycle::goals::is_owner_resume_prompt_id(
+                                    prompt.id(),
+                                )
+                            {
+                                // Carry forward the original unsent user prompt cleanly across repeat
+                                // pre-start timeouts on an owner-resume retry without saving appended
+                                // continuation context back or replaying an already-delivered prompt.
+                                self.owned
+                                    .durable_state_store
+                                    .unsent_task_prompt(&blocked.task_id, prev_blocked_revision)?
+                            } else {
+                                None
+                            };
+                        if let Some(unsent_prompt) = unsent_prompt {
+                            self.owned.durable_state_store.agent_lifecycle(
+                                crate::durable_state::agent_lifecycle::Operation::RecordUnsentTaskPrompt {
+                                    task: blocked.task_id.clone(),
+                                    blocked_revision: blocked.blocked_revision,
+                                    prompt: unsent_prompt,
+                                },
+                            )?;
+                        }
+                        let state = self.clone();
+                        tokio::spawn(async move {
+                            let _ = state.announce_blocked_task(&blocked).await;
+                        });
+                    }
+                }
+            }
+            let notice_entry = crate::history::SessionHistoryEntry::notice(
+                session_id,
+                None,
+                Some(agent_id),
+                reason,
+            )
+            .with_notice_kind(crate::history::RuntimeNoticeKind::Error);
+            let persist_notice = self.owned.emit_live_notice_entry_without_history(
+                &notice_entry,
+                self.owned
+                    .attachment_store
+                    .list_session_attachment_ids(session_id),
+            );
+            submission.session = self.owned.session_snapshot(session_id)?;
+
+            let owned = self.owned.clone();
+            let history_session_id = session_id.to_string();
+            let history_agent_id = agent_id.to_string();
+            let history_prompt = prompt.clone();
+            history_persist_handle = Some(tokio::task::spawn_blocking(move || {
+                if let Some(started_at_ms) = started_at_ms {
+                    let _ = owned.append_started_user_prompt_history(
+                        &history_session_id,
+                        history_prompt.source_attachment_id(),
+                        &history_prompt,
+                        started_at_ms,
+                    );
+                }
+                if let Some(ended) = ended_turn {
+                    if let Some(failure) = ended.failure.clone() {
+                        let _ = owned.record_prompt_settlement(
+                            &history_session_id,
+                            &history_agent_id,
+                            &ended.prompt,
+                            ended.provider_run_id.as_deref(),
+                            failure.settlement_status(),
+                            Some(failure),
+                            ended.provider_termination.clone(),
+                        );
+                    }
+                }
+                if persist_notice {
+                    let _ = owned.append_operational_history_entry_sequence(
+                        &notice_entry,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }));
+        }
+        Ok((submission, history_persist_handle))
+    }
+
     /// The same for the queued prompt `queue_id`. Whether the queue has another prompt to go on
     /// with, which is the caller's part: `false` when `queue_id` still heads it.
     pub fn settle_queued_prompt_of_stopped_start(
@@ -774,7 +927,9 @@ impl KernelRuntimeState {
     /// end of its old run may outlast the delivery window, also because the machine slept. The
     /// turn has its executor then, although no provider run shows it yet.
     pub fn prompt_start_is_prepared(&self, session_id: &str, agent_id: &str) -> bool {
-        self.preparing_prompt_start_without_active_prompt(session_id, agent_id)
+        self.owned
+            .provider_store
+            .preparing_prompt_start_id(session_id, agent_id)
             .is_some()
     }
 

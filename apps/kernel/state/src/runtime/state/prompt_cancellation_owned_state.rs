@@ -148,6 +148,38 @@ impl KernelRuntimeOwnedState {
         Ok(ended_turn.prompt)
     }
 
+    /// Ends a turn that was just admitted without touching operational history, releasing its
+    /// `held_ended_turn` immediately so subsequent prompts or Resume are not held up by a stalled
+    /// history disk while the caller records its settlement asynchronously.
+    pub fn end_turn_without_history_publish(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: Option<&str>,
+        take: crate::runtime::prompt_state::TurnTake,
+        ending: TurnEnding,
+    ) -> Result<crate::durable_prompt_state::EndedTurnSettlement, DaemonError> {
+        let removing = self.begin_managed_activity_mutation();
+        let (committed, finished, ended_turn) =
+            self.remove_turn(session_id, agent_id, prompt_id, take, ending)?;
+        removing.record();
+        self.end_ended_workflow_step(session_id, agent_id, &ended_turn)?;
+        self.finish_prompt_owner_agent_state_commit(
+            &committed,
+            agent_id,
+            finished,
+            self.begin_managed_activity_mutation(),
+            true,
+        )?;
+        let _ = self.prompt_state_owner.release_ended_turn(
+            session_id,
+            agent_id,
+            ended_turn.prompt.id(),
+        );
+        self.store_settled_prompt_state(session_id, agent_id, ended_turn.prompt.id());
+        Ok(ended_turn)
+    }
+
     /// Ends the workflow step the ended turn's record names, as the record says, then the step's
     /// blocked task. Done again it changes nothing: a step already stopped or failed only has its
     /// claim released, and an ended task is no longer blocked.
@@ -931,7 +963,7 @@ impl KernelRuntimeOwnedState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_prompt_settlement(
+    pub(super) fn record_prompt_settlement(
         &self,
         session_id: &str,
         agent_id: &str,

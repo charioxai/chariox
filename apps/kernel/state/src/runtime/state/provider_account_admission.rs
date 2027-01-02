@@ -217,10 +217,29 @@ impl KernelRuntimeState {
             operation: "verify OpenCode Go account",
             message: error.to_string(),
         })?;
-        self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
-            .await;
-        self.record_room_list_change();
+        self.invalidate_provider_catalog_cache_best_effort().await;
         result
+    }
+
+    pub async fn invalidate_provider_catalog_cache_best_effort(&self) {
+        if self
+            .with_app_side_effect_timeout(
+                super::prompt_dispatch::pre_start_app_lock_timeout(),
+                |app| app.invalidate_provider_catalog_cache(),
+            )
+            .await
+            .is_ok()
+        {
+            self.record_room_list_change();
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            state
+                .with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
+                .await;
+            state.record_room_list_change();
+        });
     }
 
     pub async fn refresh_unknown_prompt_account(
@@ -321,9 +340,7 @@ impl KernelRuntimeState {
             operation: "refresh unknown prompt account",
             message: error.to_string(),
         })?;
-        self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
-            .await;
-        self.record_room_list_change();
+        self.invalidate_provider_catalog_cache_best_effort().await;
         result?;
         Ok(())
     }

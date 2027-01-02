@@ -278,11 +278,20 @@ impl KernelRuntimeOwnedState {
             let original_notes = original.as_ref().and_then(|(_, entry)| {
                 crate::prompt_notes::hidden_notes_context(&entry.attachments)
             });
-            let original_turn = original.as_ref().map(|(_, entry)| {
-                self.room_secret_observations
-                    .protect_transcript_entry(entry.clone())
-                    .text
-            });
+            let original_turn = original
+                .as_ref()
+                .map(|(_, entry)| {
+                    self.room_secret_observations
+                        .protect_transcript_entry(entry.clone())
+                        .text
+                })
+                .or_else(|| {
+                    self.durable_state_store
+                        .unsent_task_prompt(&task.task_id, task.blocked_revision)
+                        .ok()
+                        .flatten()
+                        .map(|unsent| unsent.text)
+                });
             let claude_native_budget = self
                 .agent_store
                 .get_agent(agent)
@@ -2322,7 +2331,7 @@ impl KernelRuntimeState {
         attachment: &str,
         text: String,
     ) -> Result<(), DaemonError> {
-        self.dispatch_task_continuation_with_context(task, attachment, text, None)
+        self.dispatch_task_continuation_with_attachments(task, attachment, text, Vec::new(), None)
             .await
     }
     /// The continuation is the kernel's work for the task's owner, never the command that settled it.
@@ -2333,8 +2342,33 @@ impl KernelRuntimeState {
         text: String,
         hidden_system_context: Option<String>,
     ) -> Result<(), DaemonError> {
+        self.dispatch_task_continuation_with_attachments(
+            task,
+            attachment,
+            text,
+            Vec::new(),
+            hidden_system_context,
+        )
+        .await
+    }
+    /// Like `dispatch_task_continuation_with_context`, preserving user-attached files when resuming
+    /// a turn whose pre-start timed out before the prompt ever reached a provider.
+    pub async fn dispatch_task_continuation_with_attachments(
+        &self,
+        task: &AgentTaskExecution,
+        attachment: &str,
+        text: String,
+        attachments: Vec<crate::session::PromptAttachment>,
+        hidden_system_context: Option<String>,
+    ) -> Result<(), DaemonError> {
         self.as_kernel()
-            .dispatch_kernel_task_continuation(task, attachment, text, hidden_system_context)
+            .dispatch_kernel_task_continuation(
+                task,
+                attachment,
+                text,
+                attachments,
+                hidden_system_context,
+            )
             .await
     }
     /// Submits again a continuation the task was admitted to (its `prompt_id`) whose prompt the
@@ -2352,6 +2386,7 @@ impl KernelRuntimeState {
                 task.prompt_id.clone(),
                 attachment,
                 text,
+                Vec::new(),
                 hidden_system_context,
             )
             .await
@@ -2398,14 +2433,22 @@ impl KernelRuntimeState {
         task: &AgentTaskExecution,
         attachment: &str,
         text: String,
+        attachments: Vec<crate::session::PromptAttachment>,
         hidden_system_context: Option<String>,
     ) -> Result<(), DaemonError> {
         let id = task
             .pending_prompt_id
             .clone()
             .ok_or_else(|| ledger::error("missing durable continuation intent"))?;
-        self.submit_kernel_task_prompt(task, id, attachment, text, hidden_system_context)
-            .await
+        self.submit_kernel_task_prompt(
+            task,
+            id,
+            attachment,
+            text,
+            attachments,
+            hidden_system_context,
+        )
+        .await
     }
     async fn submit_kernel_task_prompt(
         &self,
@@ -2413,6 +2456,7 @@ impl KernelRuntimeState {
         id: String,
         attachment: &str,
         text: String,
+        attachments: Vec<crate::session::PromptAttachment>,
         hidden_system_context: Option<String>,
     ) -> Result<(), DaemonError> {
         if self.owned.agent_store.get_agent(&task.agent_id)?.archived() {
@@ -2476,6 +2520,11 @@ impl KernelRuntimeState {
             crate::session::PromptStatus::Queued,
         )
         .with_durable_operation(&id, format!("task:{}:{}", task.task_id, task.revision));
+        let prompt = if attachments.is_empty() {
+            prompt
+        } else {
+            prompt.with_attachments(attachments)
+        };
         let prompt = match hidden_system_context {
             Some(context) => prompt.with_hidden_system_context(context),
             None => prompt,
@@ -3157,11 +3206,14 @@ impl KernelRuntimeState {
         {
             return Ok(None);
         }
-        let active = self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, &task.agent_id)
-            .is_some()
+        // Check the preparation mark before the active prompt or Starting run so a handoff from
+        // pre-start preparation to Starting/active cannot slip between the two checks.
+        let active = self.prompt_start_is_prepared(&task.room_id, &task.agent_id)
+            || self
+                .owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &task.agent_id)
+                .is_some()
             // Local completion clears the queue's active prompt before
             // writing its outcome. The exact active turn spans that gap.
             || (task.wait.is_some()
@@ -3174,7 +3226,6 @@ impl KernelRuntimeState {
                             && turn.agent_id == task.agent_id
                             && turn.prompt_id == task.prompt_id
                     }))
-            || self.prompt_start_is_prepared(&task.room_id, &task.agent_id)
             // The prompt waits for a provider that is still starting. OpenCode may install what
             // the person's own tools need first, which takes minutes (row 2144). The prompt goes out
             // a moment after the provider is ready, so its time to get there counts from then.

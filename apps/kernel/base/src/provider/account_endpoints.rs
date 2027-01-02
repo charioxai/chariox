@@ -173,7 +173,11 @@ impl AccountEndpoints {
             .recv_timeout(REPLY_LIMIT)
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "account_endpoint_supervisor",
-                message: format!("{} reply deadline failed: {error}; retry", self.name),
+                message: match self.name {
+                    "codex.catalog" => "Codex took too long to answer while preparing your account. Send the request again.".to_string(),
+                    "opencode.catalog" => "OpenCode took too long to answer while preparing your account. Send the request again.".to_string(),
+                    _ => format!("{} reply deadline failed: {error}; retry", self.name),
+                },
             })?
     }
 
@@ -377,6 +381,7 @@ fn ensure(
         endpoint.opencode_startup.is_some(),
     );
     let mut startup_exit = None;
+    let mut startup_timed_out = false;
     let deadline = Instant::now() + timeout;
     let failure = loop {
         endpoint.refresh_announced_endpoint();
@@ -401,6 +406,7 @@ fn ensure(
             break "kernel shutdown started".to_string();
         }
         if Instant::now() >= deadline {
+            startup_timed_out = true;
             break format!("helper startup deadline exceeded; {}", diagnostic.summary());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -411,6 +417,20 @@ fn ensure(
     }
     if let Some(opencode_startup) = opencode_startup {
         return Err(opencode_startup.failure(startup_exit, &diagnostic));
+    }
+    if startup_timed_out && name == "codex.catalog" {
+        report(name, "startup_timeout", &failure);
+        let message = match diagnostic
+            .read()
+            .and_then(|output| output.recognized_summary())
+        {
+            Some(summary) => format!("Codex could not start in time; {summary}"),
+            None => "Codex took too long to start. Send the request again.".to_string(),
+        };
+        return Err(DaemonError::LocalTransport {
+            operation: "ensure_account_endpoint",
+            message,
+        });
     }
     Err(DaemonError::LocalTransport {
         operation: "ensure_account_endpoint",
@@ -659,6 +679,35 @@ mod tests {
         assert!(
             ends_soon(helper),
             "failed startup left its server's helper running"
+        );
+    }
+
+    #[test]
+    fn codex_catalog_startup_timeout_uses_plain_words() {
+        let root = crate::test_support::TestWorktree::new("codex-catalog-timeout-plain");
+        let (endpoint, helper_pid) = server_with_a_helper_in_another_session(&root, None);
+        let helper = started(&helper_pid);
+        let owner = AccountEndpoints::new("codex.catalog");
+        let error = owner
+            .ensure(
+                "codex-timeout".into(),
+                |_| false,
+                Duration::from_millis(150),
+                move || Ok(endpoint),
+            )
+            .expect_err("unhealthy codex catalog helper must time out");
+        let text = error.to_string();
+        assert!(
+            text.contains("Codex took too long to start"),
+            "Codex catalog timeout must use plain words: {text}"
+        );
+        assert!(
+            !text.contains("codex.catalog") && !text.contains("helper startup deadline"),
+            "Codex catalog timeout must not expose internal helper terms: {text}"
+        );
+        assert!(
+            ends_soon(helper),
+            "timed-out codex helper must still be cleaned up"
         );
     }
 

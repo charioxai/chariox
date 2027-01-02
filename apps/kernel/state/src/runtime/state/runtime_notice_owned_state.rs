@@ -305,4 +305,64 @@ impl KernelRuntimeOwnedState {
         );
         self.notify_metaagent_trace_activity(session_id, agent_id);
     }
+
+    /// Emits a notice immediately on the live terminal stream without waiting on operational
+    /// history storage, returning `true` when the caller should also persist `entry` in the
+    /// background.
+    pub fn emit_live_notice_entry_without_history(
+        &self,
+        entry: &SessionHistoryEntry,
+        recipient_attachment_ids: Vec<String>,
+    ) -> bool {
+        let session_id = entry.session_id.as_str();
+        let provider_run_id = entry.provider_run_id.as_deref();
+        let agent_id = entry.agent_id.as_deref();
+        let message = &entry.text;
+        if self.config_projection.snapshot().room_agent_tools
+            && crate::terminal::is_internal_dispatch_diagnostic(message)
+        {
+            return false;
+        }
+        let recipient_attachment_ids = self.agent_trace_recipient_attachment_ids(
+            session_id,
+            agent_id,
+            recipient_attachment_ids,
+        );
+        let recipient_attachment_ids =
+            self.with_metaagent_trace_recipient_ids(session_id, agent_id, recipient_attachment_ids);
+        self.terminal_stream.record_notice_with_kind_and_sequence(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            entry
+                .notice_kind
+                .unwrap_or(crate::history::RuntimeNoticeKind::Status),
+            None,
+            message.clone(),
+        );
+        self.notify_metaagent_trace_activity(session_id, agent_id);
+        self.session_store.get_session(session_id).is_ok()
+    }
+
+    /// Emits a notice on the live stream immediately and persists it to operational history on a
+    /// blocking task so a stalled history disk never holds up the caller.
+    pub fn record_notice_for_agent_nonblocking_history(
+        &self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let entry = SessionHistoryEntry::notice(session_id, provider_run_id, agent_id, message)
+            .with_notice_kind(crate::history::RuntimeNoticeKind::Status);
+        if !self.emit_live_notice_entry_without_history(&entry, recipient_attachment_ids) {
+            return None;
+        }
+        let owned = self.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            let _ = owned.append_operational_history_entry_sequence(&entry, None, None, None);
+        }))
+    }
 }

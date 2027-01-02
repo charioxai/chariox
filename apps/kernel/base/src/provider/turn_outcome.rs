@@ -460,6 +460,7 @@ impl TurnOutcome {
             "etimedout",
             "dns error",
             "timed out",
+            "took too long",
             "network is unreachable",
             "waiting for network",
             "stream disconnected",
@@ -636,6 +637,7 @@ fn is_provider_stall_text(normalized: &str) -> bool {
         "would block",
         "timed out",
         "etimedout",
+        "took too long",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
@@ -965,6 +967,22 @@ mod tests {
                 "codex",
                 "Codex",
                 "timed out waiting for Codex app-server after 30s",
+            ),
+            ("codex", "Codex", "Codex took too long to start."),
+            (
+                "codex",
+                "Codex",
+                "Codex took too long to answer this request.",
+            ),
+            (
+                "antigravity",
+                "Antigravity",
+                "Antigravity took too long to answer while starting this turn.",
+            ),
+            (
+                "antigravity",
+                "Antigravity",
+                "Antigravity took too long to answer this request.",
             ),
         ] {
             let error = protocol(message);
@@ -1448,5 +1466,23 @@ mod tests {
             transient.retryable,
             "transient per-minute 429 must remain retryable: {transient:?}"
         );
+    }
+
+    #[test]
+    fn row2784_took_too_long_start_timeout_classifies_as_retryable_network() {
+        for (adapter, message) in [
+            ("codex", "Codex took too long to start."),
+            (
+                "antigravity",
+                "Antigravity took too long to answer while starting this turn.",
+            ),
+        ] {
+            let outcome = TurnOutcome::classify(adapter, message);
+            assert_eq!(
+                (outcome.kind, outcome.retryable),
+                (TurnOutcomeKind::Network, true),
+                "{adapter} pre-start timeout must classify as retryable Network: {outcome:?}"
+            );
+        }
     }
 }

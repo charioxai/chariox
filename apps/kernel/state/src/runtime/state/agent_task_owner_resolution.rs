@@ -111,12 +111,29 @@ impl KernelRuntimeState {
                 async {
                     let agent = self.owned.agent_store.get_agent(&next.agent_id)?;
                     let attachment = self.ensure_agent_message_attachment(&next.room_id, &agent)?;
-                    let mut context = self.owned.task_resume_text(&next, &task.reason)?;
+                    let (mut context, attachments) = match self
+                        .owned
+                        .durable_state_store
+                        .unsent_task_prompt(&next.task_id, task.blocked_revision)?
+                    {
+                        Some(unsent) => (unsent.text, unsent.attachments),
+                        None => (
+                            self.owned.task_resume_text(&next, &task.reason)?,
+                            Vec::new(),
+                        ),
+                    };
                     if let Some(goal) = self.owned.goal_continuation_context(&next)? {
                         context.push('\n');
                         context.push_str(&goal);
                     }
-                    Box::pin(self.dispatch_task_continuation(&next, &attachment, context)).await
+                    Box::pin(self.dispatch_task_continuation_with_attachments(
+                        &next,
+                        &attachment,
+                        context,
+                        attachments,
+                        None,
+                    ))
+                    .await
                 }
                 .await
             } else {

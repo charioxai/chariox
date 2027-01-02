@@ -333,6 +333,13 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     }
                 }
             }
+            if run.is_some() {
+                tx.execute(
+                    "DELETE FROM agent_unsent_prompts WHERE task_id=?1",
+                    params![task.task_id],
+                )
+                .map_err(sql)?;
+            }
             if task.owner_user_id.is_empty() {
                 task.owner_user_id = owner;
             }
@@ -802,6 +809,18 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             super::supervision::record_block_cause(tx, &t, interrupted)?;
             super::working_questions::record_block(tx, &t, may_keep_working)?;
             Ok(Outcome::Task(t))
+        }
+        Operation::RecordUnsentTaskPrompt {
+            task,
+            blocked_revision,
+            prompt,
+        } => {
+            tx.execute(
+                "INSERT INTO agent_unsent_prompts(task_id,blocked_revision,payload) VALUES(?1,?2,?3) ON CONFLICT(task_id) DO UPDATE SET blocked_revision=excluded.blocked_revision,payload=excluded.payload",
+                params![task, sql_integer(blocked_revision)?, encode(&prompt)?],
+            )
+            .map_err(sql)?;
+            Ok(Outcome::Saved)
         }
         Operation::EndFailedTurn {
             task,

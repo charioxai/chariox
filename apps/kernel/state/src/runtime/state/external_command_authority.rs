@@ -40,6 +40,22 @@ impl KernelRuntimeState {
         .await
     }
 
+    pub async fn with_authorized_app_side_effect_timeout<R>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut crate::DaemonApp) -> Result<R, DaemonError>,
+    ) -> Result<R, DaemonError> {
+        self.authorize_current_external_command()?;
+        let holder = crate::runtime::app_lock::operation_name(&operation);
+        self.with_app_side_effect_timeout(timeout, |app| {
+            self.authorize_current_external_command()?;
+            // The watchdog names the caller's operation, not this wrapper.
+            let _held = crate::runtime::app_lock::mark_holder(holder);
+            operation(app)
+        })
+        .await?
+    }
+
     /// The kernel acting on its own account. Work it decides to do later (an owner's Resume, the
     /// next turn of a task) never runs under the command that happened to raise it: that command's
     /// sudo window or room origin may have ended by then.

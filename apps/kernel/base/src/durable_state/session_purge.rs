@@ -534,6 +534,7 @@ pub(crate) fn purge_session_rows_in(
             "agent_wait_takeovers",
             "agent_wait_takeover_ends",
             "agent_interrupted_blocks",
+            "agent_unsent_prompts",
             "agent_working_questions",
             "agent_question_blocks",
             "agent_task_workflows",
