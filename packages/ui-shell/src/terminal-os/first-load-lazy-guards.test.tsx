@@ -35,7 +35,7 @@ const until = async (what: string, check: () => boolean, ms = 3000) => {
   const deadline = Date.now() + ms
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`Timed out waiting for: ${what}`)
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   }
 }
 

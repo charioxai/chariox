@@ -17,7 +17,7 @@ const inputOf = (shell: Shell) => shell.doc.querySelector<HTMLTextAreaElement>("
 const fileInputOf = (shell: Shell) => shell.doc.querySelector<HTMLInputElement>("input.prompt-file-input")!
 const settle = async (rounds = 6) => {
   for (let i = 0; i < rounds; i++) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   }
 }
 
