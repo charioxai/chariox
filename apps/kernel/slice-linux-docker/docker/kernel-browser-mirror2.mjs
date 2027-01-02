@@ -3004,7 +3004,8 @@ export class Mirror2 {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
     const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
-    due = [...due].sort((a, b) => fontRank(b) - fontRank(a));
+    const stateRank = entry => entry.state === 'ok' ? 0 : entry.state === 'waiting' ? 2 : 1;
+    due = [...due].sort((a, b) => fontRank(b) - fontRank(a) || stateRank(a) - stateRank(b));
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
@@ -3024,7 +3025,8 @@ export class Mirror2 {
       // Fonts, then in the observer's order near images that show, CSS images, near images that paint nothing; jumbo fonts last.
       const rank = new Map([...order, null, ...hidden.map(([key]) => key)].map((key, i) => [key, i]));
       const rankOf = entry => entry.kind === 'font' ? (entry.jumbo ? rank.size : -1) : rank.get(entry.key) ?? (viewportOnly || elements.has(entry.key) ? Infinity : rank.get(null));
-      due = due.filter(entry => rankOf(entry) < Infinity).sort((a, b) => rankOf(a) - rankOf(b));
+      const tierOf = entry => entry.kind === 'font' ? (entry.jumbo ? 4 : 0) : near.has(entry.key) ? 1 : rankOf(entry) === rank.get(null) ? 2 : 3;
+      due = due.filter(entry => rankOf(entry) < Infinity).sort((a, b) => tierOf(a) - tierOf(b) || stateRank(a) - stateRank(b) || rankOf(a) - rankOf(b));
       for (const [key, size] of sized(hidden)) near.set(key, size);
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }

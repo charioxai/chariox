@@ -11534,3 +11534,29 @@ test('waitDrain does not busy-poll at 16ms when materializeYielded is true but r
   assert.ok(waitArgs.length >= 1, 'waitDrain must be called');
   assert.ok(waitArgs[0] >= 80, `expected waitDrain to wait ~120ms instead of 16ms busy-poll when resourcesReady=false, got ${waitArgs[0]}ms`);
 });
+
+test('materializeWorld delivers ok and new near images before retrying slow waiting entries within slice budget', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(24).fill(0)]);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { settled: 2 } } } });
+  mirror.materializeSliceMs = 30;
+  const entries = [
+    { key: 'r1', kind: 'image', url: 'https://example.test/slow-retry.png', state: 'waiting', tries: 1, triedAt: 0 },
+    { key: 'r2', kind: 'image', url: 'https://example.test/fresh-a.png', state: 'new', tries: 0 },
+    { key: 'r3', kind: 'image', url: 'https://example.test/fresh-b.png', state: 'new', tries: 0 },
+  ];
+  const stream = mirror.stream({ issued: 2, scrollEpoch: 1, pageScroll: '0,0', loadedCount: 1 });
+  for (const e of entries) stream.resources.set(e.key, e);
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('nearImages')) return { all: ['r1', 'r2', 'r3'], near: [['r1', 100, 100, 10000], ['r2', 100, 100, 10000], ['r3', 100, 100, 10000]], hidden: [] };
+    return 2;
+  };
+  mirror.readSource = async (_p, entry) => {
+    if (entry.key === 'r1') {
+      await new Promise(r => setTimeout(r, 45));
+      return { body: undefined, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+    }
+    return { body: png, pendingUntil: 0, provisional: false, provisionalSettled: 0 };
+  };
+  const out = await mirror.materialize({ ref: 'm' }, stream, null, 2);
+  assert.deepEqual(out.map(r => r.key), ['r2', 'r3'], 'fresh new near images must deliver before a slow waiting retry consumes the slice budget');
+});
