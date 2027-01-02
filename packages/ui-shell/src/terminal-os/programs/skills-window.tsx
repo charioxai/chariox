@@ -9,6 +9,7 @@ import { agentsOfRoom, roomsOf, type KernelId, type Navigator, type SkillCatalog
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import type { ShellState } from "@chariox/terminal-os-model"
 
+import { ActionButton } from "../../design-system/ActionButton.js"
 import { ActionControl } from "../action-control.js"
 import { useSkillLoads, useSkillsCatalog, useSkillsManagement, type SkillsTarget } from "../data/use-skills.js"
 import { useCompact } from "../use-compact.js"
@@ -55,7 +56,7 @@ export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kerne
   const providerAgents = roomId ? roomAgents.filter(candidate => candidate.provider !== null) : []
   const agent = providerAgents.find(candidate => candidate.id === selectedId) ?? providerAgents[0] ?? null
   const target: SkillsTarget = { kernelId, projectId, agentId: agent?.id ?? null, sessionId: roomId }
-  const { catalog, runtime, reload } = useSkillsCatalog(navigator, target, current)
+  const { catalog, runtime, loadError, reload, retry } = useSkillsCatalog(navigator, target, current)
   const loads = useSkillLoads(navigator, target, current && catalog !== null)
   const management = useSkillsManagement(navigator, target, catalog, reload)
   const [chosen, setTab] = useKeptTab<Tab>("skills", skillTabs)
@@ -74,7 +75,11 @@ export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kerne
     update: (skill: SkillProjection) => { management.closeDetail(); setForm({ kind: "update", preset: { kind: "update", skill } }) },
   }
   const body = !catalog
-    ? runtime === "missing" ? <div className="skills-empty" data-skills-unavailable>This machine has no Skills service. Update it to use skills.</div> : <DelayedLoadingMark />
+    ? runtime === "missing"
+      ? <div className="skills-empty" data-skills-unavailable>This machine has no Skills service. Update it to use skills.</div>
+      : loadError
+        ? <div className="skills-empty skills-load-error" role="alert" data-skills-load-error><span>Couldn’t load skills.</span><ActionButton kind="secondary" data-action="skills-retry" onClick={() => { void retry() }}>Try again</ActionButton></div>
+        : <DelayedLoadingMark />
     : tab === "providers"
       ? <ProviderList entries={catalog.native} inspect={selection => { setForm(null); void management.inspectProvider(selection) }} importEntry={selection => { management.closeDetail(); setForm({ kind: "native", selection }) }} />
       : <>

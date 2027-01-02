@@ -55,6 +55,10 @@ export const skillsStyles = `
 .terminal-os .skills-body { max-height: calc(var(--px) * 280); overflow: auto; margin: 0; padding: var(--density-gap) calc(var(--density-pad-inline) + var(--density-pad-block) / 2); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); font-family: var(--font-mono); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .terminal-os .skills-files li small { margin-left: var(--density-gap); color: var(--muted); }
 .terminal-os .skills-empty { padding: calc(var(--density-gap) * 3) 0; color: var(--muted); }
+.terminal-os .skills-load-error { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); flex-wrap: wrap; color: var(--ink); }
+@media (max-width: 700px) {
+  .terminal-os .skills-load-error > button.button-secondary.button-secondary { height: auto; min-height: var(--touch-target); }
+}
 @container skills (max-width: 576px) {
   .terminal-os .skills-design .view-tabs { padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-gap) * 1.5); }
   .terminal-os .skills-page { padding: calc(var(--density-gap) * 1.5); }
