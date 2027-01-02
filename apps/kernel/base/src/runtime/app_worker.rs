@@ -165,23 +165,21 @@ impl Admission {
     }
     /// The idle stop's final step: begin draining unless a wake delivery is in
     /// flight, atomically with `admit_delivery`. A worker that is no longer
-    /// active admits none, so its stop proceeds.
+    /// active admits none, so its stop proceeds. Open broker streams stay alive
+    /// for `suspend` to close cleanly; `stop()` drains any remainder afterward.
     fn begin_idle_draining(&self) -> bool {
-        {
-            let mut phase = self
-                .phase
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *phase != Phase::Active {
-                return true;
-            }
-            if self.delivering() {
-                return false;
-            }
-            *phase = Phase::Draining;
-            self.changed.send_replace(Phase::Draining);
+        let mut phase = self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *phase != Phase::Active {
+            return true;
         }
-        self.notify_broker_draining();
+        if self.delivering() {
+            return false;
+        }
+        *phase = Phase::Draining;
+        self.changed.send_replace(Phase::Draining);
         true
     }
     fn stop(&self) {

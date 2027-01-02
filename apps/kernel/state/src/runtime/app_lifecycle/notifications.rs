@@ -78,6 +78,11 @@ pub fn configuration(context: &owner::Context) -> Result<Value> {
     })).collect::<Vec<_>>()}))
 }
 
+pub enum ServeOutcome {
+    Stopped,
+    WorkerExited,
+}
+
 /// Runs on the one retained owner thread. A reply or cancellation does not
 /// prove that an SDK callback settled; a failed dispatch ends this generation.
 pub fn serve(
@@ -87,7 +92,7 @@ pub fn serve(
     handle: crate::runtime::app_worker::ActivatedApp,
     events: &mut tokio::sync::mpsc::Receiver<chariox_app_runtime::worker_peer::ControlEvent>,
     catalog: Arc<chariox_app_runtime::app_outbox::EventCatalog>,
-) -> (Result<()>, bool) {
+) -> (Result<ServeOutcome>, bool) {
     let mut callback_settled = true;
     let work = (|| {
         if context.control.stopped() {
@@ -150,12 +155,14 @@ pub fn serve(
         let mut authority_check = Instant::now();
         let mut pending_check = None;
         let mut events_closed = false;
-        loop {
-            if context.control.stopped() {
-                break;
-            }
+        let outcome = loop {
+            // Observe an already-closed worker channel before checking `stopped()`
+            // so a crash just before a planned stop is not mistaken for a stop.
             if owner.is_closed() {
-                break;
+                break ServeOutcome::WorkerExited;
+            }
+            if context.control.stopped() {
+                break ServeOutcome::Stopped;
             }
             let request = context
                 .control
@@ -207,10 +214,8 @@ pub fn serve(
                 request.dispatched.store(true, Ordering::Release);
                 callback_settled = false;
                 let result = (|| {
-                    if reservation.is_some() {
-                        owner
-                            .begin_draining()
-                            .map_err(|_| LifecycleError::Notification)?;
+                    if reservation.is_some() && owner.is_closed() {
+                        return Err(LifecycleError::Notification);
                     }
                     owner
                         .notify_blocking(request.event, request.data, || context.control.stopped())
@@ -283,8 +288,8 @@ pub fn serve(
                 authority_check
             };
             wait_for_owner_wake(context, owner, events, &mut events_closed, wait_until);
-        }
-        Ok(())
+        };
+        Ok(outcome)
     })();
     (work, callback_settled)
 }

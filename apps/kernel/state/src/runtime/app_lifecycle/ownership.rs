@@ -219,6 +219,21 @@ impl Inner {
             key,
         })
     }
+    /// Marks a real kernel stop as underway before earlier shutdown stages run,
+    /// while leaving every entry retained for `shutdown()` to join and persist.
+    pub fn begin_shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let entries: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for entry in entries {
+            entry.control.cancel(false);
+        }
+    }
     pub fn shutdown(&self) -> Result<()> {
         self.stopped.store(true, Ordering::Release);
         let _shutdown = self
