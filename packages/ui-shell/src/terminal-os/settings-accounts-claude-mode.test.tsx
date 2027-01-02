@@ -76,7 +76,7 @@ test("Row 3419: Claude accounts show Standard/Interactive choice with exact info
   const stdInfoBtn = claudeGroup.querySelector<HTMLButtonElement>('button[aria-label="About Standard mode"]')!
   await act(async () => { stdInfoBtn.click() })
   await settle()
-  const stdPopover = claudeGroup.querySelector<HTMLElement>("[data-info-popover]")!
+  const stdPopover = document.querySelector<HTMLElement>("[data-info-popover]")!
   assert.equal(
     stdPopover.textContent?.trim(),
     "Chariox talks to Claude directly (claude -p). The fastest way. It might require API credits: see Anthropic's terms.",
@@ -91,7 +91,7 @@ test("Row 3419: Claude accounts show Standard/Interactive choice with exact info
   const intInfoBtn = claudeGroup.querySelector<HTMLButtonElement>('button[aria-label="About Interactive mode"]')!
   await act(async () => { intInfoBtn.click() })
   await settle()
-  const intPopover = claudeGroup.querySelector<HTMLElement>("[data-info-popover]")!
+  const intPopover = document.querySelector<HTMLElement>("[data-info-popover]")!
   assert.equal(
     intPopover.textContent?.trim(),
     "Chariox works through Claude's own screen, as you would yourself. A little slower. Uses your Claude plan.",

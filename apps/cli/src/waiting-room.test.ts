@@ -75,7 +75,7 @@ test("room list cycles model and effort from provider catalog", () => {
   assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "effort")?.value, "Low")
 })
 
-test("room list cycles Claude modes as provider backends", () => {
+test("room list cycles Claude once without offering a duplicate interactive backend (Row 3419)", () => {
   const catalog = kernelShapedCatalog()
   let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
 
@@ -88,13 +88,14 @@ test("room list cycles Claude modes as provider backends", () => {
   assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
 
   state = cycleRoomListValue(state, [], catalog, -1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Antigravity")
+
+  state = cycleRoomListValue(state, [], catalog, 1)
   assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude")
-  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
 
   state = moveRoomListFocus(state, [], 3)
   state = cycleRoomListValue(state, [], catalog, 1)
-  state = cycleRoomListValue(state, [], catalog, 1)
-  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "effort")?.value, "Max")
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "effort")?.value, "Medium")
 })
 
 

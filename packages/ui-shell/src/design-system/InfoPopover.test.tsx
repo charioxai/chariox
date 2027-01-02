@@ -31,39 +31,40 @@ test("InfoPopover opens on click/focus, keeps link reachable by Tab, and closes 
   assert.equal(trigger.getAttribute("aria-expanded"), "false")
   assert.equal(host.querySelector("[data-info-popover]"), null)
 
-  // Click opens popover with interactive link inside.
+  // Click opens popover portaled into document.body (outside contained ancestor) with interactive link inside.
   await act(async () => { trigger.click() })
   await settle()
   assert.equal(trigger.getAttribute("aria-expanded"), "true")
-  const panel = host.querySelector<HTMLElement>("[data-info-popover]")
+  const panel = document.querySelector<HTMLElement>("[data-info-popover]")
   assert.ok(panel, "popover renders when opened")
+  assert.ok(!host.contains(panel), "popover is portaled out of its inline host")
   const link = panel.querySelector<HTMLAnchorElement>("a")
   assert.equal(link?.getAttribute("href"), "https://support.claude.com/en/articles/15036540")
 
-  // Moving focus from trigger into link inside popover keeps it open.
+  // Moving focus from trigger into link inside portaled popover keeps it open.
   await act(async () => {
     link!.focus()
     trigger.dispatchEvent(new window.FocusEvent("blur", { bubbles: true, relatedTarget: link }))
   })
   await settle()
-  assert.ok(host.querySelector("[data-info-popover]"), "popover stays open when Tab moves focus to link")
+  assert.ok(document.querySelector("[data-info-popover]"), "popover stays open when Tab moves focus to link")
 
   // Escape closes popover and returns focus to trigger.
   await act(async () => {
     document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
   })
   await settle()
-  assert.ok(host.querySelector("[data-info-popover]") === null, "Escape closes popover")
+  assert.ok(document.querySelector("[data-info-popover]") === null, "Escape closes popover")
   assert.ok(document.activeElement === trigger, "Escape restores focus to trigger")
 
   // Reopen, then outside pointerdown closes it (phone tap-outside behavior).
   await act(async () => { trigger.click() })
   await settle()
-  assert.ok(host.querySelector("[data-info-popover]"))
+  assert.ok(document.querySelector("[data-info-popover]"))
   const outside = host.querySelector<HTMLButtonElement>("[data-outside]")!
   await act(async () => {
     outside.dispatchEvent(new window.Event("pointerdown", { bubbles: true }))
   })
   await settle()
-  assert.equal(host.querySelector("[data-info-popover]"), null, "outside pointerdown closes popover")
+  assert.ok(document.querySelector("[data-info-popover]") === null, "outside pointerdown closes popover")
 })

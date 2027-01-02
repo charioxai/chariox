@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from "react"
+import { createPortal } from "react-dom"
 
 export type InfoPopoverSide = "top" | "bottom"
 
@@ -90,10 +91,16 @@ export const InfoPopover = memo(function InfoPopover({
     }
   }, [open, updatePosition])
 
+  const containsNode = useCallback((node: EventTarget | null) => {
+    if (!node) return false
+    const target = node as Node
+    return Boolean(hostRef.current?.contains(target) || panelRef.current?.contains(target))
+  }, [])
+
   useEffect(() => {
     if (!open) return
     const onPointerDown = (event: PointerEvent) => {
-      if (hostRef.current && event.target && !hostRef.current.contains(event.target as Node)) {
+      if (!containsNode(event.target)) {
         cancelClose()
         setOpen(false)
       }
@@ -113,7 +120,11 @@ export const InfoPopover = memo(function InfoPopover({
       document.removeEventListener("pointerdown", onPointerDown, true)
       document.removeEventListener("keydown", onKeyDown, true)
     }
-  }, [open, cancelClose])
+  }, [open, cancelClose, containsNode])
+
+  const portalHost = open
+    ? (triggerRef.current?.closest<HTMLElement>(".terminal-os, .shell") ?? triggerRef.current?.ownerDocument.body ?? null)
+    : null
 
   return (
     <span
@@ -126,7 +137,7 @@ export const InfoPopover = memo(function InfoPopover({
       }}
       onPointerLeave={event => {
         if (event.pointerType === "touch") return
-        if (hostRef.current?.contains(document.activeElement)) return
+        if (containsNode(document.activeElement)) return
         scheduleClose()
       }}
       onFocus={() => {
@@ -138,7 +149,7 @@ export const InfoPopover = memo(function InfoPopover({
         setOpen(true)
       }}
       onBlur={event => {
-        if (hostRef.current && event.relatedTarget && hostRef.current.contains(event.relatedTarget as Node)) return
+        if (containsNode(event.relatedTarget)) return
         cancelClose()
         setOpen(false)
       }}
@@ -153,6 +164,15 @@ export const InfoPopover = memo(function InfoPopover({
         onPointerDown={() => {
           openAtPointerDownRef.current = open
         }}
+        onKeyDown={event => {
+          if (open && event.key === "Tab" && !event.shiftKey) {
+            const firstFocusable = panelRef.current?.querySelector<HTMLElement>('a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])')
+            if (firstFocusable) {
+              event.preventDefault()
+              firstFocusable.focus()
+            }
+          }
+        }}
         onClick={event => {
           event.stopPropagation()
           cancelClose()
@@ -165,7 +185,7 @@ export const InfoPopover = memo(function InfoPopover({
           <circle cx="8" cy="4.75" r="0.85" fill="currentColor" />
         </svg>
       </button>
-      {open ? (
+      {open && portalHost ? createPortal(
         <div
           ref={panelRef}
           id={panelId}
@@ -178,9 +198,30 @@ export const InfoPopover = memo(function InfoPopover({
             if (event.pointerType === "touch") return
             cancelClose()
           }}
+          onPointerLeave={event => {
+            if (event.pointerType === "touch") return
+            if (containsNode(document.activeElement)) return
+            scheduleClose()
+          }}
+          onBlur={event => {
+            if (containsNode(event.relatedTarget)) return
+            cancelClose()
+            setOpen(false)
+          }}
+          onKeyDown={event => {
+            if (event.key === "Tab" && event.shiftKey) {
+              const focusables = panelRef.current?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])')
+              if (focusables && focusables.length > 0 && event.target === focusables[0]) {
+                event.preventDefault()
+                suppressFocusOpenRef.current = true
+                triggerRef.current?.focus()
+              }
+            }
+          }}
         >
           {children}
-        </div>
+        </div>,
+        portalHost,
       ) : null}
     </span>
   )
