@@ -210,4 +210,5 @@ ${callAgentWhyStyles}
   .terminal-os [data-incall-keypad] .phone-keypad { gap: calc(4 * var(--px)); }
   .terminal-os [data-incall-keypad] .phone-key { min-height: calc(44 * var(--px)); }
 }
+.terminal-os [data-action="phone-delete-confirm"] { min-width: 12ch; justify-content: center; }
 ` + communicationMaterial + conversationMaterial
