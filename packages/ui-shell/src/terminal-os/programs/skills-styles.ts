@@ -32,7 +32,7 @@ export const skillsStyles = `
 .terminal-os .skills-row, .terminal-os .skills-group-head { display: grid; grid-template-columns: minmax(0, 1fr) calc(var(--px) * 104) var(--density-row-compact); align-items: center; gap: calc(var(--density-gap) * 1.25); }
 .terminal-os .skills-group-head { padding: var(--density-gap) calc(var(--density-pad-inline) + var(--density-pad-block)); background: color-mix(in srgb, var(--ink) 3%, var(--paper)); }
 .terminal-os .skills-title { display: flex; align-items: baseline; gap: var(--density-gap); min-width: 0; }
-.terminal-os .skills-count { color: var(--muted); white-space: nowrap; }
+.terminal-os .skills-count { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .terminal-os .skills-section-title { padding: calc(var(--density-gap) * 1.75) 0 var(--density-pad-block); color: var(--muted); font-weight: 600; }
 .terminal-os .skills-state { width: 100%; height: var(--density-row-compact); padding: 0 calc(var(--px) * 26.4) 0 var(--density-pad-inline); }
 .terminal-os .skills-state.inherited { color: color-mix(in srgb, var(--ink) 78%, var(--muted)); }
