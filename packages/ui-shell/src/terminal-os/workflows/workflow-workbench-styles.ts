@@ -1469,12 +1469,16 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.terminal-os .workflow-endpoint-settings [data-endpoint-schedule-preview] {
+  font-variant-numeric: tabular-nums;
+}
 .terminal-os .workflow-node-trace-config {
   display: flex;
   flex-wrap: wrap;
   gap: var(--size-5) var(--size-8);
   padding: var(--size-5) 0;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .terminal-os .workflow-node-trace-status {
   flex: 0 0 auto;
