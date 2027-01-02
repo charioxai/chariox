@@ -151,7 +151,6 @@ mod shared_memory {
 #[cfg(test)]
 mod tests {
     use super::shared_memory;
-    use std::os::fd::AsRawFd as _;
 
     /// More than a macOS pipe holds (16 KiB) and more than any pipe holds (64 KiB) included.
     #[test]
@@ -169,9 +168,14 @@ mod tests {
     /// macOS gives the object whole memory pages: what follows the body is not part of it.
     #[test]
     fn the_rest_of_the_last_memory_page_is_not_part_of_the_body() {
-        let fd = shared_memory::write(b"{\"run\":{}}").unwrap();
-        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 16 << 10) }, 0);
-        assert_eq!(shared_memory::read(fd).unwrap().as_slice(), b"{\"run\":{}}");
+        let body = b"{\"run\":{}}";
+        let fd = shared_memory::object(16 << 10, |object| {
+            let length = (body.len() as u64).to_be_bytes();
+            object[..length.len()].copy_from_slice(&length);
+            object[length.len()..length.len() + body.len()].copy_from_slice(body);
+        })
+        .unwrap();
+        assert_eq!(shared_memory::read(fd).unwrap().as_slice(), body);
     }
 
     /// The previous release wrote a job's state from the object's first byte on, and macOS gave
