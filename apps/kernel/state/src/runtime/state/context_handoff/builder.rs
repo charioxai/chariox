@@ -15,6 +15,11 @@ pub const MAX_HANDOFF_BYTES: usize = 24_000;
 /// enough for the packet's turns and their tool output, the same for any
 /// history length. Older work reaches the new session through the brief.
 pub const MAX_HANDOFF_SOURCE_BYTES: usize = 4 * super::MAX_PROMPT_HANDOFF_BYTES as usize;
+/// Same-session post-compaction recovery carries the four essentials (task, open
+/// questions/promises, files/places, history-search pointer) plus a small recent tail.
+/// Reading 128 KiB of recent events keeps SQLite reads fast while still capturing
+/// modified/read file records for `KernelFacts` on long coding jobs.
+pub const POST_COMPACTION_SOURCE_BYTES: usize = 128_000;
 const MAX_LATEST_TURN_BYTES: usize = 6_500;
 const MAX_LATEST_ITEM_BYTES: usize = 1_500;
 const MAX_PRIOR_USER_BYTES: usize = 1_000;
@@ -23,6 +28,12 @@ const MAX_PRIOR_ASSISTANT_BYTES: usize = 600;
 /// recent tail a new session continues from.
 const RECENT_TAIL_TURNS: usize = 3;
 const MAX_RECENT_ASSISTANT_BYTES: usize = 3_000;
+/// Minimum byte budget for same-session post-compaction handoffs (small voice/chat turns),
+/// and the recent-tail allowance added on top of the four essential sections when a long
+/// coding job's task, open questions/promises, and files exceed the base floor.
+pub(super) const POST_COMPACTION_BASE_BYTES: usize = 6_000;
+const POST_COMPACTION_RECENT_TAIL_BYTES: usize = 4_000;
+
 const HANDOFF_OPEN: &str = "<chariox_context_handoff>";
 const HANDOFF_CLOSE: &str = "</chariox_context_handoff>";
 const HANDOFF_LEAD: &str = "Kernel history after a provider switch: background, not a new request.";
@@ -60,8 +71,26 @@ pub fn load_agent_conversation(
     dispatching_prompt_id: Option<&str>,
     protection: &super::super::room_secret_observation::RoomSecretObservations,
 ) -> Result<AgentConversation, DaemonError> {
+    load_agent_conversation_with_source_limit(
+        history_store,
+        session_id,
+        agent_id,
+        dispatching_prompt_id,
+        protection,
+        MAX_HANDOFF_SOURCE_BYTES,
+    )
+}
+
+pub fn load_agent_conversation_with_source_limit(
+    history_store: &OperationalHistoryStore,
+    session_id: &str,
+    agent_id: &str,
+    dispatching_prompt_id: Option<&str>,
+    protection: &super::super::room_secret_observation::RoomSecretObservations,
+    source_bytes: usize,
+) -> Result<AgentConversation, DaemonError> {
     let (events, older_left_out) =
-        history_store.load_newest_agent_events(session_id, agent_id, MAX_HANDOFF_SOURCE_BYTES)?;
+        history_store.load_newest_agent_events(session_id, agent_id, source_bytes)?;
     let events = protection.protect_history_events(events);
     let mut conversation = AgentConversation::from_events_window(&events, older_left_out);
     conversation.history_source = Some((
@@ -219,9 +248,9 @@ impl AgentConversation {
         if packet.contains(TRUNCATED)
             || packet.lines().any(|line| {
                 line.starts_with("- (")
-                    && line.ends_with(
-                        " earlier turns omitted; find them with the chariox.search_recall tool.)",
-                    )
+                    && (line.ends_with(
+                        " earlier turns omitted; find them with chariox.history.search and chariox.history.read.)",
+                    ) || line == EARLIER_HISTORY_OMITTED_LINE)
             })
         {
             return false;
@@ -264,6 +293,63 @@ impl AgentConversation {
             max_bytes,
             &format!("{HANDOFF_OPEN}\n{HANDOFF_LEAD} {HANDOFF_COPY_RULES}\n\n"),
             false,
+            false,
+        )
+    }
+
+    /// Post-compaction handoff budget sized from the four essentials first
+    /// (running task, open questions/promises, files/places, and history-search
+    /// pointer) plus a bounded recent tail, never below `POST_COMPACTION_BASE_BYTES`
+    /// and never above `window_cap`.
+    pub fn post_compaction_budget(&self, window_cap: usize, extra_overhead: usize) -> usize {
+        let open = format!("{HANDOFF_OPEN}\n{HANDOFF_LEAD} {HANDOFF_COPY_RULES}\n\n");
+        let fallback_brief;
+        let (brief_header, brief) = if let Some(brief) = self.brief.as_deref() {
+            (BRIEF_HEADER, brief.trim())
+        } else {
+            fallback_brief = self.task_brief();
+            ("Task brief:\n", fallback_brief.as_str())
+        };
+        let brief_bytes = if brief.is_empty() {
+            0
+        } else {
+            brief_header.len() + brief.len() + 2
+        };
+        let facts = self.facts.render(window_cap);
+        let facts_bytes = if facts.is_empty() {
+            0
+        } else {
+            FACTS_HEADER.len() + facts.len() + 2
+        };
+        let prior_len = self.turns.len().saturating_sub(1);
+        let omission_bytes = if prior_len > 0 {
+            PRIOR_TURNS_HEADER.len() + omitted_turns_line(prior_len).len() + 4
+        } else if self.older_history_left_out {
+            PRIOR_TURNS_HEADER.len() + EARLIER_HISTORY_OMITTED_LINE.len() + 4
+        } else {
+            0
+        };
+        let essentials = open.len()
+            + HANDOFF_CLOSE.len()
+            + extra_overhead
+            + brief_bytes
+            + facts_bytes
+            + omission_bytes;
+        essentials
+            .saturating_add(POST_COMPACTION_RECENT_TAIL_BYTES)
+            .max(POST_COMPACTION_BASE_BYTES)
+            .min(window_cap)
+    }
+
+    /// Post-compaction handoff that always preserves the four essentials whole
+    /// first (brief/task, kernel facts/files, history-search omission sentence),
+    /// then the latest turn's words, then any remaining room for earlier turns.
+    pub fn render_post_compaction(&self, max_bytes: usize) -> Option<String> {
+        self.render_framed(
+            max_bytes,
+            &format!("{HANDOFF_OPEN}\n{HANDOFF_LEAD} {HANDOFF_COPY_RULES}\n\n"),
+            false,
+            true,
         )
     }
 
@@ -284,14 +370,21 @@ impl AgentConversation {
 
     pub fn render_switch_summary(&self, max_bytes: usize) -> Option<String> {
         let open = format!(
-            "{HANDOFF_OPEN}\n{HANDOFF_LEAD} {HANDOFF_COPY_RULES}\n\nThe switch shortened the handoff. Bulky tool output and older turns may be omitted. Use chariox.search_recall for the original records.\n\n"
+            "{HANDOFF_OPEN}\n{HANDOFF_LEAD} {HANDOFF_COPY_RULES}\n\nThe switch shortened the handoff. Bulky tool output and older turns may be omitted. Use chariox.history.search and chariox.history.read for the original records.\n\n"
         );
-        self.render_framed(max_bytes, &open, true)
+        self.render_framed(max_bytes, &open, true, false)
     }
 
-    fn render_framed(&self, max_bytes: usize, open: &str, compact: bool) -> Option<String> {
+    fn render_framed(
+        &self,
+        max_bytes: usize,
+        open: &str,
+        compact: bool,
+        keep_essentials_whole: bool,
+    ) -> Option<String> {
         let fallback_brief;
-        let brief = if compact && self.brief.is_none() {
+        let use_fallback_brief = (compact || keep_essentials_whole) && self.brief.is_none();
+        let brief = if use_fallback_brief {
             fallback_brief = self.task_brief();
             fallback_brief.as_str()
         } else {
@@ -308,21 +401,51 @@ impl AgentConversation {
             text
         };
         let fit = |header: &str, room: usize| room.saturating_sub(header.len() + 2);
-        let brief_header = if compact && self.brief.is_none() {
+        let brief_header = if use_fallback_brief {
             "Task brief:\n"
         } else {
             BRIEF_HEADER
         };
+        let brief_limit = if keep_essentials_whole {
+            fit(brief_header, room)
+        } else {
+            fit(brief_header, room) / 2
+        };
         let brief = section(
             brief_header,
-            truncate_bytes(brief.trim(), fit(brief_header, room) / 2),
+            truncate_bytes(brief.trim(), brief_limit),
             &mut room,
         );
+        // Reserve kernel-recorded facts (active tasks, open questions, promises,
+        // files) and any history-omission pointer before the latest turn so a
+        // verbose turn under a tight post-compaction budget cannot drop them.
+        let facts_limit = if keep_essentials_whole {
+            fit(FACTS_HEADER, room)
+        } else {
+            fit(FACTS_HEADER, room) / if compact { 4 } else { 3 }
+        };
+        let facts = section(FACTS_HEADER, truncate_bytes(&facts, facts_limit), &mut room);
+        let prior_pointer_floor = if !prior.is_empty() {
+            PRIOR_TURNS_HEADER.len() + omitted_turns_line(prior.len()).len() + 4
+        } else if self.older_history_left_out {
+            PRIOR_TURNS_HEADER.len() + EARLIER_HISTORY_OMITTED_LINE.len() + 4
+        } else {
+            0
+        };
+        // Under tiny stress budgets (< 1 KB), the latest request takes priority
+        // over reserving space for a prior-turns omission pointer; in post-compaction
+        // mode the omission pointer is always reserved whole before the latest turn.
+        let latest_room = if keep_essentials_whole || room > prior_pointer_floor.saturating_add(512)
+        {
+            room.saturating_sub(prior_pointer_floor)
+        } else {
+            room
+        };
         let latest = section(
             LATEST_TURN_HEADER,
             format_latest_turn(
                 latest,
-                fit(LATEST_TURN_HEADER, room).min(MAX_LATEST_TURN_BYTES),
+                fit(LATEST_TURN_HEADER, latest_room).min(MAX_LATEST_TURN_BYTES),
                 !compact,
             ),
             &mut room,
@@ -330,15 +453,12 @@ impl AgentConversation {
         if compact && (brief.is_empty() || latest.is_empty()) {
             return None;
         }
-        let facts = section(
-            FACTS_HEADER,
-            truncate_bytes(
-                &facts,
-                fit(FACTS_HEADER, room) / if compact { 4 } else { 2 },
-            ),
-            &mut room,
+        let prior = format_prior_turns(
+            prior,
+            fit(PRIOR_TURNS_HEADER, room),
+            !compact,
+            self.older_history_left_out,
         );
-        let prior = format_prior_turns(prior, fit(PRIOR_TURNS_HEADER, room), !compact);
         if latest.is_empty() && prior.is_empty() {
             return None;
         }
@@ -372,7 +492,7 @@ pub fn build_recreated_lease_context(
     );
     AgentConversation::from_events(events)
         .before_prompt(prompt_id)
-        .render_framed(max_bytes, &open, false)
+        .render_framed(max_bytes, &open, false, false)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -757,11 +877,29 @@ fn prompt_text(turn: &HandoffTurn, max_bytes: usize) -> String {
     truncate_bytes(&transcript_text(&turn.user_prompt), max_bytes)
 }
 
-fn format_prior_turns(turns: &[HandoffTurn], budget: usize, include_details: bool) -> String {
+fn format_prior_turns(
+    turns: &[HandoffTurn],
+    budget: usize,
+    include_details: bool,
+    older_history_left_out: bool,
+) -> String {
+    if turns.is_empty() {
+        return if older_history_left_out && budget >= EARLIER_HISTORY_OMITTED_LINE.len() {
+            EARLIER_HISTORY_OMITTED_LINE.to_string()
+        } else {
+            String::new()
+        };
+    }
+    let prefix = older_history_left_out.then_some(EARLIER_HISTORY_OMITTED_LINE);
+    let complete_budget = match prefix {
+        Some(line) => budget.checked_sub(line.len() + 1),
+        None => Some(budget),
+    };
     // MP-08 / MP-10 / MP-11: shortening is a budget fallback. A generous
     // target window must not replace a remembered filename or result with a
     // clipped copy while describing the transcript as verbatim.
     let complete = |include_details| {
+        let complete_budget = complete_budget?;
         turns
             .iter()
             .flat_map(move |turn| {
@@ -784,7 +922,7 @@ fn format_prior_turns(turns: &[HandoffTurn], budget: usize, include_details: boo
                     .len()
                     .saturating_add(separator)
                     .saturating_add(line.len())
-                    > budget
+                    > complete_budget
                 {
                     return None;
                 }
@@ -793,6 +931,10 @@ fn format_prior_turns(turns: &[HandoffTurn], budget: usize, include_details: boo
                 }
                 packet.push_str(&line);
                 Some(packet)
+            })
+            .map(|body| match prefix {
+                Some(line) => format!("{line}\n{body}"),
+                None => body,
             })
     };
     // Bulk tools must not push a fitting original answer into the clipped fallback.
@@ -803,8 +945,13 @@ fn format_prior_turns(turns: &[HandoffTurn], budget: usize, include_details: boo
     {
         return complete;
     }
-    let Some(mut room) = budget.checked_sub(omitted_turns_line(turns.len()).len() + 1) else {
-        return String::new();
+    let omitted_all = omitted_turns_line(turns.len());
+    let Some(mut room) = budget.checked_sub(omitted_all.len() + 1) else {
+        return if budget >= omitted_all.len() {
+            omitted_all
+        } else {
+            String::new()
+        };
     };
     let users = turns
         .iter()
@@ -856,6 +1003,8 @@ fn format_prior_turns(turns: &[HandoffTurn], budget: usize, include_details: boo
     let mut lines = Vec::new();
     if first > 0 {
         lines.push(omitted_turns_line(first));
+    } else if older_history_left_out {
+        lines.push(EARLIER_HISTORY_OMITTED_LINE.to_string());
     }
     for (index, (user, answer)) in users.into_iter().zip(answers).enumerate().skip(first) {
         lines.push(user);
@@ -864,8 +1013,13 @@ fn format_prior_turns(turns: &[HandoffTurn], budget: usize, include_details: boo
     lines.join("\n")
 }
 
+const EARLIER_HISTORY_OMITTED_LINE: &str =
+    "- (Earlier turns omitted; find them with chariox.history.search and chariox.history.read.)";
+
 fn omitted_turns_line(count: usize) -> String {
-    format!("- ({count} earlier turns omitted; find them with the chariox.search_recall tool.)")
+    format!(
+        "- ({count} earlier turns omitted; find them with chariox.history.search and chariox.history.read.)"
+    )
 }
 
 fn format_latest_turn(turn: &HandoffTurn, max_bytes: usize, include_details: bool) -> String {
@@ -1133,7 +1287,7 @@ mod tests {
     // MP-08 / MP-10 / MP-11: source-code marker literals must not force a model fold.
     #[test]
     fn quoted_source_markers_are_not_renderer_clipping() {
-        let source = "The source spells [truncated] and earlier turns omitted.\n- (3 earlier turns omitted; find them with the chariox.search_recall tool.)";
+        let source = "The source spells [truncated] and earlier turns omitted.\n- (3 earlier turns omitted; find them with chariox.history.search and chariox.history.read.)";
         let events = vec![
             user_event(1, "s", "a", source),
             output_event(2, "s", "a", "r", "proposal=keep exact source"),
@@ -1233,8 +1387,9 @@ mod tests {
         assert!(handoff.contains("important latest prompt"));
         assert!(handoff.contains("prior prompt 79"));
         assert!(!handoff.contains("prior prompt 0 "));
-        assert!(handoff
-            .contains("earlier turns omitted; find them with the chariox.search_recall tool"));
+        assert!(handoff.contains(
+            "earlier turns omitted; find them with chariox.history.search and chariox.history.read"
+        ));
     }
 
     #[test]
@@ -2584,5 +2739,112 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("old.csv"), "{rendered}");
+    }
+
+    #[test]
+    fn row_3205_post_compaction_keeps_four_essentials_whole_and_grows_budget_above_6kb_for_long_coding_job(
+    ) {
+        let mut events = Vec::new();
+        let mut seq = 1u64;
+        for idx in 0..35 {
+            events.push(user_event(
+                seq,
+                "s",
+                "a",
+                &format!(
+                    "Prior turn {idx}: investigate subsystem {idx} {}",
+                    "x".repeat(160)
+                ),
+            ));
+            seq += 1;
+            let tool_json = serde_json::json!({
+                "id": format!("tool-{idx}"),
+                "tool": "Edit",
+                "status": "completed",
+                "input": {
+                    "file_path": format!("apps/kernel/state/src/module_{idx:02}/handler_{idx:02}.rs")
+                },
+                "output": "updated"
+            })
+            .to_string();
+            let mut tool_event = tool_event(seq, "s", "a", "r", &tool_json);
+            tool_event.metadata.insert(
+                "worktree_path".into(),
+                serde_json::json!("/work/repo-long-coding-job"),
+            );
+            events.push(tool_event);
+            seq += 1;
+            events.push(output_event(
+                seq,
+                "s",
+                "a",
+                "r",
+                &format!("Completed step {idx} cleanly."),
+            ));
+            seq += 1;
+        }
+        events.push(user_event(
+            seq,
+            "s",
+            "a",
+            "Latest request: verify the final integration check and keep the open migration question visible.",
+        ));
+        seq += 1;
+        events.push(output_event(
+            seq,
+            "s",
+            "a",
+            "r",
+            "Latest words: integration check started on handler_34.rs.",
+        ));
+
+        let mut conversation = AgentConversation::from_events(&events);
+        let brief = format!(
+            "## Goal\nMigrate all 35 kernel handlers to the new state boundary without losing pending work.\n\
+             ## Constraints & Preferences\nNever drop open questions or promises.\n\
+             ## Progress\n### Done\nUpdated handler_00.rs through handler_33.rs. {}\n\
+             ### In Progress\nRunning final verification on handler_34.rs.\n\
+             ### Blocked\nOpen question: should legacy batch_id stay nullable until release 28?\n\
+             ## Key Decisions\nKeep stored history untouched.\n\
+             ## Next Steps\nPromise: report the benchmark table before merging.\n\
+             ## Critical Context\nWorktree: /work/repo-long-coding-job; sentinel=CODING-JOB-9941.",
+            "detail ".repeat(350)
+        );
+        conversation.brief = Some(brief.clone());
+
+        let window_cap = 256_000usize;
+        let budget = conversation.post_compaction_budget(window_cap, 120);
+        assert!(
+            budget > POST_COMPACTION_BASE_BYTES,
+            "long coding job essentials must grow post-compaction budget above 6 KB (got {budget})"
+        );
+        assert!(
+            budget < 30_000,
+            "post-compaction budget must still stay far below the full 256 KB switch cap (got {budget})"
+        );
+
+        let packet = conversation
+            .render_post_compaction(budget)
+            .expect("post-compaction packet should render");
+        // All 4 essentials must appear WHOLE (zero truncation):
+        // 1. Running task
+        assert!(packet.contains("Migrate all 35 kernel handlers to the new state boundary"));
+        // 2. Open questions and promises
+        assert!(packet
+            .contains("Open question: should legacy batch_id stay nullable until release 28?"));
+        assert!(packet.contains("Promise: report the benchmark table before merging."));
+        assert!(packet.contains("sentinel=CODING-JOB-9941"));
+        // 3. Files and places worked on
+        assert!(packet.contains("apps/kernel/state/src/module_00/handler_00.rs"));
+        assert!(packet.contains("apps/kernel/state/src/module_34/handler_34.rs"));
+        // 4. Sentence that older turns exist and how to find them
+        assert!(
+            packet.contains(
+                "earlier turns omitted; find them with chariox.history.search and chariox.history.read."
+            ),
+            "omission pointer must name both history.search and history.read: {packet}"
+        );
+        // Latest words appear after the 4 essentials
+        assert!(packet.contains("Latest words: integration check started on handler_34.rs."));
     }
 }
