@@ -3,8 +3,8 @@
 // The responsible picker and its row in the workflow panel: the notification source menu's rows, indented by machine, project, Room and agent.
 export const responsibleStyles = `
 .terminal-os .workflow-responsible-menu { width: calc(var(--px) * 304); max-height: min(calc(var(--px) * 416), calc(100vh - var(--density-gap) * 3)); padding: var(--density-pad-block); overflow-y: auto; overscroll-behavior: contain; }
-.terminal-os .workflow-responsible-menu .nav-row { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--density-row-compact); padding-right: var(--density-pad-inline); border-radius: var(--density-radius); }
-.terminal-os .workflow-responsible-menu .nav-row.active { background: var(--surface-selected); color: var(--ink); font-weight: 600 !important; }
+.terminal-os .workflow-responsible-menu .nav-row { display: flex; align-items: center; gap: var(--density-gap); min-height: var(--density-row-compact); padding-right: var(--density-pad-inline); border-radius: var(--density-radius); font-weight: 500; }
+.terminal-os .workflow-responsible-menu .nav-row.active { background: var(--surface-selected); color: var(--ink); }
 .terminal-os .workflow-responsible-menu .nav-row .provider-icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); flex: 0 0 auto; }
 .terminal-os .workflow-responsible-menu .nav-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .workflow-responsible-menu .nav-row > small { flex: 0 0 auto; margin-left: auto; color: var(--muted); }
