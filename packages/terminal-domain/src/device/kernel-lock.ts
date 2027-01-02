@@ -110,6 +110,7 @@ function parseTalkAgent(value: unknown): LockTalkAgent | undefined {
     ...(typeof value.kernel_id === "string" ? { kernel_id: value.kernel_id } : {}),
     ...(typeof value.kernel_id === "string" && value.follows_default === true ? { follows_default: true } : {}),
     ...(typeof value.name === "string" ? { name: value.name } : {}),
+    ...(typeof value.room_title === "string" && value.room_title.trim() ? { room_title: value.room_title } : {}),
   }
 }
 

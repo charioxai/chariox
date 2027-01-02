@@ -168,6 +168,22 @@ test("parseDeviceLockState preserves valid talk_to target and ignores malformed 
     },
   })
   assert.deepEqual(valid?.talk_to, { session_id: "hidden-asst-2", agent_id: "agent-asst-2" })
+  const withRoom = deviceLockResource.sanitize({
+    result: {
+      op: "lock",
+      lock: {
+        ...base,
+        locked: true,
+        talk_to: { session_id: "room-1", agent_id: "agent-1", name: "Chef", room_title: "Kitchen" },
+      },
+    },
+  })
+  assert.deepEqual(withRoom?.talk_to, {
+    session_id: "room-1",
+    agent_id: "agent-1",
+    name: "Chef",
+    room_title: "Kitchen",
+  })
   const malformed = deviceLockResource.sanitize({
     result: {
       op: "lock",

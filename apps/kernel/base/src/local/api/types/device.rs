@@ -946,6 +946,9 @@ pub struct LockTalkAgent {
     pub kernel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Title of the Room this local agent belongs to on this phone; omitted for an assistant or remote agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_title: Option<String>,
     pub session_id: String,
     pub agent_id: String,
 }

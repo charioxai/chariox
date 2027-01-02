@@ -2459,6 +2459,48 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Enriches `lock.talk_to` for this device's own screen (PHONE-14): sets `room_title` for a
+    /// local Room agent on this phone, leaves it absent for an assistant or remote agent, and
+    /// optionally fills `name` while locked so the lock screen shows both agent and Room after a
+    /// locked restart without exposing any other Room.
+    pub fn enrich_lock_talk_to(
+        &self,
+        mut talk_to: crate::local::LockTalkAgent,
+        fill_name: bool,
+    ) -> crate::local::LockTalkAgent {
+        talk_to.room_title = None;
+        if talk_to.kernel_id.is_some() {
+            return talk_to;
+        }
+        let Ok(session) = self.session_with_agents(&talk_to.session_id) else {
+            return talk_to;
+        };
+        if let Some(assistant) = session.assistant() {
+            if fill_name && talk_to.name.is_none() {
+                let trimmed = assistant.name.trim();
+                if !trimmed.is_empty() {
+                    talk_to.name = Some(trimmed.to_owned());
+                }
+            }
+            return talk_to;
+        }
+        let Some(agent_name) = session.agent_display_name(&talk_to.agent_id) else {
+            return talk_to;
+        };
+        if fill_name && talk_to.name.is_none() {
+            let trimmed = agent_name.trim();
+            if !trimmed.is_empty() {
+                talk_to.name = Some(trimmed.to_owned());
+            }
+        }
+        talk_to.room_title = session
+            .alias()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(ToOwned::to_owned);
+        talk_to
+    }
+
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) fn talk_focus(&self, owner: &str) -> TalkFocus {
         let selected = self.device_services().talk_to();
@@ -3417,6 +3459,7 @@ mod row_2557_finishable_audio_tests {
             session_id: "remote-room".into(),
             agent_id: "remote-agent".into(),
             name: Some("RemoteBox".into()),
+            room_title: None,
             follows_default: Some(false),
         };
         device
@@ -3866,6 +3909,7 @@ mod row_2557_finishable_audio_tests {
                     session_id: f.agent.session_id.clone(),
                     agent_id: f.agent.agent_id.clone(),
                     name: Some(f.agent.name.clone()),
+                    room_title: None,
                     follows_default: Some(false),
                 }),
             }))
@@ -4147,6 +4191,7 @@ mod row_2557_finishable_audio_tests {
                         session_id: f.agent.session_id.clone(),
                         agent_id: f.agent.agent_id.clone(),
                         name: Some(f.agent.name.clone()),
+                        room_title: None,
                         follows_default: Some(false),
                     }),
                 }))
@@ -4442,6 +4487,7 @@ mod row_2557_finishable_audio_tests {
                     session_id: f.agent.session_id.clone(),
                     agent_id: f.agent.agent_id.clone(),
                     name: Some(f.agent.name.clone()),
+                    room_title: None,
                     follows_default: Some(false),
                 }),
             }))

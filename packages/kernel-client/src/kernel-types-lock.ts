@@ -21,6 +21,7 @@ export interface LockTalkAgent {
   readonly follows_default?: boolean
   readonly kernel_id?: string
   readonly name?: string
+  readonly room_title?: string
   readonly session_id: string
   readonly agent_id: string
 }
