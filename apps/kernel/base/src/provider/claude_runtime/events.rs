@@ -699,10 +699,12 @@ pub fn complete_claude_turn(state: &mut ClaudeRuntimeState, batch: &mut Provider
         .as_ref()
         .map(|session_id| format!("claude:{session_id}:{}", state.result_number))
         .unwrap_or_else(|| format!("claude:result:{}", state.result_number));
+    let completed_at_ms = unix_epoch_ms();
     state.result_number += 1;
+    state.last_turn_completed_at_ms = Some(completed_at_ms);
     batch.completions.push(ProviderAssistantCompletion {
         message_id,
-        completed_at_ms: unix_epoch_ms(),
+        completed_at_ms,
     });
     batch.prompt_completed = true;
     if state.own_turn {

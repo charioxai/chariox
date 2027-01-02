@@ -600,6 +600,27 @@ impl ProviderRunRuntimeRegistry {
         crate::provider::claude_runtime::park_idle_claude_process(run, state)
     }
 
+    /// Prepares a detached throw-away prompt-cache warm-up specification if `run_id` is an idle
+    /// live Claude run past `min_idle_ms`.
+    pub fn prepare_claude_context_warmup(
+        &self,
+        run_id: &str,
+        now_ms: u64,
+        min_idle_ms: u64,
+    ) -> Option<crate::provider::claude_runtime::ClaudeContextWarmupSpec> {
+        let slot = self
+            .claude_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned()?;
+        let mut slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = slot.as_mut()?;
+        crate::provider::claude_runtime::prepare_claude_context_warmup(state, now_ms, min_idle_ms)
+    }
+
     pub fn runtime_slot_missing_or_empty_claude(&self, run_id: &str) -> bool {
         runtime_slot_missing_or_empty_claude(&self.claude_runs, run_id)
     }

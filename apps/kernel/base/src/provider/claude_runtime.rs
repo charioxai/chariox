@@ -24,6 +24,7 @@ use super::{
 const CLAUDE_EVENT_DRAIN_MAX_MESSAGES: usize = 256;
 const DEFAULT_CLAUDE_TURN_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub mod context_warmup;
 mod events;
 mod handover;
 mod hook_receipts;
@@ -53,6 +54,11 @@ pub use tool_transcript::{
 pub mod usage;
 mod watchdog;
 
+pub use context_warmup::{
+    prepare_claude_context_warmup, run_claude_context_warmup, ClaudeContextWarmupOutcome,
+    ClaudeContextWarmupSpec, CLAUDE_CONTEXT_WARMUP_IDLE_THRESHOLD_MS,
+    CLAUDE_CONTEXT_WARMUP_TIMEOUT,
+};
 use events::apply_claude_message;
 pub use events::claude_rate_limit_snapshot;
 pub use handover::ClaudeHandover;
@@ -214,6 +220,12 @@ pub fn initialize_claude_runtime_with_credentials(
             runtime_tools_unavailable: None,
             next_turn_number: 1,
             result_number: 1,
+            last_turn_completed_at_ms: run
+                .resume_state()
+                .claude_session_id()
+                .map(|_| run.last_activity_at_ms()),
+            last_context_warmup_at_ms: None,
+            active_context_warmup: None,
             emitted_text_by_block: BTreeMap::new(),
             tool_transcript: Default::default(),
             completed_text_blocks: Default::default(),
@@ -935,6 +947,9 @@ pub fn take_closing_compaction_chunks(
 
 /// Ends the current process; the jobs its tools detached stay the agent's.
 fn stop_claude_process(run: &RuntimeProviderRun, state: &mut ClaudeRuntimeState) {
+    if let Some(warmup) = state.active_context_warmup.take() {
+        warmup.stop();
+    }
     if state.process_parked {
         return;
     }
@@ -1261,6 +1276,9 @@ mod tests {
                 runtime_tools_unavailable: None,
                 next_turn_number: 1,
                 result_number: 1,
+                last_turn_completed_at_ms: None,
+                last_context_warmup_at_ms: None,
+                active_context_warmup: None,
                 emitted_text_by_block: Default::default(),
                 tool_transcript: Default::default(),
                 completed_text_blocks: Default::default(),

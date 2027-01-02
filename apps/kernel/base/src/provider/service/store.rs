@@ -451,6 +451,16 @@ impl ProviderProcessServiceStore {
         self.read().park_idle_claude_process(run)
     }
 
+    pub fn prepare_claude_context_warmup(
+        &self,
+        run_id: &str,
+        now_ms: u64,
+        min_idle_ms: u64,
+    ) -> Option<crate::provider::claude_runtime::ClaudeContextWarmupSpec> {
+        self.read()
+            .prepare_claude_context_warmup(run_id, now_ms, min_idle_ms)
+    }
+
     /// A per-run execution permit orders credential-bearing spawn against retirement.
     /// The lane map and STORE are released before any process or filesystem work.
     fn acquire_spawn_permit(
