@@ -752,7 +752,9 @@ pub fn agent_request_from_session_defaults(
         request = request.with_model(model.to_string());
     }
     if let Some(effort) = defaults.effort.as_deref() {
-        request = request.with_effort(effort.to_string());
+        request = request
+            .with_effort(effort.to_string())
+            .with_effort_inherited(defaults.effort_inherited);
     }
     if let Some(service_tier) = defaults.service_tier.as_deref() {
         request = request.with_service_tier(service_tier.to_string());

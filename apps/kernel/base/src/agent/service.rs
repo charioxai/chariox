@@ -214,6 +214,7 @@ impl AgentService {
             agent.set_answers_visitor(request.answers_visitor);
             agent.set_works_for_a_guest(request.works_for_a_guest);
             agent.set_role(request.role);
+            agent.set_effort_inherited(request.effort_inherited);
             agent.set_service_tier(request.service_tier);
             agent.set_service_tier_inherited(request.service_tier_inherited);
             agent.set_account_profile(request.account_profile);
@@ -342,6 +343,7 @@ impl AgentService {
             });
         }
         agent.set_role(request.role);
+        agent.set_effort_inherited(request.effort_inherited);
         agent.set_service_tier(request.service_tier);
         agent.set_service_tier_inherited(request.service_tier_inherited);
         agent.set_account_profile(request.account_profile);

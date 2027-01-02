@@ -170,6 +170,7 @@ async fn accepted_queued_steer_receipt_reconciles_after_worker_restart_without_r
             model: Some("native-tui-idle".to_string()),
             effort: None,
             service_tier: None,
+            effort_inherited: None,
             service_tier_inherited: None,
             execution_mode: None,
             permission_level: None,

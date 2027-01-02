@@ -1511,6 +1511,7 @@ async fn leased_agents_are_spawned_and_destroyed_through_peer_transport() {
             model: Some("kimi2.5".to_string()),
             effort: Some("medium".to_string()),
             service_tier: None,
+            effort_inherited: None,
             service_tier_inherited: None,
             execution_mode: None,
             permission_level: None,

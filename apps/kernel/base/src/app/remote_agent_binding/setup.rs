@@ -277,6 +277,7 @@ impl RemoteBindingSetup {
             ),
             model: agent.model().map(ToOwned::to_owned),
             effort: agent.effort().map(ToOwned::to_owned),
+            effort_inherited: agent.effort_inherited().then_some(true),
             service_tier: agent.service_tier().map(ToOwned::to_owned),
             service_tier_inherited: agent.service_tier_inherited().then_some(true),
             execution_mode: Some(self.settings.execution_mode),

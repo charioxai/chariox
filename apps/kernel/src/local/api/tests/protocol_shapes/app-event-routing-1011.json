@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1144,
+  "local_protocol": 1174,
   "requests": [
     {
       "SetAppInboxRoutePaused": {
