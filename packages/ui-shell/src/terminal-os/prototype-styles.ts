@@ -241,8 +241,8 @@ export const prototypeStyles = `
 .terminal-os .model-chooser-mode-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border-top: var(--rule); background: var(--chrome); }
 .terminal-os .model-chooser-mode-label { color: var(--muted); white-space: nowrap; }
 .terminal-os .model-chooser-mode-choices { display: inline-flex; gap: var(--density-pad-block); }
-.terminal-os .model-chooser-mode-btn { min-height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--tooltip-radius); background: var(--panel); color: var(--muted); font: inherit; }
-.terminal-os .model-chooser-mode-btn.selected { border-color: var(--accent); background: var(--surface-selected); color: var(--ink); font-weight: 500; }
+.terminal-os .model-chooser-mode-btn { min-height: var(--density-row-compact); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--tooltip-radius); background: var(--panel); color: var(--muted); font: inherit; font-weight: 500; }
+.terminal-os .model-chooser-mode-btn.selected { border-color: var(--accent); background: var(--surface-selected); color: var(--ink); }
 .terminal-os .prompt-speed-bolt { color: var(--accent); }
 .terminal-os .pane-status { display: inline-flex; min-width: calc(var(--px) * 15); height: calc(var(--px) * 21); flex: 0 0 auto; align-items: center; justify-content: center; }
 .terminal-os .pane-status[data-idle="true"] { display: none; }
