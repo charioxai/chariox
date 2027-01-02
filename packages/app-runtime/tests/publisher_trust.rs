@@ -760,7 +760,7 @@ mod personal_release {
             next
         );
         assert!(registry
-            .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), true, 5)
+            .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), false, 5)
             .is_err());
         let original = registry
             .trusted_publisher("alice", &p.publisher_id, &p.key_id)
@@ -798,6 +798,75 @@ mod personal_release {
             ),
             Err(Error::Revoked)
         ));
+    }
+
+    #[test]
+    fn only_the_owner_can_restore_a_still_enrolled_vault_identity() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let p = personal();
+        let original = p.public_key.to_bytes();
+        let mut registry = Registry::new(&mut machine);
+        let old = registry
+            .trusted_publisher("alice", &p.publisher_id, &p.key_id)
+            .unwrap();
+        let b = registry
+            .bind_personal_identity(
+                "alice",
+                &p.key_id,
+                publisher(7).public_key.to_bytes(),
+                true,
+                3,
+            )
+            .unwrap();
+        let interim = registry
+            .trusted_publisher("alice", &p.publisher_id, &b.key_id)
+            .unwrap();
+        assert!(registry
+            .bind_personal_identity("alice", &p.key_id, original, false, 4)
+            .is_err());
+        let restored = registry
+            .bind_personal_identity("alice", &p.key_id, original, true, 5)
+            .unwrap();
+        assert_ne!(restored.key_id, p.key_id);
+        let current = registry
+            .trusted_publisher("alice", &p.publisher_id, &restored.key_id)
+            .unwrap();
+        assert_eq!(current.publisher().public_key, p.public_key);
+        let tx = machine.transaction().unwrap();
+        assert!(old.require_current(&tx, "alice").is_err());
+        assert!(interim.require_current(&tx, "alice").is_err());
+        current.require_current(&tx, "alice").unwrap();
+    }
+
+    #[test]
+    fn an_older_revoked_identity_cannot_return() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let p = personal();
+        let mut registry = Registry::new(&mut machine);
+        registry
+            .bind_personal_identity(
+                "alice",
+                &p.key_id,
+                publisher(7).public_key.to_bytes(),
+                true,
+                3,
+            )
+            .unwrap();
+        registry
+            .revoke(
+                "alice",
+                &p.publisher_id,
+                &p.key_id,
+                1,
+                &decision("retire"),
+                4,
+            )
+            .unwrap();
+        assert!(registry
+            .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), true, 5)
+            .is_err());
     }
 
     #[test]

@@ -1579,12 +1579,37 @@ export default handlers;
     assert!(list.ok, "{list:?}");
     assert_eq!(list.payload, add.payload);
 
-    // The owner asks the building agent for an update that needs new access.
+    // Restore the original Vault after using a replacement. Only the owner's
+    // next request can bring that earlier identity back.
     let wish = "Let my Nutrition App read my clipboard.";
+    let request = serde_json::json!({"request":wish,"app_id":manifest.app_id});
+    app.lock()
+        .await
+        .prompt_owner_complete_active_prompt_only(room.id(), agent.id())
+        .unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    std::fs::rename(fixture.0.join("original-vault"), &vault).unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    for caller in [auth, &visitor_auth] {
+        assert!(!matches!(state.dispatch_authenticated_runtime_tool_call(
+            caller, "app_build", request.clone()).await, Ok(result) if result.ok));
+    }
+    assert_eq!(
+        store
+            .list_app_publishers(owner)
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.publisher_id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID)
+            .count(),
+        2
+    );
     {
         let mut app = app.lock().await;
-        app.prompt_owner_complete_active_prompt_only(room.id(), agent.id())
-            .unwrap();
         app.submit_prompt(
             room.id(),
             attachment.id(),
@@ -1594,7 +1619,6 @@ export default handlers;
         )
         .unwrap();
     }
-    let request = serde_json::json!({"request":wish,"app_id":manifest.app_id});
     let mut extra = serde_json::to_value(&manifest).unwrap();
     extra["capabilities"] = serde_json::json!({"clipboard":["read"]});
 
@@ -1602,7 +1626,7 @@ export default handlers;
     crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
     crate::secret::unlock_chariox_encrypted_vault(
         &vault,
-        "new-personal-test",
+        "personal-install-test",
         crate::secret::VaultUnlockLease::SingleUse,
     )
     .unwrap();
@@ -1618,6 +1642,11 @@ export default handlers;
 
     std::fs::write(&file, serde_json::to_vec(&extra).unwrap()).unwrap();
     let review = build(request.clone()).await.unwrap();
+    assert!(
+        review.ok,
+        "release after restoring the original Vault: {:?}",
+        review.payload
+    );
     let update_id = review.payload["AppInstallOperationStatus"]["operation"]["request_id"]
         .as_str()
         .unwrap();
@@ -1656,7 +1685,7 @@ export default handlers;
                 assert_eq!(
                     text.matches("Your Apps and their data are still here")
                         .count(),
-                    1
+                    2
                 );
                 break;
             }

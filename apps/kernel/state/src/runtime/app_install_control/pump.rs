@@ -1016,3 +1016,6 @@ mod tests {
         assert!(schedule_eviction(&mut eviction, async {}));
     }
 }
+
+#[cfg(test)]
+mod update_tests;
