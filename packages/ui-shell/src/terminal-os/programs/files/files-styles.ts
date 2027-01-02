@@ -17,7 +17,7 @@ export const filesStyles = `
 .terminal-os .files-toolbar .files-toolbar-action:hover:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .files-toolbar .files-toolbar-action[data-files-transfers-running] { width: auto; min-width: var(--density-row-compact); padding: 0 var(--density-pad-inline); gap: calc(var(--density-gap) - var(--density-pad-block) / 2); }
 .terminal-os .files-transfer-spinner { flex: 0 0 auto; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); box-sizing: border-box; border: calc(var(--px) * 1.5) solid color-mix(in srgb, var(--muted) 28%, transparent); border-top-color: var(--muted); border-radius: 50%; animation: room-card-spin calc(var(--ms) * 720) linear infinite; }
-.terminal-os .files-transfers-percent { font-variant-numeric: tabular-nums; }
+.terminal-os .files-transfers-percent { display: inline-block; min-width: 5ch; text-align: right; font-variant-numeric: tabular-nums; }
 .terminal-os .files-switch { display: flex; align-items: center; gap: calc(var(--density-pad-block) / 2); padding: calc(var(--density-pad-block) / 2); border: var(--rule); border-radius: var(--density-radius); background: var(--paper); }
 .terminal-os .files-switch + .files-switch { margin-left: var(--density-pad-block); }
 .terminal-os .files-switch .window-tab { flex: 0 0 auto; box-sizing: border-box; height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0 calc(var(--density-pad-block) * 1.5); border: var(--rule); border-color: transparent; border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: transparent; font: inherit; cursor: var(--cursor-pointer); }
