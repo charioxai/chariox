@@ -42,7 +42,7 @@ export const settingsWindowStyles = `
 .terminal-os .settings-kernel .nav-row-count { width: auto; flex: 0 0 auto; }
 .terminal-os .settings-kernel :is(.nav-row, .status-row) { flex: 1 1 auto; min-width: 0; }
 .terminal-os .settings-kernel-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-os .settings-kernel .nav-row-count { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .settings-kernel .nav-row-count { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .terminal-os .settings-add-kernel { display: grid; gap: calc(var(--density-gap) + var(--density-pad-block) / 2); }
 .terminal-os .settings-add-kernel .room-setup-row :is(.ui-input, .ui-textarea) { grid-column: 3 / -1; }
 .terminal-os .settings-accounts { max-width: calc(var(--room-panel-w) * 4 - var(--density-gap) * 2.5); gap: var(--text-fade-width); }
@@ -92,7 +92,7 @@ export const settingsWindowStyles = `
 .terminal-os .settings-window-title { margin: 0; color: var(--ink); font-weight: 600; }
 .terminal-os .settings-shell .inner-panel-tabs { align-content: start; grid-auto-rows: max-content; overflow-y: auto; }
 .terminal-os .settings-shell .inner-panel-tabs .settings-window-rule { margin: var(--density-gap) var(--density-pad-block); }
-.terminal-os .settings-window > small.nav-row-count, .terminal-os .settings-kernels > small.nav-row-count { color: var(--muted); }
+.terminal-os .settings-window > small.nav-row-count, .terminal-os .settings-kernels > small.nav-row-count { color: var(--muted); font-variant-numeric: tabular-nums; }
 .terminal-os [data-dictation-settings] .nav-row-compact + .settings-window-rule { display: none; }
 .terminal-os [data-dictation-settings] .choice-row-split + .settings-window-rule { display: none; }
 .terminal-os .settings-sidebar-group { padding: var(--density-pad-block) var(--density-pad-inline); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
