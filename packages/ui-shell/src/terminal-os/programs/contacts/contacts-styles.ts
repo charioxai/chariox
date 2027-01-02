@@ -246,13 +246,14 @@ export const contactsProgramStyles = `
   flex: none;
 }
 .terminal-os .contacts-search-field {
+  position: relative;
   display: flex;
   align-items: center;
   gap: calc(var(--px) * 8);
   flex: 1 1 auto;
   min-width: 0;
   min-height: calc(var(--px) * 40);
-  padding: 0 calc(var(--px) * 12);
+  padding: 0 calc(var(--px) * 36) 0 calc(var(--px) * 12);
   border: var(--rule);
   border-radius: calc(var(--px) * 999);
   background: var(--card-glass);
@@ -274,7 +275,14 @@ export const contactsProgramStyles = `
   outline: 0;
   min-height: calc(var(--px) * 36);
 }
+.terminal-os .contacts-search-input::-webkit-search-cancel-button {
+  appearance: none;
+}
 .terminal-os .contacts-search-clear {
+  position: absolute;
+  right: calc(var(--px) * 4);
+  top: 50%;
+  transform: translateY(-50%);
   display: inline-grid;
   place-items: center;
   width: calc(var(--px) * 28);
@@ -762,7 +770,11 @@ ${contactAvatarStyles}
     min-height: var(--touch-target);
   }
   .terminal-os .contacts-search-field {
-    padding-right: 0;
+    min-height: calc(var(--touch-target) + var(--px) * 2);
+    padding-right: var(--touch-target);
+  }
+  .terminal-os .contacts-search-clear {
+    right: 0;
   }
   .terminal-os .contacts-row {
     min-height: calc(var(--px) * 60);
