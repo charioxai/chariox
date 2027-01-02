@@ -43,6 +43,8 @@ pub struct AgentConversation {
     // including explicit snapshots whose target is a different agent and
     // resumed-session catch-up deltas with an exclusive lower bound.
     history_source: Option<(String, Option<u64>, u64)>,
+    /// Prompt ID of an explicit `/clear` command excluded from post-clear handoffs.
+    excluded_prompt_id: Option<String>,
     /// The protected events this conversation was read from, under the Room
     /// revision the handoff records: the brief update reads its unfolded
     /// source from them instead of reading the history again.
@@ -111,6 +113,45 @@ pub fn load_agent_conversation_after_sequence(
     })
 }
 
+/// Only the events strictly after an explicit `/clear` boundary, excluding any
+/// provider output/status emitted for the `/clear` command itself.
+pub fn load_agent_conversation_after_clear(
+    history_store: &OperationalHistoryStore,
+    session_id: &str,
+    agent_id: &str,
+    clear_sequence: u64,
+    clear_prompt_id: Option<&str>,
+    dispatching_prompt_id: Option<&str>,
+    protection: &super::super::room_secret_observation::RoomSecretObservations,
+) -> Result<AgentConversation, DaemonError> {
+    let (mut events, older_left_out) = history_store.load_newest_agent_events_after_sequence(
+        session_id,
+        agent_id,
+        clear_sequence,
+        MAX_HANDOFF_SOURCE_BYTES,
+    )?;
+    if let Some(clear_prompt_id) = clear_prompt_id {
+        events.retain(|event| event.prompt_id.as_deref() != Some(clear_prompt_id));
+    }
+    let events = protection.protect_history_events(events);
+    let mut conversation = AgentConversation::from_events_window(&events, older_left_out);
+    conversation.history_source = Some((
+        agent_id.into(),
+        Some(clear_sequence),
+        events
+            .iter()
+            .map(|event| event.sequence)
+            .max()
+            .unwrap_or(clear_sequence),
+    ));
+    conversation.excluded_prompt_id = clear_prompt_id.map(str::to_string);
+    conversation.source_events = Some(std::sync::Arc::new(events));
+    Ok(match dispatching_prompt_id {
+        Some(prompt_id) => conversation.before_prompt(prompt_id),
+        None => conversation,
+    })
+}
+
 impl AgentConversation {
     /// Exclusive lower sequence bound when this conversation carries only missed
     /// turns after a resumed native session's latest answer.
@@ -118,6 +159,12 @@ impl AgentConversation {
         self.history_source
             .as_ref()
             .and_then(|(_, after, _)| *after)
+    }
+
+    pub fn history_through_sequence(&self) -> u64 {
+        self.history_source
+            .as_ref()
+            .map_or(0, |(_, _, through)| *through)
     }
 
     /// Protect raw source events before any clipping; preserve the capture boundary.
@@ -135,15 +182,23 @@ impl AgentConversation {
         };
         let mut events = history.load_session_events(session_id, Some(source_agent))?;
         events.retain(|event| {
-            after_sequence.is_none_or(|after| event.sequence > after) && event.sequence <= *through
+            after_sequence.is_none_or(|after| event.sequence > after)
+                && event.sequence <= *through
+                && self
+                    .excluded_prompt_id
+                    .as_deref()
+                    .is_none_or(|excluded| event.prompt_id.as_deref() != Some(excluded))
         });
         let events = protection.protect_history_events(events);
-        let mut conversation = if after_sequence.is_some() {
+        let mut conversation = if self.excluded_prompt_id.is_some() {
+            Self::from_events_window(&events, self.older_history_left_out)
+        } else if after_sequence.is_some() {
             Self::from_events_after_sequence(&events, self.older_history_left_out)
         } else {
             Self::from_events(&events)
         };
         conversation.history_source = self.history_source.clone();
+        conversation.excluded_prompt_id = self.excluded_prompt_id.clone();
         Ok(conversation)
     }
 
@@ -159,6 +214,7 @@ impl AgentConversation {
         Self {
             turns: collect_turns(&sorted, older_left_out),
             history_source: None,
+            excluded_prompt_id: None,
             source_events: None,
             older_history_left_out: older_left_out,
             facts: KernelFacts::from_events(&sorted),
@@ -176,6 +232,7 @@ impl AgentConversation {
         Self {
             turns: collect_turns(&sorted, true),
             history_source: None,
+            excluded_prompt_id: None,
             source_events: None,
             older_history_left_out: delta_left_out,
             facts: KernelFacts::from_events(&sorted),

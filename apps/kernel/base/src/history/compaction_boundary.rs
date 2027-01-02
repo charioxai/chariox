@@ -10,6 +10,13 @@ pub struct AgentCompactionBoundary {
     pub source_model: String,
 }
 
+/// Durable history sequence where the user explicitly ran `/clear` for an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentClearBoundary {
+    pub sequence: u64,
+    pub prompt_id: Option<String>,
+}
+
 pub struct AgentCompactionOrigin<'a> {
     pub provider: &'a str,
     pub model: &'a str,
@@ -76,6 +83,170 @@ impl OperationalHistoryStore {
             .commit()
             .map_err(|e| compaction_error(session_id, "commit observed compaction", e))?;
         Ok(inserted)
+    }
+
+    pub fn load_agent_clear_boundary(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<AgentClearBoundary>, DaemonError> {
+        let connection = self.lock_read_connection(Some(session_id))?;
+        connection
+            .query_row(
+                "SELECT clear_sequence, clear_prompt_id FROM history_agent_clear_boundaries
+                 WHERE session_id = ?1 AND agent_id = ?2",
+                params![session_id, agent_id],
+                |row| {
+                    Ok(AgentClearBoundary {
+                        sequence: row.get::<_, i64>(0)?.max(0) as u64,
+                        prompt_id: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| compaction_error(session_id, "load clear boundary", e))
+    }
+
+    /// Stamps the agent's explicit `/clear` boundary once a non-steering `/clear`
+    /// turn completes cleanly: invalidates older briefs, acknowledges pending
+    /// compaction boundaries, and leaves every stored history event intact.
+    pub fn record_agent_clear_boundary(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        clear_prompt_id: &str,
+    ) -> Result<u64, DaemonError> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|e| compaction_error(session_id, "lock clear boundary", e))?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| compaction_error(session_id, "begin clear boundary", e))?;
+        let clear_sequence: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(
+                    (SELECT MAX(sequence) FROM history_events
+                     WHERE session_id = ?1 AND agent_id = ?2 AND prompt_id = ?3),
+                    (SELECT COALESCE(MAX(sequence), 0) FROM history_events
+                     WHERE session_id = ?1 AND agent_id = ?2)
+                 )",
+                params![session_id, agent_id, clear_prompt_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| compaction_error(session_id, "read clear boundary sequence", e))?
+            .max(0) as u64;
+        transaction
+            .execute(
+                "INSERT INTO history_agent_clear_boundaries (
+                     session_id, agent_id, clear_sequence, clear_prompt_id, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session_id, agent_id) DO UPDATE SET
+                     clear_sequence = CASE
+                         WHEN excluded.clear_sequence >= history_agent_clear_boundaries.clear_sequence
+                         THEN excluded.clear_sequence
+                         ELSE history_agent_clear_boundaries.clear_sequence
+                     END,
+                     clear_prompt_id = CASE
+                         WHEN excluded.clear_sequence >= history_agent_clear_boundaries.clear_sequence
+                         THEN excluded.clear_prompt_id
+                         ELSE history_agent_clear_boundaries.clear_prompt_id
+                     END,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![
+                    session_id,
+                    agent_id,
+                    clear_sequence as i64,
+                    clear_prompt_id,
+                    crate::session::unix_epoch_ms() as i64,
+                ],
+            )
+            .map_err(|e| compaction_error(session_id, "record clear boundary", e))?;
+        transaction
+            .execute(
+                "DELETE FROM history_agent_handoff_briefs
+                 WHERE session_id = ?1 AND agent_id = ?2
+                   AND covered_through_sequence <= ?3",
+                params![session_id, agent_id, clear_sequence as i64],
+            )
+            .map_err(|e| compaction_error(session_id, "clear stale handoff brief", e))?;
+        transaction
+            .execute(
+                "UPDATE history_agent_compaction_boundaries
+                 SET delivered_revision = revision
+                 WHERE session_id = ?1 AND agent_id = ?2
+                   AND revision > delivered_revision",
+                params![session_id, agent_id],
+            )
+            .map_err(|e| compaction_error(session_id, "acknowledge compaction after clear", e))?;
+        transaction
+            .commit()
+            .map_err(|e| compaction_error(session_id, "commit clear boundary", e))?;
+        Ok(clear_sequence)
+    }
+
+    /// True when `prompt_id` was submitted as a standalone non-steering `/clear`.
+    pub fn is_non_steering_clear_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let row: Option<(Option<String>, Option<String>)> = connection
+            .query_row(
+                "SELECT content, merge_key FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2
+                   AND kind = 'user_prompt' AND prompt_id = ?3
+                 ORDER BY sequence ASC LIMIT 1",
+                params![session_id, agent_id, prompt_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| compaction_error(session_id, "check clear prompt", e))?;
+        Ok(row.is_some_and(|(content, merge_key)| {
+            content
+                .as_deref()
+                .is_some_and(super::is_explicit_clear_prompt)
+                && !merge_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with(super::STEERING_PROMPT_MERGE_KEY_PREFIX))
+        }))
+    }
+
+    /// The native provider session that last answered before `prompt_id`, if any.
+    pub fn latest_provider_session_before_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        let connection = self.lock_read_connection(Some(session_id))?;
+        connection
+            .query_row(
+                "SELECT COALESCE(
+                     NULLIF(json_extract(event_json, '$.provider_session_id'), ''),
+                     NULLIF(json_extract(event_json, '$.metadata.external_provider_session_id'), '')
+                 ) AS session_ref
+                 FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2
+                   AND kind = 'provider_output'
+                   AND (prompt_id IS NULL OR prompt_id != ?3)
+                   AND sequence < COALESCE(
+                       (SELECT MIN(sequence) FROM history_events
+                        WHERE session_id = ?1 AND agent_id = ?2 AND prompt_id = ?3),
+                       9223372036854775807
+                   )
+                   AND COALESCE(
+                       NULLIF(json_extract(event_json, '$.provider_session_id'), ''),
+                       NULLIF(json_extract(event_json, '$.metadata.external_provider_session_id'), '')
+                   ) IS NOT NULL
+                 ORDER BY sequence DESC LIMIT 1",
+                params![session_id, agent_id, prompt_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| compaction_error(session_id, "load pre-clear native session", e))
     }
 
     pub fn load_agent_compaction_boundary(

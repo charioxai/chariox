@@ -687,6 +687,45 @@ impl AgentServiceStore {
         Ok(ProviderResumeClearOutcome::Cleared)
     }
 
+    /// Drops remembered pre-`/clear` native sessions so switching back to an earlier
+    /// provider or account cannot resurrect cleared context, and clears the current
+    /// provider's session ID when the provider did not rotate it during `/clear`.
+    pub fn clear_provider_resume_after_explicit_clear_durably(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        stale_provider_session: Option<(&str, &str)>,
+        provider_run_id: Option<&str>,
+    ) -> Result<AgentInstance, DaemonError> {
+        let mut agents = self.write();
+        let previous = agents.get_agent(agent_id)?;
+        let mut replacement = previous.provider_resume_state().for_launch();
+        if let Some((provider, stale_session_id)) = stale_provider_session {
+            if replacement.required_native_session().is_none()
+                && replacement.provider_session_id(provider) == Some(stale_session_id)
+            {
+                replacement = replacement.without_provider_session_id(provider);
+            }
+        }
+        if &replacement == previous.provider_resume_state() {
+            return Ok(previous);
+        }
+        let updated = agents.set_agent_provider_resume_state(agent_id, replacement)?;
+        if let Err(error) = durable_state_store.append_event(
+            "agent.runtime_profile_updated",
+            Some(updated.id().to_string()),
+            serde_json::json!({
+                "agent": &updated,
+                "provider_run_id": provider_run_id,
+                "reason": "explicit_clear",
+            }),
+        ) {
+            agents.restore_agent(previous);
+            return Err(error);
+        }
+        Ok(updated)
+    }
+
     pub fn set_remote_extension_manifest_sync(
         &self,
         agent_id: &str,

@@ -778,6 +778,26 @@ impl KernelRuntimeOwnedState {
                         None,
                         queued.clone(),
                     )?;
+                    // Record an explicit /clear boundary BEFORE committing durable settlement so a
+                    // crash between durable commit and post-lock cleanup can never lose the clear.
+                    if !cancelling
+                        && failure.is_none()
+                        && provider_termination.is_none()
+                        && crate::history::is_explicit_clear_prompt(previous.prompt())
+                    {
+                        if let Err(error) = self
+                            .operational_history_store
+                            .record_agent_clear_boundary(session_id, agent_id, previous.id())
+                        {
+                            sessions.mirror_agent_prompt_state(
+                                session_id,
+                                agent_id,
+                                Some(previous.clone()),
+                                queued.clone(),
+                            )?;
+                            return Err(error);
+                        }
+                    }
                     // The ended worker run leaves the binding, and a failed turn puts its
                     // agent in Error.
                     let committed = crate::durable_prompt_state::CommittedAgentFields {
@@ -817,6 +837,17 @@ impl KernelRuntimeOwnedState {
         // Recording activity samples session state: never under the session write lock.
         drop(sessions);
         drop(_writes);
+        if !settlement.failed()
+            && settlement.prompt.status() == crate::session::PromptStatus::Completed
+        {
+            self.apply_completed_explicit_clear(
+                session_id,
+                agent_id,
+                settlement.prompt.id(),
+                settlement.prompt.prompt(),
+                None,
+            );
+        }
         activity_mutation.record();
         Ok(settlement)
     }
