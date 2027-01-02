@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { MenuChoice } from "../../design-system/MenuChoice.js"
+import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { PhoneSheet } from "../phone-sheet.js"
 // The one "..." (or Add) menu of the Skills window: the shell's choice menu, opened by a button, with the Vault row menu's look.
 import { memo, useRef, useState, type ReactNode } from "react"
@@ -27,7 +28,7 @@ export const ActionMenu = memo(function ActionMenu({ label, groups, disabled = f
   useFastTouchTap(panel, compact && open, 'button[role="menuitem"]:not(:disabled)', ".skills-menu, .agent-option-choices")
   const shown = groups.filter(group => group.length > 0)
   return <>
-    <ActionControl action="skills.manage"><button ref={trigger} type="button" className={className} aria-label={label} aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(value => !value)}>{children}</button></ActionControl>
+    <ActionControl action="skills.manage"><ToolbarButton ref={trigger} className={className} label={label} aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(value => !value)}>{children}</ToolbarButton></ActionControl>
     {open && trigger.current ? createPortal(<div ref={panel} className="provider-menu skills-menu" role="menu" aria-label={label}>
       <PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} />
       {shown.map((group, index) => <div key={index} className="agent-option-choices" role="group">

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // What an App asks of the person (files, a folder, a link, a text to copy, a file to save), on its own window: the cards of the machine's Inbox.
 // They stand above the App's page, which begins below them; on the phone each is a sheet, one after the other.
+import { ActionButton } from "../../design-system/ActionButton.js"
+import { TextField } from "../../design-system/TextField.js"
 import { customReplyProblem, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { memo, useContext, useMemo, useState } from "react"
 import { ActionControl } from "../action-control.js"
@@ -35,14 +37,14 @@ const AppRequestSheet = memo(function AppRequestSheet({ context, onClose }: { re
         {interaction.title ? <strong>{interaction.title}</strong> : null}
         <p className="interaction-message">{interaction.message}</p>
         {custom ? <label className="work-editor-field"><span>{custom.description || custom.label}</span>
-          <input className="ui-input" type="text" data-dictation-own="" autoComplete="off" autoCapitalize="none" spellCheck={false} value={reply} placeholder={custom.placeholder} disabled={pending} onInput={event => setReply(event.currentTarget.value)} onKeyDown={event => { if (cancelPhoneField(event, () => setReply(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing && !unready && !pending) { event.preventDefault(); onSend({ id: custom.id }, reply) } }} />
+          <TextField type="text" data-dictation-own="" autoComplete="off" autoCapitalize="none" spellCheck={false} value={reply} placeholder={custom.placeholder} disabled={pending} onInput={event => setReply(event.currentTarget.value)} onKeyDown={event => { if (cancelPhoneField(event, () => setReply(""))) return; if (event.key === "Enter" && !event.nativeEvent.isComposing && !unready && !pending) { event.preventDefault(); onSend({ id: custom.id }, reply) } }} />
         </label> : null}
         {failed ? <p role="alert">{failed}</p> : null}
         <div className="dialog-actions">
-          {choices.filter(choice => choice.style !== "primary").map(choice => <ActionControl key={choice.id} action="interaction.answer"><button type="button" className="button-secondary" data-autofocus data-choice-id={choice.id} disabled={pending} onClick={() => onSend(choice)}>{choice.label}</button></ActionControl>)}
+          {choices.filter(choice => choice.style !== "primary").map(choice => <ActionControl key={choice.id} action="interaction.answer"><ActionButton kind="secondary" data-autofocus data-choice-id={choice.id} disabled={pending} onClick={() => onSend(choice)}>{choice.label}</ActionButton></ActionControl>)}
           {interaction.filePick ? <ChooseFilesButton compact={false} disabled={pending} onChosen={onChooseFiles} /> : null}
-          {choices.filter(choice => choice.style === "primary").map(choice => <ActionControl key={choice.id} action="interaction.answer"><button type="button" className="button-inverted" data-choice-id={choice.id} disabled={pending} onClick={() => onSend(choice)}>{choice.label}</button></ActionControl>)}
-          {custom ? <ActionControl action="interaction.answer"><button type="button" className="button-inverted" data-choice-id={custom.id} disabled={pending || unready} onClick={() => onSend({ id: custom.id }, reply)}>{custom.label}</button></ActionControl> : null}
+          {choices.filter(choice => choice.style === "primary").map(choice => <ActionControl key={choice.id} action="interaction.answer"><ActionButton kind="inverted" data-choice-id={choice.id} disabled={pending} onClick={() => onSend(choice)}>{choice.label}</ActionButton></ActionControl>)}
+          {custom ? <ActionControl action="interaction.answer"><ActionButton kind="inverted" data-choice-id={custom.id} disabled={pending || unready} onClick={() => onSend({ id: custom.id }, reply)}>{custom.label}</ActionButton></ActionControl> : null}
         </div>
       </div>
     </Overlay>

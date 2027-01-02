@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The rows of one scope: grouped by package, each with the state the kernel resolved and one menu of what can be done to it.
 import { OpenArea } from "../../design-system/OpenArea.js"
+import { SelectField } from "../../design-system/SelectField.js"
 import { memo, useMemo } from "react"
 import { skillGroups, providerLabel, type NativeSkillEntry, type SkillCatalogAction, type SkillCatalogView, type SkillProjection, type SkillScope, type SkillSelection, type SkillState } from "@chariox/terminal-domain"
 
@@ -27,10 +28,10 @@ export interface SkillRowActions {
 
 /** A skill's own state; one that only follows its default shows that default as the selected choice and offers no second copy of it. */
 const StateSelect = memo(function StateSelect({ label, value, inherited, set, disabled }: { readonly label: string; readonly value: SkillState; readonly inherited: boolean; readonly set: (state: SkillState | null) => void; readonly disabled: boolean }) {
-  return <select className={`ui-select ui-select-compact skills-state${inherited ? " inherited" : ""}`} aria-label={label} value={inherited ? "inherit" : value} disabled={disabled} onChange={event => set(stateChoice(event.target.value))}>
+  return <SelectField compact className={`skills-state${inherited ? " inherited" : ""}`} aria-label={label} value={inherited ? "inherit" : value} disabled={disabled} onChange={event => set(stateChoice(event.target.value))}>
     {states.map(state => inherited && state === value ? <option key={state} value="inherit">{stateLabel(state)}</option> : <option key={state} value={state}>{stateLabel(state)}</option>)}
     {!inherited ? <option value="inherit">Reset to inherited</option> : null}
-  </select>
+  </SelectField>
 })
 
 /** The state a row shows in a list: the owner's own in the Chariox list, what the Project resolved in a Project's. */
