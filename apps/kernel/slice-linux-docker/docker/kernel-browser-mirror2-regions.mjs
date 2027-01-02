@@ -326,7 +326,7 @@ export class Mirror2Regions {
       const scale=this.host.scales.get(tab.tab_id) ?? 1;
       if (![1,2].includes(scale)) refuse('region_geometry');
       const binding_id=bindingId ?? `host-region-${randomUUID()}`;
-      let retired=false,display=null;
+      let retired=false,display=null,fullElementStartup=false;
       const retire=async(reason='close')=>{
         if(retired)return; retired=true;
         this.host.timing?.(`region_lease_retired ${reason}`, performance.timeOrigin + performance.now());
@@ -406,7 +406,7 @@ export class Mirror2Regions {
                   verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=movedSnap;
                   return true;
                 }
-              }else if(!display&&subpixelSame(now,measured,scale)){
+              }else if(!display&&(subpixelSame(now,measured,scale)||(fullElementStartup&&!now.composited&&now.rect.width>=2&&now.rect.height>=2&&Math.abs(now.box[2]-measured.box[2])<=1+1e-6&&Math.abs(now.box[3]-measured.box[3])<=1+1e-6))){
                 measured=now;sampledOrigin=nowOrigin;
                 verifiedAt=performance.now();verifiedAttrSeq=attrStamp();verifiedMoved=movedSnap;
                 return true;
@@ -549,8 +549,11 @@ export class Mirror2Regions {
         }),
         attachDisplay:current=>{
           if(display || !alive() || current.observed_by !== scope || current.tab_id !== tab.tab_id || typeof current.subscription_id !== 'string') refuse('region_display');
+          fullElementStartup=false;
           display=current; this.host.displays.set(current.subscription_id,current);
         },
+        setFullElementStartup:enabled=>{fullElementStartup=Boolean(enabled)&&!display;},
+        currentRect:()=>Object.freeze({...measured.rect}),
         resolveInput:(input,caller,{signal:inputSignal}={})=>this.locked(stream,async()=>{
           if(caller !== scope || input?._agent_input || !input || !['click','scroll'].includes(input.kind) || !Number.isFinite(input.x) || !Number.isFinite(input.y)) refuse('region_input');
           const toRect=()=>display?.isFullElementDirect

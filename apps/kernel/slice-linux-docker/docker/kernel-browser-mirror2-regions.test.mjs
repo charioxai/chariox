@@ -806,3 +806,28 @@ test('Row 2961: hasPresentedDisplay is false until the attached region display h
   assert.equal(childLease.isAlive(), false, 'evicted slot lease is retired');
   assert.equal(lease.isAlive(), true, 'top-level lease in slot 0 stays alive');
 });
+
+test('fullElementStartup absorbs viewport-clipped scroll shifts before attachDisplay while still retiring on element resize or composited flip', async () => {
+  const f = fixture();
+  f.setBoxes([{ id: 'n3', box: [0, 347, 640, 400], clip: [0, 347, 640, 253], distorted: false }]);
+  const lease = await f.regions.resolve(f.target, 'owner');
+  lease.setFullElementStartup(true);
+
+  // Mid-startup scroll shifts y and clipped height while element width/height stay 640x400.
+  f.setBoxes([{ id: 'n3', box: [0, 280, 640, 400], clip: [0, 280, 640, 320], distorted: false }]);
+  assert.equal(await lease.isCurrent(), true, 'fullElementStartup must absorb scroll shift before display attaches');
+  assert.equal(lease.currentRect().y, 280);
+  assert.equal(lease.currentRect().height, 320);
+
+  // Real element resize (>1px) must still retire with geometry_size.
+  f.setBoxes([{ id: 'n3', box: [0, 280, 320, 200], clip: [0, 280, 320, 200], distorted: false }]);
+  assert.equal(await lease.isCurrent(), false, 'real element resize must retire even with fullElementStartup');
+  assert.equal(lease.isAlive(), false);
+
+  // Without fullElementStartup, a scroll shift before attachDisplay still retires as before.
+  const f2 = fixture();
+  f2.setBoxes([{ id: 'n3', box: [0, 347, 640, 400], clip: [0, 347, 640, 253], distorted: false }]);
+  const lease2 = await f2.regions.resolve(f2.target, 'owner');
+  f2.setBoxes([{ id: 'n3', box: [0, 280, 640, 400], clip: [0, 280, 640, 320], distorted: false }]);
+  assert.equal(await lease2.isCurrent(), false, 'default startup without fullElementStartup retires on clipped scroll shift');
+});
