@@ -63,6 +63,7 @@ fn budget() -> AppOperationBudget {
 fn input() -> InstallInput {
     InstallInput {
         source: Default::default(),
+        personal_release: false,
         expected_upload_digest: None,
         session_id: "session".into(),
         upload_handle: format!("upload_{}", "a".repeat(64)),
@@ -70,6 +71,28 @@ fn input() -> InstallInput {
         deployment: None,
         owner_turn_consent: None,
     }
+}
+
+#[test]
+fn stored_install_without_a_personal_release_marker_is_ordinary() {
+    let f = Fixture::new();
+    let initial = f.reserve("request");
+    let changed = Connection::open(f.store.path())
+        .unwrap()
+        .execute(
+            "UPDATE app_installation_operations SET input_json=json_remove(input_json,'$.personal_release')
+             WHERE owner_id='alice' AND request_id='request'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let restored = f
+        .store
+        .first_app_install_status("alice", "request")
+        .unwrap();
+    assert_eq!(restored, initial);
+    assert!(!restored.input.unwrap().personal_release);
 }
 
 #[test]
@@ -270,6 +293,39 @@ fn update_input(expected_generation: u64) -> InstallInput {
 }
 
 #[test]
+fn a_different_valid_package_cannot_replace_the_reserved_local_build() {
+    let f = Fixture::new();
+    let signed = release("1.1.0", 0, false, &f.store);
+    let swapped = release("1.2.0", 0, true, &f.store);
+    let mut local = update_input(1);
+    assert!(local.expected_upload_digest.is_none());
+    local.owner_turn_consent = Some(OwnerTurnConsent {
+        agent_id: "builder".into(),
+        agent_name: "Assistant".into(),
+        session_id: local.session_id.clone(),
+        turn_id: "owner-turn".into(),
+    });
+    let digest = &signed.release_metadata().package_digest;
+    f.store
+        .reserve_app_install("alice", "local-build", local, digest, budget())
+        .unwrap();
+    assert!(matches!(
+        f.store
+            .complete_app_install_preparation("alice", "local-build", swapped, budget()),
+        Err(InstallOperationError::Conflict)
+    ));
+    let op = f
+        .store
+        .first_app_install_status("alice", "local-build")
+        .unwrap();
+    assert_eq!(op.phase, InstallPhase::Preparing);
+    assert_eq!(&op.package_digest, digest);
+    f.store
+        .complete_app_install_preparation("alice", "local-build", signed, budget())
+        .unwrap();
+}
+
+#[test]
 fn an_update_stages_onto_the_active_installation_and_a_failed_start_keeps_it() {
     let f = Fixture::new();
     let next = release("1.1.0", 0, false, &f.store);
@@ -363,6 +419,19 @@ fn an_update_that_changes_capabilities_asks_the_owner_again() {
         .unwrap();
     let challenge = Arc::new(f.arm("network", "yes"));
     assert!(challenge.is_update());
+    // Without a request in the owner's turn, the operation must wait on
+    // this one interaction even when the update comes from a local file.
+    let pending = f
+        .store
+        .first_app_install_status("alice", "network")
+        .unwrap();
+    assert!(pending.input.as_ref().unwrap().owner_turn_consent.is_none());
+    assert_eq!(pending.phase, InstallPhase::AwaitingApproval);
+    assert!(!pending.approved);
+    assert_eq!(
+        pending.interaction_id.as_deref(),
+        Some(challenge.interaction_id())
+    );
     // No early capability use (V1-INT-13): while the owner decides, the
     // running generation keeps its own release and approval.
     let waiting = f.store.get_app_installation("alice", "installed").unwrap();
@@ -733,6 +802,7 @@ mod deployment_consent {
                 request,
                 InstallInput {
                     source: Default::default(),
+                    personal_release: false,
                     expected_upload_digest: None,
                     session_id: "session".into(),
                     upload_handle: String::new(),
@@ -928,6 +998,7 @@ mod deployment_consent {
                 request,
                 InstallInput {
                     source: Default::default(),
+                    personal_release: false,
                     expected_upload_digest: None,
                     session_id: "session".into(),
                     upload_handle: String::new(),
@@ -1235,6 +1306,7 @@ fn row_2425_signed_store_install_approves_directly_without_prompt_while_local_an
     let copy_digest = copy_candidate.release_metadata().package_digest.clone();
     let copy_input = InstallInput {
         source: AcquisitionSource::Library,
+        personal_release: false,
         expected_upload_digest: None,
         owner_turn_consent: None,
         session_id: "session".into(),

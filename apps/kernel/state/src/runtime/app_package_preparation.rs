@@ -30,6 +30,7 @@ const HOST_RESERVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub enum PreparationSource {
     Publisher,
+    Personal,
     Dev { expected_upload_digest: String },
 }
 
@@ -121,6 +122,50 @@ pub struct AppPackagePreparation {
 }
 
 impl AppPackagePreparation {
+    fn personal_scope(&self, owner: &str) -> String {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        hash.update((self.kernel_id.len() as u64).to_be_bytes());
+        hash.update(self.kernel_id.as_bytes());
+        hash.update(owner.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    pub(super) fn sign_personal_release(
+        &self,
+        owner: &str,
+        bytes: &[u8],
+        generation: u64,
+        owner_turn_active: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<u8>, &'static str> {
+        use crate::durable_state::app_publishers::AppPublisherMutation;
+        let scope = self.personal_scope(owner);
+        let key =
+            crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &self.vault_config)
+                .and_then(|vault| vault.personal_app_signing_key(&scope))
+                .map_err(|_| "Open the Vault and release the App again.")?;
+        let receipt = self
+            .store
+            .mutate_app_publisher_with_budget(
+                owner,
+                AppPublisherMutation::BindPersonalIdentity {
+                    scope,
+                    public_key: key.verifying_key().to_bytes(),
+                    owner_requested_recovery: owner_turn_active(),
+                },
+                super::app_operation_budget::AppOperationBudget::from_supervisor(|| false),
+            )
+            .map_err(|_| "Ask to update this App again on the computer where you made it.")?;
+        chariox_app_package::dev_bundle::sign_personal_bundle(
+            bytes,
+            &key,
+            &Limits::default(),
+            &receipt.key_id,
+            generation,
+        )
+        .map_err(|_| "Check the App files and release again.")
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_node_runtime(&self, worker: std::path::PathBuf, node: std::path::PathBuf) {
         *self
@@ -258,9 +303,9 @@ impl AppPackagePreparation {
         }
         if let PreparationSource::Dev {
             expected_upload_digest,
-        } = source
+        } = &source
         {
-            if upload.status().sha256 != expected_upload_digest {
+            if &upload.status().sha256 != expected_upload_digest {
                 return Err(PreparationError::UploadDigestMismatch);
             }
             let secrets = crate::secret::RuntimeSecretService::with_vault_config(
@@ -285,7 +330,7 @@ impl AppPackagePreparation {
                     .map_err(|e| PreparationError::PackageRejected(e.code))?;
             use sha2::Digest as _;
             let digest = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
-            self.verify_and_stage(owner, &bytes, &digest, portable_only, checkpoint)
+            self.verify_and_stage(owner, &bytes, &digest, portable_only, &source, checkpoint)
         } else {
             let claimed = inspect_publisher(&bytes, &Limits::default())
                 .map_err(|e| PreparationError::PackageRejected(e.code))?;
@@ -299,6 +344,7 @@ impl AppPackagePreparation {
                 &bytes,
                 &upload.status().sha256,
                 portable_only,
+                &source,
                 checkpoint,
             )
         }
@@ -320,7 +366,14 @@ impl AppPackagePreparation {
                 .and_then(|store| store.open_stored_archive(&package_digest))
                 .and_then(|mut archive| archive.read_bytes())
                 .map_err(|_| PreparationError::UploadNotFound)?;
-            service.verify_and_stage(&trusted_owner, &bytes, &package_digest, false, |_| Ok(()))
+            service.verify_and_stage(
+                &trusted_owner,
+                &bytes,
+                &package_digest,
+                false,
+                &PreparationSource::Publisher,
+                |_| Ok(()),
+            )
         })
         .await
     }
@@ -331,10 +384,17 @@ impl AppPackagePreparation {
         bytes: &[u8],
         expected_digest: &str,
         portable_only: bool,
+        source: &PreparationSource,
         checkpoint: impl FnMut(PreparationCheckpoint) -> Result<()>,
     ) -> Result<PreparedAppPackage> {
-        let result =
-            self.verify_and_stage_inner(owner, bytes, expected_digest, portable_only, checkpoint);
+        let result = self.verify_and_stage_inner(
+            owner,
+            bytes,
+            expected_digest,
+            portable_only,
+            source,
+            checkpoint,
+        );
         if let Err(error) = &result {
             let claimed = inspect_publisher(bytes, &Limits::default()).ok();
             crate::logging::warn_with_fields(
@@ -356,6 +416,7 @@ impl AppPackagePreparation {
         bytes: &[u8],
         expected_digest: &str,
         portable_only: bool,
+        source: &PreparationSource,
         mut checkpoint: impl FnMut(PreparationCheckpoint) -> Result<()>,
     ) -> Result<PreparedAppPackage> {
         let (claimed, contract) = match inspect_manifest(bytes, &Limits::default())
@@ -372,6 +433,13 @@ impl AppPackagePreparation {
                     .cmp(&chariox_app_package::v2::APP_CONTRACT_VERSION_V2),
             ),
         };
+        let personal = claimed.id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID;
+        if personal != matches!(source, PreparationSource::Personal)
+            || (personal
+                && claimed.key_id.split('.').next() != Some(self.personal_scope(owner).as_str()))
+        {
+            return Err(PreparationError::PublisherNotEnrolled);
+        }
         let trust = match self
             .store
             .trusted_app_publisher(owner, &claimed.id, &claimed.key_id)

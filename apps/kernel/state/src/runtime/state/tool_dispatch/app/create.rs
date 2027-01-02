@@ -7,7 +7,8 @@
 use super::{
     app_error, unavailable, DaemonError, KernelRuntimeState, RuntimeToolResult, RuntimeToolSpec,
 };
-use crate::runtime::app_dev_push::{PrivateBuild, PRIVATE_APP_PREFIX};
+use crate::durable_state::app_installation_operations::UpdateTarget;
+use crate::runtime::app_dev_push::{PendingUnlock, PrivateBuild, PRIVATE_APP_PREFIX};
 use crate::session::{PromptOrigin, PromptStatus};
 use chariox_app_package::{v2::ManifestV2, Limits};
 use serde_json::json;
@@ -25,12 +26,12 @@ pub(super) const BUILD: &str = "app_build";
 pub(super) fn specs() -> [RuntimeToolSpec; 2] {
     [RuntimeToolSpec {
         name: NAME.into(),
-        description: "When the person asks to build a Chariox App, start its private project here instead of serving a web page. Pass the original request verbatim and choose a short name. Say what you are making in plain words. Start with a usable screen in bundle/ui/view.js and view.css, then call app_build. The starter already saves entries. Repeating this call for the same request preserves your work.".into(),
+        description: "When the person asks to build a Chariox App, start its private project here instead of serving a web page. Pass the original request verbatim and choose a short name. Say what you are making in plain words. Start with a usable screen in bundle/ui/view.js and view.css, then call app_build. The starter already saves entries. For a later edit pass the installed App’s app_id here and to app_build.".into(),
         input_schema: json!({
             "type":"object",
             "properties":{
                 "name":{"type":"string","minLength":1,"maxLength":chariox_app_package::v2::MAX_DISPLAY_NAME_CHARS},
-                "request":{"type":"string","minLength":1}
+                "request":{"type":"string","minLength":1},"app_id":{"type":"string","minLength":1}
             },
             "required":["name","request"],
             "additionalProperties":false
@@ -38,8 +39,8 @@ pub(super) fn specs() -> [RuntimeToolSpec; 2] {
     },
     RuntimeToolSpec {
         name: BUILD.into(),
-        description: "Build and install the private App started with app_create for this request. Pass the original request verbatim. Fix any reported errors in the project and call again.".into(),
-        input_schema: json!({"type":"object","properties":{"request":{"type":"string","minLength":1}},"required":["request"],"additionalProperties":false}),
+        description: "Release the checked App on this computer. Pass the exact request and, for edits, the app_id from app_create. Fix errors and retry.".into(),
+        input_schema: json!({"type":"object","properties":{"request":{"type":"string","minLength":1},"app_id":{"type":"string","minLength":1}},"required":["request"],"additionalProperties":false}),
     }]
 }
 
@@ -47,6 +48,7 @@ pub(super) fn specs() -> [RuntimeToolSpec; 2] {
 #[serde(deny_unknown_fields)]
 struct BuildInput {
     request: String,
+    app_id: Option<String>,
 }
 
 struct Project {
@@ -54,6 +56,7 @@ struct Project {
     directory: PathBuf,
     agent: crate::agent::AgentInstance,
     turn_id: String,
+    update: Option<UpdateTarget>,
 }
 
 #[derive(serde::Deserialize)]
@@ -61,6 +64,7 @@ struct Project {
 struct Input {
     name: String,
     request: String,
+    app_id: Option<String>,
 }
 
 impl KernelRuntimeState {
@@ -100,7 +104,7 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         input: Input,
     ) -> Result<RuntimeToolResult, DaemonError> {
-        let project = self.private_project(run, &input.request)?;
+        let project = self.private_project(run, &input.request, input.app_id.as_deref())?;
         let Project { id, directory, .. } = project;
         let starter: StarterTools = serde_json::from_str(STARTER_TOOLS).map_err(app_error)?;
         create_source(
@@ -128,13 +132,14 @@ impl KernelRuntimeState {
             .map_err(|_| app_error("Pass only the person's current App request."))?;
         let state = self.clone();
         let current = run.clone();
-        let (agent, directory, private) = tokio::task::spawn_blocking(move || {
+        let (agent, directory, id, consent, update) = tokio::task::spawn_blocking(move || {
             let Project {
                 id,
                 directory,
                 agent,
                 turn_id,
-            } = state.private_project(&current, &input.request)?;
+                update,
+            } = state.private_project(&current, &input.request, input.app_id.as_deref())?;
             let consent = state
                 .owner_agent_install_consent_for_run(agent.session_id(), agent.id())
                 .filter(|consent| consent.turn_id == turn_id)
@@ -151,25 +156,85 @@ impl KernelRuntimeState {
                 .into_os_string()
                 .into_string()
                 .map_err(|_| unavailable())?;
-            Ok((
-                agent,
-                directory,
-                PrivateBuild {
-                    app_id: id,
-                    consent,
-                },
-            ))
+            Ok((agent, directory, id, consent, update))
         })
         .await
         .map_err(|_| unavailable())??;
+        let vault = self.wait_for_personal_release(&consent).await?;
+        // The build can outlive the request. Recheck the same owner turn
+        // before authorizing recovery, even when the Vault was already open.
+        let state = self.clone();
+        let asked = consent.clone();
+        let private = PrivateBuild {
+            owner_turn_active: Box::new(move || {
+                state
+                    .owner_agent_install_consent_for_run(&asked.session_id, &asked.agent_id)
+                    .as_ref()
+                    == Some(&asked)
+            }),
+            app_id: id,
+            consent,
+            update,
+            unlock: PendingUnlock::new(vault),
+        };
         self.push_app_source(run, &agent, directory, None, Some(private))
             .await
+    }
+
+    // A locked Vault pauses this turn before it occupies a compiler slot.
+    // Re-check the turn on wake so an abandoned request never releases an App.
+    async fn wait_for_personal_release(
+        &self,
+        consent: &crate::durable_state::app_installation_operations::OwnerTurnConsent,
+    ) -> Result<crate::runtime::state::VaultUnlockGuard, DaemonError> {
+        use crate::runtime::state::{
+            runtime_vault_unlock_state::expand_vault_path,
+            vault_unlock_requests::vault_unlock_notifications, VaultUnlockGuard,
+        };
+        let config = self
+            .owned
+            .config_projection
+            .snapshot()
+            .user_config
+            .credential_vault;
+        if config.backend != crate::config::CredentialVaultBackend::CharioxEncrypted {
+            return Ok(VaultUnlockGuard::not_required());
+        }
+        let path = expand_vault_path(&config.path);
+        let mut unlocks = vault_unlock_notifications(&path);
+        let mut announced = false;
+        loop {
+            if self
+                .owner_agent_install_consent_for_run(&consent.session_id, &consent.agent_id)
+                .as_ref()
+                != Some(consent)
+            {
+                return Err(unavailable());
+            }
+            if let Some(guard) =
+                VaultUnlockGuard::for_existing_unlock(path.clone(), &consent.agent_id)?
+            {
+                return Ok(guard);
+            }
+            if !announced {
+                self.record_owner_agent_install_notice(
+                    consent,
+                    "Release will continue when you open the Vault.".into(),
+                );
+                announced = true;
+            }
+            tokio::select! {
+                result = unlocks.changed() => result.map_err(|_| unavailable())?,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            }
+        }
     }
 
     fn private_project(
         &self,
         run: &crate::provider::RuntimeProviderRun,
         request: &str,
+        edit: Option<&str>,
     ) -> Result<Project, DaemonError> {
         let agent = self.app_agent_for_provider_run(run)?;
         let session = self.owned.session_store.get_session(agent.session_id())?;
@@ -206,7 +271,25 @@ impl KernelRuntimeState {
         // The title can change and two people can ask for identical Apps.
         // Neither the title nor the person's words belong in a file name.
         let key = serde_json::to_vec(&(owner, session.id(), prompt.id())).map_err(app_error)?;
-        let id = format!("{PRIVATE_APP_PREFIX}{:x}", Sha256::digest(key));
+        let new_id = format!("{PRIVATE_APP_PREFIX}{:x}", Sha256::digest(key));
+        let id = edit.unwrap_or(&new_id);
+        // Only a release owned here can select a project from another turn.
+        // Look up the generation once, before compiling, and fence the update on it.
+        let update = crate::runtime::app_install_control::dev_push::build_target(
+            self.durable_state_store(),
+            owner,
+            id,
+            None,
+        )
+        .map_err(|_| app_error("Check the installed App and try again."))?;
+        if id != new_id
+            && (update.is_none()
+                || !id.strip_prefix(PRIVATE_APP_PREFIX).is_some_and(|suffix| {
+                    suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                }))
+        {
+            return Err(app_error("Choose one of your own installed Apps to edit."));
+        }
         // A running provider already has its selected workspace. Its view of
         // the kernel database directory is intentionally empty and read-only.
         let workspace = run
@@ -214,9 +297,19 @@ impl KernelRuntimeState {
             .filter(|path| path.is_absolute() && path.is_dir())
             .ok_or_else(|| app_error("Open a working folder for this App and retry."))?;
         let root = workspace.join(".chariox-apps");
-        let directory = root.join(&id);
+        let directory = root.join(id);
+        if update.is_some()
+            && !directory
+                .symlink_metadata()
+                .is_ok_and(|entry| entry.is_dir())
+        {
+            return Err(app_error(
+                "Open the folder where you built this App and retry.",
+            ));
+        }
         Ok(Project {
-            id,
+            id: id.into(),
+            update,
             directory,
             agent,
             turn_id: prompt.id().to_owned(),

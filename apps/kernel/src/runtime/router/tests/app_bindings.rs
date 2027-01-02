@@ -1077,6 +1077,16 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     std::fs::create_dir(&workspace).unwrap();
     let mut config = DaemonConfig::for_tests();
     config.room_agent_tools = true;
+    let vault = fixture.0.join("vault/personal-vault.json");
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
     let state_path = config.durable_state_path();
     let mut app = DaemonApp::bootstrap(config).unwrap();
     let room = app
@@ -1293,21 +1303,71 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
     }
     std::fs::write(&file, original).unwrap();
 
-    // A prebuilt entry lets the real packer and reservation run without a
-    // checkout of the SDK tools or a Node installation on the test machine.
+    // Exercise the real package, worker and installation without a TypeScript toolchain.
+    let (worker, node) =
+        crate::runtime::app_lifecycle::tests::node_v2::trusted_node_runtime(&fixture.0);
+    state.app_control().fixture_node_runtime(worker, node);
     std::fs::create_dir_all(source.join("bundle/runtime")).unwrap();
     std::fs::write(
         source.join("bundle/runtime/index.mjs"),
-        "export const handlers = {};",
+        r#"
+import registry from 'chariox:app/registry@1.0.0';
+import state from 'chariox:app/state@1.0.0';
+export const handlers = {
+  register() {
+    registry.tool('list'); registry.tool('add');
+    registry.lifecycle('startup'); registry.lifecycle('health_check');
+  },
+  async callTool(name, input) {
+    const old = await state.get('meals');
+    const meals = old ? JSON.parse(old.value) : [];
+    if (name === 'add') {
+      meals.push(JSON.parse(input).title);
+      await state.transact({schemaVersion: 0,
+        checks: [{key:'meals', version: old ? old.version : null}],
+        writes: [{tag:'put', val:['meals', JSON.stringify(meals)]}], occurrences: [], wakes: []});
+    }
+    return JSON.stringify({meals});
+  },
+  async lifecycle(event) {
+    return JSON.stringify(event === 'health_check' ? {status:'ok'} : {started:true});
+  },
+  async deliverEvent() { return 'null'; },
+  async deliverWake() {}
+};
+export default handlers;
+"#,
     )
     .unwrap();
-    let reply = build(request.clone()).await.unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    let pending = build(request.clone());
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut pending)
+            .await
+            .is_err()
+    );
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(30), pending)
+        .await
+        .expect("unlock must resume the original release")
+        .unwrap();
     let operation = &reply.payload["AppInstallOperationStatus"]["operation"];
     let Some(id) = operation["request_id"].as_str() else {
         panic!("expected an install reservation: {:?}", reply.payload)
     };
     let store = app.lock().await.durable_state_store();
     let reserved = store.first_app_install_status(owner, id).unwrap();
+    assert_eq!(
+        reserved.input.as_ref().unwrap().source,
+        chariox_app_runtime::installation::channel::AcquisitionSource::LocalFile,
+        "A personal build must enter release installation for the Assistant outside this Room"
+    );
     let consent = reserved.input.unwrap().owner_turn_consent.unwrap();
     assert_eq!(consent.agent_id, agent.id());
     assert_eq!(consent.session_id, room.id());
@@ -1315,6 +1375,337 @@ async fn private_app_starts_once_from_the_owners_request_in_an_ordinary_room() {
         Some(consent),
         state.owner_agent_install_consent_for_run(room.id(), agent.id())
     );
+    let installation = reserved.token.installation_id;
+    let wait = |request_id: String| {
+        let store = store.clone();
+        let installation = installation.clone();
+        async move {
+            use crate::durable_state::app_installation_operations::InstallPhase;
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    state.app_control().installs().pump(state).await;
+                    let op = store.first_app_install_status(owner, &request_id).unwrap();
+                    assert_eq!(op.token.installation_id, installation);
+                    assert!(
+                        op.interaction_id.is_none(),
+                        "personal release asked for approval"
+                    );
+                    match op.phase {
+                        InstallPhase::Committed => break,
+                        InstallPhase::Failed | InstallPhase::Cancelled => {
+                            panic!("release failed {:?}", op.failure)
+                        }
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    }
+                }
+            })
+            .await
+            .expect("release did not finish");
+        }
+    };
+    wait(id.to_owned()).await;
+    let installed = store.get_app_installation(owner, &installation).unwrap();
+    assert_eq!(
+        installed.channel,
+        chariox_app_runtime::installation::channel::InstallationChannel::Release
+    );
+    assert_eq!(installed.dev_room_id, None);
+
+    let reader = {
+        let mut app = app.lock().await;
+        let mut req =
+            CreateSessionRequest::new(workspace.to_string_lossy(), workspace.to_string_lossy())
+                .with_hidden(true)
+                .with_owner_user_id(owner);
+        req.assistant = Some(crate::session::SessionAssistant::new("Assistant".into()));
+        let personal = app.sessions_mut().create_session(req).unwrap();
+        assert_ne!(personal.id(), room.id());
+        let reader = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(
+                CreateAgentRequest::new(personal.id(), "dev-stub").with_owner_user_id(owner),
+            )
+            .unwrap();
+        let run = launch_test_provider(
+            &mut app,
+            personal.id(),
+            reader.id(),
+            "dev-stub",
+            "dev-stub",
+            "assistant-app-test",
+        );
+        run.runtime_mcp_auth_token().unwrap().to_owned()
+    };
+    let (specs, _) = state
+        .runtime_tool_catalog_for_auth_token_async(reader.clone())
+        .await
+        .unwrap();
+    let tool = |name: &str| {
+        specs
+            .iter()
+            .find(|spec| {
+                spec.name.starts_with(&format!("app_{name}_"))
+                    && chariox_app_runtime::app_catalog::is_installation_tool_name(
+                        &spec.name,
+                        &installation,
+                    )
+            })
+            .expect("Assistant must find the installed App without a grant")
+            .name
+            .clone()
+    };
+    let add = state
+        .dispatch_authenticated_runtime_tool_call(
+            &reader,
+            &tool("add"),
+            serde_json::json!({"title":"Mango"}),
+        )
+        .await
+        .unwrap();
+    assert!(add.ok, "{add:?}");
+    assert_eq!(add.payload, serde_json::json!({"meals":["Mango"]}));
+
+    // Replacing a lost Vault must not orphan the installation or its entries.
+    let first_identity = store
+        .active_app_release_trust_binding(owner, &installation)
+        .unwrap()
+        .0
+        .key_id()
+        .to_owned();
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    std::fs::rename(&vault, fixture.0.join("original-vault")).unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "new-personal-test",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    let edit = "Change the heading in my Nutrition App.";
+    {
+        let mut app = app.lock().await;
+        app.prompt_owner_complete_active_prompt_only(room.id(), agent.id())
+            .unwrap();
+    }
+    let edit_request = serde_json::json!({"request":edit,"app_id":manifest.app_id});
+    assert!(
+        !matches!(build(edit_request.clone()).await, Ok(result) if result.ok),
+        "an agent without the person's turn cannot replace the identity"
+    );
+    let visitor_auth = {
+        let mut app = app.lock().await;
+        let mut guest = CreateAgentRequest::new(room.id(), "dev-stub").with_owner_user_id(owner);
+        guest.answers_visitor = true;
+        let guest = crate::app::KernelSessionService::new(&mut app)
+            .spawn_agent(guest)
+            .unwrap();
+        let guest_run = launch_test_provider(
+            &mut app,
+            room.id(),
+            guest.id(),
+            "dev-stub",
+            "dev-stub",
+            "guest-app-test",
+        );
+        guest_run.runtime_mcp_auth_token().unwrap().to_owned()
+    };
+    assert!(
+        !matches!(state.dispatch_authenticated_runtime_tool_call(
+        &visitor_auth, "app_build", edit_request).await, Ok(result) if result.ok),
+        "an agent answering a guest cannot replace the identity"
+    );
+    assert_eq!(
+        store
+            .list_app_publishers(owner)
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.publisher_id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID)
+            .count(),
+        1
+    );
+    {
+        let mut app = app.lock().await;
+        app.submit_prompt(
+            room.id(),
+            attachment.id(),
+            Some(agent.id()),
+            edit,
+            Vec::new(),
+        )
+        .unwrap();
+    }
+    let resume = state
+        .dispatch_authenticated_runtime_tool_call(
+            auth,
+            "app_create",
+            serde_json::json!({"name":"Nutrition","request":edit,"app_id":manifest.app_id}),
+        )
+        .await
+        .expect("a new turn should open the installed personal project");
+    assert_eq!(resume.payload["directory"], first.payload["directory"]);
+    let request = serde_json::json!({"request":edit,"app_id":manifest.app_id});
+    std::fs::write(
+        source.join("bundle/ui/view.js"),
+        "document.getElementById('app').textContent = 'New meals';",
+    )
+    .unwrap();
+    let again = build(request.clone()).await.unwrap();
+    assert!(
+        again.ok,
+        "the owner can recover a local App after losing the Vault: {:?}",
+        again.payload
+    );
+    wait(
+        again.payload["AppInstallOperationStatus"]["operation"]["request_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+    )
+    .await;
+    assert!(
+        store
+            .get_app_installation(owner, &installation)
+            .unwrap()
+            .generation
+            > installed.generation
+    );
+    let current = store
+        .active_app_release_trust_binding(owner, &installation)
+        .unwrap()
+        .0;
+    assert_ne!(current.key_id(), first_identity);
+    let list = state
+        .dispatch_authenticated_runtime_tool_call(&reader, &tool("list"), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(list.ok, "{list:?}");
+    assert_eq!(list.payload, add.payload);
+
+    // Restore the original Vault after using a replacement. Only the owner's
+    // next request can bring that earlier identity back.
+    let wish = "Let my Nutrition App read my clipboard.";
+    let request = serde_json::json!({"request":wish,"app_id":manifest.app_id});
+    app.lock()
+        .await
+        .prompt_owner_complete_active_prompt_only(room.id(), agent.id())
+        .unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    std::fs::rename(fixture.0.join("original-vault"), &vault).unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    for caller in [auth, &visitor_auth] {
+        assert!(!matches!(state.dispatch_authenticated_runtime_tool_call(
+            caller, "app_build", request.clone()).await, Ok(result) if result.ok));
+    }
+    assert_eq!(
+        store
+            .list_app_publishers(owner)
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.publisher_id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID)
+            .count(),
+        2
+    );
+    {
+        let mut app = app.lock().await;
+        app.submit_prompt(
+            room.id(),
+            attachment.id(),
+            Some(agent.id()),
+            wish,
+            Vec::new(),
+        )
+        .unwrap();
+    }
+    let mut extra = serde_json::to_value(&manifest).unwrap();
+    extra["capabilities"] = serde_json::json!({"clipboard":["read"]});
+
+    // A failed compiler never used the Vault. The next attempt can use the same unlock.
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::unlock_chariox_encrypted_vault(
+        &vault,
+        "personal-install-test",
+        crate::secret::VaultUnlockLease::SingleUse,
+    )
+    .unwrap();
+    let mut broken = extra.clone();
+    broken["runtime"]["entry"] = serde_json::json!("outside.mjs");
+    std::fs::write(&file, serde_json::to_vec(&broken).unwrap()).unwrap();
+    let failed = build(request.clone()).await.unwrap();
+    assert_eq!(failed.payload["AppDevPushFailed"]["code"], "build_failed");
+    assert!(
+        crate::secret::chariox_vault_single_use_unlocked(&vault).unwrap(),
+        "a build failure must preserve the unused unlock"
+    );
+
+    std::fs::write(&file, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let review = build(request.clone()).await.unwrap();
+    assert!(
+        review.ok,
+        "release after restoring the original Vault: {:?}",
+        review.payload
+    );
+    let update_id = review.payload["AppInstallOperationStatus"]["operation"]["request_id"]
+        .as_str()
+        .unwrap();
+    wait(update_id.into()).await;
+    let updated = store.get_app_installation(owner, &installation).unwrap();
+    let release = updated.active.unwrap();
+    assert_ne!(
+        release.release.capabilities_digest,
+        installed.active.unwrap().release.capabilities_digest
+    );
+    assert_eq!(release.approval.decision_id, update_id);
+    assert!(release
+        .approval
+        .authority_ref
+        .starts_with("owner_agent_turn:"));
+
+    assert!(
+        !crate::secret::chariox_encrypted_vault_status(&vault)
+            .unwrap()
+            .unlocked,
+        "successful signing must consume the single-use unlock"
+    );
+    let restored = store
+        .active_app_release_trust_binding(owner, &installation)
+        .unwrap()
+        .0;
+    assert_ne!(restored.key_id(), current.key_id());
+    assert_ne!(restored.key_id(), first_identity);
+    let list = state
+        .dispatch_authenticated_runtime_tool_call(&reader, &tool("list"), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(list.ok, "{list:?}");
+    assert_eq!(list.payload, add.payload);
+    let history = app.lock().await.operational_history_store().clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            state.app_control().installs().pump(state).await;
+            let notices = history
+                .load_agent_notice_events_before(room.id(), agent.id(), None, 50)
+                .unwrap();
+            let text = notices
+                .iter()
+                .filter_map(|e| e.content.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.contains("New access") && text.contains("Read your clipboard") {
+                assert_eq!(
+                    text.matches("Your Apps and their data are still here")
+                        .count(),
+                    2
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the notice must name the access added by the update");
     assert!(!state.app_dev_push_available(&agent).unwrap());
     app.lock()
         .await

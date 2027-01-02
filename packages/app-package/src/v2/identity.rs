@@ -6,6 +6,8 @@ use crate::{manifest::valid_app_id, ErrorCode, PackageError, Publisher, Result};
 /// `_`, which no DNS label or GitHub login can, so no verified namespace can
 /// ever equal it. Packages it signs install only on the `dev` channel.
 pub const DEV_PUBLISHER_ID: &str = "local_dev";
+/// Reserved for releases built for one owner on this kernel. Never registrable.
+pub const PERSONAL_PUBLISHER_ID: &str = "local_personal";
 
 /// A validated reverse-DNS App ID (`com.example.todo`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -112,9 +114,12 @@ pub enum RegistrationOutcome {
 pub enum RegistrationRefusal {
     /// The development identity is not a publisher and cannot register.
     DevIdentity,
+    PersonalIdentity,
     /// A different publisher holds the ID. Never overwritten or reassigned;
     /// resolve by dispute or an explicit new-ID/export/import migration.
-    PublisherConflict { bound_publisher_id: String },
+    PublisherConflict {
+        bound_publisher_id: String,
+    },
 }
 
 /// `bound` is the publisher this kernel already bound to the App ID, if any.
@@ -126,6 +131,9 @@ pub fn registration_outcome(
     let SignerPrincipal::Publisher { publisher_id, .. } = incoming else {
         return Err(RegistrationRefusal::DevIdentity);
     };
+    if publisher_id == PERSONAL_PUBLISHER_ID {
+        return Err(RegistrationRefusal::PersonalIdentity);
+    }
     match bound {
         None => Ok(RegistrationOutcome::Bind),
         Some(bound) if bound == publisher_id => Ok(RegistrationOutcome::Preserve),

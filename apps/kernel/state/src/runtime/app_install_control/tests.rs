@@ -1506,3 +1506,107 @@ async fn row_2425_library_install_skips_approval_interaction_for_store_and_agent
 
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_archive_is_refused_by_ordinary_installs_on_the_signing_machine() {
+    use chariox_app_runtime::installation::channel::AcquisitionSource;
+    let f = Fixture::new();
+    let dev_manifest = serde_json::json!({
+        "schema": chariox_app_package::v2::APP_SCHEMA_V2,
+        "appId": format!("local.private.a{}", "1".repeat(64)),
+        "version": "1.0.0",
+        "publisher": {"id":"com.example","keyId":"developer-1","name":"Developer"},
+        "appContractVersion": 3,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "brokerContract": "1.0.0",
+        "requiredFeatures": ["node-v8"],
+        "runtime": {"engine":"node","entry":"runtime/index.mjs"},
+        "build": {"language":"javascript","toolchain":"node-lts@22","sdkVersion":"0.1.0"},
+        "ui": {"entry":"ui/index.html"},
+        "capabilities": {}
+    });
+    let dev_files = std::collections::BTreeMap::from([
+        (
+            "runtime/index.mjs".into(),
+            b"export default { register() {} };\n".to_vec(),
+        ),
+        ("ui/index.html".into(), b"<!doctype html>".to_vec()),
+    ]);
+    let dev_bundle = chariox_app_package::dev_bundle::pack_dev_bundle(
+        &dev_manifest,
+        &dev_files,
+        &chariox_app_package::Limits::default(),
+    )
+    .unwrap();
+    let shared = &f.control().0.shared;
+    let archive = shared
+        .preparation
+        .sign_personal_release("alice", &dev_bundle, 1, &|| true)
+        .unwrap();
+    for (source, consented) in [
+        (AcquisitionSource::LocalFile, false),
+        (AcquisitionSource::Register, false),
+        (AcquisitionSource::Library, false),
+        (AcquisitionSource::DirectFeed, false),
+        (AcquisitionSource::LocalFile, true),
+    ] {
+        let request_id = format!("ordinary-{source:?}-{consented}");
+        let (upload_handle, expected_package_digest) = f
+            .upload_bytes(&format!("upload-{request_id}"), &archive)
+            .await;
+        let begin = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+            source,
+            session_id: f.session.clone(),
+            request_id: request_id.clone(),
+            upload_handle,
+            expected_package_digest,
+        });
+        let reply = if consented {
+            let mut command = KernelCommand::from_local_request("install-test", None, None, &begin);
+            command.caller.user_id = Some("alice".into());
+            let consent = crate::durable_state::app_installation_operations::OwnerTurnConsent {
+                agent_id: "agent-assistant".into(),
+                agent_name: "Assistant".into(),
+                session_id: f.session.clone(),
+                turn_id: "prompt-owner-42".into(),
+            };
+            f.control()
+                .execute_with_consent(&f.state, &command, &begin, Some(consent))
+                .await
+                .unwrap()
+        } else {
+            f.request("alice", begin).await
+        };
+        assert_eq!(status(reply).phase, AppInstallOperationPhase::Preparing);
+        f.until(|| {
+            shared
+                .store
+                .first_app_install_status("alice", &request_id)
+                .is_ok_and(|op| op.phase != InstallPhase::Preparing)
+        })
+        .await;
+        let result = status(
+            f.request(
+                "alice",
+                LocalDaemonRequest::GetAppInstallOperation(AppInstallOperationRequest {
+                    request_id,
+                }),
+            )
+            .await,
+        );
+        assert_eq!(result.phase, AppInstallOperationPhase::Failed, "{source:?}");
+        assert_eq!(
+            result.failure.as_deref(),
+            Some("app_install_publisher_not_enrolled")
+        );
+        assert!(result.interaction_id.is_none());
+        assert!(result.installation_id.is_none());
+        assert!(shared
+            .store
+            .list_app_installations("alice", None, 100)
+            .unwrap()
+            .installations
+            .is_empty());
+    }
+    f.shutdown().await;
+}

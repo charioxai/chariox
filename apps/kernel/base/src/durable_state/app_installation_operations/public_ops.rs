@@ -335,6 +335,14 @@ pub fn apply(connection: &mut Connection, command: PublicCommand) -> Result<Repl
             };
             let dev = input.source
                 == chariox_app_runtime::installation::channel::AcquisitionSource::DevPush;
+            if input.personal_release
+                && (input.source
+                    != chariox_app_runtime::installation::channel::AcquisitionSource::LocalFile
+                    || input.deployment.is_some()
+                    || input.owner_turn_consent.is_none())
+            {
+                return Err(InstallOperationError::Invalid);
+            }
             if dev != input.expected_upload_digest.is_some()
                 || (dev && input.expected_upload_digest.as_deref() != Some(&digest))
             {

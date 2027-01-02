@@ -670,3 +670,283 @@ fn dev_trust_is_owner_scoped_immutable_and_never_enrolled() {
     trust.require_current(&tx, "alice").unwrap();
     assert!(trust.require_current(&tx, "bob").is_err());
 }
+
+mod personal_release {
+    use super::*;
+    use chariox_app_package::v2::{registration_outcome, SignerPrincipal};
+    use chariox_app_runtime::installation::{
+        activation::check_source,
+        channel::{AcquisitionSource, InstallationChannel},
+    };
+
+    fn personal() -> TrustedPublisher {
+        TrustedPublisher {
+            publisher_id: "local_personal".into(),
+            ..publisher(4)
+        }
+    }
+
+    fn assert_cannot_import(connection: &mut Connection, owner: &str) {
+        let public = personal();
+        let mut registry = Registry::new(connection);
+        assert!(matches!(
+            registry.enroll(owner, &public, 0, &decision("external"), 1),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            registry.trusted_publisher(owner, &public.publisher_id, &public.key_id),
+            Err(Error::NotFound)
+        ));
+    }
+
+    fn bind_here(machine: &mut Connection) {
+        let p = personal();
+        let mut registry = Registry::new(machine);
+        for _ in 0..2 {
+            registry
+                .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), false, 1)
+                .unwrap();
+        }
+        let trust = registry
+            .trusted_publisher("alice", &p.publisher_id, &p.key_id)
+            .unwrap();
+        assert_eq!(trust.publisher().public_key, p.public_key);
+        assert!(registry
+            .bind_personal_identity(
+                "alice",
+                &p.key_id,
+                publisher(3).public_key.to_bytes(),
+                false,
+                2
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn a_different_machine_cannot_rebind_an_existing_personal_publisher() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let mut registry = Registry::new(&mut machine);
+        assert!(registry
+            .bind_personal_identity(
+                "alice",
+                "different-machine",
+                publisher(7).public_key.to_bytes(),
+                true,
+                3
+            )
+            .is_err());
+        assert_eq!(registry.list("alice").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recovery_preserves_the_original_binding_but_retires_it_for_new_installs() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let p = personal();
+        let fresh = publisher(7).public_key.to_bytes();
+        let mut registry = Registry::new(&mut machine);
+        let old = registry
+            .trusted_publisher("alice", &p.publisher_id, &p.key_id)
+            .unwrap();
+        let next = registry
+            .bind_personal_identity("alice", &p.key_id, fresh, true, 3)
+            .unwrap();
+        assert_ne!(next.key_id, p.key_id);
+        assert_eq!(
+            registry
+                .bind_personal_identity("alice", &p.key_id, fresh, false, 4)
+                .unwrap(),
+            next
+        );
+        assert!(registry
+            .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), false, 5)
+            .is_err());
+        let original = registry
+            .trusted_publisher("alice", &p.publisher_id, &p.key_id)
+            .unwrap();
+        assert_eq!(original.revision(), old.revision());
+        assert_eq!(original.publisher().public_key, old.publisher().public_key);
+        let current = registry
+            .trusted_publisher("alice", &p.publisher_id, &next.key_id)
+            .unwrap();
+        let tx = machine.transaction().unwrap();
+        assert!(matches!(
+            old.require_current(&tx, "alice"),
+            Err(Error::Conflict)
+        ));
+        current.require_current(&tx, "alice").unwrap();
+        tx.commit().unwrap();
+        let mut registry = Registry::new(&mut machine);
+        registry
+            .revoke(
+                "alice",
+                &p.publisher_id,
+                &next.key_id,
+                next.revision,
+                &decision("stop"),
+                6,
+            )
+            .unwrap();
+        assert!(matches!(
+            registry.bind_personal_identity(
+                "alice",
+                &p.key_id,
+                publisher(5).public_key.to_bytes(),
+                true,
+                7
+            ),
+            Err(Error::Revoked)
+        ));
+    }
+
+    #[test]
+    fn only_the_owner_can_restore_a_still_enrolled_vault_identity() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let p = personal();
+        let original = p.public_key.to_bytes();
+        let mut registry = Registry::new(&mut machine);
+        let old = registry
+            .trusted_publisher("alice", &p.publisher_id, &p.key_id)
+            .unwrap();
+        let b = registry
+            .bind_personal_identity(
+                "alice",
+                &p.key_id,
+                publisher(7).public_key.to_bytes(),
+                true,
+                3,
+            )
+            .unwrap();
+        let interim = registry
+            .trusted_publisher("alice", &p.publisher_id, &b.key_id)
+            .unwrap();
+        assert!(registry
+            .bind_personal_identity("alice", &p.key_id, original, false, 4)
+            .is_err());
+        let restored = registry
+            .bind_personal_identity("alice", &p.key_id, original, true, 5)
+            .unwrap();
+        assert_ne!(restored.key_id, p.key_id);
+        let current = registry
+            .trusted_publisher("alice", &p.publisher_id, &restored.key_id)
+            .unwrap();
+        assert_eq!(current.publisher().public_key, p.public_key);
+        let tx = machine.transaction().unwrap();
+        assert!(old.require_current(&tx, "alice").is_err());
+        assert!(interim.require_current(&tx, "alice").is_err());
+        current.require_current(&tx, "alice").unwrap();
+    }
+
+    #[test]
+    fn an_older_revoked_identity_cannot_return() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let p = personal();
+        let mut registry = Registry::new(&mut machine);
+        registry
+            .bind_personal_identity(
+                "alice",
+                &p.key_id,
+                publisher(7).public_key.to_bytes(),
+                true,
+                3,
+            )
+            .unwrap();
+        registry
+            .revoke(
+                "alice",
+                &p.publisher_id,
+                &p.key_id,
+                1,
+                &decision("retire"),
+                4,
+            )
+            .unwrap();
+        assert!(registry
+            .bind_personal_identity("alice", &p.key_id, p.public_key.to_bytes(), true, 5)
+            .is_err());
+    }
+
+    #[test]
+    fn transferring_a_personal_publisher_cannot_replace_the_local_one() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        let mut registry = Registry::new(&mut machine);
+        let mut imported = personal();
+        imported.public_key = publisher(7).public_key;
+        assert!(registry
+            .enroll("alice", &imported, 1, &decision("transfer"), 3)
+            .is_err());
+        assert_eq!(
+            registry
+                .trusted_publisher("alice", &imported.publisher_id, &imported.key_id)
+                .unwrap()
+                .publisher()
+                .public_key,
+            personal().public_key
+        );
+    }
+
+    #[test]
+    fn another_owner_cannot_enroll_the_personal_publisher() {
+        let mut machine = memory();
+        bind_here(&mut machine);
+        assert_cannot_import(&mut machine, "bob");
+    }
+
+    #[test]
+    fn another_machine_cannot_enroll_the_same_owners_personal_publisher() {
+        let mut first = memory();
+        bind_here(&mut first);
+        let mut second = memory();
+        assert_cannot_import(&mut second, "alice");
+        let tx = second.transaction().unwrap();
+        assert!(matches!(
+            chariox_app_runtime::publisher_trust::enroll_in(
+                &tx,
+                "alice",
+                &personal(),
+                0,
+                &decision("external"),
+                1
+            ),
+            Err(Error::Invalid)
+        ));
+    }
+
+    fn signer() -> SignerPrincipal {
+        let public = personal();
+        SignerPrincipal::Publisher {
+            publisher_id: public.publisher_id,
+            key_id: public.key_id,
+        }
+    }
+
+    #[test]
+    fn registration_refuses_an_unbound_personal_publisher() {
+        assert!(registration_outcome(None, &signer()).is_err());
+    }
+
+    #[test]
+    fn store_and_feeds_refuse_personal_releases() {
+        for source in [
+            AcquisitionSource::Library,
+            AcquisitionSource::Register,
+            AcquisitionSource::DirectFeed,
+        ] {
+            assert!(check_source(source, InstallationChannel::Release, &signer()).is_err());
+        }
+    }
+
+    #[test]
+    fn development_signer_cannot_release() {
+        assert!(check_source(
+            AcquisitionSource::LocalFile,
+            InstallationChannel::Release,
+            &SignerPrincipal::Dev
+        )
+        .is_err());
+    }
+}

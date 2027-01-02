@@ -36,6 +36,26 @@ pub fn pack_dev_bundle(
 /// No claimed publisher in an unsigned bundle can become signing authority.
 /// The kernel chooses both the reserved dev principal and its local key.
 pub fn sign_dev_bundle(bytes: &[u8], key: &SigningKey, limits: &Limits) -> Result<Vec<u8>> {
+    sign_bundle(bytes, key, limits, None)
+}
+
+/// Only the kernel chooses the local publisher and the immutable release version.
+pub fn sign_personal_bundle(
+    bytes: &[u8],
+    key: &SigningKey,
+    limits: &Limits,
+    key_id: &str,
+    generation: u64,
+) -> Result<Vec<u8>> {
+    sign_bundle(bytes, key, limits, Some((key_id, generation)))
+}
+
+fn sign_bundle(
+    bytes: &[u8],
+    key: &SigningKey,
+    limits: &Limits,
+    personal: Option<(&str, u64)>,
+) -> Result<Vec<u8>> {
     let entries = archive::parse(bytes, limits)?;
     if !entries[1].data.is_empty() || !entries[2].data.is_empty() {
         return Err(PackageError::new(
@@ -51,12 +71,28 @@ pub fn sign_dev_bundle(bytes: &[u8], key: &SigningKey, limits: &Limits) -> Resul
         true,
     )?;
     validate_manifest(&manifest, limits)?;
-    manifest["publisher"] = serde_json::to_value(Publisher {
-        id: v2::DEV_PUBLISHER_ID.into(),
-        name: "Local development".into(),
-        key_id: "kernel-dev".into(),
-    })
-    .map_err(|_| PackageError::new(ErrorCode::InvalidManifest, "dev publisher encoding failed"))?;
+    let publisher = if let Some((key_id, generation)) = personal {
+        if manifest["schema"] != v2::APP_SCHEMA_V2 {
+            return Err(PackageError::new(
+                ErrorCode::InvalidManifest,
+                "personal Apps require v2",
+            ));
+        }
+        manifest["version"] = format!("1.0.{generation}").into();
+        Publisher {
+            id: v2::PERSONAL_PUBLISHER_ID.into(),
+            name: "Made by you".into(),
+            key_id: key_id.into(),
+        }
+    } else {
+        Publisher {
+            id: v2::DEV_PUBLISHER_ID.into(),
+            name: "Local development".into(),
+            key_id: "kernel-dev".into(),
+        }
+    };
+    manifest["publisher"] = serde_json::to_value(publisher)
+        .map_err(|_| PackageError::new(ErrorCode::InvalidManifest, "publisher encoding failed"))?;
     let files = entries[3..]
         .iter()
         .map(|entry| (entry.path.clone(), entry.data.to_vec()))

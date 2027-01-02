@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! One bounded pass per existing kernel tick; human waits hold no App permits.
+mod update_access;
 use super::*;
 use crate::local::{AppInstallPresentation, AppInstallPromptOperation};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
+use update_access::personal_update_notice;
 
 /// How long the durable decision may take once the owner has answered.
 const DECISION_LIMIT: Duration = Duration::from_secs(30);
@@ -394,21 +396,28 @@ impl AppInstallControl {
             .unwrap_or_default();
         for (owner, request_id) in committed {
             let store = self.0.shared.store.clone();
-            let op = tokio::task::spawn_blocking(move || {
-                store.first_app_install_status(&owner, &request_id)
-            })
-            .await
-            .ok()
-            .and_then(std::result::Result::ok);
-            if let Some(op) = op.filter(|op| op.phase == InstallPhase::Committed) {
-                if let Some(consent) = op
-                    .input
-                    .as_ref()
-                    .and_then(|input| input.owner_turn_consent.as_ref())
-                {
-                    let notice = format_owner_agent_install_notice(op.review.as_ref(), consent);
-                    runtime.record_owner_agent_install_notice(consent, notice);
+            let notice = tokio::task::spawn_blocking(move || {
+                let op = store.first_app_install_status(&owner, &request_id).ok()?;
+                if op.phase != InstallPhase::Committed {
+                    return None;
                 }
+                let consent = op.input?.owner_turn_consent?;
+                let text = if let Some(review) = op.review.as_ref().filter(|review| {
+                    op.token.base_generation > 0
+                        && review["publisherId"] == chariox_app_package::v2::PERSONAL_PUBLISHER_ID
+                }) {
+                    match store.previous_app_install_review(&owner, &op.token) {
+                        Ok(Some(previous)) => personal_update_notice(review, &previous),
+                        _ => personal_update_notice(review, &serde_json::Value::Null),
+                    }
+                } else {
+                    format_owner_agent_install_notice(op.review.as_ref(), &consent)
+                };
+                Some((consent, text))
+            })
+            .await;
+            if let Ok(Some((consent, message))) = notice {
+                runtime.record_owner_agent_install_notice(&consent, message);
             }
         }
     }
@@ -546,10 +555,11 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
         .and_then(serde_json::Value::as_array)
         .filter(|arr| arr.iter().any(|v| v.is_string()))
     {
-        if files.iter().any(|v| v.as_str() == Some("user_folder")) {
-            lines.push("Open a folder you choose".to_owned());
-        } else {
+        if files.iter().any(|v| v == "user_selected") {
             lines.push("Open files you choose".to_owned());
+        }
+        if files.iter().any(|v| v == "user_folder") {
+            lines.push("Open a folder you choose".to_owned());
         }
     }
     if let Some(clipboard) = caps.get("clipboard").and_then(serde_json::Value::as_array) {
@@ -561,19 +571,20 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
             });
         }
     }
-    if caps
-        .get("workflows")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        lines.push("Access workflows".to_owned());
-    }
-    if caps
-        .get("agents")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        lines.push("Run its own agents".to_owned());
+    for kind in ["workflows", "agents"] {
+        if let Some(actions) = caps.get(kind).and_then(serde_json::Value::as_array) {
+            for action in actions {
+                let verb = match action.as_str() {
+                    Some("select") => "Choose",
+                    Some("read") => "Read",
+                    Some("create") => "Create",
+                    Some("update") => "Change",
+                    Some("activate") => "Start",
+                    _ => "Use",
+                };
+                lines.push(format!("{verb} {kind}"));
+            }
+        }
     }
     if let Some(connections) = caps
         .get("connections")
@@ -640,19 +651,18 @@ fn capability_lines(review: &serde_json::Value) -> Vec<String> {
             lines.push(format!("Runs its own agents ({})", names.join(", ")));
         }
     }
-    if caps
-        .get("signIn")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        lines.push("Offers provider sign-in".to_owned());
+    if let Some(sign_ins) = caps.get("signIn").and_then(serde_json::Value::as_array) {
+        for entry in sign_ins {
+            if let Some(provider) = entry["provider"].as_str() {
+                let name = update_access::provider_name(provider);
+                lines.push(format!("Sign in with {name}"));
+            }
+        }
     }
-    if caps
-        .get("voice")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        lines.push("Use voice".to_owned());
+    if let Some(modes) = caps.get("voice").and_then(serde_json::Value::as_array) {
+        for mode in modes.iter().filter_map(serde_json::Value::as_str) {
+            lines.push(update_access::voice_access(mode).to_owned());
+        }
     }
     lines
 }
@@ -731,6 +741,61 @@ fn install_decision(resolution: &PendingInteractionResolution) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_2940_new_access_excludes_permissions_the_app_already_had() {
+        let before = serde_json::json!({"displayName":"Meals","authoritySet":["clipboard:read"]});
+        let after = serde_json::json!({"displayName":"Meals","authoritySet":["clipboard:read","clipboard:write"]});
+        let notice = personal_update_notice(&after, &before);
+        assert!(notice.contains("Write to your clipboard"));
+        assert!(!notice.contains("Read your clipboard"));
+        assert_eq!(personal_update_notice(&before, &after), "Updated Meals.");
+    }
+
+    #[test]
+    fn row_2940_new_access_names_new_voice_modes_and_sign_in_providers() {
+        let before = serde_json::json!({"displayName":"Meals","authoritySet":[
+            "voice:speak", "sign-in-right:inbox google work read"
+        ]});
+        let after = serde_json::json!({"displayName":"Meals","authoritySet":[
+            "voice:speak","voice:listen","voice:duplex",
+            "sign-in-right:inbox google work read","sign-in-right:mail microsoft home read"
+        ]});
+        let notice = personal_update_notice(&after, &before);
+        assert!(notice.contains("Listen to your voice"), "{notice}");
+        assert!(
+            notice.contains("Talk and listen at the same time"),
+            "{notice}"
+        );
+        assert!(notice.contains("Sign in with Microsoft"), "{notice}");
+        assert!(!notice.contains("Speak aloud"));
+        assert!(!notice.to_lowercase().contains("google"));
+    }
+
+    #[test]
+    fn row_2940_new_access_names_both_file_modes_and_each_action() {
+        let review = serde_json::json!({"capabilities":{
+            "externalFiles":["user_selected","user_folder"],
+            "clipboard":["read","write"], "agents":["create","update"],
+            "workflows":["read","activate"]
+        }});
+        let lines = capability_lines(&review);
+        for expected in [
+            "Open files you choose",
+            "Open a folder you choose",
+            "Read your clipboard",
+            "Write to your clipboard",
+            "Create agents",
+            "Change agents",
+            "Read workflows",
+            "Start workflows",
+        ] {
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "{expected} missing from {lines:?}"
+            );
+        }
+    }
 
     #[test]
     fn row_2571_owner_agent_install_notice_names_sheets_version_agent_and_capabilities() {
@@ -919,3 +984,6 @@ mod tests {
         assert!(schedule_eviction(&mut eviction, async {}));
     }
 }
+
+#[cfg(test)]
+mod update_tests;

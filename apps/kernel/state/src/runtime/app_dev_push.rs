@@ -6,7 +6,37 @@ pub(super) use build::Build;
 
 pub(super) const PRIVATE_APP_PREFIX: &str = "local.private.a";
 
+// A rejected or failed build has not used the person's one-time unlock.
+// Signing takes the guard and consumes the unlock as usual.
+pub(super) struct PendingUnlock(Option<crate::runtime::state::VaultUnlockGuard>);
+
+impl PendingUnlock {
+    pub(super) fn new(guard: crate::runtime::state::VaultUnlockGuard) -> Self {
+        Self(Some(guard))
+    }
+
+    pub(super) fn take_for_signing(
+        &mut self,
+    ) -> Result<crate::runtime::state::VaultUnlockGuard, &'static str> {
+        self.0
+            .take()
+            .filter(|guard| guard.still_unlocked())
+            .ok_or("Open the Vault and try Release again.")
+    }
+}
+
+impl Drop for PendingUnlock {
+    fn drop(&mut self) {
+        if let Some(guard) = self.0.take() {
+            guard.restore_single_use();
+        }
+    }
+}
+
 pub(super) struct PrivateBuild {
+    pub owner_turn_active: Box<dyn Fn() -> bool + Send + Sync>,
+    pub update: Option<crate::durable_state::app_installation_operations::UpdateTarget>,
+    pub unlock: PendingUnlock,
     pub app_id: String,
     pub consent: crate::durable_state::app_installation_operations::OwnerTurnConsent,
 }
@@ -185,6 +215,7 @@ impl AppDevPushControl {
         };
         let scratch = parent.join("app-dev-builds");
         let key = (owner.clone(), id.clone());
+        let mut personal_release = false;
         {
             let entries = self
                 .entries
@@ -209,11 +240,15 @@ impl AppDevPushControl {
                             message: error.message.clone(),
                         }
                     }
-                    Phase::Installing => {}
+                    Phase::Installing => personal_release = !entry.developer_room,
                 }
             }
         }
-        match self.installs.dev_push_status(&owner, &session, &id).await {
+        match self
+            .installs
+            .dev_push_status(&owner, &session, &id, personal_release)
+            .await
+        {
             Ok(Some(value)) => return value,
             Err(code) => return failed(code),
             Ok(None) => {}
@@ -285,7 +320,13 @@ impl AppDevPushControl {
         let response_id = id.clone();
         jobs.spawn(async move {
             let _slot = slot;
-            let build = tokio::task::spawn_blocking(move || build::build(&PathBuf::from(directory), &scratch, &stopped, private)).await;
+            let signer = installs.clone();
+            let build_owner = owner.clone();
+            let build = tokio::task::spawn_blocking(move || {
+                let mut built = build::build(&PathBuf::from(directory), &scratch, &stopped, private)?;
+                signer.sign_private_build(&build_owner, &mut built)?;
+                Ok::<_, Failure>(built)
+            }).await;
             let result = match build {
                 Ok(Ok(build)) => stage(&owner, &session, &id, build, uploads, installs, admission).await.map_err(|message| Failure { code: AppDevPushFailureCode::InstallFailed, message }),
                 Ok(Err(error)) => Err(error),

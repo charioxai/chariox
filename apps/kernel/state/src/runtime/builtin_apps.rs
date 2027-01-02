@@ -709,6 +709,7 @@ async fn stage_builtin_archive(
                         &install_req_id,
                         crate::durable_state::app_installation_operations::InstallInput {
                             source: Default::default(),
+                            personal_release: false,
                             expected_upload_digest: None,
                             session_id: "builtin".into(),
                             upload_handle,

@@ -1382,18 +1382,36 @@ impl RuntimeSecretService {
         &self,
         kernel_id: &str,
     ) -> Result<ed25519_dalek::SigningKey, DaemonError> {
-        static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = CREATE.lock().map_err(|_| {
-            secret_error("app_dev_identity", "Dev identity lock unavailable".into())
-        })?;
-        let service = self.vault_service_name()?;
         use sha2::Digest as _;
-        let name = format!(
-            "app-dev-signing-key-{:x}",
-            sha2::Sha256::digest(kernel_id.as_bytes())
-        );
+        self.local_app_identity(
+            self.vault_service_name()?,
+            &format!(
+                "app-dev-signing-key-{:x}",
+                sha2::Sha256::digest(kernel_id.as_bytes())
+            ),
+        )
+    }
+
+    /// Keep personal identities in a separate Vault service. Credential lookup,
+    /// fill and transfer operate on the configured credential service only.
+    pub fn personal_app_signing_key(
+        &self,
+        scope: &str,
+    ) -> Result<ed25519_dalek::SigningKey, DaemonError> {
+        self.local_app_identity(PERSONAL_APP_SERVICE, scope)
+    }
+
+    fn local_app_identity(
+        &self,
+        service: &str,
+        name: &str,
+    ) -> Result<ed25519_dalek::SigningKey, DaemonError> {
+        static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CREATE
+            .lock()
+            .map_err(|_| secret_error("app_identity", "App identity lock unavailable".into()))?;
         use base64::Engine as _;
-        let value = match self.vault_store.find_secret(service, &name)? {
+        let value = match self.vault_store.find_secret(service, name)? {
             Some(value) => zeroize::Zeroizing::new(value),
             None => {
                 use rand::RngCore as _;
@@ -1402,7 +1420,7 @@ impl RuntimeSecretService {
                 let value = zeroize::Zeroizing::new(
                     base64::engine::general_purpose::STANDARD.encode(bytes.as_ref()),
                 );
-                self.vault_store.set_secret(service, &name, &value)?;
+                self.vault_store.set_secret(service, name, &value)?;
                 value
             }
         };
@@ -1411,15 +1429,15 @@ impl RuntimeSecretService {
                 .decode(value.as_bytes())
                 .map_err(|_| {
                     secret_error(
-                        "app_dev_identity",
-                        "Stored dev identity is invalid; restore the kernel Vault".into(),
+                        "app_identity",
+                        "Restore the Vault before installing this App.".into(),
                     )
                 })?,
         );
         let key: &[u8; 32] = bytes.as_slice().try_into().map_err(|_| {
             secret_error(
-                "app_dev_identity",
-                "Stored dev identity is invalid; restore the kernel Vault".into(),
+                "app_identity",
+                "Restore the Vault before installing this App.".into(),
             )
         })?;
         Ok(ed25519_dalek::SigningKey::from_bytes(key))
@@ -1790,6 +1808,12 @@ impl RuntimeSecretService {
 
     fn vault_service_name(&self) -> Result<&str, DaemonError> {
         let service = self.vault_service.trim();
+        if service == PERSONAL_APP_SERVICE {
+            return Err(secret_error(
+                "credential_vault",
+                "Choose another credential service.".into(),
+            ));
+        }
         if service.is_empty() {
             return Err(secret_error(
                 "credential_vault",
@@ -2163,6 +2187,8 @@ fn expand_user_path(path: &str) -> PathBuf {
     }
     PathBuf::from(path)
 }
+
+const PERSONAL_APP_SERVICE: &str = "chariox.internal.personal-apps";
 
 pub const VAULT_ACTIVITY_KEY: &str = "chariox-vault-activity";
 

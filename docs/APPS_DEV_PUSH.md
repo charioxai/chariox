@@ -5,6 +5,26 @@ keeps one push in flight, and pushes the latest saved source after a running
 push completes. `/app dev stop` closes the watcher. Generated Rust `target/`,
 dependency directories and dotfiles do not trigger pushes.
 
+## Releasing an App you asked for
+
+When you ask an agent to build or change your own App on this computer,
+your request authorizes that release, including any new access. After the
+update, the notice lists the permissions added under the same rules used
+for approval. It names affected accounts, actions, destinations and limits.
+An update that adds access without your request still asks once in the Inbox.
+
+If you reset your Vault or restore an older backup,
+ask for the update again on the same computer. Chariox restores your
+ability to release updates and tells you when it has done so. Existing Apps
+and their entries stay in place. Only your own active request can authorize
+recovery. An earlier local identity can return only if it remains enrolled.
+A guest, an autonomous agent, a transfer or a different computer
+cannot do it. Personal releases stay on this computer. To install or update
+one, ask the builder to release it. Importing a copy of the package as a file,
+through the Store, from a library or from a feed is refused even here.
+
+## Pushing development builds
+
 A local TUI uses same-machine kernel discovery and sends the source's absolute
 path to the kernel for building. That path must exist on the kernel; a missing
 path returns `source_unavailable`.

@@ -38,6 +38,8 @@ pub enum SourceRefusal {
     DevSignerOnRelease,
     #[error("a publisher-signed package cannot replace a dev build")]
     PublisherSignerOnDev,
+    #[error("A personal App can only be installed on its own computer.")]
+    PersonalAppOutsideKernel,
 }
 
 /// The dev channel takes the kernel's dev identity through `DevPush` only; the
@@ -47,6 +49,12 @@ pub fn check_source(
     channel: InstallationChannel,
     signer: &SignerPrincipal,
 ) -> Result<(), SourceRefusal> {
+    if matches!(signer, SignerPrincipal::Publisher { publisher_id, .. }
+        if publisher_id == chariox_app_package::v2::PERSONAL_PUBLISHER_ID)
+        && source != AcquisitionSource::LocalFile
+    {
+        return Err(SourceRefusal::PersonalAppOutsideKernel);
+    }
     let dev_source = source == AcquisitionSource::DevPush;
     match (dev_source, channel, signer) {
         (true, InstallationChannel::Dev, SignerPrincipal::Dev)

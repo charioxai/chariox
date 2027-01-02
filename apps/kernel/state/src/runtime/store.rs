@@ -3054,6 +3054,7 @@ pub mod tests {
              deployment: Option<DeploymentInstall>| InstallOperation {
                 input: Some(InstallInput {
                     source,
+                    personal_release: false,
                     expected_upload_digest: None,
                     session_id: session_id.into(),
                     upload_handle: "upload-1".into(),

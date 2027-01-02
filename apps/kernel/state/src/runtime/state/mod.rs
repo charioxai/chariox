@@ -1143,7 +1143,6 @@ pub mod runtime_interaction_state;
 pub mod runtime_notice_owned_state;
 pub mod runtime_state_views;
 pub mod runtime_vault_unlock_state;
-#[cfg(any(test, feature = "test-support"))]
 pub use runtime_vault_unlock_state::VaultUnlockGuard;
 pub mod session;
 pub mod session_collaboration_state;

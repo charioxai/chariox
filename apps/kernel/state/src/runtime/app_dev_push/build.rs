@@ -15,8 +15,7 @@ use chariox_app_package::{developer, Limits};
 use sha2::{Digest, Sha256};
 
 pub struct Build {
-    pub owner_turn_consent:
-        Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
+    pub private: Option<super::PrivateBuild>,
     pub app_id: String,
     pub bytes: Vec<u8>,
     pub digest: String,
@@ -28,6 +27,14 @@ pub(super) fn build(
     stopped: &AtomicBool,
     private: Option<super::PrivateBuild>,
 ) -> Result<Build, super::Failure> {
+    if let Some(guard) = private
+        .as_ref()
+        .and_then(|project| project.unlock.0.as_ref())
+    {
+        guard
+            .keep_open_for(BUILD_TIMEOUT)
+            .map_err(|_| "Open the Vault and try Release again.")?;
+    }
     build_for_kernel(
         directory,
         scratch_parent,
@@ -70,7 +77,7 @@ fn build_for_kernel(
         if app.ui.as_ref().map(|ui| ui.entry.as_str()) != Some("ui/index.html") {
             return Err("Restore ui.entry to ui/index.html in app.json and retry.".into());
         }
-        if app.capabilities != Default::default() {
+        if project.update.is_none() && app.capabilities != Default::default() {
             return Err("This request covers only the App's own data. Remove additional capabilities and retry.".into());
         }
     }
@@ -224,7 +231,7 @@ fn pack(
         developer::pack_dev_files(manifest, &files, limits).map_err(|error| error.message)?;
     let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
     Ok(Build {
-        owner_turn_consent: private.map(|project| project.consent),
+        private,
         app_id,
         bytes,
         digest,
@@ -572,6 +579,11 @@ mod tests {
                 &root.join("scratch"),
                 &AtomicBool::new(false),
                 Some(super::super::PrivateBuild {
+                    owner_turn_active: Box::new(|| false),
+                    unlock: super::super::PendingUnlock::new(
+                        crate::runtime::state::VaultUnlockGuard::not_required(),
+                    ),
+                    update: None,
                     app_id: id.clone(),
                     consent: crate::durable_state::app_installation_operations::OwnerTurnConsent {
                         agent_id: "agent".into(),
