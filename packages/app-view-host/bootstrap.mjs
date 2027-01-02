@@ -925,6 +925,7 @@ export function bootstrap() {
       return;
     }
     if (port || event.data?.type !== 'chariox.app-view.port' || event.ports.length !== 1) return;
+    if (typeof event.data.visible === 'boolean') hostVisible = event.data.visible;
     port = event.ports[0];
     port.onmessage = message => {
       const { data } = message;

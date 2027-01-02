@@ -85,6 +85,7 @@ addEventListener('message', async event => {
     const nextFrame = document.createElement('iframe');
     nextFrame.title = 'App'; nextFrame.sandbox = SANDBOX; nextFrame.allow = PERMISSIONS; nextFrame.referrerPolicy = 'no-referrer';
     builtIn = Array.isArray(event.data.allowedOrigins);
+    const initialVisible = event.data.visible !== false;
     const initialTheme = event.data.theme ? filterThemePayload(event.data.theme, { builtIn }) : null;
     if (initialTheme && builtIn) {
       document.documentElement.style.colorScheme = initialTheme.base;
@@ -110,7 +111,7 @@ addEventListener('message', async event => {
     // The page's bootstrap listens before any App script runs, so the load event cannot outrun it.
     frame.addEventListener('load', () => {
       if (tornDown) return;
-      frame.contentWindow.postMessage({ type: 'chariox.app-view.port', script: source.script }, '*', [page.port2]);
+      frame.contentWindow.postMessage({ type: 'chariox.app-view.port', script: source.script, visible: initialVisible }, '*', [page.port2]);
       contentReadyFallbackTimer = setTimeout(notifyContentReady, 6500);
     }, { once: true });
     document.body.append(frame);

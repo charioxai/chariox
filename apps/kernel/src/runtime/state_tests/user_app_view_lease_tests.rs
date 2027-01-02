@@ -70,3 +70,89 @@ async fn closing_a_view_ends_its_lease_watch_without_a_second_close() {
     assert!(views.list("alice").is_empty());
     assert_eq!(views.lease_deadline(&view), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn row_3430_camera_viewfinder_requires_open_window_and_stops_on_last_window_close_or_lease_lapse(
+) {
+    use crate::runtime::{
+        app_event_routing_broker::{RoutingHost, RoutingHostSlot},
+        event_catalog_control::AegsManagementHttpClient,
+    };
+    use chariox_app_runtime::worker_peer::{BrokerCancellation, BrokerRequest};
+    use chariox_kernel_state::runtime::app_device_camera_broker::AppDeviceCameraBroker;
+
+    let runtime = runtime();
+    let host = Arc::new(RoutingHost {
+        state: runtime.clone(),
+        management: AegsManagementHttpClient::default(),
+    });
+    let slot = RoutingHostSlot::default();
+    slot.attach(&host);
+    let broker = AppDeviceCameraBroker::new(true, "alice".into(), "installed".into(), slot);
+
+    let req = |params: serde_json::Value| {
+        let (_signal, cancellation) = BrokerCancellation::fixture();
+        (
+            _signal,
+            BrokerRequest {
+                id: "req-row-3430".into(),
+                method: "device.camera".into(),
+                params,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                cancellation,
+                callers: vec![],
+                open_calls: vec![],
+            },
+        )
+    };
+
+    // With zero open Camera windows, both start_viewfinder and preview_frame_only must be refused.
+    let (_sig1, r1) = req(serde_json::json!({ "command": { "action": "start_viewfinder" } }));
+    let err = broker
+        .dispatch(r1)
+        .await
+        .expect_err("start_viewfinder without an open Camera window must be refused");
+    assert_eq!(err.code, "CAMERA_VIEWFINDER_NO_WINDOW");
+
+    let (_sig2, r2) = req(serde_json::json!({ "previewFrameOnly": true }));
+    let err = broker
+        .dispatch(r2)
+        .await
+        .expect_err("preview_frame_only without an open Camera window must be refused");
+    assert_eq!(err.code, "CAMERA_VIEWFINDER_NO_WINDOW");
+
+    // Once a Camera window view is open, viewfinder ownership is tracked and stops when the
+    // last window closes (explicitly or after lease lapse on a broken connection).
+    let view = leased_view(&runtime);
+    assert!(runtime
+        .app_control()
+        .has_visible_app_view("alice", "installed"));
+    runtime
+        .app_control()
+        .note_camera_viewfinder_owner("alice", "installed");
+
+    // Simulate a broken connection: lease lapses and closes the last Camera view.
+    pass(CLIENT_LEASE * 2).await;
+    assert!(!runtime
+        .app_control()
+        .has_visible_app_view("alice", "installed"));
+    assert!(
+        !runtime
+            .app_control()
+            .should_stop_camera_viewfinder_on_view_close("alice", "installed"),
+        "lease-lapse close must already have stopped and cleared viewfinder ownership"
+    );
+    assert!(runtime
+        .app_control()
+        .user_views()
+        .get("alice", &view)
+        .is_none());
+
+    // After the last Camera window is gone, start_viewfinder is refused again.
+    let (_sig3, r3) = req(serde_json::json!({ "command": { "action": "start_viewfinder" } }));
+    let err = broker
+        .dispatch(r3)
+        .await
+        .expect_err("start_viewfinder after last Camera window closed must be refused");
+    assert_eq!(err.code, "CAMERA_VIEWFINDER_NO_WINDOW");
+}

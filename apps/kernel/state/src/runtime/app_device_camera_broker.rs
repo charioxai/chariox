@@ -16,6 +16,8 @@ const APP_READ_MEDIA_MAX_DIMENSION: u32 = 1280;
 #[derive(Clone)]
 pub struct AppDeviceCameraBroker {
     enabled: bool,
+    owner: String,
+    installation: String,
     host: RoutingHostSlot,
 }
 
@@ -43,8 +45,31 @@ struct CameraBrokerParams {
 }
 
 impl AppDeviceCameraBroker {
-    pub fn new(enabled: bool, host: RoutingHostSlot) -> Self {
-        Self { enabled, host }
+    pub fn new(enabled: bool, owner: String, installation: String, host: RoutingHostSlot) -> Self {
+        Self {
+            enabled,
+            owner,
+            installation,
+            host,
+        }
+    }
+
+    fn require_open_camera_window(
+        &self,
+        host: &super::app_event_routing_broker::RoutingHost,
+    ) -> Result<(), RemoteError> {
+        if host
+            .state
+            .app_control()
+            .has_visible_app_view(&self.owner, &self.installation)
+        {
+            return Ok(());
+        }
+        Err(RemoteError {
+            code: "CAMERA_VIEWFINDER_NO_WINDOW".into(),
+            message: "Camera viewfinder requires an open Camera window.".into(),
+            retryable: Some(false),
+        })
     }
 
     pub async fn dispatch(&self, request: BrokerRequest) -> Result<Value, RemoteError> {
@@ -77,6 +102,7 @@ impl AppDeviceCameraBroker {
             return Ok(json!({ "changed": changed, "revision": revision }));
         }
         if params.preview_frame_only {
+            self.require_open_camera_window(&host)?;
             let frame = host
                 .state
                 .device_services()
@@ -118,6 +144,38 @@ impl AppDeviceCameraBroker {
                 .read_camera_media_preview(&path, Some(APP_READ_MEDIA_MAX_DIMENSION))
                 .await
                 .map_err(map_camera_error)?,
+            CameraCommand::StartViewfinder { camera_id, lens } => {
+                self.require_open_camera_window(&host)?;
+                let res = host
+                    .state
+                    .device_services()
+                    .handle_camera_for_actor(
+                        CameraCommand::StartViewfinder { camera_id, lens },
+                        "ui",
+                    )
+                    .await
+                    .map_err(map_camera_error)?;
+                host.state
+                    .app_control()
+                    .note_camera_viewfinder_owner(&self.owner, &self.installation);
+                res
+            }
+            CameraCommand::PreviewFrame {} => {
+                self.require_open_camera_window(&host)?;
+                host.state
+                    .device_services()
+                    .handle_camera_for_actor(CameraCommand::PreviewFrame {}, "ui")
+                    .await
+                    .map_err(map_camera_error)?
+            }
+            CameraCommand::StopViewfinder {} => {
+                host.state.app_control().clear_camera_viewfinder_owner();
+                host.state
+                    .device_services()
+                    .handle_camera_for_actor(CameraCommand::StopViewfinder {}, "ui")
+                    .await
+                    .map_err(map_camera_error)?
+            }
             other => host
                 .state
                 .device_services()

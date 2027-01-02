@@ -164,6 +164,15 @@ export function createPreviewLoop({
       }
     } catch (err) {
       if (running && gen === generation) {
+        const noWindow =
+          err?.code === 'CAMERA_VIEWFINDER_NO_WINDOW' ||
+          err?.code === 'VIEW_CLOSED' ||
+          err?.code === 'APP_VIEW_CLOSED';
+        if (noWindow) {
+          running = false;
+          clearScheduled();
+          return;
+        }
         const closed =
           err?.code === 'camera_viewfinder_closed' ||
           /camera_viewfinder_closed|viewfinder closed/i.test(String(err?.message ?? ''));
@@ -181,6 +190,15 @@ export function createPreviewLoop({
             }
           } catch (restartErr) {
             if (running && gen === generation) {
+              if (
+                restartErr?.code === 'CAMERA_VIEWFINDER_NO_WINDOW' ||
+                restartErr?.code === 'VIEW_CLOSED' ||
+                restartErr?.code === 'APP_VIEW_CLOSED'
+              ) {
+                running = false;
+                clearScheduled();
+                return;
+              }
               consecutiveErrors += 1;
               onError(restartErr);
               delayMs = Math.min(maxErrorBackoffMs, errorBackoffMs * (2 ** (consecutiveErrors - 1)));

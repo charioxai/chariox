@@ -450,18 +450,34 @@ function closeLightbox() {
 }
 
 function ensureViewfinderOpenAndKick() {
-  if (state.cameraState?.viewfinder_open === false) {
+  if (document.hidden) {
+    state.viewfinderPausedByHide = true;
+    previewLoop.stop();
+    return;
+  }
+  if (state.cameraState?.viewfinder_open !== true) {
     call('camera_viewfinder_start', {})
       .then((res) => {
+        if (document.hidden) {
+          state.viewfinderPausedByHide = true;
+          previewLoop.stop();
+          call('camera_viewfinder_stop', {}).catch(() => {});
+          return;
+        }
         if (res?.state) applyCameraState(res.state);
         previewLoop.resetPaintedFrame();
+        previewLoop.start();
         previewLoop.kick();
       })
       .catch(() => {
-        previewLoop.kick();
+        if (!document.hidden) {
+          previewLoop.start();
+          previewLoop.kick();
+        }
       });
     return;
   }
+  previewLoop.start();
   previewLoop.kick();
 }
 
@@ -743,6 +759,19 @@ function wireEvents() {
 
 function boot() {
   wireEvents();
+  if (document.hidden) {
+    // Row 3430: when Camera boots while put away / hidden, never start the viewfinder
+    // or preview loop until visibilitychange reveals the window.
+    state.viewfinderPausedByHide = true;
+    call('camera_status', {})
+      .then((res) => {
+        if (res?.state) applyCameraState(res.state);
+        const req = res?.view_request ?? res?.state?.view_request;
+        if (req) followViewRequest(req);
+      })
+      .catch(() => {});
+    return;
+  }
   // Ensure deferred gallery/change-feed work still starts if a slow sensor delays frame #1.
   state.changeFeedFallbackTimer = window.setTimeout(() => {
     state.changeFeedFallbackTimer = null;
@@ -755,6 +784,12 @@ function boot() {
     onState: applyCameraState,
     onViewRequest: followViewRequest,
     onReady: () => {
+      if (document.hidden) {
+        state.viewfinderPausedByHide = true;
+        previewLoop.stop();
+        call('camera_viewfinder_stop', {}).catch(() => {});
+        return;
+      }
       previewLoop.start();
     },
     onError: (err) => {

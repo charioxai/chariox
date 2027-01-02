@@ -32,10 +32,11 @@ import {
 export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, call, timeoutMs = 10000, confirmLeave = null, onContentReady = null, onUserActivity = null }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
   const isBuiltIn = Array.isArray(allowedOrigins);
-  // The latest theme travels with every attach, so a reloaded host starts in the current theme, not the first one.
+  // The latest theme and visibility travel with every attach, so a reloaded host starts in the current state, not the initial defaults.
   let currentTheme = theme !== undefined && theme !== null
     ? filterThemePayload(normalizeThemePayload(theme), { builtIn: isBuiltIn })
     : null;
+  let currentVisible = true;
   // The container may sit in a window the page popped out; its messages arrive there, not here.
   const view = container.ownerDocument.defaultView;
   const url = new URL(hostUrl, view.location.href);
@@ -130,6 +131,11 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       } else {
         const deliverRecovery = async () => {
           if (closed) return;
+          if (!currentVisible) {
+            try {
+              await sendHostEvent(channel.port1, { type: VISIBILITY, visible: false });
+            } catch {}
+          }
           if (
             pendingRecoveryDraft !== null
             && (
@@ -306,7 +312,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     });
   };
 
-  const attachMessage = () => ({ type: 'chariox.app-host.attach', bundle, trust, ...(allowedOrigins ? { allowedOrigins } : {}), ...(currentTheme ? { theme: currentTheme } : {}) });
+  const attachMessage = () => ({ type: 'chariox.app-host.attach', bundle, trust, ...(allowedOrigins ? { allowedOrigins } : {}), ...(currentTheme ? { theme: currentTheme } : {}), visible: currentVisible });
 
   const onHostWindowMessage = event => {
     if (closed || event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
@@ -401,7 +407,10 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       type: DICTATION,
     }),
     navigate: ({ route, params = {} }) => send({ type: NAVIGATE, route, params }),
-    setVisible: visible => send({ type: VISIBILITY, visible: Boolean(visible) }),
+    setVisible: visible => {
+      currentVisible = Boolean(visible);
+      return send({ type: VISIBILITY, visible: currentVisible });
+    },
     sendExternalFiles: payload => {
       try {
         return send(normalizeExternalFilesPayload(payload));

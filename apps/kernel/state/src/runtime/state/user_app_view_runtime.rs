@@ -576,6 +576,21 @@ impl KernelRuntimeState {
             self.app_control()
                 .client_view_vault()
                 .close_view(owner, &installation, id, true);
+            if self
+                .app_control()
+                .should_stop_camera_viewfinder_on_view_close(owner, &installation)
+            {
+                let state = self.clone();
+                tokio::spawn(async move {
+                    let _ = state
+                        .device_services()
+                        .handle_camera_for_actor(
+                            crate::local::CameraCommand::StopViewfinder {},
+                            "ui",
+                        )
+                        .await;
+                });
+            }
         }
         self.app_control().views().forget_session(id);
         self.app_control().views().keep_pumping(id);
