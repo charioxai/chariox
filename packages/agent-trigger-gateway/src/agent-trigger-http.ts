@@ -1,5 +1,5 @@
 import { parseAndValidateRequest } from "./publication-parser.js"
-import { asksPrompt, isPrefetch, PREFETCH_REFUSAL } from "./start-rule.js"
+import { asksPrompt, asksSomething, isPrefetch, PREFETCH_REFUSAL } from "./start-rule.js"
 
 /** MP-08 / MP-09 / MP-10 / MP-11: the Workflows panel's HTTP trigger options, as the kernel keeps them. */
 export type AgentHttpOptions = {
@@ -82,6 +82,12 @@ export function matchesInvocationPath(path: string, options: AgentHttpOptions): 
   const parts = (value: string) => value.split("/").filter(Boolean)
   const want = parts(invocationPath(options)), got = parts(path)
   return want.length === got.length && want.every((part, index) => part.startsWith(":") ? got[index]!.length > 0 : part === got[index])
+}
+
+/** Whether a link's origin at the page's own address is this trigger's input; the JSON parser reads only the prompt there. */
+export function declaresLinkOrigin(url: string, options: AgentHttpOptions): boolean {
+  const schema = options.input_schema as { properties?: object } | null | undefined
+  return options.parser.kind !== "json" && matchesInvocationPath("/", options) && asksSomething(url, schema?.properties)
 }
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpTriggerResponse =>

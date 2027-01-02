@@ -209,6 +209,26 @@ test("row 2000: a program without the key in the address reaches nothing and is 
     assert.equal((await f.app.inject("/local-test/none")).statusCode, 404)
   } finally { await f.app.close() }
 })
+test("a link's origin shows the page, unless the trigger declares that name as its input now", async () => {
+  const options: AgentHttpOptions = { route: "/", methods: ["GET"], parser: { kind: "query_params" }, mode: "async", input_schema: { type: "object", properties: { topic: { type: "string" } } } }
+  const f = await fixture(options)
+  const showsThePage = async (why: string) => {
+    const page = await f.app.inject("/local-test/?utm_source=share")
+    assert.equal(page.statusCode, 200, why)
+    assert.match(page.body, /id="initial-conversation"/, why)
+  }
+  try {
+    await showsThePage("not declared")
+    options.input_schema = { type: "object", properties: { utm_source: { type: "string" } } }
+    const started = await f.app.inject("/local-test/?utm_source=share")
+    assert.equal(started.statusCode, 202)
+    assert.deepEqual(f.invocations.map(input => ({ ...input as object })), [{ utm_source: "share" }])
+    options.parser = { kind: "json" }
+    await showsThePage("the JSON parser reads only the prompt of an address")
+    assert.equal(f.invocations.length, 1)
+  } finally { await f.app.close() }
+})
+
 test("MP-08/MP-10/MP-11: URL GET and POST invoke once; HEAD and prefetch do not", async () => {
   const f = await fixture()
   try {

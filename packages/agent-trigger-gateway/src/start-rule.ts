@@ -13,6 +13,9 @@ export function asksSomething(url: string, declared: object = {}): boolean {
   return [...query].some(([name, value]) => value.trim() !== "" && (Object.hasOwn(declared, name) || !LINK_ORIGIN.test(name)))
 }
 
+/** Whether the query asks for something only where the trigger declares one of its names: on its own it is a link's origin. */
+export const asksIfDeclared = (url: string): boolean => !asksSomething(url) && asksSomething(url, Object.fromEntries(queryOf(url)))
+
 /** A browser fetches the address ahead: nobody has opened it yet. */
 export function isPrefetch(request: { method: string; headers: Record<string, string | string[] | undefined> }): boolean {
   return request.method === "GET" && String(request.headers["sec-purpose"] ?? request.headers.purpose ?? "").toLowerCase().includes("prefetch")

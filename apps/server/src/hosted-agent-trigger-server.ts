@@ -2,7 +2,7 @@ import Fastify, {type FastifyRequest, type FastifyReply} from "fastify"
 import {AgentTriggerIngressClient, type AgentTriggerRelayBootstrap} from "@chariox/kernel-client/agent-trigger-ingress-client"
 import {agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
 import {cookiesWithoutVisitor} from "@chariox/agent-trigger-gateway/http-trigger"
-import {asksSomething, isPrefetch, refusePrefetch} from "@chariox/agent-trigger-gateway/start-rule"
+import {asksIfDeclared, asksSomething, isPrefetch, refusePrefetch} from "@chariox/agent-trigger-gateway/start-rule"
 import {invokeAgentTrigger, type TriggerIngressConnection} from "./hosted-agent-trigger-invoke.js"
 import type {TriggerAdmission, TriggerDeployment} from "./agent-trigger-admission.js"
 
@@ -32,11 +32,13 @@ export function buildHostedAgentTriggerServer(options: Options) {
   app.removeAllContentTypeParsers()
   app.addContentTypeParser("*", {parseAs: "buffer"}, (_request, body, done) => done(null, body))
   const admitted = new WeakMap<FastifyRequest, {row: TriggerDeployment; program: boolean; headers: Record<string, string>; setCookies: string[]}>()
+  // Only the kernel knows the names a trigger declares; these requests ask it, and may start the trigger.
+  const asking = new WeakSet<FastifyRequest>()
   const limits = new Map<string, {tokens: number; at: number}>()
   // HEAD and a prefetch never fire, nor does a GET of the page at the base that asks nothing; any other request may.
   const access = (request: FastifyRequest) => {
     const path = (request.params as {"*"?: string})["*"] ?? ""
-    return request.method === "HEAD" || isPrefetch(request) || (!path && request.method === "GET" && !asksSomething(request.url)) ? "read" : "operate"
+    return request.method === "HEAD" || isPrefetch(request) || (!path && request.method === "GET" && !asksSomething(request.url) && !asking.has(request)) ? "read" : "operate"
   }
   const metadata = async (request: FastifyRequest, reply: FastifyReply, thumbprint?: string): Promise<Admission | undefined> => {
     const saved = admitted.get(request)
@@ -88,7 +90,9 @@ export function buildHostedAgentTriggerServer(options: Options) {
       if (["events", "history", "resend"].includes(path)) return reply.code(410).send({error: "Runtime history uses the browser's encrypted kernel connection"})
       if (path && request.method === "HEAD") return reply.code(405).headers({"cache-control": "no-store", allow: "GET, POST"}).send()
       if (path && isPrefetch(request)) return refusePrefetch(reply)
-      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, enabled: true, takesVisitors: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, base, undefined, {scriptUrl: "/assets/agent-trigger-viewer.js", deploymentId: row.id}))
+      const showPage = () => reply.code(200).header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, enabled: true, takesVisitors: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, base, undefined, {scriptUrl: "/assets/agent-trigger-viewer.js", deploymentId: row.id}))
+      const undecided = !path && request.method === "GET" && !isPrefetch(request) && asksIfDeclared(request.url)
+      if (access(request) === "read" && !undecided) return showPage()
       const now = performance.now(), limit = limits.get(row.id) ?? {tokens: 3, at: now}
       limit.tokens = Math.min(3, limit.tokens + Math.max(0, now - limit.at) / 10_000); limit.at = now
       if (!limits.has(row.id) && limits.size >= MAX_LIMIT_BUCKETS) {
@@ -104,6 +108,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
       limits.set(row.id, limit)
       if (limit.tokens < 1) return reply.code(429).header("Retry-After", "10").send({error: "too many requests; retry shortly"})
       limit.tokens--
+      if (undecided) asking.add(request)
       return invokeAgentTrigger(request, reply, row, base, path, async (): Promise<TriggerIngressConnection> => {
         const connect = options.connect ?? AgentTriggerIngressClient.connect
         const client = await connect(row.kernelId, async thumbprint => {
@@ -113,7 +118,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
         }, publicOrigin.origin)
         try { await metadata(request, reply); return client }
         catch (error) { await client.close(); throw error }
-      }, () => admitted.get(request)?.program === true)
+      }, () => admitted.get(request)?.program === true, undecided ? () => { limit.tokens = Math.min(3, limit.tokens + 1); return showPage() } : undefined)
     },
   })
   app.setErrorHandler((error, request, reply) => {

@@ -12,8 +12,8 @@ import { AgentTriggerClient } from "./agent-trigger-client.js"
 import { installRawBodyParsers } from "./publication-raw-body-parsers.js"
 import { agentTriggerPage, agentTriggerErrorPage } from "./agent-trigger-page.js"
 import { foreignRequestReason } from "./agent-trigger-origin-guard.js"
-import { asksSomething, isPrefetch } from "./start-rule.js"
-import { invocationPath, invokeHttpTrigger, sendPageMessage, visitorCookie, visitorOfCookies, type HttpTriggerKernel, type HttpTriggerResponse } from "./agent-trigger-http.js"
+import { asksIfDeclared, asksSomething, isPrefetch } from "./start-rule.js"
+import { declaresLinkOrigin, invocationPath, invokeHttpTrigger, sendPageMessage, visitorCookie, visitorOfCookies, type HttpTriggerKernel, type HttpTriggerResponse } from "./agent-trigger-http.js"
 
 const KEY_NEEDED = "This address needs its key"
 const KEY_HINT = "Copy the full address from the agent's trigger in Chariox."
@@ -169,7 +169,8 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
   const path = invocationPath((await client.options()).options)
   // The page lives at the base; a request that asks something there, or any request at another route, is a firing.
   app.route({ method: every, url: base, exposeHeadRoute: false, handler: async (request, reply) => {
-    const read = request.method === "HEAD" || isPrefetch(request) || (request.method === "GET" && !asksSomething(request.url))
+    const read = request.method === "HEAD" || isPrefetch(request) || (request.method === "GET" && !asksSomething(request.url)
+      && !(asksIfDeclared(request.url) && declaresLinkOrigin(request.url, (await client.options()).options)))
     if (read || path !== "/") return read ? viewer(request, reply) : failure(request, reply, 404, "trigger not found")
     return invoke(request, reply)
   } })
