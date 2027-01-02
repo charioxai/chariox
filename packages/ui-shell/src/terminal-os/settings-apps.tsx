@@ -14,6 +14,8 @@ import { useAppContractUpdate } from "./data/use-app-contract-update.js"
 import { useResource } from "./data/use-resource.js"
 import { DictationMenu } from "./dictation-menu.js"
 import { InstalledAppIcon } from "./dock.js"
+import { ActionButton } from "../design-system/ActionButton.js"
+import { NavRowButton } from "../design-system/NavRowButton.js"
 import { ActionControl } from "./action-control.js"
 import { useSlowSetting } from "./choice-row.js"
 import { Icon } from "./icon.js"
@@ -89,7 +91,7 @@ function AppAgentPermissions({ navigator, kernel, installationId, name }: {
               <span className="settings-kernel-name">{agent}</span>
             </span>
             <small className="nav-row-count">{permission.decision === "always" ? appAgentPermissionsCopy.always : appAgentPermissionsCopy.deny}</small>
-            <button type="button" className="button-secondary settings-app-action" data-action="revoke-app-agent-permission" aria-label={`${appAgentPermissionsCopy.revoke} ${name} for ${agent}`} onClick={() => { void revoke(permission.agentId) }}>{appAgentPermissionsCopy.revoke}</button>
+            <ActionButton kind="secondary" className="settings-app-action" data-action="revoke-app-agent-permission" aria-label={`${appAgentPermissionsCopy.revoke} ${name} for ${agent}`} onClick={() => { void revoke(permission.agentId) }}>{appAgentPermissionsCopy.revoke}</ActionButton>
           </div>
         )
       })}
@@ -161,14 +163,14 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
     </span>
     {hasRules && !app.admissionPaused && !needsUpdate ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
     {hasRules || canUpdate || canOpen || canUninstall ? <span className="status-row-actions">
-      {hasRules ? <button type="button" className="button-secondary settings-app-action" data-action="app-agent-rules" aria-haspopup="dialog" aria-label={`What agents may do in ${name}`} onClick={() => setRulesOpen(true)}>Agents</button> : null}
-      {canUpdate ? <button type="button" className="button-secondary settings-app-action" data-action="update-installed-app" disabled={updating} aria-label={`Update ${name}`} onClick={appUpdate.startUpdate}>{updating ? "Updating…" : "Update"}</button> : null}
-      {canOpen ? <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button> : null}
-      {hasMoreMenu ? <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
-        : canUninstall ? <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button> : null}
+      {hasRules ? <ActionButton kind="secondary" className="settings-app-action" data-action="app-agent-rules" aria-haspopup="dialog" aria-label={`What agents may do in ${name}`} onClick={() => setRulesOpen(true)}>Agents</ActionButton> : null}
+      {canUpdate ? <ActionButton kind="secondary" className="settings-app-action" data-action="update-installed-app" disabled={updating} aria-label={`Update ${name}`} onClick={appUpdate.startUpdate}>{updating ? "Updating…" : "Update"}</ActionButton> : null}
+      {canOpen ? <ActionButton kind="secondary" className="settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</ActionButton> : null}
+      {hasMoreMenu ? <ActionButton ref={moreRef} kind="secondary" className="settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></ActionButton>
+        : canUninstall ? <ActionButton kind="danger" className="settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</ActionButton> : null}
       {menuOpen && moreRef.current ? (
         <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
-          <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
+          <NavRowButton className="nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></NavRowButton>
         </DictationMenu>
       ) : null}
     </span> : null}
@@ -229,7 +231,7 @@ const BrowserVideoSetting = memo(function BrowserVideoSetting({ kernel, service 
         <div className="status-row settings-kernel settings-kernel-management-row" role="alert" data-setting-error="browser-h264">
           <span className="settings-kernel-name">H.264 video</span>
           <small className="nav-row-count">Could not load H.264 video setting.</small>
-          <button type="button" className="button-secondary settings-app-action" data-action="retry-browser-h264" onClick={retry}>Try again</button>
+          <ActionButton kind="secondary" className="settings-app-action" data-action="retry-browser-h264" onClick={retry}>Try again</ActionButton>
         </div>
       ) : (
         <div className="notification-exit-switch device-switch-row">
@@ -328,7 +330,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                     <span className="settings-kernel-name">Browser</span>
                   </span>
                   <small className="nav-row-count" data-settings-app-state data-deferred-loading={state === undefined && sitesStatus === "loading" ? "true" : undefined}>{browserStateLabel(state, sitesStatus, sitesSlow)}</small>
-                  <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</button></ActionControl>
+                  <ActionControl action="settings.restart_browser"><ActionButton kind="secondary" className="settings-app-action" data-action="restart-browser" disabled={action.busy} aria-label={action.ariaLabel} onClick={() => { void runBrowserAction(kernel, action.mode).catch(() => {}) }}>{action.label}</ActionButton></ActionControl>
                 </div>
                 {supportsSites ? (
                   <div
@@ -347,7 +349,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                       : sitesState.status === "error" ? (
                         <div className="status-row settings-kernel settings-kernel-management-row">
                           <small className="nav-row-count" data-signed-in-sites-error>Could not load signed-in sites.</small>
-                          <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="refresh-signed-in-sites" onClick={() => { void refresh(kernel.id) }}>Retry</button></ActionControl>
+                          <ActionControl action="settings.restart_browser"><ActionButton kind="secondary" className="settings-app-action" data-action="refresh-signed-in-sites" onClick={() => { void refresh(kernel.id) }}>Retry</ActionButton></ActionControl>
                         </div>
                       ) : sitesState.sites.length === 0 ? <small className="nav-row-count" data-signed-in-sites-empty>No signed-in sites.</small>
                       : sitesState.sites.map(entry => {
@@ -355,7 +357,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
                         return (
                           <div key={entry.site} className="status-row settings-kernel settings-kernel-management-row" data-signed-in-site={entry.site}>
                             <span className="settings-kernel-name">{entry.site}</span>
-                            <ActionControl action="settings.restart_browser"><button type="button" className="button-secondary settings-app-action" data-action="sign-out-site" disabled={busy} aria-label={`Sign out of ${entry.site}`} onClick={() => { void signOut(kernel.id, entry.site) }}>{busy ? "Signing out…" : "Sign out"}</button></ActionControl>
+                            <ActionControl action="settings.restart_browser"><ActionButton kind="secondary" className="settings-app-action" data-action="sign-out-site" disabled={busy} aria-label={`Sign out of ${entry.site}`} onClick={() => { void signOut(kernel.id, entry.site) }}>{busy ? "Signing out…" : "Sign out"}</ActionButton></ActionControl>
                           </div>
                         )
                       })}

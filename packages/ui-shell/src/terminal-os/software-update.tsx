@@ -9,6 +9,7 @@
 import { MenuChoice } from "../design-system/MenuChoice.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionButton } from "../design-system/ActionButton.js"
+import { OpenArea } from "../design-system/OpenArea.js"
 import { memo, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
@@ -115,15 +116,14 @@ const CopyManualCommandButton = memo(function CopyManualCommandButton({
     }, error => { reportUiError("software-update.copy", error) })
   }
   return (
-    <button
-      type="button"
+    <ToolbarButton
       className={className}
       data-action="copy-manual-update"
-      aria-label={`Copy update command for ${name}`}
+      label={`Copy update command for ${name}`}
       onClick={copy}
     >
       {copied ? "Copied" : "Copy command"}
-    </button>
+    </ToolbarButton>
   )
 })
 
@@ -199,25 +199,23 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
         <div className="software-update-actions">
           {rowMenu}
           {ownMachinesCount > 1 ? (
-            <button
-              type="button"
+            <OpenArea
               className="apply-to-all-machines software-update-inline-all"
               data-action="update-component-all-machines"
               disabled={allForComponent.length === 0}
               onClick={() => apply(allForComponent)}
             >
               Update on all machines
-            </button>
+            </OpenArea>
           ) : null}
-          <button
-            type="button"
-            className={buttonClass}
+          <ActionButton
+            kind={primary ? "inverted" : "secondary"}
             data-action="retry-component-update"
             aria-label={`Update ${name} again`}
             onClick={() => apply([line])}
           >
             Retry
-          </button>
+          </ActionButton>
         </div>
       )
     }
@@ -226,25 +224,23 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
         <div className="software-update-actions">
           {rowMenu}
           {ownMachinesCount > 1 ? (
-            <button
-              type="button"
+            <OpenArea
               className="apply-to-all-machines software-update-inline-all"
               data-action="update-component-all-machines"
               disabled={allForComponent.length === 0}
               onClick={() => apply(allForComponent)}
             >
               Update on all machines
-            </button>
+            </OpenArea>
           ) : null}
-          <button
-            type="button"
-            className={buttonClass}
+          <ActionButton
+            kind={primary ? "inverted" : "secondary"}
             data-action="update-component"
             aria-label={`Update ${name}`}
             onClick={() => apply([line])}
           >
             Update
-          </button>
+          </ActionButton>
         </div>
       )
     }
@@ -347,15 +343,14 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                     {/* A machine that can no longer save lists a skipped Chariox too, so skipping it is not offered. */}
                     {charioxLine.entry.availableVersion && !notSaving ? <UpdateRowMenu line={charioxLine} onSkip={() => skip(charioxLine)} /> : null}
                     {charioxHasPrimary && ownMachinesCount > 1 ? (
-                      <button
-                        type="button"
+                      <OpenArea
                         className="apply-to-all-machines software-update-inline-all"
                         data-action="update-component-all-machines"
                         disabled={charioxAllMachines.length === 0}
                         onClick={() => apply(charioxAllMachines)}
                       >
                         Update on all machines
-                      </button>
+                      </OpenArea>
                     ) : null}
                     {charioxHasPrimary ? (
                       <ActionButton
@@ -397,26 +392,24 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                   action={providerLines.some(line => updatable(line.entry)) ? (
                     <div className="software-update-actions">
                       {ownMachinesCount > 1 ? (
-                        <button
-                          type="button"
+                        <OpenArea
                           className="apply-to-all-machines software-update-inline-all"
                           data-action="update-all-machines"
                           disabled={providerAllMachinesWaiting.length === 0}
                           onClick={() => apply(providerAllMachinesWaiting)}
                         >
                           Update all machines
-                        </button>
+                        </OpenArea>
                       ) : null}
-                      <button
-                        type="button"
-                        className={charioxHasPrimary ? "button-secondary" : "button-inverted"}
+                      <ActionButton
+                        kind={charioxHasPrimary ? "secondary" : "inverted"}
                         data-action="update-all-components"
                         disabled={providerAutoWaiting.length === 0}
                         onClick={() => apply(providerAutoWaiting)}
                       >
                         <Icon name="download" />
                         <span>Update all</span>
-                      </button>
+                      </ActionButton>
                     </div>
                   ) : undefined}
                   className="settings-kernel-management-row software-update-row software-update-summary"
