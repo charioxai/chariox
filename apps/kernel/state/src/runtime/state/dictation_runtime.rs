@@ -496,21 +496,19 @@ impl KernelRuntimeState {
                 () = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
             }
         }
-        if self.owned.dictation.better_is_ready()
-            && !self.owned.dictation.better_is_chosen()
-            && !calls.call_open()
-            && device.speech_rest_when_kept(false) == crate::speech_rest::Rest::Kept
-        {
-            let dictation = Arc::clone(&self.owned.dictation);
-            let _ = tokio::task::spawn_blocking(move || dictation.let_better_work()).await;
-        }
         loop {
-            if self.owned.dictation.better_is_chosen()
-                && !self.owned.dictation.better_is_loaded()
-                && !calls.call_open()
+            if !calls.call_open()
                 && device.speech_rest_when_kept(false) == crate::speech_rest::Rest::Kept
             {
-                self.owned.dictation.warm_better_in_background();
+                if self.owned.dictation.better_needs_takeover() {
+                    let dictation = Arc::clone(&self.owned.dictation);
+                    let _ = tokio::task::spawn_blocking(move || dictation.let_better_work()).await;
+                }
+                if self.owned.dictation.better_is_chosen()
+                    && !self.owned.dictation.better_is_loaded()
+                {
+                    self.owned.dictation.warm_better_in_background();
+                }
             }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }

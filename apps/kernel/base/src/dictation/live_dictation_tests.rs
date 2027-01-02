@@ -2378,10 +2378,171 @@ async fn row3142_review_p2_cold_or_low_ram_partial_and_prewarm_and_transfer_and_
     let res2 = service.transcribe(OWNER, "u2", None).await.unwrap();
     assert!(matches!(res2, DictationResult::Transcript { text, .. } if text == "small words"));
 
-    // P2 #5: failed smoke check calls release() on the better engine.
+    // P2 #5: failed smoke check calls release() on the better engine and stops retries.
     service.set_memory_allows_preload(Arc::new(|| true));
     better_engine.fail_transcribe.store(true, Ordering::SeqCst);
     service.let_better_work();
     assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 1);
     assert!(better_engine.release_calls.load(Ordering::SeqCst) >= 1);
+    assert!(
+        !service.better_needs_takeover(),
+        "failed smoke test must prevent repeated takeover retries"
+    );
+}
+
+#[tokio::test]
+async fn row3142_review_p2_slow_small_skips_partial_and_transient_pressure_retries_takeover() {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FastBetter {
+        loaded: AtomicBool,
+        transcribe_calls: AtomicUsize,
+    }
+    impl SpeechEngine for FastBetter {
+        fn is_loaded(&self) -> bool {
+            self.loaded.load(Ordering::SeqCst)
+        }
+        fn supports_fast_partials(&self) -> bool {
+            true
+        }
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+            self.loaded.store(true, Ordering::SeqCst);
+            Ok(Transcription {
+                text: "better".into(),
+                language: languages.label(),
+            })
+        }
+        fn release(&self) {
+            self.loaded.store(false, Ordering::SeqCst);
+        }
+    }
+    struct SlowSmall {
+        transcribe_calls: AtomicUsize,
+    }
+    impl SpeechEngine for SlowSmall {
+        fn supports_fast_partials(&self) -> bool {
+            false
+        }
+        fn transcribe(
+            &self,
+            _model: &Path,
+            _samples: &[f32],
+            languages: &RecognitionLanguages,
+        ) -> Result<Transcription, String> {
+            self.transcribe_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Transcription {
+                text: "small".into(),
+                language: languages.label(),
+            })
+        }
+        fn release(&self) {}
+    }
+
+    let dir = TestTempDir::new("chariox-r3142-review-p2-slow-small");
+    let small_spec = ModelSpec {
+        id: "small.bin".into(),
+        file_name: "small.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 5,
+    };
+    let better_spec = ModelSpec {
+        id: "better.bin".into(),
+        file_name: "better.bin".into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: 6,
+    };
+    std::fs::write(small_spec.path(dir.path()), b"small").unwrap();
+    std::fs::write(better_spec.path(dir.path()), b"better").unwrap();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        br#"{"service":"local","small_model":true}"#,
+    )
+    .unwrap();
+
+    let small_engine = Arc::new(SlowSmall {
+        transcribe_calls: AtomicUsize::new(0),
+    });
+    let better_engine = Arc::new(FastBetter {
+        loaded: AtomicBool::new(false),
+        transcribe_calls: AtomicUsize::new(0),
+    });
+    let service = DictationService::with_models(
+        dir.path().to_path_buf(),
+        small_spec,
+        small_engine.clone(),
+        Some(crate::dictation::models::Better::with_parts(
+            better_spec,
+            better_engine.clone(),
+            dir.path().join("lib"),
+            Vec::new(),
+        )),
+    );
+
+    // Transient low-memory skip keeps better_needs_takeover() == true so the loop retries later.
+    service.set_memory_allows_preload(Arc::new(|| false));
+    assert!(service.better_needs_takeover());
+    service.let_better_work();
+    assert!(!service.better_is_chosen());
+    assert!(
+        service.better_needs_takeover(),
+        "transient memory skip must keep takeover pending for loop retry"
+    );
+
+    // Pressure clears -> retry succeeds and activates better.
+    service.set_memory_allows_preload(Arc::new(|| true));
+    service.let_better_work();
+    assert!(service.better_is_chosen());
+    assert!(!service.better_needs_takeover());
+
+    // Unload better + drop memory below floor -> upload falls back to SlowSmall, whose
+    // supports_fast_partials() is false, so TranscribePartial must return unsupported without
+    // running SlowSmall or FastBetter.
+    better_engine.release();
+    service.set_memory_allows_preload(Arc::new(|| false));
+    let pcm: Vec<u8> = (0..16_000)
+        .flat_map(|i| {
+            let sample = if i % 40 < 20 { 6000i16 } else { -6000i16 };
+            sample.to_le_bytes()
+        })
+        .collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
+    service
+        .handle(
+            OWNER,
+            DictationCommand::AppendAudio {
+                upload_id: "slow-small-u1".into(),
+                offset: 0,
+                pcm_base64: b64,
+            },
+        )
+        .await
+        .unwrap();
+    let partial_err = service
+        .handle(
+            OWNER,
+            DictationCommand::TranscribePartial {
+                upload_id: "slow-small-u1".into(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        partial_err
+            .to_string()
+            .contains("dictation_partial_unsupported")
+            || partial_err.to_string().contains("too slow"),
+        "expected dictation_partial_unsupported, got {partial_err}"
+    );
+    assert_eq!(small_engine.transcribe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(better_engine.transcribe_calls.load(Ordering::SeqCst), 1);
 }

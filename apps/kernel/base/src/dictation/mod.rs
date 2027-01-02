@@ -192,6 +192,9 @@ pub struct DictationService {
     rest: Arc<crate::speech_rest::ModelRest>,
     /// Deduplicates concurrent background warm-loads of the better model.
     better_warming: Arc<AtomicBool>,
+    /// Set when the better model's one-shot smoke check actually returned an error, so the
+    /// background loop retries transient pressure skips without repeating a broken model.
+    better_smoke_failed: AtomicBool,
     /// Memory availability gate for pre-loading the better model (>= 1.5 GB left after load).
     memory_allows_preload: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
@@ -276,6 +279,7 @@ impl DictationService {
             model_use: Arc::new(AtomicU64::new(0)),
             rest: Arc::default(),
             better_warming: Arc::new(AtomicBool::new(false)),
+            better_smoke_failed: AtomicBool::new(false),
             memory_allows_preload: Mutex::new(Arc::new(crate::speech_rest::can_preload_better)),
         })
     }
@@ -313,6 +317,7 @@ impl DictationService {
         let count = removed.len();
         for (owner, upload_id) in removed {
             inner.partials.clear(&owner, &upload_id);
+            inner.upload_use_better.remove(&(owner, upload_id));
         }
         count
     }
@@ -590,6 +595,19 @@ impl DictationService {
     /// verifying it can transcribe once on this device, and only if the person has not explicitly
     /// chosen the small model or an unsupported language meanwhile. Old remote service marks
     /// without an origin (`service_origin.is_none()`) switch to Local once the better model works.
+    /// Whether the better model is downloaded on disk, not yet active, not explicitly opted out,
+    /// and has not failed its smoke check (so transient boot/download pressure should retry).
+    pub fn better_needs_takeover(&self) -> bool {
+        if !self.better_is_ready()
+            || self.better_is_chosen()
+            || self.better_smoke_failed.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let inner = self.lock();
+        !inner.settings.small_model_explicit && models::better_knows(&inner.settings.recognition)
+    }
+
     pub fn let_better_work(&self) {
         let Some(better) = &self.better else {
             return;
@@ -615,9 +633,11 @@ impl DictationService {
                 %error,
                 "the better speech model did not pass its first-write check; keeping the small model"
             );
+            self.better_smoke_failed.store(true, Ordering::SeqCst);
             better.model.engine.release();
             return;
         }
+        self.better_smoke_failed.store(false, Ordering::SeqCst);
         let mut inner = self.lock();
         if inner.settings.small_model_explicit || !models::better_knows(&inner.settings.recognition)
         {
@@ -1343,18 +1363,22 @@ impl DictationService {
                 true,
             )
         })?;
-        let (upload_generation, raw_pcm, language, committed_prefix) = {
+        let (upload_generation, raw_pcm, language, committed_prefix, upload_use_better) = {
             let mut inner = self.lock();
             let (generation, pcm) = inner
                 .uploads
                 .take_with_generation(owner, upload_id)
                 .map_err(audio_refusal)?;
             let committed = inner.partials.take_committed(owner, upload_id, generation);
+            let upload_use_better = inner
+                .upload_use_better
+                .remove(&(owner.to_owned(), upload_id.to_owned()));
             (
                 generation,
                 pcm,
                 languages::RecognitionLanguages::of(inner.settings.recognition.get(owner)),
                 committed,
+                upload_use_better,
             )
         };
         let filtered = pcm_override.is_some();
@@ -1554,11 +1578,7 @@ impl DictationService {
         let local_attempted_inner = local_attempted.clone();
         let fallback_reason_inner = fallback_reason_slot.clone();
         let use_better = if provider == DictationProvider::Local {
-            let chosen = self.local_model_for_upload(owner, upload_id);
-            self.lock()
-                .upload_use_better
-                .remove(&(owner.to_owned(), upload_id.to_owned()));
-            chosen
+            upload_use_better.unwrap_or_else(|| self.select_model_for_press())
         } else {
             false
         };
@@ -1790,6 +1810,7 @@ impl DictationService {
         hints: Vec<String>,
         partial_override: Option<FilteredPartialWindow>,
     ) -> Result<PartialHypothesis, DaemonError> {
+        let mut use_better = false;
         let remote_key = if provider == DictationProvider::Local {
             if !self.model_ready() {
                 return Err(refuse(
@@ -1798,7 +1819,12 @@ impl DictationService {
                     false,
                 ));
             }
-            if !self.model().engine.supports_fast_partials() {
+            use_better = self.local_model_for_upload(owner, upload_id);
+            if !self
+                .local_model_for_choice(use_better)
+                .engine
+                .supports_fast_partials()
+            {
                 return Err(refuse(
                     "dictation_partial_unsupported",
                     "Streaming partial transcription is disabled while local speech recognition is too slow for live updates.",
@@ -2117,8 +2143,6 @@ impl DictationService {
             } else {
                 (0, false, Vec::new(), piece_pcm)
             };
-        let use_better =
-            provider == DictationProvider::Local && self.local_model_for_upload(owner, upload_id);
         let was_loaded = if provider == DictationProvider::Local {
             self.model_use.fetch_add(1, Ordering::SeqCst);
             self.local_model_for_choice(use_better).engine.is_loaded()
@@ -2149,10 +2173,17 @@ impl DictationService {
                         });
                     }
                     Err(remote_err)
-                        if fallback_error_code(&remote_err).is_some()
-                            && service.model_ready()
-                            && service.model().engine.supports_fast_partials() =>
+                        if fallback_error_code(&remote_err).is_some() && service.model_ready() =>
                     {
+                        let fallback_use_better = service.select_model_for_press();
+                        if !service
+                            .local_model_for_choice(fallback_use_better)
+                            .engine
+                            .supports_fast_partials()
+                        {
+                            return Err(remote_err);
+                        }
+                        use_better = fallback_use_better;
                         local_fallback_inner.store(true, Ordering::SeqCst);
                         service.model_use.fetch_add(1, Ordering::SeqCst);
                     }
