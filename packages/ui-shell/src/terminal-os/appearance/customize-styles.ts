@@ -31,6 +31,7 @@ export const customizeStyles = `
 .terminal-os .customize-save-as { gap: var(--density-gap); flex-wrap: wrap; }
 .terminal-os .customize-save-as > .ui-input { flex: 1 1 calc(var(--density-gap) * 20); min-width: 0; }
 .terminal-os .customize-save-as > .dialog-actions { margin: 0; padding-top: 0; gap: var(--density-pad-block); }
+.terminal-os [data-customize-tree] .nav-row-count { font-variant-numeric: tabular-nums; }
 .terminal-os [data-customize-tree] .nav-row-action:hover .nav-row-count, .terminal-os [data-customize-tree] .nav-row-action:focus-within .nav-row-count { opacity: 1; }
 @media (max-width: 700px) {
   .terminal-os .customize-page .customize-title { grid-template-columns: minmax(0, 1fr) auto 4.5rem; column-gap: var(--density-gap); grid-template-rows: var(--touch-target); min-height: var(--touch-target); padding: 0 var(--density-pad-inline); border: 0; background: transparent; }
