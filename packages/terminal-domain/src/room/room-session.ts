@@ -115,7 +115,7 @@ export interface RoomSession {
   readImage(agentId: string, reference: string): Promise<RoomImage>
   readVisual(agentId: string, reference: string): Promise<RoomVisual>
   /** An upward gesture at the top can ask for the page after the one still arriving. */
-  pageOlder(agentId: string, trigger?: "boundary"): Promise<void>
+  pageOlder(agentId: string, trigger?: "boundary" | "ahead"): Promise<void>
   /** A pane whose reader has left the end holds the loaded turns: however many new ones begin while the page is away, those read stay. Call the result when the reader is back at the end or the pane goes. */
   holdPlace(agentId: string): () => void
   /** A window holds a lease for its visible sub-agent transcripts; all windows' requested agents stay followed until their last lease leaves. */
@@ -1210,8 +1210,25 @@ export function startRoomSession(deps: {
     const epoch = generation
     updateTranscript(agentId, { paging: true, error: null })
     try {
-      const response = await link.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], 4, before.cursor, memberAgentIds.has(agentId)))
-      if (current(epoch)) merge(parseSessionHistoryOutlineResponse(response), [agentId], "older")
+      // A kernel page holds at most 20 prompts. Group a short run of outlines into one
+      // prepend so a fast reader does not have to wait for layout after every request.
+      const pages: SessionHistoryOutlineAgent[] = []
+      let cursor = before.cursor
+      const count = trigger === "ahead" ? 4 : 1
+      for (let i = 0; i < count; i++) {
+        const response = await link.send<Record<string, unknown>>(getSessionHistoryOutlineRequest(deps.roomId, [agentId], trigger ? 20 : 4, cursor, trigger !== "ahead" && memberAgentIds.has(agentId)))
+        if (!current(epoch) || state.get().transcripts[agentId]?.cursor?.before_sequence !== before.cursor.before_sequence) return
+        const part = parseSessionHistoryOutlineResponse(response).agents?.find(agent => agent.agent_id === agentId)
+        if (!part || (part.next_cursor && part.next_cursor.before_sequence >= cursor.before_sequence)) throw new Error("The earlier history did not advance. Retry loading it.")
+        pages.unshift(part)
+        if (!part.next_cursor) break
+        cursor = part.next_cursor
+      }
+      const page = pages[0]!
+      merge({ agents: [pages.length === 1 ? page : {
+        ...page, turns: pages.flatMap(part => part.turns ?? []), notices: pages.flatMap(part => part.notices ?? []),
+        prefetched_blobs: pages.flatMap(part => part.prefetched_blobs ?? []),
+      }] }, [agentId], "older")
     } catch (error) {
       if (current(epoch)) {
         queuedOlder.delete(agentId)
@@ -1221,7 +1238,7 @@ export function startRoomSession(deps: {
       if (current(epoch)) {
         const again = queuedOlder.delete(agentId)
         updateTranscript(agentId, { paging: false })
-        if (again) void pageOlder(agentId)
+        if (again) void pageOlder(agentId, "ahead")
       }
     }
   }

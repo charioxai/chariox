@@ -665,7 +665,7 @@ test("row 2815: the rest of an answer drawn below the reader leaves the page whe
     function Harness({ whole }: { readonly whole: boolean }) {
       const area = useRef<HTMLDivElement | null>(null)
       const follow = usePaneScroll(area, whole ? `whole-${rest}` : "cut", "t-1", false)
-      return <div className="agent-terminal ap" data-long-answers {...follow.events} ref={node => {
+      return <div className="agent-terminal ap" data-pane-anchor {...follow.events} ref={node => {
         area.current = node
         if (!node) return
         Object.defineProperty(node, "clientWidth", { configurable: true, get: () => 390 })
@@ -748,7 +748,7 @@ test("row 2815: prepending stored answers keeps the prompt in place before the n
     // Paging history leaves the latest output revision unchanged.
     const follow = usePaneScroll(area, "same", "current", false)
     const top = () => (older ? height : 0) - scrollTop
-    return <div data-long-answers {...follow.events} ref={node => {
+    return <div data-pane-anchor {...follow.events} ref={node => {
       area.current = node
       if (!node) return
       Object.defineProperties(node, {
@@ -784,4 +784,41 @@ test("row 2815: prepending stored answers keeps the prompt in place before the n
   height += 400
   await act(async () => { notify() })
   assert.equal(prompt.getBoundingClientRect().top, 4)
+})
+
+test("reading upward asks for history before the first scroll or previous prompt reaches the edge", async t => {
+  const view = document.defaultView!
+  const hidden = Object.getOwnPropertyDescriptor(document, "hidden")
+  Object.defineProperty(document, "hidden", { configurable: true, value: false })
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    container.remove()
+    if (hidden) Object.defineProperty(document, "hidden", hidden)
+    else Reflect.deleteProperty(document, "hidden")
+  })
+  installFrameStub(t)
+  let requests = 0
+  function History() {
+    const area = useRef<HTMLDivElement | null>(null)
+    const follow = usePaneScroll(area, "same", "last", false, "same", false, () => { requests++ })
+    return <><div {...follow.events} ref={area} /><button onClick={follow.previousPrompt}>Previous prompt</button></>
+  }
+  await act(async () => root.render(<History />))
+  const pane = container.firstElementChild as HTMLElement
+  let behavior: ScrollBehavior | undefined
+  Object.defineProperties(pane, { scrollHeight: { value: 5000 }, clientHeight: { value: 600 }, scrollTo: { value: (options: ScrollToOptions) => { behavior = options.behavior } } })
+  pane.scrollTop = 3200
+  const wheel = (deltaY: number) => pane.dispatchEvent(new view.WheelEvent("wheel", { bubbles: true, deltaY }))
+  await act(async () => { wheel(120) })
+  assert.equal(requests, 0)
+  await act(async () => { wheel(-120) })
+  assert.equal(requests, 1, "wheel before the browser scrolls")
+  await act(async () => container.querySelector("button")!.click())
+  assert.equal(requests, 2, "previous prompt")
+  assert.equal(behavior, "instant", "the next press starts at the previous destination")
+  await act(async () => { pane.dispatchEvent(new view.KeyboardEvent("keydown", { bubbles: true, key: "PageUp" })) })
+  assert.equal(requests, 3, "PageUp")
 })
