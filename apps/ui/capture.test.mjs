@@ -97,14 +97,22 @@ async function stillScreen(page) {
 
 async function wear(page, id) {
   if (id !== await page.evaluate(() => document.querySelector("[data-look]").dataset.look)) {
-    const wallpaper = page.waitForResponse(response => response.url().endsWith("/" + landscapeAssets(id, false).full))
-    await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
-    await page.evaluate(id => shell.paintTheme(document.querySelector("[data-look]"), id), id)
+    const expectedAsset = landscapeAssets(id, false).full
+    const wallpaper = page.waitForResponse(response => response.url().endsWith("/" + expectedAsset))
+    await loadModules(page, 'export { builtInLook, lookStorageKey, lookStorageName } from "@chariox/terminal-os-model"')
+    await page.evaluate(id => {
+      localStorage.setItem(shell.lookStorageName, shell.lookStorageKey.serialize(shell.builtInLook(id)))
+      window.dispatchEvent(new StorageEvent("storage", { key: shell.lookStorageName }))
+    }, id)
     await wallpaper
-    // The preview (160 pixels wide) stays on screen, at rest, until the full file is decoded. waitForFunction would take an async check's promise for a yes.
+    await page.waitForFunction(target => document.querySelector("[data-look]")?.dataset.look === target, id)
+    // Verify the committed wallpaper is the full crop (not a low-res preview), whether served directly or from a blob URL.
     const shownWidth = () => page.evaluate(async () => {
-      const url = document.querySelector("[data-look]").style.getPropertyValue("--landscape").slice(5, -2), image = new Image()
-      if (!url.startsWith("blob:")) return 0
+      const raw = document.querySelector("[data-look]").style.getPropertyValue("--landscape").trim()
+      const match = /url\(["']?([^"')]+)["']?\)/.exec(raw)
+      const url = match?.[1] ?? ""
+      if (!url) return 0
+      const image = new Image()
       await new Promise(done => { image.onload = image.onerror = done; image.src = url })
       return image.naturalWidth
     })

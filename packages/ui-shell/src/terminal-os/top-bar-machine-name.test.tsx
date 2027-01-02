@@ -359,17 +359,25 @@ test("row 3006: system bar clock stays one line at 1440/1066/768 (with Instrumen
   assert.ok(tight.clockHeight <= tight.em * 1.7, `clock stays one line tall when squeezed at 520: ${JSON.stringify(tight)}`)
   assert.ok(tight.clockTop > tight.barTop + 2 && tight.clockBottom < tight.barBottom - 2, `clock stays comfortably centered inside bar at 520: ${JSON.stringify(tight)}`)
 
-  // 3. When .system-providers is non-empty, both dividers around it are shown (separating Desks | Providers | Pin).
+  // 3. When .system-providers is non-empty, both dividers around it are shown (separating Desks | Providers | Pin),
+  //    and changing Machine chip width never shifts the provider usage icons.
   await tab.setViewportSize({ width: 1440, height: 800 })
   const withProviders = await tab.evaluate(() => {
-    const providers = document.querySelector<HTMLElement>(".system-bar .system-providers")!
-    const slot = document.createElement("span")
-    slot.className = "provider-slot"
-    slot.innerHTML = '<button type="button" class="bar-button provider-button" aria-label="Claude usage">C</button>'
-    providers.appendChild(slot)
     const bar = document.querySelector<HTMLElement>(".system-bar")!
+    const providers = bar.querySelector<HTMLElement>(".system-providers")!
+    for (const label of ["Claude", "Codex", "OpenCode"]) {
+      const slot = document.createElement("span")
+      slot.className = "provider-slot"
+      slot.innerHTML = `<button type="button" class="bar-button provider-button" aria-label="${label} usage">${label[0]}</button>`
+      providers.appendChild(slot)
+    }
     const desks = bar.querySelector<HTMLElement>(".desks-button")!
     const pin = bar.querySelector<HTMLElement>(".topbar-pin")!
+    const chip = bar.querySelector<HTMLElement>("[data-machine-chip]")!
+    const beforeProvidersLeft = providers.getBoundingClientRect().left
+    // Mutate Machine chip text to a much longer name and confirm usage signs stay put (0 px shift).
+    chip.textContent = "very-long-production-machine-name-eu-west-01 (7C41)"
+    const afterProvidersLeft = providers.getBoundingClientRect().left
     const visibleBetween = [...bar.querySelectorAll<HTMLElement>(".system-divider")].filter(el => {
       const style = getComputedStyle(el)
       const r = el.getBoundingClientRect()
@@ -378,11 +386,13 @@ test("row 3006: system bar clock stays one line at 1440/1066/768 (with Instrumen
     return {
       providersDisplay: getComputedStyle(providers).display,
       dividersBetweenDesksAndPin: visibleBetween.length,
+      providersShift: Math.round((afterProvidersLeft - beforeProvidersLeft) * 10) / 10,
     }
   })
   await tab.close()
   assert.notEqual(withProviders.providersDisplay, "none")
   assert.equal(withProviders.dividersBetweenDesksAndPin, 2, `non-empty provider group keeps both dividers: ${JSON.stringify(withProviders)}`)
+  assert.equal(withProviders.providersShift, 0, `Machine chip width change must not shift provider usage signs: ${JSON.stringify(withProviders)}`)
 })
 
 test("row 3006 follow-up: phone top bar keeps buttons steady on screen across 320/360/390/430 when title grows long, cutting title and keeping distinguishing machine end", async t => {

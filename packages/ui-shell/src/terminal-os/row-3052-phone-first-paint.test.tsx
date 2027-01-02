@@ -6,11 +6,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { openOrRevealRoomWindow } from "@chariox/terminal-os-model"
+import { builtInLook, lookStorageKey, lookStorageName, openOrRevealRoomWindow } from "@chariox/terminal-os-model"
 import { ensureHeadStyle } from "./head-style.js"
 import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { phoneShellStyles } from "./phone-shell-styles.js"
-import { arrangement, mount } from "./shell-test-support.js"
+import { arrangement, memoryStorage, mount } from "./shell-test-support.js"
+
+const storedLookStorage = () => {
+  const storage = memoryStorage()
+  storage.local.setItem(lookStorageName, lookStorageKey.serialize(builtInLook("original")))
+  return storage
+}
 
 test("Row 3052: cold 390px phone start reveals ONLY after phone-shell, phone-prompt, and PhoneBar are mounted (never flashes wide layout)", async t => {
   let snapshotAtReveal: {
@@ -23,6 +29,7 @@ test("Row 3052: cold 390px phone start reveals ONLY after phone-shell, phone-pro
 
   await mount(t, {
     compact: true,
+    storage: storedLookStorage(),
     beforeStart({ doc }) {
       doc.documentElement.dataset.terminalBoot = "pending"
       const placeholder = doc.createElement("div")
@@ -69,6 +76,7 @@ test("Row 3052: phone reload with an open Room reveals only once RoomWindow is a
 
   await mount(t, {
     compact: true,
+    storage: storedLookStorage(),
     shell: shellWithRoom,
     beforeStart({ doc }) {
       doc.documentElement.dataset.terminalBoot = "pending"
@@ -108,6 +116,7 @@ test("Row 3052: desktop 768px reveals immediately without waiting on phone chunk
   let isCompact = false
   const shell = await mount(t, {
     compact: false,
+    storage: storedLookStorage(),
     beforeStart({ doc }) {
       doc.documentElement.dataset.terminalBoot = "pending"
       const view = doc.defaultView!

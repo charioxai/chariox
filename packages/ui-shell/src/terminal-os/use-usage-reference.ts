@@ -119,6 +119,21 @@ export function useProviderUsageSummaries(state?: ProviderUsageStateStore): Prov
   return useSyncExternalStore(store.subscribe, () => store.get().accountSummaries)
 }
 
+const noopSubscribe = () => () => {}
+
+/** Subscribes only to whether provider usage is still undecided on a fresh visit (no cached reading yet). */
+export function useProviderUsagePending(navigator: Navigator, storage: ClientStorage, principal: string | null): boolean {
+  const entry = useMemo(() => principal === null ? null : acquireProviderUsage(navigator, storage, principal), [navigator, storage, principal])
+  useEffect(() => {
+    if (!entry || principal === null) return
+    return retainProviderUsage(navigator, principal, entry)
+  }, [entry, navigator, principal])
+  return useSyncExternalStore(
+    entry ? entry.model.state.subscribe : noopSubscribe,
+    () => entry ? entry.model.state.get().pending : true,
+  )
+}
+
 export function useOptionalProviderUsage(navigator: Navigator, storage: ClientStorage, principal: string | null) {
   const entry = useMemo(() => principal === null ? null : acquireProviderUsage(navigator, storage, principal), [navigator, storage, principal])
   const state: ProviderUsageStateStore = entry ? entry.model.state : emptyProviderUsageStore

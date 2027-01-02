@@ -13,6 +13,7 @@ import {
   type RelayGrant,
 } from "@chariox/terminal-domain"
 import { cloudRelayStatusRequest } from "@chariox/kernel-client/ipc-relay-control-requests"
+import { syncPersonDocRequest } from "@chariox/kernel-client/person-doc"
 import type { CloudRelayProfile } from "@chariox/kernel-client/kernel-types"
 import { BrowserKernelClient } from "@chariox/kernel-transport/browser-kernel-client"
 import {
@@ -378,6 +379,17 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
    */
   let firstLink: ReturnType<typeof openOwnLink> | null = null
   let firstLinkTaken = false
+  // On a brand-new browser (no stored look yet), `start.ts` calls `prefetchPersonDoc()` so the standard initial
+  // SyncPersonDoc(0, []) runs over `firstLink` in parallel with CloudRelayStatus and shell loading, then hands the reply to person-doc-carrier.
+  let earlyPersonDoc: Promise<unknown> | null = null
+  const prefetchPersonDoc = (): Promise<unknown> => {
+    if (earlyPersonDoc !== null) return earlyPersonDoc
+    firstLink ??= openOwnLink()
+    const pending = firstLink.send(syncPersonDocRequest(0, []))
+    pending.catch(() => {})
+    earlyPersonDoc = pending
+    return pending
+  }
   /** The account this device is signed in to. */
   const signedInAccount = async () => {
     firstLink ??= openOwnLink()
@@ -433,11 +445,25 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     if (firstLink && linkFinished(firstLink.status())) {
       void firstLink.close().catch(() => {})
       firstLink = null
+      earlyPersonDoc = null
     }
-    return machines.useOwnLink(firstLink ??= openOwnLink())
+    const own = firstLink ??= openOwnLink()
+    if (earlyPersonDoc !== null) {
+      const baseSend = own.send.bind(own)
+      own.send = (<T,>(request: Parameters<typeof baseSend>[0]): Promise<T> => {
+        const syncReq = (request as { readonly SyncPersonDoc?: { readonly after?: unknown; readonly entries?: unknown } } | null)?.SyncPersonDoc
+        if (earlyPersonDoc !== null && syncReq && syncReq.after === 0 && Array.isArray(syncReq.entries) && syncReq.entries.length === 0) {
+          const pending = earlyPersonDoc
+          earlyPersonDoc = null
+          return pending as Promise<T>
+        }
+        return baseSend<T>(request)
+      }) as typeof own.send
+    }
+    return machines.useOwnLink(own)
   }
 
   const callScreenDrawn = (card: string, agoMs: number) => { void reportCallScreenDrawn(win.location.origin, card, agoMs) }
 
-  return { identity, directory: machines.directory, openKernelLink, display, linkCarriers, callScreenDrawn, ringingCalls: session.ringingCalls, screenLock: session.screenLock, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
+  return { identity, directory: machines.directory, openKernelLink, prefetchPersonDoc, display, linkCarriers, callScreenDrawn, ringingCalls: session.ringingCalls, screenLock: session.screenLock, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
 }

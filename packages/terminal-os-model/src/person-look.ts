@@ -10,6 +10,25 @@ import { defaultThemeId, normalizeThemeId, themeById, themeColour, themes } from
 import { services, tokenByName } from "./tokens/registry.js"
 import { resolvedTokenValue, themeDeclarations } from "./tokens/theme-document.js"
 
+export interface PersonLookBackground {
+  readonly sha256: string
+  readonly size: number
+  readonly type: string
+}
+
+const bgSha256 = /^[0-9a-f]{64}$/
+const bgImageType = /^image\/[a-z0-9][a-z0-9.+-]*$/
+
+export function isPersonLookBackground(value: unknown): value is PersonLookBackground {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  return keys.length === 3
+    && typeof record.sha256 === "string" && bgSha256.test(record.sha256)
+    && typeof record.size === "number" && Number.isSafeInteger(record.size) && record.size > 0
+    && typeof record.type === "string" && bgImageType.test(record.type)
+}
+
 export interface PersonLook {
   /** The active theme's id: a built-in theme or one of the person's own. */
   readonly theme: string
@@ -18,10 +37,13 @@ export interface PersonLook {
   readonly declarations: readonly (readonly [string, string])[]
   /** Resolved desktop, ink, muted and line colours: what the first frame paints before the shell. */
   readonly skin: readonly [string, string, string, string]
+  /** Optional content-addressed background image file of the person (`background-image` override or theme token). */
+  readonly background?: PersonLookBackground
 }
 
-/** Where the copy is kept, and the key the boot script writes when Reset look is pressed before the shell could take it. */
+/** Where the copy is kept, its owner principal, and the key the boot script writes when Reset look is pressed before the shell could take it. */
 export const lookStorageName = "chariox.os.v1.look"
+export const lookOwnerStorageName = "chariox.os.v1.look-owner"
 export const lookResetStorageName = "chariox.os.v1.look-reset"
 
 /** The built-in theme Reset look and a person without a choice fall back to, for the device's light or dark mode: the first of that base. */
@@ -65,7 +87,14 @@ export const lookStorageKey: ClientStorageKey<PersonLook> = {
     if (look.base !== "light" && look.base !== "dark") return undefined
     if (!Array.isArray(look.skin) || look.skin.length !== 4 || !look.skin.every(isText)) return undefined
     if (!Array.isArray(look.declarations) || !look.declarations.every(item => Array.isArray(item) && item.length === 2 && tokenByName(item[0]) !== undefined && isText(item[1]))) return undefined
-    return { theme: look.theme, base: look.base, declarations: look.declarations as PersonLook["declarations"], skin: look.skin as unknown as PersonLook["skin"] }
+    if (look.background !== undefined && !isPersonLookBackground(look.background)) return undefined
+    return {
+      theme: look.theme,
+      base: look.base,
+      declarations: look.declarations as PersonLook["declarations"],
+      skin: look.skin as unknown as PersonLook["skin"],
+      ...(look.background ? { background: look.background } : {}),
+    }
   },
   serialize: look => JSON.stringify(look),
 }
