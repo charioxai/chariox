@@ -33,7 +33,7 @@ export const settingsDeviceStyles = `
 .terminal-os .wifi-detail-facts { margin: 0; display: grid; gap: var(--density-pad-block); }
 .terminal-os .wifi-detail-facts > div { display: flex; justify-content: space-between; gap: var(--density-gap); padding: var(--density-pad-block) 0; border-bottom: var(--rule); }
 .terminal-os .wifi-detail-facts dt { color: var(--muted); }
-.terminal-os .wifi-detail-facts dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.terminal-os .wifi-detail-facts dd { margin: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .terminal-os .wifi-password-field-row { display: flex; align-items: center; gap: var(--density-gap); }
 .terminal-os .wifi-password-field-row > .ui-input { flex: 1 1 auto; min-width: 0; }
 .terminal-os .wifi-vault-empty { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); flex-wrap: wrap; }
