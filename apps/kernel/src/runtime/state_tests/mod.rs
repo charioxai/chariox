@@ -904,6 +904,10 @@ pub mod relay_peer_runtime_state {
     };
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
+    #[path = "move_recovery_tests.rs"]
+    pub(crate) mod move_recovery_tests;
+    #[cfg(feature = "test-group-state")]
+    #[cfg(test)]
     #[path = "stopping_worker_tests.rs"]
     pub(crate) mod stopping_worker_tests;
     #[cfg(feature = "test-group-state")]
