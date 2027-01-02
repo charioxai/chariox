@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { OpenArea } from "../../design-system/OpenArea.js"
 import { useKeptTab } from "../use-kept-tab.js"
 import { ServicePage } from "../service-inspector.js"
 // The Skills program: the skills of one Project on one kernel, in the scopes the kernel keeps them (Chariox, this Project) and the provider's own.
@@ -276,7 +277,7 @@ export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kerne
   return <div ref={root} className="vault-design skills-design" data-skills-window data-skills-ready={catalog !== null} data-skills-tab={tab} {...cachedViewMarks(cachedKind, catalog !== null || runtime === "missing")} aria-label={title}>
     <div className="view-tabs">
       <div className="skills-tablist" role="tablist" aria-label="Skills">
-        {tabs.map(([id, label]) => <ActionControl key={id} action="skills.view"><button type="button" role="tab" className="view-tab" aria-selected={tab === id} onClick={() => { setTab(id); setForm(null); management.closeDetail() }}>{label}</button></ActionControl>)}
+        {tabs.map(([id, label]) => <ActionControl key={id} action="skills.view"><OpenArea role="tab" className="view-tab" aria-selected={tab === id} onClick={() => { setTab(id); setForm(null); management.closeDetail() }}>{label}</OpenArea></ActionControl>)}
       </div>
       {catalog && tab !== "providers" ? <span className="skills-tools">
         <ActionMenu label="Add" className="button-inverted button-compact skills-add" groups={[[
