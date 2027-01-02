@@ -44,6 +44,11 @@ LOCK_POWER_WAKE_COOLDOWN_SECS = 0.25
 # A second press of the power key within this time after the first one was let go asks the phone to listen.
 TALK_SECOND_PRESS_SECS = 0.35
 TOUCH_ACTIVITY_COALESCE_SECS = 0.25
+# Row 3293: require a steady far reading after waking before near may pocket-blank,
+# and latch wake-long suppression if a faulty sensor flutters right after wake.
+PROXIMITY_MIN_FAR_SECS = 0.5
+PROXIMITY_FLUTTER_WINDOW_SECS = 2.0
+PROXIMITY_FLUTTER_THRESHOLD = 4
 
 MM = "org.freedesktop.ModemManager1"
 VOICE = MM + ".Modem.Voice"
@@ -532,6 +537,16 @@ class ScreenController:
         self._wake_touch_started_at = None
         self._cover_waiting_touch_lift = False
         self._last_locked_lit = False
+        self._proximity_last = None
+        self._proximity_far_since = None
+        self._proximity_changes = []
+        self._proximity_suppressed = False
+
+    def _reset_proximity_wake_state(self):
+        self._proximity_last = None
+        self._proximity_far_since = None
+        self._proximity_changes = []
+        self._proximity_suppressed = False
 
     def _sync_locked_lit(self):
         lit = bool(self.locked and not self.screen_off)
@@ -684,6 +699,7 @@ class ScreenController:
         self._wake_touch_started_at = None
         self._cover_waiting_touch_lift = False
         self._cancel_neutral_recover_timer()
+        self._reset_proximity_wake_state()
         self.screen_off = True
         self._sync_locked_lit()
         self._uncovered_for_call = False
@@ -712,6 +728,7 @@ class ScreenController:
         return "committed"
 
     def _wake(self, now, *, absorb_touch):
+        self._reset_proximity_wake_state()
         self.screen_off = False
         self._sync_locked_lit()
         self._pending_power_off = False
@@ -856,6 +873,7 @@ class ScreenController:
         self._lock_pending = False
         self._locked_at = now if self.locked else None
         self._lock_paint_confirmed = False
+        self._reset_proximity_wake_state()
         self._sync_locked_lit()
         if self.locked and not self.screen_off and not self.in_call:
             self._arm_idle(now)
@@ -865,6 +883,8 @@ class ScreenController:
         was_pending = self._lock_pending
         self.locked = bool(locked)
         self.pin_configured = bool(pin_configured)
+        if self.locked and not prev_locked:
+            self._reset_proximity_wake_state()
         self._sync_locked_lit()
         if self.locked and not prev_locked:
             self._cancel_unlocked_blank_timer()
@@ -1080,8 +1100,35 @@ class ScreenController:
         return None
 
     def on_proximity_changed(self, near, now):
-        """Row 3293: putting a lit locked phone into a pocket or bag blanks it immediately."""
-        if near and self.locked and not self.screen_off and not self.in_call and not self.talking and not self.page_listens:
+        """Row 3293: blank a lit locked phone only on a real steady far->near change seen after this wake."""
+        near = bool(near)
+        if self.screen_off:
+            return None
+        if self._proximity_last is not None and near == self._proximity_last:
+            return None
+        had_prev = self._proximity_last is not None
+        self._proximity_last = near
+        if had_prev:
+            cutoff = now - PROXIMITY_FLUTTER_WINDOW_SECS
+            self._proximity_changes = [t for t in self._proximity_changes if t >= cutoff]
+            self._proximity_changes.append(now)
+            if len(self._proximity_changes) >= PROXIMITY_FLUTTER_THRESHOLD:
+                self._proximity_suppressed = True
+                self._proximity_far_since = None
+                return None
+        if not near:
+            if not self._proximity_suppressed:
+                self._proximity_far_since = now
+            return None
+        far_since = self._proximity_far_since
+        self._proximity_far_since = None
+        if (
+            self._proximity_suppressed
+            or far_since is None
+            or (now - far_since) < PROXIMITY_MIN_FAR_SECS
+        ):
+            return None
+        if self.locked and not self.in_call and not self.talking and not self.page_listens:
             self._request_blank(now)
             return "pocket_blank"
         return None

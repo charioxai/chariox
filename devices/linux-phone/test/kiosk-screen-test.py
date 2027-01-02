@@ -2082,10 +2082,11 @@ class KioskScreenTests(unittest.TestCase):
         self.assertTrue(ctrl.display_off)
         self.assertEqual(events, [])
 
-        # Out of pocket (proximity far): touch wakes normally.
+        # Out of pocket (proximity far): touch wakes normally and reports far baseline.
         near = False
         self.assertEqual(ctrl.on_touch(True, 6.0), "wake")
         self.assertIsNone(ctrl.on_touch(False, 6.02))
+        self.assertIsNone(ctrl.on_proximity_changed(False, 6.05))
         self.assertFalse(ctrl.screen_off)
         self.assertEqual(ctrl.on_cover_release_timeout(6.0 + releases[-1][1]), "hide_cover")
         self.assertEqual(lit_states[-1], True)
@@ -2437,6 +2438,7 @@ class KioskScreenTests(unittest.TestCase):
         # pocket cover arrives before 4 s -> blanks AND cancels recovery cleanly!
         ctrl.on_power_key(1, 5.0)
         self.assertEqual(ctrl.on_power_key(0, 5.1), "wake")
+        self.assertIsNone(ctrl.on_proximity_changed(False, 5.15))
         t_neut = 5.1 + ks.NEUTRAL_AFTER_SECS
         self.assertEqual(ctrl.on_cover_release_timeout(t_neut), "neutral")
         self.assertTrue(ctrl.cover_neutral)
@@ -2464,6 +2466,244 @@ class KioskScreenTests(unittest.TestCase):
         self.assertTrue(ctrl.cover_visible)
         self.assertEqual(ctrl.on_touch(False, t_rel + 0.1), "hide_cover")
         self.assertFalse(ctrl.cover_visible)
+
+    def test_row3293_stuck_near_sensor_power_wakes_five_times_and_stays_usable(self):
+        # Fault 1 proof: a proximity sensor stuck at near before and during Power MUST NEVER
+        # blank the screen on Power wake; 5 times in a row, screen stays lit for its full 7 s idle time
+        # and cover lifts so swipe, PIN and emergency stay reachable. Dark-screen touch stays pocket_blocked.
+        lit_states = []
+        ctrl, _events, scheduled, releases = self._make_controller(
+            auto_commit=True,
+            is_proximity_near=lambda: True,
+            on_locked_lit_changed=lit_states.append,
+        )
+        ctrl.set_initial_lock(True, True, 0.0)
+        ctrl.on_page_shows((True, False), 0.1)
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.05), "blank")
+        self.assertTrue(ctrl.screen_off)
+
+        # Dark-screen touch while stuck near stays pocket_blocked (Power is the way out).
+        self.assertEqual(ctrl.on_touch(True, 2.0), "pocket_blocked")
+        self.assertTrue(ctrl.screen_off)
+
+        t = 10.0
+        for attempt in range(5):
+            with self.subTest(power_attempt=attempt + 1):
+                ctrl.on_power_key(1, t)
+                self.assertEqual(ctrl.on_power_key(0, t + 0.05), "wake")
+                self.assertFalse(ctrl.screen_off)
+                self.assertFalse(ctrl.display_off)
+                self.assertEqual(lit_states[-1], True)
+
+                # Sensor claims after wake and reports stuck near (even repeated updates): must NOT blank.
+                self.assertIsNone(ctrl.on_proximity_changed(True, t + 0.08))
+                self.assertIsNone(ctrl.on_proximity_changed(True, t + 0.15))
+                self.assertFalse(ctrl.screen_off)
+                self.assertFalse(ctrl.display_off)
+
+                # Cover releases normally so swipe / PIN / emergency are reachable.
+                t_visible = t + 0.05 + releases[-1][1]
+                self.assertEqual(ctrl.on_cover_release_timeout(t_visible), "hide_cover")
+                self.assertFalse(ctrl.cover_visible)
+                self.assertEqual(scheduled[-1], ("schedule", 7.0))
+
+                # Stays lit for the full normal 7 s idle time despite stuck near sensor.
+                self.assertIsNone(ctrl.on_proximity_changed(True, t_visible + 2.0))
+                self.assertIsNone(ctrl.on_idle_timeout(t_visible + 6.5))
+                self.assertFalse(ctrl.screen_off)
+
+                # Normal idle auto-off blanks at 7.0 s, ready for the next Power press.
+                self.assertEqual(ctrl.on_idle_timeout(t_visible + 7.0), "blank")
+                self.assertTrue(ctrl.screen_off)
+                t = t_visible + 10.0
+
+    def test_row3293_proximity_blanks_only_on_real_far_to_near_after_wake(self):
+        with self.subTest("far -> near after Power wake blanks"):
+            ctrl, _events, _scheduled, releases = self._make_controller(auto_commit=True)
+            ctrl.set_initial_lock(True, False, 0.0)
+            ctrl.on_page_shows((True, False), 0.1)
+            ctrl.on_power_key(1, 1.0)
+            self.assertEqual(ctrl.on_power_key(0, 1.05), "blank")
+
+            ctrl.on_power_key(1, 5.0)
+            self.assertEqual(ctrl.on_power_key(0, 5.05), "wake")
+            self.assertIsNone(ctrl.on_proximity_changed(False, 5.10))
+            self.assertEqual(ctrl.on_cover_release_timeout(5.05 + releases[-1][1]), "hide_cover")
+            self.assertFalse(ctrl.screen_off)
+            self.assertEqual(ctrl.on_proximity_changed(True, 6.0), "pocket_blank")
+            self.assertTrue(ctrl.screen_off)
+            self.assertTrue(ctrl.display_off)
+
+        with self.subTest("near -> far -> near after Power wake blanks on second near"):
+            ctrl, _events, _scheduled, releases = self._make_controller(auto_commit=True)
+            ctrl.set_initial_lock(True, False, 0.0)
+            ctrl.on_page_shows((True, False), 0.1)
+            ctrl.on_power_key(1, 1.0)
+            self.assertEqual(ctrl.on_power_key(0, 1.05), "blank")
+
+            ctrl.on_power_key(1, 5.0)
+            self.assertEqual(ctrl.on_power_key(0, 5.05), "wake")
+            # Initial near after wake must NOT blank.
+            self.assertIsNone(ctrl.on_proximity_changed(True, 5.10))
+            self.assertFalse(ctrl.screen_off)
+            self.assertEqual(ctrl.on_cover_release_timeout(5.05 + releases[-1][1]), "hide_cover")
+            # Uncovered (far) held steadily, then covered again (near) -> pocket_blank.
+            self.assertIsNone(ctrl.on_proximity_changed(False, 6.0))
+            self.assertFalse(ctrl.screen_off)
+            self.assertEqual(ctrl.on_proximity_changed(True, 6.7), "pocket_blank")
+            self.assertTrue(ctrl.screen_off)
+
+        with self.subTest("new Power wake drops old far value from prior wake"):
+            ctrl, _events, _scheduled, _releases = self._make_controller(auto_commit=True)
+            ctrl.set_initial_lock(True, False, 0.0)
+            ctrl.on_page_shows((True, False), 0.1)
+            ctrl.on_proximity_changed(False, 0.5)
+            ctrl.on_power_key(1, 1.0)
+            self.assertEqual(ctrl.on_power_key(0, 1.05), "blank")
+
+            # Sensor became near while dark; next Power wake must NOT use the old far from before blank.
+            ctrl.on_power_key(1, 5.0)
+            self.assertEqual(ctrl.on_power_key(0, 5.05), "wake")
+            self.assertIsNone(ctrl.on_proximity_changed(True, 5.10))
+            self.assertFalse(ctrl.screen_off)
+
+    def test_row3293_fluttering_proximity_sensor_after_power_stays_lit_and_usable(self):
+        # 10 changes in 2 seconds right after Power (starting from either near or far) MUST NOT
+        # blank the phone or make it unusable; suppression latches for the rest of that wake.
+        for start_near in (True, False):
+            with self.subTest(start_near=start_near):
+                ctrl, _events, scheduled, releases = self._make_controller(auto_commit=True)
+                ctrl.set_initial_lock(True, True, 0.0)
+                ctrl.on_page_shows((True, False), 0.1)
+                ctrl.on_power_key(1, 1.0)
+                self.assertEqual(ctrl.on_power_key(0, 1.05), "blank")
+
+                ctrl.on_power_key(1, 10.0)
+                self.assertEqual(ctrl.on_power_key(0, 10.05), "wake")
+                t_visible = 10.05 + releases[-1][1]
+
+                # Deliver initial reading + 10 flips over 2.0 s (every 0.2 s).
+                state = start_near
+                self.assertIsNone(ctrl.on_proximity_changed(state, 10.06))
+                for step in range(1, 11):
+                    state = not state
+                    self.assertIsNone(
+                        ctrl.on_proximity_changed(state, 10.06 + step * 0.2),
+                        f"flutter flip #{step} must not blank the screen",
+                    )
+                self.assertFalse(ctrl.screen_off)
+                self.assertFalse(ctrl.display_off)
+
+                # Cover releases normally and screen stays lit even if sensor later settles far then near.
+                self.assertEqual(ctrl.on_cover_release_timeout(max(t_visible, 12.1)), "hide_cover")
+                self.assertFalse(ctrl.cover_visible)
+                self.assertEqual(scheduled[-1], ("schedule", 7.0))
+                self.assertIsNone(ctrl.on_proximity_changed(False, 13.0))
+                self.assertIsNone(ctrl.on_proximity_changed(True, 14.0))
+                self.assertFalse(ctrl.screen_off)
+
+    def test_row3293_kiosk_proximity_reports_only_on_change_and_resets_on_release(self):
+        import types
+
+        # Load kiosk_proximity with lightweight Gio/Gtk stubs to verify change-only notification.
+        fake_gi = types.ModuleType("gi")
+        fake_repo = types.ModuleType("gi.repository")
+        fake_repo.Gdk = types.SimpleNamespace()
+        fake_repo.Gio = types.SimpleNamespace(
+            DBusCallFlags=types.SimpleNamespace(NONE=0),
+            BusType=types.SimpleNamespace(SYSTEM=0),
+            DBusObjectManagerClientFlags=types.SimpleNamespace(DO_NOT_AUTO_START=0),
+            DBusProxyFlags=types.SimpleNamespace(NONE=0, DO_NOT_AUTO_START=0),
+            DBusObjectManagerClient=types.SimpleNamespace(new_for_bus=lambda *a, **kw: None),
+            DBusProxy=types.SimpleNamespace(new_for_bus=lambda *a, **kw: None),
+        )
+        fake_repo.GLib = types.SimpleNamespace(Error=RuntimeError, timeout_add=lambda *a: 1, source_remove=lambda *a: True)
+        fake_repo.Gtk = types.SimpleNamespace()
+        fake_repo.GtkLayerShell = types.SimpleNamespace()
+
+        saved = {k: sys.modules.get(k) for k in ("gi", "gi.repository", "kiosk_proximity")}
+        sys.modules["gi"] = fake_gi
+        sys.modules["gi.repository"] = fake_repo
+        sys.modules.pop("kiosk_proximity", None)
+        try:
+            import kiosk_proximity as kp
+
+            class FakeVal:
+                def __init__(self, v):
+                    self._v = v
+
+                def unpack(self):
+                    return self._v
+
+            class FakeSensor:
+                def __init__(self):
+                    self.near = True
+                    self.calls = []
+
+                def get_name_owner(self):
+                    return ":1.42"
+
+                def get_cached_property(self, name):
+                    if name == "HasProximity":
+                        return FakeVal(True)
+                    if name == "ProximityNear":
+                        return FakeVal(self.near)
+                    return None
+
+                def call(self, method, _params, _flags, _timeout, _cancellable, cb=None, user_data=None):
+                    self.calls.append((method, cb, user_data))
+
+                def call_finish(self, _res):
+                    return None
+
+            prox = kp.Proximity.__new__(kp.Proximity)
+            prox.window = types.SimpleNamespace(set_visible=lambda _v: None)
+            prox.calls = {}
+            prox.sensor = FakeSensor()
+            prox.claim = None
+            prox.ready = False
+            prox._extra_claim = False
+            prox._on_near_changed = None
+            prox._probe_callbacks = []
+            prox._probe_timeout_id = None
+            prox._last_reported_near = None
+
+            reported = []
+            prox.set_on_near_changed(reported.append)
+
+            # Claiming while stuck near reports True ONCE, not on every update().
+            prox.set_extra_claim(True)
+            self.assertEqual(prox.sensor.calls[-1][0], "ClaimProximity")
+            _, cb, claim = prox.sensor.calls[-1]
+            cb(prox.sensor, None, claim)
+            self.assertEqual(reported, [True])
+            prox.update()
+            prox.update()
+            self.assertEqual(reported, [True], "repeated update() with unchanged value must not re-fire callback")
+
+            # Real transitions fire once each.
+            prox.sensor.near = False
+            prox.update()
+            prox.update()
+            self.assertEqual(reported, [True, False])
+            prox.sensor.near = True
+            prox.update()
+            self.assertEqual(reported, [True, False, True])
+
+            # Releasing and reclaiming on a fresh wake resets memory and reports current reading once.
+            prox.set_extra_claim(False)
+            self.assertEqual(prox.sensor.calls[-1][0], "ReleaseProximity")
+            prox.set_extra_claim(True)
+            _, cb2, claim2 = prox.sensor.calls[-1]
+            cb2(prox.sensor, None, claim2)
+            self.assertEqual(reported, [True, False, True, True])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
 
 if __name__ == "__main__":
     unittest.main()

@@ -111,3 +111,99 @@ test("row 3294: waking a page that missed a lock push resyncs device.lock.status
   assert.ok(shell.doc.querySelector("[data-device-lock-screen]"), "DeviceLockScreen must mount after resync")
   assert.equal(shell.doc.title.includes(glassMarks.lock), true, "GLASS_LOCK_MARK must be restored")
 })
+
+test("row 3294: late unlocked status() answer never overwrites a newer locked update that arrived in flight", async t => {
+  const realRaf = globalThis.requestAnimationFrame
+  const realCaf = globalThis.cancelAnimationFrame
+  const pendingRaf = new Map<number, ReturnType<typeof setTimeout>>()
+  let nextRaf = 0
+  globalThis.requestAnimationFrame = cb => {
+    const handle = ++nextRaf
+    const timer = setTimeout(() => {
+      pendingRaf.delete(handle)
+      cb(Date.now())
+    }, 0)
+    timer.unref?.()
+    pendingRaf.set(handle, timer)
+    return handle
+  }
+  globalThis.cancelAnimationFrame = id => {
+    const timer = pendingRaf.get(id)
+    if (timer) {
+      clearTimeout(timer)
+      pendingRaf.delete(id)
+    }
+  }
+  const kernel = new FakeKernel(phone)
+  let resolveLateStatus: ((value: unknown) => void) | null = null
+  const baseSend = kernel.send.bind(kernel)
+  kernel.send = (async <T,>(req: KernelRequest): Promise<T> => {
+    if ("Device" in req) {
+      const cmd = (req.Device as { command?: { op?: string; action?: string } }).command
+      if (cmd?.op === "lock" && cmd?.action === "status") {
+        return new Promise<T>(resolve => {
+          resolveLateStatus = resolve as (value: unknown) => void
+        })
+      }
+    }
+    return baseSend<T>(req)
+  }) as typeof kernel.send
+
+  const entries: KernelEntry[] = [{
+    kernelId: phone,
+    displayName: "Phone",
+    machineId: "phone",
+    machineName: "phone",
+    issuer: "kernel",
+    presence: "online",
+  }]
+  const shell = await mount(t, {
+    kernels: [kernel],
+    entries,
+    compact: true,
+    url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32",
+    principal: "local-ui:phone-1",
+    localKernelId: phone,
+    screenLock: lockState(false),
+  })
+  t.after(() => {
+    for (const timer of pendingRaf.values()) clearTimeout(timer)
+    pendingRaf.clear()
+    globalThis.requestAnimationFrame = realRaf
+    globalThis.cancelAnimationFrame = realCaf
+  })
+  await act(async () => { kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await act(async () => { shell.data.put(deviceLockResource, phone, undefined, lockState(false)) })
+  await settle()
+
+  // Focus triggers an in-flight device.lock.status() request while unlocked.
+  await act(async () => {
+    window.dispatchEvent(new window.Event("focus"))
+  })
+  assert.ok(resolveLateStatus, "focus must have started a status() request")
+
+  // Before that status() returns, a newer locked push arrives in the store.
+  await act(async () => {
+    shell.data.put(deviceLockResource, phone, undefined, lockState(true))
+  })
+  for (
+    const end = Date.now() + 5_000;
+    (!shell.doc.querySelector("[data-device-lock-screen]") || !shell.doc.title.includes(glassMarks.lock)) && Date.now() < end;
+  ) {
+    await settle()
+  }
+  assert.ok(shell.doc.querySelector("[data-device-lock-screen]"), "newer locked push must mount DeviceLockScreen")
+  assert.equal(shell.doc.title.includes(glassMarks.lock), true, "newer locked push must set GLASS_LOCK_MARK")
+
+  // Now the late "unlocked" status() answer finally arrives: it MUST be discarded.
+  await act(async () => {
+    resolveLateStatus!({ Device: { result: { op: "lock", lock: lockState(false) } } })
+  })
+  await settle()
+  await settle()
+
+  const view = shell.data.view(deviceLockResource, phone, undefined)
+  assert.equal(view.state === "data" && view.data.locked, true, "late unlocked status() must NOT overwrite newer locked store entry")
+  assert.ok(shell.doc.querySelector("[data-device-lock-screen]"), "DeviceLockScreen must stay mounted")
+  assert.equal(shell.doc.title.includes(glassMarks.lock), true, "GLASS_LOCK_MARK must stay set")
+})

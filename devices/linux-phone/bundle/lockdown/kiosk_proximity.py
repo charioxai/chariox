@@ -45,6 +45,7 @@ class Proximity:
         self.ready = False
         self._extra_claim = False
         self._on_near_changed = None
+        self._last_reported_near = None
         self._probe_callbacks = []
         self._probe_timeout_id = None
         Gio.DBusObjectManagerClient.new_for_bus(
@@ -55,12 +56,15 @@ class Proximity:
 
     def set_on_near_changed(self, callback):
         self._on_near_changed = callback
+        self._last_reported_near = None
 
     def set_extra_claim(self, needed):
         needed = bool(needed)
         if needed == self._extra_claim:
             return
         self._extra_claim = needed
+        if needed:
+            self._last_reported_near = None
         self.update()
 
     def is_near(self):
@@ -163,6 +167,7 @@ class Proximity:
                 sensor.call("ReleaseProximity", None, Gio.DBusCallFlags.NONE, -1, None, None)
             self.claim = None
             self.ready = False
+            self._last_reported_near = None
         if want and not self.claim:
             self.claim = (owner, object())
             sensor.call("ClaimProximity", None, Gio.DBusCallFlags.NONE, -1, None,
@@ -171,7 +176,8 @@ class Proximity:
         self.window.set_visible(active and near)
         if self.ready and self._probe_callbacks:
             self._finish_probe()
-        if self._on_near_changed is not None and self.ready:
+        if self._on_near_changed is not None and self.ready and near != self._last_reported_near:
+            self._last_reported_near = near
             self._on_near_changed(near)
 
     def claimed(self, proxy, result, claim):
