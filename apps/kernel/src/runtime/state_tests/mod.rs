@@ -1740,6 +1740,12 @@ pub(crate) mod agent_task_cancellation_sweep_tests;
 pub(crate) mod agent_trigger_address_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]
+pub(crate) mod agent_trigger_public_address_tests;
+#[cfg(feature = "test-group-state")]
+#[cfg(test)]
+pub(crate) mod agent_trigger_public_tests;
+#[cfg(feature = "test-group-state")]
+#[cfg(test)]
 pub(crate) mod agent_turn_task_tests;
 #[cfg(feature = "test-group-state")]
 #[cfg(all(

@@ -814,6 +814,7 @@ impl RelayRegistrationSource {
                 "relay_request_proxy".to_string(),
                 "relay_peer_transport".to_string(),
                 "execution_lease_management".to_string(),
+                chariox_relay::auth::VISITOR_CAPABILITY.to_string(),
             ]
             .into_iter()
             .chain(control_capabilities(&self.durable_state))

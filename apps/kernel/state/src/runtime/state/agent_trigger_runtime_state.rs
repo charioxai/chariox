@@ -189,30 +189,112 @@ impl KernelRuntimeState {
             caller_user_id,
             "update agent trigger",
         )?;
-        let trigger = {
+        let (opened_agent_id, opened_url, open_gen) = if request.open_to_everybody == Some(true) {
+            let agent_id = {
+                let mut sessions = self.owned.session_store.write();
+                // The change is taken or refused as a whole, so what cannot be opened is said first.
+                if request.new_key {
+                    sessions.ensure_agent_trigger_has_address(
+                        &request.session_id,
+                        &request.trigger_id,
+                    )?;
+                }
+                sessions.require_trigger_address(&request.session_id, &request.trigger_id)?
+            };
+            let gen = self
+                .owned
+                .public_address_changes
+                .bump(&request.session_id, &request.trigger_id);
+            let url = self
+                .open_cloud_address(&request.session_id, &agent_id, &request.trigger_id, gen)
+                .await?;
+            (Some(agent_id), url, Some(gen))
+        } else {
+            (None, None, None)
+        };
+        let mut had_prior_public_activity = false;
+        let changed = {
             let mut sessions = self.owned.session_store.write();
-            // Whatever is refused changes nothing: neither the key nor what visitors may use.
+            if let Some(expected_gen) = open_gen {
+                if self
+                    .owned
+                    .public_address_changes
+                    .current(&request.session_id, &request.trigger_id)
+                    != expected_gen
+                {
+                    drop(sessions);
+                    if let Some(agent_id) = opened_agent_id.as_deref() {
+                        if !self.trigger_is_open(&request.session_id, &request.trigger_id) {
+                            self.close_cloud_address(
+                                &request.session_id,
+                                agent_id,
+                                &request.trigger_id,
+                            );
+                        }
+                    }
+                    return Err(super::agent_trigger_address::closed_while_opening());
+                }
+            }
+            // Whatever is refused changes nothing: neither the key, visitors, nor public state.
             if request.new_key {
                 sessions
                     .ensure_agent_trigger_has_address(&request.session_id, &request.trigger_id)?;
             }
-            let trigger = sessions.update_agent_trigger_and_visitor_access(
-                &request.session_id,
-                &request.trigger_id,
-                request.busy_policy,
-                request.prompt,
-                request.enabled,
-                request.visitor_access.as_ref(),
-            )?;
-            if request.new_key {
-                sessions.renew_agent_address_key(&request.session_id, &request.trigger_id)?
-            } else {
-                trigger
+            sessions
+                .update_agent_trigger_and_visitor_access(
+                    &request.session_id,
+                    &request.trigger_id,
+                    request.busy_policy,
+                    request.prompt,
+                    request.enabled,
+                    request.visitor_access.as_ref(),
+                )
+                .and_then(|updated| {
+                    if request.new_key {
+                        sessions.renew_agent_address_key(&request.session_id, &request.trigger_id)
+                    } else {
+                        Ok(updated)
+                    }
+                })
+                .and_then(|updated| match request.open_to_everybody {
+                    Some(open) => {
+                        if !open {
+                            had_prior_public_activity = self
+                                .owned
+                                .public_address_changes
+                                .current(&request.session_id, &request.trigger_id)
+                                > 0;
+                            // Invalidates any in-flight open before releasing session_store.
+                            self.owned
+                                .public_address_changes
+                                .bump(&request.session_id, &request.trigger_id);
+                        }
+                        sessions.open_agent_trigger_to_everybody(
+                            &request.session_id,
+                            &request.trigger_id,
+                            open,
+                            opened_url.clone(),
+                        )
+                    }
+                    None => Ok(updated),
+                })
+        };
+        let trigger = match (changed, opened_agent_id, opened_url) {
+            (Err(error), Some(agent_id), Some(_)) => {
+                // Cloud had opened it already.
+                self.close_cloud_address(&request.session_id, &agent_id, &request.trigger_id);
+                return Err(error);
             }
+            (changed, _, _) => changed?,
         };
         let session = self
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
+        if request.open_to_everybody == Some(false)
+            && (trigger.public_url().is_some() || had_prior_public_activity)
+        {
+            self.close_cloud_address(&request.session_id, trigger.agent_id(), trigger.id());
+        }
         if request.new_key {
             // The new key is saved whatever happens here: a gateway that does not start is
             // started again, and reported at the trigger, by the regular check.
@@ -431,14 +513,25 @@ impl KernelRuntimeState {
             caller_user_id,
             "delete agent trigger",
         )?;
-        let trigger = self
-            .owned
-            .session_store
-            .write()
-            .delete_agent_trigger(session_id, trigger_id)?;
+        let (trigger, had_prior_public_activity) = {
+            let mut sessions = self.owned.session_store.write();
+            let trigger = sessions.delete_agent_trigger(session_id, trigger_id)?;
+            let had_prior = self
+                .owned
+                .public_address_changes
+                .current(session_id, trigger_id)
+                > 0;
+            self.owned
+                .public_address_changes
+                .bump(session_id, trigger_id);
+            (trigger, had_prior)
+        };
         let session = self
             .owned
             .persist_agent_trigger_session(session_id, "agent_trigger_deleted")?;
+        if trigger.public_url().is_some() || had_prior_public_activity {
+            self.close_cloud_address(session_id, trigger.agent_id(), trigger_id);
+        }
         // Its visitors' agents go with it.
         self.schedule_agent_lifecycle_sweep();
         Ok((trigger, session))

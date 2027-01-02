@@ -449,6 +449,13 @@ fn session_command_lane_id(request: &LocalDaemonRequest, session_id: &str) -> St
         // waits, without blocking notices, input or interaction responses.
         return format!("{session_id}::agent-config:{agent_id}");
     }
+    if let LocalDaemonRequest::UpdateAgentTrigger(request) = request {
+        if request.open_to_everybody == Some(true) {
+            // Opening a public address asks Cloud over HTTP; run it on its own per-trigger lane so
+            // a slow or hanging Cloud call never stalls the Room's main lane or an immediate close.
+            return format!("{session_id}::trigger-open:{}", request.trigger_id);
+        }
+    }
     if matches!(request, LocalDaemonRequest::RespondToInteraction(_)) {
         // Keep interaction answers off the serial session mutation lane so a slow
         // spawn, teardown or room-environment action cannot stall card replies.

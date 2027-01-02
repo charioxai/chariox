@@ -440,6 +440,7 @@ async fn change(
         prompt: prompt.map(str::to_string),
         enabled: None,
         new_key: false,
+        open_to_everybody: None,
         visitor_access: Some(
             names
                 .iter()
@@ -511,6 +512,7 @@ async fn what_visitors_may_use_is_off_until_the_owner_turns_it_on() {
             enabled: None,
             new_key: false,
             visitor_access: Some([("change_files".to_string(), true)].into()),
+            open_to_everybody: None,
         },
     );
     assert!(desk
