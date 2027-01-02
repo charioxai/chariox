@@ -462,6 +462,10 @@ const STORE_CSS = `
   align-items: center;
   gap: var(--density-gap);
 }
+.terminal-os .store-window .store-detail-actions > [data-store-action="uninstall"] {
+  min-width: 15ch;
+  justify-content: center;
+}
 .store-install-progress {
   display: inline-flex;
   align-items: center;
