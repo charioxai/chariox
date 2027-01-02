@@ -8,11 +8,12 @@ import { spawnSync } from "node:child_process"
 import { AGENT_TRIGGER_GATEWAY, AGENT_TRIGGER_GATEWAY_ENTRY, SLICE_CONTEXT, SLICE_PROVISIONER, WORKFLOW_PUBLICATION_GATEWAY_ENTRY } from "../../scripts/release-bundle.mjs"
 import { SLICE_DOCKERFILE } from "../../scripts/slice-build-context.mjs"
 const sha = b => createHash("sha256").update(b).digest("hex")
-export async function setupFixture(root, { version = "0.3.0", platform = "linux-x64", keys = generateKeyPairSync("ed25519"), kernel } = {}) {
+export async function setupFixture(root, { version = "0.3.0", platform = "linux-x64", keys = generateKeyPairSync("ed25519"), kernel, without = [] } = {}) {
   const name = `chariox-${version}-${platform}`, bundle = join(root, name)
   await mkdir(bundle, { recursive: true })
   const entries = []
   async function put(path, bytes, mode = 0o644) {
+    if (without.includes(path)) return
     bytes = Buffer.from(bytes); const target = join(bundle, path)
     await mkdir(dirname(target), { recursive: true }); await writeFile(target, bytes, { mode }); await chmod(target, mode)
     entries.push({ path, sha256: sha(bytes), size: bytes.length, mode: mode.toString(8).padStart(4, "0") })

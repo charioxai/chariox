@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-11: isolated signed release upgrade/rollback transaction.
 import { createHash } from "node:crypto"
-import { lstat, readlink, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { lstat, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { command, regular } from "./remote.mjs"
 const FORMAT = "chariox.machine-install.v1"
@@ -31,6 +31,32 @@ async function replaceUnit(unitPath, content) {
   if (await metadata(pending)) { await regular(pending); await rm(pending) }
   await writeFile(pending, content, { mode: 0o600, flag: "wx" })
   await rename(pending, unitPath)
+}
+const RELEASE = /^releases\/([a-f0-9]{64})$/
+/** What the kernel's own update leaves when it is cut: its next link and its next note. */
+export const updateLeftovers = [".current-new", "install.json.new"]
+/** True for a leftover that an update makes; anything else under these names belongs to somebody. */
+export async function ownLeftover(root, name) {
+  const path = join(root, name)
+  if (name === ".current-new") return (await lstat(path)).isSymbolicLink() && RELEASE.test(await readlink(path))
+  return regular(path).then(() => true, () => false)
+}
+/**
+ * The kernel's own update moves the link first and the note second. Cut in between, the link names the release that
+ * runs and the note still names the other one. Returns that release, or null when link and note agree.
+ */
+export async function releaseOfCutUpdate(root, marker) {
+  const link = await readlink(join(root, "current")).catch(() => null)
+  const digest = RELEASE.exec(link ?? "")?.[1]
+  if (!digest || `sha256:${digest}` === marker.releaseDigest || !await metadata(join(root, "releases", digest))) return null
+  return `sha256:${digest}`
+}
+/** Writes the note that a cut update did not write any more. The caller has verified that release. */
+export async function finishCutUpdate({ root, markerPath, marker, digest, manifestPath }) {
+  const { sourceCommit, sourceTree } = JSON.parse(await readFile(join(root, "releases", digest.slice(7), manifestPath)))
+  const finished = { ...marker, releaseDigest: digest, sourceCommit, sourceTree }
+  await replaceMarker(markerPath, finished)
+  return finished
 }
 export async function recoverUpgrade({ root, markerPath, marker, r, service, unitPath, stage, verify, serviceManager }) {
       const journalPath = join(root, "upgrade.json")
