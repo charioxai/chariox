@@ -962,7 +962,10 @@ async fn read_aloud_tool_pause_mid_answer_continues_reading() {
         b"Checking the workspace.",
         true,
     );
-    tokio::time::sleep(Duration::from_millis(1350)).await;
+    let spoken_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while engine.spoken.lock().unwrap().is_empty() && std::time::Instant::now() < spoken_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         *engine.spoken.lock().unwrap(),
         vec!["Checking the workspace."]
